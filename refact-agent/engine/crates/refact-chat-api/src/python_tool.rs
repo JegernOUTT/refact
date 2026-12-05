@@ -1,5 +1,41 @@
 use serde::{Deserialize, Serialize};
 
+/// Secret-free publication identity; never a credential, content hash, or dispatch permit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PythonRecoveryPublications {
+    pub project_root: Option<std::path::PathBuf>,
+    pub scope_bound: bool,
+    pub mode: String,
+    pub mode_publication: Option<u64>,
+    pub catalog_available: bool,
+    /// Runtime registry publication; not the revision of a previously offered tool list.
+    pub catalog_registry_publication: u64,
+    pub model: String,
+    pub provider: Option<String>,
+    pub provider_publication: Option<u64>,
+    pub privacy_publication: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PythonRecoveryRefreshState {
+    Queued,
+    Pending,
+    Published,
+    Failed,
+    Superseded,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PythonRecoveryConfigIssue {
+    ProviderFilesUnreadable,
+    ProviderInvalidOrUnreadable,
+    ProviderDefaultsInvalidOrUnreadable,
+    CustomizationInvalidOrUnreadable,
+    PrivacyInvalidOrUnavailable,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub struct PythonCallRecord {

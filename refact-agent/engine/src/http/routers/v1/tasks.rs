@@ -1942,6 +1942,8 @@ mod tests {
             pending_deliveries: Vec::new(),
             dropped_deliveries: Vec::new(),
             app_workspace: None,
+            admission_scope: None,
+            empty_prompt_governance: None,
         }
     }
 

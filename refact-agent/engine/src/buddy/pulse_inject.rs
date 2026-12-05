@@ -105,15 +105,68 @@ pub async fn build_buddy_pulse_payload(gcx: AppState) -> Option<BuddyPulsePayloa
     }
 }
 
+/// Turn preparation never waits for Buddy, activity or knowledge index writers: when one is busy
+/// the last pulse built for this workspace is reused, or none.
 pub async fn build_buddy_pulse_message(gcx: AppState) -> Option<ChatMessage> {
-    let payload = build_buddy_pulse_payload(gcx).await?;
-    let file_content = render_pulse_as_markdown(&payload);
+    // Labelled with the workspace it is built for, taken before any of its reads.
+    let key = gcx.gcx.preamble_cache.pulse_key(&gcx.gcx);
+    let Some(payload) = try_build_buddy_pulse_payload(&gcx).await else {
+        return gcx.gcx.preamble_cache.last_pulse(&key);
+    };
+    let message = payload
+        .as_ref()
+        .map(|(project, payload)| pulse_message(project, payload));
+    gcx.gcx.preamble_cache.commit_pulse(key, message.clone());
+    message
+}
+
+/// The project whose Buddy a pulse message was built from, when it says.
+pub fn pulse_project(message: &ChatMessage) -> Option<std::path::PathBuf> {
+    message
+        .extra
+        .get(PULSE_PROJECT_KEY)
+        .and_then(|value| value.as_str())
+        .map(std::path::PathBuf::from)
+}
+
+const PULSE_PROJECT_KEY: &str = "buddy_pulse_project";
+
+/// `None` while Buddy, activity or the knowledge index is busy.
+async fn try_build_buddy_pulse_payload(
+    gcx: &AppState,
+) -> Option<Option<(std::path::PathBuf, BuddyPulsePayload)>> {
+    let (project_root, diagnostics) = {
+        let lock = gcx.buddy.buddy.try_lock().ok()?;
+        let Some(service) = lock.as_ref() else {
+            return Some(None);
+        };
+        (service.project_root.clone(), friction_inputs(service))
+    };
+    let lessons = lessons_for_pulse(&*gcx.gcx.knowledge_index.try_lock().ok()?);
+    let actions = gcx.buddy.user_activity.try_lock().ok()?.last_hours(24);
+    let payload = BuddyPulsePayload {
+        preferences: read_preferences(&project_root).await,
+        lessons,
+        friction: friction_from(diagnostics),
+        recent_reports: build_recent_reports(&project_root).await,
+        user_activity: activity_section(&actions),
+        generated_at: redact(Utc::now().to_rfc3339()),
+    };
+    Some((!payload_is_empty(&payload)).then_some((project_root, payload)))
+}
+
+fn pulse_message(project: &Path, payload: &BuddyPulsePayload) -> ChatMessage {
+    let file_content = render_pulse_as_markdown(payload);
     let mut extra = serde_json::Map::new();
     extra.insert(
         "buddy_pulse_payload".to_string(),
-        serde_json::to_value(&payload).unwrap_or(serde_json::Value::Null),
+        serde_json::to_value(payload).unwrap_or(serde_json::Value::Null),
     );
-    Some(ChatMessage {
+    extra.insert(
+        PULSE_PROJECT_KEY.to_string(),
+        serde_json::Value::String(project.to_string_lossy().into_owned()),
+    );
+    ChatMessage {
         role: "context_file".to_string(),
         content: ChatContent::ContextFiles(vec![ContextFile {
             file_name: "buddy_project_memory_pulse.md".to_string(),
@@ -125,7 +178,7 @@ pub async fn build_buddy_pulse_message(gcx: AppState) -> Option<ChatMessage> {
         tool_call_id: BUDDY_PULSE_MARKER.to_string(),
         extra,
         ..Default::default()
-    })
+    }
 }
 
 pub fn render_pulse_as_markdown(payload: &BuddyPulsePayload) -> String {
@@ -328,12 +381,12 @@ fn parse_profile_value(value: &str) -> String {
 }
 
 async fn read_lessons(app: &AppState) -> Vec<PulseLesson> {
-    let idx_arc = app.gcx.knowledge_index.clone();
-    let cards = {
-        let idx = idx_arc.lock().await;
-        idx.lessons_for_pulse(5)
-    };
-    cards
+    lessons_for_pulse(&*app.gcx.knowledge_index.lock().await)
+}
+
+fn lessons_for_pulse(index: &crate::knowledge_index::KnowledgeIndex) -> Vec<PulseLesson> {
+    index
+        .lessons_for_pulse(5)
         .into_iter()
         .map(|card| {
             let updated = card
@@ -357,19 +410,35 @@ async fn read_lessons(app: &AppState) -> Vec<PulseLesson> {
         .collect()
 }
 
+type FrictionInputs = (
+    Vec<crate::buddy::diagnostics::DiagnosticContext>,
+    Vec<String>,
+    u32,
+);
+
+fn friction_inputs(service: &crate::buddy::actor::BuddyService) -> FrictionInputs {
+    (
+        service.recent_diagnostics.clone(),
+        service.pulse.diagnostics.top_error_types.clone(),
+        service.pulse.tasks.recent_stuck_alert_count_1h(),
+    )
+}
+
 async fn build_friction(gcx: AppState) -> PulseFriction {
     let buddy_arc = gcx.buddy.buddy.clone();
-    let (diagnostics, pulse_diagnostic_types, stuck_tasks) = {
+    let inputs = {
         let lock = buddy_arc.lock().await;
         let Some(service) = lock.as_ref() else {
             return PulseFriction::default();
         };
-        (
-            service.recent_diagnostics.clone(),
-            service.pulse.diagnostics.top_error_types.clone(),
-            service.pulse.tasks.recent_stuck_alert_count_1h(),
-        )
+        friction_inputs(service)
     };
+    friction_from(inputs)
+}
+
+fn friction_from(
+    (diagnostics, pulse_diagnostic_types, stuck_tasks): FrictionInputs,
+) -> PulseFriction {
     let cutoff = Utc::now() - Duration::hours(1);
     let mut counts: HashMap<String, u32> = HashMap::new();
     for diag in &diagnostics {
@@ -415,15 +484,19 @@ fn report_from_entry(entry: BuddyConversationEntry) -> PulseReport {
 async fn build_activity_section(gcx: AppState) -> PulseActivitySection {
     let user_activity = gcx.buddy.user_activity.clone();
     let actions = user_activity.lock().await.last_hours(24);
+    activity_section(&actions)
+}
+
+fn activity_section(actions: &[UserAction]) -> PulseActivitySection {
     if actions.is_empty() {
         return PulseActivitySection {
             grouped: Vec::new(),
-            time_of_day_pattern: redact(time_of_day_pattern(&actions)),
+            time_of_day_pattern: redact(time_of_day_pattern(actions)),
         };
     }
     PulseActivitySection {
-        grouped: group_activity(&actions),
-        time_of_day_pattern: redact(time_of_day_pattern(&actions)),
+        grouped: group_activity(actions),
+        time_of_day_pattern: redact(time_of_day_pattern(actions)),
     }
 }
 

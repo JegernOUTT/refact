@@ -569,6 +569,56 @@ impl SessionStore {
         owner.owner.as_ref()?.upgrade()
     }
 
+    /// The committed owner's scope binding as published with that owner, without taking the
+    /// chat's lock; the owner itself when none was published with it. `None` without an owner.
+    pub(crate) fn committed_scope(&self, chat_id: &str) -> Option<CommittedScope> {
+        let slot = self.4.lock().get(chat_id).cloned()?;
+        let owner = slot.owner.read_arc_recursive();
+        let weak = owner.as_ref()?;
+        let recorded = slot
+            .scope
+            .lock()
+            .as_ref()
+            .filter(|(published, _)| Weak::ptr_eq(published, weak))
+            .map(|(_, binding)| binding.read().scope.clone());
+        match recorded {
+            Some(binding) => Some(CommittedScope::Bound(binding)),
+            None => weak.upgrade().map(CommittedScope::Unrecorded),
+        }
+    }
+
+    /// The tool recovery receipt of this exact committed owner, without its session lock.
+    pub(crate) fn committed_tool_recovery(
+        &self,
+        chat_id: &str,
+    ) -> Option<(Arc<AMutex<ChatSession>>, Arc<crate::yaml_configs::mode_scope::ToolRecoveryBinding>)> {
+        let slot = self.4.lock().get(chat_id).cloned()?;
+        let owner = slot.owner.read_arc_recursive();
+        let weak = owner.as_ref()?;
+        let published = slot.scope.lock();
+        let (_, binding) = published.as_ref().filter(|(owner, _)| Weak::ptr_eq(owner, weak))?;
+        let recovery = binding.read().tools.clone()?;
+        Some((weak.upgrade()?, recovery))
+    }
+
+    /// Republishes a live owner's scope binding after it changed outside a store write; a
+    /// session that is no longer the chat's owner changes nothing.
+    pub(crate) fn refresh_scope(
+        &self,
+        chat_id: &str,
+        session: &Arc<AMutex<ChatSession>>,
+        binding: crate::yaml_configs::mode_scope::SharedScopeBinding,
+    ) {
+        let Some(slot) = self.4.lock().get(chat_id).cloned() else {
+            return;
+        };
+        let owner = slot.owner.read_arc_recursive();
+        let current = Arc::downgrade(session);
+        if owner.as_ref().is_some_and(|weak| Weak::ptr_eq(weak, &current)) {
+            *slot.scope.lock() = Some((current, binding));
+        }
+    }
+
     /// Candidate IDs for recovery; resolve the committed owner again before acting.
     pub(super) fn committed_session_candidates(&self) -> Vec<String> {
         self.4.lock().keys().cloned().collect()
@@ -578,12 +628,30 @@ impl SessionStore {
 /// The owner is stored weakly, so registry bookkeeping never affects session idle eviction.
 struct SessionOwnerSlot {
     owner: Arc<parking_lot::RwLock<Option<Weak<AMutex<ChatSession>>>>>,
+    /// The committed owner's scope binding, keyed by that owner: published and replaced together
+    /// with the owner, never read for another one.
+    scope: parking_lot::Mutex<Option<OwnerScope>>,
 }
+
+type OwnerScope = (
+    Weak<AMutex<ChatSession>>,
+    crate::yaml_configs::mode_scope::SharedScopeBinding,
+);
 
 impl SessionOwnerSlot {
     fn new(owner: Option<Weak<AMutex<ChatSession>>>) -> Self {
-        Self { owner: Arc::new(parking_lot::RwLock::new(owner)) }
+        Self {
+            owner: Arc::new(parking_lot::RwLock::new(owner)),
+            scope: parking_lot::Mutex::new(None),
+        }
     }
+}
+
+/// A committed owner's scope binding, or the owner itself when its binding was not published
+/// with it.
+pub(crate) enum CommittedScope {
+    Bound(crate::yaml_configs::mode_scope::ScopeBinding),
+    Unrecorded(Arc<AMutex<ChatSession>>),
 }
 
 /// A committed-owner lease. The owned read lock serializes same-chat replacement/removal;
@@ -631,6 +699,8 @@ pub struct SessionStoreWrite<'a> {
     owner_index: &'a parking_lot::Mutex<HashMap<String, Arc<SessionOwnerSlot>>>,
     original: HashMap<String, Weak<AMutex<ChatSession>>>,
     publish_catalog: bool,
+    /// Scope bindings the inserting code published with its owners.
+    scoped: HashMap<String, OwnerScope>,
 }
 
 impl<'a> SessionStoreWrite<'a> {
@@ -649,7 +719,34 @@ impl<'a> SessionStoreWrite<'a> {
             owner_index: &store.4,
             original,
             publish_catalog,
+            scoped: HashMap::new(),
         }
+    }
+
+    /// Publishes `binding` with `session` should it become the chat's owner in this write, so
+    /// readers find it with the owner without taking the chat's lock.
+    pub(crate) fn scope_owner(
+        &mut self,
+        chat_id: &str,
+        session: &Arc<AMutex<ChatSession>>,
+        binding: crate::yaml_configs::mode_scope::SharedScopeBinding,
+    ) {
+        self.scoped
+            .insert(chat_id.to_owned(), (Arc::downgrade(session), binding));
+    }
+
+    /// The binding published with `owner`: the inserting code's, else the session's own when its
+    /// lock is free; `None` leaves readers to refuse rather than guess.
+    fn owner_scope(&self, chat_id: &str, owner: &Weak<AMutex<ChatSession>>) -> Option<OwnerScope> {
+        if let Some((weak, binding)) = self.scoped.get(chat_id) {
+            if Weak::ptr_eq(weak, owner) {
+                return Some((weak.clone(), binding.clone()));
+            }
+        }
+        let session = owner.upgrade()?;
+        let session = session.try_lock().ok()?;
+        session.publish_scope_binding();
+        Some((owner.clone(), session.scope_binding.clone()))
     }
 
     /// Removes a mapping only while it still names the exact registered session Arc.
@@ -708,7 +805,15 @@ impl<'a> SessionStoreWrite<'a> {
             // This same-chat lock is the logical publication linearization point. Readers
             // that cloned the slot first either observe the old owner before this commit, or
             // the new/empty owner after it; the session map is still write-locked throughout.
-            *slot.owner.write_arc() = current;
+            // The scope binding is replaced under the same lock: a reader never sees one owner
+            // with another's binding.
+            let scope = current
+                .as_ref()
+                .and_then(|owner| self.owner_scope(&chat_id, owner));
+            let mut owner = slot.owner.write_arc();
+            *slot.scope.lock() = scope;
+            *owner = current;
+            drop(owner);
             if !self.map.contains_key(&chat_id) {
                 // Remove the tombstone from the index after clearing the owner. A reader that
                 // already cloned the slot will see None; subsequent lookups cannot resurrect it.
@@ -759,6 +864,9 @@ impl NativeMutationGuard {
         _session_arc: &Arc<AMutex<ChatSession>>,
         session: &mut ChatSession,
     ) -> Result<Self, String> {
+        if session.worker_restore_authority == WorkerRestoreAuthority::RetiredHistorical {
+            return Err("Retired task worker history is read-only".into());
+        }
         if session.runner_lease.is_some() {
             return Err("Background runner owns this conversation; use the parent conversation or agent lifecycle controls".into());
         }
@@ -1195,6 +1303,7 @@ impl ChatSession {
             messages: Vec::new(),
             persistence_history: Default::default(),
             persistence_source: None,
+            worker_restore_authority: WorkerRestoreAuthority::Current,
             persistence_binding: None,
             runtime: RuntimeState::default(),
             planner_pause: None,
@@ -1253,6 +1362,10 @@ impl ChatSession {
             task_monitor_changed: None,
             work_project_root: None,
             restored_planner_path: None,
+            memories_deferred: false,
+            admission_scope: None,
+            empty_prompt_governance: None,
+            scope_binding: Default::default(),
             work_provenance: Default::default(),
             work_capsule_state: Default::default(),
             work_catalog_signature: String::new(),
@@ -1387,6 +1500,7 @@ impl ChatSession {
             thread,
             persistence_history: super::persistence::history::History::from_slice(&messages),
             persistence_source: None,
+            worker_restore_authority: WorkerRestoreAuthority::Current,
             persistence_binding: None,
             messages,
             runtime,
@@ -1446,6 +1560,10 @@ impl ChatSession {
             task_monitor_changed: None,
             work_project_root: None,
             restored_planner_path: None,
+            memories_deferred: false,
+            admission_scope: None,
+            empty_prompt_governance: None,
+            scope_binding: Default::default(),
             work_provenance,
             work_capsule_state: Default::default(),
             work_catalog_signature: String::new(),
@@ -1525,7 +1643,16 @@ impl ChatSession {
         }
     }
 
+    /// Publishes this chat's scope binding to readers that never take its lock.
+    pub(crate) fn publish_scope_binding(&self) {
+        use crate::yaml_configs::mode_scope::{PublishedScopeBinding, ScopeBinding, ToolRecoveryBinding};
+        let scope = ScopeBinding::of(self);
+        let tools = Arc::new(ToolRecoveryBinding::of(self, scope.clone()));
+        *self.scope_binding.write() = PublishedScopeBinding { scope, tools: Some(tools) };
+    }
+
     fn publish_work_metadata(&mut self) {
+        self.publish_scope_binding();
         if let Some(publisher) = self.work_catalog_publisher.upgrade() {
             publisher.activity.publish(self);
         }
@@ -3278,7 +3405,9 @@ impl ChatSession {
         &mut self,
         request: &CommandRequest,
     ) -> Result<(), EnqueueCommandOutcome> {
-        if matches!(request.command, ChatCommand::UserMessage { .. }) {
+        if self.worker_restore_authority == WorkerRestoreAuthority::RetiredHistorical
+            || matches!(request.command, ChatCommand::UserMessage { .. })
+        {
             return Err(EnqueueCommandOutcome::Rejected);
         }
         if let Err(error) = super::queue::prepare_guarded_command(self, request) {
@@ -3936,6 +4065,9 @@ impl ChatSession {
         &mut self,
         mut delivery: PendingDelivery,
     ) -> Result<DeliveryOutcome, String> {
+        if self.worker_restore_authority == WorkerRestoreAuthority::RetiredHistorical {
+            return Err("Retired task worker history is read-only".into());
+        }
         if delivery.runner_recipient.is_some() {
             return Err("runner recipient is assigned at admission".into());
         }
@@ -4551,12 +4683,91 @@ impl ChatSession {
     pub(super) fn insert_initial_context(
         &mut self,
         active_index: usize,
-        mut message: ChatMessage,
+        message: ChatMessage,
     ) -> Result<refact_core::active_context::MessageOrigin, String> {
-        use refact_core::active_context::MessageOrigin;
         if super::generation::provider_history_started(self) {
             return Err("Cannot insert initial context after provider history has started".into());
         }
+        self.insert_active(active_index, message)
+    }
+
+    /// Starts provider history afresh after governing instructions were repaired, as a context
+    /// rebuild does: the history as sent lacked them, so its checkpoints no longer describe what
+    /// the next request sends and it neither pauses nor fails on the changed head.
+    pub(super) fn reset_provider_history_for_repair(&mut self) {
+        self.thread.claude_code_identity = None;
+        self.reset_sent_provider_history();
+        self.provider_usage_stale = true;
+    }
+
+    /// Installs or repairs the governing system message at the head of the active context, also
+    /// after provider history started. No other message is touched.
+    pub(super) fn install_governing_system(&mut self, content: String) -> Result<(), String> {
+        use refact_core::active_context::MessageOrigin;
+        let active = refact_core::active_context::active_context(&self.messages)
+            .map_err(|error| error.to_string())?;
+        let Some(head) = active
+            .messages
+            .first()
+            .filter(|message| message.role == "system")
+        else {
+            let message = ChatMessage {
+                role: "system".to_string(),
+                content: ChatContent::SimpleText(content),
+                ..Default::default()
+            };
+            return self.insert_active(0, message).map(|_| ());
+        };
+        if !head.content.content_text_only().trim().is_empty() {
+            return Ok(());
+        }
+        let mut message = head.clone();
+        message.content = ChatContent::SimpleText(content);
+        let (messages, origin) =
+            refact_core::active_context::replace_active_message(&self.messages, 0, message)
+                .map_err(|error| error.to_string())?;
+        self.persistence_history = super::persistence::history::History::from_slice(&messages);
+        self.messages = messages;
+        let index = match origin {
+            MessageOrigin::Stored {
+                message_index,
+            } => message_index,
+            MessageOrigin::ReportPayload {
+                report_index, ..
+            } => report_index,
+        };
+        let updated = self.messages[index].clone();
+        self.emit_history_change(
+            ChatEvent::MessageUpdated {
+                message_id: updated.message_id.clone(),
+                message: updated,
+            },
+            Some(index),
+        );
+        self.increment_version();
+        self.touch();
+        Ok(())
+    }
+
+    /// Inserts context for a new turn directly before its prompt, the last active message.
+    pub(super) fn insert_turn_context(&mut self, message: ChatMessage) -> Result<(), String> {
+        let active = refact_core::active_context::active_context(&self.messages)
+            .map_err(|error| error.to_string())?;
+        let index = active
+            .messages
+            .len()
+            .checked_sub(1)
+            .filter(|&index| active.messages[index].role == "user")
+            .ok_or("the latest message is not a new prompt")?;
+        self.insert_active(index, message).map(|_| ())
+    }
+
+    fn insert_active(
+        &mut self,
+        active_index: usize,
+        mut message: ChatMessage,
+    ) -> Result<refact_core::active_context::MessageOrigin, String> {
+        use refact_core::active_context::MessageOrigin;
         if message.message_id.is_empty() {
             message.message_id = Uuid::new_v4().to_string();
         }
@@ -5581,6 +5792,140 @@ impl ChatSession {
         self.touch();
     }
 
+    pub(crate) fn clear_unsent_preamble_for_rebind(&mut self) {
+        let ids = self.messages.iter().take_while(|m| m.role != "user")
+            .filter(|m| m.extra.get("_engine_unsent_preamble") == Some(&serde_json::Value::Bool(true)))
+            .map(|m| m.message_id.clone()).collect::<Vec<_>>();
+        for id in ids {
+            self.remove_message(&id);
+        }
+        self.empty_prompt_governance = None;
+        self.invalidate_instant_enrichment();
+    }
+
+    pub(crate) fn add_recovery_notice(
+        &mut self,
+        code: super::notifications::RecoveryCode,
+        delivery: super::notifications::DeliveryState,
+        message: &str,
+    ) {
+        let (message_id, request_id) = {
+            let settings = self.settings.get_mut().unwrap();
+            let message_id = settings.awaiting_message_id.clone().or_else(|| {
+                self.messages.iter().rev().find(|m| m.role == "user").map(|m| m.message_id.clone())
+            });
+            let request_id = settings.awaiting_dispatch.as_ref().map(|pin| pin.request_id.clone());
+            (message_id, request_id)
+        };
+        self.add_message(super::notifications::recovery_notice(
+            code, delivery, message, message_id.as_deref(), request_id.as_deref(),
+        ));
+    }
+
+    /// Finish only this generation action. Do not signal a global abort, touch subsequent
+    /// commands, or turn a configuration failure into a pause or a runtime error.
+    pub(super) fn finish_recoverable_reply(
+        &mut self,
+        code: super::notifications::RecoveryCode,
+        delivery: super::notifications::DeliveryState,
+        message: &str,
+    ) {
+        if self.closed || self.execution_abort.load(Ordering::Acquire)
+            || self.user_interrupt_flag.load(Ordering::Acquire)
+        {
+            return;
+        }
+        self.preserve_interrupted_recovery_output();
+        self.add_recovery_notice(code, delivery, message);
+        self.drop_turn_settings();
+        self.set_runtime_state(SessionState::Idle, None);
+        self.queue_notify.notify_one();
+    }
+
+    pub(crate) fn recovery_status(
+        &self,
+        gcx: &crate::global_context::GlobalContext,
+    ) -> super::notifications::ChatRecoveryStatus {
+        use super::notifications::{ChatRecoveryStatus, DeliveryState, RecoveryCode};
+        // Only a notice for the current conversation frontier may authorize retry. A new user
+        // message, assistant output, restored activity or queued command invalidates the claim.
+        let latest_user = self.messages.iter().rev().find(|m| m.role == "user");
+        let notice = self.messages.iter().rev().take_while(|m| {
+            m.role != "user" && m.role != "assistant" && m.role != "tool"
+        }).find_map(|m| {
+            let event = m.extra.get("event")?;
+            (m.role == "event" && event.get("source")?.as_str()? == "chat.recovery")
+                .then(|| (m, &event["payload"]))
+        });
+        let action_message_id = notice.and_then(|(_, p)| p["affected_action"]["user_message_id"].as_str()).map(str::to_owned);
+        let code: Option<RecoveryCode> = notice.and_then(|(_, p)| serde_json::from_value(p["code"].clone()).ok());
+        let in_flight = self.draft_message.is_some() || self.turn_depth != 0 || self.has_pending_settings_dispatch();
+        let delivery_state = if in_flight {
+            DeliveryState::PossiblyDelivered
+        } else if let Some(delivery) = notice.and_then(|(_, p)| serde_json::from_value(p["delivery_state"].clone()).ok()) {
+            delivery
+        } else if self.messages.last().is_some_and(|m| m.role == "assistant") {
+            DeliveryState::Delivered
+        } else {
+            DeliveryState::NoWork
+        };
+        let safe_retry = delivery_state == DeliveryState::KnownUnsent
+            && code.is_some_and(|code| !matches!(code, RecoveryCode::ContextRebuildRequired | RecoveryCode::PrivacyRestricted))
+            && action_message_id.as_ref().is_some_and(|id| latest_user.is_some_and(|m| &m.message_id == id))
+            && !self.closed
+            && super::draft_settings::ordinary_thread(&self.thread)
+            && self.thread.worktree.is_none()
+            && !self.runtime.paused && self.runtime.pause_reasons.is_empty()
+            && self.runtime.state == SessionState::Idle
+            && self.command_queue.is_empty()
+            && self.pending_deliveries.is_empty()
+            && self.runner_lease.is_none();
+        let worktree = self.thread.worktree.as_ref().map(|worktree| worktree.root.clone());
+        let project_root = worktree.or_else(|| self.work_project_root.clone()).or_else(|| {
+            self.admission_scope.as_ref().and_then(|scope| scope.root().map(std::path::Path::to_path_buf))
+        });
+        ChatRecoveryStatus {
+            revision: self.trajectory_version,
+            settings_revision: self.settings_revision().into(),
+            notice_id: notice.map(|(m, _)| m.message_id.clone()),
+            code,
+            delivery_state,
+            safe_retry,
+            action_message_id,
+            project_root,
+            modes_policy_id: gcx.client_state_refresh.committed_project_modes(self.work_project_root.as_ref()).map(|modes| modes.policy_id),
+            provider_discovery_sequence: gcx.published_chat_caps.load().as_ref().map(|caps| caps.discovery_sequence),
+        }
+    }
+
+    /// Compare and enqueue without waiting for a provider. A repeat call cannot enqueue a
+    /// duplicate, and a changed publication, settings revision or conversation fails closed.
+    #[allow(dead_code)] // Consumed by the native recovery control-plane binding.
+    pub(crate) fn retry_recoverable_reply(
+        &mut self,
+        gcx: &crate::global_context::GlobalContext,
+        expected: &super::notifications::ChatRecoveryStatus,
+    ) -> Result<(), &'static str> {
+        let current = self.recovery_status(gcx);
+        if &current != expected {
+            return Err("recovery_revision_changed");
+        }
+        if !current.safe_retry || gcx.shutdown.is_cancelled() {
+            return Err("retry_not_safe");
+        }
+        let outcome = self.enqueue_command(CommandRequest {
+            command: ChatCommand::Regenerate {},
+            client_request_id: format!("recovery-retry-{}", current.notice_id.as_deref().ok_or("retry_not_safe")?),
+            priority: false,
+            native_approval_guard: None,
+            supervision_guard: None,
+        });
+        if outcome != EnqueueCommandOutcome::Accepted {
+            return Err("retry_not_enqueued");
+        }
+        Ok(())
+    }
+
     /// Append a ui-only error message, collapsing repeats: if the same error
     /// text was already the most recent error (allowing a few hidden `event`
     /// messages in between, e.g. goal nudges), bump its `repeat_count` and
@@ -5666,7 +6011,17 @@ impl ChatSession {
     }
 
     pub(crate) fn apply_priority_abort(&mut self) {
+        let active_action = self.turn_depth != 0
+            || self.runtime.state == refact_chat_api::SessionState::ExecutingTools
+            || self.draft_message.is_some();
         self.interrupt_run(true);
+        if !active_action {
+            // The synchronous abort endpoint can be called between actions. Its response means
+            // that cancellation is complete, so it cannot remain latched onto a later turn.
+            self.abort_flag.store(false, Ordering::SeqCst);
+            self.user_interrupt_flag.store(false, Ordering::SeqCst);
+            self.begin_execution_origin();
+        }
         self.stop_goal_on_manual_abort();
     }
 
@@ -6109,6 +6464,59 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::Instant;
+
+    #[tokio::test]
+    async fn recovery_retry_is_revision_bound_and_never_replays_unknown_delivery() {
+        use crate::chat::notifications::{DeliveryState, RecoveryCode};
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let mut session = ChatSession::new("recovery-cas".into());
+        session.add_message(ChatMessage::new("user".into(), "ordered original".into()));
+        let original = session.messages[0].message_id.clone();
+        session.start_stream().expect("original generation");
+        session.finish_recoverable_reply(
+            RecoveryCode::DeliveryUnknown,
+            DeliveryState::PossiblyDelivered,
+            "Provider response lost.",
+        );
+        let status = session.recovery_status(&gcx);
+        assert_eq!(status.delivery_state, DeliveryState::PossiblyDelivered);
+        assert_eq!(status.action_message_id.as_deref(), Some(original.as_str()));
+        assert_eq!(session.retry_recoverable_reply(&gcx, &status), Err("retry_not_safe"));
+        assert!(session.command_queue.is_empty());
+        assert_eq!(session.runtime.state, SessionState::Idle);
+        assert!(session.runtime.error.is_none());
+
+        session.add_message(ChatMessage::new("user".into(), "another ordered request".into()));
+        session.finish_recoverable_reply(
+            RecoveryCode::ProviderUnavailable,
+            DeliveryState::KnownUnsent,
+            "The configured model is unavailable.",
+        );
+        let stale = session.recovery_status(&gcx);
+        assert!(stale.safe_retry);
+        session.thread.temperature = Some(0.7);
+        assert_eq!(session.retry_recoverable_reply(&gcx, &stale), Err("recovery_revision_changed"));
+        let latest = session.recovery_status(&gcx);
+        assert_eq!(session.retry_recoverable_reply(&gcx, &latest), Ok(()));
+        assert_eq!(session.retry_recoverable_reply(&gcx, &latest), Err("recovery_revision_changed"));
+        assert_eq!(session.command_queue.len(), 1);
+        assert_eq!(session.messages[0].message_id, original);
+    }
+
+    #[test]
+    fn cancelled_generation_cannot_poison_or_append_recovery_to_its_replacement() {
+        use crate::chat::notifications::{DeliveryState, RecoveryCode};
+        let mut session = ChatSession::new("cancelled-recovery".into());
+        session.add_message(ChatMessage::new("user".into(), "keep me".into()));
+        session.cancel_execution();
+        session.finish_recoverable_reply(
+            RecoveryCode::AuthorityChanged,
+            DeliveryState::KnownUnsent,
+            "Authority changed.",
+        );
+        assert_eq!(session.messages.len(), 1);
+        assert!(session.runtime.error.is_none());
+    }
 
     fn registered_session(chat_id: &str) -> Arc<AMutex<ChatSession>> {
         Arc::new(AMutex::new(ChatSession::new(chat_id.to_string())))
@@ -6992,6 +7400,7 @@ mod tests {
             },
             policy: Vec::new(),
             aliases: refact_tool_api::build_registry_from_names(&names),
+            mode_scope: None,
         })
     }
 

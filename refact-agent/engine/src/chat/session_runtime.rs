@@ -8,6 +8,7 @@ use tracing::{info, warn};
 
 use crate::agents::types::AgentListFilter;
 use crate::app_state::AppState;
+use crate::call_validation::ChatMessage;
 use crate::exec::{ExecMode, ExecProcessFilter, ExecProcessSnapshot, ExecStatusKind};
 use crate::ext::hooks::HookEvent;
 use crate::ext::hooks_runner::{HookPayload, get_project_dir_string, run_observation_hooks};
@@ -273,6 +274,9 @@ async fn board_execution_inner(
 
     let (chat_id, thread, source, closed, restored_pending_tools, abort) = {
         let session = session_arc.lock().await;
+        if session.worker_restore_authority == WorkerRestoreAuthority::RetiredHistorical {
+            return Err(ExecutionUnavailable::StaleBinding(StaleReason::CardBindingMismatch));
+        }
         (
             session.chat_id.clone(),
             session.thread.clone(),
@@ -616,6 +620,9 @@ pub enum SessionOpenError {
     Busy,
     DraftStale,
     DraftModesUnreadable(String),
+    WorkerReplaced,
+    WorkerIdentityInvalid,
+    WorkerHistoryReadOnly,
     GoalRetained,
     GoalCustodyConflict,
     GoalCustodyUnavailable,
@@ -631,11 +638,16 @@ pub(crate) const SESSION_OPEN_DRAIN_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(10);
 
 impl SessionOpenError {
+    pub(super) fn is_worker_custody_error(&self) -> bool {
+        matches!(self, Self::WorkerReplaced | Self::WorkerIdentityInvalid | Self::WorkerHistoryReadOnly)
+    }
+
     pub fn status_code(&self) -> axum::http::StatusCode {
         match self {
             Self::Closed | Self::Busy | Self::GoalCustodyUnavailable => {
                 axum::http::StatusCode::SERVICE_UNAVAILABLE
             }
+            Self::WorkerReplaced | Self::WorkerIdentityInvalid | Self::WorkerHistoryReadOnly => axum::http::StatusCode::FORBIDDEN,
             Self::DraftStale
             | Self::DraftModesUnreadable(_)
             | Self::GoalRetained
@@ -659,6 +671,9 @@ impl std::fmt::Display for SessionOpenError {
         match self {
             Self::Closed => f.write_str("chat is closing or the engine is shutting down; retry"),
             Self::Busy => f.write_str("chat lifecycle change in progress; retry"),
+            Self::WorkerReplaced => f.write_str("this task worker was replaced by another attempt"),
+            Self::WorkerIdentityInvalid => f.write_str("this task worker has invalid saved identity"),
+            Self::WorkerHistoryReadOnly => f.write_str("retired task worker history is read-only"),
             Self::DraftStale => f.write_str("draft settings are no longer valid"),
             Self::DraftModesUnreadable(reason) => f.write_str(reason),
             Self::GoalRetained => f.write_str("this trajectory's goal was retained as project work; finish removing this copy and recover the goal from the project"),
@@ -752,6 +767,16 @@ pub async fn get_or_create_session_with_trajectory(
     .map(|opened| opened.session)
 }
 
+pub(super) async fn open_ordinary_send_session(
+    app: AppState,
+    sessions: &SessionsMap,
+    chat_id: &str,
+) -> Result<Arc<AMutex<ChatSession>>, SessionOpenError> {
+    Box::pin(get_or_create_session(app, sessions, chat_id, SessionOpen::Send))
+        .await
+        .map(|opened| opened.session)
+}
+
 pub(super) struct OpenedSession {
     pub(super) session: Arc<AMutex<ChatSession>>,
     pub(super) created: bool,
@@ -802,6 +827,12 @@ async fn get_or_create_session(
     let existing = sessions.committed_session(chat_id);
     if let Some(session) = existing {
         if !session_restoring(sessions, &session) && !session.lock().await.closed {
+            if matches!(request, SessionOpen::ClientOpen(_)) {
+                let live = session.lock().await;
+                if live.closed || !sessions.is_committed_owner(chat_id, &session) {
+                    return Err(SessionOpenError::Busy);
+                }
+            }
             return Ok(OpenedSession {
                 session,
                 created: false,
@@ -813,7 +844,6 @@ async fn get_or_create_session(
 
 pub(super) enum FreshChatError {
     NotReady,
-    ModesUnreadable(String),
     StorageUnavailable(String),
     Invalid(super::draft_settings::DraftError),
     Closing,
@@ -824,12 +854,32 @@ tokio::task_local! {
     pub(super) static BEFORE_FRESH_CHAT_COMMIT: fn(&crate::global_context::GlobalContext);
     pub(super) static DRAFT_OPEN_SCOPE_HOOK: Box<dyn Fn(bool) + Send>;
     pub(super) static DRAFT_INSERT_PROBE_LOCK_HELD: std::cell::Cell<Option<bool>>;
+    static WORKER_RESTORE_BEFORE_PUBLISH: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    static FRESH_RESTORE_BEFORE_PUBLISH: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    static WORKER_RESTORE_BACKING_LOCKED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
 pub(super) async fn create_fresh_ordinary_chat(
     app: &AppState,
     seed: Option<&super::versioned_settings::OrdinaryPatch>,
     title: Option<String>,
+) -> Result<(String, refact_chat_api::versioned_settings::SettingsRevision), FreshChatError> {
+    create_ordinary_chat(app, seed, title, None).await
+}
+
+pub(super) async fn create_worker_recovery_chat(
+    app: &AppState,
+    source_root: std::path::PathBuf,
+    history: Vec<ChatMessage>,
+) -> Result<(String, refact_chat_api::versioned_settings::SettingsRevision), FreshChatError> {
+    create_ordinary_chat(app, None, Some("Detached worker conversation".into()), Some((source_root, history))).await
+}
+
+async fn create_ordinary_chat(
+    app: &AppState,
+    seed: Option<&super::versioned_settings::OrdinaryPatch>,
+    title: Option<String>,
+    recovery_history: Option<(std::path::PathBuf, Vec<ChatMessage>)>,
 ) -> Result<
     (
         String,
@@ -837,23 +887,20 @@ pub(super) async fn create_fresh_ordinary_chat(
     ),
     FreshChatError,
 > {
-    use crate::http::routers::v1::client_state::refresh::FreshChatModes;
     use std::collections::hash_map::Entry;
 
-    use crate::http::routers::v1::client_state::refresh::{
-        activate_fresh_chat_modes, effective_fresh_chat_root,
-    };
+    use crate::http::routers::v1::client_state::refresh::effective_fresh_chat_root;
 
     if app.gcx.published_chat_caps.load().is_none() {
         crate::global_context::publish_startup_local_chat_caps(&app.gcx).await;
     }
-    let storage_ready = |modes: &FreshChatModes| -> Result<(), FreshChatError> {
+    let storage_ready = |root: &std::path::Path, has_workspace: bool| -> Result<(), FreshChatError> {
         let mut storage = std::path::PathBuf::new();
-        if modes.has_workspace {
+        if has_workspace {
             storage.push(".refact");
         }
         storage.push("trajectories");
-        let storage = super::trajectory_archive::checked_path(&modes.storage_root, &storage)
+        let storage = super::trajectory_archive::checked_path(root, &storage)
             .map_err(FreshChatError::StorageUnavailable)?;
         if std::fs::symlink_metadata(&storage).is_ok_and(|metadata| !metadata.is_dir()) {
             return Err(FreshChatError::StorageUnavailable(format!(
@@ -870,51 +917,47 @@ pub(super) async fn create_fresh_ordinary_chat(
             return Err(FreshChatError::Closing);
         }
         let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
-        let publication = crate::http::routers::v1::client_state::refresh::ScopePublications::capture(&app.gcx);
-        let Some(modes) = activate_fresh_chat_modes(&app.gcx, &folders).await else {
-            continue;
-        };
-        let modes = match modes {
-            Ok(modes) => modes,
-            Err(error) => {
-                #[cfg(test)]
-                crate::http::routers::v1::client_state::refresh::before_scope_commit("create-error").await;
-                let live = app.gcx.documents_state.workspace_folders.lock().unwrap();
-                if !publication.scope_is_current(
-                    &app.gcx, error.effective_project_root.as_deref(), &folders, &live,
-                ) || app.gcx.client_state_refresh
-                    .fresh_chat_modes_for_root(error.effective_project_root.as_ref())
-                    .is_some_and(|modes| modes.is_ok())
-                {
-                    continue;
+        let effective_root = effective_fresh_chat_root(&app.gcx, &folders);
+        let modes = app.gcx.client_state_refresh.committed_chat_modes(effective_root.as_ref());
+        let destination = match modes.as_ref() {
+            Some(modes) => (modes.storage_root.clone(), modes.has_workspace),
+            None => {
+                let root = effective_root.as_ref().unwrap_or(&app.gcx.config_dir);
+                let storage_root = dunce::canonicalize(root).map_err(|error| {
+                    FreshChatError::StorageUnavailable(format!("{}: {error}", root.display()))
+                });
+                match storage_root {
+                    Ok(storage_root) => (storage_root, effective_root.is_some()),
+                    Err(error) => {
+                        if *app.gcx.documents_state.workspace_folders.lock().unwrap() != folders
+                            || effective_fresh_chat_root(&app.gcx, &folders) != effective_root
+                        {
+                            continue;
+                        }
+                        return Err(error);
+                    }
                 }
-                return Err(FreshChatError::ModesUnreadable(error.detail));
             }
         };
-        let destination = (modes.storage_root.clone(), modes.has_workspace);
         if checked.as_ref().is_none_or(|(previous, _)| previous != &destination) {
-            checked = Some((destination.clone(), storage_ready(&modes)));
+            checked = Some((destination.clone(), storage_ready(&destination.0, destination.1)));
         }
         let publication = app.gcx.published_chat_caps.load_full().ok_or(FreshChatError::NotReady)?;
-        let defaults = publication
-            .project_defaults_for(modes.effective_project_root.as_deref())
-            .await;
+        let defaults = publication.project_defaults_for(effective_root.as_deref()).await;
         #[cfg(test)]
         let _ = BEFORE_FRESH_CHAT_COMMIT.try_with(|hook| hook(&app.gcx));
-        let effective_root = effective_fresh_chat_root(&app.gcx, &folders);
+        let probed_again = effective_fresh_chat_root(&app.gcx, &folders);
         let map = sessions.fresh_entries().await;
         let roots = app.gcx.documents_state.workspace_folders.lock().unwrap();
         if app.runtime.shutdown_flag.load(Ordering::Acquire) {
             return Err(FreshChatError::Closing);
         }
-        if *roots != folders || effective_root != modes.effective_project_root {
+        if *roots != folders || probed_again != effective_root {
             continue;
         }
-        let Some(modes) = app.gcx.client_state_refresh.fresh_chat_modes_for_root(effective_root.as_ref())
-        else {
-            continue;
-        };
-        let modes = modes.map_err(FreshChatError::ModesUnreadable)?;
+        let modes = app.gcx.client_state_refresh.commit_shipped_chat_modes(
+            effective_root, destination.0.clone(),
+        );
         if modes.storage_root != destination.0 || modes.has_workspace != destination.1 {
             continue;
         }
@@ -944,8 +987,21 @@ pub(super) async fn create_fresh_ordinary_chat(
     candidate.work_project_root = modes
         .has_workspace
         .then(|| dunce::simplified(&modes.storage_root).to_path_buf());
+    candidate.settings.get_mut().unwrap().fresh_modes = Some(modes.clone());
+    if !modes.has_workspace {
+        candidate.admission_scope = Some(crate::yaml_configs::mode_scope::ModeScope::Global);
+    }
     candidate.trajectory_events_tx = Some(app.chat.trajectory_events_tx.clone());
     candidate.task_monitor_changed = Some(app.gcx.task_monitor_changed.clone());
+    let detached = recovery_history.is_some();
+    if let Some((source_root, history)) = recovery_history {
+        if !modes.has_workspace || dunce::simplified(&modes.storage_root) != dunce::simplified(&source_root) {
+            return Err(FreshChatError::StorageUnavailable("Select the worker's original project before detaching its text".into()));
+        }
+        for message in history {
+            candidate.add_message(message);
+        }
+    }
     candidate.increment_version();
     let revision = candidate.settings_revision();
     let session = Arc::new(AMutex::new(candidate));
@@ -968,6 +1024,8 @@ pub(super) async fn create_fresh_ordinary_chat(
         if result.is_ok() {
             app.gcx.draft_settings.retire(&chat_id);
             slot.insert(session.clone());
+            unpublished.publish_scope_binding();
+            map.scope_owner(&chat_id, &session, unpublished.scope_binding.clone());
             sessions.publish_fresh_entry(&mut unpublished);
         }
         result
@@ -978,13 +1036,15 @@ pub(super) async fn create_fresh_ordinary_chat(
     drop(unpublished);
     drop(map);
 
-    let hook_app = app.clone();
-    let hook_id = chat_id.clone();
-    tokio::spawn(async move {
-        let project_dir = get_project_dir_string(hook_app.clone()).await;
-        let payload = HookPayload::new(&HookEvent::SessionStart, hook_id, project_dir);
-        run_observation_hooks(hook_app, HookEvent::SessionStart, payload).await;
-    });
+    if !detached {
+        let hook_app = app.clone();
+        let hook_id = chat_id.clone();
+        tokio::spawn(async move {
+            let project_dir = get_project_dir_string(hook_app.clone()).await;
+            let payload = HookPayload::new(&HookEvent::SessionStart, hook_id, project_dir);
+            run_observation_hooks(hook_app, HookEvent::SessionStart, payload).await;
+        });
+    }
     let app = app.clone();
     let setup_id = chat_id.clone();
     tokio::spawn(async move {
@@ -995,8 +1055,11 @@ pub(super) async fn create_fresh_ordinary_chat(
             .delivery_destinations
             .send(setup_id.clone());
         schedule_idle_session(&app, setup_id, &session).await;
-        let status =
-            super::generation::compute_code_mode_status(&app, &thread, Vec::new(), None).await;
+        let status = crate::yaml_configs::customization_registry::with_committed_modes(
+            &app.gcx,
+            Some(modes),
+            super::generation::compute_code_mode_status(&app, &thread, Vec::new(), None),
+        ).await;
         let mut owner = session.lock().await;
         if !owner.closed && owner.messages.is_empty() && owner.settings_revision() == revision {
             owner.set_code_mode_status(status);
@@ -1043,6 +1106,7 @@ pub(crate) async fn create_fresh_worker_session(
 
 enum SessionOpen<'a> {
     Ordinary,
+    Send,
     Draft(super::draft_settings::DraftAdmission),
     ClientOpen(Option<super::versioned_settings::OrdinaryPatch>),
     Pinned(&'a super::trajectories::TrajectoryDiskPin),
@@ -1304,6 +1368,60 @@ impl Drop for RestoringMark {
     }
 }
 
+fn restorable_worker(meta: Option<TaskMeta>, link_type: Option<&str>) -> Option<TaskMeta> {
+    // Native subagents inherit task metadata; they are not the board worker.
+    meta.filter(|meta| {
+        matches!(meta.role.as_str(), "agent" | "agents")
+            && !matches!(link_type, Some("subagent" | "delegate"))
+            && !super::trajectories::is_internal_trace_link_type(link_type)
+    })
+}
+
+pub(super) async fn lock_live_worker_open(
+    app: &AppState,
+    session: &mut ChatSession,
+) -> Result<Option<crate::tasks::board_lock::BoardLockGuard>, SessionOpenError> {
+    if session.worker_restore_authority == WorkerRestoreAuthority::RetiredHistorical {
+        return Err(SessionOpenError::WorkerHistoryReadOnly);
+    }
+    let worker = restorable_worker(session.thread.task_meta.clone(), session.thread.link_type.as_deref());
+    match worker {
+        Some(worker) => {
+            let binding = session.persistence_binding.as_ref();
+            let path = binding.map(|(path, _)| path.as_path());
+            let unsaved = binding.is_some_and(|(_, pin)| pin.is_none());
+            let (guard, authority) = lock_worker_restore(app, &session.chat_id, &worker, path, unsaved).await?;
+            if authority == WorkerRestoreAuthority::RetiredHistorical {
+                // Restart owns shutdown of the old execution; don't close or
+                // abort its session during a non-mutating custody lookup.
+                return Err(SessionOpenError::WorkerHistoryReadOnly);
+            }
+            Ok(Some(guard))
+        }
+        None => Ok(None),
+    }
+}
+
+async fn lock_worker_restore(
+    app: &AppState,
+    chat_id: &str,
+    meta: &TaskMeta,
+    path: Option<&std::path::Path>,
+    allow_unsaved: bool,
+) -> Result<(crate::tasks::board_lock::BoardLockGuard, WorkerRestoreAuthority), SessionOpenError> {
+    use crate::tasks::custody::WorkerBindingError;
+    crate::tasks::custody::lock_restored_worker_binding(app.gcx.clone(), meta, chat_id, path, allow_unsaved)
+        .await
+        .map_err(|error| match error {
+            WorkerBindingError::Replaced => SessionOpenError::WorkerReplaced,
+            WorkerBindingError::InvalidIdentity => SessionOpenError::WorkerIdentityInvalid,
+            WorkerBindingError::Unavailable(reason) => {
+                warn!(%chat_id, %reason, "worker backing did not pass the custody check");
+                SessionOpenError::WorkerIdentityInvalid
+            }
+        })
+}
+
 async fn get_or_create_session_under_transition(
     app: AppState,
     sessions: &SessionsMap,
@@ -1316,8 +1434,9 @@ async fn get_or_create_session_under_transition(
     }
     let gcx = app.gcx.clone();
     let client_open = matches!(request, SessionOpen::ClientOpen(_));
+    let send_open = matches!(request, SessionOpen::Send);
     let (expected, fresh_params, seed, draft, worker) = match request {
-        SessionOpen::Ordinary => (None, None, None, None, None),
+        SessionOpen::Ordinary | SessionOpen::Send => (None, None, None, None, None),
         SessionOpen::ClientOpen(seed) => (None, None, seed, None, None),
         SessionOpen::Pinned(pin) => (Some(pin), None, None, None, None),
         SessionOpen::FreshWithParams(params) => (None, Some(params), None, None, None),
@@ -1331,13 +1450,18 @@ async fn get_or_create_session_under_transition(
         sessions_read.get(chat_id).cloned()
     };
 
+    let mut stopped_worker = None;
     if let Some(session_arc) = maybe_existing {
         if fresh_only {
             return Err(fresh_session_id_taken(chat_id));
         }
-        let is_closed = {
+        let (is_closed, worker, binding) = {
             let session = session_arc.lock().await;
-            session.closed
+            (
+                session.closed,
+                restorable_worker(session.thread.task_meta.clone(), session.thread.link_type.as_deref()),
+                session.persistence_binding.clone(),
+            )
         };
         if !is_closed {
             return Ok(OpenedSession {
@@ -1345,11 +1469,20 @@ async fn get_or_create_session_under_transition(
                 created: false,
             });
         }
-        let mut sessions_write = sessions.write().await;
-        if let Some(current) = sessions_write.get(chat_id) {
-            if Arc::ptr_eq(current, &session_arc) {
-                sessions_write.remove(chat_id);
+        if let Some(worker) = worker {
+            let unsaved = binding.as_ref().is_some_and(|(_, pin)| pin.is_none());
+            let path = binding.map(|(path, _)| path);
+            // Keep the stopped owner in place until the replacement candidate
+            // can be published. A restart may claim the board while it loads.
+            let (_fence, authority) = lock_worker_restore(&app, chat_id, &worker, path.as_deref(), unsaved).await?;
+            if authority == WorkerRestoreAuthority::RetiredHistorical {
+                // Restart validates that this stopped Arc stays identical until
+                // successor admission. Read it without publishing another owner.
+                return Ok(OpenedSession { session: session_arc, created: false });
             }
+            stopped_worker = Some((session_arc, worker, path));
+        } else {
+            sessions.write().await.remove_if_owner(chat_id, &session_arc);
         }
     }
 
@@ -1366,25 +1499,75 @@ async fn get_or_create_session_under_transition(
             return Err(changed());
         }
     }
-    let loaded = Box::pin(super::trajectories::load_trajectory_for_chat(
-        gcx.clone(),
-        chat_id,
-    ))
-    .await;
-    if (fresh_only || draft.is_some())
-        && (loaded.is_some()
-            || Box::pin(super::trajectories::find_trajectory_or_buddy_path(
-                gcx.clone(),
-                chat_id,
-            ))
-            .await
-            .is_some())
-    {
+    let saved = Box::pin(super::trajectories::find_session_restore_candidate(gcx.clone(), chat_id))
+        .await
+        .map_err(|_| SessionOpenError::WorkerIdentityInvalid)?;
+    if (fresh_only || draft.is_some()) && saved.is_some() {
         return Err(if draft.is_some() {
             SessionOpenError::DraftStale
         } else {
             fresh_session_id_taken(chat_id)
         });
+    }
+    let worker_identity = if let Some(saved) = &saved {
+        let meta = saved.task_meta();
+        let worker = restorable_worker(meta.clone(), saved.link_type());
+        if saved.is_worker_backing(gcx.clone()).await {
+            let Some(meta) = meta.as_ref().filter(|meta| {
+                matches!(meta.role.as_str(), "agent" | "agents")
+                    && !meta.task_id.is_empty()
+                    && meta.agent_id.as_deref().is_some_and(|id| !id.is_empty())
+                    && meta.card_id.as_deref().is_some_and(|id| !id.is_empty())
+            }) else {
+                return Err(SessionOpenError::WorkerIdentityInvalid);
+            };
+            match saved.link_type() {
+                None | Some("task_agent") => {}
+                Some(kind @ ("subagent" | "delegate")) => {
+                    let native = match app.agents.find_agent_id_by_child_chat_id(chat_id).await {
+                        Some(id) => app.agents.get_any(&id).await.ok(),
+                        None => None,
+                    };
+                    if !native.is_some_and(|record| {
+                        record.kind.as_str() == kind
+                            && record.child_chat_id.as_deref() == Some(chat_id)
+                            && saved.parent_id() == Some(record.parent_chat_id.as_str())
+                            && saved.path().parent().and_then(|dir| dir.file_name()).and_then(|id| id.to_str()) == meta.agent_id.as_deref()
+                    }) {
+                        return Err(SessionOpenError::WorkerIdentityInvalid);
+                    }
+                }
+                _ => return Err(SessionOpenError::WorkerIdentityInvalid),
+            }
+        }
+        if let Some((_, previous, _)) = &stopped_worker {
+            if !worker.as_ref().is_some_and(|meta| {
+                meta.task_id == previous.task_id && meta.card_id == previous.card_id && meta.agent_id == previous.agent_id
+            }) {
+                return Err(SessionOpenError::failed(chat_id, "the saved worker identity changed"));
+            }
+        }
+        if let Some(worker) = worker {
+            let path = saved.path().to_owned();
+            if stopped_worker.as_ref().and_then(|(_, _, path)| path.as_ref()).is_some_and(|previous| previous != &path) {
+                return Err(SessionOpenError::failed(chat_id, "the saved worker path changed"));
+            }
+            drop(lock_worker_restore(&app, chat_id, &worker, Some(&path), false).await?);
+            Some((worker, path))
+        } else {
+            None
+        }
+    } else if stopped_worker.is_some() {
+        return Err(SessionOpenError::failed(chat_id, "the stopped worker has no saved trajectory"));
+    } else {
+        None
+    };
+    let loaded = match saved {
+        Some(saved) => Box::pin(super::trajectories::load_trajectory_candidate(gcx.clone(), chat_id, saved)).await,
+        None => None,
+    };
+    if worker_identity.is_some() && loaded.is_none() {
+        return Err(SessionOpenError::failed(chat_id, "the saved worker could not be loaded"));
     }
     if let Some(pin) = expected {
         let from_pin = loaded
@@ -1406,17 +1589,52 @@ async fn get_or_create_session_under_transition(
             chat_id,
             loaded.messages.len()
         );
-        super::trajectories::apply_mode_defaults_to_thread(
+        let work_project_root =
+            crate::coordination::scope::restored_source_root(&app, &loaded.source_path).await;
+        let modes = (send_open && loaded.thread.worktree.is_none()
+            && super::draft_settings::ordinary_thread(&loaded.thread)).then(|| {
+            let root = work_project_root.as_ref();
+            let refresh = &gcx.client_state_refresh;
+            refresh.committed_chat_modes(root).unwrap_or_else(|| {
+                refresh.shipped_snapshot(root.cloned(), root.unwrap_or(&gcx.config_dir).clone())
+            })
+        });
+        // A chat bound to no project root or worktree keeps the scope it was admitted in: its
+        // storage's project, else the scope it recorded. A chat without provenance, also one in
+        // global storage that recorded none, is admitted as base did, in the current new-chat
+        // scope, once: that scope is saved with it.
+        let mut admission_derived = false;
+        let admission_scope = (work_project_root.is_none() && loaded.thread.worktree.is_none())
+            .then(|| {
+                use crate::yaml_configs::mode_scope::ModeScope;
+                ModeScope::for_restored(&gcx, &loaded.source_path, loaded.admission_scope.as_ref())
+                    .unwrap_or_else(|| {
+                        admission_derived = true;
+                        ModeScope::for_new_chat(&gcx)
+                    })
+            });
+        let binding = crate::yaml_configs::mode_scope::ScopeBinding {
+            worktree: loaded.thread.worktree.clone(),
+            project_root: work_project_root.clone(),
+            admitted: admission_scope.clone(),
+        };
+        // Defaults come from the scope that will govern the restored chat's turns.
+        let scope = binding.resolve(&gcx);
+        let empty_prompt_governance = loaded.empty_prompt_governance.take();
+        crate::yaml_configs::customization_registry::with_committed_modes(
+            &gcx,
+            modes,
+            super::trajectories::apply_mode_defaults_in_scope(
             gcx.clone(),
+            &scope,
             &mut loaded.thread,
             loaded.auto_approve_editing_tools_present,
             loaded.auto_approve_dangerous_commands_present,
-        )
-        .await;
+            ),
+        ).await;
         let transition_identity_repaired = loaded.transition_identity_repaired;
         let transition_repair_patch = transition_identity_repaired.then(|| loaded.repair_patch());
-        let work_project_root =
-            crate::coordination::scope::restored_source_root(&app, &loaded.source_path).await;
+        // Goal custody checks use the restored root computed above for the chat's scope.
         if let Some(root) = &work_project_root {
             let custody = super::goal_retention::retained_legacy_custody(root, chat_id, &loaded)
                 .await
@@ -1493,6 +1711,13 @@ async fn get_or_create_session_under_transition(
             );
         }
         session.project_goal_custody = project_goal_custody;
+        session.admission_scope = admission_scope;
+        session.empty_prompt_governance = empty_prompt_governance;
+        session.publish_scope_binding();
+        if admission_derived {
+            // Pinned once: saved with the chat so a later workspace never re-derives it.
+            session.increment_version();
+        }
         session.restored_planner_path = restored_planner_path;
         session.restore_pending_deliveries(Vec::new());
         session.merge_dropped_deliveries(loaded.dropped_deliveries);
@@ -1561,6 +1786,10 @@ async fn get_or_create_session_under_transition(
                 crate::coordination::roots::resolve_source_workspace_root(gcx.clone(), None)
                     .await
                     .ok();
+            if s.work_project_root.is_none() {
+                s.admission_scope =
+                    Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx));
+            }
         }
         s.increment_version();
         s.trajectory_dirty = false;
@@ -1573,15 +1802,23 @@ async fn get_or_create_session_under_transition(
         .await;
     session.upsert_background_agents(background_agents.iter().map(BackgroundAgentSummary::from));
 
+    let send_modes = if send_open { session.select_send_modes(&gcx) } else { None };
     if is_new {
         session.thread.auto_enrichment_enabled = Some(true);
         session.thread.code_mode_enabled = Some(true);
-        if let Some(mode_config) = crate::yaml_configs::customization_registry::get_mode_config(
-            gcx.clone(),
+        let scope = crate::yaml_configs::mode_scope::ModeScope::for_chat(
+            &gcx,
+            session.work_project_root.as_deref(),
+            session.thread.worktree.as_ref(),
+            session.thread.admission_scope.as_ref().map(crate::yaml_configs::mode_scope::ModeScope::from_admission).as_ref(),
+        );
+        if let Some(mode_config) = crate::yaml_configs::customization_registry::with_committed_modes(
+            &gcx, send_modes.clone(), crate::yaml_configs::mode_scope::committed_mode_config(
+            &gcx,
+            &scope,
             &session.thread.mode,
             None,
-        )
-        .await
+        )).await
         {
             let defaults = &mode_config.thread_defaults;
             if let Some(v) = defaults.include_project_info {
@@ -1694,6 +1931,14 @@ async fn get_or_create_session_under_transition(
         // Ordinary fields come only from the confirmed preview. Permissions still
         // come from trusted mode configuration, never from a client patch.
         session.work_project_root = modes.effective_project_root.clone();
+        if session.work_project_root.is_none() {
+            // Admitted in the scope of the fresh-chat modes it was confirmed with.
+            session.admission_scope = Some(if modes.has_workspace {
+                crate::yaml_configs::mode_scope::ModeScope::Project(modes.storage_root.clone())
+            } else {
+                crate::yaml_configs::mode_scope::ModeScope::Global
+            });
+        }
         session.thread = draft.receipt.thread.clone();
         session.thread.auto_approve_editing_tools = config
             .thread_defaults
@@ -1706,6 +1951,13 @@ async fn get_or_create_session_under_transition(
         session.settings.get_mut().unwrap().draft_admission = Some(draft);
         session.settings_revision();
     }
+    let loaded_backing = if is_new { None } else { session.persistence_binding.clone() };
+    let writer = if loaded_backing.is_some() {
+        super::trajectories::prepare_live_writer(&app, &session.thread, session.persistence_binding.clone())
+            .await.map_err(|error| SessionOpenError::failed(chat_id, error))?
+    } else {
+        None
+    };
     let candidate = Arc::new(AMutex::new(session));
     // Apply to the unpublished candidate under the lifecycle transition. Concurrent opens
     // and commands cannot observe it until the seed and its revision are both installed.
@@ -1713,9 +1965,15 @@ async fn get_or_create_session_under_transition(
         Box::pin(super::handlers::apply_open_seed(&app, &candidate, seed)).await?;
     }
     let thread = candidate.lock().await.thread.clone();
-    let code_mode =
-        super::generation::compute_code_mode_status(&app, &thread, Vec::new(), None).await;
-    candidate.lock().await.runtime.code_mode = code_mode;
+    let code_mode = crate::yaml_configs::customization_registry::with_committed_modes(
+        &gcx, send_modes, super::generation::compute_code_mode_status(&app, &thread, Vec::new(), None),
+    ).await;
+    let candidate_scope = {
+        let mut candidate = candidate.lock().await;
+        candidate.runtime.code_mode = code_mode;
+        candidate.publish_scope_binding();
+        candidate.scope_binding.clone()
+    };
     let draft_settings = &gcx.draft_settings;
     let workspace_folders = &gcx.documents_state.workspace_folders;
     let draft_scope = draft_receipt.as_ref().map(|_| {
@@ -1735,8 +1993,48 @@ async fn get_or_create_session_under_transition(
         crate::http::routers::v1::client_state::refresh::before_scope_commit("insert").await;
     }
     let insert_gcx = &gcx;
-    let insert = async move {
-        let mut sessions_write = sessions.write().await;
+    let has_worker_identity = worker_identity.is_some();
+    let restored_from_disk = loaded_backing.is_some();
+    let staged_candidate = &candidate;
+    let staged_app = &app;
+    let stopped_worker_for_history = stopped_worker.as_ref().map(|(session, _, _)| session.clone());
+    let insert = |authority: WorkerRestoreAuthority| async move {
+        let mut sessions_write = if has_worker_identity {
+            sessions.try_write().map_err(|_| SessionOpenError::Busy)?
+        } else {
+            sessions.write().await
+        };
+        // Published with the candidate when it becomes the owner; ignored otherwise.
+        sessions_write.scope_owner(chat_id, staged_candidate, candidate_scope);
+        if let Some((previous, _, _)) = stopped_worker.as_ref() {
+            if !sessions_write.get(chat_id).is_some_and(|current| Arc::ptr_eq(current, previous)) {
+                return Err(SessionOpenError::Busy);
+            }
+        }
+        if restored_from_disk {
+            if stopped_worker.is_none() && sessions_write.contains_key(chat_id) {
+                return Err(SessionOpenError::Busy);
+            }
+            let commit = || {
+                let mut unpublished = staged_candidate.try_lock().expect("restore candidate is still private");
+                unpublished.worker_restore_authority = authority;
+                if authority == WorkerRestoreAuthority::RetiredHistorical {
+                    super::trajectories::retire_worker_writer(&mut unpublished);
+                    if let Some(writer) = writer {
+                        writer.revoke_previous(staged_app);
+                    }
+                } else if let Some(writer) = writer {
+                    writer.bind(staged_app, &mut unpublished, Arc::downgrade(staged_candidate))
+                        .map_err(|error| SessionOpenError::failed(chat_id, error))?;
+                }
+                drop(unpublished);
+                let restoring = RestoringMark::new(sessions, staged_candidate);
+                draft_settings.retire(chat_id);
+                sessions_write.insert(chat_id.to_owned(), staged_candidate.clone());
+                Ok((staged_candidate.clone(), true, Some(restoring)))
+            };
+            return commit();
+        }
         Ok(match sessions_write.entry(chat_id.to_string()) {
             std::collections::hash_map::Entry::Vacant(e) => {
                 let roots = draft_receipt.as_ref().map(|_| workspace_folders.lock().unwrap());
@@ -1753,7 +2051,7 @@ async fn get_or_create_session_under_transition(
                         return Err(SessionOpenError::DraftStale);
                     }
                 }
-                let arc = candidate;
+                let arc = staged_candidate.clone();
                 let restoring = RestoringMark::new(sessions, &arc);
                 draft_settings.retire(chat_id);
                 e.insert(arc.clone());
@@ -1765,21 +2063,59 @@ async fn get_or_create_session_under_transition(
             std::collections::hash_map::Entry::Occupied(e) => (e.get().clone(), false, None),
         })
     };
-    let (session_arc, inserted, restoring) = if let Some(pin) = expected {
-        super::trajectory_archive::with_trajectory_mutation_lock(async {
-            if pin.path().is_none() || pin.refreshed().await != *pin {
-                return Err(changed());
+    #[cfg(test)]
+    if restored_from_disk {
+        if let Ok((entered, resume)) = WORKER_RESTORE_BEFORE_PUBLISH.try_with(Clone::clone) {
+            entered.notify_one();
+            resume.notified().await;
+        }
+    }
+    let (session_arc, inserted, restoring) = if let Some((path, pin)) = loaded_backing.as_ref() {
+        // All materialized sessions publish only the bytes we staged under the
+        // backing lock shared with cooperating writers. A worker also needs
+        // the board fence, acquired after file I/O is complete. Board-held
+        // saves try the backing nonblocking rather than waiting on restore.
+        let _backing = match super::trajectories::lock_restore_backing_for_publication(path, *pin, expected).await {
+            Ok(Some(guard)) => guard,
+            Ok(None) => return Err(changed()),
+            Err(error) => return Err(SessionOpenError::failed(chat_id, error)),
+        };
+        #[cfg(test)]
+        if has_worker_identity {
+            if let Ok((entered, resume)) = WORKER_RESTORE_BACKING_LOCKED.try_with(Clone::clone) {
+                entered.notify_one();
+                resume.notified().await;
             }
-            insert.await
-        })
-        .await?
-    } else if fresh_for_client || draft_open || worker_open {
+        }
+        let (_guard, authority) = match worker_identity.as_ref() {
+            Some((meta, path)) => {
+                let (guard, authority) = lock_worker_restore(&app, chat_id, meta, Some(path), false).await?;
+                (Some(guard), authority)
+            }
+            None => (None, WorkerRestoreAuthority::Current),
+        };
+        if authority == WorkerRestoreAuthority::RetiredHistorical {
+            if let Some(previous) = stopped_worker_for_history {
+                if !sessions.is_committed_owner(chat_id, &previous) {
+                    return Err(SessionOpenError::Busy);
+                }
+                return Ok(OpenedSession { session: previous, created: false });
+            }
+        }
+        insert(authority).await?
+    } else if expected.is_some() {
+        return Err(changed());
+    } else {
+        #[cfg(test)]
+        if let Ok((entered, resume)) = FRESH_RESTORE_BEFORE_PUBLISH.try_with(Clone::clone) {
+            entered.notify_one();
+            resume.notified().await;
+        }
         super::trajectory_archive::with_trajectory_mutation_lock(async {
             // Staging can await model discovery. Do not publish a seeded candidate if a
             // trajectory was committed while it was still private; a retry can restore it.
-            if super::trajectories::find_trajectory_or_buddy_path(gcx.clone(), chat_id)
-                .await
-                .is_some()
+            if super::trajectories::find_session_restore_candidate(gcx.clone(), chat_id)
+                .await.map_err(|_| SessionOpenError::WorkerIdentityInvalid)?.is_some()
             {
                 return Err(if draft_open {
                     SessionOpenError::DraftStale
@@ -1789,22 +2125,35 @@ async fn get_or_create_session_under_transition(
                     SessionOpenError::Busy
                 });
             }
-            insert.await
+            if !worker_open
+                && (app.agents.find_agent_id_by_child_chat_id(chat_id).await.is_some()
+                    || crate::tasks::storage::worker_chat_reserved(gcx.clone(), chat_id)
+                        .await.map_err(|error| SessionOpenError::failed(chat_id, error))?)
+            {
+                return Err(SessionOpenError::WorkerIdentityInvalid);
+            }
+            insert(WorkerRestoreAuthority::Current).await
         })
         .await?
-    } else {
-        insert.await?
     };
 
+    if inserted && session_arc.lock().await.worker_restore_authority == WorkerRestoreAuthority::RetiredHistorical {
+        drop(restoring);
+        drop(transition);
+        schedule_idle_session(&app, chat_id.to_owned(), &session_arc).await;
+        return Ok(OpenedSession { session: session_arc, created: false });
+    }
     if inserted {
         session_arc.lock().await.signal_task_monitor();
-        let app = app.clone();
-        let target = session_arc.clone();
-        tokio::spawn(async move {
-            if let Err(error) = super::trajectories::bind_live_writer(&app, &target).await {
-                warn!(%error, "Could not bind the live trajectory writer");
-            }
-        });
+        if !restored_from_disk {
+            let app = app.clone();
+            let target = session_arc.clone();
+            tokio::spawn(async move {
+                if let Err(error) = super::trajectories::bind_live_writer(&app, &target).await {
+                    warn!(%error, "Could not bind the live trajectory writer");
+                }
+            });
+        }
     }
     if inserted && is_new {
         let app_hook = AppState::from_gcx(gcx.clone()).await;
@@ -2685,6 +3034,690 @@ mod tests {
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace.to_path_buf()];
         let app = crate::app_state::AppState::from_gcx(gcx).await;
         (app, config_dir)
+    }
+
+    #[tokio::test]
+    async fn worker_restore_rejects_cold_invalid_worker_backings() {
+        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let app = AppState::from_gcx(gcx).await;
+        let dir = root.join(".refact/tasks/task-1/trajectories/agents/old-agent");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let cases: &[(&str, &[u8])] = &[
+            ("missing-meta", br#"{"id":"missing-meta","messages":[],"mode":"task_agent"}"#),
+            ("malformed-meta", br#"{"id":"malformed-meta","messages":[],"task_meta":{"task_id":4}}"#),
+            ("wrong-role", br#"{"id":"wrong-role","messages":[],"task_meta":{"task_id":"task-1","role":"planner"}}"#),
+            ("missing-card", br#"{"id":"missing-card","messages":[],"link_type":"task_agent","task_meta":{"task_id":"task-1","role":"agents","agent_id":"old-agent"}}"#),
+            ("wrong-card", br#"{"id":"wrong-card","messages":[],"link_type":"task_agent","task_meta":{"task_id":"task-1","role":"agents","card_id":"FOREIGN","agent_id":"old-agent"}}"#),
+            ("forged-subagent", br#"{"id":"forged-subagent","messages":[],"link_type":"subagent","task_meta":{"task_id":"task-1","role":"agents","card_id":"T-1","agent_id":"old-agent"}}"#),
+            ("forged-delegate", br#"{"id":"forged-delegate","messages":[],"link_type":"delegate","task_meta":{"task_id":"task-1","role":"agents","card_id":"T-1","agent_id":"old-agent"}}"#),
+            ("truncated-json", br#"{"id":"truncated-json","messages":["#),
+            ("malformed-messages", br#"{"id":"malformed-messages","messages":{},"task_meta":{"task_id":"task-1","role":"agents","card_id":"T-1","agent_id":"old-agent"}}"#),
+        ];
+        for &(id, bytes) in cases {
+            let path = dir.join(format!("{id}.json"));
+            tokio::fs::write(&path, bytes).await.unwrap();
+            let response = crate::chat::handle_v1_chat_command_http(
+                axum::extract::State(app.clone()), axum::extract::Path(id.into()),
+                axum::http::HeaderMap::new(),
+                axum::body::Bytes::from_static(br#"{"type":"open_chat","client_request_id":"open-invalid"}"#),
+            ).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"], "worker_custody_transfer");
+            assert!(app.chat.sessions.committed_session(id).is_none());
+            assert!(!app.chat.sessions.3.has_chat_binding(id));
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_restore_refuses_unsafe_leaf_without_following_it() {
+        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let app = AppState::from_gcx(gcx).await;
+        let dir = root.join(".refact/tasks/task-1/trajectories/agents/old-agent");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let target = root.join("unrelated.json");
+        tokio::fs::write(&target, b"unrelated").await.unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("symlink-leaf.json")).unwrap();
+        tokio::fs::create_dir(dir.join("directory-leaf.json")).await.unwrap();
+        for id in ["symlink-leaf", "directory-leaf"] {
+            assert!(matches!(open_chat_session(app.clone(), id, None).await, Err(SessionOpenError::WorkerIdentityInvalid)));
+            assert!(app.chat.sessions.committed_session(id).is_none());
+            assert!(!app.chat.sessions.3.has_chat_binding(id));
+        }
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), b"unrelated");
+        assert!(dir.join("directory-leaf.json").is_dir());
+        assert!(tokio::fs::symlink_metadata(dir.join("symlink-leaf.json")).await.unwrap().is_symlink());
+    }
+
+    #[tokio::test]
+    async fn worker_restore_rejects_same_chat_with_forged_team_agent() {
+        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let id = "team-member-worker";
+        crate::tasks::storage::update_board_atomic(gcx, "task-1", |board| {
+            let card = board.get_card_mut("T-1").unwrap();
+            card.column = "doing".into();
+            card.team_members.push(crate::tasks::types::TeamMember {
+                role: "implementer".into(), agent_chat_id: Some(id.into()), agent_id: Some("trusted-agent".into()),
+                ..Default::default()
+            });
+            Ok(())
+        }).await.unwrap();
+        let write = |agent: &'static str| {
+            let root = root.clone();
+            async move {
+                let dir = root.join(".refact/tasks/task-1/trajectories/agents").join(agent);
+                tokio::fs::create_dir_all(&dir).await.unwrap();
+                let path = dir.join(format!("{id}.json"));
+                let value = serde_json::json!({"id":id,"messages":[],"link_type":"task_agent","task_meta":{
+                    "task_id":"task-1","role":"agents","agent_id":agent,"card_id":"T-1","planner_chat_id":"planner"
+                }});
+                tokio::fs::write(&path, serde_json::to_vec(&value).unwrap()).await.unwrap();
+                path
+            }
+        };
+        let trusted = write("trusted-agent").await;
+        let forged = write("untrusted-agent").await;
+        let forged_meta = TaskMeta { task_id: "task-1".into(), role: "agents".into(), card_id: Some("T-1".into()), agent_id: Some("untrusted-agent".into()), planner_chat_id: Some("planner".into()) };
+        assert!(matches!(lock_worker_restore(&app, id, &forged_meta, Some(&forged), false).await, Err(SessionOpenError::WorkerIdentityInvalid)));
+        assert!(app.chat.sessions.committed_session(id).is_none());
+        tokio::fs::remove_file(&forged).await.unwrap();
+        let opened = open_chat_session(app.clone(), id, None).await.unwrap().session;
+        let live = opened.lock().await;
+        assert_eq!(live.persistence_binding.as_ref().unwrap().0, trusted);
+        assert!(live.persistence_source.is_some());
+    }
+
+    #[tokio::test]
+    async fn worker_restore_missing_reserved_backing_never_creates_ordinary_chat() {
+        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let current = "agent-T-1-missing";
+        let retired = "agent-T-1-retired-missing";
+        for chat in [retired, current] {
+            crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
+                let card = board.get_card_mut("T-1").unwrap();
+                card.agent_chat_id = Some(chat.into());
+                card.assignee = Some(chat.into());
+                Ok(())
+            }).await.unwrap();
+        }
+        let board_path = root.join(".refact/tasks/task-1/board.yaml");
+        let board_before = tokio::fs::read(&board_path).await.unwrap();
+        for id in [current, retired] {
+            for payload in [
+                br#"{"type":"open_chat","client_request_id":"missing-open"}"#.as_slice(),
+                br#"{"type":"user_message","client_request_id":"missing-send","content":"do not run"}"#.as_slice(),
+            ] {
+                let response = crate::chat::handle_v1_chat_command_http(
+                    axum::extract::State(app.clone()), axum::extract::Path(id.into()),
+                    axum::http::HeaderMap::new(), axum::body::Bytes::from_static(payload),
+                ).await.unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+                let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"], "worker_custody_transfer");
+                assert!(app.chat.sessions.committed_session(id).is_none());
+                assert!(!app.chat.sessions.3.has_chat_binding(id));
+            }
+        }
+        assert_eq!(tokio::fs::read(&board_path).await.unwrap(), board_before);
+        assert_eq!(super::super::trajectories::find_trajectory_or_buddy_path(gcx, current).await, None);
+        assert!(open_chat_session(app, "genuinely-new-chat", None).await.unwrap().created);
+    }
+
+    #[tokio::test]
+    async fn worker_restore_fresh_lookup_refuses_late_corrupt_worker_backing() {
+        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let app = AppState::from_gcx(gcx).await;
+        let id = "late-corrupt-worker";
+        let dir = root.join(".refact/tasks/task-1/trajectories/agents/old");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join(format!("{id}.json"));
+        let bytes = b"{broken json";
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let open = FRESH_RESTORE_BEFORE_PUBLISH.scope((entered.clone(), resume.clone()), open_chat_session(app.clone(), id, None));
+        let create = async {
+            entered.notified().await;
+            tokio::fs::write(&path, bytes).await.unwrap();
+            resume.notify_one();
+        };
+        let (opened, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(open, create) }).await.unwrap();
+        assert!(matches!(opened, Err(SessionOpenError::WorkerIdentityInvalid)));
+        assert!(app.chat.sessions.committed_session(id).is_none());
+        assert!(!app.chat.sessions.3.has_chat_binding(id));
+        assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn worker_restore_ordinary_backing_change_refuses_stale_publication() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (app, _config) = test_app_with_workspace(workspace.path()).await;
+        let id = "ordinary-restore-race";
+        let mut session = ChatSession::new(id.into());
+        session.add_message(ChatMessage::new("user".into(), "before".into()));
+        let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
+        super::super::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot).await.unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let open = WORKER_RESTORE_BEFORE_PUBLISH.scope((entered.clone(), resume.clone()), open_chat_session(app.clone(), id, None));
+        let save = async {
+            entered.notified().await;
+            session.add_message(ChatMessage::new("user".into(), "after".into()));
+            let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
+            super::super::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot).await.unwrap();
+            resume.notify_one();
+        };
+        let (opened, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(open, save) }).await.unwrap();
+        assert!(matches!(opened, Err(SessionOpenError::Failed(_))));
+        assert!(app.chat.sessions.committed_session(id).is_none());
+        assert!(!app.chat.sessions.3.has_chat_binding(id));
+        let opened = open_chat_session(app.clone(), id, None).await.unwrap().session;
+        assert_eq!(opened.lock().await.messages[1].content.content_text_only(), "after");
+    }
+
+    #[tokio::test]
+    async fn worker_restore_refuses_staged_bytes_after_persisted_custody_rebind() {
+        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let id = "worker-rebind-race";
+        crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
+            board.transfer_owner("before", 1);
+            board.transfer_owner("after", 2);
+            let card = board.get_card_mut("T-1").unwrap();
+            card.column = "doing".into();
+            card.agent_chat_id = Some(id.into());
+            card.assignee = Some("worker-agent".into());
+            Ok(())
+        }).await.unwrap();
+        let dir = root.join(".refact/tasks/task-1/trajectories/agents/worker-agent");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join(format!("{id}.json"));
+        let value = serde_json::json!({"id":id,"messages":[],"link_type":"task_agent","parent_id":"before","task_meta":{
+            "task_id":"task-1","role":"agents","agent_id":"worker-agent","card_id":"T-1","planner_chat_id":"before"
+        }});
+        tokio::fs::write(&path, serde_json::to_vec(&value).unwrap()).await.unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let opened = WORKER_RESTORE_BEFORE_PUBLISH.scope((entered.clone(), resume.clone()), open_chat_session(app.clone(), id, None));
+        let rebind = async {
+            entered.notified().await;
+            assert!(super::super::trajectories::rebind_persisted_task_agent(gcx.clone(), "task-1", id).await.unwrap());
+            resume.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(opened, rebind) }).await.unwrap();
+        assert!(matches!(result, Err(SessionOpenError::Failed(_))));
+        assert!(app.chat.sessions.committed_session(id).is_none());
+        assert!(!app.chat.sessions.3.has_chat_binding(id));
+        let rebound: serde_json::Value = serde_json::from_slice(&tokio::fs::read(path).await.unwrap()).unwrap();
+        assert_eq!(rebound["task_meta"]["planner_chat_id"], "after");
+        assert_eq!(rebound["parent_id"], "after");
+    }
+
+    #[tokio::test]
+    async fn worker_restore_registered_native_child_keeps_cold_reopen() {
+        use crate::agents::types::{BgAgentKind, CreateAgentRequest};
+        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let id = "registered-native-child";
+        let parent = "board-parent";
+        let (record, _, _) = app.agents.create(CreateAgentRequest {
+            parent_chat_id: parent.into(), parent_root_chat_id: Some(parent.into()),
+            parent_tool_call_id: None, kind: BgAgentKind::Subagent, config_name: "test".into(),
+            title: "Native child".into(), prompt: "inspect".into(), target_files: vec![],
+            model: "test/model".into(), model_type: None, goal_summary: None, plan_present: false,
+            worktree_id: None, worktree_branch: None,
+        }).await.unwrap();
+        app.agents.mark_running(&record.agent_id, id.into()).await.unwrap();
+        let mut session = ChatSession::new(id.into());
+        session.thread.task_meta = Some(TaskMeta {
+            task_id: "task-1".into(), role: "agents".into(), card_id: Some("T-1".into()),
+            agent_id: Some("old-agent".into()), planner_chat_id: Some("planner".into()),
+        });
+        session.thread.link_type = Some("subagent".into());
+        session.thread.parent_id = Some(parent.into());
+        session.thread.root_chat_id = Some(parent.into());
+        session.add_message(ChatMessage::new("user".into(), "registered native history".into()));
+        let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
+        super::super::trajectories::save_trajectory_snapshot(gcx, snapshot).await.unwrap();
+        assert!(root.join(".refact/tasks/task-1/trajectories/agents/old-agent").join(format!("{id}.json")).is_file());
+        assert!(app.chat.sessions.committed_session(id).is_none());
+        let opened = open_chat_session(app.clone(), id, None).await.unwrap().session;
+        assert!(app.chat.sessions.is_committed_owner(id, &opened));
+        assert_eq!(opened.lock().await.messages[0].content.content_text_only(), "registered native history");
+    }
+
+    #[tokio::test]
+    async fn worker_restore_live_open_and_send_refuse_committed_replacement() {
+        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let chat_id = "old-live-worker";
+        let select_worker = |chat: &'static str| {
+            let gcx = gcx.clone();
+            async move {
+                crate::tasks::storage::update_board_atomic(gcx, "task-1", |board| {
+                    let card = board.get_card_mut("T-1").unwrap();
+                    card.column = "doing".into();
+                    card.agent_chat_id = Some(chat.into());
+                    card.assignee = Some(chat.into());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        };
+        select_worker(chat_id).await;
+        let mut session = ChatSession::new(chat_id.into());
+        session.thread.task_meta = Some(TaskMeta {
+            task_id: "task-1".into(),
+            role: "agents".into(),
+            card_id: Some("T-1".into()),
+            agent_id: Some(chat_id.into()),
+            planner_chat_id: Some("planner".into()),
+        });
+        session.thread.link_type = Some("task_agent".into());
+        let dir = root.join(".refact/tasks/task-1/trajectories/agents").join(chat_id);
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join(format!("{chat_id}.json"));
+        session.persistence_binding = Some((path.clone(), None));
+        let owner = Arc::new(AMutex::new(session));
+        app.chat.sessions.write().await.insert(chat_id.into(), owner.clone());
+        let dispatch = |body: &'static [u8]| crate::chat::handle_v1_chat_command_http(
+            axum::extract::State(app.clone()), axum::extract::Path(chat_id.into()),
+            axum::http::HeaderMap::new(), axum::body::Bytes::from_static(body),
+        );
+        let open = br#"{"type":"open_chat","client_request_id":"open-live"}"#;
+        let send = br#"{"type":"user_message","client_request_id":"send-live","content":"stale"}"#;
+        assert_eq!(dispatch(open).await.unwrap().status(), axum::http::StatusCode::OK);
+        assert!(app.chat.sessions.is_committed_owner(chat_id, &owner));
+        // Hold the live mutex precisely at final send admission. A selected
+        // worker should wait, not return a spurious 503 while it is held.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let send_in_flight = super::super::handlers::SEND_BEFORE_FINAL_SESSION_LOCK.scope(
+            (entered.clone(), resume.clone()),
+            dispatch(br#"{"type":"user_message","client_request_id":"stable-live","content":"valid"}"#),
+        );
+        tokio::pin!(send_in_flight);
+        let enter = async { entered.notified().await };
+        tokio::select! {
+            result = &mut send_in_flight => panic!("send finished before admission: {result:?}"),
+            _ = enter => {}
+        }
+        let held = owner.lock().await;
+        resume.notify_one();
+        assert!(futures::poll!(&mut send_in_flight).is_pending(), "send must wait for the live owner");
+        // The matching board lock is still available while the send waits.
+        let board_guard = tokio::time::timeout(std::time::Duration::from_secs(5),
+            crate::tasks::board_lock::acquire_board(&root.join(".refact/tasks/task-1")))
+            .await.unwrap().unwrap();
+        drop(board_guard);
+        drop(held);
+        // This fixture has no board execution authority; existing terminal/
+        // unavailable-seal checks may refuse it, but lock contention must not.
+        let stable_response = send_in_flight.await.unwrap();
+        assert_ne!(stable_response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+
+        // The successor reaches the durable board before restart closes this Arc.
+        select_worker("new-live-worker").await;
+        let board_path = root.join(".refact/tasks/task-1/board.yaml");
+        let before = tokio::fs::read(&board_path).await.unwrap();
+        for (body, expected_status, field) in [
+            (open.as_slice(), axum::http::StatusCode::OK, Some("worker_custody")),
+            (send.as_slice(), axum::http::StatusCode::FORBIDDEN, None),
+        ] {
+            let response = dispatch(body).await.unwrap();
+            assert_eq!(response.status(), expected_status);
+            let bytes = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let notice = field.map_or(&payload, |field| &payload[field]);
+            assert_eq!(notice["code"], "worker_custody_transfer");
+            assert_eq!(notice["custody_state"], "transferred");
+            assert_eq!(notice["execution_allowed"], false);
+        }
+        assert!(app.chat.sessions.is_committed_owner(chat_id, &owner));
+        assert_eq!(tokio::fs::read(&board_path).await.unwrap(), before);
+        let session = owner.lock().await;
+        assert!(!session.closed);
+        assert!(session.command_queue.is_empty());
+        assert!(session.messages.is_empty());
+        assert!(!session.has_seen_request("send-live"));
+        assert!(session.persistence_source.is_none());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn worker_restore_refuses_changed_bytes_and_serializes_backing_writer() {
+        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let id = "pinned-worker";
+        crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
+            let card = board.get_card_mut("T-1").unwrap();
+            card.agent_chat_id = Some(id.into());
+            card.assignee = Some(id.into());
+            Ok(())
+        }).await.unwrap();
+        let mut session = ChatSession::new(id.into());
+        session.thread.task_meta = Some(TaskMeta {
+            task_id: "task-1".into(), role: "agents".into(), card_id: Some("T-1".into()),
+            agent_id: Some(id.into()), planner_chat_id: Some("planner".into()),
+        });
+        session.thread.link_type = Some("task_agent".into());
+        session.add_message(ChatMessage::new("user".into(), "saved input".into()));
+        let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
+        super::super::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot).await.unwrap();
+        let task_dir = root.join(".refact/tasks/task-1");
+        let path = task_dir.join("trajectories/agents").join(id).join(format!("{id}.json"));
+        let pin = super::super::trajectories::trajectory_disk_pin_at(Some(path.clone())).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let restore = WORKER_RESTORE_BEFORE_PUBLISH.scope(
+            (entered.clone(), resume.clone()), restore_session_if_unchanged(app.clone(), &app.chat.sessions, id, &pin),
+        );
+        let save = async {
+            entered.notified().await;
+            let _guard = crate::tasks::board_lock::acquire_board(&task_dir).await.unwrap();
+            let _backing = super::super::trajectories::lock_trajectory_backing(&path).await.unwrap();
+            let mut json: serde_json::Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+            json["title"] = serde_json::json!("changed after staging");
+            tokio::fs::write(&path, serde_json::to_vec(&json).unwrap()).await.unwrap();
+            drop(_backing);
+            drop(_guard);
+            resume.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(restore, save)
+        }).await.unwrap();
+        assert!(matches!(result, SessionRestore::Refused(SessionOpenError::Failed(_))));
+        assert!(app.chat.sessions.committed_session(id).is_none());
+        assert!(!app.chat.sessions.3.has_chat_binding(id));
+
+        let fresh = super::super::trajectories::trajectory_disk_pin_at(Some(path.clone())).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let restore = WORKER_RESTORE_BACKING_LOCKED.scope(
+            (entered.clone(), resume.clone()), restore_session_if_unchanged(app.clone(), &app.chat.sessions, id, &fresh),
+        );
+        let contend = async {
+            entered.notified().await;
+            let board = crate::tasks::board_lock::acquire_board(&task_dir).await.unwrap();
+            // The board-held writer fails fast rather than waiting on restore.
+            assert!(super::super::trajectories::lock_trajectory_backing(&path).await.unwrap_err().contains("SourceBusy"));
+            assert!(app.chat.sessions.committed_session(id).is_none());
+            assert!(!app.chat.sessions.3.has_chat_binding(id));
+            drop(board);
+            resume.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(restore, contend)
+        }).await.unwrap();
+        assert_eq!(result, SessionRestore::Open);
+        let live = app.chat.sessions.committed_session(id).unwrap();
+        let live = live.lock().await;
+        assert_eq!(live.thread.title, "changed after staging");
+        assert!(app.chat.sessions.3.is_current_unrevoked(live.persistence_source.as_ref().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn worker_restore_send_staging_does_not_hold_board_lock() {
+        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let id = "pending-reload-worker";
+        let task = "task-1";
+        let set_worker = |worker: &'static str| {
+            let gcx = gcx.clone();
+            async move {
+                crate::tasks::storage::update_board_atomic(gcx, task, |board| {
+                    let card = board.get_card_mut("T-1").unwrap();
+                    card.column = "doing".into();
+                    card.agent_chat_id = Some(worker.into());
+                    card.assignee = Some(worker.into());
+                    Ok(())
+                }).await.unwrap();
+            }
+        };
+        set_worker(id).await;
+        let mut session = ChatSession::new(id.into());
+        session.thread.task_meta = Some(TaskMeta {
+            task_id: task.into(), role: "agents".into(), card_id: Some("T-1".into()),
+            agent_id: Some(id.into()), planner_chat_id: Some("planner".into()),
+        });
+        session.thread.link_type = Some("task_agent".into());
+        session.add_message(ChatMessage::new("user".into(), "saved input".into()));
+        let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
+        super::super::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot).await.unwrap();
+        let path = root.join(".refact/tasks/task-1/trajectories/agents").join(id).join(format!("{id}.json"));
+        let before = tokio::fs::read(&path).await.unwrap();
+        session.trajectory_dirty = false;
+        session.set_runtime_state(SessionState::Idle, None);
+        let source = TrajectorySourceIdentity::from_session_parts(&session.thread);
+        let pending = ExternalReloadPending::update(source);
+        session.external_reload_pending = Some(pending.clone());
+        session.persistence_binding = Some((path.clone(), super::super::persistence::pin_for_bytes(&before)));
+        let owner = Arc::new(AMutex::new(session));
+        app.chat.sessions.write().await.insert(id.into(), owner.clone());
+        super::super::trajectories::bind_live_writer(&app, &owner).await.unwrap();
+        let writer = owner.lock().await.persistence_source.as_ref().unwrap().clone();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let send = super::super::trajectories::OWN_RELOAD_LOAD_GATE.scope(
+            (entered.clone(), resume.clone()),
+            crate::chat::handle_v1_chat_command_http(
+                axum::extract::State(app.clone()), axum::extract::Path(id.into()),
+                axum::http::HeaderMap::new(),
+                axum::body::Bytes::from_static(br#"{"type":"user_message","client_request_id":"staged-send","content":"stale"}"#),
+            ),
+        );
+        let replace = async {
+            entered.notified().await;
+            set_worker("replacement-worker").await;
+            resume.notify_one();
+        };
+        let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(send, replace)
+        }).await.unwrap();
+        let response = response.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"], "worker_custody_transfer");
+        assert_eq!(tokio::fs::read(path).await.unwrap(), before);
+        assert!(app.chat.sessions.is_committed_owner(id, &owner));
+        assert!(app.chat.sessions.3.is_current_unrevoked(&writer));
+        let session = owner.lock().await;
+        assert_eq!(session.external_reload_pending, Some(pending));
+        assert!(session.command_queue.is_empty());
+        assert!(!session.has_seen_request("staged-send"));
+    }
+
+    #[tokio::test]
+    async fn worker_restore_authenticates_historical_card_from_board_not_trajectory() {
+        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let id = "old-historical-worker";
+        let initial_path = root.join(".refact/tasks/task-1/board.yaml");
+        assert!(!tokio::fs::read_to_string(&initial_path).await.unwrap().contains("retired_workers:"));
+        crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
+            let mut other = crate::tools::tool_spawn_ab::tests::test_card();
+            other.id = "T-other".into();
+            other.agent_chat_id = None;
+            other.assignee = None;
+            board.cards.push(other);
+            let card = board.get_card_mut("T-1").unwrap();
+            card.column = "failed".into();
+            card.agent_chat_id = Some(id.into());
+            card.assignee = Some("old-agent".into());
+            Ok(())
+        }).await.unwrap();
+        let dir = root.join(".refact/tasks/task-1/trajectories/agents/old-agent");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join(format!("{id}.json"));
+        let json = |card: &str| serde_json::json!({"id":id,"messages":[],"link_type":"task_agent", "task_meta":{
+            "task_id":"task-1","role":"agents","card_id":card,"agent_id":"old-agent","planner_chat_id":"planner"
+        }});
+        // No legacy index is required to inspect a currently board-bound worker.
+        let valid = serde_json::to_vec(&json("T-1")).unwrap();
+        tokio::fs::write(&path, &valid).await.unwrap();
+        let legacy = crate::tasks::storage::load_board(gcx.clone(), "task-1").await.unwrap();
+        assert!(legacy.retired_workers.is_empty());
+        let forged = serde_json::to_vec(&json("T-other")).unwrap();
+        tokio::fs::write(&path, &forged).await.unwrap();
+        assert!(matches!(open_chat_session(app.clone(), id, None).await, Err(SessionOpenError::WorkerIdentityInvalid)));
+        tokio::fs::write(&path, &valid).await.unwrap();
+        let live = open_chat_session(app.clone(), id, None).await.unwrap().session;
+        assert!(app.chat.sessions.write().await.remove_if_owner(id, &live).is_some());
+        let old_writer = live.lock().await.persistence_source.as_ref().unwrap().clone();
+
+        crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
+            let card = board.get_card_mut("T-1").unwrap();
+            card.agent_chat_id = Some("replacement".into());
+            card.assignee = Some("replacement-agent".into());
+            Ok(())
+        }).await.unwrap();
+        let historical = open_chat_session(app.clone(), id, None).await.unwrap().session;
+        assert_eq!(historical.lock().await.worker_restore_authority, WorkerRestoreAuthority::RetiredHistorical);
+        assert!(app.chat.sessions.write().await.remove_if_owner(id, &historical).is_some());
+        tokio::fs::write(&path, &forged).await.unwrap();
+        assert!(matches!(open_chat_session(app.clone(), id, None).await, Err(SessionOpenError::WorkerIdentityInvalid)));
+        assert!(app.chat.sessions.committed_session(id).is_none());
+        assert!(!app.chat.sessions.3.is_current_unrevoked(&old_writer));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), forged);
+
+        crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
+            board.get_card_mut("T-1").unwrap().column = "planned".into();
+            Ok(())
+        }).await.unwrap();
+        tokio::fs::write(&path, &valid).await.unwrap();
+        let reopened = open_chat_session(app.clone(), id, None).await.unwrap().session;
+        assert!(board_execution(&app, &reopened).await.is_err());
+        let mut board = crate::tasks::storage::load_board(gcx.clone(), "task-1").await.unwrap();
+        assert_eq!(board.retired_workers[id].card_id, "T-1");
+        assert!(board.card_claim("T-1").is_none());
+        board.retired_workers.get_mut(id).unwrap().card_id = "T-other".into();
+        assert!(crate::tasks::storage::save_board_checked(gcx, "task-1", board.rev, &board).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn worker_restore_rechecks_board_before_replacing_owner_and_writer() {
+        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let id = "historical-worker";
+        let meta = TaskMeta {
+            task_id: "task-1".into(),
+            role: "agents".into(),
+            card_id: Some("T-1".into()),
+            agent_id: Some("old-agent".into()),
+            planner_chat_id: Some("planner".into()),
+        };
+        let set_owner = |owner: &'static str, agent: &'static str| {
+            let gcx = gcx.clone();
+            async move {
+                crate::tasks::storage::update_board_atomic(gcx, "task-1", move |board| {
+                    let card = board.get_card_mut("T-1").unwrap();
+                    card.column = "failed".into();
+                    card.agent_chat_id = Some(owner.into());
+                    card.assignee = Some(agent.into());
+                    Ok(())
+                }).await.unwrap();
+            }
+        };
+        set_owner(id, "old-agent").await;
+        let mut session = ChatSession::new(id.into());
+        session.thread.task_meta = Some(meta.clone());
+        session.thread.link_type = Some("task_agent".into());
+        session.add_message(ChatMessage::new("user".into(), "historical worker output".into()));
+        let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
+        super::super::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot).await.unwrap();
+        let previous = Arc::new(AMutex::new(session));
+        app.chat.sessions.write().await.insert(id.into(), previous.clone());
+        super::super::trajectories::bind_live_writer(&app, &previous).await.unwrap();
+        let writer = previous.lock().await.persistence_source.as_ref().unwrap().clone();
+        previous.lock().await.close_event_channel();
+        let path = root.join(".refact/tasks/task-1/trajectories/agents/old-agent").join(format!("{id}.json"));
+        let bytes = tokio::fs::read(&path).await.unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let opening = WORKER_RESTORE_BEFORE_PUBLISH.scope(
+            (entered.clone(), resume.clone()), open_chat_session(app.clone(), id, None),
+        );
+        let replace = async {
+            entered.notified().await;
+            assert!(app.chat.sessions.is_committed_owner(id, &previous));
+            set_owner("new-worker", "new-agent").await;
+            resume.notify_one();
+        };
+        let (opened, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(opening, replace)
+        }).await.unwrap();
+        assert!(Arc::ptr_eq(&opened.unwrap().session, &previous));
+        assert!(app.chat.sessions.is_committed_owner(id, &previous));
+        assert_eq!(previous.lock().await.persistence_source.as_ref().unwrap().id(), writer.id());
+        assert!(app.chat.sessions.3.is_current_unrevoked(&writer));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+        let board = crate::tasks::storage::load_board(gcx.clone(), "task-1").await.unwrap();
+        assert_eq!(board.get_card("T-1").unwrap().agent_chat_id.as_deref(), Some("new-worker"));
+
+        // A claim alone is a fence, even before the successor has a primary binding.
+        crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
+            let card = board.get_card_mut("T-1").unwrap();
+            card.agent_chat_id = None;
+            card.assignee = None;
+            board.claim_card("T-1", "new-worker", "successor", "now".into())
+                .map_err(crate::tasks::storage::violation_error)?;
+            Ok(())
+        }).await.unwrap();
+        let board_path = root.join(".refact/tasks/task-1/board.yaml");
+        let claimed = tokio::fs::read(&board_path).await.unwrap();
+        assert!(Arc::ptr_eq(&open_chat_session(app.clone(), id, None).await.unwrap().session, &previous));
+        assert!(app.chat.sessions.is_committed_owner(id, &previous));
+        assert_eq!(tokio::fs::read(&board_path).await.unwrap(), claimed);
+
+        // The explicit failed-to-planned reset removes the replacement fence.
+        // A foreign path remains invalid even when valid history is openable.
+        crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
+            board.get_card_mut("T-1").unwrap().column = "planned".into();
+            Ok(())
+        }).await.unwrap();
+        let board = crate::tasks::storage::load_board(gcx.clone(), "task-1").await.unwrap();
+        assert!(board.card_claim("T-1").is_none());
+        let foreign = path.with_file_name("other-worker.json");
+        tokio::fs::write(&foreign, &bytes).await.unwrap();
+        assert!(matches!(lock_worker_restore(&app, id, &meta, Some(&foreign), false).await, Err(SessionOpenError::WorkerIdentityInvalid)));
+        let identity = board.retired_workers.get(id).expect("reset must retain trusted historical membership");
+        assert_eq!((identity.card_id.as_str(), identity.agent_id.as_str()), ("T-1", "old-agent"));
+        let serialized = serde_yaml::to_string(&board).unwrap();
+        let roundtrip: crate::tasks::types::TaskBoard = serde_yaml::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip.retired_workers, board.retired_workers);
+        assert!(app.chat.sessions.write().await.remove_if_owner(id, &previous).is_some());
+        let historical = open_chat_session(app.clone(), id, None).await.unwrap().session;
+        assert!(!Arc::ptr_eq(&previous, &historical));
+        assert!(app.chat.sessions.is_committed_owner(id, &historical));
+        let historical = historical.lock().await;
+        assert_eq!(historical.worker_restore_authority, WorkerRestoreAuthority::RetiredHistorical);
+        assert!(historical.persistence_source.is_none());
+        assert!(historical.persistence_binding.is_none());
+        assert!(!app.chat.sessions.3.has_chat_binding(id));
+        assert_eq!(historical.messages[0].content.content_text_only(), "historical worker output");
+        drop(historical);
+        let board_before = tokio::fs::read(&board_path).await.unwrap();
+        let commands: &[&[u8]] = &[
+            br#"{"type":"user_message","client_request_id":"history-send","content":"stale"}"#,
+            br#"{"type":"set_params","client_request_id":"history-settings","patch":{}}"#,
+            br#"{"type":"abort","client_request_id":"history-abort"}"#,
+        ];
+        for &body in commands {
+            let response = crate::chat::handle_v1_chat_command_http(
+                axum::extract::State(app.clone()), axum::extract::Path(id.into()),
+                axum::http::HeaderMap::new(), axum::body::Bytes::from_static(body),
+            ).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"], "worker_custody_transfer");
+        }
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+        assert_eq!(tokio::fs::read(&board_path).await.unwrap(), board_before);
+        assert!(!app.chat.sessions.3.has_chat_binding(id));
     }
 
     #[tokio::test]
@@ -5690,6 +6723,7 @@ mod tests {
             .tool_jobs
             .submit_background(
                 crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
                     scope_keys: vec![],
                     chat_id: chat_id.into(),
                     tool_call_id: "known-call".into(),
@@ -5719,6 +6753,7 @@ mod tests {
             super::super::tool_job_delivery::receipt_message(&crate::tool_jobs::JobReceipt {
                 job_id: job_id.into(),
                 binding: crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
                     scope_keys: vec![],
                     chat_id: chat_id.into(),
                     tool_call_id: call.into(),
@@ -5813,6 +6848,7 @@ mod tests {
             &crate::tool_jobs::JobReceipt {
                 job_id: "tooljob_lost_after_drop".into(),
                 binding: crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
                     scope_keys: vec![],
                     chat_id: chat_id.into(),
                     tool_call_id: "lost-call".into(),
@@ -6044,6 +7080,7 @@ mod tests {
             &crate::tool_jobs::JobReceipt {
                 job_id: "tooljob_lost".into(),
                 binding: crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
                     scope_keys: vec![],
                     chat_id: chat_id.into(),
                     tool_call_id: "compile-call".into(),

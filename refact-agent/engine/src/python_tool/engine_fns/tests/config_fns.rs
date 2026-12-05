@@ -224,6 +224,79 @@ async fn tools_check_on_shell_writes_no_audit_line() {
 }
 
 #[tokio::test]
+async fn tools_check_on_shell_denies_when_the_chats_mode_is_missing() {
+    let (_dir, app, _) = fixture().await;
+    let mut catalog = (*app
+        .tool_registry
+        .acquire_tool_catalog("agent", Some("model"), None)
+        .await)
+        .clone();
+    if !catalog.index.tools.iter().any(|t| t.name == "shell") {
+        let mut shell = catalog.index.tools[0].clone();
+        shell.name = "shell".into();
+        catalog.index.tools.push(shell);
+    }
+    {
+        let session = session(&app).await;
+        let mut live = session.lock().await;
+        live.tool_catalog = Some(Arc::new(catalog));
+        // The chat's mode is removed after a script's catalog was authorized.
+        live.thread.mode = "zone_vanished_mode".into();
+    }
+    let ccx = crate::at_commands::at_commands::AtCommandsContext::new_from_app(
+        app.clone(),
+        16384,
+        20,
+        false,
+        vec![],
+        "python-test".into(),
+        None,
+        "model".into(),
+        None,
+        None,
+    )
+    .await;
+    let ctx = super::super::EngineCtx {
+        app: app.clone(),
+        ccx: Arc::new(tokio::sync::Mutex::new(ccx)),
+        chat_id: "python-test".into(),
+        run_id: "run".into(),
+        outer_tool_call_id: "outer".into(),
+        project_root: Some(project(&_dir)),
+        settings: crate::runtime_settings::current().coordination,
+        llm: None,
+        nested: super::super::NestedCalls {
+            used: 0,
+            limit: 1,
+            parallel_limit: 1,
+        },
+        plan: Default::default(),
+        run: None,
+        completing: Default::default(),
+        settings_notice_owner: None,
+    };
+    let check = super::super::lookup("tools.check").unwrap();
+    let out = (check.handler)(
+        &ctx,
+        &json!({"tool": "shell", "args": {"command": "ls", "description": "x"}}),
+    )
+    .await
+    .unwrap()
+    .data;
+    assert_eq!(
+        out["decision"], "deny",
+        "a missing mode previewed a shell command as allowed: {out}"
+    );
+    assert!(
+        out["rule"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unavailable"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
 async fn tools_shell_policy_test_and_audit() {
     let (dir, app, _) = fixture().await;
     let out = result(&run(&app, "[(await engine('tools.shell_policy'))['data'], (await engine('tools.shell_test', command='sudo ls'))['data'], (await engine('tools.shell_test', command='ls'))['data']]").await);

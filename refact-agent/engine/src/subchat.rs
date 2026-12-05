@@ -20,7 +20,7 @@ use crate::chat::prepare::{prepare_chat_passthrough, ChatPrepareOptions, Prepare
 use crate::chat::internal_roles::{event, EventSubkind};
 use crate::llm::params::CacheControl;
 use crate::chat::stream_core::{
-    run_llm_stream, run_runner_llm_stream, RunnerHistory, StreamRunParams, ChoiceFinal, StreamCollector, LlmStreamError,
+    run_subchat_llm_stream, GovernedRequest, RunnerHistory, StreamRunParams, ChoiceFinal, StreamCollector, LlmStreamError,
     clear_unbound_openai_codex_websocket_session,
 };
 use crate::chat::diagnostics::{make_ui_only_error_message, safe_provider_error_diagnostic};
@@ -62,6 +62,7 @@ fn partial_output_stream_error_message(original: &str) -> String {
 pub(crate) fn terminal_provider_delivery_failure(message: &str) -> bool {
     message == crate::chat::stream_core::DELIVERY_UNKNOWN
         || message.starts_with(PARTIAL_OUTPUT_STREAM_ERROR)
+        || crate::chat::stream_core::terminal_reconstruction_refusal(message)
 }
 
 fn should_compact_context_limit_error(
@@ -487,29 +488,29 @@ async fn apply_subchat_reactive_compaction(
         .map(crate::agentic::mode_transition::message_symbols)
         .sum();
     let owner = config.trace_parent.trace_folder_owner();
-    let outcome = Box::pin(crate::agentic::mode_transition::reconstruct_context(
-        gcx,
-        crate::agentic::mode_transition::ReconstructionRequest {
-            messages: &input,
-            target_mode: &config.mode,
-            target_mode_description: "Continue this subchat with rebuilt context",
-            parent_chat_id: owner.as_deref(),
-            model_override: Some(config.model.clone()),
-            chat_model: None,
-            abort_flag: config.abort_flag.clone(),
-            abort_token: config.abort_token.clone(),
-            hints: None,
-            target_budget_symbols: Some(
-                config
-                    .n_ctx
-                    .saturating_mul(2)
-                    .saturating_sub(preamble_symbols),
-            ),
-            preserve_goal_messages: true,
-            live_agents_scope: config.chat_id.as_deref(),
-        },
-    ))
-    .await;
+    let outcome = match config.bound_scope.clone() {
+        Some(mode_scope) => Box::pin(crate::agentic::mode_transition::reconstruct_context(
+            gcx,
+            crate::agentic::mode_transition::ReconstructionRequest {
+                messages: &input,
+                mode_scope: Some(mode_scope),
+                target_mode: &config.mode,
+                target_mode_description: "Continue this subchat with rebuilt context",
+                parent_chat_id: owner.as_deref(),
+                model_override: Some(config.model.clone()),
+                chat_model: None,
+                abort_flag: config.abort_flag.clone(),
+                abort_token: config.abort_token.clone(),
+                hints: None,
+                target_budget_symbols: Some(
+                    config.n_ctx.saturating_mul(2).saturating_sub(preamble_symbols),
+                ),
+                preserve_goal_messages: true,
+                live_agents_scope: config.chat_id.as_deref(),
+            },
+        )).await,
+        None => Err(crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_owned()),
+    };
     let compacted = match outcome {
         Ok(outcome) => match refact_core::active_context::make_reconstruction_report(
             prepend_compaction_preamble(&preamble, outcome.messages),
@@ -716,6 +717,9 @@ pub struct SubchatConfig {
     #[serde(skip)]
     pub step_progress: Option<Arc<dyn Fn(SubchatProgress) + Send + Sync>>,
     pub trace_parent: TraceParent,
+    /// Caller-owned project scope captured when this child was admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
 }
 
 impl SubchatConfig {
@@ -1072,7 +1076,17 @@ pub async fn resolve_subchat_params(
     gcx: Arc<GlobalContext>,
     tool_name: &str,
 ) -> Result<SubchatParameters, String> {
-    let mut params = load_subchat_params(gcx.clone(), tool_name).await?;
+    let scope = crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx);
+    resolve_subchat_params_in(gcx, tool_name, &scope).await
+}
+
+/// `resolve_subchat_params` for a subagent defined in `scope`, its caller's.
+async fn resolve_subchat_params_in(
+    gcx: Arc<GlobalContext>,
+    tool_name: &str,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
+) -> Result<SubchatParameters, String> {
+    let mut params = load_subchat_params_in(gcx.clone(), tool_name, scope).await?;
     let model = resolve_subchat_model_for_tool(gcx.clone(), tool_name, &params).await?;
     let caps = try_load_caps_quickly_if_not_present(gcx.clone(), 0)
         .await
@@ -1083,14 +1097,35 @@ pub async fn resolve_subchat_params(
     Ok(params)
 }
 
-/// Subagent parameters as configured, before any model is resolved or normalized against.
+/// Subagent parameters as configured, before any model is resolved or normalized against, as a
+/// new chat's scope defines them.
 pub async fn load_subchat_params(
     gcx: Arc<GlobalContext>,
     tool_name: &str,
 ) -> Result<SubchatParameters, String> {
-    use crate::yaml_configs::customization_registry::get_subagent_config;
+    let scope = crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx);
+    load_subchat_params_in(gcx, tool_name, &scope).await
+}
 
-    let subagent_config = get_subagent_config(gcx.clone(), tool_name, None)
+/// Resolve the configured parameters for a subagent under an already-bound chat scope.
+pub(crate) async fn load_subchat_params_in_scope(
+    gcx: Arc<GlobalContext>,
+    tool_name: &str,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
+) -> Result<SubchatParameters, String> {
+    load_subchat_params_in(gcx, tool_name, scope).await
+}
+
+/// `load_subchat_params` for a subagent defined in `scope`. A turn's tool step never waits for a
+/// registry rebuild: the committed definition governs.
+async fn load_subchat_params_in(
+    gcx: Arc<GlobalContext>,
+    tool_name: &str,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
+) -> Result<SubchatParameters, String> {
+    use crate::yaml_configs::mode_scope::committed_subagent_config;
+
+    let subagent_config = committed_subagent_config(&gcx, scope, tool_name, None)
         .await
         .ok_or_else(|| {
             format!(
@@ -1312,28 +1347,10 @@ pub async fn resolve_subchat_config(
     wrap_up: Option<WrapUpConfig>,
     mode: String,
 ) -> Result<SubchatConfig, String> {
-    resolve_subchat_config_with_parent(
-        gcx,
-        tool_name,
-        stateful,
-        chat_id,
-        title,
-        parent_id,
-        link_type,
-        root_chat_id,
-        tools,
-        max_steps,
-        prepend_system_prompt,
-        wrap_up,
-        mode,
-        None,
-        None,
-        None,
-        None,
-        None,
-        0,
-    )
-    .await
+    resolve_subchat_config_with_parent_inner(
+        gcx, tool_name, stateful, chat_id, title, parent_id, link_type, root_chat_id,
+        tools, max_steps, prepend_system_prompt, wrap_up, mode, None, None, None, None, None, 0, None,
+    ).await
 }
 
 async fn parent_thread_worktree(gcx: Arc<GlobalContext>, parent_id: &str) -> Option<WorktreeMeta> {
@@ -1416,6 +1433,35 @@ async fn register_stateful_subchat_worktree(
     }
 }
 
+pub(crate) async fn resolve_subchat_config_with_parent_in_scope(
+    gcx: Arc<GlobalContext>,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
+    tool_name: &str,
+    stateful: bool,
+    chat_id: Option<String>,
+    title: Option<String>,
+    parent_id: Option<String>,
+    link_type: Option<String>,
+    root_chat_id: Option<String>,
+    tools: Option<Vec<String>>,
+    max_steps: usize,
+    prepend_system_prompt: bool,
+    wrap_up: Option<WrapUpConfig>,
+    mode: String,
+    task_meta: Option<TaskMeta>,
+    worktree: Option<WorktreeMeta>,
+    parent_tool_call_id: Option<String>,
+    parent_subchat_tx: Option<Arc<AMutex<mpsc::UnboundedSender<Value>>>>,
+    abort_flag: Option<Arc<AtomicBool>>,
+    subchat_depth: usize,
+) -> Result<SubchatConfig, String> {
+    resolve_subchat_config_with_parent_inner(
+        gcx, tool_name, stateful, chat_id, title, parent_id, link_type, root_chat_id,
+        tools, max_steps, prepend_system_prompt, wrap_up, mode, task_meta, worktree,
+        parent_tool_call_id, parent_subchat_tx, abort_flag, subchat_depth, Some(scope.clone()),
+    ).await
+}
+
 pub async fn resolve_subchat_config_with_parent(
     gcx: Arc<GlobalContext>,
     tool_name: &str,
@@ -1447,11 +1493,50 @@ pub async fn resolve_subchat_config_with_parent(
         return Err(format!("subchat depth limit ({max_depth}) exceeded"));
     }
 
-    let params = resolve_subchat_params(gcx.clone(), tool_name).await?;
+    resolve_subchat_config_with_parent_inner(
+        gcx, tool_name, stateful, chat_id, title, parent_id, link_type, root_chat_id, tools,
+        max_steps, prepend_system_prompt, wrap_up, mode, task_meta, worktree, parent_tool_call_id,
+        parent_subchat_tx, abort_flag, subchat_depth, None,
+    ).await
+}
+
+async fn resolve_subchat_config_with_parent_inner(
+    gcx: Arc<GlobalContext>,
+    tool_name: &str,
+    stateful: bool,
+    chat_id: Option<String>,
+    title: Option<String>,
+    parent_id: Option<String>,
+    link_type: Option<String>,
+    root_chat_id: Option<String>,
+    tools: Option<Vec<String>>,
+    max_steps: usize,
+    prepend_system_prompt: bool,
+    wrap_up: Option<WrapUpConfig>,
+    mode: String,
+    task_meta: Option<TaskMeta>,
+    worktree: Option<WorktreeMeta>,
+    parent_tool_call_id: Option<String>,
+    parent_subchat_tx: Option<Arc<AMutex<mpsc::UnboundedSender<Value>>>>,
+    abort_flag: Option<Arc<AtomicBool>>,
+    subchat_depth: usize,
+    pinned_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
+) -> Result<SubchatConfig, String> {
+    // The subagent its caller is offered: as defined in the caller's scope.
+    let callers = parent_id
+        .as_deref()
+        .into_iter()
+        .chain(root_chat_id.as_deref());
+    let scope = match pinned_scope {
+        Some(scope) => scope,
+        None => crate::yaml_configs::mode_scope::mode_scope_of_chats(&gcx, callers, worktree.as_ref())
+            .ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?,
+    };
+    let params = resolve_subchat_params_in(gcx.clone(), tool_name, &scope).await?;
     let model = resolve_subchat_model_for_tool(gcx.clone(), tool_name, &params).await?;
     let cache_control = params.subchat_cache_control;
     let (autonomous_no_confirm, auto_approve_editing_tools, auto_approve_dangerous_commands) =
-        resolve_subagent_confirmation_defaults(gcx.clone(), tool_name).await;
+        resolve_subagent_confirmation_defaults(gcx.clone(), tool_name, &scope).await;
 
     let caps = try_load_caps_quickly_if_not_present(gcx.clone(), 0)
         .await
@@ -1465,6 +1550,7 @@ pub async fn resolve_subchat_config_with_parent(
         ));
     }
 
+    let bound_scope = scope;
     let worktree = resolve_subchat_worktree(gcx.clone(), parent_id.as_deref(), worktree).await;
 
     if let Some(requested_tools) = tools.as_ref().filter(|list| !list.is_empty()) {
@@ -1517,6 +1603,7 @@ pub async fn resolve_subchat_config_with_parent(
         temperature: params.subchat_temperature,
         reasoning_effort: params.subchat_reasoning_effort,
         cache_control,
+        bound_scope: Some(bound_scope),
         parent_tool_call_id,
         parent_subchat_tx,
         abort_flag,
@@ -1601,6 +1688,11 @@ pub async fn resolve_subchat_config_with_explicit_params(
     let mut params = spec.params.clone();
     normalize_subchat_params_for_model(attribution_id, &mut params, &model_rec);
 
+    let bound_scope = crate::yaml_configs::mode_scope::mode_scope_of_chats(
+        &gcx,
+        parent_id.as_deref().into_iter().chain(root_chat_id.as_deref()),
+        worktree.as_ref(),
+    ).ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?;
     let worktree = resolve_subchat_worktree(gcx.clone(), parent_id.as_deref(), worktree).await;
 
     if let Some(requested_tools) = tools.as_ref().filter(|list| !list.is_empty()) {
@@ -1665,6 +1757,7 @@ pub async fn resolve_subchat_config_with_explicit_params(
         buddy_meta: None,
         step_progress: None,
         trace_parent,
+        bound_scope: Some(bound_scope),
     })
 }
 
@@ -1778,11 +1871,13 @@ fn stateful_thread_from_config(chat_id: &str, config: &SubchatConfig) -> ThreadP
     thread
 }
 
+/// `scope` is the subagent's caller's.
 async fn resolve_subagent_confirmation_defaults(
     gcx: Arc<GlobalContext>,
     tool_name: &str,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
 ) -> (bool, bool, bool) {
-    crate::yaml_configs::customization_registry::get_subagent_config(gcx, tool_name, None)
+    crate::yaml_configs::mode_scope::committed_subagent_config(&gcx, scope, tool_name, None)
         .await
         .map(|config| {
             (
@@ -2425,6 +2520,7 @@ pub(crate) mod test_support {
             step_progress: None,
             activity_stamp: None,
             trace_parent: TraceParent::rooted(parent, parent),
+            bound_scope: None,
         }
     }
 }
@@ -2564,7 +2660,10 @@ async fn run_subchat_with_lease_scoped(
         // A continuing fork must retain the prompt mixer output in its own
         // history, rather than sending a one-turn preamble that disappears.
         if !resuming {
-            let thread = stateful_thread_from_config(&chat_id, &config);
+            let mut thread = stateful_thread_from_config(&chat_id, &config);
+            if let Some(scope) = config.bound_scope.as_ref() {
+                thread.admission_scope = Some(scope.to_admission());
+            }
             let meta = ChatMeta {
                 chat_id: chat_id.clone(),
                 chat_mode: config.mode.clone(),
@@ -2576,10 +2675,13 @@ async fn run_subchat_with_lease_scoped(
                 worktree: thread.worktree.clone(),
             };
             let mut context = crate::scratchpads::scratchpad_utils::HasRagResults::new();
+            let scope = config.bound_scope.clone().or_else(|| {
+                crate::yaml_configs::mode_scope::chat_mode_scope(&app.gcx, &thread)
+            }).ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?;
             let (prepared, _) = crate::chat::prompts::prepend_the_right_system_prompt_and_maybe_more_initial_messages(
                 app.clone(), messages, &meta, &thread.task_meta, &mut context,
-                Default::default(), &config.mode, &config.model,
-            ).await;
+                Default::default(), &config.mode, &config.model, Some(&scope),
+            ).await?;
             messages = prepare_subchat_messages(prepared)?;
         }
         config.prepend_system_prompt = false;
@@ -2642,6 +2744,7 @@ async fn run_subchat_with_lease_scoped(
     }
     ccx.lock().await.runner_delivery_lease = config.runner_lease_token.clone().filter(|_| config.stateful);
     ccx.lock().await.subchat_depth = config.subchat_depth;
+    ccx.lock().await.subchat_scope = config.bound_scope.clone();
     ccx.lock().await.background_agent_id = config.background_agent_id.clone();
     ccx.lock().await.activity_stamp = config.activity_stamp.clone();
     ccx.lock().await.child_tool_ceiling = Some(config.tools.clone());
@@ -3386,6 +3489,7 @@ async fn runner_model_turn_with_phase(
         } else {
             (None, None)
         };
+        let invocation_governance = capture_subchat_governance(&app, &chat_id, live_thread.as_ref()).await?;
         #[cfg(test)]
         if let Ok(Some((snapshot_taken, resume))) =
             AFTER_RUNNER_THREAD_SNAPSHOT.try_with(|gate| gate.borrow_mut().take())
@@ -3446,6 +3550,7 @@ async fn runner_model_turn_with_phase(
                 subchat_retries_allowed(config),
                 live_thread.as_ref(),
                 history,
+                invocation_governance.clone(),
             );
             tokio::pin!(generation);
             if let Some(agent_id) = agent_id.as_deref() {
@@ -4766,6 +4871,7 @@ mod readiness_consumer_tests {
         let receipt = crate::tool_jobs::JobReceipt {
             job_id: "child-preflight".into(),
             binding: crate::tool_jobs::JobBinding {
+                scoped_authorization: None,
                 scope_keys: Vec::new(),
                 chat_id: "child".into(),
                 tool_call_id: String::new(),
@@ -4877,8 +4983,32 @@ pub(crate) async fn subchat_stream(
         allow_provider_retries,
         live_thread.as_ref(),
         None,
+        None,
     )
     .await
+}
+
+/// Capture the live invocation owner before asynchronous preparation. A detached request has
+/// no mutable chat authority; its caller's model, mode, messages and pinned scope are owned values.
+async fn capture_subchat_governance(
+    app: &AppState,
+    chat_id: &str,
+    thread: Option<&ThreadParams>,
+) -> Result<Option<GovernedRequest>, String> {
+    let Some(owner) = app.chat.sessions.committed_session(chat_id) else {
+        if thread.is_some() {
+            return Err("Subchat prompt owner is no longer available".into());
+        }
+        return Ok(None);
+    };
+    let snapshot = {
+        let live = owner.lock().await;
+        if thread.is_some_and(|thread| !crate::tools::tools_list::same_provider_thread(&live.thread, thread)) {
+            return Err("Subchat settings changed before request preparation".into());
+        }
+        crate::chat::ProviderGovernance::capture(&live)?
+    };
+    Ok(Some(GovernedRequest { pin: snapshot.resolve(&app.gcx), owner: Arc::downgrade(&owner) }))
 }
 
 async fn subchat_stream_for_thread(
@@ -4897,6 +5027,7 @@ async fn subchat_stream_for_thread(
     allow_provider_retries: bool,
     live_thread: Option<&ThreadParams>,
     history: Option<RunnerHistory>,
+    invocation_governance: Option<GovernedRequest>,
 ) -> Result<Vec<Vec<ChatMessage>>, String> {
     let (
         gcx,
@@ -4930,6 +5061,14 @@ async fn subchat_stream_for_thread(
     // subchat awaits anything else, so a stop or a new prompt during preparation drops it.
     let notice_owner =
         crate::chat::recovery::SettingsNoticeOwner::of_chat(&context_app, &context_chat_id).await;
+
+    let reconstruction = crate::chat::stream_core::reconstruction_dispatch();
+    let governance = match reconstruction.and_then(|dispatch| dispatch.governance).or(invocation_governance) {
+        Some(governance) => Some(governance),
+        None => capture_subchat_governance(&context_app, &context_chat_id, live_thread).await?,
+    };
+    let prompt_scope = governance.as_ref().map(|request| request.pin.scope().clone())
+        .unwrap_or_else(|| crate::yaml_configs::mode_scope::ModeScope::for_detached_chat(&gcx, worktree.as_ref()));
 
     let caps = try_load_caps_quickly_if_not_present(gcx.clone(), 0)
         .await
@@ -4973,7 +5112,7 @@ async fn subchat_stream_for_thread(
         worktree: worktree.clone(),
     };
 
-    let thread = live_thread.cloned().unwrap_or_else(|| ThreadParams {
+    let mut thread = live_thread.cloned().unwrap_or_else(|| ThreadParams {
         id: stream_chat_id,
         model: model_id.to_string(),
         mode: mode_id.to_string(),
@@ -4983,6 +5122,11 @@ async fn subchat_stream_for_thread(
         root_chat_id: stream_root_chat_id,
         ..Default::default()
     });
+    if live_thread.is_none() {
+        if let Some(scope) = ccx.lock().await.subchat_scope.clone() {
+            thread.admission_scope = Some(scope.to_admission());
+        }
+    }
 
     if only_deterministic_messages {
         return Ok(vec![messages]);
@@ -5065,9 +5209,9 @@ async fn subchat_stream_for_thread(
     });
     let mut provider_tools = provider.into_owned();
     if active {
-        crate::tools::tools_list::describe_code_mode_for_authority(
+        crate::tools::tools_list::describe_code_mode_for_thread(
             &app,
-            &thread.id,
+            &thread,
             &mut provider_tools,
             execution_tools,
             mcp_lazy,
@@ -5101,6 +5245,7 @@ async fn subchat_stream_for_thread(
             .as_ref()
             .and_then(|thread| thread.parallel_tool_calls),
         prepend_system_prompt,
+        pinned_mode_scope: Some(prompt_scope),
         append_only_history: history.is_some(),
         allow_at_commands: false,
         allow_tool_prerun: false,
@@ -5295,10 +5440,9 @@ async fn subchat_stream_for_thread(
         };
         let stream_result = async {
             let app = AppState::from_gcx(gcx.clone()).await;
-            let result = match history.clone() {
-                Some(history) => run_runner_llm_stream(app, params, &mut collector, history).await,
-                None => run_llm_stream(app, params, &mut collector).await,
-            };
+            let result = run_subchat_llm_stream(
+                app, params, &mut collector, history.clone(), governance.clone(),
+            ).await;
             result.and_then(|o| match o {
                 crate::chat::stream_core::LlmStreamOutcome::Choices(c) => Ok(c),
                 crate::chat::stream_core::LlmStreamOutcome::PausedForCacheGuard => {
@@ -5683,6 +5827,7 @@ async fn subchat_single_internal(
     allow_provider_retries: bool,
     live_thread: Option<&ThreadParams>,
     history: Option<RunnerHistory>,
+    invocation_governance: Option<GovernedRequest>,
 ) -> Result<Vec<Vec<ChatMessage>>, String> {
     let gcx = {
         let cgcx = ccx.lock().await;
@@ -5695,10 +5840,14 @@ async fn subchat_single_internal(
     {
         vec![]
     } else {
-        let mut tools_turned_on_by_cmdline = subchat_tool_catalog(gcx.clone()).await;
-        let (app, chat_id) = {
+        let (app, chat_id, scope) = {
             let context = ccx.lock().await;
-            (context.app.clone(), context.chat_id.clone())
+            (context.app.clone(), context.chat_id.clone(), context.subchat_scope.clone())
+        };
+        let mut tools_turned_on_by_cmdline = match scope.as_ref() {
+            Some(scope) => crate::tools::tools_list::get_available_tools_in_scope(gcx.clone(), scope)
+                .await.into_iter().map(|tool| tool.tool_description()).collect(),
+            None => subchat_tool_catalog(gcx.clone()).await,
         };
         let has_parent = crate::tools::tools_list::chat_has_parent_agent(&app, &chat_id).await;
         crate::tools::tools_list::filter_chat_tools(&mut tools_turned_on_by_cmdline, has_parent);
@@ -5736,6 +5885,7 @@ async fn subchat_single_internal(
         allow_provider_retries,
         live_thread,
         history,
+        invocation_governance,
     )
     .await
 }
@@ -6124,6 +6274,7 @@ mod subchat_tests {
                     None,
                     false,
                     Some(&thread),
+                    None,
                     None,
                 )
                 .await
@@ -6847,6 +6998,7 @@ use crate::chat::trajectories::save_trajectory_as;
             buddy_meta: None,
             step_progress: None,
             trace_parent: TraceParent::unattributed(),
+            bound_scope: None,
         }
     }
 
@@ -8116,13 +8268,14 @@ use crate::chat::trajectories::save_trajectory_as;
         let gcx = make_test_gcx().await;
         let config_dir = gcx.config_dir.clone();
         global_configs_try_create_all(&config_dir).await.unwrap();
+        let scope = crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx);
 
         assert_eq!(
-            resolve_subagent_confirmation_defaults(gcx.clone(), "subagent").await,
+            resolve_subagent_confirmation_defaults(gcx.clone(), "subagent", &scope).await,
             (true, true, true)
         );
         assert_eq!(
-            resolve_subagent_confirmation_defaults(gcx.clone(), "title_generation").await,
+            resolve_subagent_confirmation_defaults(gcx.clone(), "title_generation", &scope).await,
             (false, false, false)
         );
 
@@ -8133,9 +8286,13 @@ use crate::chat::trajectories::save_trajectory_as;
         .unwrap();
         crate::yaml_configs::customization_registry::invalidate_all_registry_caches(gcx.clone())
             .await;
+        // A launch never waits for the reload: it reads the committed definition, which the
+        // background load replaces with the saved one.
+        let _ = resolve_subagent_confirmation_defaults(gcx.clone(), "subagent", &scope).await;
+        gcx.committed_registries.settle().await;
 
         assert_eq!(
-            resolve_subagent_confirmation_defaults(gcx, "subagent").await,
+            resolve_subagent_confirmation_defaults(gcx.clone(), "subagent", &scope).await,
             (false, false, false)
         );
     }
@@ -8454,6 +8611,7 @@ use crate::chat::trajectories::save_trajectory_as;
         );
         install_caps(gcx.clone(), caps).await;
         let mut config = test_subchat_config();
+        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::Global);
         config.n_ctx = 200_000;
         let system = ChatMessage::new("system".into(), "  ORIGINAL SYSTEM\n".into());
         assert!(system.message_id.is_empty());
@@ -8492,7 +8650,8 @@ use crate::chat::trajectories::save_trajectory_as;
     async fn subchat_reactive_compaction_unavailable_model_has_no_fallback_and_preserves_archive() {
         let gcx = make_test_gcx().await;
         install_caps(gcx.clone(), CodeAssistantCaps::default()).await;
-        let config = test_subchat_config();
+        let mut config = test_subchat_config();
+        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::Global);
         let mut messages = vec![
             ChatMessage::new("user".to_string(), "first".to_string()),
             ChatMessage {
@@ -8550,6 +8709,7 @@ use crate::chat::trajectories::save_trajectory_as;
         install_caps(gcx.clone(), CodeAssistantCaps::default()).await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut config = test_subchat_config();
+        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::Global);
         config.parent_tool_call_id = Some("call_1".to_string());
         config.parent_subchat_tx = Some(std::sync::Arc::new(tokio::sync::Mutex::new(tx)));
         let mut messages = vec![
@@ -9132,6 +9292,7 @@ use crate::chat::trajectories::save_trajectory_as;
             buddy_meta: None,
             step_progress: None,
             trace_parent: TraceParent::unattributed(),
+            bound_scope: None,
         };
 
         let thread = stateful_thread_from_config("subchat-1", &config);
@@ -9212,6 +9373,7 @@ use crate::chat::trajectories::save_trajectory_as;
             buddy_meta: None,
             step_progress: None,
             trace_parent: TraceParent::unattributed(),
+            bound_scope: None,
         };
 
         let thread = stateful_thread_from_config("subchat-1", &config);
@@ -9475,6 +9637,7 @@ use crate::chat::trajectories::save_trajectory_as;
             buddy_meta: None,
             step_progress: None,
             trace_parent: TraceParent::unattributed(),
+            bound_scope: None,
         };
         let thread = stateful_thread_from_config("child-ref-chat", &config);
         let mut config = config;

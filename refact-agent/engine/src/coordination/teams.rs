@@ -362,6 +362,7 @@ impl Seat {
         TeamMember {
             role: self.role.clone(),
             agent_chat_id: Some(self.member_chat_id.clone()),
+            agent_id: None,
             agent_branch: self.branch.clone(),
             status: self.status.clone(),
         }

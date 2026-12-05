@@ -258,6 +258,23 @@ impl Registry {
     }
 
     #[cfg(test)]
+    pub(super) fn has_chat_binding(&self, chat_id: &str) -> bool {
+        self.0.slots.lock().unwrap().iter().any(|(key, slot)| {
+            key.chat_id == chat_id && slot.current.lock().unwrap().is_some()
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_current_unrevoked(&self, source: &Source) -> bool {
+        let slots = self.0.slots.lock().unwrap();
+        slots.get(&source.0.key).is_some_and(|slot| {
+            slot.current.lock().unwrap().as_ref().is_some_and(|current| {
+                Arc::ptr_eq(&source.0, &current.0) && !source.is_revoked()
+            })
+        })
+    }
+
+    #[cfg(test)]
     pub(super) async fn block_writers(&self) -> tokio::sync::OwnedSemaphorePermit {
         let capacity = self.0.capacity.available_permits();
         assert!(capacity > 0);
@@ -329,6 +346,15 @@ impl Registry {
         *current = Some(source.clone());
         slot.ready.notify_one();
         Some(source)
+    }
+
+    pub(super) fn revoke_current(&self, key: &SourceKey) {
+        let slots = self.0.slots.lock().unwrap();
+        if let Some(slot) = slots.get(key) {
+            if let Some(source) = slot.current.lock().unwrap().take() {
+                source.revoke();
+            }
+        }
     }
 
     pub(super) fn unbind(&self, source: &Source) {

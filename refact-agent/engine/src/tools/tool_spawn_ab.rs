@@ -20,7 +20,8 @@ use crate::tools::task_tool_helpers::{wait_for_agent_abort, AGENT_ABORT_TIMEOUT}
 use crate::tasks::assignment::{self, Assignment};
 use crate::tools::tool_task_spawn_agent::{
     build_agent_thread_params, scoped_worktree_gate, prepare_agent_worktree_with_suffix,
-    resolve_agent_model, resolve_invoking_planner_chat_id, AcceptedAgentSource, PreparedWorktree,
+    resolve_agent_model, resolve_invoking_planner_chat_id, AcceptedAgentSource,
+    FirstLaunchWorkerSettings, PreparedWorktree,
 };
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
 use crate::worktrees::service::WorktreeService;
@@ -304,6 +305,7 @@ async fn create_variant_session(
     spec: &AbVariantSpec,
     variant: &PreparedAbVariant,
     worktree: WorktreeMeta,
+    initial_settings: FirstLaunchWorkerSettings,
 ) -> Result<(), String> {
     let mut thread = build_agent_thread_params(
         &variant.chat_id,
@@ -315,6 +317,7 @@ async fn create_variant_session(
         planner_chat_id,
         worktree,
     );
+    initial_settings.apply(&mut thread);
     thread.auto_approve_dangerous_commands =
         crate::agents::approval::dangerous_confirmation_enabled(&app, planner_chat_id).await;
     let prompt_instructions = ab_prompt_instructions(card_instructions, spec);
@@ -382,6 +385,7 @@ async fn run_queued_ab_variant(
     dependency_context: String,
     key: &'static str,
     queued: QueuedAbVariant,
+    initial_settings: FirstLaunchWorkerSettings,
 ) -> Result<(), String> {
     use crate::tasks::admission;
     admission::wait_for_permit(&queued.chat_id)
@@ -471,6 +475,7 @@ async fn run_queued_ab_variant(
         &queued.spec,
         &variant,
         variant.prepared.worktree_meta(),
+        initial_settings,
     )
     .await?;
     if execution.is_cancelled() {
@@ -507,6 +512,8 @@ pub(crate) async fn dispatch_ab_variants(
     depth: usize,
 ) -> Result<AbVariants, String> {
     use crate::tasks::admission;
+    let initial_settings =
+        FirstLaunchWorkerSettings::capture(&app, &planner_chat_id, &task_meta.id).await;
     admission::reserve(&app, &a.chat_id, source.project(), root_chat_id, depth)
         .await
         .map_err(|e| e.to_string())?;
@@ -602,6 +609,7 @@ pub(crate) async fn dispatch_ab_variants(
                                     context,
                                     "b",
                                     child.clone(),
+                                    initial_settings,
                                 ))
                                 .catch_unwind()
                                 .await
@@ -642,6 +650,7 @@ pub(crate) async fn dispatch_ab_variants(
                         dependency_context,
                         "a",
                         a.clone(),
+                        initial_settings,
                     )
                     .await
                 };
@@ -1966,6 +1975,10 @@ pub(crate) mod tests {
             let card = board.get_card_mut("T-1").unwrap();
             card.column = "doing".into();
             card.assignee = Some("ab".into());
+            card.agent_chat_id = None;
+            card.agent_branch = None;
+            card.agent_worktree = None;
+            card.agent_worktree_name = None;
             // grep exits 1: real execution is observable without invoking the LLM reviewer.
             card.instructions =
                 "## Acceptance Criteria\n- Verify: `grep missing-sentinel file.txt`".into();

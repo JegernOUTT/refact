@@ -2202,6 +2202,7 @@ async fn run_verifier_review(
         buddy_meta: None,
         step_progress: None,
         trace_parent: crate::subchat::TraceParent::from_parts(parent_chat_id, None),
+        bound_scope: None,
     };
     let message = event(
         EventSubkind::VerifierReport,

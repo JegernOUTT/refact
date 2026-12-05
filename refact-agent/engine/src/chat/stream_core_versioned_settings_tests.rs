@@ -41,6 +41,7 @@ async fn scoped_chat(
         caps_error: None,
         model_id: session.thread.model.clone(),
         draft_receipt: None,
+        committed_modes: None,
     };
     session.attach_settings_dispatch(Some(pin.clone()));
     let execution_abort = session.execution_abort.clone();
@@ -1476,6 +1477,7 @@ fn spawn_scoped_count(
             wake,
             handoff: handoff.clone(),
         }),
+        None,
         params.abort_flag.clone().unwrap(),
     )
     .expect("fixture selects the external counter")

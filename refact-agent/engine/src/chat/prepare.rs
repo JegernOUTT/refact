@@ -30,7 +30,7 @@ use super::types::ThreadParams;
 use refact_chat_api::diagnostics::is_never_model_visible;
 use super::history_limit::{fix_and_limit_messages_history, validate_chat_history};
 use super::linearize::apply_summarization_linearize;
-use super::prompts::prepend_the_right_system_prompt_and_maybe_more_initial_messages;
+use super::prompts::{prepend_with_workspace_discovery, PinnedPrompt};
 use super::config::tokens;
 
 pub(crate) fn model_type_defaults_for_thread<'a>(
@@ -269,6 +269,7 @@ impl std::fmt::Display for PrepareError {
 
 pub struct ChatPrepareOptions {
     pub prepend_system_prompt: bool,
+    pub(crate) pinned_mode_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
     pub allow_at_commands: bool,
     pub allow_tool_prerun: bool,
     pub supports_tools: bool,
@@ -299,6 +300,7 @@ impl Default for ChatPrepareOptions {
     fn default() -> Self {
         Self {
             prepend_system_prompt: true,
+            pinned_mode_scope: None,
             allow_at_commands: true,
             allow_tool_prerun: true,
             supports_tools: true,
@@ -457,6 +459,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     let options = if companion {
         companion_options = ChatPrepareOptions {
             prepend_system_prompt: false,
+            pinned_mode_scope: None,
             allow_at_commands: false,
             allow_tool_prerun: false,
             supports_tools: false,
@@ -554,7 +557,13 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         }
     }
     let mut messages = if options.prepend_system_prompt {
-        let (msgs, _) = prepend_the_right_system_prompt_and_maybe_more_initial_messages(
+        let scope = options.pinned_mode_scope.clone()
+            .or(ccx.lock().await.subchat_scope.clone())
+            .or_else(|| crate::yaml_configs::mode_scope::chat_mode_scope(&app.gcx, thread))
+            .ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?;
+        let (allowed, _) = crate::tools::tools_list::provider_tool_ceiling(&app, &thread.id).await;
+        let pinned = PinnedPrompt { thread, scope: &scope, allowed_tools: &allowed, template: None };
+        prepend_with_workspace_discovery(
             app.clone(),
             messages,
             meta,
@@ -563,9 +572,12 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             prompt_tool_names,
             mode_id,
             model_id,
+            None,
+            Some(&scope),
+            Some(&pinned),
         )
-        .await;
-        msgs
+        .await?
+        .messages
     } else {
         messages
     };

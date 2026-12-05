@@ -560,6 +560,7 @@ fn inject_mcp_lazy_hint(session: &mut ChatSession, total: usize) -> bool {
         .map(|index| index + 1)
         .unwrap_or(0);
     let hint = ChatMessage {
+        extra: [("_engine_unsent_preamble".to_owned(), serde_json::Value::Bool(true))].into_iter().collect(),
         role: "cd_instruction".to_string(),
         tool_call_id: MCP_LAZY_INDEX_MARKER.to_string(),
         content: ChatContent::SimpleText(build_mcp_lazy_hint(total)),
@@ -627,9 +628,11 @@ fn persist_preamble_messages(
             context_insert_idx += 1;
             idx
         };
-        match session.insert_initial_context(insert_idx, msg.clone()) {
+        let mut installed = msg.clone();
+        installed.extra.insert("_engine_unsent_preamble".into(), serde_json::Value::Bool(true));
+        match session.insert_initial_context(insert_idx, installed.clone()) {
             Ok(_) => {
-                active_view.insert(insert_idx.min(active_view.len()), msg.clone());
+                active_view.insert(insert_idx.min(active_view.len()), installed);
                 inserted += 1;
             }
             Err(error) => {
@@ -668,7 +671,7 @@ fn enrichment_insertion_index(
 pub(crate) fn prepare_session_preamble_and_knowledge(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
-) -> futures::future::BoxFuture<'static, Option<AutomaticEnrichment>> {
+) -> futures::future::BoxFuture<'static, Result<Option<AutomaticEnrichment>, PreambleRecovery>> {
     prepare_preamble_for_wake(app, session_arc, None)
 }
 
@@ -676,7 +679,7 @@ pub(super) fn prepare_preamble_for_wake(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
     goal_wake: Option<GoalWakePin>,
-) -> futures::future::BoxFuture<'static, Option<AutomaticEnrichment>> {
+) -> futures::future::BoxFuture<'static, Result<Option<AutomaticEnrichment>, PreambleRecovery>> {
     Box::pin(async move {
         let (turn_id, suppressed) = {
             let mut session = session_arc.lock().await;
@@ -688,7 +691,7 @@ pub(super) fn prepare_preamble_for_wake(
         let Ok(_operation) =
             super::session_runtime::begin_board_operation(&app, &session_arc).await
         else {
-            return None;
+            return Ok(None);
         };
         session_arc
             .lock()
@@ -697,13 +700,35 @@ pub(super) fn prepare_preamble_for_wake(
             .phase("preamble", Instant::now());
         let preamble_span =
             perf_diagnostics::span(PerfComponent::StreamPreamblePrepare, None, None);
-        let admitted_send = session_arc.lock().await.has_pending_settings_dispatch();
-        let preamble = ensure_session_preamble_inner(app.clone(), session_arc.clone());
-        if admitted_send {
-            instant_settings::with_cache_only_caps(preamble).await;
-        } else {
-            preamble.await;
+        // A chat not yet admitted in a scope is admitted before anything resolves in one.
+        crate::yaml_configs::mode_scope::pin_admission_scope(&app.gcx, &session_arc).await;
+        let mut rebound = false;
+        loop {
+            let (admitted_send, modes, mut recovery) = {
+                let mut session = session_arc.lock().await;
+                session.rebind_unsent_reply(&app.gcx);
+                (session.has_pending_settings_dispatch(), session.committed_dispatch_modes(), PreambleRecovery::capture(&session))
+            };
+            let preamble = crate::yaml_configs::customization_registry::with_committed_modes(
+                &app.gcx, modes, ensure_session_preamble_inner(app.clone(), session_arc.clone(), false),
+            );
+            let result = if admitted_send {
+                instant_settings::with_cache_only_caps(preamble).await
+            } else {
+                preamble.await
+            };
+            let Err(reason) = result else { break; };
+            if !rebound && reason == PREAMBLE_SCOPE_CHANGED {
+                let mut session = session_arc.lock().await;
+                if recovery.same_attempt(&session) && session.rebind_unsent_reply(&app.gcx) {
+                    rebound = true;
+                    continue;
+                }
+            }
+            recovery.reason = reason;
+            return Err(recovery);
         }
+        deliver_deferred_memories(&app, &session_arc).await;
         super::request_timing::mark(super::request_timing::Stage::EnrichmentStart);
         let enrichment = prepare_automatic_enrichment(
             &app,
@@ -721,27 +746,542 @@ pub(super) fn prepare_preamble_for_wake(
             // those workers one scheduling opportunity, not a completion wait.
             tokio::task::yield_now().await;
         }
-        enrichment
+        Ok(enrichment)
     })
 }
 
-/// A rebuilt or handed-off context starts without its preamble, so the generation
-/// loop re-checks the active head before every request; the full preamble pipeline
-/// only runs when the system prompt is actually missing.
+/// A rebuilt, handed-off or restored context can lack its governing instructions, so the
+/// generation loop checks the active head before every request and installs them when they are
+/// missing or empty. Err refuses the turn: it never reaches the provider without them.
 pub fn ensure_session_preamble(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
-) -> futures::future::BoxFuture<'static, ()> {
+) -> futures::future::BoxFuture<'static, Result<Governance, String>> {
     Box::pin(async move {
-        let system_missing = {
+        crate::yaml_configs::mode_scope::pin_admission_scope(&app.gcx, &session_arc).await;
+        let governed = {
             let session = session_arc.lock().await;
-            refact_core::active_context::active_context(&session.messages)
-                .is_ok_and(|active| !active.messages.first().is_some_and(|m| m.role == "system"))
+            match refact_core::active_context::active_context(&session.messages) {
+                Ok(active) if governing(&active.messages) != Governing::Present => None,
+                active => Some((
+                    PreambleIdentity::of(&session),
+                    active
+                        .ok()
+                        .and_then(|active| active.messages.into_iter().next()),
+                )),
+            }
         };
-        if system_missing {
-            ensure_session_preamble_inner(app, session_arc).await;
+        if let Some(((identity, thread), head)) = governed {
+            let scope = identity.scope.resolve(&app.gcx);
+            let decided = decision_catalog(&app, &session_arc, &thread, &scope).await;
+            return decide(&app, &thread, identity, scope, head, decided).await;
         }
+        ensure_session_preamble_inner(app, session_arc, true).await
     })
+}
+
+/// The final preparation boundary's decision about a turn's request: the governing message it
+/// leads with, the catalog it offers and the tools and generated instructions that catalog gives
+/// it. Dispatch sends exactly that, so nothing published or refreshed after the decision changes
+/// the turn: the next turn decides again.
+#[derive(Clone)]
+pub struct Governance {
+    identity: PreambleIdentity,
+    /// The mode scope `identity` resolved to when the decision was made.
+    scope: crate::yaml_configs::mode_scope::ModeScope,
+    /// The digest of the active governing message the decision was made on; `None` when it
+    /// carries none: its mode's prompt is explicitly empty (also as the history was sent).
+    head: Option<[u8; 32]>,
+    /// The already-sent wire head (as distinct from `head`, the installed template). Carry
+    /// this pin into transport admission along with `head` to verify both on each attempt.
+    pub(crate) sent_head: Option<SentHeadPin>,
+    catalog: Option<Arc<refact_runtime_api::ToolCatalogSnapshot>>,
+    request: Option<DecidedRequest>,
+}
+
+impl Governance {
+    /// Whether a request whose chat now has `identity` is still the decided one. Only what selects
+    /// the governing request counts: the model, mode and resolved scope. Task custody and
+    /// unrelated setting edits reach the next turn.
+    fn governs(
+        &self,
+        gcx: &crate::global_context::GlobalContext,
+        identity: &PreambleIdentity,
+    ) -> bool {
+        self.identity.mode == identity.mode
+            && self.identity.model == identity.model
+            && (self.identity.scope == identity.scope || self.scope == identity.scope.resolve(gcx))
+    }
+
+    fn provider_pin(&self, chat_id: String) -> ProviderGovernance {
+        ProviderGovernance {
+            chat_id,
+            mode: self.identity.mode.clone(),
+            model: self.identity.model.clone(),
+            binding: self.identity.scope.clone(),
+            scope: self.scope.clone(),
+            head: self.head,
+            sent_head: Arc::new(self.sent_head.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from)),
+        }
+    }
+}
+
+/// The authority of the already prepared prompt, not of current publications. Only the
+/// selection and the live governing head cross the transport boundary, not the catalog.
+#[derive(Clone)]
+pub(crate) struct ProviderGovernance {
+    pub(super) chat_id: String,
+    mode: String,
+    model: String,
+    binding: crate::yaml_configs::mode_scope::ScopeBinding,
+    scope: crate::yaml_configs::mode_scope::ModeScope,
+    head: Option<[u8; 32]>,
+    // Clones for transport retries and ancillary sends share the primary dispatch checkpoint.
+    sent_head: Arc<std::sync::OnceLock<SentHeadPin>>,
+}
+
+impl ProviderGovernance {
+    pub(crate) fn capture(session: &ChatSession) -> Result<ProviderGovernanceSnapshot, String> {
+        let (identity, _) = PreambleIdentity::of(session);
+        let active = refact_core::active_context::active_context(&session.messages)
+            .map_err(|error| error.to_string())?;
+        Ok(ProviderGovernanceSnapshot {
+            chat_id: session.chat_id.clone(),
+            identity,
+            head: head_digest(&active.messages),
+            sent_head: SentHeadPin::capture(&session.thread),
+        })
+    }
+
+    pub(crate) fn scope(&self) -> &crate::yaml_configs::mode_scope::ModeScope {
+        &self.scope
+    }
+
+    pub(super) async fn verify_unsent(
+        &self,
+        gcx: &crate::global_context::GlobalContext,
+        owner: &std::sync::Weak<AMutex<ChatSession>>,
+    ) -> Result<(), String> {
+        let session = owner.upgrade().ok_or(PREAMBLE_SCOPE_CHANGED)?;
+        let mut verified = None;
+        loop {
+            let live = session.lock().await;
+            let binding = self.verify_locked(&live)?;
+            if verified.as_ref() == Some(&binding) {
+                gcx.chat_sessions.owner_guard(&live.chat_id)
+                    .filter(|registered| registered.is_weak_owner(owner))
+                    .ok_or(PREAMBLE_SCOPE_CHANGED)?;
+                return Ok(());
+            }
+            drop(live);
+            self.verify_rebound_scope(gcx, &binding)?;
+            verified = Some(binding);
+        }
+    }
+
+    pub(super) fn verify_locked(
+        &self,
+        session: &ChatSession,
+    ) -> Result<crate::yaml_configs::mode_scope::ScopeBinding, String> {
+        let (live, _) = PreambleIdentity::of(session);
+        let worktree_root = |binding: &crate::yaml_configs::mode_scope::ScopeBinding| {
+            binding.worktree.as_ref().map(|worktree| worktree.root.clone())
+        };
+        if session.closed
+            || session.chat_id != self.chat_id
+            || live.mode != self.mode
+            || live.model != self.model
+            || worktree_root(&live.scope) != worktree_root(&self.binding)
+        {
+            return Err(PREAMBLE_SCOPE_CHANGED.to_owned());
+        }
+        let active = refact_core::active_context::active_context(&session.messages)
+            .map_err(|error| error.to_string())?;
+        if head_digest(&active.messages) != self.head {
+            return Err(UNGOVERNED_DISPATCH.to_owned());
+        }
+        if let Some(pin) = self.sent_head.get() {
+            pin.verify_locked(session)?;
+        }
+        Ok(live.scope)
+    }
+
+    /// Only call while committing the first checkpoint under this pin's exact owner lock.
+    pub(super) fn pin_committed_sent_head(&self, session: &ChatSession) {
+        if let Some(head) = SentHeadPin::capture(&session.thread) {
+            self.sent_head.get_or_init(|| head);
+        }
+    }
+
+    /// Resolve the project's current mapping outside the session lock and then recheck the
+    /// binding under that lock. Registry publications and task custody are not send authority.
+    pub(super) fn verify_rebound_scope(
+        &self,
+        gcx: &crate::global_context::GlobalContext,
+        binding: &crate::yaml_configs::mode_scope::ScopeBinding,
+    ) -> Result<(), String> {
+        if binding.resolve(gcx) != self.scope {
+            return Err(PREAMBLE_SCOPE_CHANGED.to_owned());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct ProviderGovernanceSnapshot {
+    chat_id: String,
+    identity: PreambleIdentity,
+    head: Option<[u8; 32]>,
+    sent_head: Option<SentHeadPin>,
+}
+
+impl ProviderGovernanceSnapshot {
+    pub(crate) fn resolve(self, gcx: &crate::global_context::GlobalContext) -> ProviderGovernance {
+        let scope = self.identity.scope.resolve(gcx);
+        ProviderGovernance {
+            chat_id: self.chat_id,
+            mode: self.identity.mode,
+            model: self.identity.model,
+            binding: self.identity.scope,
+            scope,
+            head: self.head,
+            sent_head: Arc::new(self.sent_head.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from)),
+        }
+    }
+}
+
+/// The tools a decided request offers its model and the code-mode view of them, and its
+/// governing message with the generated instructions rendered for them.
+#[derive(Clone)]
+struct DecidedRequest {
+    supports_tools: bool,
+    view: RequestView,
+    head: Option<ChatMessage>,
+}
+
+/// The tools a request offers and the code-mode authority its generated instructions describe.
+#[derive(Clone)]
+struct RequestView {
+    tools: Vec<refact_tool_api::ToolDesc>,
+    code_mode: Option<refact_chat_api::CodeModeStatus>,
+    authorized: Option<Vec<refact_tool_api::ToolDesc>>,
+    mcp_lazy_active: bool,
+    restricted: bool,
+    authority: crate::tools::tools_list::ProviderToolCeiling,
+    scope: crate::yaml_configs::mode_scope::ModeScope,
+}
+
+impl RequestView {
+    fn code_mode_active(&self) -> bool {
+        self.code_mode.as_ref().is_some_and(|status| status.active)
+    }
+}
+
+/// The tools `catalog` offers a request of `thread` and their code-mode view. `allowed_tools` is
+/// the command allowance captured with the chat's scope, not a second read of its session.
+async fn request_view(
+    app: &AppState,
+    thread: &ThreadParams,
+    chat_id: &str,
+    supports_tools: bool,
+    catalog: &refact_runtime_api::ToolCatalogSnapshot,
+    allowed_tools: Vec<String>,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
+) -> RequestView {
+    use crate::tools::tools_list::{
+        project_provider_tools, provider_tool_allowed, provider_tool_ceiling_with,
+    };
+    let authority = provider_tool_ceiling_with(app, chat_id, allowed_tools).await;
+    let (tools, code_mode) =
+        project_provider_tools(app, thread, supports_tools, &catalog.index.tools, |name| {
+            provider_tool_allowed(&authority, name)
+        })
+        .await;
+    let mut tools = tools.into_owned();
+    let active = code_mode.as_ref().is_some_and(|status| status.active);
+    let (authorized, mcp_lazy_active, restricted) = if active {
+        let (authorized, lazy, restricted) = crate::tools::tools_list::render_code_mode_authority(
+            scope,
+            &catalog.index,
+            &authority,
+            &mut tools,
+        )
+        .await;
+        // Borrowed: every catalog tool is authorized.
+        let authorized = match authorized {
+            std::borrow::Cow::Owned(authorized) => Some(authorized),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        (authorized, lazy, restricted)
+    } else {
+        (None, catalog.index.mcp_lazy_mode, false)
+    };
+    RequestView {
+        tools,
+        code_mode,
+        authorized,
+        mcp_lazy_active,
+        restricted,
+        authority,
+        scope: scope.clone(),
+    }
+}
+
+pub(crate) const SENT_HEAD_CHANGED: &str = "This chat's governing instructions differ from the previously sent head. \
+    No request was sent. Rebuild the context or start a new chat.";
+
+/// Present only for a frozen system message backed by a sent-provider checkpoint. Ordinary
+/// publications do not reset that checkpoint; a committed rebuild/repair does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SentHeadPin([u8; 32]);
+
+impl SentHeadPin {
+    fn text(thread: &ThreadParams) -> Option<&str> {
+        thread.sent_provider_history.as_ref()?;
+        thread.frozen_request_prefix.as_ref()?.system_prompt.as_deref()
+    }
+
+    fn capture(thread: &ThreadParams) -> Option<Self> {
+        use sha2::Digest;
+        Some(Self(sha2::Sha256::digest(Self::text(thread)?.as_bytes()).into()))
+    }
+
+    pub(crate) fn verify_locked(self, session: &ChatSession) -> Result<(), &'static str> {
+        if Self::capture(&session.thread) == Some(self) {
+            Ok(())
+        } else {
+            Err(SENT_HEAD_CHANGED)
+        }
+    }
+}
+
+/// A frozen prefix is not a source of literal governing instructions. The head as sent can
+/// differ from the installed message only where the renderer substituted its generated section.
+fn sent_generated_head(installed: &str, sent: &str) -> bool {
+    if sent.trim().is_empty() {
+        return false;
+    }
+    if installed == sent {
+        return true;
+    }
+    const MARKER: &str = "%CODE_MODE%";
+    let range = super::prompt_snippets::python_instructions_range(installed)
+        .or_else(|| installed.find(MARKER).map(|start| start..start + MARKER.len()));
+    let Some(range) = range else {
+        return false;
+    };
+    let Some(section) = sent
+        .strip_prefix(&installed[..range.start])
+        .and_then(|text| text.strip_suffix(&installed[range.end..]))
+    else {
+        return false;
+    };
+    // A turn without Python renders an empty section; a marker replacement can have a
+    // trailing newline. Never accept an extra literal rule inside the substituted section.
+    let section = section.strip_suffix('\n').unwrap_or(section);
+    section.is_empty()
+        || super::prompt_snippets::python_instructions_range(section) == Some(0..section.len())
+}
+
+/// Renders the generated instructions of the governing message in `messages` for `view`.
+async fn refresh_generated_instructions(
+    app: &AppState,
+    messages: &mut [ChatMessage],
+    thread: &ThreadParams,
+    catalog: &refact_runtime_api::ToolCatalogSnapshot,
+    view: &RequestView,
+) -> Result<(), &'static str> {
+    // A publication can change the examples a new chat would get, but cannot edit a head
+    // already sent to the provider. A rebuild or explicit exposure toggle clears the checkpoint.
+    if let Some(sent) = SentHeadPin::text(thread) {
+        let installed = messages
+            .first_mut()
+            .filter(|message| message.role == "system")
+            .and_then(|message| match &mut message.content {
+                ChatContent::SimpleText(text) => Some(text),
+                _ => None,
+            })
+            .ok_or(SENT_HEAD_CHANGED)?;
+        if !sent_generated_head(installed, sent) {
+            return Err(SENT_HEAD_CHANGED);
+        }
+        if installed != sent {
+            *installed = sent.to_owned();
+        }
+        return Ok(());
+    }
+    super::prompts::refresh_code_mode_prompt_with(
+        app,
+        messages,
+        thread,
+        view.authorized.as_deref().unwrap_or(&catalog.index.tools),
+        &view.tools,
+        view.code_mode_active(),
+        view.mcp_lazy_active,
+        view.restricted,
+        super::prompts::PromptAuthority::Projected(&view.authority, &view.scope),
+    )
+    .await;
+    Ok(())
+}
+
+/// The decision for a turn whose active governing message is `head`: the request its catalog
+/// gives the turn's model, with that message as the request sends it.
+async fn decide(
+    app: &AppState,
+    thread: &ThreadParams,
+    identity: PreambleIdentity,
+    scope: crate::yaml_configs::mode_scope::ModeScope,
+    head: Option<ChatMessage>,
+    decided: Option<(Arc<refact_runtime_api::ToolCatalogSnapshot>, bool, Vec<String>)>,
+) -> Result<Governance, String> {
+    let digest = head_digest(head.as_slice());
+    let sent_head = SentHeadPin::capture(thread);
+    let Some((catalog, supports_tools, allowed_tools)) = decided else {
+        return Ok(Governance {
+            identity,
+            scope,
+            head: digest,
+            sent_head,
+            catalog: None,
+            request: None,
+        });
+    };
+    let view = request_view(
+        app,
+        thread,
+        &thread.id,
+        supports_tools,
+        &catalog,
+        allowed_tools,
+        &scope,
+    )
+    .await;
+    let stored = head.filter(|message| message.role == "system");
+    let mut head = stored.iter().cloned().collect::<Vec<_>>();
+    refresh_generated_instructions(app, &mut head, thread, &catalog, &view).await?;
+    // Rendering its generated instructions never leaves a governing message without content: a
+    // catalog that lost the tools they describe applies when the message is next installed.
+    if governing(&head) != Governing::Present {
+        head = stored.into_iter().collect();
+    }
+    Ok(Governance {
+        identity,
+        scope,
+        head: digest,
+        sent_head,
+        catalog: Some(catalog),
+        request: Some(DecidedRequest {
+            supports_tools,
+            view,
+            head: head.into_iter().next(),
+        }),
+    })
+}
+
+/// The catalog a turn's governance is decided with and its request is sent with, and whether the
+/// turn's model takes tools: the chat's own catalog when it matches the turn's intent, else its
+/// scope's current one. `None` when the turn's model is unknown.
+async fn decision_catalog(
+    app: &AppState,
+    session_arc: &Arc<AMutex<ChatSession>>,
+    thread: &ThreadParams,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
+) -> Option<(Arc<refact_runtime_api::ToolCatalogSnapshot>, bool, Vec<String>)> {
+    let intent = tool_catalog_intent_for_thread(app, thread).await;
+    let (cached, chat_id, allowed_tools) = {
+        let session = session_arc.lock().await;
+        (
+            session
+                .tool_catalog
+                .clone()
+                .filter(|catalog| catalog.intent == intent),
+            session.chat_id.clone(),
+            session.active_command.allowed_tools.clone(),
+        )
+    };
+    let caps = instant_settings::published_caps(&app.gcx).await.ok()?;
+    let model = crate::caps::resolve_chat_model(caps, &thread.model).ok()?;
+    if let Some(cached) = cached {
+        return Some((cached, model.supports_tools, allowed_tools));
+    }
+    let execution_scope = thread
+        .worktree
+        .as_ref()
+        .map(|worktree| worktree.root.to_string_lossy().into_owned());
+    let catalog = app
+        .tool_registry
+        .acquire_tool_catalog_in_scope(
+            &thread.mode,
+            Some(&model.base.id),
+            execution_scope.as_deref(),
+            intent,
+            Some(&scope.to_catalog()),
+        )
+        .await;
+    let catalog = crate::tools::tools_list::filter_tool_catalog_for_chat_with(
+        app,
+        &chat_id,
+        &allowed_tools,
+        catalog,
+    )
+    .await;
+    Some((catalog, model.supports_tools, allowed_tools))
+}
+/// The digest of the governing system message at the head of `messages`, if one leads them.
+fn head_digest(messages: &[ChatMessage]) -> Option<[u8; 32]> {
+    use sha2::Digest;
+    let head = messages.first().filter(|message| message.role == "system")?;
+    let content = head.content.content_text_only();
+    (!content.trim().is_empty()).then(|| sha2::Sha256::digest(content.as_bytes()).into())
+}
+
+/// Only for a refusal proven to precede handoff. `start_stream` installed an empty assistant
+/// draft with this attempt's unique ID. Never clear a replacement draft or accepted output.
+fn refuse_unsent_draft(session: &mut ChatSession, draft_id: &str) {
+    if session.runtime.state != SessionState::Generating
+        || session.draft_usage.is_some()
+        || !session.draft_message.as_ref().is_some_and(|draft| {
+            draft.message_id == draft_id
+                && draft.role == "assistant"
+                && matches!(&draft.content, ChatContent::SimpleText(text) if text.is_empty())
+                && draft.finish_reason.is_none()
+                && draft.reasoning_content.is_none()
+                && draft.thinking_blocks.is_none()
+                && draft.tool_calls.is_none()
+                && draft.server_content_blocks.is_empty()
+                && draft.citations.is_empty()
+                && draft.usage.is_none()
+                && draft.extra.is_empty()
+        })
+    {
+        return;
+    }
+    // Removes the draft and resets its usage/timestamp; does not pause, enqueue, or retry.
+    session.discard_draft_for_pause();
+    finish_preamble_recovery(session, SENT_HEAD_CHANGED.to_owned());
+}
+
+use super::notifications::{DeliveryState, RecoveryCode};
+
+fn preamble_recovery_details(reason: &str) -> (RecoveryCode, &'static str) {
+    if reason == SENT_HEAD_CHANGED {
+        (RecoveryCode::ContextRebuildRequired, "The governing instructions differ from those already sent.")
+    } else if reason == PREAMBLE_SCOPE_CHANGED || reason == SETTINGS_DISPATCH_REFUSED
+        || reason.starts_with("the confirmed draft")
+    {
+        (RecoveryCode::AuthorityChanged, "Reply did not start because its configuration or authority changed.")
+    } else if reason == PREAMBLE_PROVIDER_UNAVAILABLE {
+        (RecoveryCode::ProviderUnavailable, PREAMBLE_PROVIDER_UNAVAILABLE)
+    } else if reason.starts_with(PREAMBLE_MODE_UNAVAILABLE) {
+        (RecoveryCode::ModeUnavailable, PREAMBLE_MODE_UNAVAILABLE)
+    } else {
+        (RecoveryCode::PreambleUnavailable, "Reply did not start because its governing instructions could not be prepared.")
+    }
+}
+
+fn finish_preamble_recovery(session: &mut ChatSession, reason: String) {
+    let (code, message) = preamble_recovery_details(&reason);
+    session.finish_recoverable_reply(code, DeliveryState::KnownUnsent, message);
 }
 
 /// Only call with metadata copied from a live, trusted session. Stateless callers
@@ -773,155 +1313,634 @@ pub(crate) async fn tool_catalog_intent_for_thread(
     }
 }
 
-async fn ensure_session_preamble_inner(app: AppState, session_arc: Arc<AMutex<ChatSession>>) {
-    let gcx = app.gcx.clone();
-    let revision = super::preamble_cache::Revision::read(&gcx);
-    let (thread, chat_id, settings_revision, authority, has_system, has_project_context) = {
-        let session = session_arc.lock().await;
-        if provider_history_started(&session) {
+type DispatchIdentity = Arc<std::sync::Mutex<instant_settings::CompressionCapFence>>;
+
+fn preamble_dispatch(session: &ChatSession) -> Option<DispatchIdentity> {
+    session.settings.lock().unwrap().awaiting_dispatch.as_ref()
+        .map(|pin| pin.compression_cap.clone())
+}
+
+pub(crate) struct PreambleRecovery {
+    reason: String,
+    execution: Arc<AtomicBool>,
+    turn_id: Option<u32>,
+    dispatch: Option<DispatchIdentity>,
+}
+
+impl PreambleRecovery {
+    fn capture(session: &ChatSession) -> Self {
+        Self {
+            reason: "the preamble inputs changed".into(),
+            execution: session.execution_abort.clone(),
+            turn_id: active_progress_turn(session),
+            dispatch: preamble_dispatch(session),
+        }
+    }
+
+    fn same_attempt(&self, session: &ChatSession) -> bool {
+        Arc::ptr_eq(&self.execution, &session.execution_abort)
+            && self.turn_id == active_progress_turn(session)
+            && match (&self.dispatch, preamble_dispatch(session)) {
+                (Some(expected), Some(current)) => Arc::ptr_eq(expected, &current),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    async fn report(self, app: &AppState, session_arc: &Arc<AMutex<ChatSession>>) {
+        let mut session = session_arc.lock().await;
+        warn!(chat_id = %session.chat_id, reason = self.reason, "Preamble admission refused");
+        let Some(_owner) = app.chat.sessions.owner_guard(&session.chat_id)
+            .filter(|owner| owner.is_owner(session_arc)) else { return; };
+        if !self.same_attempt(&session) || !instant_settings::admission_scope_open(&session) {
             return;
         }
-        let active = match refact_core::active_context::active_context(&session.messages) {
-            Ok(active) => active.messages,
-            Err(error) => {
-                warn!("Skipping preamble for {}: {}", session.chat_id, error);
-                return;
-            }
+        if preamble_cancelled(app, &session) {
+            session.advance_current_turn_progress(TurnProgressStage::Cancelled);
+        } else {
+            finish_preamble_recovery(&mut session, self.reason);
+        }
+        drop(session);
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
+    }
+}
+
+fn preamble_cancelled(app: &AppState, session: &ChatSession) -> bool {
+    app.gcx.shutdown.is_cancelled()
+        || app.runtime.shutdown_flag.load(Ordering::Acquire)
+        || session.execution_abort.load(Ordering::Acquire)
+        || session.execution_cancellation.is_cancelled()
+        || session.user_interrupt_flag.load(Ordering::Acquire)
+}
+
+/// What a chat's governing instructions are built from: the running turn's pinned settings and
+/// the chat's scope binding (its worktree, project root or admission scope), which resolves to
+/// the one mode scope every lookup of the turn uses. Edits to anything else never discard
+/// prepared instructions.
+#[derive(Clone, PartialEq)]
+struct PreambleIdentity {
+    mode: String,
+    model: String,
+    include_project_info: bool,
+    task_meta: Option<TaskMeta>,
+    scope: crate::yaml_configs::mode_scope::ScopeBinding,
+}
+
+impl PreambleIdentity {
+    fn of(session: &ChatSession) -> (Self, ThreadParams) {
+        let mut thread = session.effective_thread();
+        thread.model = effective_generation_model(
+            &thread.model,
+            session.active_command.model_override.as_deref(),
+        )
+        .to_owned();
+        let mut scope = crate::yaml_configs::mode_scope::ScopeBinding::of(session);
+        scope.worktree = thread.worktree.clone();
+        let identity = Self {
+            mode: thread.mode.clone(),
+            model: thread.model.clone(),
+            include_project_info: thread.include_project_info,
+            task_meta: thread.task_meta.clone(),
+            scope,
         };
-        let has_sys = active.first().is_some_and(|m| m.role == "system");
-        let has_proj = active.iter().any(|m| {
-            m.role == "context_file"
-                && m.tool_call_id == crate::chat::system_context::PROJECT_CONTEXT_MARKER
-        });
+        (identity, thread)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Governing {
+    Present,
+    Missing,
+    Empty,
+}
+
+fn governing(active: &[ChatMessage]) -> Governing {
+    match active.first() {
+        Some(message) if message.role == "system" => {
+            if message.content.content_text_only().trim().is_empty() {
+                Governing::Empty
+            } else {
+                Governing::Present
+            }
+        }
+        _ => Governing::Missing,
+    }
+}
+
+pub(super) const PREAMBLE_SCOPE_CHANGED: &str = "This chat's mode, model, task, worktree or project changed \
+    while its instructions were being prepared. Send the message again.";
+
+pub(super) const UNGOVERNED_DISPATCH: &str = "This chat's instructions were missing from the request, so it \
+    was not sent. Send the message again.";
+
+const PREAMBLE_PROVIDER_UNAVAILABLE: &str = "Reply did not start because the selected provider or model is unavailable.";
+const PREAMBLE_MODE_UNAVAILABLE: &str = "Reply did not start because the selected mode is unavailable.";
+
+/// What a chat's mode decides about the system message that governs its requests.
+enum Policy {
+    /// A special mode's mixer builds the system message itself.
+    Mixer(String),
+    /// The mode's prompt is explicitly empty: its requests carry no governing message.
+    Empty,
+    /// The mode's prompt template: its rendering must govern every request.
+    Prompt(String),
+}
+
+/// The policy of the chat's mode in `scope`. Err refuses the turn: the mode is unavailable.
+async fn mode_policy(
+    app: &AppState,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
+    thread: &ThreadParams,
+) -> Result<Policy, String> {
+    let canonical = crate::call_validation::canonical_mode_id(&thread.mode)
+        .unwrap_or_else(|_| "agent".to_string());
+    let base = super::prompts::resolve_mode_system_prompt(
+        app.clone(),
+        Some(scope),
+        &thread.mode,
+        Some(&thread.model),
+    )
+    .await?;
+    Ok(if matches!(canonical.as_str(), "configurator" | "setup") {
+        Policy::Mixer(base)
+    } else if base.trim().is_empty() {
+        Policy::Empty
+    } else {
+        Policy::Prompt(base)
+    })
+}
+
+/// Builds the same special-mode head used for a fresh chat, without altering its history.
+async fn mixer_system_content(
+    app: &AppState,
+    meta: &ChatMeta,
+    tool_names: std::collections::HashSet<String>,
+    pinned: &super::prompts::PinnedPrompt<'_>,
+    template: &str,
+) -> String {
+    let mut scratch = vec![ChatMessage::new("user".to_string(), String::new())];
+    let mut streamed = crate::scratchpads::scratchpad_utils::HasRagResults::new();
+    super::prompts::mix_special_mode_messages(
+        app, meta, &mut scratch, &mut streamed, template.to_owned(), tool_names, pinned.scope,
+        &pinned.thread.task_meta, Some(pinned),
+    ).await;
+    scratch
+        .first()
+        .filter(|message| message.role == "system")
+        .map(|message| message.content.content_text_only())
+        .unwrap_or_default()
+}
+
+fn rendered_empty(mode: &str) -> String {
+    format!(
+        "This chat's instructions could not be prepared: mode '{mode}' has a prompt, but it \
+         rendered empty with this chat's settings (for example, with project information turned \
+         off). Change the mode's prompt or the chat's settings and send the message again."
+    )
+}
+
+/// The record of a history governed by its mode's explicitly empty prompt in `scope`.
+fn empty_prompt_governance(
+    thread: &ThreadParams,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
+) -> refact_chat_api::EmptyPromptGovernance {
+    refact_chat_api::EmptyPromptGovernance {
+        mode: crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&thread.mode)
+            .to_string(),
+        scope_root: scope.root().map(std::path::Path::to_path_buf),
+    }
+}
+
+/// Saved with the chat's next snapshot, which the turn's reply causes. A restore without it
+/// treats the empty head as ungoverned and repairs it like a context rebuild.
+fn record_governance(
+    session: &mut ChatSession,
+    record: Option<refact_chat_api::EmptyPromptGovernance>,
+) {
+    if session.empty_prompt_governance != record {
+        session.empty_prompt_governance = record;
+    }
+}
+
+/// Builds governing instructions from the turn's pinned settings in the chat's scope and installs
+/// them into the live turn while that identity holds. The mode's policy decides: a prompt governs
+/// every request, an explicitly empty prompt none. A fresh chat gets its whole preamble. A history
+/// sent under an explicitly empty prompt keeps its head while it is the history as sent, so a
+/// prompt published for that mode later applies at the next context boundary. A history without
+/// the governing message its mode requires is repaired like a context rebuild: the message is
+/// installed and its provider history starts afresh. Err refuses the turn.
+/// `dispatching`: the decision is for a request about to be sent, not for turn preparation.
+async fn ensure_session_preamble_inner(
+    app: AppState,
+    session_arc: Arc<AMutex<ChatSession>>,
+    dispatching: bool,
+) -> Result<Governance, String> {
+    let gcx = app.gcx.clone();
+    let (attempt, draft, modes, revision) = {
+        let session = session_arc.lock().await;
+        let settings = session.settings.lock().unwrap();
+        let draft = settings.awaiting_dispatch.as_ref().and_then(|pin| pin.draft_receipt.clone());
+        drop(settings);
         (
-            session.thread.clone(),
-            session.chat_id.clone(),
+            PreambleRecovery::capture(&session),
+            draft,
+            session.committed_dispatch_modes(),
             session.settings_revision(),
-            session.work_project_root.clone(),
-            has_sys,
-            has_proj,
         )
     };
-
-    let needs_preamble = !has_system || (!has_project_context && thread.include_project_info);
-
-    // Populated inside `needs_preamble`; used after to inject the MCP lazy-mode hint message.
-    let mut mcp_lazy_total: Option<usize> = None;
-
-    if needs_preamble {
-        let caps_span = perf_diagnostics::span(PerfComponent::PreambleCaps, None, None);
-        let caps = match instant_settings::published_caps(&gcx).await {
-            Ok(caps) => caps,
-            Err(e) => {
-                caps_span.finish(PerfOutcome::Failure, None, None, None, None);
-                warn!("Failed to load caps for preamble: {}", e.message);
-                return;
+    let discovery_revision = draft.as_ref().map(|_| super::preamble_cache::Revision::read(&gcx));
+    let (privacy, privacy_commit) = {
+        let privacy = gcx.privacy_settings.read().unwrap();
+        (privacy.clone(), gcx.privacy_commit.current())
+    };
+    let captured = {
+        let session = session_arc.lock().await;
+        let (identity, thread) = PreambleIdentity::of(&session);
+        match refact_core::active_context::active_context(&session.messages) {
+            Ok(active) => {
+                let report_index = active.report_index;
+                let active = active.messages;
+                let active_snapshot = active.clone();
+                let has_proj = active.iter().any(|m| {
+                    m.role == "context_file"
+                        && m.tool_call_id == crate::chat::system_context::PROJECT_CONTEXT_MARKER
+                });
+                Ok((
+                    identity,
+                    thread,
+                    session.chat_id.clone(),
+                    provider_history_started(&session),
+                    session.thread.sent_provider_history.is_some(),
+                    governing(&active),
+                    has_proj,
+                    report_index,
+                    active_snapshot,
+                    active,
+                    session.empty_prompt_governance.clone(),
+                    session.active_command.allowed_tools.clone(),
+                ))
             }
-        };
-        let model_rec = match crate::caps::resolve_chat_model(caps.clone(), &thread.model) {
-            Ok(rec) => rec,
-            Err(e) => {
-                caps_span.finish(PerfOutcome::Failure, None, None, None, None);
-                warn!("Failed to resolve model for preamble: {}", e);
-                return;
+            Err(error) => {
+                warn!("Skipping preamble for {}: {}", session.chat_id, error);
+                Err(identity)
             }
-        };
-        caps_span.finish(PerfOutcome::Success, None, None, None, None);
-
-        let execution_scope = thread
-            .worktree
-            .as_ref()
-            .map(|worktree| worktree.root.to_string_lossy().into_owned());
-        let intent = tool_catalog_intent_for_thread(&app, &thread).await;
-        let catalog_span = perf_diagnostics::span(PerfComponent::PreambleCatalog, None, None);
-        let tools_for_mode = app
-            .tool_registry
-            .acquire_tool_catalog_with_intent(
-                &thread.mode,
-                Some(&model_rec.base.id),
-                execution_scope.as_deref(),
-                intent,
-            )
-            .await;
-        let tools_for_mode =
-            crate::tools::tools_list::filter_tool_catalog_for_chat(&app, &chat_id, tools_for_mode)
-                .await;
-        catalog_span.finish(PerfOutcome::Success, None, None, None, None);
-        let tools_for_mode = &tools_for_mode.index;
-        if tools_for_mode.mcp_lazy_mode {
-            mcp_lazy_total = Some(tools_for_mode.mcp_total_count);
         }
-        let tool_names: std::collections::HashSet<String> = tools_for_mode
-            .tools
-            .iter()
-            .map(|t| t.name.clone())
-            .collect();
-
-        let meta = ChatMeta {
-            chat_id: chat_id.clone(),
-            chat_mode: thread.mode.clone(),
-            chat_remote: false,
-            current_config_file: String::new(),
-            context_tokens_cap: thread.context_tokens_cap,
-            include_project_info: thread.include_project_info,
-            request_attempt_id: Uuid::new_v4().to_string(),
-            worktree: thread.worktree.clone(),
-        };
-
-        let prompt_span = perf_diagnostics::span(PerfComponent::PreamblePrompt, None, None);
-        let messages = {
-            let session = session_arc.lock().await;
-            match refact_core::active_context::active_context(&session.messages) {
-                Ok(active) => active.messages,
-                Err(error) => {
-                    warn!("Skipping preamble for {}: {}", session.chat_id, error);
-                    return;
-                }
+    };
+    let (
+        identity,
+        thread,
+        chat_id,
+        history,
+        sent,
+        governed,
+        has_project_context,
+        active_report_index,
+        active_snapshot,
+        messages,
+        recorded,
+        allowed_tools,
+    ) = match captured {
+        Ok(captured) => captured,
+        Err(identity) => {
+            let scope = identity.scope.resolve(&gcx);
+            return Ok(Governance {
+                identity,
+                scope,
+                head: None,
+                sent_head: None,
+                catalog: None,
+                request: None,
+            });
+        }
+    };
+    let scope = identity.scope.resolve(&gcx);
+    let draft_provider = if let Some((receipt, captured)) = draft.as_ref().zip(discovery_revision.as_ref()) {
+        if identity.scope.project_root != receipt.effective_project_root
+            || captured.discovery_roots() != receipt.discovery_roots.as_slice()
+            || captured.try_pin_workspace(&gcx).is_none()
+        {
+            return Err("the confirmed draft workspace changed".into());
+        }
+        let provider = receipt.provider_pin(&receipt.thread.model);
+        if thread.model != receipt.thread.model || provider.verify_published(&gcx.provider_dispatch_authority).is_err() {
+            return Err("the confirmed draft provider changed".into());
+        }
+        Some(provider)
+    } else {
+        None
+    };
+    let policy = match mode_policy(&app, &scope, &thread).await {
+        Ok(policy) => {
+            #[cfg(test)]
+            if let Some(hook) = preamble_hooks::at(&chat_id, preamble_hooks::Point::AfterPolicy) {
+                hook().await;
             }
+            policy
+        }
+        Err(reason) => {
+            // The point where its instructions would have been installed refuses the turn.
+            #[cfg(test)]
+            if let Some(hook) = preamble_hooks::at(&chat_id, preamble_hooks::Point::BeforeInstall)
+            {
+                hook().await;
+            }
+            tracing::debug!(%reason, "Mode policy unavailable for preamble");
+            return Err(format!("{PREAMBLE_MODE_UNAVAILABLE} {reason}"));
+        }
+    };
+    let empty_record = empty_prompt_governance(&thread, &scope);
+    // The history the provider holds was sent under this mode's explicitly empty prompt.
+    let sent_empty = history && sent && recorded.as_ref() == Some(&empty_record);
+    let initial = !history
+        && (governed == Governing::Missing
+            || (!has_project_context && thread.include_project_info));
+    // A history without the message its mode governs with: a prompt's, or the one a special
+    // mode's mixer builds, which only a fresh chat gets from the mixer itself.
+    let repair = governed != Governing::Present
+        && match policy {
+            Policy::Prompt(_) => (history || governed == Governing::Empty) && !sent_empty,
+            Policy::Mixer(_) => history || governed == Governing::Empty,
+            Policy::Empty => false,
         };
+    if !initial && !repair {
+        if matches!(policy, Policy::Empty) {
+            let mut session = session_arc.lock().await;
+            if PreambleIdentity::of(&session).0 == identity {
+                record_governance(&mut session, Some(empty_record));
+            }
+        }
+        let decided = match dispatching {
+            true => decision_catalog(&app, &session_arc, &thread, &scope).await,
+            false => None,
+        };
+        let head = messages.into_iter().next();
+        return decide(&app, &thread, identity, scope, head, decided).await;
+    }
+    let unavailable =
+        |reason: String| format!("This chat's instructions could not be prepared: {reason}");
+
+    let caps_span = perf_diagnostics::span(PerfComponent::PreambleCaps, None, None);
+    let caps = match if let Some(receipt) = &draft {
+        Ok((receipt.caps.clone(), receipt.published.clone()))
+    } else {
+        instant_settings::published_caps_with_authority(&gcx).await
+    } {
+        Ok(caps) => caps,
+        Err(e) => {
+            caps_span.finish(PerfOutcome::Failure, None, None, None, None);
+            return Err(if e.message == SETTINGS_DISPATCH_REFUSED {
+                SETTINGS_DISPATCH_REFUSED
+            } else {
+                PREAMBLE_PROVIDER_UNAVAILABLE
+            }.into());
+        }
+    };
+    let (caps, publication) = caps;
+    let model_rec = match crate::caps::resolve_chat_model(caps.clone(), &thread.model) {
+        Ok(rec) => rec,
+        Err(_) => {
+            caps_span.finish(PerfOutcome::Failure, None, None, None, None);
+            return Err(PREAMBLE_PROVIDER_UNAVAILABLE.into());
+        }
+    };
+    caps_span.finish(PerfOutcome::Success, None, None, None, None);
+
+    let execution_scope = thread
+        .worktree
+        .as_ref()
+        .map(|worktree| worktree.root.to_string_lossy().into_owned());
+    let intent = tool_catalog_intent_for_thread(&app, &thread).await;
+    let catalog_span = perf_diagnostics::span(PerfComponent::PreambleCatalog, None, None);
+    let tools_for_mode = app
+        .tool_registry
+        .acquire_tool_catalog_in_scope(
+            &thread.mode,
+            Some(&model_rec.base.id),
+            execution_scope.as_deref(),
+            intent,
+            Some(&scope.to_catalog()),
+        )
+        .await;
+    let tools_for_mode = crate::tools::tools_list::filter_tool_catalog_for_chat_with(
+        &app,
+        &chat_id,
+        &allowed_tools,
+        tools_for_mode,
+    )
+    .await;
+    catalog_span.finish(PerfOutcome::Success, None, None, None, None);
+    let decided_catalog = tools_for_mode.clone();
+    let tools_for_mode = &tools_for_mode.index;
+    let mcp_lazy_total =
+        (initial && tools_for_mode.mcp_lazy_mode).then_some(tools_for_mode.mcp_total_count);
+    let tool_names: std::collections::HashSet<String> = tools_for_mode
+        .tools
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+
+    let meta = ChatMeta {
+        chat_id: chat_id.clone(),
+        chat_mode: thread.mode.clone(),
+        chat_remote: false,
+        current_config_file: String::new(),
+        context_tokens_cap: thread.context_tokens_cap,
+        include_project_info: thread.include_project_info,
+        request_attempt_id: Uuid::new_v4().to_string(),
+        worktree: thread.worktree.clone(),
+    };
+    let pinned = super::prompts::PinnedPrompt {
+        thread: &thread,
+        scope: &scope,
+        allowed_tools: &allowed_tools,
+        template: match &policy {
+            Policy::Prompt(template) | Policy::Mixer(template) => Some(template.as_str()),
+            Policy::Empty => Some(""),
+        },
+    };
+
+    let prompt_span = perf_diagnostics::span(PerfComponent::PreamblePrompt, None, None);
+    let prepared = if initial {
         let mut has_rag_results = crate::scratchpads::scratchpad_utils::HasRagResults::new();
         let discovery = if thread.include_project_info && !has_project_context {
-            gcx.preamble_cache.discovery(&gcx, &revision).await.ok()
+            let result = if let Some(revision) = &discovery_revision {
+                gcx.preamble_cache.discovery_at(&gcx, &scope, revision.discovery_roots().to_vec(), Some(revision)).await
+            } else {
+                gcx.preamble_cache.discovery(&gcx, &scope).await
+            };
+            Some(result.map_err(&unavailable)?)
         } else {
             None
         };
-        let (messages_with_preamble, skills_info) =
+        Some(
             super::prompts::prepend_with_workspace_discovery(
                 app.clone(),
                 messages,
                 &meta,
                 &thread.task_meta,
                 &mut has_rag_results,
-                tool_names,
+                tool_names.clone(),
                 &thread.mode,
                 &thread.model,
                 discovery.as_deref(),
+                Some(&scope),
+                Some(&pinned),
             )
-            .await;
-        prompt_span.finish(PerfOutcome::Success, None, None, None, None);
+            .await,
+        )
+    } else {
+        None
+    };
+    let repaired = match &policy {
+        Policy::Prompt(base) if repair => Some(
+            super::prompts::system_prompt_add_extra_instructions_for(
+                app.clone(),
+                base.clone(),
+                tool_names,
+                &meta,
+                &thread.task_meta,
+                &thread.mode,
+                Some(&pinned),
+            )
+            .await,
+        ),
+        Policy::Mixer(template) if repair => {
+            Some(mixer_system_content(&app, &meta, tool_names, &pinned, template).await)
+        }
+        _ => None,
+    };
+    let refused = matches!(prepared, Some(Err(_)));
+    let outcome = if refused {
+        PerfOutcome::Failure
+    } else {
+        PerfOutcome::Success
+    };
+    prompt_span.finish(outcome, None, None, None, None);
+    let prepared = prepared.transpose()?;
+    // A prompt that renders empty governs nothing: it is never sent as an explicitly empty one.
+    let prepared_empty = matches!(policy, Policy::Prompt(_) | Policy::Mixer(_))
+        && prepared.as_ref().is_some_and(|prepared| {
+            governed == Governing::Missing && governing(&prepared.messages) != Governing::Present
+        });
+    let repaired_empty = repaired
+        .as_ref()
+        .is_some_and(|content| content.trim().is_empty());
+    if prepared_empty || repaired_empty {
+        return Err(rendered_empty(&thread.mode));
+    }
+    #[cfg(test)]
+    if let Some(hook) = preamble_hooks::at(&chat_id, preamble_hooks::Point::BeforeInstall) {
+        hook().await;
+    }
 
-        let (chat_id, active_skill) = {
-            let mut session = session_arc.lock().await;
-            if session.closed
-                || settings_revision != session.settings_revision()
-                || authority != session.work_project_root
-                || thread.task_meta != session.thread.task_meta
-                || thread.worktree != session.thread.worktree
-            {
-                return;
+    #[cfg(test)]
+    if let Some(prepared) = &prepared {
+        preamble_install_tests::confirmed::before_install(&prepared.messages).await;
+    }
+    let install_workspace = discovery_revision.as_ref().map(|_| super::preamble_cache::Revision::read(&gcx));
+    let (active_skill, skills_info, head) = {
+        let mut session = session_arc.lock().await;
+        let _owner = app.chat.sessions.owner_guard(&chat_id)
+            .filter(|owner| owner.is_owner(&session_arc))
+            .ok_or_else(|| PREAMBLE_SCOPE_CHANGED.to_owned())?;
+        let _workspace = if let Some((original, current)) = discovery_revision.as_ref().zip(install_workspace.as_ref()) {
+            if original.discovery_roots() != current.discovery_roots() || !original.same_registry(current) {
+                return Err("the confirmed draft workspace changed".into());
             }
-            let Some(inserted) = revision.with_current(&gcx, || {
-                session.skills_available_count = skills_info.available_count;
-                session.skills_included = skills_info.included_names.clone();
-                persist_preamble_messages(&mut session, &messages_with_preamble)
-            }) else {
-                return;
-            };
+            Some(current.try_pin_workspace(&gcx).ok_or("the confirmed draft workspace changed")?)
+        } else { None };
+        let privacy_now = gcx.privacy_settings.read().unwrap();
+        let providers = gcx.provider_dispatch_authority.snapshot();
+        let caps_pin = draft_provider.is_none().then(|| gcx.try_pin_chat_caps(|current| {
+            super::preamble_cache::model_is_current(&thread.model, &model_rec, &publication, current, &providers)
+        }));
+        let caps_current = match &draft_provider {
+            Some(provider) => !gcx.provider_dispatch_authority.is_closed() && provider.matches(&providers),
+            None => caps_pin.as_ref().is_some_and(Option::is_some),
+        };
+        let modes_current = match (&modes, session.committed_dispatch_modes()) {
+            (Some(expected), Some(current)) => Arc::ptr_eq(expected, &current),
+            (None, None) => true,
+            _ => false,
+        };
+        if !attempt.same_attempt(&session) || !instant_settings::admission_scope_open(&session)
+            || preamble_cancelled(&app, &session) || session.settings_revision() != revision
+            || !refact_core::active_context::active_context(&session.messages).is_ok_and(|current| {
+                current.report_index == active_report_index
+                    && current.messages.len() == active_snapshot.len()
+                    && current.messages.iter().zip(&active_snapshot).all(|(current, captured)| {
+                        current.message_id == captured.message_id
+                            && current.role == captured.role
+                            && current.content == captured.content
+                            && current.tool_call_id == captured.tool_call_id
+                    })
+            })
+            || !modes_current || !caps_current
+            || privacy_commit.is_none() || privacy_commit != gcx.privacy_commit.current()
+            || privacy.privacy_rules.blocked != privacy_now.privacy_rules.blocked
+            || privacy.privacy_rules.only_send_to_servers_I_control != privacy_now.privacy_rules.only_send_to_servers_I_control
+        {
+            return Err(PREAMBLE_SCOPE_CHANGED.to_owned());
+        }
+        if session.closed {
+            return Ok(Governance {
+                identity,
+                scope,
+                head: None,
+                sent_head: None,
+                catalog: None,
+                request: None,
+            });
+        }
+        if PreambleIdentity::of(&session).0 != identity {
+            return Err(PREAMBLE_SCOPE_CHANGED.to_string());
+        }
+        let skills_info = prepared.map(|prepared| {
+            session.skills_available_count = prepared.skills.available_count;
+            session.skills_included = prepared.skills.included_names.clone();
+            let inserted = persist_preamble_messages(&mut session, &prepared.messages);
             if inserted > 0 {
                 info!("Saved {} preamble messages to session", inserted);
             }
-            (session.chat_id.clone(), session.thread.active_skill.clone())
-        };
+            session.memories_deferred |= prepared.memories_deferred;
+            prepared.skills
+        });
+        if let Some(content) = repaired {
+            session
+                .install_governing_system(content)
+                .map_err(unavailable)?;
+            if history {
+                session.reset_provider_history_for_repair();
+            }
+        }
+        let active = refact_core::active_context::active_context(&session.messages)
+            .map(|active| active.messages)
+            .unwrap_or_default();
+        match &policy {
+            Policy::Prompt(_) if governing(&active) != Governing::Present => {
+                return Err(unavailable(
+                    "its system message could not be installed".into(),
+                ));
+            }
+            Policy::Mixer(_) if governing(&active) != Governing::Present => {
+                return Err(unavailable(
+                    "its system message could not be installed".into(),
+                ));
+            }
+            Policy::Prompt(_) => record_governance(&mut session, None),
+            Policy::Empty => record_governance(&mut session, Some(empty_record)),
+            Policy::Mixer(_) => record_governance(&mut session, None),
+        }
+        // The turn offers the catalog its governing message was prepared with: a publication
+        // before its request is sent applies at the next turn.
+        session.tool_catalog = Some(decided_catalog.clone());
+        (
+            session.thread.active_skill.clone(),
+            skills_info,
+            active.into_iter().next(),
+        )
+    };
+    if let Some(skills_info) = skills_info {
         super::send_events::publish_skills_changed(
             &app,
             &chat_id,
@@ -942,6 +1961,56 @@ async fn ensure_session_preamble_inner(app: AppState, session_arc: Arc<AMutex<Ch
             info!("Injected MCP lazy discovery hint with {} tools", mcp_total);
         }
     }
+    let decided = dispatching.then_some((decided_catalog, model_rec.supports_tools, allowed_tools));
+    let mut thread = thread;
+    // A repair starts a new provider history. Keep the selected model and settings but
+    // do not render the repaired head with the pre-repair prefix.
+    if repair && history {
+        thread.sent_provider_history = None;
+        thread.frozen_request_prefix = None;
+    }
+    decide(&app, &thread, identity, scope, head, decided).await
+}
+
+/// A first preamble that skipped project memories while the index was busy gets them at a later
+/// preparation, inserted ahead of the new prompt without touching earlier messages.
+async fn deliver_deferred_memories(app: &AppState, session_arc: &Arc<AMutex<ChatSession>>) {
+    let (identity, include_project_info) = {
+        let session = session_arc.lock().await;
+        if !session.memories_deferred {
+            return;
+        }
+        let (identity, thread) = PreambleIdentity::of(&session);
+        (identity, thread.include_project_info)
+    };
+    let memories = if include_project_info {
+        let scope = identity.scope.resolve(&app.gcx);
+        let roots = scope
+            .root()
+            .map(|root| vec![root.to_path_buf()])
+            .unwrap_or_default();
+        let Some(memories) =
+            crate::chat::system_context::committed_preamble_memories(app.gcx.clone(), &roots).await
+        else {
+            return;
+        };
+        memories
+    } else {
+        Vec::new()
+    };
+    let mut session = session_arc.lock().await;
+    if PreambleIdentity::of(&session).0 != identity {
+        return;
+    }
+    // Pending until delivered: a failed insert leaves them for the next preparation.
+    let delivered = match crate::chat::system_context::create_memories_message(&memories) {
+        None => Ok(()),
+        Some(message) => session.insert_turn_context(message),
+    };
+    match delivered {
+        Ok(()) => session.memories_deferred = false,
+        Err(error) => warn!("Deferred project memories were not delivered: {error}"),
+    }
 }
 
 type KnowledgeLookup = (EnrichmentTurnIdentity, ChatMessage);
@@ -954,6 +2023,67 @@ tokio::task_local! {
     static KNOWLEDGE_LOOKUP_RESULT: std::cell::RefCell<Option<futures::future::BoxFuture<'static, Option<ChatMessage>>>>;
     /// Notified once the spawned work-context lookup has finished.
     static WORK_LOOKUP_DONE: Arc<tokio::sync::Notify>;
+}
+
+/// Test hooks run at points of a chat's turn, in whichever task runs it (the queue processor
+/// included). Each hook is removed when the guard that installed it drops.
+#[cfg(test)]
+pub(crate) mod preamble_hooks {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub(crate) enum Point {
+        /// After the turn's mode policy is read, before its instructions are prepared.
+        AfterPolicy,
+        /// After instructions are prepared, before they are installed.
+        BeforeInstall,
+        /// After the final preparation boundary, before the request is checked and sent.
+        BeforeDispatch,
+        /// After the decision, before capturing the effective request thread.
+        BeforeThreadRecapture,
+        /// After asynchronous request preparation, before the last send fence.
+        AfterPrepare,
+        /// At transport admission for each physical model attempt, before locking its owner.
+        BeforeProviderAdmission,
+        /// A replay-safe local overflow was classified; no provider request was sent.
+        BeforeOverflowRecovery,
+    }
+
+    pub(crate) type Hook = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+    type Hooks = Mutex<HashMap<(String, Point), Hook>>;
+    static HOOKS: OnceLock<Hooks> = OnceLock::new();
+
+    #[must_use = "the hook is removed when this guard drops"]
+    pub(crate) struct Installed((String, Point));
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            if let Some(hooks) = HOOKS.get() {
+                hooks.lock().unwrap().remove(&self.0);
+            }
+        }
+    }
+
+    pub(crate) fn set(chat_id: &str, point: Point, hook: Hook) -> Installed {
+        let key = (chat_id.to_owned(), point);
+        HOOKS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(key.clone(), hook);
+        Installed(key)
+    }
+
+    pub(crate) fn at(chat_id: &str, point: Point) -> Option<Hook> {
+        HOOKS
+            .get()?
+            .lock()
+            .unwrap()
+            .get(&(chat_id.to_owned(), point))
+            .cloned()
+    }
 }
 
 pub(crate) async fn refresh_code_mode_status(
@@ -1826,11 +2956,12 @@ async fn run_fork_subchat(
         .unwrap_or_else(|| "Fork skill completed but produced no response.".to_string()))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct ContextOverflowSource {
     pub(super) version: u64,
     pub(super) settings: refact_chat_api::versioned_settings::SettingsRevision,
     output_boost: Option<usize>,
+    pub(super) dispatch: Option<super::stream_core::ReconstructionDispatch>,
 }
 
 struct GenerationAttemptContext {
@@ -1840,6 +2971,14 @@ struct GenerationAttemptContext {
     abort_flag: Arc<AtomicBool>,
     goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
     message_id: Option<String>,
+}
+
+impl GenerationAttemptContext {
+    fn owns_generation_draft(&self, session: &ChatSession) -> bool {
+        Arc::ptr_eq(&session.abort_flag, &self.abort_flag)
+            && session.draft_message.as_ref().map(|draft| &draft.message_id) == self.message_id.as_ref()
+            && self.goal_execution.as_ref().is_none_or(|execution| execution.matches(session))
+    }
 }
 
 fn active_progress_turn(session: &ChatSession) -> Option<u32> {
@@ -2084,7 +3223,13 @@ async fn start_generation_iteration(
         }
     }
 
-    ensure_session_preamble(app.clone(), session_arc.clone()).await;
+    let mut governance = match ensure_session_preamble(app.clone(), session_arc.clone()).await {
+        Ok(governance) => governance,
+        Err(reason) => {
+            finish_preamble_recovery(&mut *session_arc.lock().await, reason);
+            return GenerationAttemptStart::Stop;
+        }
+    };
     if let Err(error) = prepare_review_context_at_boundary(app, session_arc, &chat_id).await {
         let abort_flag = session_arc.lock().await.abort_flag.clone();
         return GenerationAttemptStart::Generated {
@@ -2107,19 +3252,28 @@ async fn start_generation_iteration(
             return GenerationAttemptStart::Stop;
         }
         super::context_rebuild::CompactionOutcome::Applied => {
-            ensure_session_preamble(app.clone(), session_arc.clone()).await;
+            governance = match ensure_session_preamble(app.clone(), session_arc.clone()).await {
+                Ok(governance) => governance,
+                Err(reason) => {
+                    finish_preamble_recovery(&mut *session_arc.lock().await, reason);
+                    return GenerationAttemptStart::Stop;
+                }
+            };
         }
         super::context_rebuild::CompactionOutcome::NothingToCompact => {}
     }
 
+    #[cfg(test)]
+    if let Some(hook) = preamble_hooks::at(&chat_id, preamble_hooks::Point::BeforeThreadRecapture) {
+        hook().await;
+    }
     let (refreshed_thread, stored_model) = {
-        let session = session_arc.lock().await;
-        let mut refreshed = session.effective_thread();
-        refreshed.model = effective_generation_model(
-            &refreshed.model,
-            session.active_command.model_override.as_deref(),
-        )
-        .to_owned();
+        let mut session = session_arc.lock().await;
+        let (identity, refreshed) = PreambleIdentity::of(&session);
+        if governance.identity.model != identity.model {
+            finish_preamble_recovery(&mut session, PREAMBLE_SCOPE_CHANGED.to_owned());
+            return GenerationAttemptStart::Stop;
+        }
         (refreshed, session.thread.model.clone())
     };
     thread = refreshed_thread;
@@ -2257,8 +3411,13 @@ async fn start_generation_iteration(
         admitted_send,
         goal_wake,
         goal_execution.clone(),
+        Some(governance),
     )
     .await;
+    if let Ok(GenerationResult::RefusedSentHead) = &generation_result {
+        refuse_unsent_draft(&mut *session_arc.lock().await, &message_id);
+        return GenerationAttemptStart::Stop;
+    }
     return GenerationAttemptStart::Generated {
         context: GenerationAttemptContext {
             thread,
@@ -2339,6 +3498,10 @@ async fn recover_pre_send_overflow(
         session.clear_stream_for_retry();
     }
     drop(custody);
+    #[cfg(test)]
+    if let Some(hook) = preamble_hooks::at(&context.chat_id, preamble_hooks::Point::BeforeOverflowRecovery) {
+        hook().await;
+    }
     match compact_after_pre_send_overflow(app.gcx.clone(), session_arc, source).await {
         CompactionOutcome::Applied => Some(GenerationLoopControl::Continue),
         CompactionOutcome::LlmUnavailable => Some(GenerationLoopControl::Stop),
@@ -2685,7 +3848,7 @@ pub(super) struct ReadyReviewResume {
 
 impl ReadyReviewResume {
     pub(super) async fn run(self, app: AppState, session: Arc<AMutex<ChatSession>>) {
-        start_generation_for_wake(app, session.clone(), None, self.goal_wake).await;
+        start_generation_for_wake(app, session.clone(), Ok(None), self.goal_wake).await;
         let mut live = session.lock().await;
         if live.review_readiness_resume_nonce.as_deref() == Some(self.nonce.as_str()) {
             live.review_readiness_resume_nonce = None;
@@ -2825,13 +3988,13 @@ pub fn start_generation(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-    start_generation_with_enrichment(app, session_arc, None)
+    start_generation_with_enrichment(app, session_arc, Ok(None))
 }
 
 pub(crate) fn start_generation_with_enrichment(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
-    enrichment: Option<AutomaticEnrichment>,
+    enrichment: Result<Option<AutomaticEnrichment>, PreambleRecovery>,
 ) -> futures::future::BoxFuture<'static, ()> {
     start_generation_for_wake(app, session_arc, enrichment, None)
 }
@@ -2839,10 +4002,17 @@ pub(crate) fn start_generation_with_enrichment(
 pub(super) fn start_generation_for_wake(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
-    enrichment: Option<AutomaticEnrichment>,
+    enrichment: Result<Option<AutomaticEnrichment>, PreambleRecovery>,
     goal_wake: Option<GoalWakePin>,
 ) -> futures::future::BoxFuture<'static, ()> {
     Box::pin(async move {
+        let enrichment = match enrichment {
+            Ok(enrichment) => enrichment,
+            Err(refusal) => {
+                refusal.report(&app, &session_arc).await;
+                return;
+            }
+        };
         let admitted_send = session_arc.lock().await.has_pending_settings_dispatch();
         let use_committed_caps = admitted_send || app.gcx.published_chat_caps.load().is_some();
         let run = start_generation_inner(app, session_arc, admitted_send, enrichment, goal_wake);
@@ -2939,6 +4109,7 @@ fn start_generation_inner(
             return;
         };
         let mut overflow_rebuild_attempted = false;
+        let mut configuration_rebind_attempted = false;
         loop {
             let Some(Ok(operation)) = super::recovery::within_budget(
                 &session_arc,
@@ -3020,6 +4191,7 @@ fn start_generation_inner(
                 let execution_abort = session.execution_abort.clone();
                 let execution_cancellation = session.execution_cancellation.clone();
                 session.has_live_settings_send();
+                session.rebind_unsent_reply(&app.gcx);
                 let state = session.settings.get_mut().unwrap();
                 state.awaiting_dispatch.clone().map(|pin| ProviderScope {
                     app: app.clone(),
@@ -3070,11 +4242,28 @@ fn start_generation_inner(
             }
 
             if let Err(error) = generation_result {
-                if error.message == SETTINGS_DISPATCH_REFUSED {
-                    instant_settings::stop_after_settings_refusal(&mut *session_arc.lock().await);
+                if let Some((code, delivery, message)) = error.chat_recovery() {
+                    let mut session = session_arc.lock().await;
+                    if !context.owns_generation_draft(&session) || preamble_cancelled(&app, &session)
+                        || !app.chat.sessions.is_committed_owner(&session.chat_id, &session_arc)
+                    {
+                        break;
+                    }
+                    let pre_handoff = delivery == DeliveryState::KnownUnsent
+                        && !scope.as_ref().is_some_and(|scope| scope.pin.draft_receipt.is_some());
+                    if pre_handoff && code == RecoveryCode::AuthorityChanged && !configuration_rebind_attempted
+                        && session.draft_message.as_ref().is_some_and(|draft| draft.content.content_text_only().is_empty())
+                    {
+                        session.clear_stream_for_retry();
+                        configuration_rebind_attempted = true;
+                        if session.rebind_unsent_reply(&app.gcx) {
+                            continue;
+                        }
+                    }
+                    session.finish_recoverable_reply(code, delivery, message);
                     break;
                 }
-                if let Some(source) = error.context_overflow_source.filter(|_| !overflow_rebuild_attempted) {
+                if let Some(source) = error.context_overflow_source.clone().filter(|_| !overflow_rebuild_attempted) {
                     overflow_rebuild_attempted = true;
                     let Some(result) = super::recovery::within_budget(
                         &session_arc,
@@ -3488,10 +4677,12 @@ pub async fn run_llm_generation(
         false,
         None,
         None,
+        None,
     )
     .await
 }
 
+/// `governance` is the final preparation boundary's decision for this request, when one ran.
 async fn run_llm_generation_with_progress(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
@@ -3505,10 +4696,8 @@ async fn run_llm_generation_with_progress(
     admitted_send: bool,
     goal_wake: Option<&GoalWakePin>,
     goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
+    governance: Option<Governance>,
 ) -> Result<GenerationResult, LlmStreamError> {
-    use crate::tools::tools_list::{
-        project_provider_tools, provider_tool_allowed, provider_tool_ceiling,
-    };
     let effective_thread = thread.clone();
     let mut stored_thread = thread.clone();
     stored_thread.model = stored_model;
@@ -3547,8 +4736,13 @@ async fn run_llm_generation_with_progress(
     let draft = scope.as_ref().and_then(|scope| scope.pin.draft_receipt.clone());
     let (caps, authorities) = instant_settings::published_caps_with_authority(&gcx)
         .await
-        .map_err(|e| e.message)?;
-    let mut model_rec = crate::caps::resolve_chat_model(caps.clone(), &thread.model)?;
+        .map_err(|e| if e.message == SETTINGS_DISPATCH_REFUSED {
+            LlmStreamError::scoped_refusal(e.message)
+        } else {
+            LlmStreamError::before_handoff(RecoveryCode::ProviderUnavailable, PREAMBLE_PROVIDER_UNAVAILABLE)
+        })?;
+    let mut model_rec = crate::caps::resolve_chat_model(caps.clone(), &thread.model)
+        .map_err(|_| LlmStreamError::before_handoff(RecoveryCode::ProviderUnavailable, PREAMBLE_PROVIDER_UNAVAILABLE))?;
     let mut published_provider = (admitted_send || scope.is_some()).then(|| match &draft {
         Some(receipt) => receipt.provider_pin(&model_rec.base.id),
         None => super::stream_core::PublishedProvider::published(&model_rec.base.id, &authorities),
@@ -3586,8 +4780,7 @@ async fn run_llm_generation_with_progress(
     };
     if let Some(scope) = scope.as_ref() {
         if model_rec.base.id != scope.pin.model_id {
-            return Err("The reply model changed while preparing the prompt. Retry the reply with the current model."
-                .to_owned().into());
+            return Err(LlmStreamError::before_handoff(RecoveryCode::AuthorityChanged, PREAMBLE_SCOPE_CHANGED));
         }
     }
     let model_n_ctx = if model_rec.base.n_ctx > 0 {
@@ -3615,70 +4808,78 @@ async fn run_llm_generation_with_progress(
         .as_ref()
         .map(|worktree| worktree.root.to_string_lossy().into_owned());
     let intent = tool_catalog_intent_for_thread(&app, &thread).await;
-    let existing_catalog = {
+    let (existing_catalog, binding, allowed_tools) = {
         let session = session_arc.lock().await;
-        session
-            .tool_catalog
-            .clone()
-            .filter(|catalog| catalog.intent == intent)
+        (
+            session
+                .tool_catalog
+                .clone()
+                .filter(|catalog| catalog.intent == intent),
+            crate::yaml_configs::mode_scope::ScopeBinding::of(&session),
+            session.active_command.allowed_tools.clone(),
+        )
     };
-    let catalog = match existing_catalog {
+    // The catalog the boundary decided with, so nothing published since changes this turn's head
+    // or tools; without a boundary, the chat's own catalog, else one in the chat's own scope.
+    let decided = governance
+        .as_ref()
+        .and_then(|decision| decision.catalog.clone());
+    let catalog = match decided.or(existing_catalog) {
         Some(catalog) => catalog,
         None => {
-            crate::tools::tools_list::chat_execution_catalog_with_intent(
+            crate::tools::tools_list::chat_execution_catalog_in_scope(
                 &app,
                 &thread,
                 Some(&model_rec.base.id),
                 execution_scope.as_deref(),
                 intent,
+                &binding.resolve(&gcx),
             )
             .await
         }
     };
-    let mcp_lazy_active = catalog.index.mcp_lazy_mode;
-    let authority = if thread.code_mode_enabled == Some(true) {
-        provider_tool_ceiling(&app, &chat_id).await
-    } else {
-        Default::default()
+    // The tools and governing message the boundary decided for this model; without a decision,
+    // the catalog's view now.
+    let decided_request = governance
+        .as_ref()
+        .and_then(|decision| decision.request.as_ref())
+        .filter(|request| request.supports_tools == model_rec.supports_tools);
+    let view = match decided_request {
+        Some(request) => request.view.clone(),
+        None => {
+            request_view(
+                &app,
+                &thread,
+                &chat_id,
+                model_rec.supports_tools,
+                &catalog,
+                allowed_tools,
+                &binding.resolve(&gcx),
+            )
+            .await
+        }
     };
-    let (tools, code_mode) = project_provider_tools(
-        &app,
-        &thread,
-        model_rec.supports_tools,
-        &catalog.index.tools,
-        |name| provider_tool_allowed(&authority, name),
-    )
-    .await;
-    let code_mode_active = code_mode.as_ref().is_some_and(|status| status.active);
-    let mut tools = tools.into_owned();
-    let (authorized, mcp_lazy_active, restricted) = if code_mode_active {
-        let (authorized, lazy, restricted) = crate::tools::tools_list::render_code_mode_authority(
-            &app,
-            &thread.id,
-            &catalog.index,
-            &authority,
-            &mut tools,
-        )
-        .await;
-        (Some(authorized), lazy, restricted)
-    } else {
-        (None, mcp_lazy_active, false)
-    };
+    let code_mode_active = view.code_mode_active();
+    let mcp_lazy_active = view.mcp_lazy_active;
 
     info!(
         "session generation: model={}, tools count = {} (mcp_lazy={})",
         model_rec.base.id,
-        tools.len(),
+        view.tools.len(),
         mcp_lazy_active
     );
 
-    let (mut messages, existing_frozen_prefix, history_version, settings_revision) = {
+    #[cfg(test)]
+    if let Some(hook) = preamble_hooks::at(&chat_id, preamble_hooks::Point::BeforeDispatch) {
+        hook().await;
+    }
+    let (mut messages, existing_frozen_prefix, history_version, settings_revision, identity_now) = {
         let mut session = session_arc.lock().await;
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
         }
         if crate::tools::tools_list::same_provider_thread(&session.thread, &stored_thread) {
-            session.set_code_mode_status(code_mode);
+            session.set_code_mode_status(view.code_mode.clone());
         }
         let mut messages = refact_core::active_context::active_context(&session.messages)
             .map_err(|error| error.to_string())?
@@ -3693,33 +4894,75 @@ async fn run_llm_generation_with_progress(
                 session.touch();
             }
         }
-        (messages, session.thread.frozen_request_prefix.clone(), session.trajectory_version, session.settings_revision())
+        (messages, session.thread.frozen_request_prefix.clone(), session.trajectory_version, session.settings_revision(), PreambleIdentity::of(&session).0)
     };
+    // The last line of defence: the request carries exactly the governance the final boundary
+    // decided; whatever is published or refreshed after it reaches the next turn. Only a change
+    // of what selects the governing policy, the chat's mode or scope, discards the decision.
+    // Without a boundary, a request without a governing message leaves only under a mode that
+    // needs none.
+    let head = head_digest(&messages);
+    match governance.as_ref() {
+        Some(decision) if !decision.governs(&gcx, &identity_now) => {
+            return Err(PREAMBLE_SCOPE_CHANGED.to_string().into());
+        }
+        Some(decision) if decision.head != head => {
+            return Err(UNGOVERNED_DISPATCH.to_string().into());
+        }
+        Some(_) => {}
+        None => {
+            let governed = head.is_some()
+                || !matches!(
+                    mode_policy(&app, &identity_now.scope.resolve(&gcx), &thread).await?,
+                    Policy::Prompt(_)
+                );
+            if !governed {
+                return Err(UNGOVERNED_DISPATCH.to_string().into());
+            }
+        }
+    }
     let canonical_tools = build_canonical_openai_tools_from_aliases(
-        &tools,
+        &view.tools,
         catalog.aliases.clone(),
         model_rec.supports_strict_tools,
         model_rec.supports_tools,
     );
+    let sent_head = match governance.as_ref() {
+        Some(decision) => decision.sent_head,
+        None => SentHeadPin::capture(&thread),
+    };
     let old_system_prompt = first_system_prompt(&messages);
-    super::prompts::refresh_code_mode_prompt(
-        &app,
-        &mut messages,
-        &thread,
-        authorized.as_deref().unwrap_or(&catalog.index.tools),
-        &tools,
-        code_mode_active,
-        mcp_lazy_active,
-        restricted,
-    )
-    .await;
+    match decided_request {
+        // The governing message as decided, with its generated instructions rendered then.
+        Some(request) => {
+            let first = messages
+                .first_mut()
+                .filter(|message| message.role == "system");
+            if let (Some(decided), Some(first)) = (request.head.as_ref(), first) {
+                first.content = decided.content.clone();
+            }
+        }
+        None => {
+            if refresh_generated_instructions(&app, &mut messages, &thread, &catalog, &view)
+                .await
+                .is_err()
+            {
+                return Ok(GenerationResult::RefusedSentHead);
+            }
+        }
+    }
     let system_prompt = first_system_prompt(&messages);
+    let request_head = head_digest(&messages);
     let canonical_value = serde_json::Value::Array(canonical_tools.tools);
     let exposure_changed = existing_frozen_prefix.as_ref().is_some_and(|prefix| {
         super::prepare::frozen_has_stale_tools(prefix)
             || prefix.code_mode != code_mode_active
             || (code_mode_active && prefix.tools_canonical.as_ref() != Some(&canonical_value))
             || (old_system_prompt != system_prompt && prefix.system_prompt != system_prompt)
+            // A frozen prefix never substitutes another governing message for the decided one.
+            || (governance.is_some()
+                && prefix.system_prompt.as_deref().is_some_and(|text| !text.is_empty())
+                && prefix.system_prompt != system_prompt)
     });
     let (frozen_request_prefix, installed_frozen_prefix, overflow_source) = {
         let mut session = session_arc.lock().await;
@@ -3732,6 +4975,10 @@ async fn run_llm_generation_with_progress(
                     .to_string()
                     .into(),
             );
+        }
+        // Compare under the same lock as invalidation. A late swap is not an exposure change.
+        if sent_head.is_some_and(|pin| pin.verify_locked(&session).is_err()) {
+            return Ok(GenerationResult::RefusedSentHead);
         }
         if exposure_changed {
             session.invalidate_request_prefix();
@@ -3750,6 +4997,14 @@ async fn run_llm_generation_with_progress(
             version: session.trajectory_version,
             settings: settings_revision,
             output_boost: None,
+            dispatch: published_provider.clone().map(|selected| super::stream_core::ReconstructionDispatch {
+                selected,
+                publication: authorities.clone(),
+                governance: governance.as_ref().map(|decision| super::stream_core::GovernedRequest {
+                    pin: decision.provider_pin(chat_id.clone()),
+                    owner: Arc::downgrade(&session_arc),
+                }),
+            }),
         });
         (session.thread.frozen_request_prefix.clone(), installed, overflow_source)
     };
@@ -3837,7 +5092,7 @@ async fn run_llm_generation_with_progress(
         &model_rec.base.id,
         &model_rec,
         &thread.mode,
-        tools,
+        view.tools,
         &meta,
         &mut parameters,
         &options,
@@ -3867,16 +5122,46 @@ async fn run_llm_generation_with_progress(
             return Ok(GenerationResult::PendingReadiness);
         }
     };
+    // The assembled payload leads with exactly the governing message decided for it.
+    if governance.is_some() && head_digest(&prepared.limited_messages) != request_head {
+        return Err(UNGOVERNED_DISPATCH.to_string().into());
+    }
 
     let claude_code_identity = ensure_claude_code_identity(&session_arc, &model_rec.base).await;
     prepared.llm_request = prepared
         .llm_request
         .with_claude_code_identity(claude_code_identity);
 
-    {
+    #[cfg(test)]
+    if let Some(hook) = preamble_hooks::at(&chat_id, preamble_hooks::Point::AfterPrepare) {
+        hook().await;
+    }
+    let mut verified_identity = identity_now;
+    loop {
         let mut session = session_arc.lock().await;
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
+        }
+        if let Some(decision) = governance.as_ref() {
+            let (live_identity, _) = PreambleIdentity::of(&session);
+            if live_identity.mode != verified_identity.mode
+                || live_identity.model != verified_identity.model
+                || live_identity.scope != verified_identity.scope
+            {
+                // Resolve a changed binding outside the session mutex. If only the binding's
+                // representation changed, recheck it and the active head under one lock.
+                drop(session);
+                if !decision.governs(&gcx, &live_identity) {
+                    return Err(PREAMBLE_SCOPE_CHANGED.to_owned().into());
+                }
+                verified_identity = live_identity;
+                continue;
+            }
+            let active = refact_core::active_context::active_context(&session.messages)
+                .map_err(|error| error.to_string())?;
+            if head_digest(&active.messages) != decision.head {
+                return Err(UNGOVERNED_DISPATCH.to_owned().into());
+            }
         }
         if !settings_current(&session) {
             return Err(
@@ -3885,12 +5170,22 @@ async fn run_llm_generation_with_progress(
                     .into(),
             );
         }
+        // Prefix installation can precede asynchronous request preparation. Do not commit its
+        // result under a different sent head; the same pin belongs at physical send admission.
+        if sent_head.is_some_and(|pin| pin.verify_locked(&session).is_err()) {
+            return Ok(GenerationResult::RefusedSentHead);
+        }
         session.last_prompt_messages = prepared.limited_messages.clone();
         session.tool_catalog = Some(catalog);
         append_prepared_context(&mut session, &prepared.rag_results);
+        break;
     }
 
     check_aborted_before_stream(&abort_flag)?;
+    let provider_governance = governance.as_ref().map(|decision| super::stream_core::GovernedRequest {
+        pin: decision.provider_pin(chat_id),
+        owner: Arc::downgrade(&session_arc),
+    });
     super::stream_core::with_published_provider(
         published_provider,
         run_streaming_generation(
@@ -3904,6 +5199,7 @@ async fn run_llm_generation_with_progress(
             expected_board_execution,
             progress,
             goal_execution,
+            provider_governance,
         ),
     )
     .await
@@ -3925,6 +5221,7 @@ fn generation_metering_usd(
 
 pub enum GenerationResult {
     Completed,
+    RefusedSentHead,
     PausedForUserDecision,
     PendingReadiness,
 }
@@ -4205,6 +5502,7 @@ async fn run_stream_attempt(
     expected_board_execution: Option<&Arc<crate::agents::execution::RunExecution>>,
     progress: Option<StreamProgress>,
     goal_run: Option<Arc<GoalStreamExecution>>,
+    governance: Option<super::stream_core::GovernedRequest>,
 ) -> StreamAttemptOutcome {
     #[cfg(test)]
     let forced = FORCE_FENCE_HELD.try_with(|_| ()).is_ok();
@@ -4272,30 +5570,21 @@ async fn run_stream_attempt(
         );
         return StreamAttemptOutcome::Paused;
     }
+    let mut llm_request = llm_request.clone();
     let (recovery_budget, has_sent_history) = {
         let mut session = session_arc.lock().await;
         if let Some(progress) = &progress {
             progress.advance_locked(&mut session, TurnProgressStage::Privacy);
         }
         super::request_timing::mark(super::request_timing::Stage::PrivacyStart);
-        let clearance = crate::privacy::filename_filter::check_messages(
+        let clearance = crate::privacy::filename_filter::redact_chat_context(
             &app.gcx,
-            &llm_request.messages,
+            &mut llm_request.messages,
             &model_rec.base.id,
         );
         super::request_timing::mark(super::request_timing::Stage::PrivacyEnd);
-        use crate::privacy::filename_filter::PathCheckError;
-        match clearance {
-            Ok(()) => {}
-            Err(PathCheckError::Denied(message)) => {
-                session.discard_draft_for_pause();
-                session.append_error_message(make_ui_only_error_message(&message));
-                session.set_runtime_state(SessionState::Paused, Some(message));
-                return StreamAttemptOutcome::Paused;
-            }
-            Err(error @ (PathCheckError::Unavailable(_) | PathCheckError::Refused(_))) => {
-                return StreamAttemptOutcome::PrivacyUnavailable(error);
-            }
+        if let Err(error) = clearance {
+            return StreamAttemptOutcome::PrivacyUnavailable(error);
         }
         (
             session.recovery_budget.clone(),
@@ -4352,6 +5641,7 @@ async fn run_stream_attempt(
             &model_rec.base,
             Some(chat_id.to_string()),
             count_permission,
+            governance.clone(),
             abort_flag.clone(),
         )
         .map(tokio_util::task::AbortOnDropHandle::new)
@@ -4396,13 +5686,14 @@ async fn run_stream_attempt(
         .phase("stream_invocation", Instant::now());
     let stream_outcome = instant_settings::with_provider_scope(
         provider_scope,
-        count_handoff.scope(super::stream_core::run_llm_stream_with_prepare_started(
+        count_handoff.scope(super::stream_core::run_governed_chat_stream(
             app.clone(),
             params,
             &mut collector,
             stream_prepare_started_at,
             progress,
             Some(Arc::downgrade(session_arc)),
+            governance,
         )),
     )
     .await;
@@ -5060,6 +6351,7 @@ async fn run_streaming_generation(
     expected_board_execution: Option<Arc<crate::agents::execution::RunExecution>>,
     progress: Option<StreamProgress>,
     goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
+    governance: Option<super::stream_core::GovernedRequest>,
 ) -> Result<GenerationResult, LlmStreamError> {
     info!(
         "session generation: model={}, messages={}",
@@ -5130,6 +6422,7 @@ async fn run_streaming_generation(
             expected_board_execution.as_ref(),
             progress.clone(),
             goal_stream.clone(),
+            governance.clone(),
         )
         .await;
         let attempt_result = match attempt_result {
@@ -5394,6 +6687,10 @@ mod emitter_order_tests;
 #[cfg(test)]
 #[path = "instant_stream_progress_tests.rs"]
 mod instant_stream_progress_tests;
+
+#[cfg(test)]
+#[path = "preamble_install_tests.rs"]
+mod preamble_install_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6766,6 +8063,7 @@ mod tests {
             receipt: crate::tool_jobs::JobReceipt {
                 job_id: "readiness-job".into(),
                 binding: crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
                     scope_keys: Vec::new(),
                     chat_id: session.chat_id.clone(),
                     tool_call_id: String::new(),
@@ -7029,7 +8327,7 @@ mod tests {
             std::time::Duration::from_secs(5),
             run_stream_attempt(
                 &app, &session, &request, &model, &abort, &cancellation, None, chat_id, None, None,
-                None,
+                None, None,
             ),
         )
         .await
@@ -7267,6 +8565,7 @@ mod tests {
             None,
             None,
             Some(goal_execution),
+            None,
         );
         let request = async {
             if stop_at_commit {
@@ -7442,6 +8741,7 @@ mod tests {
                             None,
                             None,
                             proof,
+                            None,
                         ),
                     )
                     .await
@@ -7559,6 +8859,7 @@ mod tests {
                         &notify,
                         None,
                         &chat_id,
+                        None,
                         None,
                         None,
                         None,
@@ -8616,7 +9917,10 @@ mod tests {
             live.add_message(ChatMessage::new("system".into(), "Existing preamble".into()));
         }
         live.add_message(make_user_msg("Find related workspace knowledge"));
-        (app, Arc::new(AMutex::new(live)))
+        let id = live.chat_id.clone();
+        let session = Arc::new(AMutex::new(live));
+        app.chat.sessions.write().await.insert(id, session.clone());
+        (app, session)
     }
 
     fn automatic_enrichment_card() -> ChatMessage {
@@ -8637,7 +9941,7 @@ mod tests {
         KNOWLEDGE_LOOKUP_RESULT.scope(
             std::cell::RefCell::new(Some(Box::pin(result))),
             prepare_session_preamble_and_knowledge(app.clone(), session.clone()),
-        ).await
+        ).await.unwrap_or_else(|refusal| panic!("{}", refusal.reason))
     }
 
     async fn assert_ready_automatic_enrichment(warm: bool) {

@@ -21,10 +21,10 @@ use refact_context_api::PathsAccess;
 use crate::call_validation::{ChatContent, ChatMessage};
 use crate::global_context::GlobalContext;
 use crate::subchat::{
-    run_subchat, resolve_subchat_config_with_explicit_params, load_subchat_params,
+    run_subchat, resolve_subchat_config_with_explicit_params,
     resolve_subchat_model, ExplicitSubchatSpec, TraceParent,
 };
-use crate::yaml_configs::customization_registry::get_subagent_config;
+use crate::yaml_configs::mode_scope::{committed_subagent_config, ModeScope};
 
 const SUBAGENT_ID: &str = "mode_transition";
 
@@ -74,6 +74,8 @@ pub struct ReconstructionRequest<'a> {
     pub target_budget_symbols: Option<usize>,
     pub preserve_goal_messages: bool,
     pub live_agents_scope: Option<&'a str>,
+    /// The initiating chat's bound project scope, used for transition prompt and subagent policy.
+    pub mode_scope: Option<ModeScope>,
 }
 
 pub struct ReconstructionOutcome {
@@ -442,7 +444,11 @@ async fn analyze_reconstruction(
     if request.messages.is_empty() {
         return Err("The provided chat is empty".to_owned().into());
     }
-    let subagent = get_subagent_config(gcx.clone(), SUBAGENT_ID, None)
+    let scope = request
+        .mode_scope
+        .clone()
+        .unwrap_or_else(|| ModeScope::for_new_chat(&gcx));
+    let subagent = committed_subagent_config(&gcx, &scope, SUBAGENT_ID, None)
         .await
         .ok_or_else(|| "mode_transition config not found".to_owned())?;
     let template = subagent
@@ -450,7 +456,7 @@ async fn analyze_reconstruction(
         .user_template
         .as_ref()
         .ok_or_else(|| "Missing reconstruction prompt".to_owned())?;
-    let params = load_subchat_params(gcx.clone(), SUBAGENT_ID).await?;
+    let params = crate::subchat::load_subchat_params_in_scope(gcx.clone(), SUBAGENT_ID, &scope).await?;
     let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
         .await
         .map_err(|e| e.to_string())?;
@@ -524,6 +530,9 @@ async fn analyze_reconstruction(
     let mut context_rejected = false;
     for model in candidates {
         check_cancelled(request)?;
+        if let Some(dispatch) = crate::chat::stream_core::reconstruction_dispatch() {
+            dispatch.verify(&gcx.provider_dispatch_authority)?;
+        }
         let attempt = AnalysisAttempt {
             params: params.clone(),
             model: &model,
@@ -620,6 +629,7 @@ async fn analyze_with_model<R: Fn(AnalysisRenderStep) -> String>(
         0,
     )
     .await?;
+    config.bound_scope = request.mode_scope.clone().or(config.bound_scope);
     config.trace_parent = TraceParent::from_parts(request.parent_chat_id, None);
     config.abort_token = request.abort_token.clone();
     let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
@@ -644,11 +654,15 @@ async fn analyze_with_model<R: Fn(AnalysisRenderStep) -> String>(
         })?;
         check_cancelled(request)?;
         let analysis = ChatMessage::new("user".into(), prompt);
-        match crate::chat::stream_core::RECONSTRUCTION_DELIVERY_FENCE
+        let send = crate::chat::stream_core::RECONSTRUCTION_DELIVERY_FENCE
             .scope((), crate::chat::stream_core::FLATTENED_CONTEXT_PATHS
-                .scope(paths.clone(), run_subchat(gcx.clone(), vec![analysis], config.clone())))
-            .await
-        {
+                .scope(paths.clone(), run_subchat(gcx.clone(), vec![analysis], config.clone())));
+        let response = if let Some(dispatch) = crate::chat::stream_core::reconstruction_dispatch() {
+            dispatch.with_candidate(&gcx, &model_rec.base, send).await?
+        } else {
+            send.await
+        };
+        match response {
             Ok(result) => break result,
             Err(error) if crate::subchat::terminal_provider_delivery_failure(&error) => {
                 return Err(error.into());
@@ -715,6 +729,7 @@ pub(crate) async fn reconstruct_context_with_failure(
         target_budget_symbols: request.target_budget_symbols,
         preserve_goal_messages: request.preserve_goal_messages,
         live_agents_scope: request.live_agents_scope,
+        mode_scope: request.mode_scope.clone(),
     };
     let (mut decisions, model, budget) = analyze_reconstruction(gcx.clone(), &request).await?;
     let live_agents = match (request.live_agents_scope, live_before) {
@@ -879,6 +894,7 @@ pub async fn analyze_mode_transition(
             target_budget_symbols: None,
             preserve_goal_messages: false,
             live_agents_scope: None,
+            mode_scope: None,
         },
     )
     .await
@@ -958,6 +974,7 @@ mod tests {
             target_budget_symbols: None,
             preserve_goal_messages: true,
             live_agents_scope: None,
+            mode_scope: None,
         };
         assert!(check_cancelled(&request).is_err());
         flag.store(false, Ordering::Release);

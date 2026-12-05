@@ -716,9 +716,10 @@ async fn subscribe_chat(
     let session_arc =
         get_or_create_session_with_trajectory(app.clone(), &sessions, &chat_id).await?;
     let (needs_task_goal, version) = {
-        let session = session_arc.lock().await;
+        let mut session = session_arc.lock().await;
+        let executable = super::session_runtime::lock_live_worker_open(&app, &mut session).await.is_ok();
         (
-            session.task_goal_messages.is_none(),
+            executable && !session.closed && session.task_goal_messages.is_none(),
             session.trajectory_version,
         )
     };
@@ -971,7 +972,7 @@ pub async fn handle_v1_create_chat(
     body_bytes: Bytes,
 ) -> Response<Body> {
     use refact_chat_api::{CreateChatRequest, CreateChatResponse, CreateChatStatus};
-    use super::session_runtime::{FreshChatError, create_fresh_ordinary_chat};
+    use super::session_runtime::create_fresh_ordinary_chat;
     use super::versioned_settings::OrdinaryPatch;
 
     if app.runtime.shutdown_flag.load(Ordering::Acquire) {
@@ -1023,25 +1024,28 @@ pub async fn handle_v1_create_chat(
                 client_request_id: request.client_request_id,
             }),
         ),
-        Err(FreshChatError::NotReady) => command_error_response(
+        Err(error) => fresh_chat_error_response(error),
+    }
+}
+
+fn fresh_chat_error_response(error: super::session_runtime::FreshChatError) -> Response<Body> {
+    use super::session_runtime::FreshChatError;
+    match error {
+        FreshChatError::NotReady => command_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "chat_settings_not_ready",
             "Published chat settings are not ready yet.".into(),
         ),
-        Err(FreshChatError::ModesUnreadable(reason)) => command_error_response(
-            StatusCode::CONFLICT, "chat_modes_unreadable",
-            format!("Chat modes could not be loaded ({reason}). Fix the mode configuration, then try again."),
-        ),
-        Err(FreshChatError::StorageUnavailable(reason)) => command_error_response(
+        FreshChatError::StorageUnavailable(reason) => command_error_response(
             StatusCode::CONFLICT, "chat_storage_unavailable",
             format!("Chat history cannot be stored ({reason}). Make sure the trajectories folder is a real directory, then try again."),
         ),
-        Err(FreshChatError::Closing) => command_error_response(
+        FreshChatError::Closing => command_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "chat_storage_closing",
             "Chat storage is closing.".into(),
         ),
-        Err(FreshChatError::Invalid(error)) => {
+        FreshChatError::Invalid(error) => {
             let (status, code, message) = error.wire();
             command_error_response(status, code, message)
         }
@@ -1180,7 +1184,11 @@ async fn dispatch_chat_command(
     let accepted_at = std::time::Instant::now();
     validate_trajectory_id(&chat_id)?;
 
-    match command_kind(&body_bytes) {
+    let kind = command_kind(&body_bytes);
+    if kind.as_deref() == Some("recover_worker_custody") {
+        return Box::pin(handle_worker_custody_recovery(app, chat_id, body_bytes)).await;
+    }
+    match kind {
         Some(kind) if refact_chat_api::send::is_typed_command_type(&kind) => {
             let command = match serde_json::from_slice::<refact_chat_api::TypedCommand>(&body_bytes)
             {
@@ -1406,8 +1414,11 @@ async fn dispatch_chat_command(
         Some((session_arc, session)) => (session_arc, session, None),
         None => {
             let session_arc =
-                get_or_create_session_with_trajectory(app.clone(), &sessions, &chat_id).await?;
-            spawn_pending_background_agent_flush(app.clone(), chat_id.clone());
+                match get_or_create_session_with_trajectory(app.clone(), &sessions, &chat_id).await {
+                    Ok(session) => session,
+                    Err(error) if error.is_worker_custody_error() => return Ok(worker_custody_response(&chat_id, error)),
+                    Err(error) => return Err(error.into()),
+                };
             let lease = if matches!(request.command, ChatCommand::SetAppWorkspace { .. }) {
                 Some(
                     super::app_workspace::AppWorkspaceMutationLease::acquire(session_arc.clone())
@@ -1420,6 +1431,14 @@ async fn dispatch_chat_command(
             (session_arc, session, lease)
         }
     };
+    if let Err(error) = super::session_runtime::lock_live_worker_open(&app, &mut session).await {
+        return if error.is_worker_custody_error() {
+            Ok(worker_custody_response(&chat_id, error))
+        } else {
+            Err(error.into())
+        };
+    }
+    spawn_pending_background_agent_flush(app.clone(), chat_id.clone());
     if is_stop && session.closed {
         return Err(super::session_runtime::SessionOpenError::Closed.into());
     }
@@ -2306,6 +2325,11 @@ pub(super) fn send_owner_scope(
     )
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static SEND_BEFORE_FINAL_SESSION_LOCK: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
 async fn admit_send(
     app: AppState,
     chat_id: String,
@@ -2363,10 +2387,26 @@ async fn admit_send(
             existing
         }
     } else {
-        get_or_create_session_with_trajectory(app.clone(), &sessions, &chat_id).await?
+        match super::session_runtime::open_ordinary_send_session(
+            app.clone(),
+            &sessions,
+            &chat_id,
+        )
+        .await
+        {
+            Ok(session) => session,
+            Err(error) if error.is_worker_custody_error() => return Ok(worker_custody_response(&chat_id, error)),
+            Err(error) => return Err(error.into()),
+        }
     };
+    // Fence against custody transfer before any live reload or queued admission.
     let (owner_scope, incarnation, reconcile_pending) = {
-        let session = session_arc.lock().await;
+        let mut session = session_arc.lock().await;
+        match super::session_runtime::lock_live_worker_open(&app, &mut session).await {
+            Ok(fence) => drop(fence),
+            Err(error) if error.is_worker_custody_error() => return Ok(worker_custody_response(&chat_id, error)),
+            Err(error) => return Err(error.into()),
+        }
         let reconcile_pending = session.external_reload_pending.is_some()
             && repeated_send(&session, &request_id, &digest).is_none();
         (
@@ -2375,10 +2415,11 @@ async fn admit_send(
             reconcile_pending,
         )
     };
-    if reconcile_pending {
-        super::trajectories::reconcile_own_pending_update(app.gcx.clone(), session_arc.clone())
-            .await;
-    }
+    let staged_reload = if reconcile_pending {
+        super::trajectories::prepare_own_pending_update(app.gcx.clone(), &session_arc).await
+    } else {
+        None
+    };
     let sealed = crate::agents::seal::seal_reason(&app, &chat_id).await;
     let draft_scope = send.draft_settings_token.as_ref().map(|_| {
         let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
@@ -2392,7 +2433,32 @@ async fn admit_send(
     if draft_scope.is_some() {
         crate::http::routers::v1::client_state::refresh::before_scope_commit("admit").await;
     }
+    let transition = staged_reload.as_ref().and_then(|_| {
+        super::worktree_lifecycle::try_transition_lock(&session_arc).ok()
+    });
+    #[cfg(test)]
+    if let Ok((entered, resume)) = SEND_BEFORE_FINAL_SESSION_LOCK.try_with(Clone::clone) {
+        entered.notify_one();
+        resume.notified().await;
+    }
     let mut session = session_arc.clone().lock_owned().await;
+    let worker_fence = match super::session_runtime::lock_live_worker_open(&app, &mut session).await {
+        Ok(fence) => fence,
+        Err(error) if error.is_worker_custody_error() => return Ok(worker_custody_response(&chat_id, error)),
+        Err(error) => return Err(error.into()),
+    };
+    let owner = sessions.owner_guard(&chat_id)
+        .filter(|owner| owner.is_owner(&session_arc))
+        .ok_or(SessionOpenError::Busy)?;
+    if session.closed
+        || owner_scope != send_owner_scope(&session)
+        || incarnation != send_incarnation(&session)
+    {
+        return Err(SessionOpenError::Busy.into());
+    }
+    if let (Some(reload), Some(_transition)) = (staged_reload, transition) {
+        reload.reconcile(&mut session);
+    }
     if let Some(reason) = sealed {
         let payload = json!({"code":"chat_sealed", "error":reason.message()});
         return Ok(reject_send(
@@ -2408,15 +2474,6 @@ async fn admit_send(
         let snapshot = session.snapshot();
         session.emit(snapshot);
         return Ok(response);
-    }
-    let owner = sessions.owner_guard(&chat_id)
-        .filter(|owner| owner.is_owner(&session_arc))
-        .ok_or(SessionOpenError::Busy)?;
-    if session.closed
-        || owner_scope != send_owner_scope(&session)
-        || incarnation != send_incarnation(&session)
-    {
-        return Err(SessionOpenError::Busy.into());
     }
     let native_mutation =
         super::session::NativeMutationGuard::enter_locked(&session_arc, &mut session)
@@ -2471,6 +2528,14 @@ async fn admit_send(
             payload,
         ));
     }
+    let modes = session.select_send_modes(&app.gcx);
+    if modes.as_ref().is_some_and(|modes| {
+        let mode = crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&session.thread.mode);
+        !modes.registry.modes.contains_key(mode)
+    }) {
+        let (status, code, detail) = DraftError::Mode.wire();
+        return Ok(reject_send(&mut session, &request_id, status, json!({"code":code,"error":detail})));
+    }
     if let Err(error) = super::app_context::admit(&chat_id, &request) {
         let payload = json!({"status":"invalid_content", "code":"invalid_content", "error":error});
         return Ok(reject_send(
@@ -2491,7 +2556,11 @@ async fn admit_send(
         ));
     }
     let mut pin = instant_settings::SendPin::admit(&session, &request_id, digest);
-    if let Some(draft) = session.settings.get_mut().unwrap().draft_admission.take() {
+    let settings = session.settings.get_mut().unwrap();
+    settings.fresh_modes = None;
+    settings.last_admitted_modes.clone_from(&modes);
+    pin.settings.committed_modes = modes;
+    if let Some(draft) = settings.draft_admission.take() {
         pin.settings.draft_receipt = Some(draft.receipt);
     }
     let revision = pin.revision;
@@ -2519,6 +2588,7 @@ async fn admit_send(
     drop(owner);
     drop(native_mutation);
     drop(session);
+    drop(worker_fence);
     if !processor_running.swap(true, Ordering::SeqCst) {
         tokio::spawn(process_command_queue(
             app.clone(),
@@ -2565,9 +2635,18 @@ async fn handle_versioned_settings_command(
         Err(error) => return Ok(invalid_patch_response(error)),
     };
     let sessions = &app.chat.sessions;
-    let session_arc =
-        get_or_create_session_with_trajectory(app.clone(), sessions, &chat_id).await?;
-    let owner_scope = send_owner_scope(&*session_arc.lock().await);
+    let session_arc = match get_or_create_session_with_trajectory(app.clone(), sessions, &chat_id).await {
+        Ok(session) => session,
+        Err(error) if error.is_worker_custody_error() => return Ok(worker_custody_response(&chat_id, error)),
+        Err(error) => return Err(error.into()),
+    };
+    let owner_scope = {
+        let mut session = session_arc.lock().await;
+        if let Err(error) = super::session_runtime::lock_live_worker_open(&app, &mut session).await {
+            return Ok(worker_custody_response(&chat_id, error));
+        }
+        send_owner_scope(&session)
+    };
     let request = CommandRequest {
         client_request_id: client_request_id.clone(),
         priority: false,
@@ -2614,6 +2693,10 @@ async fn handle_versioned_settings_command(
             return Err(busy.into());
         }
         drop(live);
+        let _worker_fence = match super::session_runtime::lock_live_worker_open(&app, &mut session).await {
+            Ok(fence) => fence,
+            Err(error) => return Ok(worker_custody_response(&chat_id, error)),
+        };
         let native_mutation =
             super::session::NativeMutationGuard::enter_locked(&session_arc, &mut session)
                 .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
@@ -2782,6 +2865,111 @@ async fn handle_versioned_settings_command(
     }
 }
 
+fn custody_notice(chat_id: &str, error: &super::session_runtime::SessionOpenError) -> serde_json::Value {
+    use super::session_runtime::SessionOpenError::*;
+    let (state, detail, actions) = match error {
+        WorkerHistoryReadOnly => ("transferred", "This worker no longer controls its task, board, or checkout. Its history can still be opened. Detach to continue discussing it in a new ordinary chat, or ask the active planner to assign a new worker.",
+            serde_json::json!(["detach", "request_reassignment", "inspect_history", "yield"])),
+        WorkerReplaced => ("transfer_in_progress", "Task execution is fenced while another attempt claims custody. Inspect history if available, ask the active planner for reassignment, or yield and retry the custody check later.",
+            serde_json::json!(["request_reassignment", "inspect_history", "yield"])),
+        _ => ("backing_unverified", "The engine could not verify this worker's backing or identity. No execution or history import from unverified backing is allowed. Ask the active planner to verify the task record or assign a new worker, or yield.",
+            serde_json::json!(["request_reassignment", "yield"])),
+    };
+    serde_json::json!({
+        "code": "worker_custody_transfer",
+        "error": detail,
+        "chat_id": chat_id,
+        "custody_state": state,
+        "execution_allowed": false,
+        "recovery_command": "recover_worker_custody",
+        "recovery_actions": actions,
+    })
+}
+
+fn worker_custody_response(chat_id: &str, error: super::session_runtime::SessionOpenError) -> Response<Body> {
+    json_command_response(error.status_code(), custody_notice(chat_id, &error))
+}
+
+async fn handle_worker_custody_recovery(
+    app: AppState,
+    chat_id: String,
+    body: Bytes,
+) -> Result<Response<Body>, ScratchError> {
+    use super::session_runtime::SessionOpenError;
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RecoveryRequest {
+        #[serde(rename = "type")]
+        _kind: String,
+        client_request_id: String,
+        action: RecoveryAction,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum RecoveryAction { Detach, RequestReassignment, InspectHistory, Yield }
+    let request: RecoveryRequest = serde_json::from_slice(&body).map_err(|error| {
+        ScratchError::new(StatusCode::BAD_REQUEST, format!("Invalid worker custody recovery request: {error}"))
+    })?;
+    validate_request_id(&request.client_request_id)
+        .map_err(|error| ScratchError::new(StatusCode::BAD_REQUEST, error))?;
+    if app.chat.sessions.committed_session(&chat_id).is_none()
+        && crate::tasks::storage::worker_chat_reserved(app.gcx.clone(), &chat_id).await == Ok(false)
+    {
+        return Ok(command_error_response(StatusCode::CONFLICT, "worker_custody_not_applicable", "No task worker custody record was found.".into()));
+    }
+    let opened = super::session_runtime::open_chat_session(app.clone(), &chat_id, None).await;
+    let (error, history) = match opened {
+        Ok(opened) => {
+            let mut session = opened.session.lock().await;
+            if !app.chat.sessions.is_committed_owner(&chat_id, &opened.session) {
+                return Err(SessionOpenError::Busy.into());
+            }
+            match super::session_runtime::lock_live_worker_open(&app, &mut session).await {
+                Ok(_) => return Ok(command_error_response(StatusCode::CONFLICT, "worker_custody_not_applicable", "This conversation has no retired or fenced worker custody to recover.".into())),
+                Err(error) if error.is_worker_custody_error() => {
+                    let history = (matches!(request.action, RecoveryAction::Detach)
+                        && error == SessionOpenError::WorkerHistoryReadOnly)
+                        .then(|| session.work_project_root.clone().map(|root| {
+                            (root, super::trajectories::detached_worker_history(&session.messages))
+                        })).flatten();
+                    (error, history)
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(error) if error.is_worker_custody_error() => (error, None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut notice = custody_notice(&chat_id, &error);
+    notice["client_request_id"] = request.client_request_id.into();
+    match request.action {
+        RecoveryAction::Detach => {
+            let Some((root, history)) = history else {
+                notice["next_step"] = "Detach requires a verified source project. Inspect history or ask the active planner for reassignment instead.".into();
+                return Ok(json_command_response(error.status_code(), notice));
+            };
+            let (id, revision) = match super::session_runtime::create_worker_recovery_chat(&app, root, history).await {
+                Ok(result) => result,
+                Err(error) => return Ok(fresh_chat_error_response(error)),
+            };
+            notice["status"] = "detached".into();
+            notice["detached_chat_id"] = id.into();
+            notice["settings_revision"] = serde_json::json!(revision);
+        }
+        RecoveryAction::RequestReassignment => {
+            notice["status"] = "planner_required".into();
+            notice["next_step"] = "Ask the active task planner to inspect the current card and decide whether to keep its successor or start a new worker. No reassignment was made.".into();
+        }
+        RecoveryAction::InspectHistory if error != SessionOpenError::WorkerIdentityInvalid => {
+            notice["status"] = "inspect_history".into();
+            notice["next_step"] = "Open or subscribe to the original chat to inspect its history.".into();
+        }
+        RecoveryAction::InspectHistory => return Ok(json_command_response(error.status_code(), notice)),
+        RecoveryAction::Yield => notice["status"] = "yielded".into(),
+    }
+    Ok(json_command_response(StatusCode::OK, notice))
+}
+
 async fn handle_open_chat(
     app: AppState,
     chat_id: String,
@@ -2821,27 +3009,37 @@ async fn handle_open_chat(
                 instant_settings::conflict_payload(reason, revision, "open"),
             ));
         }
+        Err(error) if error.is_worker_custody_error() => return Ok(worker_custody_response(&chat_id, error)),
         Err(error) => return Err(error.into()),
     };
-    let session = opened.session.lock().await;
-    crate::ext::hooks_runner::warm_prompt_hook_at_open(&app.gcx, session.work_project_root.clone());
+    let mut session = opened.session.lock().await;
+    let custody = match super::session_runtime::lock_live_worker_open(&app, &mut session).await {
+        Ok(_) => None,
+        Err(error) if error.is_worker_custody_error() => Some(custody_notice(&chat_id, &error)),
+        Err(error) => return Err(error.into()),
+    };
+    if custody.is_none() {
+        crate::ext::hooks_runner::warm_prompt_hook_at_open(&app.gcx, session.work_project_root.clone());
+    }
     if opened.created && session.thread.include_project_info {
         let gcx = app.gcx.clone();
+        let binding = crate::yaml_configs::mode_scope::ScopeBinding::of(&session);
         tokio::spawn(async move {
-            let revision = super::preamble_cache::Revision::read(&gcx);
-            let _ = gcx.preamble_cache.discovery(&gcx, &revision).await;
+            let scope = binding.resolve(&gcx);
+            let _ = gcx.preamble_cache.discovery(&gcx, &scope).await;
         });
     }
     let revision = session.settings_revision();
-    Ok(json_command_response(
-        StatusCode::OK,
-        json!({
-            "status": if opened.created { "created" } else { "existing" },
-            "client_request_id": command.client_request_id,
-            "settings_revision": revision,
-            "incarnation": revision.incarnation().to_string(),
-        }),
-    ))
+    let mut payload = json!({
+        "status": if opened.created { "created" } else { "existing" },
+        "client_request_id": command.client_request_id,
+        "settings_revision": revision,
+        "incarnation": revision.incarnation().to_string(),
+    });
+    if let Some(custody) = custody {
+        payload["worker_custody"] = custody;
+    }
+    Ok(json_command_response(StatusCode::OK, payload))
 }
 
 pub(super) async fn apply_open_seed(
@@ -2888,6 +3086,13 @@ pub async fn handle_v1_chat_cancel_queued(
     let session_arc =
         get_or_create_session_with_trajectory(app.clone(), &sessions, &chat_id).await?;
     let mut session = session_arc.lock().await;
+    if let Err(error) = super::session_runtime::lock_live_worker_open(&app, &mut session).await {
+        return if error.is_worker_custody_error() {
+            Ok(worker_custody_response(&chat_id, error))
+        } else {
+            Err(error.into())
+        };
+    }
 
     let _native_mutation =
         super::session::NativeMutationGuard::enter_locked(&session_arc, &mut session)
@@ -2924,6 +3129,13 @@ pub async fn handle_v1_chat_reprioritize_queued(
             .unwrap());
     };
     let mut session = session_arc.lock().await;
+    if let Err(error) = super::session_runtime::lock_live_worker_open(&app, &mut session).await {
+        return if error.is_worker_custody_error() {
+            Ok(worker_custody_response(&chat_id, error))
+        } else {
+            Err(error.into())
+        };
+    }
 
     let _native_mutation =
         super::session::NativeMutationGuard::enter_locked(&session_arc, &mut session)

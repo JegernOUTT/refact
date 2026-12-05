@@ -563,8 +563,17 @@ impl ActivitySink for AppActivitySink {
 
 pub struct AppToolRegistry {
     gcx: SharedGlobalContext,
+    // Per-action authority; never installed in GlobalContext or the shared snapshot cache.
+    stateless_recovery: Option<StatelessRecoveryCatalog>,
     #[cfg(any(test, feature = "bench"))]
     fixture_tool_factory: Option<FixtureToolFactory>,
+}
+
+struct StatelessRecoveryCatalog {
+    chat_id: String,
+    owner: Option<std::sync::Weak<AMutex<crate::chat::types::ChatSession>>>,
+    tools: crate::tools::tools_list::StatelessRecoveryTools,
+    python: crate::python_tool::catalog_binding::BindOptions,
 }
 
 type MutableTool = Box<dyn crate::tools::tools_description::Tool + Send>;
@@ -604,6 +613,8 @@ struct AppTurnToolPool {
     tools: AMutex<HashMap<String, VecDeque<MutableTool>>>,
     expansion_in_progress: AtomicBool,
     expansion_finished: Notify,
+    /// The catalog's execution scope: a fallback build materializes the same scope's tools.
+    execution_scope: Option<String>,
 }
 
 struct ToolPoolExpansionGuard<'a> {
@@ -629,7 +640,7 @@ impl AppTurnToolPool {
         )
     }
 
-    fn from_tools(tools: Vec<MutableTool>) -> Self {
+    fn from_tools(tools: Vec<MutableTool>, execution_scope: Option<String>) -> Self {
         let mut grouped: HashMap<String, VecDeque<MutableTool>> = HashMap::new();
         for tool in tools {
             grouped
@@ -641,6 +652,7 @@ impl AppTurnToolPool {
             tools: AMutex::new(grouped),
             expansion_in_progress: AtomicBool::new(false),
             expansion_finished: Notify::new(),
+            execution_scope,
         }
     }
 
@@ -676,9 +688,13 @@ pub struct ToolCatalogKey {
     intent: refact_runtime_api::ToolCatalogIntent,
     workspace_scope: String,
     execution_scope: Option<String>,
+    /// The scope the mode's tools resolve in: a chat's verified scope, else the execution scope's.
+    mode_scope: crate::yaml_configs::mode_scope::ModeScope,
     mode: String,
     model: Option<String>,
+    committed_mode_policy: Option<u64>,
     customization_generation: u64,
+    registry_publication: u64,
     integration_generation: u64,
     mcp_generation: u64,
     privacy_generation: u64,
@@ -722,6 +738,24 @@ impl ToolCatalogCache {
         self.build_locks.lock().await.remove(key);
     }
 
+    /// The newest catalog cached for everything `key` names except its registry publication, from
+    /// an earlier publication.
+    async fn previous_publication(&self, key: &ToolCatalogKey) -> Option<Arc<ToolCatalogSnapshot>> {
+        self.snapshots
+            .read()
+            .await
+            .iter()
+            .filter(|(cached, _)| {
+                cached.registry_publication < key.registry_publication
+                    && ToolCatalogKey {
+                        registry_publication: key.registry_publication,
+                        ..(*cached).clone()
+                    } == *key
+            })
+            .max_by_key(|(cached, _)| cached.registry_publication)
+            .map(|(_, snapshot)| snapshot.clone())
+    }
+
     #[cfg(test)]
     async fn snapshot_count(&self) -> usize {
         self.snapshots.read().await.len()
@@ -741,6 +775,7 @@ impl AppToolRegistry {
     pub fn new(gcx: SharedGlobalContext) -> Self {
         Self {
             gcx,
+            stateless_recovery: None,
             #[cfg(any(test, feature = "bench"))]
             fixture_tool_factory: None,
         }
@@ -754,16 +789,64 @@ impl AppToolRegistry {
         Self {
             gcx,
             fixture_tool_factory: Some(fixture_tool_factory),
+            stateless_recovery: None,
         }
     }
 
+    async fn for_stateless_recovery(
+        gcx: SharedGlobalContext,
+        chat_id: &str,
+        scope: &crate::yaml_configs::mode_scope::ModeScope,
+        owner: Option<&Arc<AMutex<crate::chat::types::ChatSession>>>,
+        shipped_mode: Option<&str>,
+    ) -> Self {
+        let root = scope.root();
+        let python_enabled = crate::tools::tools_list::python_enabled_for_root(root).await;
+        let python = crate::python_tool::catalog_binding::BindOptions::for_bound_project(root).await;
+        let tools = crate::tools::tools_list::StatelessRecoveryTools::capture(&gcx, shipped_mode, python_enabled);
+        Self {
+            stateless_recovery: Some(StatelessRecoveryCatalog {
+                chat_id: chat_id.to_owned(),
+                owner: owner.map(Arc::downgrade),
+                tools,
+                python,
+            }),
+            ..Self::new(gcx)
+        }
+    }
+
+    fn check_stateless_recovery_owner(&self) -> Result<(), String> {
+        let Some(recovery) = &self.stateless_recovery else { return Ok(()); };
+        let owner = self.gcx.chat_sessions.owner_guard(&recovery.chat_id);
+        match (owner, &recovery.owner) {
+            (None, None) => Ok(()),
+            (Some(owner), Some(expected)) if owner.is_weak_owner(expected) => Ok(()),
+            _ => Err("Chat ownership changed; use its normal tool execution path".into()),
+        }
+    }
+
+    async fn catalog_bind_options(
+        &self,
+        scope: &crate::yaml_configs::mode_scope::ModeScope,
+    ) -> crate::python_tool::catalog_binding::BindOptions {
+        match &self.stateless_recovery {
+            Some(recovery) => recovery.python,
+            None => crate::python_tool::catalog_binding::BindOptions::for_bound_project(scope.root()).await,
+        }
+    }
+
+    /// The mode's tools in `scope`, the catalog key's mode scope.
     async fn tools_for_mode(
         &self,
         gcx: SharedGlobalContext,
         mode: &str,
         model_id: Option<&str>,
         intent: refact_runtime_api::ToolCatalogIntent,
+        scope: &crate::yaml_configs::mode_scope::ModeScope,
     ) -> Vec<Box<dyn crate::tools::tools_description::Tool + Send>> {
+        if let Some(recovery) = &self.stateless_recovery {
+            return recovery.tools.instantiate(&gcx);
+        }
         #[cfg(any(test, feature = "bench"))]
         if let Some(fixture_tool_factory) = &self.fixture_tool_factory {
             // Exercise races around async production in pool tests; production construction has
@@ -771,10 +854,10 @@ impl AppToolRegistry {
             tokio::task::yield_now().await;
             return fixture_tool_factory();
         }
-        let python_enabled =
-            crate::tools::tools_list::python_enabled_for_project(gcx.clone()).await;
-        let mut tools = crate::tools::tools_list::get_tools_for_mode_with_intent(
+        let python_enabled = crate::tools::tools_list::python_enabled_for_root(scope.root()).await;
+        let mut tools = crate::tools::tools_list::get_tools_for_mode_in_scope(
             gcx,
+            scope,
             mode,
             model_id,
             match intent {
@@ -804,20 +887,21 @@ impl AppToolRegistry {
         model_id: Option<&str>,
         execution_scope: Option<String>,
         intent: refact_runtime_api::ToolCatalogIntent,
+        mode_scope: &crate::yaml_configs::mode_scope::ModeScope,
     ) -> ToolCatalogKey {
-        let workspace_scope = crate::files_correction::get_active_project_path(gcx.clone())
-            .await
-            .unwrap_or_else(|| gcx.config_dir.clone())
-            .to_string_lossy()
-            .to_string();
+        let committed = crate::yaml_configs::mode_scope::captured_fresh_modes(&gcx, mode_scope);
+        let workspace_scope = mode_scope.root().unwrap_or(&gcx.config_dir).to_string_lossy().into_owned();
         let generations = &gcx.tool_catalog_generations;
         ToolCatalogKey {
             intent,
             workspace_scope,
             execution_scope,
+            mode_scope: mode_scope.clone(),
             mode: mode.to_string(),
             model: model_id.map(str::to_string),
+            committed_mode_policy: committed.as_ref().map(|modes| modes.policy_id),
             customization_generation: generations.customization.load(Ordering::Acquire),
+            registry_publication: generations.registry_publication.load(Ordering::Acquire),
             integration_generation: generations.integrations.load(Ordering::Acquire),
             mcp_generation: generations.mcp.load(Ordering::Acquire),
             privacy_generation: generations.privacy.load(Ordering::Acquire),
@@ -833,13 +917,15 @@ impl AppToolRegistry {
         mode: &str,
         model_id: Option<&str>,
         intent: refact_runtime_api::ToolCatalogIntent,
+        scope: &crate::yaml_configs::mode_scope::ModeScope,
     ) -> ToolCatalogSnapshot {
+        #[cfg(test)]
+        catalog_build_gate::pass(&gcx).await;
         let mut tools = crate::tools::tools_list::apply_mcp_lazy_filter(
-            self.tools_for_mode(gcx.clone(), mode, model_id, intent)
+            self.tools_for_mode(gcx.clone(), mode, model_id, intent, scope)
                 .await,
         );
-        let options =
-            crate::python_tool::catalog_binding::BindOptions::for_project(gcx.clone()).await;
+        let options = self.catalog_bind_options(scope).await;
         crate::python_tool::catalog_binding::bind(&mut tools.tools, tools.mcp_lazy_mode, options);
         let policy = crate::tools::tools_list::catalog_policy_for_tools(&tools.tools);
         let descriptions = tools
@@ -861,6 +947,7 @@ impl AppToolRegistry {
             },
             policy,
             aliases: refact_tool_api::build_registry_from_names(&names),
+            mode_scope: Some(scope.to_catalog()),
         }
     }
 
@@ -876,8 +963,49 @@ impl AppToolRegistry {
             model_id,
             None,
             refact_runtime_api::ToolCatalogIntent::Policy,
+            None,
         )
         .await
+    }
+
+    /// The scope a catalog's tools resolve in: the one it was built in, else its execution
+    /// scope's.
+    fn catalog_mode_scope(
+        gcx: &crate::global_context::GlobalContext,
+        catalog: &ToolCatalogSnapshot,
+        execution_scope: Option<&str>,
+    ) -> crate::yaml_configs::mode_scope::ModeScope {
+        use crate::yaml_configs::mode_scope::ModeScope;
+        catalog
+            .mode_scope
+            .as_ref()
+            .map(ModeScope::from_catalog)
+            .unwrap_or_else(|| ModeScope::for_catalog(gcx, execution_scope))
+    }
+
+    /// The catalog scope of a tool context's chat: its verified mode scope when its chat is known
+    /// without waiting; else the execution scope decides.
+    async fn catalog_scope_from_ccx(
+        ccx: &Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>,
+    ) -> (Option<String>, Option<refact_runtime_api::CatalogModeScope>) {
+        let (gcx, mut thread, pinned_scope) = {
+            let ccx = ccx.lock().await;
+            let thread = refact_chat_api::ThreadParams {
+                id: ccx.chat_id.clone(),
+                root_chat_id: (!ccx.root_chat_id.is_empty()).then(|| ccx.root_chat_id.clone()),
+                ..Default::default()
+            };
+            (ccx.app.gcx.clone(), thread, ccx.subchat_scope.clone())
+        };
+        let execution_scope = Self::execution_scope_from_ccx(ccx).await;
+        if let Some(scope) = pinned_scope {
+            thread.admission_scope = Some(scope.to_admission());
+        }
+        let scope = (execution_scope.is_none() && !thread.id.is_empty())
+            .then(|| crate::yaml_configs::mode_scope::chat_mode_scope(&gcx, &thread))
+            .flatten()
+            .map(|scope| scope.to_catalog());
+        (execution_scope, scope)
     }
 
     async fn execution_scope_from_ccx(
@@ -897,12 +1025,13 @@ impl AppToolRegistry {
         model_id: Option<&str>,
         catalog: &ToolCatalogSnapshot,
         component: PerfComponent,
+        execution_scope: Option<&str>,
     ) -> Vec<Box<dyn crate::tools::tools_description::Tool + Send>> {
         let span = perf_diagnostics::span(component, None, None);
-        let options =
-            crate::python_tool::catalog_binding::BindOptions::for_project(gcx.clone()).await;
+        let scope = Self::catalog_mode_scope(&gcx, catalog, execution_scope);
+        let options = self.catalog_bind_options(&scope).await;
         let mut filtered = crate::tools::tools_list::apply_mcp_lazy_filter(
-            self.tools_for_mode(gcx, mode, model_id, catalog.intent)
+            self.tools_for_mode(gcx, mode, model_id, catalog.intent, &scope)
                 .await,
         );
         crate::python_tool::catalog_binding::bind(
@@ -926,6 +1055,7 @@ impl AppToolRegistry {
         mode: &str,
         model_id: Option<&str>,
         catalog: &ToolCatalogSnapshot,
+        execution_scope: Option<&str>,
     ) -> TurnToolPool {
         let tools = self
             .fresh_mutable_tools(
@@ -934,9 +1064,13 @@ impl AppToolRegistry {
                 model_id,
                 catalog,
                 PerfComponent::ToolMutableVectorBuild,
+                execution_scope,
             )
             .await;
-        let pool = TurnToolPool::new(AppTurnToolPool::from_tools(tools));
+        let pool = TurnToolPool::new(AppTurnToolPool::from_tools(
+            tools,
+            execution_scope.map(str::to_owned),
+        ));
         pool.record_initial_vector_build();
         pool
     }
@@ -954,6 +1088,7 @@ impl AppToolRegistry {
         model_id: Option<&str>,
         catalog: &ToolCatalogSnapshot,
     ) -> Result<(), String> {
+        let pool_impl = Self::app_turn_tool_pool(pool)?;
         let tools = self
             .fresh_mutable_tools(
                 gcx,
@@ -961,11 +1096,10 @@ impl AppToolRegistry {
                 model_id,
                 catalog,
                 PerfComponent::ToolPoolParallelExpansion,
+                pool_impl.execution_scope.as_deref(),
             )
             .await;
-        Self::app_turn_tool_pool(pool)?
-            .add_missing_tools(tools)
-            .await;
+        pool_impl.add_missing_tools(tools).await;
         pool.record_fallback_vector_build();
         Ok(())
     }
@@ -1052,6 +1186,7 @@ impl AppToolRegistry {
             .find(|desc| desc.name == tool_name || desc.name == resolved.as_str())
     }
 
+    /// `mode_scope` is a chat's verified scope; without one the catalog's execution scope decides.
     async fn snapshot_for_mode_with_scope(
         &self,
         gcx: SharedGlobalContext,
@@ -1059,10 +1194,17 @@ impl AppToolRegistry {
         model_id: Option<&str>,
         execution_scope: Option<String>,
         intent: refact_runtime_api::ToolCatalogIntent,
+        mode_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
     ) -> Arc<ToolCatalogSnapshot> {
-        if !Self::snapshot_cache_enabled() {
+        let scope = mode_scope.unwrap_or_else(|| {
+            crate::yaml_configs::mode_scope::ModeScope::for_catalog(&gcx, execution_scope.as_deref())
+        });
+        if self.stateless_recovery.is_some() || !Self::snapshot_cache_enabled() {
             let span = perf_diagnostics::span(PerfComponent::ToolCatalogBuild, None, None);
-            let snapshot = Arc::new(self.build_snapshot(gcx, mode, model_id, intent).await);
+            let snapshot = Arc::new(
+                self.build_snapshot(gcx, mode, model_id, intent, &scope)
+                    .await,
+            );
             span.finish_tool(
                 PerfOutcome::Success,
                 1,
@@ -1072,10 +1214,16 @@ impl AppToolRegistry {
             return snapshot;
         }
         let key = self
-            .catalog_key_with_scope(gcx.clone(), mode, model_id, execution_scope, intent)
+            .catalog_key_with_scope(gcx.clone(), mode, model_id, execution_scope.clone(), intent, &scope)
             .await;
         if let Some(snapshot) = gcx.tool_catalog_cache.get(&key).await {
             return snapshot;
+        }
+        // A registry publication advanced the key: the catalog of the previous publication serves
+        // while one background build replaces it. Only a catalog never built waits for its build.
+        if let Some(previous) = gcx.tool_catalog_cache.previous_publication(&key).await {
+            self.rebuild_in_background(gcx, key, mode, model_id, intent, scope);
+            return previous;
         }
         let build_lock = gcx.tool_catalog_cache.acquire_build_lock(&key).await;
         let _build_guard = build_lock.lock().await;
@@ -1084,8 +1232,14 @@ impl AppToolRegistry {
         }
         let span = perf_diagnostics::span(PerfComponent::ToolCatalogBuild, None, None);
         let snapshot = Arc::new(
-            self.build_snapshot(gcx.clone(), mode, model_id, intent)
-                .await,
+            self.build_snapshot(
+                gcx.clone(),
+                mode,
+                model_id,
+                intent,
+                &scope,
+            )
+            .await,
         );
         span.finish_tool(
             PerfOutcome::Success,
@@ -1098,6 +1252,47 @@ impl AppToolRegistry {
             .await;
         gcx.tool_catalog_cache.release_build_lock(&key).await;
         snapshot
+    }
+
+    /// Builds the catalog for `key` unless a build for it is running; stops at shutdown.
+    fn rebuild_in_background(
+        &self,
+        gcx: SharedGlobalContext,
+        key: ToolCatalogKey,
+        mode: &str,
+        model_id: Option<&str>,
+        intent: refact_runtime_api::ToolCatalogIntent,
+        scope: crate::yaml_configs::mode_scope::ModeScope,
+    ) {
+        let registry = Self {
+            gcx: self.gcx.clone(),
+            stateless_recovery: None,
+            #[cfg(any(test, feature = "bench"))]
+            fixture_tool_factory: self.fixture_tool_factory.clone(),
+        };
+        let (mode, model_id) = (mode.to_owned(), model_id.map(str::to_owned));
+        let modes = crate::yaml_configs::mode_scope::captured_fresh_modes(&gcx, &scope);
+        tokio::spawn(async move {
+            let cache = &gcx.tool_catalog_cache;
+            let build_lock = cache.acquire_build_lock(&key).await;
+            let Ok(_build_guard) = build_lock.try_lock() else {
+                return;
+            };
+            if cache.get(&key).await.is_none() {
+                let build = registry.build_snapshot(
+                    gcx.clone(),
+                    &mode,
+                    model_id.as_deref(),
+                    intent,
+                    &scope,
+                );
+                tokio::select! {
+                    _ = gcx.shutdown.cancelled() => {}
+                    snapshot = crate::yaml_configs::customization_registry::with_committed_modes(&gcx, modes, build) => cache.insert(key.clone(), Arc::new(snapshot)).await,
+                }
+            }
+            cache.release_build_lock(&key).await;
+        });
     }
 
     #[cfg(any(test, feature = "bench"))]
@@ -1125,8 +1320,40 @@ impl AppToolRegistry {
             model_id,
             execution_scope,
             refact_runtime_api::ToolCatalogIntent::Policy,
+            None,
         )
         .await
+    }
+}
+
+/// Test-only: holds catalog construction so tests can prove a Send never waits for it.
+#[cfg(test)]
+pub(crate) mod catalog_build_gate {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    type Gates = std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Semaphore>>>;
+    static GATES: std::sync::OnceLock<Gates> = std::sync::OnceLock::new();
+
+    /// Holds every later catalog construction in this context until the gate closes.
+    pub(crate) fn hold(gcx: &crate::global_context::GlobalContext) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        GATES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(gcx.config_dir.clone(), gate.clone());
+        gate
+    }
+
+    pub(crate) async fn pass(gcx: &crate::global_context::GlobalContext) {
+        let gate = GATES
+            .get()
+            .and_then(|gates| gates.lock().unwrap().get(&gcx.config_dir).cloned());
+        if let Some(gate) = gate {
+            let _ = gate.acquire().await;
+        }
     }
 }
 
@@ -1158,7 +1385,7 @@ impl ToolRegistry for AppToolRegistry {
         &self,
         mode: &str,
         model_id: Option<&str>,
-        _execution_scope: Option<&str>,
+        execution_scope: Option<&str>,
         _intent: refact_runtime_api::ToolCatalogIntent,
     ) -> bool {
         #[cfg(any(test, feature = "bench"))]
@@ -1174,13 +1401,11 @@ impl ToolRegistry for AppToolRegistry {
         {
             return false;
         }
-        let mode = crate::yaml_configs::customization_registry::map_legacy_mode_to_id(mode);
-        crate::yaml_configs::customization_registry::get_mode_config(
-            self.gcx.clone(),
-            mode,
-            model_id,
-        )
-        .await
+        // On the turn path: the committed definition, never a wait for a registry rebuild.
+        let scope =
+            crate::yaml_configs::mode_scope::ModeScope::for_catalog(&self.gcx, execution_scope);
+        crate::yaml_configs::mode_scope::committed_mode_config(&self.gcx, &scope, mode, model_id)
+            .await
         .is_some_and(|mode| mode.tools.iter().any(|name| name == "python"))
             && crate::tools::tools_list::python_enabled_for_project(self.gcx.clone()).await
     }
@@ -1224,6 +1449,7 @@ impl ToolRegistry for AppToolRegistry {
             model_id,
             execution_scope.map(str::to_string),
             refact_runtime_api::ToolCatalogIntent::Policy,
+            None,
         )
         .await
         .index
@@ -1242,6 +1468,7 @@ impl ToolRegistry for AppToolRegistry {
             model_id,
             execution_scope.map(str::to_string),
             refact_runtime_api::ToolCatalogIntent::Policy,
+            None,
         )
         .await
     }
@@ -1259,22 +1486,63 @@ impl ToolRegistry for AppToolRegistry {
             model_id,
             execution_scope.map(str::to_string),
             intent,
+            None,
         )
         .await
+    }
+
+    async fn acquire_tool_catalog_in_scope(
+        &self,
+        mode: &str,
+        model_id: Option<&str>,
+        execution_scope: Option<&str>,
+        intent: refact_runtime_api::ToolCatalogIntent,
+        mode_scope: Option<&refact_runtime_api::CatalogModeScope>,
+    ) -> Arc<ToolCatalogSnapshot> {
+        self.snapshot_for_mode_with_scope(
+            self.gcx.clone(),
+            mode,
+            model_id,
+            execution_scope.map(str::to_string),
+            intent,
+            mode_scope.map(crate::yaml_configs::mode_scope::ModeScope::from_catalog),
+        )
+        .await
+    }
+
+    async fn current_tool_descriptor_in_scope(
+        &self,
+        mode: &str,
+        model_id: Option<&str>,
+        intent: refact_runtime_api::ToolCatalogIntent,
+        scope: &refact_runtime_api::CatalogModeScope,
+        publication: u64,
+        name: &str,
+    ) -> Option<refact_tool_api::ToolDesc> {
+        let scope = crate::yaml_configs::mode_scope::ModeScope::from_catalog(scope);
+        let gcx = &self.gcx;
+        if gcx.committed_registries.publication(&scope) != Some(publication) {
+            return None;
+        }
+        let snapshot = self.build_snapshot(gcx.clone(), mode, model_id, intent, &scope).await;
+        if gcx.committed_registries.publication(&scope) != Some(publication) {
+            return None;
+        }
+        snapshot.index.tools.into_iter().find(|tool| tool.name == name)
     }
 
     async fn acquire_turn_tool_pool(
         &self,
         mode: &str,
         model_id: Option<&str>,
-        _execution_scope: Option<&str>,
+        execution_scope: Option<&str>,
         catalog: &ToolCatalogSnapshot,
     ) -> Option<TurnToolPool> {
         if !Self::snapshot_cache_enabled() {
             return None;
         }
         Some(
-            self.build_turn_tool_pool(self.gcx.clone(), mode, model_id, catalog)
+            self.build_turn_tool_pool(self.gcx.clone(), mode, model_id, catalog, execution_scope)
                 .await,
         )
     }
@@ -1318,14 +1586,20 @@ impl ToolRegistry for AppToolRegistry {
         tool_name: &str,
         args: serde_json::Map<String, serde_json::Value>,
     ) -> Option<Result<ToolConfirmationCheck, String>> {
-        let execution_scope = match ccx
+        let (execution_scope, mode_scope) = match ccx
             .downcast_ref::<Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>>()
         {
-            Some(ccx) => Self::execution_scope_from_ccx(ccx).await,
-            None => None,
+            Some(ccx) => Self::catalog_scope_from_ccx(ccx).await,
+            None => (None, None),
         };
         let catalog = self
-            .acquire_tool_catalog(mode, model_id, execution_scope.as_deref())
+            .acquire_tool_catalog_in_scope(
+                mode,
+                model_id,
+                execution_scope.as_deref(),
+                refact_runtime_api::ToolCatalogIntent::Policy,
+                mode_scope.as_ref(),
+            )
             .await;
         self.check_tool_confirmation_with_catalog(ccx, &catalog, mode, model_id, tool_name, args)
             .await
@@ -1351,6 +1625,7 @@ impl ToolRegistry for AppToolRegistry {
             }
         };
         let catalog_desc = Self::find_catalog_descriptor(catalog, tool_name)?;
+        let execution_scope = Self::execution_scope_from_ccx(&ccx).await;
         let tools = self
             .fresh_mutable_tools(
                 self.gcx.clone(),
@@ -1358,6 +1633,7 @@ impl ToolRegistry for AppToolRegistry {
                 model_id,
                 catalog,
                 PerfComponent::ToolMutableVectorBuild,
+                execution_scope.as_deref(),
             )
             .await;
         let resolved = crate::llm::adapters::claude_code_compat::cc_resolve_tool_name(tool_name);
@@ -1466,14 +1742,20 @@ impl ToolRegistry for AppToolRegistry {
         tool_name: &str,
         args: serde_json::Map<String, serde_json::Value>,
     ) -> Result<Option<ToolExecutionResult>, String> {
-        let execution_scope = match ccx
+        let (execution_scope, mode_scope) = match ccx
             .downcast_ref::<Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>>()
         {
-            Some(ccx) => Self::execution_scope_from_ccx(ccx).await,
-            None => None,
+            Some(ccx) => Self::catalog_scope_from_ccx(ccx).await,
+            None => (None, None),
         };
         let catalog = self
-            .acquire_tool_catalog(mode, model_id, execution_scope.as_deref())
+            .acquire_tool_catalog_in_scope(
+                mode,
+                model_id,
+                execution_scope.as_deref(),
+                refact_runtime_api::ToolCatalogIntent::Policy,
+                mode_scope.as_ref(),
+            )
             .await;
         self.execute_tool_with_catalog(ccx, &catalog, mode, model_id, tool_call_id, tool_name, args)
             .await
@@ -1489,6 +1771,7 @@ impl ToolRegistry for AppToolRegistry {
         tool_name: &str,
         args: serde_json::Map<String, serde_json::Value>,
     ) -> Result<Option<ToolExecutionResult>, String> {
+        self.check_stateless_recovery_owner()?;
         let ccx = ccx
             .downcast_ref::<Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>>()
             .ok_or_else(|| "invalid AtCommandsContext passed to ToolRegistry".to_string())?
@@ -1505,8 +1788,9 @@ impl ToolRegistry for AppToolRegistry {
             let cgcx = ccx.lock().await;
             cgcx.app.gcx.clone()
         };
+        let execution_scope = Self::execution_scope_from_ccx(&ccx).await;
         let pool = self
-            .acquire_turn_tool_pool(mode, model_id, None, catalog)
+            .acquire_turn_tool_pool(mode, model_id, execution_scope.as_deref(), catalog)
             .await;
         let leased = match pool.as_ref() {
             Some(pool) => {
@@ -1521,6 +1805,7 @@ impl ToolRegistry for AppToolRegistry {
                         model_id,
                         catalog,
                         PerfComponent::ToolMutableVectorBuild,
+                        execution_scope.as_deref(),
                     )
                     .await;
                 let resolved =
@@ -1626,6 +1911,7 @@ impl ToolRegistry for AppToolRegistry {
         tool_name: &str,
         args: serde_json::Map<String, serde_json::Value>,
     ) -> Result<Option<ToolExecutionResult>, String> {
+        self.check_stateless_recovery_owner()?;
         let Some(pool) = pool else {
             return self
                 .execute_tool_with_catalog(
@@ -1821,6 +2107,10 @@ impl BuddyEventSink for AppBuddyEventSink {
         lock.as_ref().map(|svc| svc.snapshot())
     }
 
+    fn snapshot_nowait(&self) -> Option<BuddySnapshot> {
+        self.buddy.try_lock().ok()?.as_ref().map(|svc| svc.snapshot())
+    }
+
     async fn apply_chat_completion(&self, event: BuddyRuntimeEvent, xp: u64, mood: String) {
         let Some(mut lock) = self.buddy_for_chat(event.chat_id.as_deref()).await else {
             return;
@@ -1929,6 +2219,34 @@ impl BuddyEventSink for AppBuddyEventSink {
 impl AppState {
     pub async fn from_gcx(gcx: SharedGlobalContext) -> Self {
         gcx.app_state(gcx.clone())
+    }
+
+    /// A warm action uses the regular registry as usual. A cold action captures a private
+    /// snapshot and a factory for the same builtin set, including for deferred tool jobs.
+    pub(crate) async fn stateless_recovery_catalog(
+        &mut self,
+        thread: &refact_chat_api::ThreadParams,
+        scope: &crate::yaml_configs::mode_scope::ModeScope,
+        owner: Option<&Arc<AMutex<crate::chat::types::ChatSession>>>,
+        allow_shipped: bool,
+    ) -> Option<Arc<ToolCatalogSnapshot>> {
+        use crate::yaml_configs::mode_scope::{committed_registry, governing_fresh_modes};
+        if committed_registry(&self.gcx, scope).await.is_some()
+            || governing_fresh_modes(&self.gcx, scope).is_some()
+        {
+            return None;
+        }
+        let mode = crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&thread.mode);
+        let shipped_mode = (allow_shipped && !thread.mode.eq_ignore_ascii_case("NO_TOOLS")).then_some(mode);
+        let registry = Arc::new(AppToolRegistry::for_stateless_recovery(
+            self.gcx.clone(), &thread.id, scope, owner, shipped_mode,
+        ).await);
+        let intent = crate::chat::tool_catalog_intent_for_thread(self, thread).await;
+        let snapshot = registry.build_snapshot(
+            self.gcx.clone(), &thread.mode, Some(&thread.model), intent, scope,
+        ).await;
+        self.tool_registry = registry;
+        Some(Arc::new(snapshot))
     }
 
     /// The one tracked question service behind every question family.
@@ -2123,6 +2441,7 @@ mod tests {
                     None,
                     &user,
                     PerfComponent::ToolMutableVectorBuild,
+                    None,
                 )
                 .await;
             assert_eq!(
@@ -2278,7 +2597,7 @@ mod tests {
             let pool = if explicit_pool {
                 Some(
                     registry
-                        .build_turn_tool_pool(app.gcx.clone(), "agent", Some(model), &catalog)
+                        .build_turn_tool_pool(app.gcx.clone(), "agent", Some(model), &catalog, None)
                         .await,
                 )
             } else {
@@ -2370,6 +2689,39 @@ mod tests {
                     .collect()
             }),
         )
+    }
+
+    #[serial(runtime_settings)]
+    #[tokio::test]
+    async fn g_catalog_does_not_reuse_another_committed_policy_in_the_same_scope() {
+        use crate::http::routers::v1::client_state::refresh;
+        use crate::yaml_configs::customization_registry::with_committed_modes;
+        use refact_runtime_api::ToolCatalogIntent;
+
+        let _env = ToolCatalogSnapshotsEnvGuard::enable();
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+        let modes = root.join(".refact/modes");
+        std::fs::create_dir_all(&modes).unwrap();
+        let path = modes.join("g-policy.yaml");
+        let registry = AppToolRegistry::new(gcx.clone());
+        let mut snapshots = Vec::new();
+        for tool in ["set_trajectory_label", "get_goal"] {
+            std::fs::write(&path, format!("schema_version: 1\nid: g-policy\ntools: [{tool}]\n")).unwrap();
+            gcx.client_state_refresh.modes_changed();
+            refresh::publish_current_modes_for_test(&gcx).await;
+            let policy = gcx.client_state_refresh.committed_chat_modes(Some(&root)).unwrap();
+            let snapshot = with_committed_modes(&gcx, Some(policy), registry.snapshot_for_mode_with_scope(
+                gcx.clone(), "g-policy", Some("provider/model"), None, ToolCatalogIntent::Policy,
+                Some(crate::yaml_configs::mode_scope::ModeScope::Project(root.clone())),
+            )).await;
+            assert_eq!(snapshot.index.tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), [tool]);
+            snapshots.push(snapshot);
+        }
+        assert!(!Arc::ptr_eq(&snapshots[0], &snapshots[1]));
+        assert_eq!(gcx.tool_catalog_cache.snapshot_count().await, 2);
     }
 
     #[serial(runtime_settings)]
@@ -2473,6 +2825,7 @@ mod tests {
                 "agent",
                 Some("provider/model-a"),
                 ToolCatalogIntent::Policy,
+                &crate::yaml_configs::mode_scope::ModeScope::Global,
             )
             .await;
         let mutable_b = registry
@@ -2481,6 +2834,7 @@ mod tests {
                 "agent",
                 Some("provider/model-a"),
                 ToolCatalogIntent::Policy,
+                &crate::yaml_configs::mode_scope::ModeScope::Global,
             )
             .await;
 
@@ -2531,7 +2885,7 @@ mod tests {
             .snapshot_for_mode_for_test("agent", Some("provider/model"))
             .await;
         let pool = registry
-            .build_turn_tool_pool(gcx, "agent", Some("provider/model"), &catalog)
+            .build_turn_tool_pool(gcx, "agent", Some("provider/model"), &catalog, None)
             .await;
 
         let confirmation_tool = registry
@@ -2581,7 +2935,7 @@ mod tests {
             .snapshot_for_mode_for_test("agent", Some("provider/model"))
             .await;
         let pool = registry
-            .build_turn_tool_pool(gcx, "agent", Some("provider/model"), &catalog)
+            .build_turn_tool_pool(gcx, "agent", Some("provider/model"), &catalog, None)
             .await;
         let first = registry
             .take_turn_tool(
@@ -2637,7 +2991,7 @@ mod tests {
             .snapshot_for_mode_for_test("agent", Some("provider/model"))
             .await;
         let pool = registry
-            .build_turn_tool_pool(gcx.clone(), "agent", Some("provider/model"), &catalog)
+            .build_turn_tool_pool(gcx.clone(), "agent", Some("provider/model"), &catalog, None)
             .await;
         let desc = AppToolRegistry::find_catalog_descriptor(&catalog, "fixture").unwrap();
         let pool_impl = AppToolRegistry::app_turn_tool_pool(&pool).unwrap();

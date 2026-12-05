@@ -56,6 +56,11 @@ pub trait BuddyEventSink: Send + Sync {
     }
     async fn complete_event(&self, dedupe_key: &str, status: &str);
     async fn snapshot(&self) -> Option<BuddySnapshot>;
+    /// Best-effort snapshot for prompt construction. Implementations must not wait for the
+    /// mutable Buddy service; `None` means callers should use their committed snapshot.
+    fn snapshot_nowait(&self) -> Option<BuddySnapshot> {
+        None
+    }
     async fn apply_chat_completion(&self, event: BuddyRuntimeEvent, xp: u64, mood: String);
     async fn report_error(
         &self,
@@ -109,6 +114,16 @@ pub struct ToolCatalogSnapshot {
     pub index: ToolRegistryIndex,
     pub policy: Vec<ToolPolicyInfo>,
     pub aliases: ToolAliasRegistry,
+    /// The scope the catalog's mode resolved in; tool pools built from it use the same scope.
+    pub mode_scope: Option<CatalogModeScope>,
+}
+
+/// Where a chat's mode definitions resolve: global modes only, or one project's.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "root", rename_all = "snake_case")]
+pub enum CatalogModeScope {
+    Global,
+    Project(std::path::PathBuf),
 }
 
 #[derive(Clone)]
@@ -225,6 +240,7 @@ pub trait ToolRegistry: Send + Sync {
             index,
             policy,
             aliases: build_registry_from_names(&names),
+            mode_scope: None,
         })
     }
     /// Registries that do not support user-facing catalogs retain their policy ceiling.
@@ -236,6 +252,40 @@ pub trait ToolRegistry: Send + Sync {
         _intent: ToolCatalogIntent,
     ) -> Arc<ToolCatalogSnapshot> {
         self.acquire_tool_catalog(mode, model_id, execution_scope)
+            .await
+    }
+    /// A chat's catalog: its mode's tools resolve in the chat's verified `mode_scope`, not in the
+    /// execution scope's. Registries without scopes serve the execution scope's catalog.
+    async fn acquire_tool_catalog_in_scope(
+        &self,
+        mode: &str,
+        model_id: Option<&str>,
+        execution_scope: Option<&str>,
+        intent: ToolCatalogIntent,
+        mode_scope: Option<&CatalogModeScope>,
+    ) -> Arc<ToolCatalogSnapshot> {
+        let _ = mode_scope;
+        self.acquire_tool_catalog_with_intent(mode, model_id, execution_scope, intent)
+            .await
+    }
+    /// Deferred result audit: do not serve a prior-publication snapshot.
+    async fn current_tool_descriptor_in_scope(
+        &self,
+        mode: &str,
+        model_id: Option<&str>,
+        intent: ToolCatalogIntent,
+        scope: &CatalogModeScope,
+        publication: u64,
+        name: &str,
+    ) -> Option<ToolDesc>;
+
+    async fn acquire_tool_catalog_for_mode_scope(
+        &self,
+        mode: &str,
+        model_id: Option<&str>,
+        mode_scope: &CatalogModeScope,
+    ) -> std::sync::Arc<ToolCatalogSnapshot> {
+        self.acquire_tool_catalog_in_scope(mode, model_id, None, ToolCatalogIntent::Policy, Some(mode_scope))
             .await
     }
     async fn acquire_turn_tool_pool(

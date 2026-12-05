@@ -26,6 +26,84 @@ const SEALED_PROCESS_KILL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Stable, restart-safe dedupe key for a process completion notice. The exec
 /// process id is unique per process, so one completion can only land once even
 /// if the broadcast is replayed or the engine restarts mid-delivery.
+/// A recovery notice describes one action, not a terminal chat state. Keep codes and
+/// instructions engine-owned; provider responses may contain credentials or untrusted text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RecoveryCode {
+    PreambleUnavailable,
+    ModeUnavailable,
+    CatalogUnavailable,
+    ProviderUnavailable,
+    AuthorityChanged,
+    ContextRebuildRequired,
+    DeliveryUnknown,
+    PrivacyRestricted,
+    ActionDenied,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DeliveryState {
+    NoWork,
+    KnownUnsent,
+    PossiblyDelivered,
+    Delivered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ChatRecoveryStatus {
+    pub(crate) revision: u64,
+    pub(crate) settings_revision: String,
+    pub(crate) notice_id: Option<String>,
+    pub(crate) code: Option<RecoveryCode>,
+    pub(crate) delivery_state: DeliveryState,
+    pub(crate) safe_retry: bool,
+    pub(crate) action_message_id: Option<String>,
+    pub(crate) project_root: Option<std::path::PathBuf>,
+    pub(crate) modes_policy_id: Option<u64>,
+    pub(crate) provider_discovery_sequence: Option<u64>,
+}
+
+pub(crate) fn recovery_notice(
+    code: RecoveryCode,
+    delivery: DeliveryState,
+    message: &str,
+    action_message_id: Option<&str>,
+    request_id: Option<&str>,
+) -> ChatMessage {
+    let (recovery_instructions, safe_retry_conditions) = match (code, delivery) {
+        (_, DeliveryState::PossiblyDelivered | DeliveryState::Delivered) => (
+            "The chat is available. Inspect the provider or downstream effects and any partial response before deciding how to proceed.",
+            "Do not automatically replay this action. A new independent request is safe; replay requires an explicit decision after reconciliation.",
+        ),
+        (RecoveryCode::ContextRebuildRequired, _) => (
+            "Rebuild the active context or start a new chat if you need to change its governing instructions. The existing user message has been retained.",
+            "Retry only after rebuilding the context under the intended instructions.",
+        ),
+        _ => (
+            "The chat is available. Restore the intended configuration or authority, then use Retry on the retained request or send a new message.",
+            "Retry only if this action was not sent and is still the latest request, using the current committed configuration.",
+        ),
+    };
+    event(
+        EventSubkind::SystemNotice,
+        "chat.recovery",
+        json!({
+            "code": code,
+            "affected_action": {
+                "kind": "generate_reply",
+                "user_message_id": action_message_id,
+                "request_id": request_id,
+            },
+            "delivery_state": delivery,
+            "recovery_instructions": recovery_instructions,
+            "safe_retry_conditions": safe_retry_conditions,
+        }),
+        format!("{message} {recovery_instructions} {safe_retry_conditions}"),
+    )
+}
+
 pub(crate) fn process_completion_delivery_id(event: &ProcessCompletionEvent) -> String {
     format!("process-completed-{}", event.process_id)
 }
@@ -620,6 +698,8 @@ mod tests {
             pending_deliveries: Default::default(),
             dropped_deliveries: Default::default(),
             app_workspace: None,
+            admission_scope: None,
+            empty_prompt_governance: None,
         }
     }
 

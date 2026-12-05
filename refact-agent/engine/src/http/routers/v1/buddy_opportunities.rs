@@ -1472,6 +1472,8 @@ async fn create_investigation_chat(
         pending_questions: Vec::new(),
         native_decision_receipts: Vec::new(),
         app_workspace: None,
+        admission_scope: None,
+        empty_prompt_governance: None,
     };
 
     crate::chat::trajectories::save_trajectory_snapshot(gcx, snapshot)

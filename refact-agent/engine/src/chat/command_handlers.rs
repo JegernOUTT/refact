@@ -2352,7 +2352,7 @@ async fn handle_browser_context_decision(
         }
         session.set_runtime_state(SessionState::Idle, None);
         crate::buddy::decision_receipts::transition(&mut session, &request_id, "applied", None);
-        trajectories::start_live_title(&app, &session_arc, &session);
+        trajectories::start_live_title(&app, &session_arc, &mut session);
         timing
     };
     browser_context::commit_browser_cursors(app.gcx.clone(), &browser_chat_id).await;
@@ -3514,7 +3514,7 @@ async fn finish_user_message(
             == 1
         {
             if model_available {
-                trajectories::start_live_title(&app, &session_arc, &session);
+                trajectories::start_live_title(&app, &session_arc, &mut session);
             }
             let chat_id = session.chat_id.clone();
             let first_user_text_preview = parsed_content

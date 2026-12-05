@@ -39,6 +39,8 @@ pub(in crate::chat) struct DraftReceipt {
     /// after an account switch that keeps the account's identity fields.
     auth_epoch: Option<u64>,
     pub(super) effective_project_root: Option<std::path::PathBuf>,
+    /// Ordered, normalized roots authorized to contribute to initial context.
+    pub(super) discovery_roots: Vec<std::path::PathBuf>,
     token: Uuid,
 }
 
@@ -296,7 +298,7 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
     let previous = request.draft_settings_token.as_deref()
         .map(|token| app.gcx.draft_settings.get(chat_id, token)).transpose()?;
     use crate::http::routers::v1::client_state::refresh::{
-        activate_fresh_chat_modes, effective_fresh_chat_root,
+        activate_fresh_chat_modes,
     };
 
     let published = app.gcx.published_chat_caps.load_full().ok_or(DraftError::Discovering)?;
@@ -366,7 +368,9 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
     thread.resolve_pending_compression_cap(Some(effective_context_window(model.base.n_ctx, None)));
     let sampling = effective_sampling(caps, &thread, &model)?;
     let publication = crate::http::routers::v1::client_state::refresh::ScopePublications::capture(&app.gcx);
-    let effective = effective_fresh_chat_root(&app.gcx, &folders);
+    let workspace = super::preamble_cache::Revision::read(&app.gcx);
+    let discovery_roots = workspace.discovery_roots().to_vec();
+    let effective = discovery_roots.first().cloned();
     #[cfg(test)]
     crate::http::routers::v1::client_state::refresh::before_scope_commit("issue").await;
     let receipt = super::trajectory_archive::with_trajectory_mutation_lock(async {
@@ -378,7 +382,7 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
             return Err(DraftError::Stale);
         }
         // Hold the sessions read guard across issuance; guarded insertion retires under the write guard.
-        let roots = app.gcx.documents_state.workspace_folders.lock().unwrap();
+        let (roots, _registry) = workspace.try_pin_workspace(&app.gcx).ok_or(DraftError::Stale)?;
         if effective != modes.effective_project_root
             || !publication.scope_is_current(
                 &app.gcx, effective.as_deref(), &folders, &roots,
@@ -402,6 +406,7 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
             published: published.clone(),
             auth_epoch: pin.account(),
             effective_project_root: modes.effective_project_root.clone(),
+            discovery_roots,
             token: Uuid::nil(),
         })
     }).await?;

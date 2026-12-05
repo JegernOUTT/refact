@@ -1511,6 +1511,7 @@ async fn rebuild_session_reserved(
         messages,
         abandoned,
         rebuild_input,
+        mode_scope,
         thread,
         version,
         catalog,
@@ -1549,6 +1550,7 @@ async fn rebuild_session_reserved(
             raw,
             abandoned,
             rebuild_input,
+            crate::yaml_configs::mode_scope::chat_mode_scope(&gcx, &session.thread),
             session.thread.clone(),
             session.trajectory_version,
             session.tool_catalog.clone(),
@@ -1708,11 +1710,13 @@ async fn rebuild_session_reserved(
             let abort_flag = Some(abort.clone());
             let abort_token = Some(abort_token.clone());
             let thread = &thread;
+            let mode_scope = mode_scope.clone();
             async move {
                 crate::agentic::mode_transition::reconstruct_context_with_failure(
                     gcx,
                     crate::agentic::mode_transition::ReconstructionRequest {
                         messages: &rebuild_input,
+                        mode_scope,
                         target_mode: &thread.mode,
                         target_mode_description:
                             "Continue the current conversation in the same mode",
@@ -1906,13 +1910,16 @@ pub(super) async fn compact_after_pre_send_overflow(
     session: &Arc<Mutex<ChatSession>>,
     source: super::generation::ContextOverflowSource,
 ) -> CompactionOutcome {
-    match rebuild_session_checked(
-        gcx,
-        session,
-        PendingContextRebuild { model: None, trigger: "automatic".into() },
-        Some(source.version),
-        false,
-        Some(AutoBudgetFence::PreSendOverflow(source.settings)),
+    match super::stream_core::RECONSTRUCTION_DISPATCH.scope(
+        source.dispatch,
+        rebuild_session_checked(
+            gcx,
+            session,
+            PendingContextRebuild { model: None, trigger: "automatic".into() },
+            Some(source.version),
+            false,
+            Some(AutoBudgetFence::PreSendOverflow(source.settings)),
+        ),
     )
     .await
     {

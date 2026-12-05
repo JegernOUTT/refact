@@ -455,11 +455,22 @@ impl FilenameSnapshot {
     ) -> Result<(), PathCheckError> {
         let mut compiled = None;
         for path in paths {
-            check_builtin_path(gcx, path)?;
-            self.check_refusals(path)?;
-            if self.policy.filename_filter_enabled() {
-                check(gcx, &self.policy, &self.inputs, &mut compiled, destination, path)?;
-            }
+            self.audit_path(gcx, destination, path, &mut compiled)?;
+        }
+        Ok(())
+    }
+
+    fn audit_path(
+        &self,
+        gcx: &SharedGlobalContext,
+        destination: &Destination,
+        path: &Path,
+        compiled: &mut Option<Arc<CompiledPolicy>>,
+    ) -> Result<(), PathCheckError> {
+        check_builtin_path(gcx, path)?;
+        self.check_refusals(path)?;
+        if self.policy.filename_filter_enabled() {
+            check(gcx, &self.policy, &self.inputs, compiled, destination, path)?;
         }
         Ok(())
     }
@@ -603,9 +614,147 @@ pub(crate) fn check_messages(
     )
 }
 
+/// Redact only the model-facing copy. Explicit transfers still use the strict audit.
+pub(crate) fn redact_chat_context(
+    gcx: &SharedGlobalContext,
+    messages: &mut Vec<ChatMessage>,
+    model: &str,
+) -> Result<(), PathCheckError> {
+    if context_file_paths(messages).next().is_none() {
+        return Ok(());
+    }
+    let snapshot = snapshot(gcx)?;
+    if snapshot.error {
+        return Err(policy_unavailable());
+    }
+    #[cfg(test)]
+    if let Some(hook) = DURING_FILENAME_AUDIT.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+    let destination = super::records::provider_destination(model);
+    let mut compiled = None;
+    let mut redactions = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        let ChatContent::ContextFiles(files) = &message.content else {
+            continue;
+        };
+        let mut withheld = Vec::new();
+        for (file_index, file) in files.iter().enumerate() {
+            let reason = match snapshot.audit_path(
+                gcx, &destination, Path::new(&file.file_name), &mut compiled,
+            ) {
+                Ok(()) => continue,
+                Err(PathCheckError::Denied(_)) => "filename_denied",
+                Err(PathCheckError::Refused(_)) => "source_rules_unverified",
+                Err(error @ PathCheckError::Unavailable(_)) => return Err(error),
+            };
+            // Report attachment positions, not protected filenames, contents, or rule text.
+            withheld.push((file_index, reason));
+        }
+        if !withheld.is_empty() {
+            redactions.push((index, withheld));
+        }
+    }
+
+    for (index, withheld) in redactions.into_iter().rev() {
+        let message = &mut messages[index];
+        let ChatContent::ContextFiles(files) = &mut message.content else {
+            unreachable!("redactions refer only to context files");
+        };
+        let total = files.len();
+        for (file_index, _) in withheld.iter().rev() {
+            files.remove(*file_index);
+        }
+        let payload = serde_json::json!({
+            "code": "privacy_restricted",
+            "reason_code": "privacy_context_withheld",
+            "affected_content": {
+                "kind": "file_context",
+                "original_count": total,
+                "withheld": withheld.iter().map(|(file_index, reason)| serde_json::json!({
+                    "position": file_index + 1,
+                    "reason": reason,
+                })).collect::<Vec<_>>(),
+            },
+            "recovery": "Continue with the available context. If essential, ask the user for an allowed excerpt or to check the Privacy settings. Do not try another tool to bypass the restriction.",
+        });
+        if message.role == "context_file"
+            && matches!(message.tool_call_id.as_str(), "" | "manual_memory_enrichment")
+        {
+            let notice = crate::chat::internal_roles::event(
+                crate::chat::internal_roles::EventSubkind::SystemNotice,
+                "chat.recovery",
+                payload,
+                "Privacy rules withheld part or all of the adjacent file context.",
+            );
+            if files.is_empty() {
+                *message = notice;
+            } else {
+                messages.insert(index + 1, notice);
+            }
+        } else {
+            // Keep the role and tool_call_id on a fully redacted result. For mixed
+            // context, keep the notice with the original tool result on the wire.
+            let notice = format!("Privacy notice: {payload}");
+            if files.is_empty() {
+                message.content = ChatContent::SimpleText(notice);
+            } else {
+                let mut adjacent = ChatMessage::new("plain_text".into(), notice);
+                adjacent.tool_call_id = message.tool_call_id.clone();
+                messages.insert(index + 1, adjacent);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn provider_copy_redacts_only_denied_context_and_keeps_tool_pairing() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(PrivacyPolicy {
+            enabled: Some(true),
+            blocked: vec!["**/denied-name.txt".into()],
+            ..Default::default()
+        });
+        super::super::publish_test_filename_inputs(&gcx);
+        let allowed = gcx.cache_dir.join("allowed.txt");
+        let denied = gcx.cache_dir.join("denied-name.txt");
+        let context: ChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "context_file", "tool_call_id": "manual_memory_enrichment", "content": [
+                {"file_name": allowed, "file_content": "allowed excerpt"},
+                {"file_name": denied, "file_content": "deny sentinel"}
+            ]
+        })).unwrap();
+        let tool_result = serde_json::from_value(serde_json::json!({
+            "role": "tool", "tool_call_id": "provider-call", "content": [
+                {"file_name": denied, "file_content": "another deny sentinel"}
+            ]
+        })).unwrap();
+        let prompt = ChatMessage::new("user".into(), "original prompt".into());
+        let original = vec![context, tool_result, prompt.clone()];
+        let mut provider_copy = original.clone();
+        assert!(matches!(check_messages(&gcx, &original, "test/model"), Err(PathCheckError::Denied(_))));
+        redact_chat_context(&gcx, &mut provider_copy, "test/model").unwrap();
+        assert!(check_messages(&gcx, &provider_copy, "test/model").is_ok());
+        assert_eq!(provider_copy[1].extra["event"]["payload"]["code"], "privacy_restricted");
+        assert_eq!(provider_copy[1].extra["event"]["payload"]["affected_content"]["withheld"][0]["position"], 2);
+        assert_eq!(provider_copy[2].role, "tool");
+        assert_eq!(provider_copy[2].tool_call_id, "provider-call");
+        assert!(provider_copy[2].content.content_text_only().contains("privacy_restricted"));
+        assert_eq!(provider_copy[3].content, prompt.content);
+        let wire = serde_json::to_string(&provider_copy).unwrap();
+        assert!(wire.contains("allowed excerpt"));
+        assert!(!wire.contains("deny sentinel"));
+        assert!(!wire.contains("denied-name.txt"));
+        assert!(original[0].content.content_text_only().contains("deny sentinel"));
+        let before = serde_json::to_value(&provider_copy).unwrap();
+        redact_chat_context(&gcx, &mut provider_copy, "test/model").unwrap();
+        assert_eq!(serde_json::to_value(provider_copy).unwrap(), before);
+    }
 
     #[tokio::test]
     async fn committed_filename_audit_ignores_same_root_workspace_publication() {

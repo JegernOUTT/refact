@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use refact_python_catalog::{build_catalog, CatalogOptions, PythonCatalog};
 use refact_tool_api::ToolDesc;
 
@@ -89,6 +91,16 @@ impl BindOptions {
             engine: settings.python_engine_read_enabled,
         }
     }
+    /// Bind catalog switches to an explicit chat-bound project root. `None` is global settings;
+    /// unlike `for_project`, this never follows the currently active workspace.
+    pub async fn for_bound_project(project_root: Option<&Path>) -> Self {
+        let settings = match project_root {
+            Some(root) => crate::runtime_settings::coordination_for_project(root).await.ok(),
+            None => None,
+        }
+        .unwrap_or_else(refact_work_core::coordination_settings);
+        Self::from_settings(&settings)
+    }
     pub async fn for_project(gcx: crate::global_context::SharedGlobalContext) -> Self {
         let settings = match crate::files_correction::get_active_project_path(gcx).await {
             Some(root) => crate::runtime_settings::coordination_for_project(&root)
@@ -119,8 +131,13 @@ pub fn bind(
     options: BindOptions,
 ) {
     let descriptions: Vec<_> = tools.iter().map(|t| t.tool_description()).collect();
+    let recovery = if options.engine {
+        "For configuration recovery, call await engine(\"recovery.status\") and await engine(\"recovery.validate\"). A refresh only schedules work; use recovery.observe in a later call. Never replay ambiguous delivery.\n\n"
+    } else {
+        ""
+    };
     let description = format!(
-        "{INTRO}{}",
+        "{INTRO}{recovery}{}",
         catalog_with_options(&descriptions, lazy, options).description
     );
     for tool in tools.iter_mut() {

@@ -19,9 +19,8 @@ use crate::call_validation::{
 use crate::constants::CHAT_TOP_N;
 use crate::postprocessing::pp_tool_results::{postprocess_tool_results, ToolBudget};
 use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome, ToolExecutionClass};
-use crate::yaml_configs::customization_registry::{
-    get_mode_config, map_legacy_mode_to_id, match_tool_confirm_action,
-};
+use crate::yaml_configs::customization_registry::{map_legacy_mode_to_id, match_tool_confirm_action};
+use crate::yaml_configs::mode_scope::ModeScope;
 use crate::ext::hooks::HookEvent;
 use crate::ext::hooks_runner::{
     ControlVerdict, HookPayload, get_project_dir_string, revalidate_rewritten_tool_call,
@@ -29,6 +28,47 @@ use crate::ext::hooks_runner::{
 };
 use refact_runtime_api::{ToolCatalogSnapshot, TurnToolPool};
 use refact_tool_api::MatchConfirmDenyResult;
+
+fn denied_tool_result(call_id: &str, tool_name: &str, code: &str, detail: &str) -> ChatMessage {
+    let (message, recovery) = match code {
+        "pre_tool_hook_denied" => (
+            format!("Blocked by hook: {detail}; tool was not run"),
+            "Do not retry this invocation unchanged or bypass the hook. Choose an allowed action or yield.",
+        ),
+        "post_tool_hook_denied" => (
+            format!("Blocked by hook: {detail}; tool already ran, but its output was withheld"),
+            "Do not assume the tool's effects were rolled back. Choose an allowed action or yield.",
+        ),
+        "invalid_arguments" => (
+            format!("Invalid arguments for {tool_name}: {detail}; tool was not run"),
+            "Correct the arguments or choose another action.",
+        ),
+        "preflight_unavailable" => (
+            format!("Preflight check failed: {detail}; tool was not run"),
+            "Choose an action whose checks can complete, or yield.",
+        ),
+        _ => (
+            format!("Denied by policy: {detail}; tool was not run"),
+            "Do not retry this invocation unchanged or bypass policy. Choose an allowed action or yield.",
+        ),
+    };
+    let is_denial = matches!(code, "pre_tool_hook_denied" | "post_tool_hook_denied" | "policy_denied");
+    let notice = serde_json::json!({
+        "code": if is_denial { "action_denied" } else { code },
+        "source": "chat.tool_policy",
+        "affected_action": { "tool": tool_name, "tool_call_id": call_id, "reason_code": code },
+        "recovery": recovery,
+    });
+    ChatMessage {
+        message_id: Uuid::new_v4().to_string(),
+        role: "tool".into(),
+        content: ChatContent::SimpleText(format!("{message}\n{notice}")),
+        tool_call_id: call_id.into(),
+        tool_failed: Some(true),
+        extra: serde_json::Map::from_iter([("error_kind".into(), serde_json::json!(code))]),
+        ..Default::default()
+    }
+}
 
 fn make_runtime_event(
     signal_type: &str,
@@ -2475,6 +2515,28 @@ pub(super) mod tests {
     }
 
     #[serial(trajectory_perf)]
+    #[test]
+    fn action_denials_report_execution_status_and_preserve_the_call_id() {
+        for (code, status) in [
+            ("pre_tool_hook_denied", "tool was not run"),
+            ("policy_denied", "tool was not run"),
+            ("post_tool_hook_denied", "tool already ran"),
+        ] {
+            let result = denied_tool_result("denied-id", "probe", code, "fixture denial");
+            assert_eq!(result.role, "tool");
+            assert_eq!(result.tool_call_id, "denied-id");
+            assert_eq!(result.tool_failed, Some(true));
+            assert_eq!(result.extra["error_kind"], code);
+            let text = result.content.content_text_only();
+            let (message, notice) = text.rsplit_once('\n').unwrap();
+            assert!(message.contains(status));
+            let json: serde_json::Value = serde_json::from_str(notice).unwrap();
+            assert_eq!(json["code"], "action_denied");
+            assert_eq!(json["affected_action"]["reason_code"], code);
+            assert!(json["recovery"].as_str().unwrap().contains("yield"));
+        }
+    }
+
     #[tokio::test]
     async fn invalid_arguments_fail_tool_step_without_policy_denial_or_execution() {
         let mut malformed = deterministic_tool_call("malformed", "alpha");
@@ -3164,6 +3226,7 @@ pub(super) mod tests {
                 "very_long_tool_name_that_exceeds_the_64_character_limit_for_provider_apis"
                     .to_string(),
             ]),
+            mode_scope: None,
         };
         let alias = initial
             .aliases
@@ -3194,6 +3257,7 @@ pub(super) mod tests {
                 "wait".into(),
                 "shell".into(),
             ]),
+            mode_scope: None,
         };
         let call = deterministic_tool_call("wait", "wait");
         assert!(recognized_runner_wait(&catalog, &call));
@@ -4097,16 +4161,20 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
 
     let catalog_pool_span =
         perf_diagnostics::span(PerfComponent::ToolCatalogPoolAcquire, None, None);
-    let session_catalog = {
+    let (session_catalog, binding) = {
         let session = session_arc.lock().await;
-        session.tool_catalog.clone()
+        let mut binding = crate::yaml_configs::mode_scope::ScopeBinding::of(&session);
+        binding.worktree = thread.worktree.clone();
+        (session.tool_catalog.clone(), binding)
     };
+    // The chat's own scope, the same one its prompt was assembled in; resolved outside its lock.
+    let scope: ModeScope = binding.resolve(&app.gcx);
     let intent = super::generation::tool_catalog_intent_for_thread(&app, &thread).await;
     let catalog = match session_catalog.filter(|catalog| catalog.intent == intent) {
         Some(catalog) => catalog,
         None => {
             app.tool_registry
-                .acquire_tool_catalog_with_intent(
+                .acquire_tool_catalog_in_scope(
                     mode_id,
                     model_id,
                     thread
@@ -4115,6 +4183,7 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
                         .map(|worktree| worktree.root.to_string_lossy().into_owned())
                         .as_deref(),
                     intent,
+                    Some(&scope.to_catalog()),
                 )
                 .await
         }
@@ -4149,6 +4218,7 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
         &allowed_tools,
         &source_command,
         turn_tool_pool.as_ref(),
+        Some(&scope),
     )
     .await;
 
@@ -4237,32 +4307,14 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
     if !denials.is_empty() {
         let add_denials = |session: &mut ChatSession| {
             for denial in &denials {
-                let tool_message = ChatMessage {
-                message_id: Uuid::new_v4().to_string(),
-                role: "tool".to_string(),
-                content: ChatContent::SimpleText(match denial.reason_type.as_str() {
-                    "invalid_arguments" => format!(
-                        "Invalid arguments for {}: {}; tool was not run",
-                        denial.tool_name, denial.rule
-                    ),
-                    "preflight_unavailable" => {
-                        format!("Preflight check failed: {}; tool was not run", denial.rule)
-                    }
-                    _ => format!("Denied by policy: {}", denial.rule),
-                }),
-                extra: serde_json::Map::from_iter([(
-                    "error_kind".into(),
-                    serde_json::json!(match denial.reason_type.as_str() {
-                        "invalid_arguments" => "invalid_arguments",
-                        "preflight_unavailable" => "preflight_unavailable",
-                        _ => "policy_denied",
-                    }),
-                )]),
-                tool_call_id: denial.tool_call_id.clone(),
-                tool_failed: Some(true),
-                ..Default::default()
+                let code = match denial.reason_type.as_str() {
+                    "invalid_arguments" => "invalid_arguments",
+                    "preflight_unavailable" => "preflight_unavailable",
+                    _ => "policy_denied",
                 };
-                session.add_message(tool_message);
+                session.add_message(denied_tool_result(
+                    &denial.tool_call_id, &denial.tool_name, code, &denial.rule,
+                ));
             }
         };
         if let Some(pin) = goal_execution.as_ref() {
@@ -4279,8 +4331,9 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
 
     if !confirmations.is_empty() {
         let mut current_thread = thread.clone();
-        current_thread.auto_approve_dangerous_commands =
-            crate::agents::approval::dangerous_confirmation_enabled(&app, &thread.id).await;
+        // Consulted only when the turn's settings enable it: the lookup takes the chat's lock.
+        current_thread.auto_approve_dangerous_commands = thread.auto_approve_dangerous_commands
+            && crate::agents::approval::dangerous_confirmation_enabled(&app, &thread.id).await;
         let (auto_approved, remaining): (Vec<_>, Vec<_>) =
             confirmations.into_iter().partition(|confirmation| {
                 !requires_actual_human_approval(&confirmation.rule)
@@ -4449,14 +4502,9 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
         };
         if let Some(reason) = denial {
             pre_hook_blocked_ids.insert(tc.id.clone());
-            let block_message = ChatMessage {
-                message_id: Uuid::new_v4().to_string(),
-                role: "tool".to_string(),
-                content: ChatContent::SimpleText(format!("Blocked by hook: {}", reason)),
-                tool_call_id: tc.id.clone(),
-                tool_failed: Some(true),
-                ..Default::default()
-            };
+            let block_message = denied_tool_result(
+                &tc.id, &tc.function.name, "pre_tool_hook_denied", &reason,
+            );
             let add_block = |session: &mut ChatSession| session.add_message(block_message);
             if let Some(pin) = goal_execution.as_ref() {
                 if pin.with_live(&app, add_block).await.is_none() {
@@ -4554,6 +4602,7 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
             &allowed_tools,
             &source_command,
             turn_tool_pool.as_ref(),
+            Some(&scope),
         )
         .await;
         if goal_execution.is_some() && !confirmations.is_empty() {
@@ -4593,13 +4642,12 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
             .collect();
         let add_denials = |session: &mut ChatSession| {
             for denial in denials {
-                let mut message = ChatMessage::new(
-                    "tool".into(),
-                    format!("Rewritten invocation denied: {}", denial.rule),
-                );
-                message.tool_call_id = denial.tool_call_id;
-                message.tool_failed = Some(true);
-                session.add_message(message);
+                session.add_message(denied_tool_result(
+                    &denial.tool_call_id,
+                    &denial.tool_name,
+                    "policy_denied",
+                    &format!("Rewritten invocation denied: {}", denial.rule),
+                ));
             }
         };
         if let Some(pin) = goal_execution.as_ref() {
@@ -5014,10 +5062,13 @@ pub async fn check_tools_confirmation(
         allowed_tools,
         _source_command,
         None,
+        None,
     )
     .await
 }
 
+/// `scope` is the chat's trusted scope when the caller already holds it; otherwise it is
+/// resolved from `thread` without waiting.
 pub(crate) async fn check_tools_confirmation_with_pool(
     app: AppState,
     tool_calls: &[crate::call_validation::ChatToolCall],
@@ -5029,6 +5080,7 @@ pub(crate) async fn check_tools_confirmation_with_pool(
     allowed_tools: &[String],
     _source_command: &str,
     turn_tool_pool: Option<&TurnToolPool>,
+    scope: Option<&ModeScope>,
 ) -> (Vec<PauseReason>, Vec<PauseReason>) {
     let (confirmations, denials, _) = check_tools_confirmation_reporting_auto(
         app,
@@ -5041,6 +5093,7 @@ pub(crate) async fn check_tools_confirmation_with_pool(
         allowed_tools,
         _source_command,
         turn_tool_pool,
+        scope,
     )
     .await;
     (confirmations, denials)
@@ -5059,11 +5112,14 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
     allowed_tools: &[String],
     _source_command: &str,
     turn_tool_pool: Option<&TurnToolPool>,
+    scope: Option<&ModeScope>,
 ) -> (Vec<PauseReason>, Vec<PauseReason>, Vec<String>) {
     let mut auto_suppressed = Vec::new();
     let mut effective_thread = thread.clone();
-    effective_thread.auto_approve_dangerous_commands &=
-        crate::agents::approval::dangerous_confirmation_enabled(&app, &thread.id).await;
+    if effective_thread.auto_approve_dangerous_commands {
+        effective_thread.auto_approve_dangerous_commands =
+            crate::agents::approval::dangerous_confirmation_enabled(&app, &thread.id).await;
+    }
     let thread = &effective_thread;
     let preflight_span =
         perf_diagnostics::span(PerfComponent::ToolConfirmationPreflight, None, None);
@@ -5089,11 +5145,39 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
 
     let mode_id = map_legacy_mode_to_id(mode_id);
     let policy_span = perf_diagnostics::span(PerfComponent::ToolPolicyLookup, None, None);
-    let mode_config = get_mode_config(app.gcx.clone(), mode_id, model_id).await;
-    let tool_confirm_rules = mode_config
-        .as_ref()
-        .map(|m| m.tool_confirm.rules.as_slice())
-        .unwrap_or(&[]);
+    let scope = match scope {
+        Some(scope) => Some(scope.clone()),
+        None => crate::yaml_configs::mode_scope::chat_mode_scope(&app.gcx, thread),
+    };
+    let mode_config = match scope.as_ref() {
+        Some(scope) => crate::yaml_configs::mode_scope::committed_mode_config(
+            &app.gcx, scope, mode_id, model_id,
+        )
+        .await
+        .ok_or_else(|| super::prompts::mode_unavailable_reason(mode_id)),
+        None => Err(crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_owned()),
+    };
+    let mode_config = match mode_config {
+        Ok(mode_config) => mode_config,
+        // Without its mode's rules a call is refused, never run unchecked or under other rules.
+        Err(rule) => {
+            policy_span.finish_tool(PerfOutcome::Failure, 1, 0, None);
+            let denials = tool_calls
+                .iter()
+                .map(|tool_call| PauseReason {
+                    reason_type: "denial".into(),
+                    tool_call_id: tool_call.id.clone(),
+                    tool_name: tool_call.function.name.clone(),
+                    command: tool_call.function.name.clone(),
+                    rule: rule.clone(),
+                    integr_config_path: None,
+                })
+                .collect();
+            preflight_span.finish_tool(PerfOutcome::Success, item_count, item_count, None);
+            return (confirmations, denials, auto_suppressed);
+        }
+    };
+    let tool_confirm_rules = mode_config.tool_confirm.rules.as_slice();
     policy_span.finish_tool(
         PerfOutcome::Success,
         1,
@@ -6197,8 +6281,19 @@ async fn execute_admitted_tool(
                 gate
             })
     };
+    let scoped_authorization = if turn.persisted_id.is_some() {
+        let Some(authority) = super::tool_job_delivery::capture_scoped_job_authorization(
+            &app, &chat_id, mode_id, &catalog,
+        ).await else {
+            return runner_capacity_error(idx, &tool_call, "tool job owner or committed mode policy unavailable");
+        };
+        Some(authority)
+    } else {
+        None // Direct execution does not own a persisted assistant turn.
+    };
     super::tool_job_delivery::ensure_bridge(&app);
     let binding = crate::tool_jobs::JobBinding {
+        scoped_authorization,
         chat_id: chat_id.clone(),
         tool_call_id: tool_call.id.clone(),
         tool_name: tool_call.function.name.clone(),
@@ -6882,14 +6977,9 @@ async fn execute_single_tool_owned(
         return (
             idx,
             true,
-            vec![ChatMessage {
-                message_id: Uuid::new_v4().to_string(),
-                role: "tool".to_string(),
-                content: ChatContent::SimpleText(format!("Blocked by hook: {}", reason)),
-                tool_call_id: tool_call.id.clone(),
-                tool_failed: Some(true),
-                ..Default::default()
-            }],
+            vec![denied_tool_result(
+                &tool_call.id, &tool_call.function.name, "post_tool_hook_denied", &reason,
+            )],
             vec![],
         );
     }
@@ -7686,15 +7776,26 @@ pub async fn execute_tools(
         Err(error) => return context_error_results(tool_calls, error),
     };
     let intent = super::generation::tool_catalog_intent_for_thread(&app, thread).await;
+    let mode_scope = match crate::yaml_configs::mode_scope::chat_mode_scope(&app.gcx, thread) {
+        Some(scope) => scope,
+        None => {
+            return context_error_results(
+                tool_calls,
+                crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string(),
+            );
+        }
+    };
     let catalog = match options
         .catalog
         .clone()
-        .filter(|catalog| catalog.intent == intent)
+        .filter(|catalog| {
+            catalog.intent == intent && catalog.mode_scope.as_ref() == Some(&mode_scope.to_catalog())
+        })
     {
         Some(catalog) => catalog,
         None => {
             app.tool_registry
-                .acquire_tool_catalog_with_intent(
+                .acquire_tool_catalog_in_scope(
                     mode_id,
                     model_id,
                     thread
@@ -7703,6 +7804,7 @@ pub async fn execute_tools(
                         .map(|worktree| worktree.root.to_string_lossy().into_owned())
                         .as_deref(),
                     intent,
+                    Some(&mode_scope.to_catalog()),
                 )
                 .await
         }
@@ -7920,6 +8022,7 @@ mod interruptible_wait_tests {
                 },
                 policy: vec![],
                 aliases: refact_tool_api::ToolAliasRegistry::new(),
+                mode_scope: None,
             });
             let tool_call = ChatToolCall {
                 id: "live-sleep".into(),

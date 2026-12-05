@@ -1,112 +1,434 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use refact_worktrees::service::RegistryRevision;
 
 use super::system_context::WorkspaceInstructionDiscovery;
+use crate::call_validation::ChatMessage;
 use crate::global_context::GlobalContext;
+use crate::memories::MemoRecord;
+use crate::yaml_configs::mode_scope::ModeScope;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Revision {
+    workspace: Vec<PathBuf>,
+    discovery_roots: Vec<PathBuf>,
+    registry: RegistryRevision,
+    files: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DiscoveryKey {
+    scope: ModeScope,
+    roots: Vec<PathBuf>,
+}
+
+impl DiscoveryKey {
+    fn for_scope(scope: &ModeScope) -> Self {
+        Self { scope: scope.clone(), roots: scope.root().map(PathBuf::from).into_iter().collect() }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct DiscoveryRevision {
-    workspace: Vec<PathBuf>,
     registry: RegistryRevision,
     files: u64,
+}
+
+impl Revision {
+    pub(super) fn read(gcx: &GlobalContext) -> Self {
+        let workspace = Self::workspace(gcx);
+        let registry = refact_worktrees::service::registry_revision(&gcx.cache_dir);
+        let files = gcx.preamble_cache.files.load(Ordering::Acquire);
+        let discovery_roots = crate::files_correction::project_dirs_for_unscoped_paths(
+            &gcx.cache_dir, &workspace,
+        );
+        Self { workspace, discovery_roots, registry, files }
+    }
+
+    fn workspace(gcx: &GlobalContext) -> Vec<PathBuf> {
+        gcx.documents_state.workspace_folders.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(super) fn same_workspace(&self, gcx: &GlobalContext) -> bool {
+        self.workspace == Self::workspace(gcx)
+    }
+
+    pub(super) fn discovery_roots(&self) -> &[PathBuf] {
+        &self.discovery_roots
+    }
+
+    pub(super) fn try_pin_workspace<'a>(
+        &'a self,
+        gcx: &'a GlobalContext,
+    ) -> Option<(std::sync::MutexGuard<'a, Vec<PathBuf>>, tokio::sync::RwLockReadGuard<'a, ()>)> {
+        let roots = gcx.documents_state.workspace_folders.try_lock().ok()?;
+        if *roots != self.workspace {
+            return None;
+        }
+        let registry = self.registry.try_read_current()?;
+        Some((roots, registry))
+    }
+
+    pub(super) fn same_registry(&self, other: &Self) -> bool {
+        self.registry == other.registry
+    }
+}
+
+/// Validate the selected model rather than the catalog's notification epoch. A
+/// neighboring provider/model refresh need not replace this request's caps.
+pub(super) fn model_is_current(
+    requested: &str,
+    selected: &crate::caps::ChatModelRecord,
+    source: &crate::global_context::PublishedChatCaps,
+    current: &crate::global_context::PublishedChatCaps,
+    providers: &refact_providers::ProviderDispatchSnapshot,
+) -> bool {
+    let Ok(model) = crate::caps::resolve_chat_model(current.caps.clone(), requested) else {
+        return false;
+    };
+    let id = &selected.base.id;
+    let pin = source.model_authority(id);
+    if model.base.id != *id || current.model_authority(id) != pin {
+        return false;
+    }
+    // Preamble uses the resolved model identity to select tools and mode
+    // overlays. Compare the selected model's capabilities, not another model's.
+    if !std::ptr::eq(source, current)
+        && serde_json::to_value(selected).ok().zip(serde_json::to_value(&*model).ok())
+            .is_none_or(|(selected, current)| selected != current)
+    {
+        return false;
+    }
+    let Some((provider, _)) = id.split_once('/') else { return pin.is_none(); };
+    match pin {
+        Some(pin) => providers.model_authority(provider, crate::caps::provider_model_id(&selected.base)) == Some(pin),
+        None => providers.instance(provider).caps_revision == source.provider_revisions.get(provider).copied(),
+    }
 }
 
 impl DiscoveryRevision {
     fn read(gcx: &GlobalContext) -> Self {
         Self {
-            workspace: gcx
-                .documents_state
-                .workspace_folders
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
             registry: refact_worktrees::service::registry_revision(&gcx.cache_dir),
             files: gcx.preamble_cache.files.load(Ordering::Acquire),
         }
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Revision {
-    discovery: DiscoveryRevision,
-    events: [u64; 7],
+fn workspace_folders(gcx: &GlobalContext) -> Vec<PathBuf> {
+    gcx.documents_state
+        .workspace_folders
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
-impl Revision {
-    pub(crate) fn read(gcx: &GlobalContext) -> Self {
-        let catalog = &gcx.tool_catalog_generations;
-        Self {
-            discovery: DiscoveryRevision::read(gcx),
-            events: [
-                catalog.customization.load(Ordering::Acquire),
-                catalog.integrations.load(Ordering::Acquire),
-                catalog.mcp.load(Ordering::Acquire),
-                catalog.privacy.load(Ordering::Acquire),
-                catalog.capabilities.load(Ordering::Acquire),
-                gcx.ext_cache_generation.load(Ordering::Acquire),
-                gcx.task_events_seq
-                    .as_ref()
-                    .map_or(0, |seq| seq.load(Ordering::Acquire)),
-            ],
-        }
-    }
+const MAX_SCOPES: usize = 8;
+const REFRESH_DEADLINE: Duration = Duration::from_secs(60);
 
-    pub(crate) fn with_current<T>(
-        &self,
-        gcx: &GlobalContext,
-        apply: impl FnOnce() -> T,
-    ) -> Option<T> {
-        let _worktree = self.discovery.registry.try_read_current()?;
-        let _files = gcx.preamble_cache.entries.lock().ok()?;
-        (self == &Self::read(gcx)).then(apply)
-    }
+struct Discovery {
+    /// Collections start in sequence order; an older one never replaces a newer result.
+    sequence: u64,
+    revision: DiscoveryRevision,
+    value: Arc<WorkspaceInstructionDiscovery>,
+    refresh: Option<(Instant, tokio::task::JoinHandle<()>)>,
+    used: Instant,
 }
 
+struct CommittedMemories {
+    scope: Vec<PathBuf>,
+    generation: u64,
+    records: Vec<MemoRecord>,
+}
+
+/// Completed inputs for governing instructions. Freshness work runs in the background: a turn
+/// uses the last completed result for its exact scope and never waits for a replacement or for
+/// an index or Buddy writer.
 #[derive(Default)]
 pub(crate) struct PreambleCache {
     files: AtomicU64,
-    entries: Mutex<Vec<(DiscoveryRevision, Arc<WorkspaceInstructionDiscovery>)>>,
+    sequence: AtomicU64,
+    discovery: Mutex<HashMap<DiscoveryKey, Discovery>>,
+    /// Per scope, the newest sequence published before its eviction: an older collection never
+    /// re-enters it, however many scopes are evicted since. Taken after `discovery`.
+    evicted: Mutex<HashMap<DiscoveryKey, u64>>,
+    memories: Mutex<Option<CommittedMemories>>,
+    pulse: Mutex<Option<(Vec<PathBuf>, ChatMessage)>>,
+    /// The Buddy persona last rendered per project and mode.
+    personas: Mutex<HashMap<(Option<PathBuf>, String), Arc<str>>>,
+    #[cfg(test)]
+    collect_gate: Mutex<Option<Arc<CollectGate>>>,
 }
 
 impl PreambleCache {
     pub(crate) fn invalidate_files(&self) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         self.files.fetch_add(1, Ordering::Release);
-        entries.clear();
     }
 
+    /// Instruction discovery for one chat scope. Only a scope without any completed discovery
+    /// waits for a collection.
     pub(crate) async fn discovery(
         &self,
-        gcx: &GlobalContext,
-        revision: &Revision,
+        gcx: &Arc<GlobalContext>,
+        scope: &ModeScope,
     ) -> Result<Arc<WorkspaceInstructionDiscovery>, String> {
-        let revision = &revision.discovery;
-        if let Some(value) = self
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|(key, _)| key == revision)
-            .map(|(_, value)| value.clone())
-        {
+        let roots = DiscoveryKey::for_scope(scope).roots;
+        self.discovery_at(gcx, scope, roots, None).await
+    }
+
+    pub(super) async fn discovery_at(
+        &self,
+        gcx: &Arc<GlobalContext>,
+        scope: &ModeScope,
+        roots: Vec<PathBuf>,
+        captured: Option<&Revision>,
+    ) -> Result<Arc<WorkspaceInstructionDiscovery>, String> {
+        let key = DiscoveryKey { scope: scope.clone(), roots };
+        let current = captured.map_or_else(|| DiscoveryRevision::read(gcx), |revision| {
+            DiscoveryRevision { registry: revision.registry.clone(), files: revision.files }
+        });
+        if let Some(value) = self.serve(gcx, &key, &current) {
             return Ok(value);
         }
-        let value = Arc::new(
-            WorkspaceInstructionDiscovery::collect(
-                gcx.cache_dir.clone(),
-                revision.workspace.clone(),
-            )
-            .await?,
-        );
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if *revision == DiscoveryRevision::read(gcx) && revision.registry.try_read_current().is_some() {
-            entries.clear();
-            entries.push((revision.clone(), value.clone()));
+        let sequence = self.sequence.fetch_add(1, Ordering::AcqRel);
+        let value = Arc::new(self.collect(&key).await?);
+        Ok(self.publish(&key, sequence, current, value))
+    }
+
+    fn serve(
+        &self,
+        gcx: &Arc<GlobalContext>,
+        scope: &DiscoveryKey,
+        current: &DiscoveryRevision,
+    ) -> Option<Arc<WorkspaceInstructionDiscovery>> {
+        let mut entries = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = entries.get_mut(scope)?;
+        entry.used = Instant::now();
+        let refreshing = entry.refresh.as_ref().is_some_and(|(started, task)| {
+            !task.is_finished() && started.elapsed() < REFRESH_DEADLINE
+        });
+        if entry.revision != *current && !refreshing {
+            if let Some((_, task)) = entry.refresh.take() {
+                task.abort();
+            }
+            let sequence = self.sequence.fetch_add(1, Ordering::AcqRel);
+            let (gcx, scope, revision) = (gcx.clone(), scope.clone(), current.clone());
+            let task = tokio::spawn(async move {
+                let cache = &gcx.preamble_cache;
+                tokio::select! {
+                    _ = gcx.shutdown.cancelled() => {}
+                    collected = cache.collect(&scope) => {
+                        if let Ok(value) = collected {
+                            cache.refresh_existing(&scope, sequence, revision, Arc::new(value));
+                        }
+                    }
+                }
+            });
+            entry.refresh = Some((Instant::now(), task));
         }
-        Ok(value)
+        Some(entry.value.clone())
+    }
+
+    async fn collect(
+        &self,
+        key: &DiscoveryKey,
+    ) -> Result<WorkspaceInstructionDiscovery, String> {
+        #[cfg(test)]
+        self.pass_collect_gate().await;
+        WorkspaceInstructionDiscovery::collect(key.roots.clone())
+            .await
+            .inspect_err(|error| {
+                tracing::warn!("instruction discovery for {key:?} failed: {error}")
+            })
+    }
+
+    /// Publishes a cold collection unless a newer result is published, or was published and
+    /// evicted since; returns the result that won, which the caller uses.
+    fn publish(
+        &self,
+        scope: &DiscoveryKey,
+        sequence: u64,
+        revision: DiscoveryRevision,
+        value: Arc<WorkspaceInstructionDiscovery>,
+    ) -> Arc<WorkspaceInstructionDiscovery> {
+        let mut entries = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = entries.get_mut(scope) {
+            if entry.sequence <= sequence {
+                entry.sequence = sequence;
+                entry.revision = revision;
+                entry.value = value;
+            }
+            return entry.value.clone();
+        }
+        let mut evicted = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+        if evicted.get(scope).is_some_and(|newer| *newer > sequence) {
+            return value;
+        }
+        if entries.len() >= MAX_SCOPES {
+            let oldest = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(scope, _)| scope.clone());
+            if let Some((oldest, entry)) = oldest.and_then(|oldest| entries.remove_entry(&oldest)) {
+                if let Some((_, task)) = entry.refresh {
+                    task.abort();
+                }
+                let floor = evicted.entry(oldest).or_default();
+                *floor = (*floor).max(entry.sequence);
+            }
+        }
+        entries.insert(
+            scope.clone(),
+            Discovery {
+                sequence,
+                revision,
+                value: value.clone(),
+                refresh: None,
+                used: Instant::now(),
+            },
+        );
+        value
+    }
+
+    /// A background refresh only replaces a scope that is still published.
+    fn refresh_existing(
+        &self,
+        scope: &DiscoveryKey,
+        sequence: u64,
+        revision: DiscoveryRevision,
+        value: Arc<WorkspaceInstructionDiscovery>,
+    ) {
+        let mut entries = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = entries
+            .get_mut(scope)
+            .filter(|entry| entry.sequence <= sequence)
+        {
+            entry.sequence = sequence;
+            entry.revision = revision;
+            entry.value = value;
+        }
+    }
+
+    /// Optional memories never wait for an index writer. A fresh `read` replaces the committed
+    /// one unless that is newer, which its reader then gets instead; without it, only the
+    /// committed read of the same knowledge generation and workspace is served, else `None`.
+    pub(crate) fn memories(
+        &self,
+        scope: &[PathBuf],
+        generation: u64,
+        read: Option<Vec<MemoRecord>>,
+    ) -> Option<Vec<MemoRecord>> {
+        let scope = scope.to_vec();
+        let mut committed = self.memories.lock().unwrap_or_else(|e| e.into_inner());
+        match read {
+            Some(records) => {
+                if let Some(newer) = committed
+                    .as_ref()
+                    .filter(|c| c.scope == scope && c.generation > generation)
+                {
+                    return Some(newer.records.clone());
+                }
+                *committed = Some(CommittedMemories {
+                    scope,
+                    generation,
+                    records: records.clone(),
+                });
+                Some(records)
+            }
+            None => committed
+                .as_ref()
+                .filter(|c| c.scope == scope && c.generation == generation)
+                .map(|c| c.records.clone()),
+        }
+    }
+
+    /// The workspace a Buddy pulse is built for; taken before the pulse's reads.
+    pub(crate) fn pulse_key(&self, gcx: &GlobalContext) -> Vec<PathBuf> {
+        workspace_folders(gcx)
+    }
+
+    /// The last Buddy pulse built for `key`.
+    pub(crate) fn last_pulse(&self, key: &[PathBuf]) -> Option<ChatMessage> {
+        self.pulse
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(scope, _)| scope.as_slice() == key)
+            .map(|(_, pulse)| pulse.clone())
+    }
+
+    pub(crate) fn commit_pulse(&self, key: Vec<PathBuf>, pulse: Option<ChatMessage>) {
+        *self.pulse.lock().unwrap_or_else(|e| e.into_inner()) = pulse.map(|pulse| (key, pulse));
+    }
+
+    /// The Buddy persona last rendered for the exact project and mode. It is not shared across
+    /// projects or through an arbitrary map iteration fallback.
+    pub(crate) fn last_persona(&self, project: &Option<PathBuf>, mode: &str) -> Option<Arc<str>> {
+        let personas = self.personas.lock().unwrap_or_else(|e| e.into_inner());
+        personas.get(&(project.clone(), mode.to_owned())).cloned()
+    }
+
+    pub(crate) fn commit_persona(&self, project: Option<PathBuf>, mode: String, persona: Arc<str>) {
+        self.personas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((project, mode), persona);
+    }
+}
+
+/// Holds discovery collections started after `hold_collections` until released.
+#[cfg(test)]
+pub(crate) struct CollectGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+}
+
+#[cfg(test)]
+impl CollectGate {
+    pub(crate) async fn entered(&self) {
+        self.entered.notified().await;
+    }
+
+    pub(crate) fn release(&self) {
+        self.release.close();
+    }
+}
+
+#[cfg(test)]
+impl PreambleCache {
+    pub(crate) fn hold_collections(&self) -> Arc<CollectGate> {
+        let gate = Arc::new(CollectGate {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        *self.collect_gate.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    async fn pass_collect_gate(&self) {
+        let gate = self.collect_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            let _ = gate.release.acquire().await;
+        }
+    }
+
+    /// Waits for background discovery work started so far.
+    pub(crate) async fn settle(&self) {
+        let tasks = self
+            .discovery
+            .lock()
+            .unwrap()
+            .values_mut()
+            .filter_map(|entry| entry.refresh.take().map(|(_, task)| task))
+            .collect::<Vec<_>>();
+        for task in tasks {
+            task.await.unwrap();
+        }
     }
 }
 
@@ -115,15 +437,14 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn discovery_hits_and_events_invalidate_before_apply() {
+    async fn discovery_reuses_completed_result_per_scope_and_refreshes_files_in_background() {
         let temp = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
         let gcx = &crate::global_context::tests::make_test_gcx().await;
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![temp.path().to_path_buf()];
-        let before = Revision::read(gcx);
-        let first = gcx.preamble_cache.discovery(gcx, &before).await.unwrap();
-        let hit = gcx.preamble_cache.discovery(gcx, &before).await.unwrap();
+        let scope = ModeScope::Project(temp.path().canonicalize().unwrap());
+        let first = gcx.preamble_cache.discovery(gcx, &scope).await.unwrap();
+        let hit = gcx.preamble_cache.discovery(gcx, &scope).await.unwrap();
         assert!(Arc::ptr_eq(&first, &hit));
-        assert_eq!(before.with_current(gcx, || true), Some(true));
         for advance in [
             crate::global_context::ToolCatalogGenerations::advance_customization,
             crate::global_context::ToolCatalogGenerations::advance_integrations,
@@ -131,22 +452,190 @@ mod tests {
             crate::global_context::ToolCatalogGenerations::advance_privacy,
             crate::global_context::ToolCatalogGenerations::advance_capabilities,
         ] {
-            let before = Revision::read(gcx);
             advance(&gcx.tool_catalog_generations);
-            assert_eq!(before.with_current(gcx, || ()), None);
-            let current = Revision::read(gcx);
-            let reused = gcx.preamble_cache.discovery(gcx, &current).await.unwrap();
+            let reused = gcx.preamble_cache.discovery(gcx, &scope).await.unwrap();
             assert!(Arc::ptr_eq(&first, &reused));
         }
-        let before_file_change = Revision::read(gcx);
+        // Another scope keeps its own result, so switching back never rescans the first.
+        let other_scope = ModeScope::Project(other.path().canonicalize().unwrap());
+        let in_other = gcx
+            .preamble_cache
+            .discovery(gcx, &other_scope)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &in_other));
+        let gate = gcx.preamble_cache.hold_collections();
+        let back = gcx.preamble_cache.discovery(gcx, &scope).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &back));
         gcx.preamble_cache.invalidate_files();
-        assert_eq!(
-            before_file_change.with_current(gcx, || panic!("stale file discovery applied")),
-            None::<()>
+        let served = gcx.preamble_cache.discovery(gcx, &scope).await.unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &served),
+            "a file change held the caller"
         );
-        let changed = Revision::read(gcx);
-        let rescanned = gcx.preamble_cache.discovery(gcx, &changed).await.unwrap();
+        gate.entered().await;
+        gate.release();
+        gcx.preamble_cache.settle().await;
+        let rescanned = gcx.preamble_cache.discovery(gcx, &scope).await.unwrap();
         assert!(!Arc::ptr_eq(&first, &rescanned));
+        let hit = gcx.preamble_cache.discovery(gcx, &scope).await.unwrap();
+        assert!(Arc::ptr_eq(&rescanned, &hit));
+        // A collection that started earlier never replaces a newer result.
+        let revision = DiscoveryRevision::read(gcx);
+        let older = Arc::new(
+            WorkspaceInstructionDiscovery::collect(vec![])
+                .await
+                .unwrap(),
+        );
+        gcx.preamble_cache
+            .publish(&DiscoveryKey::for_scope(&scope), 0, revision, older.clone());
+        let kept = gcx.preamble_cache.discovery(gcx, &scope).await.unwrap();
+        assert!(Arc::ptr_eq(&rescanned, &kept));
+    }
+    #[tokio::test]
+    async fn an_older_cold_scan_never_reinserts_an_evicted_scope() {
+        let gcx = &crate::global_context::tests::make_test_gcx().await;
+        let temps = (0..=MAX_SCOPES)
+            .map(|_| tempfile::tempdir().unwrap())
+            .collect::<Vec<_>>();
+        let scopes = temps
+            .iter()
+            .map(|temp| ModeScope::Project(temp.path().canonicalize().unwrap()))
+            .collect::<Vec<_>>();
+        let gate = gcx.preamble_cache.hold_collections();
+        let cold = {
+            let (gcx, scope) = (gcx.clone(), scopes[0].clone());
+            tokio::spawn(async move { gcx.preamble_cache.discovery(&gcx, &scope).await.unwrap() })
+        };
+        tokio::time::timeout(Duration::from_secs(5), gate.entered())
+            .await
+            .expect("the cold scan never started");
+        // A newer result for the scope is published, then evicted by other scopes.
+        let value = Arc::new(
+            WorkspaceInstructionDiscovery::collect(vec![])
+                .await
+                .unwrap(),
+        );
+        let revision = DiscoveryRevision::read(gcx);
+        for scope in &scopes {
+            let sequence = gcx.preamble_cache.sequence.fetch_add(1, Ordering::AcqRel);
+            gcx.preamble_cache
+                .publish(&DiscoveryKey::for_scope(scope), sequence, revision.clone(), value.clone());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let evicted = |gcx: &GlobalContext| {
+            !gcx.preamble_cache
+                .discovery
+                .lock()
+                .unwrap()
+                .contains_key(&DiscoveryKey::for_scope(&scopes[0]))
+        };
+        assert!(evicted(gcx), "the fixture must evict the first scope");
+        gate.release();
+        cold.await.unwrap();
+        assert!(
+            evicted(gcx),
+            "an older cold scan reinserted an evicted scope"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_older_cold_scan_returns_the_result_that_won() {
+        let temp = tempfile::tempdir().unwrap();
+        let gcx = &crate::global_context::tests::make_test_gcx().await;
+        let scope = ModeScope::Project(temp.path().canonicalize().unwrap());
+        let gate = gcx.preamble_cache.hold_collections();
+        let cold = {
+            let (gcx, scope) = (gcx.clone(), scope.clone());
+            tokio::spawn(async move { gcx.preamble_cache.discovery(&gcx, &scope).await.unwrap() })
+        };
+        tokio::time::timeout(Duration::from_secs(5), gate.entered())
+            .await
+            .expect("the cold scan never started");
+        let newer = Arc::new(
+            WorkspaceInstructionDiscovery::collect(vec![])
+                .await
+                .unwrap(),
+        );
+        let sequence = gcx.preamble_cache.sequence.fetch_add(1, Ordering::AcqRel);
+        gcx.preamble_cache
+            .publish(&DiscoveryKey::for_scope(&scope), sequence, DiscoveryRevision::read(gcx), newer.clone());
+        gate.release();
+        let returned = cold.await.unwrap();
+        assert!(
+            Arc::ptr_eq(&returned, &newer),
+            "an older cold scan returned a result that lost to a newer one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_background_refresh_stops_at_shutdown() {
+        let temp = tempfile::tempdir().unwrap();
+        let gcx = &crate::global_context::tests::make_test_gcx().await;
+        let scope = ModeScope::Project(temp.path().canonicalize().unwrap());
+        gcx.preamble_cache.discovery(gcx, &scope).await.unwrap();
+        let gate = gcx.preamble_cache.hold_collections();
+        gcx.preamble_cache.invalidate_files();
+        gcx.preamble_cache.discovery(gcx, &scope).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), gate.entered())
+            .await
+            .expect("the refresh never started");
+        gcx.shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), gcx.preamble_cache.settle())
+            .await
+            .expect("a background refresh outlived shutdown");
+    }
+
+    #[tokio::test]
+    async fn committed_memories_follow_the_knowledge_generation() {
+        let gcx = &crate::global_context::tests::make_test_gcx().await;
+        let cache = &gcx.preamble_cache;
+        let memo = |content: &str| MemoRecord {
+            memid: content.into(),
+            content: content.into(),
+            ..Default::default()
+        };
+        let workspace = workspace_folders(gcx);
+        assert_eq!(cache.memories(&workspace, 1, None), None, "nothing committed yet");
+        assert_eq!(
+            cache.memories(&workspace, 1, Some(vec![memo("one")])),
+            Some(vec![memo("one")])
+        );
+        assert_eq!(cache.memories(&workspace, 1, None), Some(vec![memo("one")]));
+        assert_eq!(
+            cache.memories(&workspace, 2, None),
+            None,
+            "a read of an older generation was served"
+        );
+        cache.memories(&workspace, 3, Some(vec![memo("three")]));
+        assert_eq!(
+            cache.memories(&workspace, 2, Some(vec![memo("two")])),
+            Some(vec![memo("three")]),
+            "a discarded older read was returned instead of the committed winner"
+        );
+        assert_eq!(
+            cache.memories(&workspace, 3, None),
+            Some(vec![memo("three")]),
+            "an older read replaced a newer one"
+        );
+        let another_project = vec![PathBuf::from("/elsewhere/knowledge")];
+        assert_eq!(
+            cache.memories(&another_project, 3, None),
+            None,
+            "a read was served across project memory scopes"
+        );
+    }
+
+    #[tokio::test]
+    async fn committed_memories_are_separate_for_same_workspace_root_sets() {
+        let gcx = &crate::global_context::tests::make_test_gcx().await;
+        let cache = &gcx.preamble_cache;
+        let a = vec![PathBuf::from("/project-a/knowledge"), PathBuf::from("/global/knowledge")];
+        let b = vec![PathBuf::from("/project-b/knowledge"), PathBuf::from("/global/knowledge")];
+        let memory = |content: &str| MemoRecord { memid: content.into(), content: content.into(), ..Default::default() };
+        cache.memories(&a, 7, Some(vec![memory("A")])).unwrap();
+        assert_eq!(cache.memories(&b, 7, None), None, "A's committed memories were served to B");
+        assert_eq!(cache.memories(&a, 7, None), Some(vec![memory("A")]));
     }
     #[tokio::test]
     async fn shared_discovery_never_shares_tool_or_authority_instructions() {
@@ -193,7 +682,7 @@ mod tests {
                 include_project_info: true,
                 ..Default::default()
             };
-            let (messages, _) = super::super::prompts::prepend_with_workspace_discovery(
+            let messages = super::super::prompts::prepend_with_workspace_discovery(
                 app.clone(),
                 vec![ChatMessage::new("user".into(), "test".into())],
                 &meta,
@@ -203,8 +692,12 @@ mod tests {
                 mode,
                 "fixture",
                 Some(discovery),
+                None,
+                None,
             )
-            .await;
+            .await
+            .unwrap()
+            .messages;
             let shared = messages
                 .iter()
                 .find(|msg| {
@@ -224,9 +717,9 @@ mod tests {
             )
         }
 
-        let revision = Revision::read(&gcx);
-        let warm = gcx.preamble_cache.discovery(&gcx, &revision).await.unwrap();
-        let hit = gcx.preamble_cache.discovery(&gcx, &revision).await.unwrap();
+        let scope = ModeScope::Project(workspace.canonicalize().unwrap());
+        let warm = gcx.preamble_cache.discovery(&gcx, &scope).await.unwrap();
+        let hit = gcx.preamble_cache.discovery(&gcx, &scope).await.unwrap();
         assert!(Arc::ptr_eq(&warm, &hit));
         let (writer, shared) = assemble(
             &app,
@@ -251,12 +744,22 @@ mod tests {
             .unwrap()
             .insert(workspace.clone(), registry);
         gcx.tool_catalog_generations.advance_customization();
-        assert_eq!(revision.with_current(&gcx, || reader.clone()), None);
+        let (writer, _) = assemble(
+            &app,
+            &hit,
+            "writer-chat",
+            "cache_writer",
+            "set_trajectory_label",
+        )
+        .await;
+        assert!(writer.contains("writer-authority-v2") && !writer.contains("writer-authority-v1"));
         std::fs::remove_file(workspace.join("AGENTS.md")).unwrap();
         std::fs::write(workspace.join("CLAUDE.md"), "shared-discovery-v2").unwrap();
         gcx.preamble_cache.invalidate_files();
-        let current = Revision::read(&gcx);
-        let fresh = gcx.preamble_cache.discovery(&gcx, &current).await.unwrap();
+        let served = gcx.preamble_cache.discovery(&gcx, &scope).await.unwrap();
+        assert!(Arc::ptr_eq(&served, &hit));
+        gcx.preamble_cache.settle().await;
+        let fresh = gcx.preamble_cache.discovery(&gcx, &scope).await.unwrap();
         assert!(!Arc::ptr_eq(&fresh, &hit));
         let (reader, shared) = assemble(
             &app,
@@ -270,6 +773,7 @@ mod tests {
         assert!(!reader.contains("writer-authority") && !reader.contains("set_trajectory_label"));
         assert!(shared.contains("shared-discovery-v2"));
         assert!(!shared.contains("shared-discovery-v1"));
-        assert_eq!(current.with_current(&gcx, || ()), Some(()));
+        let current = gcx.preamble_cache.discovery(&gcx, &scope).await.unwrap();
+        assert!(Arc::ptr_eq(&fresh, &current));
     }
 }

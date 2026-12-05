@@ -720,8 +720,6 @@ pub async fn memories_add(
         atomic_write_text(&file_path, &md_content).await?;
         gcx.enrichment_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        gcx.knowledge_generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         info!("Created knowledge entry: {}", file_path.display());
 
@@ -739,6 +737,10 @@ pub async fn memories_add(
                 frontmatter,
                 Some(content),
             );
+            // Bumped with the index updated and still held: a read of the new generation never
+            // sees the old index.
+            gcx.knowledge_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
 
         Ok(file_path)
@@ -1082,6 +1084,62 @@ pub async fn load_memories_by_tags_from_index(
         let idx = idx_arc.lock().await;
         idx.memos_by_tag_or_kind_substring(allowed_tags, max_items)
     };
+    memo_records(matched)
+}
+
+/// Context memory read restricted to one chat project plus the explicitly global memory store.
+/// Eligibility is applied before the index query's result limit.
+pub async fn load_context_memories_by_tags_from_index(
+    gcx: Arc<GlobalContext>,
+    allowed_tags: &[&str],
+    project_dirs: &[PathBuf],
+    max_items: usize,
+) -> Vec<MemoRecord> {
+    let roots = context_memory_roots(gcx.as_ref(), project_dirs);
+    let matched = {
+        let index = gcx.knowledge_index.lock().await;
+        index.memos_by_tag_or_kind_substring_in_roots(allowed_tags, &roots, max_items)
+    };
+    memo_records(matched)
+}
+
+/// The non-waiting counterpart of [`load_context_memories_by_tags_from_index`].
+pub fn try_load_context_memories_by_tags_from_index(
+    gcx: &GlobalContext,
+    allowed_tags: &[&str],
+    roots: &[PathBuf],
+    max_items: usize,
+) -> Option<(u64, Vec<MemoRecord>)> {
+    let index = gcx.knowledge_index.try_lock().ok()?;
+    let generation = gcx.knowledge_generation.load(std::sync::atomic::Ordering::Acquire);
+    let matched = index.memos_by_tag_or_kind_substring_in_roots(allowed_tags, roots, max_items);
+    drop(index);
+    Some((generation, memo_records(matched)))
+}
+
+pub(crate) fn context_memory_roots(gcx: &GlobalContext, project_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = project_dirs.iter().map(|root| root.join(KNOWLEDGE_FOLDER_NAME)).collect::<Vec<_>>();
+    roots.push(gcx.config_dir.join("knowledge"));
+    roots
+}
+
+/// The same read without waiting, with the knowledge generation it reflects, sampled under the
+/// index's guard: `None` while another holder has the index.
+pub fn try_load_memories_by_tags_from_index(
+    gcx: &GlobalContext,
+    allowed_tags: &[&str],
+    max_items: usize,
+) -> Option<(u64, Vec<MemoRecord>)> {
+    let index = gcx.knowledge_index.try_lock().ok()?;
+    let generation = gcx
+        .knowledge_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    let matched = index.memos_by_tag_or_kind_substring(allowed_tags, max_items);
+    drop(index);
+    Some((generation, memo_records(matched)))
+}
+
+fn memo_records(matched: Vec<(crate::knowledge_index::KnowledgeCard, String)>) -> Vec<MemoRecord> {
     matched
         .into_iter()
         .map(|(card, content)| MemoRecord {
@@ -1663,8 +1721,6 @@ pub async fn rewrite_memory_document(
         atomic_write_text(doc_path, &content).await?;
         gcx.enrichment_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        gcx.knowledge_generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         let path_buf = doc_path.to_path_buf();
         {
@@ -1683,6 +1739,8 @@ pub async fn rewrite_memory_document(
                     Some(body),
                 );
             }
+            gcx.knowledge_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
 
         gcx.documents_state
@@ -1748,12 +1806,15 @@ pub async fn delete_document_from_disk(
         }
         gcx.enrichment_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        gcx.knowledge_generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         info!("Deleted document from disk: {}", doc_path.display());
 
-        gcx.knowledge_index.lock().await.remove_path(doc_path);
+        {
+            let mut idx = gcx.knowledge_index.lock().await;
+            idx.remove_path(doc_path);
+            gcx.knowledge_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
 
         gcx.documents_state
             .memory_document_map

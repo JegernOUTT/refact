@@ -23,7 +23,7 @@ use crate::ext::hooks_runner::{HookPayload, get_project_dir_string, run_observat
 use crate::global_context::GlobalContext;
 use crate::subchat::{
     RunnerLeaseGuard, SubchatConfig, SubchatProgress, SubchatResult,
-    resolve_subchat_config_with_parent,
+    resolve_subchat_config_with_parent_in_scope,
 };
 use crate::worktrees::service::WorktreeService;
 use crate::worktrees::types::{
@@ -867,6 +867,16 @@ pub struct LaunchEffective {
     pub profile: Option<super::profile::ResolvedProfile>,
 }
 
+async fn parent_mode_scope(app: &AppState, parent_chat_id: &str) -> Result<crate::yaml_configs::mode_scope::ModeScope, String> {
+    let parent = app.chat.sessions.read().await.get(parent_chat_id).cloned()
+        .ok_or_else(|| "parent session unavailable".to_string())?;
+    let thread = parent.try_lock()
+        .map_err(|_| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?
+        .thread.clone();
+    crate::yaml_configs::mode_scope::chat_mode_scope(&app.gcx, &thread)
+        .ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())
+}
+
 async fn validate_launch_request(app: &AppState, req: &SpawnRequest) -> Result<PathBuf, String> {
     if let Some(goal) = &req.goal {
         let policy = crate::chat::verify_cmd::VerifyCommandPolicy::load(app.gcx.clone()).await;
@@ -885,9 +895,11 @@ async fn validate_launch_request(app: &AppState, req: &SpawnRequest) -> Result<P
     let synthetic_config = req.config_name == "test_spawn";
     #[cfg(not(test))]
     let synthetic_config = false;
+    let parent_scope = parent_mode_scope(app, &req.parent_chat_id).await?;
     if !synthetic_config && req.parent_inherited_launch.is_none() {
-        let config = crate::yaml_configs::customization_registry::get_subagent_config(
-            app.gcx.clone(),
+        let config = crate::yaml_configs::mode_scope::committed_subagent_config(
+            &app.gcx,
+            &parent_scope,
             &req.config_name,
             None,
         )
@@ -1605,6 +1617,7 @@ async fn prepare_launch_for_parent_run(
     String,
 > {
     let (parent_run, parent_abort) = parent_state;
+    let parent_scope = parent_mode_scope(app, &req.parent_chat_id).await?;
     let limits = crate::runtime_settings::coordination_for_project(&project_root).await?;
     if req.initial_context_messages.len() > limits.launch_context_messages
         || crate::coordination::bounds::serialized_size(
@@ -1641,6 +1654,8 @@ async fn prepare_launch_for_parent_run(
         let mut effective_thread = inherited.thread.clone();
         effective_thread.model = req.model.clone();
         let thread = &effective_thread;
+        let bound_scope = crate::yaml_configs::mode_scope::chat_mode_scope(&app.gcx, thread)
+            .ok_or(crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE)?;
         let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
             .await
             .map_err(|_| "launch model unavailable")?;
@@ -1653,6 +1668,7 @@ async fn prepare_launch_for_parent_run(
         }
         SubchatConfig {
             parent_inherited_launch: Some(thread.clone()),
+            bound_scope: Some(bound_scope),
             runner_lease_token: None,
             native_job_fence: None,
             unlimited_configured_steps: false,
@@ -1706,8 +1722,9 @@ async fn prepare_launch_for_parent_run(
         }
     } else {
         let resolve_config = async {
-            resolve_subchat_config_with_parent(
+            resolve_subchat_config_with_parent_in_scope(
                 app.gcx.clone(),
+                &parent_scope,
                 &req.config_name,
                 true,
                 Some(child_chat_id.to_string()),
@@ -1754,6 +1771,7 @@ async fn prepare_launch_for_parent_run(
                 wrap_up: None,
                 task_meta: req.parent_task_meta.clone(),
                 worktree: req.parent_worktree.clone(),
+                bound_scope: Some(parent_scope.clone()),
                 model: req.model.clone(),
                 mode: "agent".into(),
                 n_ctx: 4096,
@@ -1805,8 +1823,9 @@ async fn prepare_launch_for_parent_run(
         )?;
     }
     if req.parent_inherited_launch.is_none() {
-        let configured_consent = crate::yaml_configs::customization_registry::get_subagent_config(
-            app.gcx.clone(),
+        let configured_consent = crate::yaml_configs::mode_scope::committed_subagent_config(
+            &app.gcx,
+            &parent_scope,
             &req.config_name,
             None,
         )
@@ -1885,6 +1904,7 @@ async fn prepare_launch_for_parent_run(
         let mut messages = build_messages(
             app.clone(),
             &req.config_name,
+            &parent_scope,
             &req.prompt,
             req.plan.as_deref(),
             req.goal.as_ref(),
@@ -1985,6 +2005,26 @@ async fn prepare_launch_for_parent_run(
         limits.launch_context_bytes,
     )?;
     Ok((prepared, payload))
+}
+
+#[cfg(test)]
+mod bound_child_scope_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial(test_runner)]
+    async fn stateless_child_prompt_uses_parent_project_when_active_workspace_is_elsewhere() {
+        let (_gcx, app, parent, project_a) = super::super::tests::app_with_parent_session("bound-child-parent").await;
+        let project_b = tempfile::tempdir().unwrap();
+        let b_root = project_b.path().canonicalize().unwrap();
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![project_b.path().to_path_buf()];
+        let request = super::super::tests::subagent_spawn_request("bound-child-parent", "src/a.rs");
+        let scope = parent_mode_scope(&app, "bound-child-parent").await.unwrap();
+        let mut config = prepare_launch(&app, &request, "bound-child-stateless", project_a.path().canonicalize().unwrap()).await.unwrap().0.config;
+        assert_eq!(config.bound_scope, Some(crate::yaml_configs::mode_scope::ModeScope::Project(project_a.path().canonicalize().unwrap())));
+        assert_ne!(config.bound_scope.as_ref().and_then(crate::yaml_configs::mode_scope::ModeScope::root), Some(b_root.as_path()));
+        assert_eq!(scope, config.bound_scope.clone().unwrap());
+    }
 }
 
 #[cfg(test)]
@@ -4704,7 +4744,11 @@ async fn effective_child_code_mode(app: &AppState, config: &SubchatConfig) -> Op
     }
     let catalog = app
         .tool_registry
-        .acquire_tool_catalog(&config.mode, Some(&config.model), None)
+        .acquire_tool_catalog_for_mode_scope(
+            &config.mode,
+            Some(&config.model),
+            &config.bound_scope.as_ref()?.to_catalog(),
+        )
         .await;
     let mode_tools = catalog
         .index
@@ -4717,15 +4761,20 @@ async fn effective_child_code_mode(app: &AppState, config: &SubchatConfig) -> Op
     thread.mode = config.mode.clone();
     thread.model = config.model.clone();
     thread.worktree = config.worktree.clone();
-    let names = crate::tools::tool_python::prompt_tool_names(app, &names, &thread).await;
+    let scoped_thread = {
+        thread.admission_scope = config.bound_scope.as_ref().map(|scope| scope.to_admission());
+        thread
+    };
+    let names = crate::tools::tool_python::prompt_tool_names(app, &names, &scoped_thread).await;
     if !names.contains("python") {
         return None;
     }
-    let options =
-        crate::python_tool::catalog_binding::BindOptions::for_project(app.gcx.clone()).await;
+    let options = crate::python_tool::catalog_binding::BindOptions::for_bound_project(
+        config.bound_scope.as_ref().and_then(crate::yaml_configs::mode_scope::ModeScope::root),
+    ).await;
     let (tools, status) = crate::tools::tools_list::project_provider_tools(
         app,
-        &thread,
+        &scoped_thread,
         crate::tools::tools_list::provider_model_supports_tools(app, &config.model).await,
         &catalog.index.tools,
         |name| config.tools.allows_tool(name),
@@ -4746,7 +4795,7 @@ async fn effective_child_code_mode(app: &AppState, config: &SubchatConfig) -> Op
             options.llm,
             options.engine
                 && !restricted
-                && !crate::tools::tools_list::python_engine_hidden(app, &thread.id).await,
+                && !crate::tools::tools_list::python_engine_hidden(app, &scoped_thread.id).await,
             &controls,
             mcp_lazy,
         ));
@@ -4853,6 +4902,7 @@ fn defer_inherited_artifacts(text: &mut String, parent_id: &str) {
 async fn build_messages(
     app: AppState,
     config_name: &str,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
     prompt: &str,
     plan: Option<&str>,
     goal: Option<&SpawnGoal>,
@@ -4864,28 +4914,21 @@ async fn build_messages(
             event(
                 EventSubkind::SystemNotice,
                 crate::agents::push::NOTICE_SPAWN,
-                serde_json::json!({
-                    "config_name": config_name,
-                    "test": true,
-                }),
+                serde_json::json!({ "config_name": config_name, "test": true }),
                 prompt.to_string(),
             ),
         ];
         append_goal_and_plan_messages(&mut messages, plan, goal);
         return Ok(messages);
     }
-    let subagent_config = crate::yaml_configs::customization_registry::get_subagent_config(
-        app.gcx.clone(),
-        config_name,
-        None,
-    )
-    .await
-    .ok_or_else(|| format!("subagent config '{}' not found", config_name))?;
-    let system_prompt = subagent_config.messages.system_prompt.ok_or_else(|| {
-        format!(
-            "messages.system_prompt not defined for subagent '{}'",
-            config_name
-        )
+    let registry = crate::yaml_configs::mode_scope::committed_registry(&app.gcx, scope)
+        .await
+        .ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?;
+    let config = crate::yaml_configs::customization_registry::resolve_subagent_for_model(
+        &registry, config_name, None,
+    ).ok_or_else(|| format!("subagent config '{}' not found", config_name))?;
+    let system_prompt = config.messages.system_prompt.ok_or_else(|| {
+        format!("messages.system_prompt not defined for subagent '{}'", config_name)
     })?;
     let mut messages = vec![
         ChatMessage {
@@ -4896,9 +4939,7 @@ async fn build_messages(
         event(
             EventSubkind::SystemNotice,
             crate::agents::push::NOTICE_SPAWN,
-            serde_json::json!({
-                "config_name": config_name,
-            }),
+            serde_json::json!({ "config_name": config_name }),
             prompt.to_string(),
         ),
     ];

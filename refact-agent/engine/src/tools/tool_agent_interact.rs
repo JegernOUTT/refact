@@ -2208,6 +2208,7 @@ mod tests {
             buddy_meta: None,
             step_progress: None,
             trace_parent: crate::subchat::TraceParent::rooted("parent", "parent"),
+            bound_scope: None,
         };
         let mut runner_guard = crate::subchat::install_stateful_subchat_session(
             &app,

@@ -143,6 +143,7 @@ async fn validate_command_inner(
             buddy_meta: None,
             step_progress: None,
             trace_parent: TraceParent::chat(chat_id),
+            bound_scope: None,
         };
         run_subchat(gcx, messages, config).await.ok()?
     };

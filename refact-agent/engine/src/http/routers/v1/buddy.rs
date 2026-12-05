@@ -726,6 +726,8 @@ pub async fn handle_v1_buddy_conversations_create(
         pending_questions: Vec::new(),
         native_decision_receipts: Vec::new(),
         app_workspace: None,
+        admission_scope: None,
+        empty_prompt_governance: None,
     };
 
     crate::chat::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot)
@@ -903,6 +905,8 @@ pub async fn handle_v1_buddy_conversations_create_setup(
         pending_questions: Vec::new(),
         native_decision_receipts: Vec::new(),
         app_workspace: None,
+        admission_scope: None,
+        empty_prompt_governance: None,
     };
     crate::chat::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot)
         .await

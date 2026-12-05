@@ -24,7 +24,7 @@ pub mod diagnostics;
 mod generation;
 mod instant_enrichment;
 mod instant_progress;
-pub(crate) use generation::{effective_generation_model, tool_catalog_intent_for_thread};
+pub(crate) use generation::{effective_generation_model, tool_catalog_intent_for_thread, ProviderGovernance};
 pub mod live_diagnostics;
 pub(crate) use generation::{
     length_stop_continue_instruction, normalize_stop_reason, LengthStopKind, NormalizedStopReason,
@@ -62,7 +62,7 @@ pub mod goal_role;
 pub mod goal_verifier;
 pub mod goal_wait;
 mod handlers;
-pub(crate) use handlers::instant_settings::{scoped_cached_caps, verify_provider_request};
+pub(crate) use handlers::instant_settings::{provider_committed_modes, scoped_cached_caps, verify_provider_request};
 #[cfg(test)]
 pub(crate) use handlers::instant_settings::{
     published_caps as test_published_caps, enqueue_live_test_send, enqueue_test_send,
@@ -103,6 +103,7 @@ pub(crate) mod worktree_lifecycle;
 pub(crate) use session::goal_snapshot_from_messages;
 pub(crate) use session::NativeMutationGuard;
 pub(crate) use session::{keyed_start_marker, keyed_start_of};
+pub(crate) use session::CommittedScope;
 pub(crate) use handlers::{abort_run_locked, cancel_queued_locked, cancel_recovery_for_goal_stop};
 pub mod session_runtime;
 pub mod stream_core;

@@ -1027,12 +1027,18 @@ impl NestedDispatcher {
     /// never skips a change's ask.
     pub(crate) async fn engine_deny_rule(&self, tool: &str) -> Option<String> {
         let c = &self.config;
+        let thread = current_thread(self).await;
         let rules = crate::tools::tool_python::mode_confirm_rules(
             &c.app,
+            &thread,
             &c.mode_id,
             c.model_id.as_deref(),
         )
         .await;
+        let Some(rules) = rules else {
+            // Without its mode's rules an engine change is refused, never run unchecked.
+            return Some(format!("mode policy unavailable ({tool})"));
+        };
         let action =
             crate::yaml_configs::customization_registry::match_tool_confirm_action(&rules, tool)?;
         (action == "deny").then(|| format!("mode policy: deny ({tool})"))

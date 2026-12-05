@@ -902,6 +902,7 @@ pub async fn handle_mode_transition_apply(
         gcx.clone(),
         ReconstructionRequest {
             messages: &reconstruction_input,
+            mode_scope: crate::yaml_configs::mode_scope::chat_mode_scope(&gcx, &thread),
             target_mode: &target_mode,
             target_mode_description: &req.target_mode_description,
             parent_chat_id: Some(chat_id.as_str()),
@@ -1013,6 +1014,8 @@ pub async fn handle_mode_transition_apply(
         app_workspace: crate::chat::app_workspace::fork_app_workspace_for_new_chat(
             thread.app_workspace.as_ref(),
         ),
+        admission_scope: None,
+        empty_prompt_governance: None,
     };
     reset_transition_snapshot_identity(&mut snapshot);
 
@@ -1133,6 +1136,7 @@ pub async fn handle_planner_from_transition(
         gcx.clone(),
         ReconstructionRequest {
             messages: &reconstruction_input,
+            mode_scope: crate::yaml_configs::mode_scope::chat_mode_scope(&gcx, &thread),
             target_mode: &target_mode,
             target_mode_description: &req.target_mode_description,
             parent_chat_id: Some(req.source_chat_id.as_str()),
@@ -1255,6 +1259,8 @@ pub async fn handle_planner_from_transition(
         app_workspace: crate::chat::app_workspace::fork_app_workspace_for_new_chat(
             thread.app_workspace.as_ref(),
         ),
+        admission_scope: None,
+        empty_prompt_governance: None,
     };
     reset_transition_snapshot_identity(&mut snapshot);
 
@@ -2130,6 +2136,8 @@ mod tests {
             pending_questions: Vec::new(),
             native_decision_receipts: Vec::new(),
             app_workspace: None,
+            admission_scope: None,
+            empty_prompt_governance: None,
         };
         reset_transition_snapshot_identity(&mut snapshot);
         snapshot
@@ -2785,6 +2793,8 @@ mod tests {
             pending_questions: Vec::new(),
             native_decision_receipts: Vec::new(),
             app_workspace: None,
+            admission_scope: None,
+            empty_prompt_governance: None,
         };
 
         save_trajectory_snapshot_with_parent(gcx, snapshot, "source-chat", "mode_transition")

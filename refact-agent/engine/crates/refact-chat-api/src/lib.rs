@@ -788,6 +788,30 @@ pub struct ThreadParams {
     pub reactive_compact_attempts: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_workspace: Option<StoredAppWorkspace>,
+    /// Engine-owned admission binding for detached provider preparation, never accepted on the wire.
+    #[serde(skip)]
+    pub admission_scope: Option<AdmissionScope>,
+}
+
+/// The mode scope a chat bound to no project root or worktree was admitted in, persisted with the
+/// chat so that a later workspace never changes which modes govern it. Engine-owned.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AdmissionScope {
+    Global,
+    Project { root: std::path::PathBuf },
+}
+
+/// The governance a chat's provider history was sent under when its mode's prompt was explicitly
+/// empty. That history keeps its head while it is the history as sent; a prompt the mode gains
+/// later applies at the next context boundary. Engine-owned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmptyPromptGovernance {
+    /// Canonical id of the mode.
+    pub mode: String,
+    /// The project root of the mode's scope; `None` for global modes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_root: Option<std::path::PathBuf>,
 }
 
 impl refact_core::worktree_meta::WorktreeThread for ThreadParams {
@@ -911,6 +935,7 @@ impl Default for ThreadParams {
             claude_code_identity: None,
             reactive_compact_attempts: None,
             app_workspace: None,
+            admission_scope: None,
         }
     }
 }
@@ -2728,6 +2753,17 @@ mod tests {
         assert!(!thread.include_project_info);
         let snapshot = serde_json::to_value(&thread).unwrap();
         assert!(snapshot.get("checkpoints_enabled").is_none());
+    }
+
+    #[test]
+    fn thread_admission_scope_is_internal_and_defaults_to_none_on_the_wire() {
+        let mut thread = ThreadParams::default();
+        let mut wire = serde_json::to_value(&thread).unwrap();
+        assert!(serde_json::from_value::<ThreadParams>(wire.clone()).unwrap().admission_scope.is_none());
+        thread.admission_scope = Some(AdmissionScope::Global);
+        assert_eq!(serde_json::to_value(&thread).unwrap(), wire);
+        wire["admission_scope"] = json!({"kind": "project", "root": "/untrusted"});
+        assert!(serde_json::from_value::<ThreadParams>(wire).unwrap().admission_scope.is_none());
     }
 
     fn delivery_with(messages: Vec<ChatMessage>) -> PendingDelivery {
