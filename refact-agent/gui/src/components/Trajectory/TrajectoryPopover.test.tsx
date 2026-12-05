@@ -1,7 +1,15 @@
 import { composerRenderer } from "../ChatForm/composerBusFixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
-import { cleanup, screen, waitFor, within } from "../../utils/test-utils";
+import {
+  cleanup,
+  createDefaultChatState,
+  screen,
+  waitFor,
+  within,
+} from "../../utils/test-utils";
+import { getInformationMessage } from "../../features/Errors/informationSlice";
+import { applyChatEvent } from "../../features/Chat/Thread/actions";
 import {
   server,
   goodCaps,
@@ -125,5 +133,142 @@ describe("TrajectoryPopover LLM compression preview", () => {
 
     const alert = await within(popover).findByRole("alert");
     expect(within(alert).getByText(reason)).toHaveClass(kit.note);
+  });
+});
+
+describe("Continue in a new chat", () => {
+  async function openChoice() {
+    const chat = createDefaultChatState();
+    const chatId = chat.current_thread_id;
+    chat.threads[chatId].thread.mode = "agent";
+    chat.threads[chatId].thread.messages = [
+      { role: "user", content: "Preserve the discussion", message_id: "msg-1" },
+    ];
+    server.use(goodCaps, goodChatModes, goodPing, goodUser);
+    const view = renderWithCatalog(<TrajectoryButton chatId={chatId} />, {
+      preloadedState: { ...engineConfigState, chat },
+    });
+    await view.user.click(screen.getByTestId("trajectory-button"));
+    const panel = within(screen.getByRole("dialog"));
+    expect(
+      panel.getByRole("tab", { name: "Compress in place" }),
+    ).toHaveAttribute("aria-selected", "true");
+    await view.user.click(
+      panel.getByRole("tab", { name: "Continue in a new chat" }),
+    );
+    return {
+      ...view,
+      chatId,
+      panel,
+      action: panel.getByRole("button", { name: "Continue in a new chat" }),
+    };
+  }
+
+  it.each([false, true])(
+    "opens and starts the persisted child, with source retention=%s",
+    async (keepSource) => {
+      const { user, store, action, panel, chatId } = await openChoice();
+      let requestText: string | undefined;
+      let release!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const started = vi.fn();
+      server.use(
+        http.post(
+          `*/v1/chats/${chatId}/trajectory/continue`,
+          async ({ request }) => {
+            requestText = await request.text();
+            await ready;
+            return HttpResponse.json({
+              new_chat_id: "engine-child",
+              messages_count: 1,
+              mode: "agent",
+              root_chat_id: "original-root",
+              keep_source_open: keepSource,
+              python_workspace_warning: "Python workspace was not copied",
+            });
+          },
+        ),
+        http.post("*/v1/chats/engine-child/commands", async ({ request }) => {
+          started(await request.json());
+          return HttpResponse.json({ status: "queued" });
+        }),
+      );
+      expect(requestText).toBeUndefined();
+      await user.click(action);
+      await waitFor(() => expect(requestText).toBe(""));
+      expect(panel.getByRole("status")).toHaveTextContent(
+        "Analyzing conversation",
+      );
+      await user.click(screen.getByTestId("trajectory-button"));
+      expect(panel.getByRole("status")).toHaveTextContent(
+        "Analyzing conversation",
+      );
+      expect(store.getState().chat.current_thread_id).toBe(chatId);
+      release();
+      await waitFor(() =>
+        expect(started).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "regenerate" }),
+        ),
+      );
+      const state = store.getState();
+      expect(state.chat.current_thread_id).toBe("engine-child");
+      expect(state.chat.open_thread_ids.includes(chatId)).toBe(keepSource);
+      expect(state.chat.threads["engine-child"]?.thread).toMatchObject({
+        id: "engine-child",
+        mode: "agent",
+        parent_id: chatId,
+        link_type: "mode_transition",
+        root_chat_id: "original-root",
+      });
+      await waitFor(() =>
+        expect(getInformationMessage(store.getState())).toBe(
+          "Python workspace was not copied",
+        ),
+      );
+    },
+  );
+
+  it("blocks while streaming and leaves the source intact after reconstruction fails", async () => {
+    const { user, store, action, panel, chatId } = await openChoice();
+    const requests = vi.fn();
+    server.use(
+      http.post(`*/v1/chats/${chatId}/trajectory/continue`, () => {
+        requests();
+        return HttpResponse.json(
+          { detail: "No summary model is available" },
+          { status: 500 },
+        );
+      }),
+    );
+    store.dispatch(
+      applyChatEvent({
+        chat_id: chatId,
+        seq: "1",
+        type: "runtime_updated",
+        state: "generating",
+      }),
+    );
+    await waitFor(() => expect(action).toBeDisabled());
+    await user.click(action);
+    expect(requests).not.toHaveBeenCalled();
+    store.dispatch(
+      applyChatEvent({
+        chat_id: chatId,
+        seq: "2",
+        type: "runtime_updated",
+        state: "waiting_user_input",
+      }),
+    );
+    await waitFor(() => expect(action).toBeEnabled());
+    await user.click(action);
+    expect(await panel.findByRole("alert")).toHaveTextContent(
+      "No summary model is available",
+    );
+    expect(store.getState().chat.open_thread_ids).toEqual([chatId]);
+    expect(
+      store.getState().chat.threads[chatId]?.thread.messages[0]?.content,
+    ).toBe("Preserve the discussion");
   });
 });

@@ -3203,6 +3203,14 @@ async fn safe_new_nested_trajectory_file(
 ) -> Result<PathBuf, String> {
     validate_trajectory_id(chat_id).map_err(|e| e.message)?;
     let base = normal_chat_trajectories_dir(gcx, link_type).await?;
+    new_nested_trajectory_file_in(base, chat_id, root_chat_id).await
+}
+
+async fn new_nested_trajectory_file_in(
+    base: PathBuf,
+    chat_id: &str,
+    root_chat_id: Option<&str>,
+) -> Result<PathBuf, String> {
     ensure_legacy_flat_slot_is_safe(&base, chat_id).await?;
     let folder = chat_folder_name(chat_id, root_chat_id);
     let dir = base.join(folder);
@@ -4778,7 +4786,7 @@ pub(crate) async fn save_initial_task_chat(
         app_workspace: None,
     };
 
-    match persist_trajectory_snapshot(gcx, snapshot, None, false, None, creation).await? {
+    match persist_trajectory_snapshot(gcx, snapshot, None, false, None, creation, None).await? {
         Some(publication) => publication.publish().await,
         None => Ok(()),
     }
@@ -4883,9 +4891,48 @@ pub async fn save_trajectory_as_checked(
     save_trajectory_snapshot(gcx, snapshot).await
 }
 
+/// Use the source's verified project, not whichever workspace is listed first.
+/// A backed global chat stays global; an unbound fresh chat retains the default.
+pub(crate) async fn continuation_destination_dir(
+    gcx: Arc<GlobalContext>,
+    source_root: Option<&Path>,
+    source_chat_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(root) = source_root {
+        let root = dunce::canonicalize(root).map_err(|error| error.to_string())?;
+        for project in get_project_dirs(gcx.clone()).await {
+            if dunce::canonicalize(&project).is_ok_and(|project| project == root) {
+                return Ok(Some(root.join(".refact").join("trajectories")));
+            }
+        }
+        return Err("The source chat's project is not open in this engine".into());
+    }
+    if let Some(source) = find_normal_snapshot_file(gcx.clone(), source_chat_id, None, true).await {
+        let global = get_global_trajectories_dir(gcx).await;
+        if canonical_child_path_under_root(&global, &source.path).await.is_ok() {
+            return Ok(Some(global));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) async fn save_continuation_snapshot(
+    gcx: Arc<GlobalContext>,
+    snapshot: TrajectorySnapshot,
+    destination_dir: &Path,
+) -> Result<(), String> {
+    let empty_pin = TrajectoryDiskPin { path: None, stamp: None };
+    persist_trajectory_snapshot(gcx, snapshot, None, false, Some(&empty_pin), None, Some(destination_dir))
+        .await?
+        .ok_or("Continuation destination has no snapshot")?
+        .publish()
+        .await
+}
+
 pub(crate) async fn stage_transition(
     gcx: Arc<GlobalContext>,
     snapshot: TrajectorySnapshot,
+    destination_dir: Option<&Path>,
 ) -> Result<TrajectoryDiskPin, String> {
     let empty_pin = TrajectoryDiskPin {
         path: None,
@@ -4898,6 +4945,7 @@ pub(crate) async fn stage_transition(
         false,
         Some(&empty_pin),
         Some(INACTIVE_TRANSITION),
+        destination_dir,
     )
     .await?
     .ok_or("Transition destination has no snapshot")?;
@@ -4918,8 +4966,9 @@ pub(crate) async fn activate_transition(
     gcx: Arc<GlobalContext>,
     snapshot: TrajectorySnapshot,
     pin: &TrajectoryDiskPin,
+    destination_dir: Option<&Path>,
 ) -> Result<(), String> {
-    persist_trajectory_snapshot(gcx, snapshot, None, false, Some(pin), None)
+    persist_trajectory_snapshot(gcx, snapshot, None, false, Some(pin), None, destination_dir)
         .await?
         .ok_or("Transition destination has no snapshot")?
         .publish()
@@ -5582,6 +5631,7 @@ async fn persist_trajectory_snapshot_file(
     message_count: usize,
     serialize_span: perf_diagnostics::PerfSpan,
     expected: Option<&TrajectoryDiskPin>,
+    destination_dir: Option<&Path>,
 ) -> Result<SavedSnapshotFile, String> {
     let mut first_span = Some(serialize_span);
     for _ in 0..4 {
@@ -5602,6 +5652,7 @@ async fn persist_trajectory_snapshot_file(
             message_count,
             span,
             expected,
+            destination_dir,
         )
         .await?
         {
@@ -5633,6 +5684,7 @@ async fn persist_trajectory_snapshot_file_coordinated(
     message_count: usize,
     mut serialize_span: perf_diagnostics::PerfSpan,
     expected: Option<&TrajectoryDiskPin>,
+    destination_dir: Option<&Path>,
 ) -> Result<SnapshotPersistAttempt, String> {
     let bound_task = crate::tasks::storage::bound_task_matches(
         snapshot
@@ -5677,6 +5729,8 @@ async fn persist_trajectory_snapshot_file_coordinated(
         safe_new_buddy_trajectory_file(gcx.clone(), &snapshot.chat_id).await
     } else if let Some(path) = existing_no_meta_path.as_ref() {
         Ok(path.clone())
+    } else if let Some(base) = destination_dir {
+        new_nested_trajectory_file_in(base.to_owned(), &snapshot.chat_id, snapshot.root_chat_id.as_deref()).await
     } else {
         safe_new_nested_trajectory_file(
             gcx.clone(),
@@ -6233,6 +6287,7 @@ async fn save_trajectory_snapshot_inner_options(
         allow_background_generation,
         None,
         None,
+        None,
     )
     .await?
     {
@@ -6255,6 +6310,7 @@ async fn persist_trajectory_snapshot(
     allow_background_generation: bool,
     expected: Option<&TrajectoryDiskPin>,
     initial_planner_creation: Option<&str>,
+    destination_dir: Option<&Path>,
 ) -> Result<Option<SnapshotPublication>, String> {
     validate_trajectory_id(&snapshot.chat_id).map_err(|e| e.message)?;
     let chat_id = snapshot.chat_id.clone();
@@ -6331,6 +6387,7 @@ async fn persist_trajectory_snapshot(
             message_count,
             serialize_span,
             expected,
+            destination_dir,
         )
         .await?;
     Ok(Some(SnapshotPublication {
