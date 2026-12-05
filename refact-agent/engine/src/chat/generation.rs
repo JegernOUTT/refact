@@ -1278,7 +1278,14 @@ fn preamble_recovery_details(reason: &str) -> (RecoveryCode, &'static str) {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static PREAMBLE_REFUSAL: std::cell::RefCell<Option<String>>;
+}
+
 fn finish_preamble_recovery(session: &mut ChatSession, reason: String) {
+    #[cfg(test)]
+    let _ = PREAMBLE_REFUSAL.try_with(|refusal| refusal.replace(Some(reason.clone())));
     let (code, message) = preamble_recovery_details(&reason);
     session.finish_recoverable_reply(code, DeliveryState::KnownUnsent, message);
 }
@@ -7979,7 +7986,16 @@ mod tests {
     ) -> String {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                match start_generation_iteration(app, session, &app.gcx, None, false, None, None, None).await {
+                let (attempt, refusal) = PREAMBLE_REFUSAL
+                    .scope(std::cell::RefCell::new(None), async {
+                        let attempt = start_generation_iteration(
+                            app, session, &app.gcx, None, false, None, None, None,
+                        )
+                        .await;
+                        (attempt, PREAMBLE_REFUSAL.with(|refusal| refusal.take()))
+                    })
+                    .await;
+                match attempt {
                     GenerationAttemptStart::Generated {
                         result: Ok(GenerationResult::PendingReadiness),
                         ..
@@ -7996,7 +8012,14 @@ mod tests {
                         result: Err(error),
                         ..
                     } => panic!("generation failed: {}", error.message),
-                    _ => panic!("iteration stopped before generation"),
+                    GenerationAttemptStart::Stop => {
+                        let error = session.lock().await.runtime.error.clone();
+                        let reason = refusal.or(error);
+                        panic!(
+                            "iteration stopped before generation: {}",
+                            reason.as_deref().unwrap_or("no refusal reason recorded")
+                        );
+                    }
                 }
             }
         })
@@ -8055,10 +8078,14 @@ mod tests {
 
     #[tokio::test]
     async fn skill_activation_builtin_review_precedes_first_provider_request() {
+        use crate::yaml_configs::customization_registry::tests::commit_project_registry;
+        use crate::yaml_configs::mode_scope::{committed_mode_config, ModeScope, ScopeBinding};
+
         let (temp, app, session, _ccx, _) =
             crate::review::context::tests::review_bound_test_session().await;
-        let root = temp.path().join("repo");
+        let root = dunce::canonicalize(temp.path().join("repo")).unwrap();
         write_fake_workflow(&root, "refact-workflow-review");
+        commit_project_registry(&app.gcx, &root).await;
         {
             let chat_id = session.lock().await.chat_id.clone();
             let sessions = app.chat.sessions.read().await;
@@ -8068,8 +8095,9 @@ mod tests {
             ));
         }
         let provider = workflow_test_provider(&app).await;
-        {
+        let binding = {
             let mut live = session.lock().await;
+            assert_eq!(live.work_project_root.as_deref(), Some(root.as_path()));
             live.messages.insert(0, make_user_msg("Review the change"));
             live.thread.model = "test/review-iteration".into();
             live.thread.mode = "review".into();
@@ -8077,7 +8105,16 @@ mod tests {
             live.thread.is_title_generated = true;
             live.thread.auto_compact_enabled = Some(false);
             live.set_runtime_state(SessionState::Idle, None);
-        }
+            ScopeBinding::of(&live)
+        };
+        let scope = binding.resolve(&app.gcx);
+        assert_eq!(scope, ModeScope::Project(root));
+        assert!(
+            committed_mode_config(&app.gcx, &scope, "review", Some("test/review-iteration"))
+                .await
+                .is_some(),
+            "fixture Review mode is not committed for {scope:?}"
+        );
         let request = run_workflow_first_iteration(&app, &session, provider).await;
         assert_eq!(request.matches("You run a code review beside a visual Review workspace").count(), 1);
         assert!(!request.contains("# Review workflow"));

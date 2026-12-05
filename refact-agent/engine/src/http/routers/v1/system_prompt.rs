@@ -55,9 +55,13 @@ mod tests {
     #[tokio::test]
     async fn skill_activation_api_resolves_review_task_planner_and_plan_separately() {
         use crate::ext::skill_activation::StartupWorkflow;
+        use crate::yaml_configs::customization_registry::tests::commit_project_registry;
+        use crate::yaml_configs::mode_scope::{committed_mode_config, ModeScope, ScopeBinding};
 
         let dir = tempfile::tempdir().unwrap();
-        let (_, app) = make_app_with_workspace(dir.path()).await;
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let (gcx, app) = make_app_with_workspace(&root).await;
+        commit_project_registry(&gcx, &root).await;
         for (requested, canonical, expects_startup) in [
             ("REVIEW", "review", true),
             (" TASK_PLANNER ", "task_planner", true),
@@ -67,7 +71,18 @@ mod tests {
             let session = get_or_create_session_with_trajectory(
                 app.clone(), &app.chat.sessions, &chat_id,
             ).await.unwrap();
-            session.lock().await.thread.mode = canonical.into();
+            let binding = {
+                let mut live = session.lock().await;
+                assert_eq!(live.work_project_root.as_deref(), Some(root.as_path()));
+                live.thread.mode = canonical.into();
+                ScopeBinding::of(&live)
+            };
+            let scope = binding.resolve(&gcx);
+            assert_eq!(scope, ModeScope::Project(root.clone()));
+            assert!(
+                committed_mode_config(&gcx, &scope, canonical, None).await.is_some(),
+                "fixture mode {canonical} is not committed for {scope:?}"
+            );
             let post = PrependSystemPromptPost {
                 messages: vec![ChatMessage::new("user".into(), "hello".into())],
                 chat_meta: ChatMeta {
