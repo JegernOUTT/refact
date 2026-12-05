@@ -13,6 +13,10 @@ user-invocable: false
 
 Example: On a local test project, write a harmless diagnostic log line when a matching tool completes; verify one matching event and one non-matching event.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-shell-processes](../../capabilities/refact-shell-processes/SKILL.md)

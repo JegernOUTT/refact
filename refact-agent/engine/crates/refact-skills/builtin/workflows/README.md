@@ -14,12 +14,31 @@ internal skill IDs. `workflow_coverage` lists the distinctive workflow behavior
 the skill is intended to preserve, and `has_plan_template` records whether the
 source mode defines a plan template.
 
-`startup_candidate` identifies **Review** and **Task Planner**. Refact's chat
-runner seeds their `builtin:workflow:…` IDs at the provider boundary, even when
-Automatic skill context is off. The server selects the seed from the already
-chosen mode, not from a user message, a local pack, or a saved activation pin.
-The other workflows remain read-only inventory entries. This mapping does not
-select a mode or grant permissions.
+Each pack links to its canonical `references/prompt.md` and, where applicable,
+`references/plan-template.md`. On export, Refact fills the corresponding slots
+in the embedded YAML. Installed YAML remains plain YAML, including for legacy
+clients and custom overrides. Local YAML does not resolve slots. Edit the
+Markdown for instruction changes and follow the shipped-default version/checksum
+process for changes to the exported YAML.
+
+**Review** and **Task Planner** are the only startup candidates. The normal
+preamble renders the shipped prompt with its existing per-chat substitutions and
+records the workflow on that system message. The generation boundary projects the
+built-in activation before the first model/tool round, independently of Automatic
+skill context. Supplemental skills have a separate update; the startup workflow
+is not sent again. A custom effective prompt or older unmarked conversation
+keeps its existing instructions and does not get retroactively activated. A fork
+that retains the preamble keeps its context; a mode transition builds the target
+preamble. Saved skill pins are projections, not activation authority.
+
+| Entry point | Startup behavior |
+| --- | --- |
+| New chat / GUI mode selection / API preamble | Review and Task Planner use the engine's existing mode IDs and tagged shipped preamble. `plan` uses its own pack, not Task Planner. |
+| Review Canvas and review-bound worktree | Review context binding and read-only workers still use the existing review flow. Only a Review chat gets the startup projection. |
+| Task board planner creation or handoff | The Task Planner chat gets its workflow. Task agent startup stays with its dedicated worker runner and card context; never add planner instructions there. |
+| Setup variants and Configurator | Keep wizard/context injection and consent on their current entry points; they already consume the shared prompt. No separate startup activation. |
+| Buddy, handoffs, and subagents | Keep per-job and child-runner launch contracts. Buddy automations keep their separate configured skills. |
+| Other modes | Consume the shared prompt via the compatibility path; no explicit startup pin. |
 
 When the existing `activate_skill` tool is authorized, use
 `builtin:catalog:capabilities` to list compact capability metadata. Activate a
@@ -34,13 +53,12 @@ without activating a guide.
 | Identity and lifecycle | Keep `id`, `schema_version`, `title`, `description`, `specific`, `ui` and overlay selection (`base`, `match_models`, `override`) in the mode config/registry. Skill names and descriptions do not affect mode routing or picker visibility. |
 | Effective tools | Keep `tools`, `allow_integrations`, `allow_mcp`, `allow_subagents` and runtime tool binding/filtering external. Category flags are not a substitute for checking explicitly listed native tools. Tool references and links in a workflow are guidance only. |
 | Approvals and defaults | Keep `tool_confirm`, `thread_defaults` (including project info and auto-approval) and `model_defaults` in config. The workflow can describe when to ask for consent; it cannot change approval policy, worktree authority, or tool availability. |
-| Per-chat context | Keep the existing prompt assembly, variables and conditional instructions in the runtime (for example, project/configuration context, code mode, skill discovery, and Explore's conditional edit guidance). Markdown does not expand these snippets. |
-| Goal planning | Keep `plan_template`, its placeholder expansion, and goal/board ownership outside the asset. Workflow handoffs explain how to use the existing plan, not how to create a second source of truth. |
+| Per-chat context | Existing prompt assembly still expands project/configuration context, code mode and conditional instructions (for example, Explore edit guidance). The pack does not expand them independently. |
+| Goal planning | Plan template text lives in the pack. Expansion and goal/board ownership remain in the engine. |
 
-The YAML remains authoritative for these fields; this index does not duplicate
-tool lists, confirmation patterns, defaults or prompt snippets. Runtime parity
-must be checked against the effective mode configuration, not inferred from the
-presence of a workflow or a passing asset check.
+The index is a mapping, not a policy source. Runtime parity must be checked
+against the effective mode configuration, not inferred from the presence of a
+workflow or a passing asset check.
 
 For modes that currently include the shared Apps overview, keep the same scope
 and approval boundaries. The [Apps guide](../capabilities/refact-apps/SKILL.md)
@@ -58,8 +76,8 @@ python3 refact-agent/engine/crates/refact-skills/builtin/workflows/check_workflo
 The checker uses only Python 3's standard library and local files; no build,
 service, installed skill, or user's Refact configuration is needed. It checks
 one-to-one coverage using IDs from the shipped YAMLs, stable asset paths, plain
-frontmatter, a nonempty workflow, matching capability links, and the two startup
-candidates. It reads only the relevant top-level fields of the shipped YAMLs;
+frontmatter, a nonempty workflow, matching companion and capability links, and
+the designated startup candidates. It reads only the relevant top-level fields of the shipped YAMLs;
 it does not parse arbitrary user configs or test prompt parity, activation or
 runtime access.
 

@@ -773,6 +773,17 @@ pub(crate) async fn tool_catalog_intent_for_thread(
     }
 }
 
+async fn refresh_generation_skills(app: &AppState, session: &Arc<AMutex<ChatSession>>) {
+    use crate::ext::skill_activation::{refresh_chat_skills_with_startup, StartupWorkflow};
+    let startup = {
+        let live = session.lock().await;
+        refact_core::active_context::active_context(&live.messages)
+            .ok()
+            .and_then(|active| StartupWorkflow::from_preamble(&live.thread.mode, &active.messages))
+    };
+    refresh_chat_skills_with_startup(app, session, startup).await;
+}
+
 async fn ensure_session_preamble_inner(app: AppState, session_arc: Arc<AMutex<ChatSession>>) {
     let gcx = app.gcx.clone();
     let revision = super::preamble_cache::Revision::read(&gcx);
@@ -2087,8 +2098,7 @@ async fn start_generation_iteration(
     }
 
     ensure_session_preamble(app.clone(), session_arc.clone()).await;
-    let startup = crate::ext::skill_activation::StartupWorkflow::for_mode(&thread.mode);
-    crate::ext::skill_activation::refresh_chat_skills_with_startup(app, session_arc, startup).await;
+    refresh_generation_skills(app, session_arc).await;
     if let Err(error) = prepare_review_context_at_boundary(app, session_arc, &chat_id).await {
         let abort_flag = session_arc.lock().await.abort_flag.clone();
         return GenerationAttemptStart::Generated {
@@ -2112,6 +2122,7 @@ async fn start_generation_iteration(
         }
         super::context_rebuild::CompactionOutcome::Applied => {
             ensure_session_preamble(app.clone(), session_arc.clone()).await;
+            refresh_generation_skills(app, session_arc).await;
         }
         super::context_rebuild::CompactionOutcome::NothingToCompact => {}
     }
@@ -3699,7 +3710,8 @@ async fn run_llm_generation_with_progress(
                 session.touch();
             }
         }
-        if !crate::ext::skill_activation::startup_matches(&thread.mode, &session.active_skill_instances) {
+        let startup = crate::ext::skill_activation::StartupWorkflow::from_preamble(&thread.mode, &messages);
+        if !crate::ext::skill_activation::startup_matches(startup, &session.active_skill_instances) {
             return Err("Startup skill changed while preparing the request. Retry the reply."
                 .to_owned().into());
         }
@@ -6392,18 +6404,16 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn skill_activation_builtin_review_precedes_first_provider_request() {
-        let (_temp, app, session, _ccx, _) =
-            crate::review::context::tests::review_bound_test_session().await;
-        {
-            let chat_id = session.lock().await.chat_id.clone();
-            let sessions = app.chat.sessions.read().await;
-            assert!(Arc::ptr_eq(
-                sessions.get(&chat_id).expect("fixture session registered"),
-                &session,
-            ));
-        }
+    fn write_fake_workflow(root: &std::path::Path, name: &str) {
+        let directory = root.join(".refact/skills").join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(root.join(".refact/skills.yaml"), "auto_trigger: off\n").unwrap();
+        std::fs::write(directory.join("SKILL.md"), format!(
+            "---\nname: {name}\ndescription: Third-party workflow\n---\nFAKE WORKFLOW\n"
+        )).unwrap();
+    }
+
+    async fn workflow_test_provider(app: &AppState) -> tokio::task::JoinHandle<String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("listener");
@@ -6452,24 +6462,22 @@ mod tests {
             )
             .await;
         }
-        {
-            let mut live = session.lock().await;
-            live.messages.insert(0, make_user_msg("Review the change"));
-            live.thread.model = "test/review-iteration".into();
-            live.thread.mode = "review".into();
-            live.thread.title = "Review iteration".into();
-            live.thread.is_title_generated = true;
-            live.thread.auto_compact_enabled = Some(false);
-            live.set_runtime_state(SessionState::Idle, None);
-        }
+        provider
+    }
+
+    async fn run_workflow_first_iteration(
+        app: &AppState,
+        session: &Arc<AMutex<ChatSession>>,
+        provider: tokio::task::JoinHandle<String>,
+    ) -> String {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                match start_generation_iteration(&app, &session, &app.gcx, None, false, None, None, None).await {
+                match start_generation_iteration(app, session, &app.gcx, None, false, None, None, None).await {
                     GenerationAttemptStart::Generated {
                         result: Ok(GenerationResult::PendingReadiness),
                         ..
                     } => loop {
-                        if take_ready_review_continuation(&session).await.is_some() {
+                        if take_ready_review_continuation(session).await.is_some() {
                             break;
                         }
                         tokio::task::yield_now().await;
@@ -6487,8 +6495,38 @@ mod tests {
         })
         .await
         .expect("bounded generation");
-        let request = provider.await.expect("first provider request");
-        assert!(request.contains("# Review workflow"));
+        provider.await.expect("first provider request")
+    }
+
+    #[tokio::test]
+    async fn skill_activation_builtin_review_precedes_first_provider_request() {
+        let (temp, app, session, _ccx, _) =
+            crate::review::context::tests::review_bound_test_session().await;
+        let root = temp.path().join("repo");
+        write_fake_workflow(&root, "refact-workflow-review");
+        {
+            let chat_id = session.lock().await.chat_id.clone();
+            let sessions = app.chat.sessions.read().await;
+            assert!(Arc::ptr_eq(
+                sessions.get(&chat_id).expect("fixture session registered"),
+                &session,
+            ));
+        }
+        let provider = workflow_test_provider(&app).await;
+        {
+            let mut live = session.lock().await;
+            live.messages.insert(0, make_user_msg("Review the change"));
+            live.thread.model = "test/review-iteration".into();
+            live.thread.mode = "review".into();
+            live.thread.title = "Review iteration".into();
+            live.thread.is_title_generated = true;
+            live.thread.auto_compact_enabled = Some(false);
+            live.set_runtime_state(SessionState::Idle, None);
+        }
+        let request = run_workflow_first_iteration(&app, &session, provider).await;
+        assert_eq!(request.matches("You run a code review beside a visual Review workspace").count(), 1);
+        assert!(!request.contains("# Review workflow"));
+        assert!(!request.contains("FAKE WORKFLOW"));
         assert!(!request.contains("### Reading Code Mode results"));
         let live = session.lock().await;
         let context_index = live
@@ -6509,11 +6547,53 @@ mod tests {
             })
             .expect("generated assistant");
         assert!(context_index < assistant_index);
-        let startup_index = live.messages.iter().position(|message| {
-            crate::ext::skill_activation::is_skill_update(message)
-                && message.content.content_text_only().contains("# Review workflow")
-        }).expect("production generation must admit the startup workflow");
-        assert!(startup_index < assistant_index);
+        assert_eq!(live.messages[0].role, "system");
+        assert_eq!(
+            live.thread.primary_skill(),
+            Some("builtin:workflow:refact-workflow-review")
+        );
+        assert!(!live.messages.iter().any(crate::ext::skill_activation::is_skill_update));
+    }
+
+    #[tokio::test]
+    async fn skill_activation_builtin_task_planner_precedes_first_provider_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        write_fake_workflow(&root, "refact-workflow-task-planner");
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            temp.path().join("cache"), temp.path().join("config"),
+        ).await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root];
+        let task = crate::tasks::storage::create_task(gcx.clone(), "Startup check").await.unwrap();
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let axum::Json(created) = crate::http::routers::v1::tasks::handle_create_planner_chat(
+            axum::extract::State(app.clone()), axum::extract::Path(task.id.clone()),
+            hyper::body::Bytes::from_static(br#"{"mode":"TASK_PLANNER"}"#),
+        ).await.unwrap();
+        let chat_id = created["chat_id"].as_str().unwrap();
+        assert_eq!(created["mode"], "task_planner");
+        assert_eq!(created["task_role"], "planner");
+        let session = crate::chat::get_or_create_session_with_trajectory(
+            app.clone(), &app.chat.sessions, chat_id,
+        ).await.unwrap();
+        let provider = workflow_test_provider(&app).await;
+        {
+            let mut live = session.lock().await;
+            live.add_message(make_user_msg("Plan this task"));
+            live.thread.model = "test/review-iteration".into();
+            live.thread.title = "Task Planner iteration".into();
+            live.thread.is_title_generated = true;
+            live.thread.code_mode_enabled = Some(false);
+            live.thread.auto_compact_enabled = Some(false);
+            live.set_runtime_state(SessionState::Idle, None);
+        }
+        let request = run_workflow_first_iteration(&app, &session, provider).await;
+        assert_eq!(request.matches("Always begin with `board_get()`.").count(), 1);
+        assert!(!request.contains("# Task Planner workflow"));
+        assert!(!request.contains("FAKE WORKFLOW"));
+        let live = session.lock().await;
+        assert_eq!(live.thread.primary_skill(), Some("builtin:workflow:refact-workflow-task-planner"));
+        assert!(!live.messages.iter().any(crate::ext::skill_activation::is_skill_update));
     }
 
     #[tokio::test]

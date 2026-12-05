@@ -11,6 +11,10 @@ user-invocable: false
 3. Write a standalone plan a fresh agent can execute: goal, architecture, decisions, non-goals, file map, ordered tasks, and verification. Each task names exact paths, observable outcomes, a test-first step where appropriate, exact commands and expected fail/pass signals, or an explicit reason no command applies. Include final checks, rollout/rollback risks and user decisions. Review for requirement coverage, placeholders, scope creep and missing dependencies.
 4. Use the canonical goal for a Task Planner handoff; store the approved plan with `set_goal` or `update_goal` before the user switches mode, rather than duplicating plan authority in a project file, document, or memory. The user can switch modes from the picker with the nested goal plan; there is no separate initial-plan argument. Include a card-oriented summary with dependencies, files, tests and acceptance criteria. User approval of the plan authorizes its scope, not automatic goal pursuit or a board-policy change. Offer direct Agent execution or Task Planner for card-based execution only after the plan is ready.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-goals](../../capabilities/refact-goals/SKILL.md)

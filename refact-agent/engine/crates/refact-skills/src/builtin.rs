@@ -52,12 +52,34 @@ pub fn load_pack(id: &str) -> Option<&'static str> {
 /// Resolve only explicitly embedded companion paths for the owning pack.
 /// Never interpret a built-in link as a path on the host filesystem.
 pub fn load_reference(id: &str, path: &str) -> Option<&'static str> {
+    if let Some((_, references)) = WORKFLOW_REFERENCES.iter().find(|(key, _)| *key == id) {
+        return match path {
+            "references/prompt.md" => Some(references.prompt),
+            "references/plan-template.md" => references.plan_template,
+            _ => None,
+        };
+    }
     match (id, path) {
         ("builtin:capability:refact-python-code-mode", "references/results.md") => Some(
             include_str!("../builtin/capabilities/refact-python-code-mode/references/results.md"),
         ),
         _ => None,
     }
+}
+
+/// Text only. Shipped mode policy and the YAML override schema live elsewhere.
+#[derive(Clone, Copy)]
+pub struct WorkflowInstructions {
+    pub prompt: &'static str,
+    pub plan_template: Option<&'static str>,
+}
+
+/// Look up trusted text by the shipped default filename, not by a user skill name.
+pub fn workflow_instructions(mode_id: &str) -> Option<WorkflowInstructions> {
+    let entry = INDEX.iter().find(|entry| {
+        matches!(entry.kind, BuiltinSkillKind::Workflow { mode_id: id, .. } if id == mode_id)
+    })?;
+    WORKFLOW_REFERENCES.iter().find_map(|(id, refs)| (*id == entry.id).then_some(*refs))
 }
 
 /// Load the exact Markdown after frontmatter, by reserved ID only.
@@ -162,7 +184,7 @@ const fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
 macro_rules! inventory {
     (
         capabilities { $($cap:literal),* $(,)? }
-        workflows { $($mode:literal => ($flow:literal, $startup:literal)),* $(,)? }
+        workflows { $($mode:literal => ($flow:literal, $startup:literal $(, $template:literal)?)),* $(,)? }
     ) => {
         const INDEX: &[BuiltinSkillIndex] = &[
             $(BuiltinSkillIndex {
@@ -188,6 +210,19 @@ macro_rules! inventory {
             $(asset!("capabilities", $cap).1,)*
             $(asset!("workflows", $flow).1,)*
         ];
+        const WORKFLOW_REFERENCES: &[(&str, WorkflowInstructions)] = &[
+            $((concat!("builtin:workflow:", $flow), WorkflowInstructions {
+                prompt: include_str!(concat!("../builtin/workflows/", $flow, "/references/prompt.md")),
+                plan_template: plan_template!($flow $(, $template)?),
+            }),)*
+        ];
+    };
+}
+
+macro_rules! plan_template {
+    ($flow:literal) => { None };
+    ($flow:literal, $template:literal) => {
+        Some(include_str!(concat!("../builtin/workflows/", $flow, "/references/", $template)))
     };
 }
 
@@ -221,7 +256,7 @@ inventory! {
         "refact-workspace-files",
     }
     workflows {
-        "agent" => ("refact-workflow-agent", false),
+        "agent" => ("refact-workflow-agent", false, "plan-template.md"),
         "ask" => ("refact-workflow-ask", false),
         "brainstorming" => ("refact-workflow-brainstorming", false),
         "buddy" => ("refact-workflow-buddy", false),
@@ -243,8 +278,8 @@ inventory! {
         "setup_skills" => ("refact-workflow-setup-skills", false),
         "setup_subagents" => ("refact-workflow-setup-subagents", false),
         "shell" => ("refact-workflow-shell", false),
-        "solo" => ("refact-workflow-solo", false),
-        "task_agent" => ("refact-workflow-task-agent", false),
-        "task_planner" => ("refact-workflow-task-planner", true),
+        "solo" => ("refact-workflow-solo", false, "plan-template.md"),
+        "task_agent" => ("refact-workflow-task-agent", false, "plan-template.md"),
+        "task_planner" => ("refact-workflow-task-planner", true, "plan-template.md"),
     }
 }

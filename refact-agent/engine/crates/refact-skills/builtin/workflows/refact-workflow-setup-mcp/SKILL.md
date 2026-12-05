@@ -11,6 +11,10 @@ user-invocable: false
 3. Present a phased proposal with name, transport, config location, required variables, access scope and verification. Get approval before saving or overwriting. Prefer `manage_mcp` save when present; use `$VARIABLE` placeholders and the secret manager, not inline credential values. An installation, authentication or write operation needs its own appropriate authorization.
 4. Inspect status and logs, reconnect if appropriate, and verify discovery and one harmless authorized read. Report tools or auth still missing and reload or UI steps if needed. Do not imply that the Markdown, config write or tool discovery grants access or confirms every advertised action.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-integrations-models](../../capabilities/refact-integrations-models/SKILL.md)

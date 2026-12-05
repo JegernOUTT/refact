@@ -15,6 +15,10 @@ user-invocable: false
 
 For App work, use the App revision, publication and live-view verification workflow rather than assuming draft edits are live.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md) · [Plan template](references/plan-template.md)
+
 ## Capability guides
 
 - [refact-goals](../../capabilities/refact-goals/SKILL.md)

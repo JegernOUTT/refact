@@ -13,6 +13,10 @@ user-invocable: false
 
 Example: Measure spacing and keyboard focus on a local toolbar button, then compare the result against the existing spacing and focus tokens.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-browser-visual-qa](../../capabilities/refact-browser-visual-qa/SKILL.md)

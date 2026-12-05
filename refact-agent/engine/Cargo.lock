@@ -6136,6 +6136,7 @@ dependencies = [
  "md5",
  "refact-core",
  "refact-files",
+ "refact-skills",
  "rust-embed",
  "serde",
  "serde_json",

@@ -12,6 +12,10 @@ user-invocable: false
 4. Reuse the active registered worktree or create one before edits that need isolation. Verify inside it. After self-review and checks, land locally via registered worktree tools unless a retained branch/PR was requested; never push unasked. Use ordinary Git inside the authorized worktree for scoped conflict resolution and verify the integrated candidate. Retain blocked work without forcing conflicts.
 5. Check the spec, diff and affected callers yourself. Challenge assumptions with source or independent checks, covering correctness, compatibility, lifecycle, privacy, test strength and verification integrity as applicable. Fix issues and rerun the exact checks. When goal work is done, submit `update_goal` completion with a summary, evidence, changed paths and limitations. If blocked, state the concrete blocker and unverified work.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md) · [Plan template](references/plan-template.md)
+
 ## Capability guides
 
 - [refact-goals](../../capabilities/refact-goals/SKILL.md)

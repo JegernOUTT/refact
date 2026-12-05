@@ -25,6 +25,22 @@ const modes: ChatModeInfo[] = [
     ui: { order: 1, tags: ["editing", "tools"] },
   },
   {
+    id: "plan",
+    title: "Plan",
+    description: "Plan without creating a task board",
+    tools_count: 7,
+    thread_defaults: modeDefaults,
+    ui: { order: 3, tags: ["tools"] },
+  },
+  {
+    id: "review",
+    title: "Review",
+    description: "Review in the Review Canvas",
+    tools_count: 12,
+    thread_defaults: { ...modeDefaults, auto_approve_editing_tools: true },
+    ui: { order: 4, tags: ["review"] },
+  },
+  {
     id: "ask",
     title: "Ask",
     description: "Quick answers without edits",
@@ -108,6 +124,24 @@ describe("ModeSelect", () => {
     expect(onModeChange).toHaveBeenCalledWith("ask", {
       ...modeDefaults,
       include_project_info: false,
+    });
+  });
+
+  test.each([
+    { label: "Review", id: "review", autoApproveEditingTools: true },
+    { label: "Plan", id: "plan", autoApproveEditingTools: false },
+  ])("selects $label by mode ID, separately from Task Planner", async ({ label, id, autoApproveEditingTools }) => {
+    const onModeChange = vi.fn();
+    const { user } = renderModeSelect(
+      <ModeSelect selectedMode="agent" onModeChange={onModeChange} />,
+    );
+    await user.click(await screen.findByRole("button", { name: /Agent/ }));
+    expect(screen.getByText("Task Planner")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: new RegExp(`^${label} `) }));
+    expect(onModeChange).toHaveBeenCalledOnce();
+    expect(onModeChange).toHaveBeenCalledWith(id, {
+      ...modeDefaults,
+      auto_approve_editing_tools: autoApproveEditingTools,
     });
   });
 

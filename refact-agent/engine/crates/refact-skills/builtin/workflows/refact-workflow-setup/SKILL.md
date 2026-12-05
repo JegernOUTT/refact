@@ -12,6 +12,10 @@ user-invocable: false
 4. Present paths, purpose, evidence, whether to create/extend/leave each artifact, and the verification plan. Use `ask_questions` to approve the scope before any write or knowledge creation. Preserve existing guidance and write only what was approved. Track multi-artifact work with the goal and tasks where available.
 5. Reread the final artifacts, run authorized targeted checks, check discoverability after reload where applicable, and report created/changed paths, verification and remaining user steps. Don't claim a config became effective if the tools or UI haven't confirmed it.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-workspace-files](../../capabilities/refact-workspace-files/SKILL.md)

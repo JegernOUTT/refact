@@ -26,6 +26,10 @@ Run the exact card or wave verification against the merged target before proceed
 
 After each related merge or wave, check spec compliance against the originating plan first, then ask independent reviewers to challenge the same pinned candidate across the relevant risk areas. Require file/line, trigger, contract, impact and counterevidence; adjudicate by evidence, not majority, and disclose unchecked areas. Keep the review checkout authorized, refresh review on affected changes, and queue evidenced gaps as scoped fix cards that preserve required checks. Land fixes and rerun verification before the next wave. Finish with the actual landings, gate outcomes and remaining risks on the goal and in the user report.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md) · [Plan template](references/plan-template.md)
+
 ## Capability guides
 
 - [refact-task-board](../../capabilities/refact-task-board/SKILL.md)
