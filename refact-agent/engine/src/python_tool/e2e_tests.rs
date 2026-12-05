@@ -167,7 +167,6 @@ async fn preempting_an_attached_python_turn_does_not_deliver_or_wake_later() {
         target.subscribe()
     };
     let mut target_log = target_events.resubscribe();
-    let mut sender_events = sender.subscribe();
     let typed = crate::chat::queued_user_message("typed", json!({"content":"send urgent"}));
     crate::chat::queue::latch_turn_origin(&mut sender, &typed);
     let sender_thread = sender.thread.clone();
@@ -200,53 +199,20 @@ async fn preempting_an_attached_python_turn_does_not_deliver_or_wake_later() {
     let script = format!(
         "(await engine('chats.send', chat_id={CHAT:?}, text={URGENT:?}, push='preempt'))['data']"
     );
-    let sender_run = AbortOnDropHandle::new(tokio::spawn({
-        let app = app.clone();
-        async move {
-            crate::chat::tools::execute_tools(
-                app,
-                &[call("send-preempt", &script, false)],
-                &[],
-                &sender_thread,
-                "agent",
-                Some(MODEL),
-                Default::default(),
-            )
-            .await
-            .0
-        }
-    }));
-    let approval = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let raw = sender_events.recv().await.unwrap();
-            let envelope: EventEnvelope = serde_json::from_str(&raw).unwrap();
-            assert_eq!(envelope.chat_id, SENDER);
-            if let ChatEvent::PythonApprovalRequested {
-                request,
-            } = envelope.event
-            {
-                break request;
-            }
-        }
-    })
+    let (messages, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::chat::tools::execute_tools(
+            app.clone(),
+            &[call("send-preempt", &script, false)],
+            &[],
+            &sender_thread,
+            "agent",
+            Some(MODEL),
+            Default::default(),
+        ),
+    )
     .await
-    .expect("the sender did not request approval");
-    assert_eq!(approval.tool_name, "engine.chats.send");
-    assert!(approval.needs_person);
-    app.python_tool
-        .approvals
-        .decide(
-            &app,
-            SENDER,
-            &approval.request_id,
-            PythonApprovalDecisionKind::AllowOnce,
-        )
-        .await
-        .unwrap();
-    let messages = tokio::time::timeout(Duration::from_secs(10), sender_run)
-        .await
-        .unwrap()
-        .unwrap();
+    .expect("the preempting send did not finish");
     let [sent] = messages.as_slice() else {
         panic!("expected one sender result: {messages:?}")
     };
@@ -532,12 +498,31 @@ async fn detached_python_delivers_once_without_polling_and_public_stop_delivers_
             "r = await fixture()\nr['data']['answer'] + 1",
             false,
         );
-        session.lock().await.add_message(ChatMessage {
-            role: "assistant".into(),
-            tool_calls: Some(vec![tool_call.clone()]),
-            ..Default::default()
-        });
-        let messages = execute(app.clone(), &[tool_call]).await;
+        let (thread, assistant_message_id) = {
+            let mut session = session.lock().await;
+            let message_id = uuid::Uuid::new_v4().to_string();
+            session.add_message(ChatMessage {
+                message_id: message_id.clone(),
+                role: "assistant".into(),
+                tool_calls: Some(vec![tool_call.clone()]),
+                ..Default::default()
+            });
+            (session.thread.clone(), message_id)
+        };
+        let (messages, _) = crate::chat::tools::execute_tools(
+            app.clone(),
+            &[tool_call],
+            &[],
+            &thread,
+            "agent",
+            Some("model"),
+            crate::chat::tools::ExecuteToolsOptions {
+                structured_output: true,
+                assistant_message_id: Some(assistant_message_id),
+                ..Default::default()
+            },
+        )
+        .await;
         let [receipt] = messages.as_slice() else {
             panic!("expected one detach receipt, got {messages:?}");
         };

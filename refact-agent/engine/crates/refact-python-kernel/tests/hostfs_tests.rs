@@ -50,6 +50,35 @@ fn read_write_roundtrip_records_paths() {
     ));
 }
 #[test]
+fn positional_writes_are_rejected_without_mutating_files() {
+    let t = Temp::new();
+    let file = t.0.join("a");
+    std::fs::write(&file, b"original").unwrap();
+    let write_at = || OsFunctionCall::WriteBytesAt(WriteBytesAtArgs {
+        path: "a".into(),
+        offset: 1,
+        data: b"X".to_vec(),
+    });
+
+    let mut allowed = t.fs();
+    let (kind, message) = allowed.handle(write_at()).unwrap_err();
+    assert_eq!(kind, "OSError");
+    assert_eq!(message, "positional filesystem writes are not supported");
+
+    let mut denied = HostFs::new(HostFsConfig {
+        project_root: t.0.clone(),
+        deny_write: PathDenyRules {
+            files: vec![file.clone()],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let (kind, _) = denied.handle(write_at()).unwrap_err();
+    assert_eq!(kind, "PermissionError");
+    assert_eq!(std::fs::read(file).unwrap(), b"original");
+}
+
+#[test]
 fn relative_paths_resolve_against_project_root() {
     let t = Temp::new();
     write(&mut t.fs(), "a", "hi");
@@ -4062,7 +4091,7 @@ async fn script_write_policy_rechecks_open_handles_in_later_runs() {
     feed_helpers(
         &client,
         "open",
-        "f = open('held.txt', 'w')\nf.write('original')\ng = open('raw.bin', 'wb')",
+        "f = open('held.txt', 'w')\nf.write('original')\ng = open('raw.bin', 'wb')\ng.write(b'original')",
     )
     .await;
     loop {
@@ -4085,6 +4114,7 @@ async fn script_write_policy_rechecks_open_handles_in_later_runs() {
         std::fs::read_to_string(c.project.join("held.txt")).unwrap(),
         "original"
     );
+    assert_eq!(std::fs::read(c.project.join("raw.bin")).unwrap(), b"original");
     std::fs::remove_file(c.project.join("raw.bin")).unwrap();
     for (code, remedy) in [
         ("f.write('bad')", "update_textdoc"),

@@ -96,7 +96,6 @@ async fn every_hint_matches_an_error_this_interpreter_raises() {
         ("Path.home()", &[], "Use os.path.expanduser"),
         ("Path('x').home()", &[], "Use os.path.expanduser"),
         ("Path('x').touch()", &[], "Use if not p.exists()"),
-        ("Path('a.py').match('*.py')", &[], "Use fnmatch.fnmatch"),
         ("os.readlink('f.txt')", &[], "Symlink calls are unavailable"),
         ("os.lstat('f.txt')", &[], "Symlink calls are unavailable"),
         (
@@ -124,7 +123,7 @@ async fn every_hint_matches_an_error_this_interpreter_raises() {
         (
             "class E(Exception):\n    pass",
             &[],
-            "Subclassing is not supported",
+            "Only Python-defined classes",
         ),
         ("def g():\n    yield 1", &[], "Generators are not supported"),
         (
@@ -168,6 +167,11 @@ async fn every_hint_matches_an_error_this_interpreter_raises() {
             "Read bytes and decode",
         ),
         ("open('f.txt', 'r+')", &[], "Open the file once"),
+        (
+            "open('f.txt', 'wb+')",
+            &[],
+            "Use separate read and write handles",
+        ),
         ("open('g.txt', 'x')", &[], "Check os.path.exists"),
         ("print('a', file=open('g.txt', 'w'))", &[], "Build the text"),
         (
@@ -181,11 +185,7 @@ async fn every_hint_matches_an_error_this_interpreter_raises() {
             "sys.stdout.write and sys.stderr.write are missing",
         ),
         ("import sys\nsys.exit(1)", &[], "End the script normally"),
-        (
-            "asyncio.create_task",
-            &[],
-            "Only asyncio.gather, run and sleep exist",
-        ),
+        ("asyncio.TaskGroup", &[], "Use await asyncio.gather"),
         (
             "await asyncio.gather(asyncio.sleep(0), return_exceptions=True)",
             &[],
@@ -246,6 +246,24 @@ async fn every_hint_matches_an_error_this_interpreter_raises() {
         assert!(
             found.as_deref().is_some_and(|h| h.starts_with(start)),
             "{code}: {exc_type}: {message} -> {found:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dot_access_on_tool_result_keys_suggests_brackets() {
+    for key in ["text", "ok", "tail"] {
+        let code = format!("result = {{'{key}': 'value'}}\nresult.{key}");
+        let (exc_type, message) = raised(&code, &[]).await;
+        assert_eq!(exc_type, "AttributeError");
+        let suggestion = hint(&exc_type, &message).expect("tool result key hint");
+        assert!(
+            suggestion.contains(&format!("result[{key:?}]")),
+            "{suggestion}"
+        );
+        assert!(
+            suggestion.contains(&format!("result.{key}")),
+            "{suggestion}"
         );
     }
 }

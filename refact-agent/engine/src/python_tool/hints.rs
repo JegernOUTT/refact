@@ -55,11 +55,6 @@ const ROWS: &[(&str, &[&str], &str)] = &[
     ),
     (
         "AttributeError",
-        &["'PosixPath' object has no attribute 'match'"],
-        "Use fnmatch.fnmatch(p.name, pattern).",
-    ),
-    (
-        "AttributeError",
         &[
             "attribute 'readlink'",
             "attribute 'lstat'",
@@ -71,13 +66,13 @@ const ROWS: &[(&str, &[&str], &str)] = &[
     ),
     (
         "NotImplementedError",
-        &["cannot suspend in this synchronous context"],
-        "File, tool and helper calls cannot run inside callbacks of sorted/min/max/map/filter: compute first, e.g. size = {p: p.stat().st_size for p in paths}, then sorted(paths, key=lambda p: size[p]).",
+        &["iterating an unread _io.TextIOWrapper"],
+        "Use for line in f:, f.readlines() or f.read().splitlines().",
     ),
     (
         "NotImplementedError",
-        &["iterating an unread _io.TextIOWrapper"],
-        "Use for line in f:, f.readlines() or f.read().splitlines().",
+        &["cannot suspend in this synchronous context"],
+        "File, tool and helper calls cannot run inside callbacks of sorted/min/max/map/filter: compute first, e.g. size = {p: p.stat().st_size for p in paths}, then sorted(paths, key=lambda p: size[p]).",
     ),
     (
         "SyntaxError",
@@ -85,9 +80,9 @@ const ROWS: &[(&str, &[&str], &str)] = &[
         "Split long +/and/or chains, long elif ladders, chained calls and deep nesting into several statements.",
     ),
     (
-        "NotImplementedError",
-        &["class inheritance and metaclasses"],
-        "Subclassing is not supported: use a plain class or @dataclass, and raise built-in exceptions with a message, e.g. raise ValueError('...').",
+        "TypeError",
+        &["Monty does not support subclassing '"],
+        "Only Python-defined classes and object can be used as bases here. Raise a built-in exception with a message instead of subclassing it.",
     ),
     (
         "NotImplementedError",
@@ -118,6 +113,11 @@ const ROWS: &[(&str, &[&str], &str)] = &[
         "TypeError",
         &["'errors' argument is not yet supported"],
         "Read bytes and decode: Path(p).read_bytes().decode('utf-8', errors='replace').",
+    ),
+    (
+        "NotImplementedError",
+        &["binary update mode requires positional filesystem writes", "writing away from EOF requires positional filesystem writes"],
+        "Use separate read and write handles. For an append-only write, reopen the file in 'ab' mode.",
     ),
     (
         "ValueError",
@@ -152,7 +152,7 @@ const ROWS: &[(&str, &[&str], &str)] = &[
     (
         "AttributeError",
         &["module 'asyncio' has no attribute"],
-        "Only asyncio.gather, run and sleep exist: await asyncio.gather(*[f(x) for x in xs]) runs calls concurrently; the engine caps parallel nested calls.",
+        "Use await asyncio.gather(f(), g()) for independent async calls; the engine caps parallel nested calls.",
     ),
     (
         "NotImplementedError",
@@ -309,8 +309,31 @@ fn method_hint(message: &str) -> Option<String> {
         .strip_suffix(" object")
         .unwrap_or(owner)
         .trim_matches('\'');
+    let key = attribute.trim_matches('\'');
+    if owner == "dict"
+        && matches!(
+            key,
+            "ok" | "data"
+                | "text"
+                | "files"
+                | "diffs"
+                | "images"
+                | "error"
+                | "truncated"
+                | "tail"
+                | "problems"
+                | "log"
+                | "exit_code"
+                | "status"
+                | "duration_s"
+        )
+    {
+        return Some(format!(
+            "Dictionaries use keys: use result[{key:?}], or result.get({key:?}) for an optional key, not result.{key}."
+        ));
+    }
     let methods = METHODS.iter().find(|(kind, _)| *kind == owner)?.1;
-    methods.contains(&attribute.trim_matches('\'')).then(|| {
+    methods.contains(&key).then(|| {
         "Methods cannot be used as values here: pass key=lambda k: d[k] or lambda s: s.lower() instead of d.get or str.lower.".into()
     })
 }
