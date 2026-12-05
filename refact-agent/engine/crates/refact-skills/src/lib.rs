@@ -3,6 +3,7 @@
 //! The engine owns live state, policy and approvals, network and credentials,
 //! and tool execution. This library does not execute skill content or issue grants.
 
+pub mod builtin;
 pub mod catalog;
 pub mod catalog_service;
 pub mod discovery;
