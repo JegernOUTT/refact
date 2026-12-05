@@ -6,7 +6,10 @@ use std::{
 };
 
 use refact_chat_api::{ActiveSkill, PythonCallStatus, ThreadParams};
-use refact_python_catalog::{PYTHON_TOOL_NAME, SKILL_TOOL_CALL, SKILL_TOOL_SEARCH};
+use refact_python_catalog::{
+    PYTHON_TOOL_NAME, SKILL_ACTIVATE_SOURCE, SKILL_INSPECT, SKILL_SEARCH, SKILL_TOOL_CALL,
+    SKILL_TOOL_SEARCH,
+};
 use refact_python_kernel::{
     convert::{fits_result, json_size, result_nodes_for},
     protocol::HostResult,
@@ -38,8 +41,15 @@ const MAX_ID_BYTES: usize = 280;
 
 /// Reserve only the exact helpers and the disjoint, qualified manifest grammar.
 /// In particular, do not reserve a guessed provider alias or an unqualified name.
+pub(crate) fn is_skill_helper(name: &str) -> bool {
+    matches!(
+        name,
+        SKILL_TOOL_SEARCH | SKILL_TOOL_CALL | SKILL_SEARCH | SKILL_INSPECT | SKILL_ACTIVATE_SOURCE
+    )
+}
+
 pub(crate) fn is_skill_only_name(name: &str) -> bool {
-    if matches!(name, SKILL_TOOL_SEARCH | SKILL_TOOL_CALL) {
+    if is_skill_helper(name) {
         return true;
     }
     name.len() <= MAX_ID_BYTES
@@ -72,7 +82,7 @@ pub(crate) struct Authority<'a> {
     pub run_model: &'a str,
 }
 
-type Live = (Arc<Mutex<ChatSession>>, ThreadParams, Option<PathBuf>);
+pub(super) type Live = (Arc<Mutex<ChatSession>>, ThreadParams, Option<PathBuf>);
 
 impl Authority<'_> {
     async fn live(&self) -> Result<Live, Error> {
@@ -231,6 +241,10 @@ impl RunSkillTools {
         }
     }
 
+    pub(crate) fn discovery_bound(&self) -> bool {
+        self.session.is_some()
+    }
+
     pub(crate) fn is_bound(&self) -> bool {
         !self.packs.is_empty()
     }
@@ -250,7 +264,7 @@ impl NestedDispatcher {
         }
     }
 
-    async fn live_skill_authority(&self) -> Result<Live, Error> {
+    pub(super) async fn live_skill_authority(&self) -> Result<Live, Error> {
         let owner = self
             .config
             .skill_tools
@@ -295,8 +309,11 @@ impl NestedDispatcher {
                 .iter()
                 .find(|f| f.py_name == function && f.tool_name == function && f.is_async)
                 .filter(|_| {
-                    matches!(function, SKILL_TOOL_SEARCH | SKILL_TOOL_CALL)
-                        && self.config.skill_tools.is_bound()
+                    if matches!(function, SKILL_TOOL_SEARCH | SKILL_TOOL_CALL) {
+                        self.config.skill_tools.is_bound()
+                    } else {
+                        is_skill_helper(function) && self.config.skill_tools.discovery_bound()
+                    }
                 })
                 .ok_or(Error::Stale)?;
             if too_large.is_some() {
@@ -308,6 +325,24 @@ impl NestedDispatcher {
                 return self
                     .search_skills(kwargs["query"].as_str().ok_or(Error::InputSchema)?)
                     .await;
+            }
+            if matches!(
+                function,
+                SKILL_SEARCH | SKILL_INSPECT | SKILL_ACTIVATE_SOURCE
+            ) {
+                let data = self
+                    .dispatch_skill_discovery(
+                        function,
+                        &kwargs,
+                        &record.call_id,
+                        &mut record.approval,
+                    )
+                    .await?;
+                let result = envelope(data, false);
+                if !fits(&result, self.config.max_nested_result_bytes) {
+                    return Err(Error::OutputLimit);
+                }
+                return Ok(result);
             }
             if self.config.cancel.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -347,11 +382,14 @@ impl NestedDispatcher {
         let (result, stop) = match result {
             Ok(envelope) => {
                 record.status = PythonCallStatus::Ok;
-                record.summary = if function == SKILL_TOOL_SEARCH {
-                    "Skill inventory searched".into()
-                } else {
-                    "Skill tool completed".into()
-                };
+                record.summary = match function {
+                    SKILL_TOOL_SEARCH => "Active skill tool inventory searched",
+                    SKILL_SEARCH => "Skill discovery searched",
+                    SKILL_INSPECT => "Skill source inspected",
+                    SKILL_ACTIVATE_SOURCE => "Skill source activated for this chat",
+                    _ => "Skill tool completed",
+                }
+                .into();
                 (HostResult::Ok(envelope), false)
             }
             Err(error) => {
@@ -472,7 +510,8 @@ async fn verify_activation(
         || session.thread.worktree != live.1.worktree
         || !session.active_skill_instances.iter().any(|active| {
             active.pin == *pin
-                && identity(active, &session.chat_id, live.2.clone()).as_ref() == Some(&tools.active)
+                && identity(active, &session.chat_id, live.2.clone()).as_ref()
+                    == Some(&tools.active)
         })
         || !session
             .thread
