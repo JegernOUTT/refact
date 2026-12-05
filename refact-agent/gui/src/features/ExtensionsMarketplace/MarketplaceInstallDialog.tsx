@@ -309,7 +309,7 @@ export const MarketplaceInstallDialog: React.FC<
   );
 };
 
-function toStagedSkillReviewSnapshot(
+export function toStagedSkillReviewSnapshot(
   review: StageMarketplaceSkillResponse["review"],
 ): StagedSkillReviewSnapshot {
   const labels = {

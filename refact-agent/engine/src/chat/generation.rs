@@ -2960,12 +2960,21 @@ async fn run_skill_fork(
         app, thread, skill, user, model, abort, cancel.clone(),
     ).await?;
     let paths = Arc::from(skill.context_paths.clone());
+    let lifetime = skill.temporary_lifetime.clone();
     let execute = |app: AppState, cancel: tokio_util::sync::CancellationToken| async move {
         let shutdown = app.gcx.shutdown.clone();
+        let expired = async {
+            if let Some(lifetime) = lifetime {
+                lifetime.cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err("fork cancelled".into()),
             _ = shutdown.cancelled() => Err("fork cancelled during shutdown".into()),
+            _ = expired => Err("temporary skill expired during fork".into()),
             result = tokio::time::timeout(
                 std::time::Duration::from_secs(120),
                 super::stream_core::FLATTENED_CONTEXT_PATHS.scope(paths, child.run(app)),
@@ -3228,6 +3237,11 @@ async fn start_generation_iteration(
                 return GenerationAttemptStart::Stop;
             }
             live.skill_invocation = Some(next);
+        }
+        if live.skill_invocation.is_none() && live.messages.iter().any(|m| m.role == "user") {
+            if let Some(pin) = live.temporary_skills.take_next_invocation() {
+                live.skill_invocation = live.active_skill_instances.iter().find(|active| active.pin == pin).cloned();
+            }
         }
         live.skill_invocation.clone()
     };

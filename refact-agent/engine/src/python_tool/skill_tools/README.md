@@ -61,11 +61,19 @@ never overwrite; `replace=true` is an explicit replacement request. Install does
 not activate the pack or grant execution permission. See `ext/SKILL_REVIEW.md`
 for exact review and receipt semantics.
 
-`skill_activate_source` takes the same selector and exact inspected candidate ID.
-It resolves again, rejects stale IDs, and separately requires person-only
-approval before enabling instructions in the live chat. Temporary activation does
-not install the pack or grant callable tools. `skill_tool_search` only lists tools
-from eligible active skills.
+`skill_enable(source_or_candidate_id=…)` accepts a `catalog_id` from search,
+an exact candidate ID from this chat's inspection, or a supported direct source
+such as a pack URL from ordinary `web_search`. If a source contains multiple packs,
+inspect first and choose the exact candidate. Remote reads and activation have
+separate person-only approvals. The activation review binds the whole staged
+pack and its invocation settings. No installation or tool authority is granted.
+
+The chat's **Skills for this chat** panel can independently authorize lazy tool
+discovery for a reviewed snapshot. Each `skill_tool_call` still requires its own
+person-only approval. Tool helpers become available on the next eligible Code
+Mode run, not by changing the catalog of the current run. **Save to project**
+reviews the destination separately and copies the same files without a refetch.
+Saving does not change the active pin, its lifetime, or its tool authorization.
 
 Marketplace clients use `POST /v1/skills/marketplace/inspect` and then
 `POST /v1/skills/marketplace/stage`; post only the approved `{stage_id,digest}`

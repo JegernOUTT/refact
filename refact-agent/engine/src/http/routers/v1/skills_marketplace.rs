@@ -167,3 +167,42 @@ pub(crate) async fn handle_v1_skills_marketplace_install(
         .map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?;
     Ok(Json(json!(installed)))
 }
+
+
+use crate::ext::temporary_skills as temporary;
+use axum::extract::Path;
+
+pub(crate) async fn temporary_list(State(app): State<AppState>, Path(chat): Path<String>) -> Result<Json<serde_json::Value>, ScratchError> {
+    let result = temporary::list_for_user(&app, &chat).await.map_err(temporary_error)?;
+    Ok(Json(json!(result)))
+}
+
+pub(crate) async fn temporary_stage(State(app): State<AppState>, Path(chat): Path<String>, Json(req): Json<temporary::EnableRequest>) -> Result<Json<serde_json::Value>, ScratchError> {
+    let review = temporary::stage_for_user(&app, &chat, req).await.map_err(temporary_error)?;
+    Ok(Json(json!(review)))
+}
+
+pub(crate) async fn temporary_enable(State(app): State<AppState>, Path(chat): Path<String>, Json(req): Json<temporary::Approval>) -> Result<Json<serde_json::Value>, ScratchError> {
+    let result = temporary::enable_for_user(&app, &chat, req).await.map_err(temporary_error)?;
+    Ok(Json(json!(result)))
+}
+
+pub(crate) async fn temporary_stage_save(State(app): State<AppState>, Path(chat): Path<String>, Json(req): Json<temporary::Approval>) -> Result<Json<serde_json::Value>, ScratchError> {
+    let review = temporary::stage_save(&app, &chat, req).await.map_err(temporary_error)?;
+    Ok(Json(json!(review)))
+}
+
+pub(crate) async fn temporary_save(State(app): State<AppState>, Path(chat): Path<String>, Json(req): Json<temporary::Approval>) -> Result<Json<serde_json::Value>, ScratchError> {
+    let result = tokio::spawn(async move { temporary::save(&app, &chat, req).await }).await
+        .map_err(|_| temporary_error("Skill save did not complete".into()))?.map_err(temporary_error)?;
+    Ok(Json(json!(result)))
+}
+
+pub(crate) async fn temporary_tools(State(app): State<AppState>, Path(chat): Path<String>, Json(req): Json<temporary::Approval>) -> Result<Json<serde_json::Value>, ScratchError> {
+    let result = temporary::authorize_tools(&app, &chat, req).await.map_err(temporary_error)?;
+    Ok(Json(json!(result)))
+}
+
+fn temporary_error(error: String) -> ScratchError {
+    ScratchError::new(StatusCode::CONFLICT, error)
+}

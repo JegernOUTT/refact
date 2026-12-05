@@ -77,7 +77,7 @@ pub struct SkillRootDiagnostic {
     pub reason: SkillError,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ResolvedSkill {
     pub full: SkillFull,
     pub path: PathBuf,

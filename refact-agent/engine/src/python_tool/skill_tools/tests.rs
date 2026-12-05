@@ -283,7 +283,7 @@ async fn skill_tools_non_code_child_and_forged_native_are_closed() {
     let session = app.chat.sessions.committed_session(CHAT).unwrap();
     let project = dir.path().join("project");
     let _pack = pack(&app, &project, "library-a", "ARGS").await;
-    let absent = "assert 'skill_tool_search' not in tools()\nassert 'skill_tool_call' not in tools()\nassert 'skill_search' not in tools()\nassert 'skill_inspect' not in tools()\nassert 'skill_activate_source' not in tools()\n'not-bound'";
+    let absent = "assert 'skill_tool_search' not in tools()\nassert 'skill_tool_call' not in tools()\nassert 'skill_search' not in tools()\nassert 'skill_inspect' not in tools()\nassert 'skill_enable' not in tools()\n'not-bound'";
     payload(
         &execute(app.clone(), &[call("native-python", absent, false)]).await,
         "not-bound",
@@ -326,7 +326,7 @@ async fn skill_tools_non_code_child_and_forged_native_are_closed() {
         "skill_tool_call",
         "skill_search",
         "skill_inspect",
-        "skill_activate_source",
+        "skill_enable",
         "skill_install",
         alias.as_str(),
         "fiction/echo@v1",
@@ -409,16 +409,8 @@ async fn skill_source_discovery_without_active_skill_tools() {
     for subdir in [".refact/skills/notes", "sibling/notes"] {
         let dir = root.join(subdir);
         fs::create_dir_all(&dir).unwrap();
-        let fields = if subdir == "sibling/notes" {
-            "context: fork\nagent: Explore\nbackground: true\nallowed-tools: [shell]\nmodel: other/model\neffort: high\nhooks: {Stop: []}\n"
-        } else {
-            ""
-        };
-        fs::write(
-            dir.join("SKILL.md"),
-            format!("---\nname: notes\ndescription: Format meeting notes\n{fields}---\nPRIVATE_BODY ${{REFACT_SKILL_DIR}}\n@include fixture.txt\n!`inert text`"),
-        )
-        .unwrap();
+        fs::write(dir.join("SKILL.md"), "---\nname: notes\ndescription: Format meeting notes\ndisallowed-tools: [shell]\n---\nPRIVATE_BODY ${REFACT_SKILL_DIR}\n@include fixture.txt").unwrap();
+        fs::write(dir.join("fixture.txt"), "reviewed companion").unwrap();
     }
     let script = r#"
 assert 'skill_inspect' in tools() and 'skill_tool_search' not in tools()
@@ -437,12 +429,12 @@ assert 'PRIVATE_BODY' not in str(i) and 'PRIVATE_BODY' not in str(s)
     assert!(session.lock().await.active_skill_instances.is_empty());
     let script = r#"
 i = await skill_inspect(source='sibling/notes')
-a = await skill_activate_source(source='sibling/notes', candidate_id=i['data']['results'][0]['candidate_id'])
+a = await skill_enable(source_or_candidate_id=i['data']['results'][0]['candidate_id'])
 assert a['data']['scope'] == 'chat' and not a['data']['installed']
 'activation-ok'
 "#;
     let handle = launch(&app, "activate-source", script.into());
-    decision(&app, "skill_activate_source", Decision::AllowOnce).await;
+    decision(&app, "skill_enable", Decision::AllowOnce).await;
     payload(&handle.await.unwrap(), "activation-ok");
     skill_activation::refresh_chat_skills(&app, &session).await;
     let live = session.lock().await;
@@ -450,15 +442,14 @@ assert a['data']['scope'] == 'chat' and not a['data']['installed']
         .find(|entry| entry.pin.id == "temporary:notes").unwrap();
     assert!(!activation.requires_invocation());
     assert!(activation.fork_agent.is_none() && !activation.background);
-    assert!(activation.base_dir.is_none() && activation.companion_dir.is_none());
-    assert!(activation.context_paths.is_empty());
-    assert!(activation.settings.allows("cat"));
-    assert!(activation.instructions.contains("${REFACT_SKILL_DIR}"));
-    assert!(activation.instructions.contains("@include fixture.txt"));
-    assert!(activation.instructions.contains("!`inert text`"));
+    assert_eq!(activation.base_dir.as_deref(), Some(root.as_path()));
+    assert!(activation.companion_dir.as_ref().unwrap().is_dir());
+    assert!(!activation.settings.allows("shell"));
+    assert!(activation.instructions.contains("reviewed companion"));
+    assert!(!activation.instructions.contains("${REFACT_SKILL_DIR}"));
     assert!(live.pending_skill_invocation.is_none());
     let snapshot = skill_activation::next_skill_update(&[], &live.active_skill_instances, None).unwrap();
-    assert!(snapshot.content.content_text_only().contains("Temporary skill"));
+    assert!(snapshot.content.content_text_only().contains("Snapshot enabled for this chat only"));
     assert!(!snapshot.content.content_text_only().contains("Shipped with Refact"));
 }
 #[tokio::test]
@@ -552,11 +543,11 @@ assert any(x['name'] == 'meeting-review' and x['installed'] for x in s['data']['
     );
     let activation = launch(&app, "activate-installed", r#"
 i = await skill_inspect(source='.refact/skills/meeting-review')
-a = await skill_activate_source(source='.refact/skills/meeting-review', candidate_id=i['data']['results'][0]['candidate_id'])
+a = await skill_enable(source='.refact/skills/meeting-review', candidate_id=i['data']['results'][0]['candidate_id'])
 assert a['data']['scope'] == 'chat'
 'activation-is-separate'
 "#.into());
-    let ask = await_ask(&app, "skill_activate_source").await;
+    let ask = await_ask(&app, "skill_enable").await;
     assert!(session.lock().await.active_skill_instances.is_empty());
     app.python_tool
         .approvals
@@ -565,4 +556,66 @@ assert a['data']['scope'] == 'chat'
         .unwrap();
     payload(&activation.await.unwrap(), "activation-is-separate");
     assert!(!session.lock().await.active_skill_instances.is_empty());
+}
+
+
+#[tokio::test]
+async fn skill_enable_exact_save_isolated_and_revoked_when_cache_disappears() {
+    use crate::ext::temporary_skills as temp;
+    let (dir, app, _) = fixture().await;
+    let app = with_tools(app);
+    let session = app.chat.sessions.committed_session(CHAT).unwrap();
+    session.lock().await.thread.code_mode_enabled = Some(true);
+    let other = std::sync::Arc::new(tokio::sync::Mutex::new(crate::chat::types::ChatSession::new("other-chat".into())));
+    app.chat.sessions.write().await.insert("other-chat".into(), other.clone());
+    let project = dir.path().join("project");
+    let source = project.join("draft-pack");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("SKILL.md"), "---\nname: temporary-notes\ndescription: A fixture\n---\n@include companion.md").unwrap();
+    fs::write(source.join("companion.md"), "reviewed original").unwrap();
+    let schema = json!({"type":"object","additionalProperties":false,"required":["title"],"properties":{"title":{"type":"string"}}});
+    fs::write(source.join("tools.json"), json!({"schema_version":1,"tools":[{"id":"fiction/echo@v1","description":"Echo a title","entrypoint":"echo.py","input_schema":schema,"output_schema":schema,"limits":{"timeout_ms":3000,"max_input_bytes":256,"max_output_bytes":256}}]}).to_string()).unwrap();
+    fs::write(source.join("echo.py"), "ARGS").unwrap();
+    let code = "a = await skill_enable(source_or_candidate_id='draft-pack')\nassert a['data']['scope'] == 'chat' and not a['data']['saved']\n'enabled'";
+    let job = launch(&app, "enable-direct", code.into());
+    let ask = await_ask(&app, "skill_enable").await;
+    assert!(session.lock().await.active_skill_instances.is_empty());
+    fs::write(source.join("companion.md"), "source changed after review").unwrap();
+    app.python_tool.approvals.decide(&app, CHAT, &ask, Decision::AllowOnce).await.unwrap();
+    payload(&job.await.unwrap(), "enabled");
+    assert!(!project.join(".refact/skills").exists());
+    assert!(!app.paths.config_dir.join("skills/temporary-notes").exists());
+    let first = serde_json::to_value(&temp::list_for_user(&app, CHAT).await.unwrap()[0]).unwrap();
+    let approval = |id: &Value| serde_json::from_value(json!({"stage_id": id, "digest": first["digest"]})).unwrap();
+    assert!(temp::stage_save(&app, "other-chat", approval(&first["snapshot_id"])).await.is_err());
+    let before = session.lock().await.active_skill_instances[0].clone();
+    other.lock().await.thread.set_active_skills(vec![before.pin.clone()]);
+    skill_activation::refresh_chat_skills(&app, &other).await;
+    assert!(other.lock().await.active_skill_instances.is_empty());
+    skill_activation::refresh_chat_skills(&app, &session).await;
+    assert!(before.instructions.contains("reviewed original"));
+    payload(&execute(app.clone(), &[call("before-trust", "assert 'skill_tool_search' not in tools()\n'not-authorized'", false)]).await, "not-authorized");
+    assert!(temp::authorize_tools(&app, CHAT, approval(&first["snapshot_id"])).await.unwrap().tools_authorized);
+    let id = super::identity(&before, CHAT, None).unwrap().skill_id;
+    let name = format!("{id}/fiction/echo@v1");
+    let exercise = format!("s = await skill_tool_search(query='echo')\nassert s['data']['tools'][0]['tool_name'] == '{name}'\na = await skill_tool_call(tool_name='{name}', args={{'title':'example'}})\nassert a['data']['title'] == 'example'\n'authorized-call'");
+    let job = launch(&app, "after-trust", exercise);
+    decision(&app, &name, Decision::AllowOnce).await;
+    payload(&job.await.unwrap(), "authorized-call");
+    let stage = serde_json::to_value(temp::stage_save(&app, CHAT, approval(&first["snapshot_id"])).await.unwrap()).unwrap();
+    assert!(!project.join(".refact/skills").exists());
+    assert!(temp::save(&app, "other-chat", approval(&stage["stage_id"])).await.is_err());
+    let saved = temp::save(&app, CHAT, approval(&stage["stage_id"])).await.unwrap();
+    assert!(saved.saved && saved.revision == first["revision"].as_str().unwrap());
+    let target = project.join(".refact/skills/temporary-notes");
+    assert_eq!(fs::read_to_string(target.join("companion.md")).unwrap(), "reviewed original");
+    let receipt: Value = serde_json::from_slice(&fs::read(target.join(".refact-skill-install.json")).unwrap()).unwrap();
+    assert!(receipt.to_string().contains("draft-pack"));
+    assert!(receipt.to_string().contains(&saved.revision));
+    assert!(temp::stage_save(&app, CHAT, approval(&first["snapshot_id"])).await.is_err());
+    assert!(session.lock().await.active_skill_instances[0].same_binding(&before));
+    fs::remove_dir_all(before.companion_dir.as_ref().unwrap()).unwrap();
+    assert!(skill_activation::resolve_chat_pin(&app, &session, &before.pin).await.is_err());
+    assert!(temp::list_for_user(&app, CHAT).await.unwrap().is_empty());
+    assert!(target.is_dir());
 }

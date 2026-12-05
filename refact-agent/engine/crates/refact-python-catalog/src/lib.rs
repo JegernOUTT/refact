@@ -8,7 +8,7 @@ pub const PYTHON_TOOL_NAME: &str = "python";
 pub const SKILL_SEARCH: &str = "skill_search";
 pub const SKILL_INSTALL: &str = "skill_install";
 pub const SKILL_INSPECT: &str = "skill_inspect";
-pub const SKILL_ACTIVATE_SOURCE: &str = "skill_activate_source";
+pub const SKILL_ENABLE: &str = "skill_enable";
 pub const SKILL_TOOL_SEARCH: &str = "skill_tool_search";
 pub const SKILL_TOOL_CALL: &str = "skill_tool_call";
 pub const NATIVE_ONLY_TOOLS: &[&str] = &[
@@ -50,7 +50,7 @@ const HELPERS: &[&str] = &[
     SKILL_SEARCH,
     SKILL_INSPECT,
     SKILL_INSTALL,
-    SKILL_ACTIVATE_SOURCE,
+    SKILL_ENABLE,
     SKILL_TOOL_SEARCH,
     SKILL_TOOL_CALL,
     "llm",
@@ -126,8 +126,8 @@ impl PythonCatalog {
              json!({"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"offset":page,"limit":limit}), json!(["source"])),
             (SKILL_INSTALL, "Install one exact candidate returned by skill_inspect to local (.refact) or global scope. Always requires a separate person approval of the staged pack and destination. Set replace=true only for intentional replacement. Does not activate the skill or grant runtime permissions.",
              json!({"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"candidate_id":{"type":"string"},"scope":{"type":"string","enum":["local","global"]},"replace":{"type":"boolean"}}), json!(["source","candidate_id","scope"])),
-            (SKILL_ACTIVATE_SOURCE, "Temporarily activate a previously inspected candidate in this chat. Pass the same source/ref/path and exact candidate_id. Requires person approval of the exact candidate; does not install it.",
-             json!({"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"candidate_id":{"type":"string"},"arguments":{"type":"string"}}), json!(["source","candidate_id"])),
+            (SKILL_ENABLE, "Enable one exact search or inspection result, or a supported direct source (including a pack URL found via web_search), in this chat only. Requires person approval of the staged revision and capabilities. Does not install or authorize tools.",
+             json!({"source_or_candidate_id":{"type":"string"},"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"candidate_id":{"type":"string"},"arguments":{"type":"string"}}), json!([])),
         ] {
             self.helpers.push(CatalogFunction {
                 py_name: name.into(), tool_name: name.into(), description: description.into(), summary: description.into(),
