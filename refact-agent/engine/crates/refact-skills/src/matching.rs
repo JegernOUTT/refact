@@ -31,7 +31,7 @@ pub fn select_relevant_skills(
 ) -> Vec<String> {
     let mut scored: Vec<(f32, String)> = skills
         .iter()
-        .filter(|s| s.user_invocable)
+        .filter(|s| s.user_invocable && !s.disable_model_invocation)
         .filter_map(|s| {
             let score = skill_relevance_score(&s.description, user_message);
             if score >= threshold {
@@ -56,6 +56,7 @@ mod tests {
             name: name.to_string(),
             description: description.to_string(),
             user_invocable: true,
+            disable_model_invocation: false,
             source: CommandSource::GlobalRefact,
         }
     }
@@ -110,6 +111,7 @@ mod tests {
             name: "security-review".to_string(),
             description: "reviews security vulnerabilities code".to_string(),
             user_invocable: false,
+            disable_model_invocation: false,
             source: CommandSource::GlobalRefact,
         }];
         let selected = select_relevant_skills(&skills, "security review vulnerabilities", 2, 0.1);

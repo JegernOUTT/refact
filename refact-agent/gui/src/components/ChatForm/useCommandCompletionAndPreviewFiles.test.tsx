@@ -475,18 +475,19 @@ function setupTransport() {
 
 test("the existing RTK endpoints abort fetch and keep the ownership nonce out of the HTTP body", async () => {
   const { requests, store } = setupTransport();
-  const props = { ...initialProps, draft: "@file src" };
+  const props = { ...initialProps, draft: "/rev" };
   const { result, rerender, unmount } = mount(false);
   rerender(props);
-  act(() => result.current.requestCompletion(props.draft, 9));
+  act(() => result.current.requestCompletion(props.draft, 4));
   await waitFor(() => expect(requests).toHaveLength(2));
   expect(await requests[0].request.clone().json()).toEqual({
-    query: "@file src",
-    cursor: 9,
+    query: "/rev",
+    cursor: 4,
     top_n: 5,
+    chat_id: "chat-id",
   });
   expect(await requests[1].request.clone().json()).toEqual({
-    messages: [{ role: "user", content: "@file src\n" }],
+    messages: [{ role: "user", content: "/rev\n" }],
     meta: { chat_id: "chat-id", chat_mode: "test-mode" },
     model: "test-model",
   });
@@ -498,6 +499,46 @@ test("the existing RTK endpoints abort fetch and keep the ownership nonce out of
   act(() => {
     store.dispatch(commandsApi.util.resetApiState());
   });
+});
+
+test("completion cache separates identical prefixes by chat and supports legacy callers", async () => {
+  const { requests, store } = setupTransport();
+  const endpoint = commandsApi.endpoints.getCommandCompletion;
+  const args = { query: "/rev", cursor: 4 };
+  const legacy = store.dispatch(endpoint.initiate(args, { subscribe: false }));
+  const first = store.dispatch(
+    endpoint.initiate({ ...args, chat_id: "chat-1" }, { subscribe: false }),
+  );
+  const second = store.dispatch(
+    endpoint.initiate({ ...args, chat_id: "chat-2" }, { subscribe: false }),
+  );
+  try {
+    await waitFor(() => expect(requests).toHaveLength(3));
+    const bodies = await Promise.all(
+      requests.map(async ({ request, reply }) => {
+        const body = (await request.clone().json()) as CompletionArgs;
+        reply.resolve(
+          Response.json(completionResponse(body.chat_id ?? "legacy")),
+        );
+        return body;
+      }),
+    );
+    expect(bodies).toEqual(
+      expect.arrayContaining([
+        { ...args, top_n: 5 },
+        { ...args, top_n: 5, chat_id: "chat-1" },
+        { ...args, top_n: 5, chat_id: "chat-2" },
+      ]),
+    );
+    expect(await legacy.unwrap()).toEqual(completionResponse("legacy"));
+    expect(await first.unwrap()).toEqual(completionResponse("chat-1"));
+    expect(await second.unwrap()).toEqual(completionResponse("chat-2"));
+  } finally {
+    legacy.abort();
+    first.abort();
+    second.abort();
+    store.dispatch(commandsApi.util.resetApiState());
+  }
 });
 
 test("a global command-cache reset during a still-mounted request never reports ready without data", async () => {

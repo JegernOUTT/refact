@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::app_state::AppState;
 use crate::call_validation::{ChatContent, ChatMessage, ContextFile};
-use crate::ext::config_dirs::{get_ext_dirs, ExtDirs};
-use crate::ext::skills::{load_skill_full, load_skill_indices, load_skill_linked_file, SkillFull};
+use crate::ext::config_dirs::{get_skill_roots, read_skills_config, skill_project_dirs};
+use crate::worktrees::scope::ExecutionScope;
+use crate::ext::skills::{load_skill_linked_file, resolve_skills, SkillFull, SkillRoots};
 use crate::ext::skills_matcher::select_relevant_skills;
 
 pub const SKILLS_CONTEXT_MARKER: &str = "skills_context";
@@ -30,16 +31,15 @@ pub struct SkillsConfig {
     pub auto_trigger: SkillsAutoTrigger,
 }
 
-pub async fn load_skills_config(app: AppState) -> SkillsConfig {
-    let project_dirs = crate::files_correction::get_project_dirs(app.gcx.clone()).await;
-    let Some(project_dir) = project_dirs.first() else {
-        return SkillsConfig::default();
-    };
-    let path = project_dir.join(".refact").join("skills.yaml");
-    match tokio::fs::read_to_string(&path).await {
-        Ok(content) => serde_yaml::from_str(&content).unwrap_or_default(),
-        Err(_) => SkillsConfig::default(),
+async fn load_skills_config(app: &AppState, scope: Option<&ExecutionScope>) -> SkillsConfig {
+    for dir in skill_project_dirs(app, scope).await.into_iter().rev() {
+        if let Some(config) = read_skills_config(&dir, ".refact/skills.yaml").await {
+            return config;
+        }
     }
+    read_skills_config(&app.paths.config_dir, "skills.yaml")
+        .await
+        .unwrap_or_default()
 }
 
 const MAX_INCLUDES: usize = 5;
@@ -114,19 +114,26 @@ fn build_skills_prompt_markdown(
     lines.join("\n")
 }
 
-pub async fn build_skills_prompt_text(app: AppState, has_activate_skill: bool) -> String {
-    let config = load_skills_config(app.clone()).await;
+pub async fn build_skills_prompt_text(
+    app: AppState,
+    has_activate_skill: bool,
+    scope: Option<&ExecutionScope>,
+) -> String {
+    let config = load_skills_config(&app, scope).await;
     if matches!(config.auto_trigger, SkillsAutoTrigger::Off) {
         return "## Skills\n\nSkills system is disabled by configuration.".to_string();
     }
-    let ext_dirs = get_ext_dirs(app).await;
-    let indices = load_skill_indices(&ext_dirs).await;
-    let displayable: Vec<_> = indices.iter().filter(|s| s.user_invocable).collect();
+    let roots = get_skill_roots(app, scope).await;
+    let indices = resolve_skills(&roots).await.indices();
+    let displayable: Vec<_> = indices
+        .iter()
+        .filter(|s| s.user_invocable && !s.disable_model_invocation)
+        .collect();
     build_skills_prompt_markdown(&displayable, has_activate_skill)
 }
 
-async fn build_context_messages_from_dirs(
-    ext_dirs: &ExtDirs,
+async fn build_context_messages_from_roots(
+    roots: &SkillRoots,
     user_message: &str,
     explicit_skill: Option<&str>,
     mode: SkillsAutoTrigger,
@@ -135,15 +142,16 @@ async fn build_context_messages_from_dirs(
         return (Vec::new(), SkillsTrackingInfo::default());
     }
 
-    let indices = load_skill_indices(ext_dirs).await;
+    let resolution = resolve_skills(roots).await;
+    let indices = resolution.indices();
     let available_count = indices.len();
 
     let mut context_files: Vec<ContextFile> = Vec::new();
 
-    let skills_to_load: Vec<SkillFull> = if matches!(mode, SkillsAutoTrigger::IndexOnly) {
+    let skills_to_load: Vec<&SkillFull> = if matches!(mode, SkillsAutoTrigger::IndexOnly) {
         vec![]
     } else if let Some(name) = explicit_skill {
-        match load_skill_full(ext_dirs, name).await {
+        match resolution.winners.get(name).map(|s| &s.full) {
             Some(full) if full.index.user_invocable => {
                 vec![full]
             }
@@ -161,8 +169,8 @@ async fn build_context_messages_from_dirs(
         let selected_names = select_relevant_skills(&indices, user_message, 2, 0.5);
         let mut result = Vec::new();
         for name in &selected_names {
-            if let Some(full) = load_skill_full(ext_dirs, name).await {
-                result.push(full);
+            if let Some(skill) = resolution.winners.get(name) {
+                result.push(&skill.full);
             }
         }
         result
@@ -213,10 +221,11 @@ pub async fn build_skills_context_messages_tracked(
     app: AppState,
     user_message: &str,
     explicit_skill: Option<&str>,
+    scope: Option<&ExecutionScope>,
 ) -> (Vec<ChatMessage>, SkillsTrackingInfo) {
-    let config = load_skills_config(app.clone()).await;
-    let ext_dirs = get_ext_dirs(app).await;
-    build_context_messages_from_dirs(&ext_dirs, user_message, explicit_skill, config.auto_trigger)
+    let config = load_skills_config(&app, scope).await;
+    let roots = get_skill_roots(app, scope).await;
+    build_context_messages_from_roots(&roots, user_message, explicit_skill, config.auto_trigger)
         .await
 }
 
@@ -225,6 +234,16 @@ mod tests {
     use super::*;
     use crate::ext::config_dirs::ExtDirs;
     use std::path::PathBuf;
+
+    async fn build_context_messages_from_dirs(
+        ext_dirs: &ExtDirs,
+        user_message: &str,
+        explicit_skill: Option<&str>,
+        mode: SkillsAutoTrigger,
+    ) -> (Vec<ChatMessage>, SkillsTrackingInfo) {
+        build_context_messages_from_roots(&ext_dirs.into(), user_message, explicit_skill, mode)
+            .await
+    }
 
     fn make_ext_dirs(root: &Path) -> ExtDirs {
         ExtDirs {
@@ -273,10 +292,12 @@ mod tests {
         };
         let skill_file = files.iter().find(|f| f.file_name == "skill://my-skill");
         assert!(skill_file.is_some(), "Should include skill body");
-        assert!(skill_file
-            .unwrap()
-            .file_content
-            .contains("Do something with $ARGUMENTS in detail"));
+        assert!(
+            skill_file
+                .unwrap()
+                .file_content
+                .contains("Do something with $ARGUMENTS in detail")
+        );
     }
 
     #[tokio::test]
@@ -455,7 +476,10 @@ mod tests {
 
         let ext_dirs = make_ext_dirs(tmp.path());
         let indices = crate::ext::skills::load_skill_indices(&ext_dirs).await;
-        let displayable: Vec<_> = indices.iter().filter(|s| s.user_invocable).collect();
+        let displayable: Vec<_> = indices
+            .iter()
+            .filter(|s| s.user_invocable && !s.disable_model_invocation)
+            .collect();
         assert!(
             !displayable.is_empty(),
             "Expected at least one displayable skill"
@@ -506,13 +530,17 @@ mod tests {
             skill_body.is_some(),
             "Skill body ContextFile must be present"
         );
-        assert!(skill_body
-            .unwrap()
-            .file_content
-            .contains("Full security review body content"));
-        assert!(tracking
-            .included_names
-            .contains(&"security-review".to_string()));
+        assert!(
+            skill_body
+                .unwrap()
+                .file_content
+                .contains("Full security review body content")
+        );
+        assert!(
+            tracking
+                .included_names
+                .contains(&"security-review".to_string())
+        );
     }
 
     #[test]
@@ -541,6 +569,7 @@ mod tests {
             name: name.to_string(),
             description: description.to_string(),
             user_invocable: true,
+            disable_model_invocation: false,
             source: crate::ext::config_dirs::CommandSource::GlobalRefact,
         }
     }
@@ -647,7 +676,10 @@ mod tests {
         let ext_dirs = make_ext_dirs(tmp.path());
         let indices = crate::ext::skills::load_skill_indices(&ext_dirs).await;
 
-        let displayable: Vec<_> = indices.iter().filter(|s| s.user_invocable).collect();
+        let displayable: Vec<_> = indices
+            .iter()
+            .filter(|s| s.user_invocable && !s.disable_model_invocation)
+            .collect();
         let prompt_names: std::collections::HashSet<&str> =
             displayable.iter().map(|s| s.name.as_str()).collect();
 

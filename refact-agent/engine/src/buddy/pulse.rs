@@ -210,9 +210,10 @@ async fn build_customization_pulse(gcx: AppState) -> CustomizationPulse {
         pulse.commands = reg.toolbox_commands.len() as u32;
     }
 
-    let ext_dirs = crate::ext::config_dirs::get_ext_dirs(gcx.clone()).await;
-    let skills = crate::ext::skills::load_skill_indices(&ext_dirs).await;
+    let roots = crate::ext::config_dirs::get_skill_roots(gcx.clone(), None).await;
+    let skills = crate::ext::skills::resolve_skills(&roots).await.indices();
     pulse.skills = skills.len() as u32;
+    let ext_dirs = crate::ext::config_dirs::get_ext_dirs(gcx.clone()).await;
     let hooks = crate::ext::hooks::load_hooks(&ext_dirs).await;
     pulse.hooks = hooks.len() as u32;
 

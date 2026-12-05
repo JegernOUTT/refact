@@ -27,22 +27,23 @@ async fn consumer_loads_and_matches_a_skill_without_engine_state() {
     assert_eq!(index.len(), 1);
     assert_eq!(
         select_relevant_skills(&index, "Review Rust code", 1, 1.0),
-        vec!["review"]
+        vec!["demo-plugin:review"]
     );
     assert!(matches!(
         &index[0].source,
         CommandSource::InstalledPlugin(name) if name == "demo-plugin"
     ));
-    let full: SkillFull = load_skill_full(&roots, "review").await.unwrap();
+    let full: SkillFull = load_skill_full(&roots, "demo-plugin:review").await.unwrap();
     assert_eq!(
         serde_json::to_value(&full).unwrap(),
         json!({
             "index": {
-                "name": "review",
+                "name": "demo-plugin:review",
                 "description": "Review Rust code",
                 "user_invocable": true,
                 "source": {"InstalledPlugin": "demo-plugin"},
             },
+            "frontmatter": {"name": "review", "description": "Review Rust code", "allowed-tools": ["search"]},
             "argument_hint": "",
             "allowed_tools": ["search"],
             "model": null,

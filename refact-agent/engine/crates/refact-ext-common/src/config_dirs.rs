@@ -10,6 +10,9 @@ pub enum CommandSource {
     ProjectClaude(PathBuf),
     ProjectRefact(PathBuf),
     InstalledPlugin(String),
+    GlobalAgents,
+    ProjectAgents(PathBuf),
+    AdditionalSkills { path: PathBuf, project: Option<PathBuf> },
 }
 
 #[derive(Debug, Clone)]

@@ -1,139 +1,352 @@
-//! Discover and load skills from explicitly supplied extension roots.
+//! Canonical, refresh-on-read resolution shared by discovery, tooling and activation.
 
+use std::collections::{BTreeMap, HashMap};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use tokio::io::AsyncReadExt;
 
-use crate::identity::validate_skill_id;
-use crate::metadata::{parse_skill_full, parse_skill_index, SkillFull, SkillIndex};
-use crate::provenance::CommandSource;
-use crate::source::{source_for_dir, ExtDirs};
+use serde::{Deserialize, Serialize};
 
-const MAX_FILE_SIZE: u64 = 100 * 1024;
-const SKILL_INDEX_READ_BYTES: usize = 4096;
+use crate::file_io::{read_utf8, ReadError};
+use crate::identity::{candidate_id, validate_skill_invocation_id};
+use crate::metadata::{parse_skill, SkillFull, SkillIndex};
+use crate::source::{ExtDirs, SkillRoot, SkillRoots};
+use crate::CommandSource;
 
-async fn skill_md_exists_case_sensitive(skill_dir: &Path) -> bool {
-    let mut read_dir = match tokio::fs::read_dir(skill_dir).await {
-        Ok(rd) => rd,
-        Err(_) => return false,
-    };
-    while let Ok(Some(entry)) = read_dir.next_entry().await {
-        if entry.file_name() == "SKILL.md" {
-            return true;
+pub const MAX_SKILL_BYTES: u64 = 100 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillErrorCode {
+    InvalidId,
+    MissingSkillFile,
+    UnsafePath,
+    NotRegularFile,
+    TooLarge,
+    NotUtf8,
+    Unreadable,
+    Frontmatter,
+    InvalidField,
+    NameMismatch,
+    DuplicateRoot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillError {
+    pub code: SkillErrorCode,
+    pub message: String,
+}
+
+impl SkillError {
+    pub(crate) fn new(code: SkillErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
         }
     }
-    false
 }
 
-async fn load_skill_from_dir(skill_dir: &Path, source: CommandSource) -> Option<SkillFull> {
-    if !skill_md_exists_case_sensitive(skill_dir).await {
-        return None;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SkillCandidateStatus {
+    Active,
+    Invalid {
+        #[serde(flatten)]
+        reason: SkillError,
+    },
+    Shadowed {
+        winner_path: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillCandidate {
+    pub id: String,
+    pub path: PathBuf,
+    pub source: CommandSource,
+    #[serde(flatten)]
+    pub status: SkillCandidateStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillRootDiagnostic {
+    pub path: PathBuf,
+    pub source: CommandSource,
+    pub reason: SkillError,
+}
+
+#[derive(Debug)]
+pub struct ResolvedSkill {
+    pub full: SkillFull,
+    pub path: PathBuf,
+    /// Same bounded content that produced `full`; management must not reread unchecked paths.
+    pub raw_content: String,
+}
+
+#[derive(Debug, Default)]
+pub struct SkillResolution {
+    pub winners: BTreeMap<String, ResolvedSkill>,
+    /// Roots in precedence order, then candidates in lexical order within each root.
+    pub candidates: Vec<SkillCandidate>,
+    pub root_diagnostics: Vec<SkillRootDiagnostic>,
+}
+
+impl SkillResolution {
+    pub fn indices(&self) -> Vec<SkillIndex> {
+        self.winners
+            .values()
+            .map(|skill| skill.full.index.clone())
+            .collect()
     }
-    let skill_md = skill_dir.join("SKILL.md");
-    let metadata = tokio::fs::metadata(&skill_md).await.ok()?;
-    if metadata.len() > MAX_FILE_SIZE {
-        tracing::warn!("Skipping SKILL.md > 100KB: {:?}", skill_md);
-        return None;
-    }
-    let content = match tokio::fs::read_to_string(&skill_md).await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!("Failed to read SKILL.md {:?}: {}", skill_md, e);
-            return None;
+}
+
+/// Resolve all roots afresh. Only a valid candidate may shadow a lower-precedence pack.
+pub async fn resolve_skills(roots: &SkillRoots) -> SkillResolution {
+    resolve(roots, None).await
+}
+
+/// Resolve one invocation ID using the same precedence and checks as the complete index.
+pub async fn resolve_skill(roots: &SkillRoots, id: &str) -> Option<ResolvedSkill> {
+    validate_skill_invocation_id(id).ok()?;
+    resolve(roots, Some(id)).await.winners.remove(id)
+}
+
+async fn resolve(roots: &SkillRoots, requested: Option<&str>) -> SkillResolution {
+    let mut result = SkillResolution::default();
+    let mut unique = Vec::new();
+    let mut seen = HashMap::new();
+    // Retain the last occurrence of a physical root; aliases do not become collisions.
+    for root in roots.0.iter().rev() {
+        match canonical_root(root).await {
+            Ok(Some(path)) => {
+                if let Some(winner) = seen.get(&path) {
+                    result.root_diagnostics.push(root_diagnostic(
+                        root,
+                        SkillError::new(
+                            SkillErrorCode::DuplicateRoot,
+                            format!("Same directory as higher-precedence root {winner:?}"),
+                        ),
+                    ));
+                } else {
+                    seen.insert(path.clone(), root.path.clone());
+                    unique.push((root, path));
+                }
+            }
+            Ok(None) => (),
+            Err(reason) => result.root_diagnostics.push(root_diagnostic(root, reason)),
         }
-    };
-    parse_skill_full(&content, skill_dir, &skill_md, source)
-}
-
-async fn load_skill_index_only(skill_dir: &Path, source: CommandSource) -> Option<SkillIndex> {
-    if !skill_md_exists_case_sensitive(skill_dir).await {
-        return None;
     }
-    let skill_md = skill_dir.join("SKILL.md");
-    let mut file = match tokio::fs::File::open(&skill_md).await {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
-    let mut buf = vec![0u8; SKILL_INDEX_READ_BYTES];
-    let n = match file.read(&mut buf).await {
-        Ok(n) => n,
-        Err(_) => return None,
-    };
-    let header = String::from_utf8_lossy(&buf[..n]);
-    parse_skill_index(&header, skill_dir, &skill_md, source)
-}
-
-async fn scan_skills_dir(skills_dir: &Path) -> Vec<PathBuf> {
-    let mut skill_dirs = Vec::new();
-    let mut entries = match tokio::fs::read_dir(skills_dir).await {
-        Ok(e) => e,
-        Err(_) => return skill_dirs,
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        if path.is_dir() {
-            skill_dirs.push(path);
+    result.root_diagnostics.reverse();
+    for (root, path) in unique.into_iter().rev() {
+        let dirs = match scan(&path, &root.source, requested).await {
+            Ok(dirs) => dirs,
+            Err(reason) => {
+                result.root_diagnostics.push(root_diagnostic(root, reason));
+                continue;
+            }
+        };
+        for (id, dir) in dirs {
+            let (path, status) = match load_candidate(&path, &dir, &root.source).await {
+                Ok(skill) => {
+                    let path = skill.path.clone();
+                    result.winners.insert(skill.full.index.name.clone(), skill);
+                    (path, SkillCandidateStatus::Active)
+                }
+                Err(reason) => (
+                    dir.join("SKILL.md"),
+                    SkillCandidateStatus::Invalid {
+                        reason,
+                    },
+                ),
+            };
+            result.candidates.push(SkillCandidate {
+                id,
+                path,
+                status,
+                source: root.source.clone(),
+            });
         }
     }
-    skill_dirs.sort();
-    skill_dirs
-}
-
-pub async fn load_skill_indices(ext_dirs: &ExtDirs) -> Vec<SkillIndex> {
-    let mut seen: std::collections::HashMap<String, SkillIndex> = std::collections::HashMap::new();
-    for dir in ext_dirs.all_dirs_in_order() {
-        let skills_dir = dir.join("skills");
-        let source = source_for_dir(dir, &ext_dirs.global_dirs, &ext_dirs.installed_dirs);
-        let skill_dirs = scan_skills_dir(&skills_dir).await;
-        for skill_dir in skill_dirs {
-            if let Some(index) = load_skill_index_only(&skill_dir, source.clone()).await {
-                seen.insert(index.name.clone(), index);
+    for candidate in &mut result.candidates {
+        if matches!(candidate.status, SkillCandidateStatus::Active) {
+            if let Some(winner) = result.winners.get(&candidate.id) {
+                if winner.path != candidate.path {
+                    candidate.status = SkillCandidateStatus::Shadowed {
+                        winner_path: winner.path.clone(),
+                    };
+                }
             }
         }
     }
-    let mut result: Vec<SkillIndex> = seen.into_values().collect();
-    result.sort_by(|a, b| a.name.cmp(&b.name));
     result
 }
 
-pub async fn load_skill_full(ext_dirs: &ExtDirs, name: &str) -> Option<SkillFull> {
-    if let Err(e) = validate_skill_id(name) {
-        tracing::warn!("Invalid skill name '{}': {}", name, e);
-        return None;
+fn root_diagnostic(root: &SkillRoot, reason: SkillError) -> SkillRootDiagnostic {
+    SkillRootDiagnostic {
+        path: root.path.clone(),
+        source: root.source.clone(),
+        reason,
     }
-    let mut found: Option<SkillFull> = None;
-    for dir in ext_dirs.all_dirs_in_order() {
-        let skills_dir = dir.join("skills");
-        let source = source_for_dir(dir, &ext_dirs.global_dirs, &ext_dirs.installed_dirs);
-        let candidate = skills_dir.join(name);
-        let candidate_canon = match tokio::fs::canonicalize(&candidate).await {
-            Ok(p) => dunce::simplified(&p).to_path_buf(),
-            Err(_) => continue,
-        };
-        let skills_dir_canon = match tokio::fs::canonicalize(&skills_dir).await {
-            Ok(p) => dunce::simplified(&p).to_path_buf(),
-            Err(_) => continue,
-        };
-        if !candidate_canon.starts_with(&skills_dir_canon) {
-            tracing::warn!("Skill path escapes skills directory: {:?}", candidate_canon);
+}
+
+async fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    tokio::fs::canonicalize(path)
+        .await
+        .map(|p| dunce::simplified(&p).to_path_buf())
+}
+
+async fn canonical_root(root: &SkillRoot) -> Result<Option<PathBuf>, SkillError> {
+    let path = match canonical(&root.path).await {
+        Ok(path) => path,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(unreadable("skill root", err)),
+    };
+    let boundary = canonical(&root.boundary)
+        .await
+        .map_err(|err| unreadable("skill root boundary", err))?;
+    if !path.starts_with(boundary) {
+        return Err(SkillError::new(
+            SkillErrorCode::UnsafePath,
+            "Skill root resolves outside its configured boundary",
+        ));
+    }
+    Ok(Some(path))
+}
+
+async fn scan(
+    root: &Path,
+    source: &CommandSource,
+    requested: Option<&str>,
+) -> Result<Vec<(String, PathBuf)>, SkillError> {
+    let mut dirs = Vec::new();
+    let mut entries = tokio::fs::read_dir(root)
+        .await
+        .map_err(|err| unreadable("skill root", err))?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|err| unreadable("skill root entry", err))?
+    {
+        let dir_name = entry.file_name();
+        if dir_name.to_string_lossy().starts_with('.') {
             continue;
         }
-        #[cfg(unix)]
-        {
-            match tokio::fs::symlink_metadata(&candidate).await {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    tracing::warn!("Rejecting symlink skill directory: {:?}", candidate);
-                    continue;
-                }
-                _ => {}
-            }
+        let id = candidate_id(source, &dir_name.to_string_lossy());
+        if requested.is_some_and(|name| id != name) {
+            continue;
         }
-        if let Some(full) = load_skill_from_dir(&candidate_canon, source).await {
-            if full.index.name == name {
-                found = Some(full);
+        // Report symlink candidates as invalid without following them.
+        if let Ok(kind) = entry.file_type().await {
+            if kind.is_dir() || kind.is_symlink() {
+                dirs.push((id, entry.path()));
             }
         }
     }
-    found
+    dirs.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(dirs)
+}
+
+async fn load_candidate(
+    root: &Path,
+    dir: &Path,
+    source: &CommandSource,
+) -> Result<ResolvedSkill, SkillError> {
+    let dir_name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            SkillError::new(
+                SkillErrorCode::InvalidId,
+                "Skill directory name must be valid UTF-8",
+            )
+        })?;
+    let dir_meta = tokio::fs::symlink_metadata(dir)
+        .await
+        .map_err(|err| unreadable("skill directory", err))?;
+    if !dir_meta.is_dir()
+        || canonical(dir)
+            .await
+            .map_err(|err| unreadable("skill directory", err))?
+            != dir
+    {
+        return Err(SkillError::new(
+            SkillErrorCode::UnsafePath,
+            "Use a real directory, not a symlink or redirect, for the skill pack",
+        ));
+    }
+    let mut entries = tokio::fs::read_dir(dir)
+        .await
+        .map_err(|err| unreadable("skill directory", err))?;
+    let path = loop {
+        let entry = entries
+            .next_entry()
+            .await
+            .map_err(|err| unreadable("skill directory entry", err))?
+            .ok_or_else(|| {
+                SkillError::new(
+                    SkillErrorCode::MissingSkillFile,
+                    "Add a case-sensitive `SKILL.md` file to the pack",
+                )
+            })?;
+        if entry.file_name() != "SKILL.md" {
+            continue;
+        }
+        let kind = entry
+            .file_type()
+            .await
+            .map_err(|err| unreadable("SKILL.md", err))?;
+        if kind.is_symlink() {
+            return Err(SkillError::new(
+                SkillErrorCode::UnsafePath,
+                "SKILL.md must not be a symlink",
+            ));
+        }
+        if !kind.is_file() {
+            return Err(SkillError::new(
+                SkillErrorCode::NotRegularFile,
+                "SKILL.md must be a regular file",
+            ));
+        }
+        break entry.path();
+    };
+    let raw_content = read_utf8(root, &Path::new(dir_name).join("SKILL.md"), MAX_SKILL_BYTES)
+        .await
+        .map_err(|err| match err {
+            ReadError::Io(err) => unreadable("SKILL.md", err),
+            ReadError::NotRegular => SkillError::new(
+                SkillErrorCode::NotRegularFile,
+                "SKILL.md must be a regular file",
+            ),
+            ReadError::TooLarge => SkillError::new(
+                SkillErrorCode::TooLarge,
+                "Shorten SKILL.md to at most 100 KiB; move details into companion files",
+            ),
+            ReadError::NotUtf8 => {
+                SkillError::new(SkillErrorCode::NotUtf8, "Save SKILL.md as UTF-8")
+            }
+        })?;
+    let full = parse_skill(&raw_content, dir_name, dir, source)?;
+    Ok(ResolvedSkill {
+        full,
+        path,
+        raw_content,
+    })
+}
+
+fn unreadable(subject: &str, err: std::io::Error) -> SkillError {
+    SkillError::new(
+        SkillErrorCode::Unreadable,
+        format!("Could not read {subject}: {err}"),
+    )
+}
+
+pub async fn load_skill_indices(ext_dirs: &ExtDirs) -> Vec<SkillIndex> {
+    resolve_skills(&ext_dirs.into()).await.indices()
+}
+
+pub async fn load_skill_full(ext_dirs: &ExtDirs, name: &str) -> Option<SkillFull> {
+    resolve_skill(&ext_dirs.into(), name)
+        .await
+        .map(|skill| skill.full)
 }
 
 #[cfg(test)]
@@ -154,9 +367,9 @@ mod tests {
         .unwrap();
 
         let source = CommandSource::GlobalRefact;
-        let result = load_skill_from_dir(&skill_dir, source).await;
-        assert!(result.is_some());
-        let full = result.unwrap();
+        let result = load_candidate(skill_dir.parent().unwrap(), &skill_dir, &source).await;
+        assert!(result.is_ok());
+        let full = result.unwrap().full;
         assert_eq!(full.index.name, "my_skill");
         assert_eq!(full.index.description, "A useful skill");
         assert!(full.index.user_invocable);
@@ -180,9 +393,14 @@ mod tests {
         .await
         .unwrap();
 
-        let full = load_skill_from_dir(&skill_dir, CommandSource::GlobalRefact)
-            .await
-            .unwrap();
+        let full = load_candidate(
+            skill_dir.parent().unwrap(),
+            &skill_dir,
+            &CommandSource::GlobalRefact,
+        )
+        .await
+        .unwrap()
+        .full;
         assert!(full.index.user_invocable);
         assert!(full.model.is_none());
         assert!(full.context.is_none());
@@ -242,7 +460,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_skill_index_only_no_body() {
+    async fn test_skill_body_under_limit() {
         let tmp = tempfile::tempdir().unwrap();
         let skill_dir = tmp.path().join("skills").join("large_skill");
         tokio::fs::create_dir_all(&skill_dir).await.unwrap();
@@ -256,9 +474,13 @@ mod tests {
             .await
             .unwrap();
 
-        let index = load_skill_index_only(&skill_dir, CommandSource::GlobalRefact).await;
-        assert!(index.is_some());
-        let index = index.unwrap();
+        let index = load_candidate(
+            skill_dir.parent().unwrap(),
+            &skill_dir,
+            &CommandSource::GlobalRefact,
+        )
+        .await;
+        let index = index.unwrap().full.index;
         assert_eq!(index.name, "large_skill");
         assert_eq!(index.description, "Large body skill");
         assert!(index.user_invocable);
@@ -277,8 +499,8 @@ mod tests {
         .unwrap();
 
         let source = CommandSource::GlobalRefact;
-        let result = load_skill_from_dir(&skill_dir, source).await;
-        assert!(result.is_none(), "name/dir mismatch should be rejected");
+        let result = load_candidate(skill_dir.parent().unwrap(), &skill_dir, &source).await;
+        assert!(result.is_err(), "name/dir mismatch should be rejected");
 
         let ext_dirs = ExtDirs {
             global_dirs: vec![tmp.path().to_path_buf()],

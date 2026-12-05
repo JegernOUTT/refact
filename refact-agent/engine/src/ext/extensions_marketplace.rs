@@ -1388,13 +1388,17 @@ pub async fn installed_scopes_by_kind(
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     match kind {
         MarketplaceKind::Skill => {
-            for item in crate::ext::skills::load_skill_indices(&ext_dirs).await {
+            let roots = crate::ext::config_dirs::get_skill_roots(app.clone(), None).await;
+            for item in crate::ext::skills::resolve_skills(&roots).await.indices() {
                 let scope = match item.source {
                     crate::ext::config_dirs::CommandSource::GlobalClaude
-                    | crate::ext::config_dirs::CommandSource::GlobalRefact => "global",
+                    | crate::ext::config_dirs::CommandSource::GlobalRefact
+                    | crate::ext::config_dirs::CommandSource::GlobalAgents => "global",
                     crate::ext::config_dirs::CommandSource::ProjectClaude(_)
-                    | crate::ext::config_dirs::CommandSource::ProjectRefact(_) => "local",
+                    | crate::ext::config_dirs::CommandSource::ProjectRefact(_)
+                    | crate::ext::config_dirs::CommandSource::ProjectAgents(_) => "local",
                     crate::ext::config_dirs::CommandSource::InstalledPlugin(_) => "plugin",
+                    crate::ext::config_dirs::CommandSource::AdditionalSkills { project, .. } => if project.is_some() { "local" } else { "global" },
                 };
                 map.entry(item.name).or_default().push(scope.to_string());
             }
@@ -1403,10 +1407,13 @@ pub async fn installed_scopes_by_kind(
             for item in crate::ext::slash_commands::load_slash_commands(&ext_dirs).await {
                 let scope = match item.source {
                     crate::ext::config_dirs::CommandSource::GlobalClaude
-                    | crate::ext::config_dirs::CommandSource::GlobalRefact => "global",
+                    | crate::ext::config_dirs::CommandSource::GlobalRefact
+                    | crate::ext::config_dirs::CommandSource::GlobalAgents => "global",
                     crate::ext::config_dirs::CommandSource::ProjectClaude(_)
-                    | crate::ext::config_dirs::CommandSource::ProjectRefact(_) => "local",
+                    | crate::ext::config_dirs::CommandSource::ProjectRefact(_)
+                    | crate::ext::config_dirs::CommandSource::ProjectAgents(_) => "local",
                     crate::ext::config_dirs::CommandSource::InstalledPlugin(_) => "plugin",
+                    crate::ext::config_dirs::CommandSource::AdditionalSkills { project, .. } => if project.is_some() { "local" } else { "global" },
                 };
                 map.entry(item.name).or_default().push(scope.to_string());
             }
