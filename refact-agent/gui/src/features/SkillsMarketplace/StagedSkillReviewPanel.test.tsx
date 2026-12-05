@@ -26,11 +26,47 @@ const snapshot: StagedSkillReviewSnapshot = {
     kind: "update",
     destructive: true,
     removedFiles: ["scripts/old.sh", "obsolete.yaml"],
+    changedFiles: ["scripts/check.sh"],
+    addedFiles: ["scripts/new.sh"],
   },
   audit: { label: "Reviewed", issuer: "Example Audit Group" },
 };
 
 describe("StagedSkillReviewPanel", () => {
+  it("shows changed files and declared entrypoints without suggesting a grant", () => {
+    render(
+      <StagedSkillReviewPanel
+        snapshot={{
+          ...snapshot,
+          inventory: {
+            ...snapshot.inventory,
+            tools: [
+              {
+                id: "fixture/check@v1",
+                entrypoint: "missing.py",
+                entrypoint_present: false,
+              },
+            ],
+          },
+          inlineHooks: ["PreToolUse"],
+        }}
+      />,
+    );
+    const changes = screen.getByRole("list", {
+      name: "Files that will change",
+    });
+    expect(within(changes).getByText("scripts/check.sh")).toBeTruthy();
+    const additions = screen.getByRole("list", {
+      name: "Files that will be added",
+    });
+    expect(within(additions).getByText("scripts/new.sh")).toBeTruthy();
+    const tools = screen.getByRole("list", {
+      name: "Declared tool entrypoints",
+    });
+    expect(within(tools).getByText("fixture/check@v1")).toBeTruthy();
+    expect(within(tools).getByText(/Missing from snapshot/)).toBeTruthy();
+    expect(screen.getByText("PreToolUse")).toBeTruthy();
+  });
   it("identifies the snapshot and separately labels prerequisite states and file types", () => {
     render(<StagedSkillReviewPanel snapshot={snapshot} />);
 
@@ -150,7 +186,9 @@ describe("StagedSkillReviewPanel", () => {
 
   it("exposes a native disclosure and replaces stale content when the digest changes", () => {
     const { rerender } = render(<StagedSkillReviewPanel snapshot={snapshot} />);
-    const summary = screen.getByText("scripts/check.sh").closest("summary");
+    const summary = within(screen.getByRole("list", { name: "Scripts" }))
+      .getByText("scripts/check.sh")
+      .closest("summary");
     if (!summary) throw new Error("Expected a native preview disclosure");
     expect(summary.parentElement?.hasAttribute("open")).toBe(false);
     fireEvent.click(summary);

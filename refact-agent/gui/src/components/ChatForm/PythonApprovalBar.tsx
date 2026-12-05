@@ -360,7 +360,16 @@ function PythonApprovalPrompt({
               )}
             </h2>
             {from && <p className={styles.hint}>In run: “{from.text}”</p>}
-            {command && <ScrollText text={command} label="Command" />}
+            {command && (
+              <ScrollText
+                text={command}
+                label={
+                  request.tool_name === "skill_activate_source"
+                    ? "Staged skill review"
+                    : "Command"
+                }
+              />
+            )}
             {args ? (
               <ArgRows entries={entries} root={roots} lines={PREVIEW_LINES} />
             ) : (
@@ -398,7 +407,9 @@ function PythonApprovalPrompt({
             aria-describedby={describedBy}
             onClick={() => void decide("allow_once")}
           >
-            Allow once
+            {request.tool_name === "skill_activate_source"
+              ? "Enable for this chat"
+              : "Allow once"}
           </Button>
           {permits && (
             <Button
