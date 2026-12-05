@@ -27,6 +27,21 @@ pub(super) async fn fixture() -> (
     fixture
 }
 
+/// Give configuration tests the same committed Agent policy a project chat uses.
+pub(super) async fn commit_agent_policy(app: &AppState, root: &std::path::Path) {
+    use crate::yaml_configs::customization_registry::tests::commit_project_registry;
+    use crate::yaml_configs::mode_scope::{chat_mode_scope, ModeScope};
+
+    let root = root.canonicalize().unwrap();
+    commit_project_registry(&app.gcx, &root).await;
+    let scope = ModeScope::Project(root);
+    let thread = session(app).await.lock().await.thread.clone();
+    assert_eq!(chat_mode_scope(&app.gcx, &thread), Some(scope));
+    assert!(crate::tools::tool_python::mode_confirm_rules(app, &thread, "agent", Some("model"))
+        .await
+        .is_some());
+}
+
 /// Latches the origin `command` (with request id `request_id`) gives the test chat's turn, the
 /// way the queue does when it takes the command.
 pub(super) async fn latch(app: &AppState, request_id: &str, command: Value) {

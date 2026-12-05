@@ -580,6 +580,28 @@ async fn automatic_compression_does_not_send_files_to_a_denied_analyzer() {
     }
 }
 
+// Reconstruction resolves the analyzer from committed policy in the chat's own scope.
+// A bare test context has a cold registry and fails before analyzer selection or dispatch.
+async fn compression_fixture() -> (
+    tempfile::TempDir,
+    Arc<crate::global_context::GlobalContext>,
+    crate::yaml_configs::mode_scope::ModeScope,
+) {
+    use crate::yaml_configs::customization_registry::tests::commit_project_registry;
+    use crate::yaml_configs::mode_scope::{committed_subagent_config, ModeScope};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+    commit_project_registry(&gcx, &root).await;
+    let scope = ModeScope::Project(root);
+    assert!(committed_subagent_config(&gcx, &scope, "mode_transition", None)
+        .await
+        .is_some());
+    (dir, gcx, scope)
+}
+
 #[tokio::test]
 #[serial_test::serial(coordination_metrics, runtime_settings)]
 async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
@@ -604,7 +626,7 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
         ("only local estimate crosses cap", Some(2_000), 1_000, true, false, false),
         ("no usage on latest reply", Some(2_000), 31_000, false, false, false),
     ] {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let (_dir, gcx, scope) = compression_fixture().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let model = "test-primary/provider-usage";
@@ -636,6 +658,7 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
         let mut s = ChatSession::new(format!("provider-usage-{label}"));
         s.thread.model = model.into();
         s.thread.mode = "ask".into();
+        s.thread.admission_scope = Some(scope.to_admission());
         s.thread.auto_compact_enabled = Some(true);
         s.thread.auto_compression_cap = cap;
         s.thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
@@ -720,7 +743,7 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
     use crate::llm::WireFormat;
     use refact_core::active_context::parse_reconstruction_report;
 
-    let gcx = crate::global_context::tests::make_test_gcx().await;
+    let (_dir, gcx, scope) = compression_fixture().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let primary = "test-primary/compaction";
@@ -780,6 +803,7 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
     let mut s = ChatSession::new("auto-compaction-analyzer-fallback".into());
     s.thread.model = primary.into();
     s.thread.mode = "ask".into();
+    s.thread.admission_scope = Some(scope.to_admission());
     s.thread.auto_compact_enabled = Some(true);
     s.thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
         schema_version: 1,
@@ -887,10 +911,20 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
     let session = session.lock().await;
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::SeqCst),
-        expected_calls
+        expected_calls,
+        "{applied:?}: {:?}",
+        session.runtime.error
     );
     if denied || delivery_lost {
         assert_eq!(applied, CompactionOutcome::LlmUnavailable);
+        if denied {
+            let error = session.runtime.error.as_deref().unwrap();
+            assert!(
+                error.contains("Filename privacy rules do not allow test-fallback")
+                    && error.contains("analyzer-private.txt"),
+                "expected the fallback analyzer's filename privacy refusal, got: {error}"
+            );
+        }
         if delivery_lost {
             assert_eq!(session.runtime.error.as_deref(), Some(concat!(
                 "Context rebuild failed: ", "Provider delivery is unknown; generation interrupted",

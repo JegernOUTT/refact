@@ -304,14 +304,17 @@ async fn fresh_chat_remains_available_after_unrelated_python_save() {
 #[tokio::test]
 async fn modes_project_info_and_skills_trigger() {
     let (dir, app, _) = fixture().await;
-    let (request, _) = approve(
+    commit_agent_policy(&app, &project(&dir)).await;
+    let git_info = "[b['enabled'] for b in (await engine('modes.project_info'))['data']['blocks'] if b['section'] == 'git_info']";
+    assert_eq!(result(&run(&app, git_info).await), json!([true]));
+    let (request, changed) = approve(
         &app,
         "await engine('modes.set_project_info', sections={'git_info': {'enabled': False}})",
     )
     .await;
     assert_eq!(request.engine.unwrap().items[0].label, "git_info");
-    let out = result(&run(&app, "[b['enabled'] for b in (await engine('modes.project_info'))['data']['blocks'] if b['section'] == 'git_info']").await);
-    assert!(out.as_array().unwrap().iter().all(|v| v == false), "{out}");
+    assert_ne!(changed.tool_failed, Some(true), "{:?}", changed.extra);
+    assert_eq!(result(&run(&app, git_info).await), json!([]));
     let (request, _) = approve(
         &app,
         "await engine('modes.set_skills_trigger', auto_trigger='inject_full')",
@@ -325,6 +328,8 @@ async fn modes_project_info_and_skills_trigger() {
         .any(|i| i.label == "prompt size"));
     let saved = std::fs::read_to_string(project(&dir).join(".refact/skills.yaml")).unwrap();
     assert!(saved.contains("inject_full"), "{saved}");
+    let readback = run(&app, "(await engine('modes.skills'))['data']['auto_trigger']").await;
+    assert_eq!(result(&readback), "inject_full");
     let same = result(
         &run(
             &app,
