@@ -5768,6 +5768,7 @@ dependencies = [
  "refact-scope-utils",
  "refact-scratchpads",
  "refact-self-update",
+ "refact-skills",
  "refact-stats",
  "refact-tasks",
  "refact-tool-api",
@@ -6031,6 +6032,8 @@ name = "refact-skills"
 version = "0.1.0"
 dependencies = [
  "dunce",
+ "futures",
+ "httpdate",
  "refact-ext-common",
  "serde",
  "serde_json",
@@ -6038,6 +6041,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

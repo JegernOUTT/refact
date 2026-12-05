@@ -1,8 +1,55 @@
 # Public marketplace catalog contract
 
-This is a docs-only acceptance contract for SK-20, independent of the new resolver (SK-1). [inventory.json](inventory.json) is a deterministic inventory, not a runtime config, default-enable list, or assertion that the adapters already ship. Evidence reviewed 2026-12-05. [fixtures.json](fixtures.json) contains synthetic wire responses and normalized expectations; it is not a live service snapshot.
+[inventory.json](inventory.json) records upstream capabilities and evidence; the runtime defaults below are separate. Evidence reviewed 2026-12-05. [fixtures.json](fixtures.json) contains synthetic wire responses and normalized expectations, not live service data. Discovery is independent of package resolution and installation.
 
-## Provider inventory
+## Runtime coverage
+
+| Provider | Default runtime state | Discovery and locator support |
+| --- | --- | --- |
+| [Skills.sh](https://skills.sh/docs/api) | **Setup required** without `REFACT_SKILLS_SH_OIDC_TOKEN` | Browse/search using a current, authorized Vercel project OIDC bearer token. Discovery only. No undocumented endpoint fallback. |
+| [ClawHub](https://clawhub.ai) | **Enabled** | Anonymous browse/search. An exact hosted locator is emitted only when an owner, slug, and concrete version are present. Live search can return `version: null`; the matching result then has no locator. |
+| [SkillsMP](https://skillsmp.com) | **Enabled for keyword search**; browse **unsupported** | Anonymous keyword REST only. GitHub skill-directory candidates where available. The optional paid key and hybrid endpoint are not used by this adapter. |
+| [Smithery](https://api.smithery.ai) | **Setup required** without `REFACT_SMITHERY_API_KEY` | Browse/search the documented bearer-authenticated skills API. Discovery only; not the MCP registry. |
+| [AgentSkills.codes](https://agentskills.codes) | **Enabled** | Anonymous browse/search; discovery only. |
+| [SkillMD](https://api.skillmd.com) | **Enabled** | Anonymous browse/search on the `/v1` API; discovery only. |
+| [OpenAI Plugins](https://github.com/openai/plugins) | **Enabled** | Offline metadata snapshot of 533 manifest-declared skill paths, pinned to `981b02c0c44058b595f3b4180002c3ae3c806d40`. Browse and filter locally; no GitHub request on search. Candidates pin the full commit and skill directory. |
+| Other directories | **Unsupported** unless added explicitly | Create a local custom manifest with GitHub skill-directory locators, or use the separate existing GitHub source workflow for a repository. No arbitrary feed requests, HTML scraping, or claim to cover every directory. |
+
+## Use and configuration
+
+In **Skills Marketplace → Public skill catalogs**, enter keywords and submit, or submit an empty query to browse. This section does not contact public providers until submission; submitted keywords are sent to enabled online providers, so do not enter secrets. Public results are not installable from this view. The existing bundled Skills, Commands, and Subagents marketplace sources and install routes are unchanged.
+
+Machine clients can call `GET /v1/skills/marketplace/catalogs?q=notes&provider=clawhub` (both parameters optional). The response contains `operation`, `providers` (state, reason, URL, package capability, item count and diagnostics), and `groups` (a `primary` hit and full `alternatives`). Hits retain `source_id`, provider identity, display metadata, and an optional untrusted `resolution`. An empty input browses; an unknown provider or invalid query returns 400. Failures and setup requirements are reported per provider, so a successful empty result is distinguishable from unavailability. The in-process engine wrapper is `ext::skill_catalogs::discover_skill_catalogs`; `refact_skills::catalog_service::CatalogClient` also accepts a custom transport for offline use. SK-9 should inspect candidates through its resolver and policy, never the legacy bundled installation route.
+
+To change defaults, create `skill_catalogs.json` in the **user** Refact config directory (not the current project). The engine re-reads it on discovery. Unknown fields, invalid origins, duplicate custom IDs, or unsupported schema versions reject the file without reflecting its contents; fix it or remove it to restore defaults. Set documented credentials in the engine's environment, not in this file or in a query. An absent, malformed, rejected, or expired credential is reported as setup required; restart/refresh engine provisioning as needed for rotating Vercel OIDC. Authenticated results are not cached, and bearer headers are not forwarded by redirects. The HTTP client uses HTTPS to fixed documented origins, no proxies or redirects.
+
+```json
+{
+  "version": 1,
+  "enabled": {"clawhub": false, "skillsmp": false},
+  "custom": [
+    {
+      "id": "team",
+      "label": "Team-curated catalog",
+      "enabled": true,
+      "items": [
+        {
+          "id": "format-notes",
+          "name": "Format Notes",
+          "description": "Format meeting notes",
+          "github_skill_url": "https://github.com/example-org/example-repo/tree/main/skills/format-notes"
+        }
+      ]
+    }
+  ]
+}
+```
+
+Custom providers have IDs like `custom:team` and are searched locally. Pin a full Git commit in the locator where available; choose the directory containing `SKILL.md`, not a repo root or a `blob` URL for an individual file. Discovery never resolves branches or fetches packages. Identical syntactically valid locator shapes (including a pinned Git-tree locator and equivalent GitHub tree URL) group together without dropping alternative provenance. Similar names, differing ref/version/path, or metadata without origin are **not** proof of equivalence.
+
+Each online operation makes at most three requests per provider (24 requested rows per page, at most 72 results per provider); oversized bodies, excessive rows and cyclic cursors are rejected or reported. Only one request sequence per provider is in flight at a time. Anonymous successful responses are cached for five minutes in a bounded process-local cache. Per-process request budgets are 12/minute per HTTP provider, except the documented SkillsMP quota of 10/minute and 50/day. On `429`, honor `Retry-After` (seconds or HTTP date) without automatically retrying; otherwise use a 60-second cooldown. All results are untrusted metadata until later independent resolution, validation and approval.
+
+## Upstream provider contracts
 
 | Provider | Discovery status and documented surface | First-pass resolver handoff |
 | --- | --- | --- |
@@ -18,7 +65,7 @@ This is a docs-only acceptance contract for SK-20, independent of the new resolv
 
 ### Comparison to bundled Refact sources
 
-The [engine config](../../refact-agent/engine/src/yaml_configs/extensions_marketplace_sources.json) (v1, `updated_at: 2026-04-26`) contains 24 built-ins: three disabled `builtin_embedded` starter sources and 21 enabled `builtin_github` repositories (20 `scan`, one `manifest`: `wshobson-agents`). It has no remote search provider; even entries named “Marketplace” are handled as GitHub repos. Bundled sources span skill, command, and subagent; these catalog fixtures expose only skills. OpenAI Plugins is the closest match to a Git-backed manifest source, but its Codex manifest layout is distinct and must not be passed to an existing Claude manifest parser as if interchangeable. Keep the existing source IDs, enablement, parser modes, and behavior unchanged. The `bundled_baseline` groups record all current IDs for this comparison.
+The [engine config](../../refact-agent/engine/src/yaml_configs/extensions_marketplace_sources.json) (v1, `updated_at: 2026-04-26`) contains 24 built-ins: three disabled `builtin_embedded` starter sources and 21 enabled `builtin_github` repositories (20 `scan`, one `manifest`: `wshobson-agents`). The bundled-source configuration contains no remote search providers; even entries named “Marketplace” are handled as GitHub repos. Public catalogs are configured separately. Bundled sources span skill, command, and subagent; the public catalogs expose only skills. OpenAI Plugins is the closest match to a Git-backed manifest source, but its Codex manifest layout is distinct and must not be passed to an existing Claude manifest parser as if interchangeable. Keep the existing source IDs, enablement, parser modes, and behavior unchanged. The `bundled_baseline` groups record all current IDs for this comparison.
 
 ## Adapter expectations
 
@@ -29,6 +76,17 @@ The [engine config](../../refact-agent/engine/src/yaml_configs/extensions_market
 
 ## Offline fixtures
 
-Every case names a provider/operation. `response` models parsed HTTP `status`, `headers`, and `body` (a JSON object, plain-text error, or base64 archive with `body_encoding: "base64"`); `tree` models a synthetic Git snapshot (JSON file values are already parsed). `expected` is either the normalized discovery page or a resolve-stage expectation (such as exact version file metadata or an unsupported download response). Paths, counts, IDs, SHAs, and all `SKILL.md` content are fabricated for tests. Do not dereference fixture URLs or commit IDs. The checker reads the sample ZIP in memory and checks its file digest against the version fixture. It does not verify a production archive parser, contact a live service, or test the end-to-end resolver; those compatibility tests belong to SK-20.
+Every case names a provider/operation. `response` models parsed HTTP `status`, `headers`, and `body` (a JSON object, plain-text error, or base64 archive with `body_encoding: "base64"`); `tree` models a synthetic Git snapshot (JSON file values are already parsed). `expected` is either the normalized discovery page or a resolve-stage expectation (such as exact version file metadata or an unsupported download response). Paths, counts, IDs, SHAs, and all `SKILL.md` content are fabricated for tests. Do not dereference fixture URLs or commit IDs. The checker reads the sample ZIP in memory and compares its file digest to the version fixture. Neither it nor the Rust catalog tests contact a live service or verify installation. The Rust service tests use a mock transport to check request shape, auth state, bounded pagination, backoff, anonymity, failure reporting and provenance grouping.
 
-From the repository root, run `python3 docs/marketplace-catalog/verify_fixtures.py`. This uses only the standard library and makes no network calls.
+From the repository root:
+
+```sh
+python3 docs/marketplace-catalog/verify_fixtures.py
+cargo test --manifest-path refact-agent/engine/Cargo.toml --offline --locked -p refact-skills
+```
+
+### Optional live verification lanes
+
+- Anonymous smoke checks, not CI: query one documented discovery endpoint at a time via the new API's `provider` filter. Do not retry when throttled. One-row HTTP 200 responses were observed for ClawHub list/search, SkillsMP keyword search, AgentSkills.codes list, and SkillMD list/search on 2026-12-05.
+- Authenticated smoke checks need a real, authorized Vercel project OIDC token or Smithery key. Missing/rejected setups are covered offline; authenticated live access was not exercised. Never print headers, tokens, or raw authenticated response bodies in diagnostic logs.
+- Maintainer-only snapshot refresh: `python3 docs/marketplace-catalog/refresh_openai.py <full-commit-sha>` reads the pinned Git tree and the default marketplace/local plugin JSON manifests from official GitHub origins. It verifies manifest blob hashes and records only contained regular `SKILL.md` parent paths; it does not read skill bodies or plugin code. Review the resulting snapshot diff before committing it. This refresh is not invoked by the engine or CI.

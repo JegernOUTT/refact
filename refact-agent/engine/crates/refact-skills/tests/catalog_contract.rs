@@ -1,8 +1,4 @@
-// SK-20 wires the module into lib.rs and promotes serde_json from dev-dependencies.
-#[path = "../src/catalog.rs"]
-mod catalog;
-
-use catalog::*;
+use refact_skills::catalog::*;
 use serde_json::{json, Value};
 
 const FIXTURES: &str = include_str!("../../../../../docs/marketplace-catalog/fixtures.json");
@@ -31,12 +27,7 @@ fn verified_discovery_fixtures() {
     let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
     let mut tested = 0;
     for case in fixtures["cases"].as_array().unwrap() {
-        if case["operation"] == "resolve"
-            || matches!(
-                case["provider_id"].as_str(),
-                Some("skillmd" | "openai-plugins")
-            )
-        {
+        if case["operation"] == "resolve" || case["provider_id"] == "openai-plugins" {
             continue;
         }
         let provider = serde_json::from_value(case["provider_id"].clone()).unwrap();
@@ -91,7 +82,7 @@ fn verified_discovery_fixtures() {
         );
         tested += 1;
     }
-    assert_eq!(tested, 10);
+    assert_eq!(tested, 12);
 }
 
 #[test]
@@ -99,9 +90,6 @@ fn discovery_and_package_capabilities_match_inventory() {
     let inventory: Value = serde_json::from_str(INVENTORY).unwrap();
     let mut tested = 0;
     for entry in inventory["providers"].as_array().unwrap() {
-        if matches!(entry["id"].as_str(), Some("skillmd" | "openai-plugins")) {
-            continue;
-        }
         let provider: CatalogProvider = serde_json::from_value(entry["id"].clone()).unwrap();
         for (operation, key) in [
             (CatalogOperation::Browse, "browse"),
@@ -131,7 +119,7 @@ fn discovery_and_package_capabilities_match_inventory() {
         );
         tested += 1;
     }
-    assert_eq!(tested, 5);
+    assert_eq!(tested, 7);
 }
 
 #[test]

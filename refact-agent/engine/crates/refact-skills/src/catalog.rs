@@ -30,9 +30,14 @@ pub enum CatalogProvider {
     Smithery,
     #[serde(rename = "agentskills-codes")]
     AgentSkillsCodes,
+    #[serde(rename = "skillmd")]
+    SkillMd,
+    #[serde(rename = "openai-plugins")]
+    OpenAiPlugins,
+    Custom,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CatalogOperation {
     Browse,
@@ -46,7 +51,8 @@ pub enum DiscoveryAccess {
     Unsupported,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum PackageSupport {
     BrowsingOnly,
     CandidateLocators,
@@ -56,14 +62,18 @@ impl CatalogProvider {
     pub const fn discovery_access(self, operation: CatalogOperation) -> DiscoveryAccess {
         match (self, operation) {
             (Self::SkillsSh | Self::Smithery, _) => DiscoveryAccess::ProvisioningRequired,
-            (Self::SkillsMp, CatalogOperation::Browse) => DiscoveryAccess::Unsupported,
+            (Self::SkillsMp, CatalogOperation::Browse)
+            | (Self::OpenAiPlugins, CatalogOperation::Search)
+            | (Self::Custom, _) => DiscoveryAccess::Unsupported,
             _ => DiscoveryAccess::Anonymous,
         }
     }
 
     pub const fn package_support(self) -> PackageSupport {
         match self {
-            Self::ClawHub | Self::SkillsMp => PackageSupport::CandidateLocators,
+            Self::ClawHub | Self::SkillsMp | Self::OpenAiPlugins | Self::Custom => {
+                PackageSupport::CandidateLocators
+            }
             _ => PackageSupport::BrowsingOnly,
         }
     }
@@ -86,7 +96,7 @@ pub enum CatalogKind {
 
 /// Candidate locators only. The resolver must independently validate the exact
 /// origin, version/ref, and package integrity before using one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum ResolutionCandidate {
     #[serde(rename = "clawhub-version")]
@@ -97,6 +107,11 @@ pub enum ResolutionCandidate {
     },
     #[serde(rename = "github-skill-url")]
     GitHubSkillUrl { url: String },
+    GitTreeSkill {
+        repository: String,
+        commit: String,
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -124,6 +139,11 @@ impl CatalogItem {
 #[serde(tag = "code", rename_all = "kebab-case")]
 pub enum CatalogDiagnostic {
     UnsupportedOperation,
+    TransportFailure,
+    ProviderBusy,
+    RateBudgetExhausted,
+    PaginationLimit,
+    InvalidConfiguration,
     ProvisioningRequired,
     RateLimited {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -269,6 +289,8 @@ fn wire_rows(
             &body["data"]["skills"]
         }
         (Smithery | AgentSkillsCodes, _) => &body["skills"],
+        (SkillMd, _) => &body["items"],
+        (OpenAiPlugins | Custom, _) => return Err(CatalogDiagnostic::UnsupportedOperation),
     };
     value
         .as_array()
@@ -288,7 +310,7 @@ fn continuation(
     use CatalogOperation::*;
     use CatalogProvider::*;
     match (provider, operation) {
-        (SkillsSh | ClawHub, Search) => {
+        (SkillsSh | ClawHub | SkillMd, Search) => {
             if requested.is_some() {
                 Err(InvalidPagination)
             } else {
@@ -334,6 +356,35 @@ fn continuation(
                 Some(page < pagination["totalPages"].as_u64()?)
             })
         }
+        (SkillMd, Browse) => {
+            let expected = match requested {
+                None => 0,
+                Some(PageToken::Offset {
+                    offset,
+                }) => *offset,
+                _ => return Err(InvalidPagination),
+            };
+            let offset = body["offset"]
+                .as_u64()
+                .filter(|o| *o == expected)
+                .ok_or(InvalidPagination)?;
+            let limit = body["limit"]
+                .as_u64()
+                .filter(|l| *l > 0 && *l <= MAX_CATALOG_ROWS as u64)
+                .ok_or(InvalidPagination)?;
+            let count = row_count as u64;
+            if count > limit {
+                return Err(InvalidPagination);
+            }
+            if count == limit {
+                Ok(Some(PageToken::Offset {
+                    offset: offset.checked_add(count).ok_or(InvalidPagination)?,
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+        (OpenAiPlugins | Custom, _) => Err(InvalidPagination),
         (AgentSkillsCodes, _) => {
             let expected = match requested {
                 None => 0,
@@ -446,12 +497,22 @@ fn normalize_item(
                 .map(|slug| format!("https://agentskills.codes/skills/{slug}"));
             &row["name"]
         }
+        SkillMd => {
+            let (owner, name) = text(&row["slug"], MAX_ID_BYTES)?.split_once('/')?;
+            if !safe_segment(owner) || !safe_segment(name) {
+                return None;
+            }
+            item.external_id = format!("{owner}/{name}");
+            item.catalog_url = Some(format!("https://skillmd.com/skills/{owner}/{name}"));
+            &row["title"]
+        }
+        OpenAiPlugins | Custom => return None,
     };
     item.name = text(name, MAX_NAME_BYTES)?.to_owned();
     Some(item)
 }
 
-fn bounded(s: &str, max_bytes: usize) -> bool {
+pub(crate) fn bounded(s: &str, max_bytes: usize) -> bool {
     s.len() <= max_bytes && !s.trim().is_empty() && !s.chars().any(char::is_control)
 }
 
@@ -459,7 +520,7 @@ fn text(value: &Value, max_bytes: usize) -> Option<&str> {
     value.as_str().filter(|s| bounded(s, max_bytes))
 }
 
-fn description(value: &Value) -> Option<String> {
+pub(crate) fn description(value: &Value) -> Option<String> {
     let s = value.as_str()?;
     (s.len() <= MAX_DESCRIPTION_BYTES
         && !s.trim().is_empty()
@@ -469,7 +530,7 @@ fn description(value: &Value) -> Option<String> {
     .then(|| s.to_owned())
 }
 
-fn safe_segment(s: &str) -> bool {
+pub(crate) fn safe_segment(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_SEGMENT_BYTES
         && !matches!(s, "." | "..")
@@ -489,7 +550,7 @@ fn catalog_url(value: &Value, origin: &str) -> Option<String> {
     path.split('/').all(safe_segment).then(|| url.to_owned())
 }
 
-fn github_tree_candidate(value: &Value) -> Option<ResolutionCandidate> {
+pub(crate) fn github_tree_candidate(value: &Value) -> Option<ResolutionCandidate> {
     let url = text(value, MAX_URL_BYTES)?;
     let path = url.strip_prefix("https://github.com/")?;
     if !path.split('/').all(safe_segment) {

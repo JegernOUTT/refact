@@ -49,6 +49,7 @@ type ExtensionsMarketplaceProps = {
   ) => Promise<void>;
   onInstalled?: (item: ExtensionMarketplaceItem) => Page;
   hasProjectRoot: boolean;
+  additionalDiscovery?: React.ReactNode;
 };
 
 export const ExtensionsMarketplace: React.FC<ExtensionsMarketplaceProps> = ({
@@ -65,6 +66,7 @@ export const ExtensionsMarketplace: React.FC<ExtensionsMarketplaceProps> = ({
   onInstall,
   onInstalled,
   hasProjectRoot,
+  additionalDiscovery,
 }) => {
   const dispatch = useAppDispatch();
   const [search, setSearch] = useState("");
@@ -214,6 +216,8 @@ export const ExtensionsMarketplace: React.FC<ExtensionsMarketplaceProps> = ({
           onOpenSettings={() => setSettingsOpen(true)}
         />
       </div>
+
+      {additionalDiscovery}
 
       {allTags.length > 0 && (
         <div className={styles.tagFilterSection}>

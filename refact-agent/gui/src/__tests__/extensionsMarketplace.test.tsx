@@ -136,6 +136,83 @@ describe("MarketplaceHub", () => {
 });
 
 describe("SkillsMarketplace", () => {
+  it("searches public catalogs only on submit and shows setup and alternative provenance", async () => {
+    const searches: (string | null)[] = [];
+    server.use(
+      http.get("*/v1/ext/registry", () => HttpResponse.json(REGISTRY)),
+      http.get("*/v1/skills/marketplace", () =>
+        HttpResponse.json({ items: [], sources: SOURCES }),
+      ),
+      http.get("*/v1/skills/marketplace/catalogs", ({ request }) => {
+        searches.push(new URL(request.url).searchParams.get("q"));
+        return HttpResponse.json({
+          providers: [
+            {
+              id: "skills-sh",
+              label: "Skills.sh",
+              state: "setup-required",
+              reason: "Configure an authorized Vercel token.",
+              diagnostics: [],
+            },
+            {
+              id: "skillsmp",
+              label: "SkillsMP",
+              state: "enabled",
+              reason: null,
+              diagnostics: [],
+            },
+            {
+              id: "openai-plugins",
+              label: "OpenAI Plugins",
+              state: "enabled",
+              reason: null,
+              diagnostics: [],
+            },
+          ],
+          groups: [
+            {
+              primary: {
+                source_id: "skillsmp",
+                external_id: "notes",
+                name: "Meeting Notes",
+                description: "Format meeting notes",
+                version: null,
+              },
+              alternatives: [
+                { source_id: "openai-plugins", external_id: "notes" },
+              ],
+            },
+          ],
+        });
+      }),
+    );
+    const { user } = render(
+      <SkillsMarketplace
+        host="vscode"
+        tabbed={false}
+        backFromMarketplace={() => undefined}
+      />,
+      { preloadedState: PRELOADED_STATE },
+    );
+    expect(await screen.findByText("Skills Marketplace")).toBeDefined();
+    await user.click(screen.getByText("Public skill catalogs"));
+    await user.type(
+      screen.getByRole("textbox", { name: "Search public skill catalogs" }),
+      "notes",
+    );
+    expect(searches).toEqual([]);
+    await user.click(screen.getByRole("button", { name: "Search catalogs" }));
+    expect(await screen.findByText("Meeting Notes")).toBeDefined();
+    expect(screen.getByText(/also listed by OpenAI Plugins/i)).toBeDefined();
+    expect(
+      screen.getByText(/configure an authorized Vercel token/i),
+    ).toBeDefined();
+    expect(
+      screen.queryByRole("button", { name: /install/i }),
+    ).not.toBeInTheDocument();
+    expect(searches).toEqual(["notes"]);
+  });
+
   it("opens source settings dialog", async () => {
     server.use(
       http.get("*/v1/ext/registry", () => HttpResponse.json(REGISTRY)),

@@ -1,8 +1,10 @@
-//! Skill data, local discovery, loading, and matching for caller-supplied roots.
+//! Skill data, local discovery and loading, and transport-agnostic public catalog discovery.
 //!
 //! The engine owns live state, policy and approvals, network and credentials,
 //! and tool execution. This library does not execute skill content or issue grants.
 
+pub mod catalog;
+pub mod catalog_service;
 pub mod discovery;
 pub mod identity;
 pub mod matching;

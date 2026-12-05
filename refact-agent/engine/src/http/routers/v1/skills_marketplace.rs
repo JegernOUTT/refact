@@ -7,6 +7,8 @@ use serde_json::json;
 
 use crate::app_state::AppState;
 use crate::custom_error::ScratchError;
+use crate::ext::skill_catalogs::{discover_skill_catalogs, SkillCatalogError};
+use refact_skills::catalog_service::{CatalogInputError, CatalogResults};
 use crate::ext::extensions_marketplace::{
     InstallMarketplaceItemRequest, MarketplaceKind, install_marketplace_item,
     list_marketplace_items,
@@ -42,6 +44,37 @@ pub async fn handle_v1_skills_marketplace_get(
         "items": filtered,
         "sources": sources,
     })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SkillCatalogQuery {
+    pub provider: Option<String>,
+    pub q: Option<String>,
+}
+
+pub async fn handle_v1_skill_catalogs_get(
+    State(app): State<AppState>,
+    Query(params): Query<SkillCatalogQuery>,
+) -> Result<Json<CatalogResults>, (StatusCode, &'static str)> {
+    discover_skill_catalogs(
+        &app.paths.config_dir,
+        params.q.as_deref(),
+        params.provider.as_deref(),
+    )
+    .await
+    .map(Json)
+    .map_err(|error| match error {
+        SkillCatalogError::Input(CatalogInputError::InvalidQuery) => {
+            (StatusCode::BAD_REQUEST, "Invalid skill catalog query")
+        }
+        SkillCatalogError::Input(CatalogInputError::UnknownProvider) => {
+            (StatusCode::BAD_REQUEST, "Unknown skill catalog provider")
+        }
+        SkillCatalogError::Configuration => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid local skill_catalogs.json configuration",
+        ),
+    })
 }
 
 pub async fn handle_v1_skills_marketplace_install(
