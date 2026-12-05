@@ -255,6 +255,7 @@ impl Snapshot {
             name: self.pack.metadata.name.clone(),
             revision: self.pack.metadata.revision.clone(),
             digest: self.digest.clone(),
+            source: self.source.review_origin.clone(),
             saved: self.saved,
             has_tools: self.pack.files.contains_key("tools.json"),
             tools_authorized: self.tools_authorized,
@@ -268,6 +269,7 @@ pub(crate) struct SnapshotView {
     pub name: String,
     pub revision: String,
     pub digest: String,
+    pub source: String,
     pub saved: bool,
     pub has_tools: bool,
     pub tools_authorized: bool,
@@ -510,7 +512,7 @@ fn eligible(live: &ChatSession) -> Result<(), String> {
     Ok(())
 }
 
-async fn target(
+pub(crate) async fn target(
     app: &AppState,
     chat: &str,
 ) -> Result<(Arc<Mutex<ChatSession>>, Option<ExecutionScope>, PathBuf), String> {

@@ -1338,6 +1338,24 @@ pub async fn list_marketplace_items(
     Ok((items, listed_sources))
 }
 
+pub(crate) async fn installed_skill_scopes(
+    app: &AppState,
+    scope: Option<&crate::worktrees::scope::ExecutionScope>,
+) -> HashMap<String, Vec<String>> {
+    use crate::ext::config_dirs::{get_skill_roots, CommandSource};
+    let roots = get_skill_roots(app.clone(), scope).await;
+    crate::ext::skills::resolve_skills(&roots).await.indices().into_iter().filter_map(|item| {
+        let scope = match item.source {
+            CommandSource::GlobalClaude | CommandSource::GlobalRefact | CommandSource::GlobalAgents => "global",
+            CommandSource::ProjectClaude(_) | CommandSource::ProjectRefact(_) | CommandSource::ProjectAgents(_) => "local",
+            CommandSource::BuiltinRefact => return None,
+            CommandSource::InstalledPlugin(_) => "plugin",
+            CommandSource::AdditionalSkills { project, .. } => if project.is_some() { "local" } else { "global" },
+        };
+        Some((item.name, vec![scope.to_string()]))
+    }).collect()
+}
+
 pub async fn installed_scopes_by_kind(
     app: AppState,
     kind: MarketplaceKind,
@@ -1346,31 +1364,7 @@ pub async fn installed_scopes_by_kind(
     let ext_dirs = get_ext_dirs(app.clone()).await;
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     match kind {
-        MarketplaceKind::Skill => {
-            let roots = crate::ext::config_dirs::get_skill_roots(app.clone(), None).await;
-            for item in crate::ext::skills::resolve_skills(&roots).await.indices() {
-                let scope = match item.source {
-                    crate::ext::config_dirs::CommandSource::GlobalClaude
-                    | crate::ext::config_dirs::CommandSource::GlobalRefact
-                    | crate::ext::config_dirs::CommandSource::GlobalAgents => "global",
-                    crate::ext::config_dirs::CommandSource::ProjectClaude(_)
-                    | crate::ext::config_dirs::CommandSource::ProjectRefact(_)
-                    | crate::ext::config_dirs::CommandSource::ProjectAgents(_) => "local",
-                    crate::ext::config_dirs::CommandSource::BuiltinRefact => continue, // Shipped, not installed.
-                    crate::ext::config_dirs::CommandSource::InstalledPlugin(_) => "plugin",
-                    crate::ext::config_dirs::CommandSource::AdditionalSkills {
-                        project, ..
-                    } => {
-                        if project.is_some() {
-                            "local"
-                        } else {
-                            "global"
-                        }
-                    }
-                };
-                map.entry(item.name).or_default().push(scope.to_string());
-            }
-        }
+        MarketplaceKind::Skill => return Ok(installed_skill_scopes(&app, None).await),
         MarketplaceKind::Command => {
             for item in crate::ext::slash_commands::load_slash_commands(&ext_dirs).await {
                 let scope = match item.source {

@@ -705,7 +705,10 @@ pub(crate) async fn refresh_chat_skills_for_generation(
     };
     let binding = Binding::of(&thread);
     let mut rejected = Vec::new();
-    let mut status = SkillsStatus::default();
+    let mut status = SkillsStatus {
+        automatic_context_off: Some(*mode == SkillsAutoTrigger::Off),
+        ..Default::default()
+    };
     let mut active = Vec::new();
     let mut startup_invocation = None;
     // Re-derive the startup activation from server dispatch every time. Never

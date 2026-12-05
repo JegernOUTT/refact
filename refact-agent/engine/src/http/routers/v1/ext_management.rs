@@ -12,7 +12,7 @@ use crate::global_context::GlobalContext;
 use crate::custom_error::ScratchError;
 use crate::ext::config_dirs::{CommandSource, ExtDirs, get_ext_dirs, get_skill_roots};
 use crate::ext::hooks::{HookConfig, HookEvent, load_hooks};
-use crate::ext::skills::{load_skill_full, resolve_skill, resolve_skills, validate_available_skill_id};
+use crate::ext::skills::{resolve_skill, resolve_skills, validate_available_skill_id};
 use crate::ext::slash_commands::{load_slash_commands, parse_frontmatter_and_body};
 use crate::files_correction::get_project_dirs;
 use crate::http::routers::v1::at_commands::invalidate_slash_cache;
@@ -630,20 +630,6 @@ fn serialize_md_content(fm: &serde_yaml::Value, body: &str) -> std::result::Resu
     Ok(format!("---\n{}---\n{}", fm_str, body))
 }
 
-fn validate_raw_skill_name(name: &str, raw: &str) -> std::result::Result<(), String> {
-    let (frontmatter, _) = parse_frontmatter_and_body(raw);
-    let Some(raw_name) = frontmatter.get("name").and_then(|v| v.as_str()) else {
-        return Err("raw skill content must include frontmatter name".to_string());
-    };
-    if raw_name != name {
-        return Err(format!(
-            "raw skill content name '{}' does not match route '{}'",
-            raw_name, name
-        ));
-    }
-    Ok(())
-}
-
 fn validate_raw_hooks(raw: &str) -> std::result::Result<(), String> {
     serde_yaml::from_str::<serde_yaml::Value>(raw)
         .map(|_| ())
@@ -659,6 +645,9 @@ pub struct RegistrySkillEntry {
     pub scope: String,
     pub read_only: bool,
     pub file_path: String,
+    pub kind: &'static str,
+    pub user_invocable: bool,
+    pub model_invocable: bool,
 }
 
 #[derive(Serialize)]
@@ -714,6 +703,16 @@ pub(crate) async fn ext_registry(app: AppState) -> ExtRegistryResponse {
         .map(|s| RegistrySkillEntry {
             file_path: resolution.winners.get(&s.name)
                 .map_or_else(String::new, |skill| skill.path.display().to_string()),
+            kind: match &s.source {
+                CommandSource::BuiltinRefact => match refact_skills::builtin::get(&s.name).map(|entry| entry.kind) {
+                    Some(refact_skills::builtin::BuiltinSkillKind::Workflow { .. }) => "workflow",
+                    _ => "capability",
+                },
+                CommandSource::ProjectRefact(_) | CommandSource::GlobalRefact => "installed",
+                _ => "compatibility",
+            },
+            user_invocable: s.user_invocable,
+            model_invocable: !s.disable_model_invocation,
             name: s.name,
             description: s.description,
             source: source_str(&s.source),
@@ -786,6 +785,10 @@ pub struct SkillDetailResponse {
     pub raw_content: String,
     pub source: String,
     pub file_path: String,
+    pub read_only: bool,
+    pub source_label: String,
+    pub scope: String,
+    pub installation: Option<refact_skills::provenance::InstalledSkill>,
 }
 
 pub async fn handle_v1_ext_skill_get(
@@ -866,6 +869,18 @@ pub async fn handle_v1_ext_skill_get(
         None => json_error(StatusCode::NOT_FOUND, "skill not found"),
         Some(skill) => {
             let full = skill.full;
+            let installation = if matches!(&full.index.source, CommandSource::ProjectRefact(_) | CommandSource::GlobalRefact) {
+                if let Some(base) = skill.path.parent().and_then(|pack| pack.parent()) {
+                    refact_skills::pack_source::installed_receipt_bytes(base, &full.index.name).await
+                        .ok().flatten()
+                        .and_then(|bytes| serde_json::from_slice::<refact_skills::provenance::InstalledSkill>(&bytes).ok())
+                        .filter(|receipt| receipt.id().name() == full.index.name)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             json_response(
                 StatusCode::OK,
                 &SkillDetailResponse {
@@ -880,6 +895,10 @@ pub async fn handle_v1_ext_skill_get(
                     body: full.body.clone(),
                     raw_content: skill.raw_content,
                     source: source_str(&full.index.source),
+                    source_label: source_label_str(&full.index.source),
+                    scope: scope_str(&full.index.source),
+                    read_only: is_read_only(&full.index.source),
+                    installation,
                     file_path: skill.path.display().to_string(),
                 },
             )
@@ -911,6 +930,8 @@ pub struct SaveSkillRequest {
     pub scope: Option<String>,
     #[serde(default)]
     pub draft_id: Option<String>,
+    #[serde(default)]
+    pub validate_only: bool,
 }
 
 pub(super) fn render_skill_form(existing_content: &str, name: &str, req: &SaveSkillRequest) -> std::result::Result<String, String> {
@@ -988,40 +1009,47 @@ pub async fn handle_v1_ext_skill_put(
         }
     }
 
-    if let Some(raw) = &req.raw_content {
-        if let Err(e) = validate_raw_skill_name(&name, raw) {
-            return json_error(StatusCode::BAD_REQUEST, &e);
-        }
-        if let Err(e) = write_file_atomic(&file_path, raw).await {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("write error: {}", e),
-            );
-        }
+    let content = if let Some(raw) = req.raw_content.as_ref() {
+        raw.clone()
     } else {
         let existing_content = tokio::fs::read_to_string(&file_path)
             .await
             .unwrap_or_default();
-        let content = match render_skill_form(&existing_content, &name, &req) {
-            Ok(c) => c,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
-        };
-        if let Some(parent) = file_path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
+        match render_skill_form(&existing_content, &name, &req) {
+            Ok(content) => content,
+            Err(err) => return json_error(StatusCode::BAD_REQUEST, &err),
         }
-        if let Err(e) = write_file_atomic(&file_path, &content).await {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("write error: {}", e),
-            );
+    };
+    let source = if scope_name == "global" {
+        CommandSource::GlobalRefact
+    } else {
+        CommandSource::ProjectRefact(base_dir.parent().unwrap_or(&base_dir).to_path_buf())
+    };
+    let parsed = match refact_skills::metadata::parse_skill_snapshot(&content, &name, &source) {
+        Ok(skill) => skill,
+        Err(err) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, &err.message),
+    };
+    if req.validate_only {
+        let mut warnings = Vec::new();
+        if !parsed.index.user_invocable {
+            warnings.push("This skill is hidden from the manual picker.");
         }
+        if parsed.index.disable_model_invocation {
+            warnings.push("This skill cannot be activated by the model.");
+        }
+        if parsed.frontmatter.get("hooks").is_some() {
+            warnings.push("Skill-scoped hooks are not executed automatically.");
+        }
+        return json_response(StatusCode::OK, &serde_json::json!({"warnings": warnings}));
+    }
+    if let Err(e) = tokio::fs::create_dir_all(&skill_dir).await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("mkdir error: {e}"));
+    }
+    if let Err(e) = write_file_atomic(&file_path, &content).await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {e}"));
     }
 
     invalidate_slash_cache().await;
-    let ext_dirs = make_scope_ext_dirs(base_dir.clone(), &scope_name);
-    if load_skill_full(&ext_dirs, &name).await.is_none() {
-        return json_error(StatusCode::UNPROCESSABLE_ENTITY, "skill_validation_failed");
-    }
     let consumed = if let Some(ref draft_id) = req.draft_id {
         match consume_draft_for_target(
             gcx.clone(),

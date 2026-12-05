@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect } from "react";
+import React, { useState, useEffect } from "react";
 import { ArrowLeft, Code, Info, SlidersHorizontal } from "lucide-react";
 import { skipToken } from "@reduxjs/toolkit/query";
 import {
@@ -15,6 +15,7 @@ import {
 import {
   useGetSkillQuery,
   useSaveSkillMutation,
+  useValidateSkillMutation,
   type SkillDetail,
   type SkillAuthorDraft,
 } from "../../../services/refact/extensions";
@@ -22,6 +23,7 @@ import { useGetDraftQuery } from "../../../services/refact/buddy";
 import { StringListEditor } from "../../Customization/components/StringListEditor";
 import { Spinner } from "../../../components/Spinner";
 import { SkillAuthorEditorTests } from "./SkillAuthorEditorTests";
+import { editSkillForm, readSkillForm } from "./skillEditorDocument";
 import { BuddyDraftPreview } from "../../Buddy/BuddyDraftPreview";
 import styles from "./SkillEditor.module.css";
 import shell from "./editorShell.module.css";
@@ -82,12 +84,17 @@ const SkillForm: React.FC<SkillFormProps> = ({ data, onChange, disabled }) => {
         }
       />
 
-      <StringListEditor
-        value={data.allowed_tools}
-        onChange={(tools) => onChange({ allowed_tools: tools })}
-        label="Allowed Tools"
-        placeholder="Add tool..."
-      />
+      {!disabled && (
+        <StringListEditor
+          value={data.allowed_tools}
+          onChange={(tools) => onChange({ allowed_tools: tools })}
+          label="Allowed Tools"
+          placeholder="Add tool..."
+        />
+      )}
+      {disabled && data.allowed_tools.length > 0 && (
+        <p>Allowed tools: {data.allowed_tools.join(", ")}</p>
+      )}
 
       <FieldStack
         label="Model (optional)"
@@ -112,6 +119,7 @@ const SkillForm: React.FC<SkillFormProps> = ({ data, onChange, disabled }) => {
             disabled={disabled}
             options={[
               { value: "none", label: "None" },
+              { value: "inline", label: "Inline" },
               { value: "fork", label: "Fork (run in subagent)" },
             ]}
           />
@@ -149,17 +157,13 @@ const SkillForm: React.FC<SkillFormProps> = ({ data, onChange, disabled }) => {
   );
 };
 
-function formFields(skill: SkillDetail) {
-  return {
-    description: skill.description,
-    user_invocable: skill.user_invocable,
-    argument_hint: skill.argument_hint,
-    allowed_tools: skill.allowed_tools,
-    model: skill.model,
-    context: skill.context,
-    agent: skill.agent,
-    body: skill.body,
-  };
+function skillEditorError(error: unknown) {
+  const data = (error as { data?: unknown } | null)?.data;
+  const payload = data as { detail?: unknown; error?: unknown } | null;
+  const detail = payload?.detail ?? payload?.error ?? data;
+  return typeof detail === "string"
+    ? detail
+    : "Could not complete the skill action.";
 }
 
 type SkillEditorProps = {
@@ -181,58 +185,57 @@ export const SkillEditor: React.FC<SkillEditorProps> = ({
   } = useGetDraftQuery(draftId ?? skipToken);
   const [saveSkill, { isLoading: isSaving }] = useSaveSkillMutation();
   const [view, setView] = useState<EditorView>("form");
-  const [localData, setLocalData] = useState<SkillDetail | null>(null);
-  const [rawContent, setRawContent] = useState("");
+  const [scratch, setScratch] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [approved, setApproved] = useState<{
+    content: string;
+    warnings: string[];
+  } | null>(null);
+  const [validateSkill, { isLoading: isValidating }] =
+    useValidateSkillMutation();
   const [showTests, setShowTests] = useState(false);
   const draftExpired = draftError !== undefined;
+  const rawContent =
+    scratch ??
+    (draft?.kind === "skill" ? draft.yaml_or_json : data?.raw_content ?? "");
+  const localData = data ? readSkillForm(rawContent, data) : null;
+  const validated = approved?.content === rawContent ? approved : null;
+  const busy = isSaving || isValidating;
+  const scope =
+    data?.scope === "local" || data?.scope === "global"
+      ? data.scope
+      : data?.source === "global_refact"
+        ? "global"
+        : undefined;
 
   useEffect(() => {
-    if (draft && draft.kind === "skill") {
-      setRawContent(draft.yaml_or_json);
-      setView("raw");
-    }
+    if (draft?.kind === "skill") setView("raw");
   }, [draft]);
 
-  useEffect(() => {
-    if (data) {
-      setLocalData(data);
-      if (!draft || draft.kind !== "skill") {
-        setRawContent(data.raw_content);
-      }
-    }
-  }, [data, draft]);
-
-  const handleFormChange = useCallback((patch: Partial<SkillDetail>) => {
-    setLocalData((prev) => (prev ? { ...prev, ...patch } : prev));
-  }, []);
-
-  const handleSave = useCallback(async () => {
+  function changeContent(content: string) {
+    setScratch(content);
+    setApproved(null);
     setSaveError(null);
-    if (
-      localData?.source === "builtin_refact" ||
-      localData?.source.startsWith("plugin:")
-    )
-      return;
+  }
+
+  async function handleSave() {
+    setSaveError(null);
+    const body = { raw_content: rawContent, scope, draft_id: draftId };
     try {
-      if (view === "raw") {
-        await saveSkill({
-          name,
-          body: { raw_content: rawContent, draft_id: draftId },
-        }).unwrap();
-      } else if (localData) {
-        await saveSkill({
-          name,
-          body: { ...formFields(localData), draft_id: draftId },
-        }).unwrap();
+      if (!validated) {
+        const { warnings } = await validateSkill({ name, body }).unwrap();
+        setApproved({ content: rawContent, warnings });
+        return;
       }
-    } catch (e) {
-      setSaveError(e instanceof Error ? e.message : String(e));
+      await saveSkill({ name, body }).unwrap();
+      setApproved(null);
+    } catch (error) {
+      setSaveError(skillEditorError(error));
     }
-  }, [name, view, localData, rawContent, saveSkill, draftId]);
+  }
 
   if (isLoading || draftLoading) return <Spinner spinning />;
-  if (!localData && draft?.kind !== "skill") {
+  if (!data && draft?.kind !== "skill") {
     return (
       <div
         className={`${featureStyles.callout} ${featureStyles.calloutDanger}`}
@@ -254,18 +257,31 @@ export const SkillEditor: React.FC<SkillEditorProps> = ({
     );
   }
 
-  const isBuiltin = localData?.source === "builtin_refact";
+  const isBuiltin = data?.source === "builtin_refact";
   const isReadOnly =
-    isBuiltin || localData?.source.startsWith("plugin:") === true;
+    data?.read_only ??
+    (isBuiltin || data?.source.startsWith("plugin:") === true);
   const editorDraft: SkillAuthorDraft = isBuiltin
     ? { kind: "shipped" }
-    : view === "form" && localData
-      ? {
-          kind: "form",
-          base_content: localData.raw_content,
-          fields: formFields(localData),
-        }
-      : { kind: "raw", content: rawContent };
+    : { kind: "raw", content: rawContent };
+  const install = data?.installation;
+  const origin = install?.requested;
+  const upstream =
+    origin?.canonical_reference ??
+    origin?.repository ??
+    origin?.url ??
+    (origin?.owner
+      ? `${origin.kind}: ${origin.owner}/${origin.repo ?? origin.slug ?? ""}`
+      : undefined) ??
+    (origin?.source_id
+      ? `${origin.source_id}${origin.item_id ? ` / ${origin.item_id}` : ""}`
+      : origin?.path ?? origin?.kind);
+  const revision =
+    install?.resolved.commit ??
+    install?.resolved.version ??
+    install?.resolved.source_digest ??
+    install?.resolved.bundle_digest ??
+    install?.tree_digest;
 
   return (
     <div className={`${shell.editorPanel} rf-enter`}>
@@ -297,14 +313,14 @@ export const SkillEditor: React.FC<SkillEditorProps> = ({
           <Icon icon={Info} size="sm" tone="accent" />
           {isBuiltin
             ? "This skill is shipped with Refact and cannot be edited."
-            : "This item is from an installed plugin and cannot be edited."}
+            : "This skill comes from a read-only compatibility source and cannot be edited here."}
         </div>
       )}
 
       <div className={shell.editorHeader}>
         <h2 className={shell.editorTitle}>{name}</h2>
         <div className={shell.editorActions}>
-          {localData && (
+          {data && (
             <SegmentedControl
               aria-label="Editor view"
               className={shell.editorToggle}
@@ -342,29 +358,78 @@ export const SkillEditor: React.FC<SkillEditorProps> = ({
               variant="primary"
               size="sm"
               onClick={() => void handleSave()}
-              disabled={isSaving}
-              loading={isSaving}
+              disabled={busy || draftExpired}
+              loading={busy}
             >
-              Save
+              {validated ? "Save skill" : "Validate before saving"}
             </Button>
           )}
         </div>
       </div>
 
+      {data && (
+        <p>
+          Source: {data.source_label ?? data.source}
+          {data.scope && ` · Scope: ${data.scope}`}
+        </p>
+      )}
+      {install && (
+        <dl>
+          <dt>Tracked source</dt>
+          <dd>{upstream}</dd>
+          <dt>Installed revision</dt>
+          <dd>
+            <code>{revision}</code>
+          </dd>
+          <dt>Installed</dt>
+          <dd>
+            <time dateTime={new Date(install.installed_at_ms).toISOString()}>
+              {new Date(install.installed_at_ms).toLocaleString()}
+            </time>
+          </dd>
+          <dt>Last updated</dt>
+          <dd>
+            <time dateTime={new Date(install.updated_at_ms).toISOString()}>
+              {new Date(install.updated_at_ms).toLocaleString()}
+            </time>
+          </dd>
+        </dl>
+      )}
       {saveError && <FieldError>{saveError}</FieldError>}
+      {validated && (
+        <div role="status">
+          <p>
+            Validation passed. Confirm Save skill to write this exact draft.
+          </p>
+          {validated.warnings.length > 0 && (
+            <ul>
+              {validated.warnings.map((warning) => (
+                <li key={warning}>{warning}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {view === "form" && !localData && (
+        <p>
+          Structured editing is not available for this frontmatter. The raw
+          draft is unchanged.
+        </p>
+      )}
 
       {view === "form" && localData ? (
         <SkillForm
           data={localData}
-          onChange={handleFormChange}
-          disabled={isReadOnly}
+          onChange={(patch) => changeContent(editSkillForm(rawContent, patch))}
+          disabled={isReadOnly || busy}
         />
       ) : (
         <textarea
           className={shell.yamlEditor}
           value={rawContent}
-          onChange={(e) => setRawContent(e.target.value)}
-          disabled={isReadOnly}
+          aria-label="Raw skill Markdown"
+          onChange={(e) => changeContent(e.target.value)}
+          disabled={isReadOnly || busy}
           spellCheck={false}
         />
       )}

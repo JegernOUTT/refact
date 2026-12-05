@@ -1,0 +1,21 @@
+.panel {
+  padding-inline: var(--rf-space-2);
+}
+.panel summary {
+  cursor: pointer;
+}
+.cards {
+  display: flex;
+  flex-wrap: wrap;
+  list-style-type: none;
+  gap: var(--rf-space-2);
+  padding: 0;
+  margin-block: var(--rf-space-2);
+}
+.card {
+  border: 1px solid var(--gray-a5);
+  border-radius: var(--rf-radius-card);
+  padding: var(--rf-space-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

@@ -10,6 +10,7 @@ export type SkillCatalogHit = {
   description: string | null;
   version: string | null;
   resolution: unknown;
+  catalog_id?: string;
 };
 
 export type SkillCatalogResults = {
@@ -54,17 +55,33 @@ export type TemporarySkill = {
   name: string;
   revision: string;
   digest: string;
+  source?: string;
   saved: boolean;
   has_tools: boolean;
   tools_authorized: boolean;
 };
 
-type TemporaryStageRequest = {
+export type TemporaryStageRequest = {
   source: string;
   allow_network?: boolean;
   git_ref?: string;
   path?: string;
   candidate_id?: string;
+};
+
+type SkillInspection = {
+  source_label?: string;
+  version?: string | null;
+  next_offset?: number | null;
+  results: {
+    candidate_id: string;
+    name: string;
+    description: string;
+    revision: string;
+    path: string;
+    installed: boolean;
+    installed_scopes: string[];
+  }[];
 };
 
 function temporaryPath(chatId: string, action?: string) {
@@ -236,6 +253,23 @@ export const extensionsMarketplaceApi = createApi({
       },
       providesTags: (_result, _error, id) => [{ type: "TemporarySkills", id }],
     }),
+    inspectSkillSource: builder.mutation<
+      SkillInspection,
+      TemporaryStageRequest & { chat_id: string; offset?: number }
+    >({
+      queryFn: async (body, api, _opts, baseQuery) => {
+        const result = await baseQuery({
+          url: extensionsMarketplaceUrl(
+            api.getState() as RootState,
+            "/v1/skills/marketplace/inspect",
+          ),
+          method: "POST",
+          body,
+        });
+        if (result.error) return { error: result.error };
+        return { data: result.data as SkillInspection };
+      },
+    }),
     reviewTemporarySkill: builder.mutation<
       StageMarketplaceSkillResponse,
       {
@@ -275,18 +309,14 @@ export const extensionsMarketplaceApi = createApi({
           body: request,
         });
         if (result.error) return { error: result.error };
+        if (action === "save")
+          api.dispatch(extensionsApi.util.invalidateTags(["ExtRegistry"]));
         return { data: result.data as TemporarySkill };
       },
       invalidatesTags: (_result, _error, { chatId, action }) => [
         { type: "TemporarySkills", id: chatId },
         ...(action === "save" ? ["SkillsMarketplace" as const] : []),
       ],
-      async onQueryStarted({ action }, { dispatch, queryFulfilled }) {
-        if (action === "save") {
-          await queryFulfilled;
-          dispatch(extensionsApi.util.invalidateTags(["ExtRegistry"]));
-        }
-      },
     }),
     getExtensionMarketplaceSources: builder.query<
       { sources: ExtensionMarketplaceSource[] },
@@ -625,6 +655,7 @@ export const {
   useLazyGetSkillCatalogsQuery,
   useGetSkillsMarketplaceQuery,
   useGetTemporarySkillsQuery,
+  useInspectSkillSourceMutation,
   useReviewTemporarySkillMutation,
   useApproveTemporarySkillMutation,
   useGetCommandsMarketplaceQuery,

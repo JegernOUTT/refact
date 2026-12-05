@@ -15,18 +15,31 @@ export type SkillsIndicatorProps = {
 
 export const SkillsIndicator: React.FC<SkillsIndicatorProps> = ({ chatId }) => {
   const dispatch = useAppDispatch();
-  const { skillsAvailable, activeSkill } = useSkillsStatus(chatId);
+  const { skillsAvailable, activeSkill, automaticContextOff, status } =
+    useSkillsStatus(chatId);
 
-  if (activeSkill === null && skillsAvailable === 0) {
+  if (status !== "ready") {
     return null;
   }
 
   const noun = skillsAvailable === 1 ? "skill" : "skills";
-  const note = skillsAvailable > 0 ? `${skillsAvailable} available` : null;
+  const note = automaticContextOff
+    ? "Automatic context off"
+    : skillsAvailable > 0
+      ? `${skillsAvailable} available`
+      : automaticContextOff === false
+        ? "No eligible skills"
+        : null;
+  if (activeSkill === null && note === null) return null;
+  const availability = automaticContextOff
+    ? "Automatic context off"
+    : skillsAvailable === 0 && note
+      ? note
+      : `${skillsAvailable} ${noun} available`;
   const summary =
     activeSkill !== null
-      ? `${activeSkill} is active, ${skillsAvailable} ${noun} available`
-      : `${skillsAvailable} ${noun} available`;
+      ? `${activeSkill} is active, ${availability}`
+      : availability;
 
   return (
     <div
