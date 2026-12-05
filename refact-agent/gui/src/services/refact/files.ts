@@ -71,6 +71,7 @@ export type ReadFileResponse = {
   can_edit?: boolean;
   image_mime?: string | null;
   image_data?: string | null;
+  workbook_data?: string;
 };
 
 export type WriteFileRequest = {
@@ -93,8 +94,6 @@ export const PREVIEW_IMAGE_MIME_TYPES = new Set([
   "image/webp",
 ]);
 
-export const MAX_PREVIEW_IMAGE_BYTES = 10 * 1024 * 1024;
-
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/u;
 
 export const imageDataUrl = (
@@ -105,7 +104,6 @@ export const imageDataUrl = (
   const normalizedMime = mime.trim().toLowerCase();
   if (!PREVIEW_IMAGE_MIME_TYPES.has(normalizedMime)) return null;
   if (data.length % 4 !== 0 || !BASE64_PATTERN.test(data)) return null;
-  if ((data.length / 4) * 3 > MAX_PREVIEW_IMAGE_BYTES + 2) return null;
   return `data:${normalizedMime};base64,${data}`;
 };
 

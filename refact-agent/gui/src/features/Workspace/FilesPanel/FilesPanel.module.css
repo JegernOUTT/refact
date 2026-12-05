@@ -231,16 +231,6 @@
     var(--rf-font-ui);
 }
 
-.truncatedBanner {
-  flex: 0 0 auto;
-  padding: var(--rf-space-2) var(--rf-space-3);
-  color: var(--rf-color-warning);
-  background: var(--rf-surface-2);
-  border-bottom: var(--rf-hairline) solid var(--rf-border);
-  font: var(--rf-weight-semibold) var(--rf-text-2) / var(--rf-line)
-    var(--rf-font-ui);
-}
-
 .playerControls {
   display: flex;
   flex: 0 0 auto;
@@ -448,4 +438,65 @@
   white-space: nowrap;
   color: var(--rf-color-muted);
   font-size: var(--rf-text-1);
+}
+
+.tableScroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+.fileTable {
+  border-collapse: collapse;
+  color: var(--rf-color-fg);
+  font: var(--rf-text-2) / var(--rf-line) var(--rf-font-ui);
+}
+
+.fileTable :is(th, td) {
+  border: var(--rf-hairline) solid var(--rf-border);
+  padding: var(--rf-space-1) var(--rf-space-2);
+  text-align: start;
+  vertical-align: top;
+  white-space: pre;
+}
+
+.fileTable th {
+  background: var(--rf-surface-2);
+  color: var(--rf-color-muted);
+}
+
+.tableToolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--rf-space-2);
+  padding: var(--rf-space-1) var(--rf-space-2);
+  color: var(--rf-color-muted);
+  font: var(--rf-text-2) / var(--rf-line) var(--rf-font-ui);
+}
+
+.tableToolbar {
+  flex-wrap: wrap;
+}
+
+.tableToolbar label {
+  display: flex;
+  align-items: center;
+  gap: var(--rf-space-1);
+}
+
+.tableCellButton {
+  width: 100%;
+  min-height: var(--rf-control-h-sm);
+  color: inherit;
+  background: transparent;
+  border: 0;
+  font: inherit;
+  text-align: inherit;
+  white-space: inherit;
+  cursor: pointer;
+}
+
+.tableCellButton:hover {
+  background: var(--rf-surface-2);
 }

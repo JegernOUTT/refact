@@ -28,7 +28,6 @@ import {
 } from "../../../hooks";
 import type { DiffChunk } from "../../../services/refact";
 import {
-  MAX_PREVIEW_IMAGE_BYTES,
   imageDataUrl,
   useReadFileQuery,
   useWriteFileMutation,
@@ -67,6 +66,7 @@ import { changedLineNumbers } from "./liveFileModel";
 import { HtmlFilePreview } from "./HtmlFilePreview";
 import { ImageFilePreview } from "./ImageFilePreview";
 import { MarkdownFilePreview } from "./MarkdownFilePreview";
+import { DelimitedFilePreview, WorkbookFilePreview } from "./TableFilePreview";
 import styles from "./FilesPanel.module.css";
 
 type Breadcrumb = {
@@ -79,7 +79,6 @@ type DiscardIntent = "cancel" | "reload" | null;
 const EMPTY_ROOTS: string[] = [];
 const EMPTY_CHUNKS: DiffChunk[] = [];
 const MARKDOWN_LANGUAGES = new Set(["markdown", "md", "mdx"]);
-const IMAGE_PATH_PATTERN = /\.(png|jpe?g|gif|webp)$/iu;
 
 const normalizeBreadcrumbPath = (path: string): string => {
   const normalized = path.replace(/\\/g, "/");
@@ -156,6 +155,11 @@ export function FileViewer({ path }: { path: string }) {
     "draft",
     null,
   );
+  const [tableEditing, setTableEditing] = useSurfaceSessionState(
+    path,
+    "tableEditing",
+    false,
+  );
   const [editBase, setEditBase] = useSurfaceSessionState<{
     mtimeMs: number;
     digest?: string;
@@ -231,8 +235,14 @@ export function FileViewer({ path }: { path: string }) {
   );
   const isHtml =
     /\.html?$/iu.test(path) || (data?.language ?? "").toLowerCase() === "html";
-  const previewFormat = isHtml ? "HTML" : isMarkdown ? "Markdown" : null;
-  const showPreview = previewFormat !== null && !editing && !showSource;
+  const tableFormat = /\.csv$/iu.test(path)
+    ? "CSV"
+    : /\.tsv$/iu.test(path)
+      ? "TSV"
+      : null;
+  const previewFormat = isHtml ? "HTML" : isMarkdown ? "Markdown" : tableFormat;
+  const showPreview =
+    previewFormat !== null && (!editing || tableEditing) && !showSource;
   const sourceToggleLabel = showSource
     ? `Show rendered ${previewFormat ?? ""}`
     : `Show ${previewFormat ?? ""} source`;
@@ -244,7 +254,7 @@ export function FileViewer({ path }: { path: string }) {
   caretRef.current = pendingCaret;
 
   useEffect(() => {
-    if (!editing || !surfaceActive) return;
+    if (!editing || tableEditing || !surfaceActive) return;
     const view = viewRef.current;
     if (!view) return;
     view.focus();
@@ -252,7 +262,7 @@ export function FileViewer({ path }: { path: string }) {
     if (caret === null) return;
     const anchor = Math.max(0, Math.min(caret, view.state.doc.length));
     view.dispatch({ selection: { anchor } });
-  }, [editing, surfaceActive]);
+  }, [editing, tableEditing, surfaceActive]);
 
   const handleReady = useCallback(
     (view: EditorView) => {
@@ -272,20 +282,32 @@ export function FileViewer({ path }: { path: string }) {
   const requestEdit = useCallback(
     (offset: number | null) => {
       if (!editable || isPlaying) return;
+      setTableEditing(tableFormat !== null && !showSource);
       setDraft(data.content);
       setEditBase({ mtimeMs: data.mtime_ms, digest: data.digest });
       setPendingCaret(offset);
       setDiscardIntent(null);
     },
-    [data, editable, isPlaying, setDraft, setEditBase, setPendingCaret],
+    [
+      data,
+      editable,
+      isPlaying,
+      setDraft,
+      setEditBase,
+      setPendingCaret,
+      setTableEditing,
+      showSource,
+      tableFormat,
+    ],
   );
 
   const cancelEdit = useCallback(() => {
+    setTableEditing(false);
     setDraft(null);
     setEditBase(null);
     setPendingCaret(null);
     setDiscardIntent(null);
-  }, [setDraft, setEditBase, setPendingCaret]);
+  }, [setDraft, setEditBase, setPendingCaret, setTableEditing]);
 
   const requestCancel = useCallback(() => {
     if (isDirty) {
@@ -326,13 +348,11 @@ export function FileViewer({ path }: { path: string }) {
       expectedDigest: editBase.digest,
     });
     if ("data" in result) {
-      setDraft(null);
-      setEditBase(null);
-      setPendingCaret(null);
-      setDiscardIntent(null);
+      cancelEdit();
       void refetch();
     }
   }, [
+    cancelEdit,
     data,
     draft,
     editBase,
@@ -342,9 +362,6 @@ export function FileViewer({ path }: { path: string }) {
     refetch,
     writeFile,
     writeState.isLoading,
-    setDraft,
-    setEditBase,
-    setPendingCaret,
   ]);
 
   const openBreadcrumb = useCallback(
@@ -599,30 +616,24 @@ export function FileViewer({ path }: { path: string }) {
             src={imageSrc}
           />
         </>
+      ) : data?.workbook_data ? (
+        <WorkbookFilePreview data={data.workbook_data} />
       ) : data && (unsupportedImage || data.binary) ? (
         <EmptyState
           icon={FileQuestion}
-          title={
-            IMAGE_PATH_PATTERN.test(basename) &&
-            data.size > MAX_PREVIEW_IMAGE_BYTES
-              ? "Image too large"
-              : "Binary file"
-          }
+          title="Binary file"
           description={
-            IMAGE_PATH_PATTERN.test(basename) &&
-            data.size > MAX_PREVIEW_IMAGE_BYTES
-              ? `${basename} is too large to preview (${data.size.toLocaleString()} bytes). Image previews are limited to 10 MiB.`
-              : unsupportedImage
-                ? `${basename} uses an image format that cannot be previewed safely (${data.size.toLocaleString()} bytes).`
-                : `${basename} is binary and cannot be previewed (${data.size.toLocaleString()} bytes).`
+            unsupportedImage
+              ? `${basename} uses an image format that cannot be previewed safely (${data.size.toLocaleString()} bytes).`
+              : `${basename} is binary and cannot be previewed (${data.size.toLocaleString()} bytes).`
           }
           variant="full"
         />
       ) : displayedContent !== null ? (
         <>
-          {data?.truncated ? (
-            <div className={styles.truncatedBanner} role="status">
-              File truncated at 1 MiB
+          {writeState.isError && editing && !conflicted ? (
+            <div className={styles.conflictBanner} role="alert">
+              {errorDetail(writeState.error) ?? "The file could not be saved."}
             </div>
           ) : null}
           {conflicted ? (
@@ -635,6 +646,16 @@ export function FileViewer({ path }: { path: string }) {
           ) : null}
           {showPreview && isHtml ? (
             <HtmlFilePreview content={displayedContent} />
+          ) : showPreview && tableFormat ? (
+            <DelimitedFilePreview
+              content={editing ? draft : displayedContent}
+              format={tableFormat}
+              onChange={
+                tableEditing && editable && !isPlaying && !writeState.isLoading
+                  ? setDraft
+                  : undefined
+              }
+            />
           ) : showPreview ? (
             <MarkdownFilePreview
               content={displayedContent}
