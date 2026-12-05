@@ -1,4 +1,4 @@
-//! Skill data, local discovery and loading, and transport-agnostic public catalog discovery.
+//! Skill data, local discovery, public catalogs, and backend-independent install planning.
 //!
 //! The engine owns live state, policy and approvals, network and credentials,
 //! and tool execution. This library does not execute skill content or issue grants.
@@ -8,6 +8,7 @@ pub mod catalog_service;
 pub mod discovery;
 mod file_io;
 pub mod identity;
+pub mod install_plan;
 pub mod matching;
 pub mod metadata;
 pub mod preflight;
