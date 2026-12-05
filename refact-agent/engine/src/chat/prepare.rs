@@ -586,6 +586,11 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     let (mut messages, ran_at_commands) = if options.allow_at_commands {
         let mut messages = messages;
         let append_base = options.append_only_history.then(|| messages.clone());
+        // Parse @-commands on a scratch view. The append-only base above keeps
+        // the skill notice in exactly the same provider position.
+        if options.append_only_history && messages.last().is_some_and(crate::ext::skill_activation::is_skill_update) {
+            messages.pop();
+        }
         let review_context = detach_trailing_review_context(&mut messages);
         let first_at_result = has_rag_results.in_json.len();
         let (mut messages, _, ran_at_commands) = run_at_commands_locally(

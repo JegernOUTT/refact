@@ -3372,6 +3372,19 @@ async fn runner_model_turn_with_phase(
         });
         if let Some(owner) = workflow_owner {
             crate::ext::skill_activation::refresh_chat_skills(&app, owner).await;
+            let live = owner.lock().await;
+            let active_history = refact_core::active_context::active_context(messages)
+                .map_err(|error| error.to_string())?.messages;
+            let index = tools_subset.as_ref().is_some_and(|names| names.iter().any(|name| name == "activate_skill"))
+                .then_some(live.skill_model_index.as_str());
+            let update = crate::ext::skill_activation::next_skill_update(&active_history, &live.active_skill_instances, index);
+            drop(live);
+            if let Some(update) = update {
+                messages.push(update);
+                if let Ok(progress) = SUBCHAT_ERROR_CONTEXT.try_with(|(_, progress, _)| progress.clone()) {
+                    persist_subchat_progress(&ccx, config, &progress, messages).await?;
+                }
+            }
         }
         let (live_thread, history) = if let Some(owner) = &history_session {
             let live = owner.lock().await;
@@ -3415,20 +3428,9 @@ async fn runner_model_turn_with_phase(
             retained.truncate(common);
             retained.extend(messages[common..].iter().cloned());
         });
-        let mut projected = refact_core::active_context::active_context(messages)
+        let projected = refact_core::active_context::active_context(messages)
             .map_err(|e| e.to_string())?
             .messages;
-        let mut tools_subset = tools_subset.clone();
-        if let Some(owner) = workflow_owner {
-            if tools_subset.is_none() && owner.lock().await.thread.active_skills.as_ref().is_some_and(|skills| !skills.is_empty()) {
-                tools_subset = Some(crate::tools::tools_list::get_tools_for_mode(app.gcx.clone(), &config.mode, Some(&config.model)).await.into_iter().map(|tool| tool.tool_description().name).collect());
-            }
-            let live = owner.lock().await;
-            if let Some(tools) = &mut tools_subset {
-                tools.retain(|name| live.skill_allows_tool(name));
-            }
-            crate::ext::skill_activation::project_instructions(&mut projected, &live.active_skill_instances, None);
-        }
         let projected_len = projected.len();
         let result = {
             let generation = subchat_single_internal(
@@ -5225,6 +5227,13 @@ async fn subchat_stream_for_thread(
     let progress_tool_call_id = progress_tool_call_id.map(|s| s.to_string());
 
     let chat_session = app.chat.sessions.read().await.get(&stats_chat_id).cloned();
+    if llm_request.native_web_search_enabled {
+        if let Some(session) = &chat_session {
+            if !session.lock().await.skill_allows_tool("web_search") {
+                return Err("An active skill blocks provider-hosted web search; the original request was not changed or sent.".into());
+            }
+        }
+    }
     let (session_root, session_overrides) = match &chat_session {
         Some(session) => {
             let session = session.lock().await;

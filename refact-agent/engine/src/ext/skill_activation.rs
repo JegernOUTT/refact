@@ -7,7 +7,7 @@ use std::{
 use refact_chat_api::{ActiveSkill, SkillActivationOrigin as Origin};
 use sha2::{Digest, Sha256};
 
-use crate::call_validation::{ChatContent, ChatMessage, ContextFile};
+use crate::call_validation::{ChatMessage};
 use crate::ext::skills::{
     resolve_skill, validate_skill_invocation_id, ResolvedSkill, SkillFull, SkillRoots,
 };
@@ -48,27 +48,6 @@ impl SkillSettings {
         let matches = |entry: &String| *entry == canonical;
         (self.allowed.is_empty() || self.allowed.iter().any(matches))
             && !self.denied.iter().any(matches)
-    }
-}
-
-impl Activation {
-    pub fn as_context_file(&self) -> ContextFile {
-        let text = format!(
-            "Skill directory: `{}`\n\n{}",
-            self.companion_dir.display(),
-            self.instructions
-        );
-        ContextFile {
-            file_name: format!("skill://{}", self.pin.id),
-            line1: 1,
-            line2: text.lines().count().max(1),
-            file_content: text,
-            file_rev: None,
-            symbols: vec![],
-            gradient_type: 0,
-            usefulness: 95.0,
-            skip_pp: true,
-        }
     }
 }
 
@@ -267,17 +246,6 @@ pub(crate) async fn activate_resolved(
                 })
                 .map(str::to_owned),
         },
-    })
-}
-
-pub(crate) fn context_message(active: &[Activation]) -> Option<ChatMessage> {
-    (!active.is_empty()).then(|| ChatMessage {
-        role: "context_file".into(),
-        content: ChatContent::ContextFiles(
-            active.iter().map(Activation::as_context_file).collect(),
-        ),
-        tool_call_id: super::skills_context::SKILLS_CONTEXT_MARKER.into(),
-        ..Default::default()
     })
 }
 
@@ -499,7 +467,6 @@ pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<Chat
         return;
     }
     live.skills_available_count = status.available_count;
-    let index_changed = live.skill_model_index != index;
     live.skill_model_index = index;
     let pins: Vec<_> = active.iter().map(|skill| skill.pin.clone()).collect();
     live.skills_included = pins.iter().map(|pin| pin.id.clone()).collect();
@@ -511,9 +478,6 @@ pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<Chat
     {
         live.install_skill_pins(pins);
     } else {
-        if index_changed {
-            live.reset_sent_provider_history();
-        }
         if status_changed {
             live.emit_skill_projection();
         }
@@ -566,47 +530,64 @@ fn scoped_paths(
         .collect()
 }
 
-const SKILL_INDEX_MARKER: &str = "skill_model_index";
+const SKILL_UPDATE_MARKER: &str = "skill_activation_update";
 
-pub(crate) fn project_instructions(
-    messages: &mut Vec<ChatMessage>,
+pub(crate) fn is_skill_update(message: &ChatMessage) -> bool {
+    message.role == "cd_instruction" && message.tool_call_id == SKILL_UPDATE_MARKER
+}
+
+/// Return a new message only when the effective snapshot differs from the last
+/// one in the active history. Never rewrite a prefix already sent to a provider.
+pub(crate) fn next_skill_update(
+    messages: &[ChatMessage],
     active: &[Activation],
     index: Option<&str>,
-) {
-    // Keep historical display intact; stale instructions must not reach the provider.
-    messages.retain(|message| {
-        !(message.role == "context_file"
-            && message.tool_call_id == super::skills_context::SKILLS_CONTEXT_MARKER
-            || message.role == "cd_instruction"
-                && (message.tool_call_id == SKILL_INDEX_MARKER
-                    || message
+) -> Option<ChatMessage> {
+    let index = index.filter(|text| !text.is_empty());
+    let previous = messages.iter().rev().find(|m| is_skill_update(m));
+    let legacy = previous.is_none()
+        && messages.iter().any(|msg| {
+            msg.tool_call_id == super::skills_context::SKILLS_CONTEXT_MARKER
+                || (msg.role == "cd_instruction"
+                    && msg
                         .content
                         .content_text_only()
-                        .starts_with("💿 SKILL_ACTIVATED ")))
-    });
-    // Insert into the stable prefix; appending a transient context block at the
-    // tail would move it on every turn, invalidating append-only provider history.
-    let position = messages
-        .iter()
-        .position(|message| {
-            matches!(
-                message.role.as_str(),
-                "user" | "assistant" | "event" | "tool"
-            )
-        })
-        .unwrap_or(messages.len());
-    let index = index
-        .filter(|text| !text.is_empty())
-        .map(|text| ChatMessage {
-            role: "cd_instruction".into(),
-            content: ChatContent::SimpleText(text.into()),
-            tool_call_id: SKILL_INDEX_MARKER.into(),
-            ..Default::default()
+                        .starts_with("💿 SKILL_ACTIVATED "))
         });
-    messages.splice(
-        position..position,
-        context_message(active).into_iter().chain(index),
-    );
+    if active.is_empty() && index.is_none() && previous.is_none() && !legacy {
+        return None;
+    }
+    let mut text = String::from("Skill update: this is the complete current set of active skills. It supersedes earlier skill instructions and skill listings in the conversation. It does not grant tool permissions.\n");
+    if active.is_empty() {
+        text.push_str("\nNo skills are active.\n");
+    }
+    for skill in active {
+        text.push_str(&format!(
+            "\n## Active skill: {}\nSkill directory: `{}`\n\n{}\n",
+            skill.pin.id,
+            skill.companion_dir.display(),
+            skill.instructions
+        ));
+    }
+    if let Some(index) = index {
+        text.push_str("\n");
+        text.push_str(index);
+    }
+    let fingerprint = format!("{:x}", Sha256::digest(text.as_bytes()));
+    if previous
+        .and_then(|m| m.extra.get("skill_snapshot"))
+        .and_then(serde_json::Value::as_str)
+        == Some(&fingerprint)
+    {
+        return None;
+    }
+    let mut message = ChatMessage::new("cd_instruction".into(), text);
+    message.message_id = uuid::Uuid::new_v4().to_string();
+    message.tool_call_id = SKILL_UPDATE_MARKER.into();
+    message
+        .extra
+        .insert("skill_snapshot".into(), serde_json::json!(fingerprint));
+    Some(message)
 }
 
 #[cfg(test)]
@@ -750,20 +731,24 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|item| item.contains("other-model")));
-            let mut projected = Vec::new();
-            project_instructions(&mut projected, &live.active_skill_instances, None);
-            project_instructions(&mut projected, &live.active_skill_instances, None);
-            let ChatContent::ContextFiles(files) = &projected[0].content else {
-                panic!("expected instructions");
-            };
-            assert_eq!(projected.len(), 1);
-            assert_eq!(
-                files
-                    .iter()
-                    .map(|f| f.file_name.as_str())
-                    .collect::<Vec<_>>(),
-                ["skill://first-skill", "skill://second-skill"]
-            );
+            let mut projected = vec![ChatMessage::new(
+                "user".into(),
+                "original sent input".into(),
+            )];
+            let sent = serde_json::to_value(&projected[0]).unwrap();
+            projected
+                .push(next_skill_update(&projected, &live.active_skill_instances, None).unwrap());
+            assert!(next_skill_update(&projected, &live.active_skill_instances, None).is_none());
+            let notice = projected[1].content.content_text_only();
+            assert!(notice.find("first-skill").unwrap() < notice.find("second-skill").unwrap());
+            let checkpoint = serde_json::to_value(&projected).unwrap();
+            projected.push(next_skill_update(&projected, &[], None).unwrap());
+            assert_eq!(serde_json::to_value(&projected[..2]).unwrap(), checkpoint);
+            assert_eq!(serde_json::to_value(&projected[0]).unwrap(), sent);
+            assert!(projected[2]
+                .content
+                .content_text_only()
+                .contains("No skills are active"));
             serde_json::from_value(serde_json::to_value(&live.thread).unwrap()).unwrap()
         };
         assert!(
@@ -863,12 +848,9 @@ mod tests {
         refresh_chat_skills(&app, &chat).await;
         let live = chat.lock().await;
         assert_eq!(ids(&live.thread), ["workflow-skill", "path-skill"]);
-        let msg = context_message(&live.active_skill_instances).unwrap();
-        let ChatContent::ContextFiles(files) = msg.content else {
-            panic!("expected instructions");
-        };
-        assert_eq!(files.len(), 2);
-        assert!(files[0].file_content.contains("BOOT"));
-        assert!(files[1].file_content.contains("PATH"));
+        let first = next_skill_update(&live.messages, &live.active_skill_instances, None).unwrap();
+        let text = first.content.content_text_only();
+        assert!(text.find("BOOT").unwrap() < text.find("PATH").unwrap());
+        assert!(next_skill_update(&[first], &live.active_skill_instances, None).is_none());
     }
 }

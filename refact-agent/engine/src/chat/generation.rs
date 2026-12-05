@@ -3644,18 +3644,13 @@ async fn run_llm_generation_with_progress(
     } else {
         Default::default()
     };
-    let (skill_catalog, skill_pins) = {
-        let live = session_arc.lock().await;
-        let mut index = catalog.index.clone();
-        index.tools.retain(|tool| live.skill_allows_tool(&tool.name));
-        index.mcp_tool_index.retain(|(name, _)| live.skill_allows_tool(name));
-        (index, live.thread.active_skills.clone())
-    };
+    // Skill restrictions gate dispatch, not previously advertised provider schemas.
+    let skill_pins = session_arc.lock().await.thread.active_skills.clone();
     let (tools, code_mode) = project_provider_tools(
         &app,
         &thread,
         model_rec.supports_tools,
-        &skill_catalog.tools,
+        &catalog.index.tools,
         |name| provider_tool_allowed(&authority, name),
     )
     .await;
@@ -3665,7 +3660,7 @@ async fn run_llm_generation_with_progress(
         let (authorized, lazy, restricted) = crate::tools::tools_list::render_code_mode_authority(
             &app,
             &thread.id,
-            &skill_catalog,
+            &catalog.index,
             &authority,
             &mut tools,
         )
@@ -3703,11 +3698,18 @@ async fn run_llm_generation_with_progress(
                 session.touch();
             }
         }
-        crate::ext::skill_activation::project_instructions(
-            &mut messages,
-            &session.active_skill_instances,
-            tools.iter().any(|tool| tool.name == "activate_skill").then_some(session.skill_model_index.as_str()),
-        );
+        if !session.has_pending_tool_result_window() {
+            let index = tools.iter().any(|tool| tool.name == "activate_skill")
+                .then_some(session.skill_model_index.as_str());
+            if let Some(update) = crate::ext::skill_activation::next_skill_update(
+                &messages,
+                &session.active_skill_instances,
+                index,
+            ) {
+                session.append_admitted_input(update);
+                messages.extend(session.messages.last().cloned());
+            }
+        }
         (messages, session.thread.frozen_request_prefix.clone(), session.trajectory_version, session.settings_revision())
     };
     let canonical_tools = build_canonical_openai_tools_from_aliases(
@@ -3721,7 +3723,7 @@ async fn run_llm_generation_with_progress(
         &app,
         &mut messages,
         &thread,
-        authorized.as_deref().unwrap_or(&skill_catalog.tools),
+        authorized.as_deref().unwrap_or(&catalog.index.tools),
         &tools,
         code_mode_active,
         mcp_lazy_active,
@@ -3838,7 +3840,7 @@ async fn run_llm_generation_with_progress(
         frozen_request_prefix: frozen_request_prefix.clone(),
         code_mode: code_mode_active,
         code_mode_mcp_lazy: mcp_lazy_active,
-        code_mode_execution_tools: code_mode_active.then(|| skill_catalog.tools.clone()),
+        code_mode_execution_tools: code_mode_active.then(|| catalog.index.tools.clone()),
         ..Default::default()
     };
 
@@ -3882,6 +3884,12 @@ async fn run_llm_generation_with_progress(
             return Ok(GenerationResult::PendingReadiness);
         }
     };
+
+    if prepared.llm_request.native_web_search_enabled
+        && !session_arc.lock().await.skill_allows_tool("web_search")
+    {
+        return Err("An active skill blocks provider-hosted web search. The existing provider request was not changed or sent.".to_owned().into());
+    }
 
     let claude_code_identity = ensure_claude_code_identity(&session_arc, &model_rec.base).await;
     prepared.llm_request = prepared

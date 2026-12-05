@@ -231,6 +231,15 @@ pub(crate) fn allows_dispatch(policy: &ToolsPolicy, tool_name: &str) -> bool {
         && matches!(policy, ToolsPolicy::Only(names) if names.iter().any(|name| name.starts_with("mcp_") && !matches!(name.as_str(), "mcp_call" | "mcp_tool_search")))
 }
 
+pub(crate) async fn ensure_skill_tool(app: &AppState, chat_id: &str, name: &str) -> Result<(), String> {
+    if let Some(session) = app.chat.sessions.committed_session(chat_id) {
+        if !session.lock().await.skill_allows_tool(name) {
+            return Err(format!("Tool '{name}' is outside active skill restrictions"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn ensure_context_tool(
     context: &std::sync::Arc<
         tokio::sync::Mutex<crate::at_commands::at_commands::AtCommandsContext>,
@@ -246,11 +255,7 @@ pub(crate) async fn ensure_context_tool(
             context.child_tool_ceiling.clone(),
         )
     };
-    if let Some(session) = app.chat.sessions.committed_session(&chat_id) {
-        if !session.lock().await.skill_allows_tool(registered_name) {
-            return Err(format!("Tool '{registered_name}' is outside active skill restrictions"));
-        }
-    }
+    ensure_skill_tool(&app, &chat_id, registered_name).await?;
     if let Some(agent_id) = agent_id {
         let config = app
             .agent_executions

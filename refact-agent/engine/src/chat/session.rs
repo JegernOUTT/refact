@@ -2524,7 +2524,6 @@ impl ChatSession {
     pub(crate) fn install_skill_pins(&mut self, pins: Vec<refact_chat_api::ActiveSkill>) {
         self.active_skill_instances.sort_by_key(|active| pins.iter().position(|pin| pin.id == active.pin.id));
         self.thread.set_active_skills(pins);
-        self.reset_sent_provider_history();
         self.increment_version();
         self.emit_skill_projection();
     }
