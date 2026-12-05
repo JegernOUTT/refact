@@ -112,13 +112,22 @@ pub struct ReviewInventory {
     pub scripts: Vec<ReviewFile>,
     pub hooks: Vec<ReviewFile>,
     pub manifests: Vec<ReviewFile>,
+    pub tools: Vec<ReviewTool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReviewFile {
     pub path: String,
+    pub executable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<ReviewPreview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewTool {
+    pub id: String,
+    pub entrypoint: String,
+    pub entrypoint_present: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -329,6 +338,17 @@ fn inventory(files: &Files<'_>) -> ReviewInventory {
         .get(TOOL_MANIFEST_PATH)
         .and_then(|file| SkillToolManifest::parse(file.bytes).ok());
     let mut inventory = ReviewInventory::default();
+    if let Some(manifest) = &manifest {
+        inventory.tools = manifest
+            .inventory()
+            .iter()
+            .map(|tool| ReviewTool {
+                id: tool.id.to_string(),
+                entrypoint: tool.entrypoint.clone(),
+                entrypoint_present: files.contains_key(tool.entrypoint.as_str()),
+            })
+            .collect();
+    }
     for (&path, file) in files {
         let group = if path == TOOL_MANIFEST_PATH {
             // Show the staged manifest even if invalid. Do not echo parser diagnostics.
@@ -349,10 +369,21 @@ fn inventory(files: &Files<'_>) -> ReviewInventory {
         };
         group.push(ReviewFile {
             path: path.to_owned(),
+            executable: file.executable,
             preview: file.preview.as_ref().and_then(bounded_preview),
         });
     }
     inventory
+}
+
+pub fn might_be_executable(path: &str, bytes: &[u8], executable: bool) -> bool {
+    path == TOOL_MANIFEST_PATH
+        || matches!(path, "HOOK.md" | "hooks.json")
+        || path.starts_with("hooks/")
+        || path.starts_with("scripts/")
+        || executable
+        || bytes.starts_with(b"#!")
+        || script_extension(path)
 }
 
 fn script_extension(path: &str) -> bool {

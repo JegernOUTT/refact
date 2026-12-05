@@ -141,3 +141,28 @@ async fn local_pack_resolution_is_contained_and_rejects_ambiguous_path_spellings
         ));
     }
 }
+
+#[test]
+fn modes_are_not_lost_when_scoping_or_hashing_a_candidate() {
+    fn candidate(executable: bool) -> ResolvedPack {
+        let mut tree = SourceTree::default();
+        tree.insert("packs/example/SKILL.md".into(), pack("example", "Fixture"))
+            .unwrap();
+        tree.insert_regular(
+            "packs/example/check".into(),
+            b"preview".to_vec(),
+            executable,
+        )
+        .unwrap();
+        let tree = tree.scoped("packs").unwrap();
+        select(resolve_tree(tree, "fixture", None).unwrap(), None).unwrap()
+    }
+    let plain = candidate(false);
+    let runnable = candidate(true);
+    assert_eq!(plain.files, runnable.files);
+    assert_eq!(
+        runnable.executable.into_iter().collect::<Vec<_>>(),
+        ["check"]
+    );
+    assert_ne!(plain.metadata.candidate_id, runnable.metadata.candidate_id);
+}

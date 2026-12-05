@@ -11,7 +11,7 @@ use super::{bridge::Live, SkillToolError as Error};
 use crate::{
     ext::{
         config_dirs::get_skill_roots,
-        skill_catalogs,
+        skill_catalogs, skill_review,
         skill_sources::{self, SourceContext},
     },
     chat::tools::ForcedAsk,
@@ -196,6 +196,8 @@ impl NestedDispatcher {
         .await
         .map_err(source_error)?;
         if function == SKILL_ACTIVATE_SOURCE {
+            let origin = resolved.review_origin;
+            let public_preview = resolved.public_preview;
             let candidate = text("candidate_id")
                 .filter(|id| id.len() == 70 && id.starts_with("pack1_"))
                 .ok_or(Error::InputSchema)?;
@@ -206,7 +208,23 @@ impl NestedDispatcher {
                 ));
             }
             let metadata = selected.metadata.clone();
-            self.approve_skill_source(function, call_id, kwargs, format!("Temporarily activate {} ({}) in this chat only. This can add untrusted instructions to the conversation; no scripts run, tools are not granted, and nothing is installed.", metadata.name, metadata.candidate_id), ForcedAsk::SkillSourceActivation, approval).await?;
+            let review = skill_review::describe(
+                &selected,
+                &format!("{} / {}", origin, selected.metadata.path),
+                None,
+                public_preview,
+            )
+            .map_err(Error::Source)?;
+            let preview = skill_review::activation_preview(&review).map_err(Error::Source)?;
+            self.approve_skill_source(
+                function,
+                call_id,
+                kwargs,
+                preview,
+                ForcedAsk::SkillSourceActivation,
+                approval,
+            )
+            .await?;
             let latest = self.live_skill_authority().await?;
             let arguments = kwargs["arguments"].as_str().unwrap_or_default();
             let activation = crate::ext::skill_activation::activate_temporary(
@@ -224,7 +242,7 @@ impl NestedDispatcher {
                 .apply_skill_activation(activation)
                 .map_err(Error::Source)?;
             return Ok(
-                json!({"name": metadata.name, "candidate_id": metadata.candidate_id, "changed": changed, "scope":"chat", "installed":false}),
+                json!({"name": metadata.name, "candidate_id": metadata.candidate_id, "changed": changed, "scope":"chat", "installed":false,"digest":review.report.digest}),
             );
         }
         debug_assert_eq!(function, SKILL_INSPECT);

@@ -310,6 +310,7 @@ pub fn check_path(path: &str, allow_empty: bool) -> Result<(), SourceError> {
 #[derive(Default)]
 pub struct SourceTree {
     files: BTreeMap<String, Vec<u8>>,
+    executable: std::collections::BTreeSet<String>,
     folded: std::collections::HashMap<String, String>,
     total: usize,
 }
@@ -324,6 +325,19 @@ impl SourceTree {
     }
 
     pub fn insert(&mut self, path: String, bytes: Vec<u8>) -> Result<(), SourceError> {
+        self.insert_regular(path, bytes, false)
+    }
+
+    pub fn is_executable(&self, path: &str) -> bool {
+        self.executable.contains(path)
+    }
+
+    pub fn insert_regular(
+        &mut self,
+        path: String,
+        bytes: Vec<u8>,
+        executable: bool,
+    ) -> Result<(), SourceError> {
         check_path(&path, false)?;
         if self.files.len() >= MAX_TREE_ENTRIES || bytes.len() > MAX_TREE_BYTES - self.total {
             return Err(SourceError::LimitExceeded);
@@ -358,6 +372,9 @@ impl SourceTree {
         {
             return Err(SourceError::UnsafePath);
         }
+        if executable {
+            self.executable.insert(path.clone());
+        }
         self.total += bytes.len();
         self.files.insert(path, bytes);
         Ok(())
@@ -372,7 +389,11 @@ impl SourceTree {
         let prefix = format!("{path}/");
         for (key, value) in self.files {
             if let Some(key) = key.strip_prefix(&prefix) {
-                scoped.insert(key.to_owned(), value)?;
+                scoped.insert_regular(
+                    key.to_owned(),
+                    value,
+                    self.executable.contains(&format!("{prefix}{key}")),
+                )?;
             }
         }
         if scoped.files.is_empty() {
@@ -393,9 +414,54 @@ pub struct PackMetadata {
     pub model_invocable: bool,
 }
 
+pub fn staged_requirements(raw: &str) -> Result<crate::preflight::Requirements, String> {
+    let (mapping, _) =
+        split_frontmatter(raw, false).map_err(|_| "Invalid staged SKILL.md frontmatter")?;
+    crate::preflight::requirements_from_frontmatter(&serde_yaml::Value::Mapping(mapping))
+        .map_err(|e| e.to_string())
+}
+
+/// Public names only; inline hook command bodies are deliberately not copied.
+pub fn staged_inline_hooks(raw: &str) -> Result<Vec<String>, String> {
+    let (fm, _) =
+        split_frontmatter(raw, false).map_err(|_| "Invalid staged SKILL.md frontmatter")?;
+    let Some(hooks) = fm.get("hooks").and_then(|hooks| hooks.as_mapping()) else {
+        return Ok(Vec::new());
+    };
+    if hooks.len() > 64 {
+        return Err("Too many inline hook declarations".into());
+    }
+    hooks
+        .keys()
+        .map(|key| {
+            key.as_str()
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.len() <= 64
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                })
+                .map(str::to_owned)
+                .ok_or_else(|| "Invalid inline hook name".to_owned())
+        })
+        .collect()
+}
+
+/// Reparse the exact personalized bytes; never validate a different SKILL.md.
+pub fn validate_staged_skill(raw: &str, name: &str) -> Result<(), SourceError> {
+    if raw.len() as u64 > MAX_SKILL_BYTES {
+        return Err(SourceError::LimitExceeded);
+    }
+    parse_skill(raw, name, Path::new(""), &CommandSource::GlobalRefact)
+        .map(|_| ())
+        .map_err(|_| SourceError::InvalidPack)
+}
+
 pub struct ResolvedPack {
     pub metadata: PackMetadata,
     pub files: BTreeMap<String, Vec<u8>>,
+    pub executable: std::collections::BTreeSet<String>,
     pub skill: ResolvedSkill,
 }
 
@@ -474,10 +540,11 @@ pub fn resolve_tree(
             continue;
         };
         let mut digest = Sha256::new();
-        digest.update(b"refact-skill-pack-v1\0");
+        digest.update(b"refact-skill-pack-v2\0");
         let mut files = BTreeMap::new();
-        for (path, bytes) in tree.files.range(prefix.clone()..) {
-            let Some(path) = path.strip_prefix(&prefix) else {
+        let mut executable = std::collections::BTreeSet::new();
+        for (full_path, bytes) in tree.files.range(prefix.clone()..) {
+            let Some(path) = full_path.strip_prefix(&prefix) else {
                 break;
             };
             // A nested pack has its own identity and companions.
@@ -494,6 +561,11 @@ pub fn resolve_tree(
             }
             add(&mut digest, path.as_bytes());
             add(&mut digest, bytes);
+            let is_executable = tree.is_executable(full_path);
+            digest.update([u8::from(is_executable)]);
+            if is_executable {
+                executable.insert(path.to_owned());
+            }
             files.insert(path.to_owned(), bytes.clone());
         }
         let content = format!("{:x}", digest.finalize());
@@ -513,6 +585,7 @@ pub fn resolve_tree(
                 model_invocable: !full.index.disable_model_invocation,
             },
             files,
+            executable,
             skill: ResolvedSkill {
                 full,
                 path: PathBuf::new(),
@@ -556,6 +629,19 @@ pub async fn read_source_text(
 /// Load a contained directory without following symlinks. Files are opened
 /// relative to a pinned boundary with the same no-follow reader as discovery.
 pub async fn directory_tree(boundary: &Path, relative: &str) -> Result<SourceTree, SourceError> {
+    read_directory_tree(boundary, relative, false).await
+}
+
+/// Read an install baseline without silently omitting unsupported files.
+pub async fn installed_tree(boundary: &Path, relative: &str) -> Result<SourceTree, SourceError> {
+    read_directory_tree(boundary, relative, true).await
+}
+
+async fn read_directory_tree(
+    boundary: &Path,
+    relative: &str,
+    strict: bool,
+) -> Result<SourceTree, SourceError> {
     check_path(relative, true)?;
     let boundary = dunce::canonicalize(boundary).map_err(|_| SourceError::NotFound)?;
     let mut tree = SourceTree::default();
@@ -584,6 +670,9 @@ pub async fn directory_tree(boundary: &Path, relative: &str) -> Result<SourceTre
                 .into_string()
                 .map_err(|_| SourceError::UnsafePath)?;
             if name.eq_ignore_ascii_case(".git") {
+                if strict {
+                    return Err(SourceError::UnsafePath);
+                }
                 continue;
             }
             let path = if dir.is_empty() {
@@ -599,7 +688,7 @@ pub async fn directory_tree(boundary: &Path, relative: &str) -> Result<SourceTre
             if kind.is_dir() {
                 pending.push(path);
             } else if kind.is_file() {
-                let bytes = crate::file_io::read_bytes(
+                let (bytes, executable) = crate::file_io::read_regular(
                     &boundary,
                     &Path::new(relative).join(&path),
                     (MAX_TREE_BYTES - tree.total) as u64,
@@ -609,7 +698,7 @@ pub async fn directory_tree(boundary: &Path, relative: &str) -> Result<SourceTre
                     crate::file_io::ReadError::TooLarge => SourceError::LimitExceeded,
                     _ => SourceError::UnsafePath,
                 })?;
-                tree.insert(path, bytes)?;
+                tree.insert_regular(path, bytes, executable)?;
             } else {
                 return Err(SourceError::UnsafePath);
             }

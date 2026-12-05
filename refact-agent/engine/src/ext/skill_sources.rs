@@ -133,6 +133,9 @@ pub(crate) struct ResolvedSource {
     pub catalog_id: Option<String>,
     pub version: Option<String>,
     pub provider: Option<refact_skills::catalog::CatalogProvider>,
+    pub review_origin: String,
+    pub clawhub_identity: Option<(String, String, String)>,
+    pub public_preview: bool,
 }
 
 impl SourceContext<'_> {
@@ -142,6 +145,32 @@ impl SourceContext<'_> {
         if let Some(id) = &input.catalog_id {
             identity.push_str(id);
         }
+        let mut review_origin = match &source {
+            PackSource::Local {
+                path,
+            } => format!("Workspace directory: {path}"),
+            PackSource::Git {
+                repository,
+                path,
+                ..
+            } => format!("Git: {repository} (subdirectory: {path})"),
+            PackSource::Bundle {
+                url,
+                path,
+            } => {
+                if let Some(v) = &input.clawhub {
+                    format!("ClawHub: {}/{} (version {})", v.owner, v.slug, v.version)
+                } else {
+                    let mut url = url.clone();
+                    url.set_query(None);
+                    format!("ZIP: {url} (subdirectory: {path})")
+                }
+            }
+            PackSource::Marketplace {
+                id, ..
+            } => format!("Configured marketplace: {id}"),
+        };
+        let mut public_preview = source.remote_url().is_some();
         let packs = match &source {
             PackSource::Local {
                 path,
@@ -207,6 +236,8 @@ impl SourceContext<'_> {
                 item,
             } => {
                 let (definition, root) = marketplace_root(self.app, id).await?;
+                public_preview =
+                    definition.source_kind == market::MarketplaceSourceKind::BuiltinEmbedded;
                 // Use the existing manifest/scan adapter to preserve configured IDs.
                 let entry = if let Some(item) = item {
                     let entries = market::load_items_for_source(
@@ -229,11 +260,27 @@ impl SourceContext<'_> {
                     .map(|entry| entry.path.trim_start_matches("./"))
                     .unwrap_or_default();
                 identity.push_str(
-                    &serde_json::to_string(&(definition.repo_url, path))
+                    &serde_json::to_string(&(&definition.repo_url, path))
                         .map_err(|_| E::InvalidSource)?,
                 );
+                review_origin.push_str(&format!(" (subdirectory: {path})"));
+                if let Some(url) = &definition
+                    .repo_url
+                    .as_deref()
+                    .filter(|url| !market::is_local_source(url))
+                    .and_then(|url| Url::parse(url).ok())
+                {
+                    if url.username().is_empty()
+                        && url.password().is_none()
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                    {
+                        review_origin.push_str(&format!(" — {url}"));
+                    }
+                }
                 let tree = pack::directory_tree(&root, path).await?;
                 self.audit(&root.join(path), &tree)?;
+                // Cached checkout contents may differ from HEAD; the exact tree digest is the revision.
                 let mut packs = pack::resolve_tree(tree, &identity, None)?;
                 if entry.is_some() {
                     packs.retain(|pack| pack.metadata.path.is_empty());
@@ -250,6 +297,9 @@ impl SourceContext<'_> {
             catalog_id: input.catalog_id,
             version: input.version,
             provider: input.provider,
+            review_origin,
+            clawhub_identity: input.clawhub.map(|v| (v.owner, v.slug, v.version)),
+            public_preview,
         })
     }
 
@@ -626,7 +676,11 @@ fn zip_tree(bytes: Vec<u8>, subdir: &str) -> Result<SourceTree, E> {
             .read_to_end(&mut bytes)
             .map_err(|_| E::InvalidPack)?;
         remaining = remaining.checked_sub(bytes.len()).ok_or(E::LimitExceeded)?;
-        tree.insert(path.into(), bytes)?;
+        tree.insert_regular(
+            path.into(),
+            bytes,
+            entry.unix_mode().is_some_and(|m| m & 0o111 != 0),
+        )?;
     }
     Ok(tree)
 }
@@ -829,7 +883,11 @@ fn git_tree(
                 0o100644 | 0o100755 => {
                     let blob = repo.find_blob(entry.id()).map_err(|_| E::InvalidPack)?;
                     *remaining = remaining.checked_sub(blob.size()).ok_or(E::LimitExceeded)?;
-                    out.insert(path, blob.content().to_vec())?;
+                    out.insert_regular(
+                        path,
+                        blob.content().to_vec(),
+                        entry.filemode() == 0o100755,
+                    )?;
                 }
                 _ => return Err(E::UnsafePath),
             }

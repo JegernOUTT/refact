@@ -229,7 +229,7 @@ use crate::http::routers::v1::ext_marketplace_sources::{
 };
 use crate::http::routers::v1::skills_marketplace::{
     handle_v1_skill_catalogs_get, handle_v1_skill_source_inspect, handle_v1_skills_marketplace_get,
-    handle_v1_skills_marketplace_install,
+    handle_v1_skills_marketplace_install, handle_v1_skills_marketplace_stage,
 };
 use crate::http::routers::v1::commands_marketplace::{
     handle_v1_commands_marketplace_get, handle_v1_commands_marketplace_install,
@@ -1104,6 +1104,7 @@ fn marketplace_skills_routes() -> Router<AppState> {
         .route("/skills/marketplace", get(handle_v1_skills_marketplace_get))
         .route("/skills/marketplace/catalogs", get(handle_v1_skill_catalogs_get))
         .route("/skills/marketplace/inspect", post(handle_v1_skill_source_inspect))
+        .route("/skills/marketplace/stage", post(handle_v1_skills_marketplace_stage))
         .route(
             "/skills/marketplace/install",
             post(handle_v1_skills_marketplace_install),

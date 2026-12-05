@@ -1,7 +1,15 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import classNames from "classnames";
 import { AlertTriangle, File, Globe } from "lucide-react";
-import type { ExtensionMarketplaceItem } from "../../services/refact/extensionsMarketplace";
+import type {
+  ExtensionMarketplaceItem,
+  SkillReviewApproval,
+  StageMarketplaceSkillResponse,
+} from "../../services/refact/extensionsMarketplace";
+import {
+  StagedSkillReviewPanel,
+  type StagedSkillReviewSnapshot,
+} from "../SkillsMarketplace/StagedSkillReviewPanel";
 import {
   Badge,
   Button,
@@ -20,10 +28,16 @@ type MarketplaceInstallDialogProps = {
   isConflict: boolean;
   error: string | null;
   onOpenChange: (open: boolean) => void;
+  onStage?: (
+    scope: "local" | "global",
+    params: Record<string, string>,
+    overwrite: boolean,
+  ) => Promise<StageMarketplaceSkillResponse>;
   onInstall: (
     scope: "local" | "global",
     params: Record<string, string>,
     overwrite: boolean,
+    approval?: SkillReviewApproval,
   ) => void;
 };
 
@@ -38,6 +52,7 @@ export const MarketplaceInstallDialog: React.FC<
   error,
   onOpenChange,
   onInstall,
+  onStage,
 }) => {
   const [scope, setScope] = useState<"local" | "global">(
     hasProjectRoot ? "local" : "global",
@@ -62,12 +77,68 @@ export const MarketplaceInstallDialog: React.FC<
     }
   }, [item?.id, item?.params]);
 
-  const handleInstallClick = (overwrite: boolean) => {
+  const [review, setReview] = useState<StageMarketplaceSkillResponse | null>(
+    null,
+  );
+  const [stageError, setStageError] = useState<string | null>(null);
+  const [canReviewReplacement, setCanReviewReplacement] = useState(false);
+  const [isStaging, setIsStaging] = useState(false);
+  const requestGeneration = useRef(0);
+  useEffect(() => {
+    requestGeneration.current += 1;
+    setReview(null);
+    setCanReviewReplacement(false);
+    setStageError(null);
+    setIsStaging(false);
+  }, [open, item?.source_id, item?.id, scope, paramValues]);
+
+  const handleInstallClick = async (overwrite: boolean) => {
     const params: Record<string, string> = {};
     for (const [k, v] of Object.entries(paramValues)) {
       if (v !== undefined) params[k] = v;
     }
-    onInstall(scope, params, overwrite);
+    if (!onStage) {
+      onInstall(scope, params, overwrite);
+      return;
+    }
+    if (review) {
+      setReview(null);
+      onInstall(scope, params, review.review.change.kind === "update", {
+        stage_id: review.stage_id,
+        digest: review.review.digest,
+      });
+      return;
+    }
+    const generation = ++requestGeneration.current;
+    setIsStaging(true);
+    setStageError(null);
+    try {
+      const staged = await onStage(scope, params, overwrite);
+      if (generation === requestGeneration.current) setReview(staged);
+    } catch (err) {
+      if (generation !== requestGeneration.current) return;
+      if (
+        err &&
+        typeof err === "object" &&
+        "status" in err &&
+        err.status === 409
+      ) {
+        setCanReviewReplacement(true);
+        setStageError(
+          "Already installed in this scope. Review the replacement or select another scope.",
+        );
+      } else {
+        const data =
+          err && typeof err === "object" && "data" in err ? err.data : null;
+        setStageError(
+          typeof data === "string"
+            ? data
+            : "Unable to stage this skill for review.",
+        );
+      }
+    } finally {
+      if (generation === requestGeneration.current) setIsStaging(false);
+    }
   };
 
   return (
@@ -159,7 +230,7 @@ export const MarketplaceInstallDialog: React.FC<
             </div>
           )}
 
-          {isConflict && (
+          {isConflict && !onStage && (
             <div className={classNames(styles.notice, styles.noticeWarning)}>
               <Icon icon={AlertTriangle} tone="warning" />
               <p className={styles.smallText}>
@@ -170,17 +241,45 @@ export const MarketplaceInstallDialog: React.FC<
             </div>
           )}
 
-          {error && !isConflict && <p className={styles.errorText}>{error}</p>}
+          {error && (!isConflict || onStage) && (
+            <p className={styles.errorText}>{error}</p>
+          )}
+          {stageError && (
+            <p role="alert" className={styles.errorText}>
+              {stageError}
+            </p>
+          )}
+          {review && (
+            <StagedSkillReviewPanel
+              snapshot={toStagedSkillReviewSnapshot(review.review)}
+              headingLevel={3}
+            />
+          )}
         </div>
 
         <div className={styles.cardActionRow}>
           <Dialog.Close asChild>
             <Button variant="soft">Cancel</Button>
           </Dialog.Close>
-          {isConflict ? (
+          {onStage ? (
             <Button
               variant="primary"
-              onClick={() => handleInstallClick(true)}
+              loading={isStaging || isInstalling}
+              disabled={!item || isStaging || isInstalling}
+              onClick={() => void handleInstallClick(canReviewReplacement)}
+            >
+              {review
+                ? review.review.change.kind === "update"
+                  ? "Apply reviewed update"
+                  : "Install reviewed skill"
+                : canReviewReplacement
+                  ? "Review replacement"
+                  : "Review skill"}
+            </Button>
+          ) : isConflict ? (
+            <Button
+              variant="primary"
+              onClick={() => void handleInstallClick(true)}
               disabled={!item || isInstalling}
               loading={isInstalling}
             >
@@ -189,7 +288,7 @@ export const MarketplaceInstallDialog: React.FC<
           ) : (
             <Button
               variant="primary"
-              onClick={() => handleInstallClick(false)}
+              onClick={() => void handleInstallClick(false)}
               disabled={!item || isInstalling}
               loading={isInstalling}
             >
@@ -201,3 +300,45 @@ export const MarketplaceInstallDialog: React.FC<
     </Dialog>
   );
 };
+
+function toStagedSkillReviewSnapshot(
+  review: StageMarketplaceSkillResponse["review"],
+): StagedSkillReviewSnapshot {
+  const labels = {
+    platform_any_of: "Platform (any of)",
+    binary: "Executable",
+    binary_any_of: "Executable (any of)",
+    runtime: "Runtime",
+    environment: "Environment variable",
+  };
+  const observations = {
+    present: "present",
+    absent: "absent",
+    unknown: "not verified",
+  };
+  return {
+    ...review,
+    provenance: { ...review.provenance, source: review.origin },
+    inlineHooks: review.inline_hooks,
+    prerequisites: [
+      ...review.prerequisites.checks.map(({ kind, status, names }) => ({
+        name: `${labels[kind]}: ${names.map(({ name }) => name).join(" or ")}`,
+        status,
+        detail: names
+          .map(
+            ({ name, observation }) => `${name}: ${observations[observation]}`,
+          )
+          .join("; "),
+      })),
+      ...(review.compatibility_declared
+        ? [
+            {
+              name: "Author compatibility declaration",
+              status: "unknown" as const,
+              detail: "Informational only; not evaluated",
+            },
+          ]
+        : []),
+    ],
+  };
+}
