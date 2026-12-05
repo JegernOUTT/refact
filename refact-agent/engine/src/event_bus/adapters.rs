@@ -665,7 +665,9 @@ async fn forward_chat(
                 _ => Topic::ChatThread,
             };
             let snapshot = event["type"] == "snapshot";
-            let skill_update = event["type"] == "thread_updated" && event["params"].get("active_skills").is_some();
+            // ThreadUpdated flattens its params into the event envelope.
+            let skill_update =
+                event["type"] == "thread_updated" && event.get("active_skills").is_some();
             if snapshot || skill_update {
                 let locked = session.lock().await;
                 if locked.closed {
@@ -912,35 +914,66 @@ mod tests {
     #[tokio::test]
     async fn chat_skills_projection_updates_all_active_skills_without_reconnect() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        *app.workspace.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
         let id = uuid::Uuid::new_v4().to_string();
         let key = chat_key(&gcx, Topic::ChatSkills, &id);
-        let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
-        gcx.chat_sessions.write().await.insert(id.clone(), session.clone());
-        let mut conn = subscribe(&gcx, vec![(key, None)], true).await;
-        let _worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(chat_forward(
-            Arc::downgrade(&gcx), id, session.clone(),
-        )));
-        let _initial = data(&mut conn).await;
+        let mut live = ChatSession::new(id.clone());
+        live.work_project_root = Some(root);
+        let session = Arc::new(tokio::sync::Mutex::new(live));
+        gcx.chat_sessions.write().await.insert(id, session.clone());
+        let mut conn = subscribe(&gcx, vec![(key.clone(), None)], true).await;
+        let _worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(chats(app)));
+        let initial = data(&mut conn).await;
+        assert_eq!(initial.topic, key.topic);
+        assert_eq!(initial.scope, key.scope);
+        assert_eq!(initial.data_type, DataType::Snapshot);
+        assert_eq!(initial.payload["skills_available"], 0);
+        assert_eq!(initial.payload["skills_included"], json!([]));
+        assert_eq!(initial.payload["active_skill"], Value::Null);
+
         let pin = |id: &str| refact_chat_api::ActiveSkill {
-            id: id.into(), revision: "exact-revision".into(),
+            id: id.into(),
+            revision: "exact-revision".into(),
             origin: refact_chat_api::SkillActivationOrigin::Slash,
             arguments: "not part of chat.skills".into(),
         };
-        {
-            let mut live = session.lock().await;
-            live.thread.skills_status = Some(refact_chat_api::SkillsStatus {
-                automatic_context_off: Some(true), ..Default::default()
-            });
-            live.install_skill_pins(vec![pin("first")]);
+        let summary = |id: &str| json!({
+            "id": id, "revision": "exact-revision", "origin": "slash"
+        });
+        for (offset, (pins, summaries)) in [
+            (vec![pin("first")], vec![summary("first")]),
+            (
+                vec![pin("first"), pin("temporary:second")],
+                vec![summary("first"), summary("temporary:second")],
+            ),
+            (vec![], vec![]),
+        ].into_iter().enumerate() {
+            {
+                let mut live = session.lock().await;
+                live.thread.skills_status = Some(refact_chat_api::SkillsStatus {
+                    automatic_context_off: Some(true),
+                    ..Default::default()
+                });
+                live.install_skill_pins(pins);
+            }
+            let update = data(&mut conn).await;
+            assert_eq!(update.topic, key.topic);
+            assert_eq!(update.scope, key.scope);
+            assert_eq!(update.data_type, DataType::Snapshot);
+            assert_eq!(update.epoch, initial.epoch);
+            assert_eq!(update.seq.0, initial.seq.0 + offset as u64 + 1);
+            assert_eq!(update.payload["automatic_context_off"], true);
+            if summaries.is_empty() {
+                assert_eq!(update.payload["active_skill"], Value::Null);
+                assert!(update.payload.get("active_skills").is_none());
+            } else {
+                assert_eq!(update.payload["active_skill"], "first");
+                assert_eq!(update.payload["active_skills"], json!(summaries));
+            }
         }
-        let first = data(&mut conn).await;
-        assert_eq!(first.payload["automatic_context_off"], true);
-        assert_eq!(first.payload["active_skills"][0]["id"], "first");
-        session.lock().await.install_skill_pins(vec![pin("first"), pin("temporary:second")]);
-        let second = data(&mut conn).await;
-        assert_eq!(second.payload["active_skills"][0]["id"], "first");
-        assert_eq!(second.payload["active_skills"][1]["id"], "temporary:second");
-        assert!(second.payload["active_skills"][1].get("arguments").is_none());
     }
 
     #[tokio::test]
