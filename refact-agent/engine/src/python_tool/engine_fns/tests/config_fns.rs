@@ -76,7 +76,10 @@ async fn modes_skills_lists_skills_and_the_trigger_setting() {
         "---\nname: zone-skill\ndescription: Zone skill\n---\nBody\n",
     )
     .unwrap();
-    let out = result(&run(&app, "(await engine('modes.skills'))['data']").await);
+    commit_agent_policy(&app, &project(&dir)).await;
+    let listed = run(&app, "(await engine('modes.skills'))['data']").await;
+    assert_ne!(listed.tool_failed, Some(true), "{:?}", listed.extra);
+    let out = result(&listed);
     assert!(
         out["skills"]
             .as_array()
