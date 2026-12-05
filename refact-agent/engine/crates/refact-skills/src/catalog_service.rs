@@ -110,6 +110,17 @@ struct Cached {
     diagnostics: Vec<CatalogDiagnostic>,
 }
 
+/// Network capability for a requested normalized provider, independent of credentials.
+pub fn provider_needs_network(id: &str) -> Option<bool> {
+    if id.starts_with("custom:") {
+        return Some(false);
+    }
+    CATALOG_PROVIDERS
+        .into_iter()
+        .find(|p| provider_info(*p).id == id)
+        .map(|p| p != CatalogProvider::OpenAiPlugins)
+}
+
 impl<T: CatalogTransport> CatalogClient<T> {
     pub fn new(transport: T) -> Self {
         Self {
@@ -132,6 +143,27 @@ impl<T: CatalogTransport> CatalogClient<T> {
         provider_filter: Option<&str>,
         credentials: impl Fn(CatalogProvider) -> Option<String>,
     ) -> Result<CatalogResults, CatalogInputError> {
+        self.discover_inner(config, query, provider_filter, credentials, true)
+            .await
+    }
+
+    pub async fn discover_offline(
+        &self,
+        config: &CatalogConfig,
+        query: &str,
+    ) -> Result<CatalogResults, CatalogInputError> {
+        self.discover_inner(config, Some(query), None, |_| None, false)
+            .await
+    }
+
+    async fn discover_inner(
+        &self,
+        config: &CatalogConfig,
+        query: Option<&str>,
+        provider_filter: Option<&str>,
+        credentials: impl Fn(CatalogProvider) -> Option<String>,
+        network: bool,
+    ) -> Result<CatalogResults, CatalogInputError> {
         use CatalogOperation::*;
         let raw = query.unwrap_or_default();
         if raw.len() > MAX_QUERY_BYTES || raw.chars().any(char::is_control) {
@@ -144,7 +176,7 @@ impl<T: CatalogTransport> CatalogClient<T> {
             .into_iter()
             .filter(|p| matches_filter(provider_info(*p).id))
             .map(|provider| {
-                self.discover_provider(config, provider, operation, query, &credentials)
+                self.discover_provider(config, provider, operation, query, &credentials, network)
             });
         let mut results = futures::future::join_all(remote).await;
         for source in config
@@ -197,6 +229,7 @@ impl<T: CatalogTransport> CatalogClient<T> {
         operation: CatalogOperation,
         query: &str,
         credentials: &impl Fn(CatalogProvider) -> Option<String>,
+        network: bool,
     ) -> (CatalogProviderReport, Vec<CatalogItem>) {
         let info = provider_info(provider);
         let mut report = CatalogProviderReport {
@@ -217,6 +250,18 @@ impl<T: CatalogTransport> CatalogClient<T> {
         // The snapshot is searched locally, not via an upstream search API.
         if provider == CatalogProvider::OpenAiPlugins {
             let items = filter_local(&mut report, config::openai_snapshot(), query);
+            return (report, items);
+        }
+        if !network {
+            let items =
+                if let Some((items, diagnostics)) = self.cache_get(provider, operation, query) {
+                    report.item_count = items.len();
+                    report.diagnostics = diagnostics;
+                    items
+                } else {
+                    report.reason = Some("Offline mode; no cached response for this query.");
+                    Vec::new()
+                };
             return (report, items);
         }
         let token = match provider.discovery_access(operation) {
@@ -384,6 +429,52 @@ impl<T: CatalogTransport> CatalogClient<T> {
         }
         report.item_count = items.len();
         (report, items)
+    }
+
+    /// Resolve an exact opaque search ID without sending it or its query upstream.
+    /// Authenticated responses are intentionally not part of the shared cache.
+    pub fn exact_candidate(&self, config: &CatalogConfig, id: &str) -> Option<CatalogHit> {
+        let matches = |source: &str, item: &CatalogItem| {
+            let hit = CatalogHit {
+                source_id: source.to_owned(),
+                item: item.clone(),
+            };
+            (crate::search::SearchCandidate::catalog(&hit)
+                .candidate_key()
+                .as_str()
+                == id)
+                .then_some(hit)
+        };
+        for source in config.custom.iter().filter(|source| source.enabled) {
+            if let Some(hit) = source
+                .items
+                .iter()
+                .find_map(|item| matches(&source.id, item))
+            {
+                return Some(hit);
+            }
+        }
+        let provider = CatalogProvider::OpenAiPlugins;
+        if config.is_enabled(provider) {
+            if let Some(hit) = config::openai_snapshot()
+                .iter()
+                .find_map(|item| matches(provider_info(provider).id, item))
+            {
+                return Some(hit);
+            }
+        }
+        let mut cache = self.cache.lock().expect("catalog cache lock poisoned");
+        cache.retain(|(_, entry)| entry.inserted.elapsed() < CACHE_TTL);
+        cache
+            .iter()
+            .rev()
+            .filter(|(key, _)| config.is_enabled(key.provider))
+            .find_map(|(key, entry)| {
+                entry
+                    .items
+                    .iter()
+                    .find_map(|item| matches(provider_info(key.provider).id, item))
+            })
     }
 
     fn cache_get(

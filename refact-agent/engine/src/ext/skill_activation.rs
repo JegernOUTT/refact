@@ -32,6 +32,7 @@ pub(crate) struct Activation {
     pub(crate) raw_sha256: [u8; 32],
     pub instructions: String,
     pub settings: SkillSettings,
+    temporary_scope: Option<(Option<ExecutionScope>, PathBuf)>,
 }
 
 #[derive(Debug, Clone)]
@@ -323,6 +324,7 @@ async fn activate_pack(
         },
         companion_dir: (!embedded).then(|| skill.skill_dir.clone()),
         raw_sha256: Sha256::digest(pack.raw_content.as_bytes()).into(),
+        temporary_scope: None,
         instructions: if embedded {
             // Embedded packs have no host directory or template arguments.
             if body.len() > MAX_INSTRUCTION_BYTES {
@@ -353,6 +355,41 @@ async fn activate_pack(
                         .and_then(serde_yaml::Value::as_str)
                 })
                 .map(str::to_owned),
+        },
+    })
+}
+
+/// Keep approved source instructions in this live session only. Do not use
+/// host paths, expand companion includes, or confer provider/tool authority.
+pub(crate) fn activate_temporary(
+    pack: refact_skills::pack_source::ResolvedPack,
+    arguments: &str,
+    scope: Option<ExecutionScope>,
+    project: PathBuf,
+) -> Result<Activation, String> {
+    if !pack.metadata.model_invocable || arguments.len() > MAX_ARGUMENT_BYTES {
+        return Err("Invalid arguments or skill does not permit model invocation".into());
+    }
+    let instructions = render(&pack.skill.full.body, &pack.skill.full, arguments, "", None)?;
+    let mut digest = Sha256::new();
+    digest.update(pack.metadata.candidate_id.as_bytes());
+    digest.update(arguments.as_bytes());
+    Ok(Activation {
+        pin: ActiveSkill {
+            id: format!("temporary:{}", pack.metadata.name),
+            revision: format!("{:x}", digest.finalize()),
+            origin: Origin::Model,
+            arguments: arguments.into(),
+        },
+        companion_dir: None,
+        raw_sha256: Sha256::digest(pack.skill.raw_content.as_bytes()).into(),
+        temporary_scope: Some((scope, project)),
+        instructions,
+        settings: SkillSettings {
+            allowed: Vec::new(),
+            denied: Vec::new(),
+            requested_model: None,
+            requested_effort: None,
         },
     })
 }
@@ -397,7 +434,7 @@ pub(crate) async fn refresh_chat_skills_with_startup(
 ) {
     use super::skills_context::{load_skills_config, SkillsAutoTrigger};
     use refact_chat_api::SkillsStatus;
-    let (thread, observed_pins, message, lease) = {
+    let (thread, observed_pins, message, lease, temporary) = {
         let live = session.lock().await;
         let message = live
             .messages
@@ -410,6 +447,11 @@ pub(crate) async fn refresh_chat_skills_with_startup(
             live.thread.active_skills.clone(),
             message,
             live.runner_lease.as_ref().map(|(token, _)| token.clone()),
+            live.active_skill_instances
+                .iter()
+                .filter(|skill| skill.temporary_scope.is_some())
+                .cloned()
+                .collect::<Vec<_>>(),
         )
     };
     let scope = ExecutionScope::from_thread(&thread);
@@ -467,6 +509,28 @@ pub(crate) async fn refresh_chat_skills_with_startup(
             .iter()
             .any(|skill: &Activation| skill.pin.id == pin.id)
         {
+            continue;
+        }
+        if pin.id.starts_with("temporary:") {
+            if let Some(activation) = temporary.iter().find(|skill| {
+                skill.pin == *pin
+                    && skill
+                        .temporary_scope
+                        .as_ref()
+                        .is_some_and(|(checkout, root)| {
+                            checkout == &scope
+                                && (scope
+                                    .as_ref()
+                                    .is_some_and(|scope| scope.effective_root() == root.as_path())
+                                    || projects.last() == Some(root))
+                        })
+            }) {
+                active.push(activation.clone());
+            } else {
+                status
+                    .diagnostics
+                    .push(format!("{}: temporary activation expired", pin.id));
+            }
             continue;
         }
         let configured = match pin.origin {

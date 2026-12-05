@@ -21,3 +21,44 @@ The engine does not infer authorization from installation, activation, or a skil
 Pin content only after review. Restart the engine with a changed environment to replace or revoke operator grants. Internal temporary grants use independent cancellation tokens: the trusted snapshot owner must cancel its token on expiry or revocation. Neither grant source is accessible through tool calls.
 
 The bridge revalidates the actual activation and resolver winner, run/session and worktree scope, Code Mode availability, live skill/mode restrictions and filename privacy policy. The runner checks the pinned files before and after approval using bounded descriptor-relative opens that refuse symlinks, then executes the pinned bytes. An expired or invalid pack does not disable unrelated active packs. Binding fails closed on non-Unix platforms.
+
+
+## Source discovery
+
+`skill_search(query="meeting notes")` searches scoped installed skills, configured
+marketplace indexes already on disk, and the public catalog's offline snapshots
+or anonymous cache. Supplying `provider="clawhub"` (or another public provider)
+opts into an approval request showing the exact query. Only that query goes to
+the configured provider. Skills.sh uses its documented provisioned API; an
+unconfigured or unavailable provider is reported as such, not scraped.
+
+Ordinary `web_search` is an independent discovery route. Treat its links as
+unverified leads, not marketplace IDs or permission to fetch. Pass an exact
+`catalog_id` from `skill_search`, or an explicit source, to `skill_inspect`:
+
+```python
+await skill_inspect(source="marketplace:source-id/item-id")
+await skill_inspect(source="https://codeberg.org/team/packs.git", git_ref="refs/tags/v1", path="skills/meeting-notes")
+await skill_inspect(source="https://downloads.example.org/pack.zip")
+await skill_inspect(source="local-packs/meeting-notes")
+```
+
+Use `offset` and `limit` to page. Pack results expose canonical locators, metadata,
+resolved revision, and opaque candidate IDs; they omit instruction bodies.
+`installed_scopes` indicates a visible installed skill of the same name, not a
+claim of equal bytes. Catalog records without actionable locators are discovery
+only. Anonymous exact IDs expire with the catalog cache; repeat the original
+search if necessary. Cached configured GitHub marketplaces can be refreshed from
+the marketplace. One-off HTTPS sources do not require marketplace registration.
+Git is HTTPS-only, with explicit optional ref and relative path; SSH, local Git
+transport, arbitrary archives, and redirects are not supported.
+
+`skill_activate_source` takes the same selector and the exact inspected
+`candidate_id`. It resolves again, rejects stale IDs and requires person-only
+approval before adding instructions to the live chat. Temporary activation does
+not install a pack, grant callable tools, expand companion references, or run
+scripts. `skill_tool_search` remains exclusively for tools from eligible active
+skills. Marketplace clients can inspect via `POST /v1/skills/marketplace/inspect`
+and install via `POST /v1/skills/marketplace/install` with `source`, optional
+`git_ref`/`path`, the inspected `candidate_id`, and `scope` (`local` or `global`).
+Remote requests additionally require the client's explicit `allow_network: true`.
