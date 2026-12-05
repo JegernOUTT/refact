@@ -1015,6 +1015,25 @@ mod tests {
             panic!("expected tool message")
         };
         assert!(output.content.content_text_only().contains(GUIDE_TEXT));
+        assert_eq!(output.extra[PROVENANCE_KEY], json!(["fixture"]));
+        let policy = f.app.gcx.config_dir.join("privacy.yaml");
+        tokio::fs::write(policy, "privacy_rules:\n  tool_access:\n    providers:\n      blocked-provider:\n        mcp: []\n").await.unwrap();
+        crate::privacy::reload_privacy(f.app.gcx.clone())
+            .await
+            .unwrap();
+        let messages = std::slice::from_ref(output);
+        assert!(crate::privacy::filename_filter::check_messages(
+            &f.app.gcx,
+            messages,
+            "blocked-provider/model"
+        )
+        .is_err());
+        assert!(crate::privacy::filename_filter::check_messages(
+            &f.app.gcx,
+            messages,
+            "fixture/model"
+        )
+        .is_ok());
         assert!(output
             .content
             .content_text_only()
