@@ -6,7 +6,7 @@ import {
   useDecideSkillUpdateMutation,
   useStageSkillUpdateMutation,
 } from "../../../services/refact/extensionsMarketplace";
-import { toStagedSkillReviewSnapshot } from "../../ExtensionsMarketplace/MarketplaceInstallDialog";
+import { toStagedSkillReviewSnapshot } from "../../SkillsMarketplace/toStagedSkillReviewSnapshot";
 import { StagedSkillReviewPanel } from "../../SkillsMarketplace/StagedSkillReviewPanel";
 
 function resultMessage(result: SkillUpdateResult) {

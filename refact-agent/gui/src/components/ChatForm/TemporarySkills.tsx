@@ -4,7 +4,7 @@ import { useSkillsStatus } from "../../hooks/useSkillsStatus";
 import { commandsApi } from "../../services/refact/commands";
 import { PublicSkillCatalogs } from "../../features/SkillsMarketplace/PublicSkillCatalogs";
 import { StagedSkillReviewPanel } from "../../features/SkillsMarketplace/StagedSkillReviewPanel";
-import { toStagedSkillReviewSnapshot } from "../../features/ExtensionsMarketplace/MarketplaceInstallDialog";
+import { toStagedSkillReviewSnapshot } from "../../features/SkillsMarketplace/toStagedSkillReviewSnapshot";
 import {
   useApproveTemporarySkillMutation,
   useGetSkillsMarketplaceQuery,
