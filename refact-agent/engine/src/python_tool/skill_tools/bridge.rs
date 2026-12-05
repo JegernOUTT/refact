@@ -7,7 +7,7 @@ use std::{
 
 use refact_chat_api::{ActiveSkill, PythonCallStatus, ThreadParams};
 use refact_python_catalog::{
-    PYTHON_TOOL_NAME, SKILL_ACTIVATE_SOURCE, SKILL_INSPECT, SKILL_INSTALL, SKILL_SEARCH,
+    PYTHON_TOOL_NAME, SKILL_ENABLE, SKILL_INSPECT, SKILL_INSTALL, SKILL_SEARCH,
     SKILL_TOOL_CALL, SKILL_TOOL_SEARCH,
 };
 use refact_python_kernel::{
@@ -48,7 +48,7 @@ pub(crate) fn is_skill_helper(name: &str) -> bool {
             | SKILL_TOOL_CALL
             | SKILL_SEARCH
             | SKILL_INSPECT
-            | SKILL_ACTIVATE_SOURCE
+            | SKILL_ENABLE
             | SKILL_INSTALL
     )
 }
@@ -178,7 +178,7 @@ impl Authority<'_> {
     }
 }
 
-fn identity(
+pub(crate) fn identity(
     activation: &Activation,
     chat: &str,
     checkout: Option<PathBuf>,
@@ -186,7 +186,10 @@ fn identity(
     Some(ActiveSkillRevision {
         chat_id: chat.into(),
         checkout,
-        skill_id: activation.pin.id.clone(),
+        skill_id: match activation.temporary_snapshot {
+            Some(snapshot) => format!("temporary-{}:{}", snapshot.simple(), activation.pin.id.strip_prefix("temporary:")?),
+            None => activation.pin.id.clone(),
+        },
         canonical_root: activation.companion_dir.clone()?,
         skill_sha256: activation.raw_sha256,
     })
@@ -217,14 +220,12 @@ impl RunSkillTools {
         };
         let mut packs = Vec::new();
         for (pin, active) in candidates {
-            let Some((grant, lifetime)) = authority
-                .app
-                .python_tool
-                .skill_tool_grants
-                .for_active(&active)
-            else {
-                continue;
+            let grant = if pin.id.starts_with(crate::ext::temporary_skills::SKILL_PREFIX) {
+                crate::ext::temporary_skills::tool_grant(&*session.lock().await, &pin, &active)
+            } else {
+                authority.app.python_tool.skill_tool_grants.for_active(&active)
             };
+            let Some((grant, lifetime)) = grant else { continue; };
             let Ok(resolved) =
                 skill_activation::resolve_chat_pin(authority.app, &session, &pin).await
             else {
@@ -334,7 +335,7 @@ impl NestedDispatcher {
             }
             if matches!(
                 function,
-                SKILL_SEARCH | SKILL_INSPECT | SKILL_ACTIVATE_SOURCE | SKILL_INSTALL
+                SKILL_SEARCH | SKILL_INSPECT | SKILL_ENABLE | SKILL_INSTALL
             ) {
                 let data = self
                     .dispatch_skill_discovery(
@@ -360,7 +361,7 @@ impl NestedDispatcher {
                 .skill_tools
                 .packs
                 .iter()
-                .filter(|entry| entry.pin.id == pack);
+                .filter(|entry| entry.tools.active.skill_id == pack);
             let entry = bound.next().ok_or(Error::UnknownTool)?;
             if bound.next().is_some() {
                 return Err(Error::Stale);
@@ -393,7 +394,7 @@ impl NestedDispatcher {
                     SKILL_SEARCH => "Skill discovery searched",
                     SKILL_INSPECT => "Skill source inspected",
                     SKILL_INSTALL => "Skill installed without activation",
-                    SKILL_ACTIVATE_SOURCE => "Skill source activated for this chat",
+                    SKILL_ENABLE => "Skill source activated for this chat",
                     _ => "Skill tool completed",
                 }
                 .into();

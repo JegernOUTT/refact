@@ -471,6 +471,7 @@ pub struct ChatSession {
     pub(crate) skill_invocation: Option<crate::ext::skill_activation::Activation>,
     pub(crate) background_skill_fork: Option<tokio::task::JoinHandle<()>>,
     pub(crate) scheduled_skill_job: Option<(String, String)>,
+    pub(crate) temporary_skills: crate::ext::temporary_skills::SessionCache,
     pub(crate) active_skill_instances: Vec<crate::ext::skill_activation::Activation>,
     pub skills_available_count: usize,
     pub(crate) skill_model_index: String,

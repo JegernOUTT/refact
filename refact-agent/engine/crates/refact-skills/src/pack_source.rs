@@ -503,6 +503,7 @@ pub fn validate_staged_skill(raw: &str, name: &str) -> Result<(), SourceError> {
         .map_err(|_| SourceError::InvalidPack)
 }
 
+#[derive(Clone, Debug)]
 pub struct ResolvedPack {
     pub metadata: PackMetadata,
     pub files: BTreeMap<String, Vec<u8>>,

@@ -510,7 +510,8 @@ fn transition_completed_input(
         refact_core::active_context::legacy_rebuild_input(messages).map_err(|e| e.to_string())?;
     let active: Vec<_> = active
         .into_iter()
-        .filter(|message| !refact_chat_api::diagnostics::is_never_model_visible(message))
+        .filter(|message| !refact_chat_api::diagnostics::is_never_model_visible(message)
+            && !crate::ext::skill_activation::is_private_snapshot_update(message))
         .collect();
     let (mut prefix, tail) = crate::chat::context_rebuild::split_live_suffix(&active, live_ids);
     if !tail.is_empty() {

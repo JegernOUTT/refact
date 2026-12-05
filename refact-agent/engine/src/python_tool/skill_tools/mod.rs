@@ -8,7 +8,8 @@ mod runner;
 #[cfg(all(test, unix))]
 mod tests;
 
-pub(crate) use bridge::{is_skill_helper, is_skill_only_name, Authority, RunSkillTools};
+pub(crate) use bridge::{identity, is_skill_helper, is_skill_only_name, Authority, RunSkillTools};
+pub(crate) use inventory::{ActiveSkillRevision, SkillToolGrant};
 pub(crate) use grants::SkillToolGrants;
 use inventory::AuthorizedSkillTools;
 

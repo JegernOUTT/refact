@@ -12,7 +12,7 @@ use refact_skills::{
 };
 use serde::Serialize;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct SnapshotReview {
     #[serde(flatten)]
     pub report: ReviewReport,
@@ -21,10 +21,12 @@ pub(crate) struct SnapshotReview {
     pub inline_hooks: Vec<String>,
     pub compatibility_declared: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub invocation: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub destination: Option<ReviewDestination>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct ReviewDestination {
     pub scope: String,
     pub path: PathBuf,
@@ -81,6 +83,7 @@ pub(crate) fn describe(
         candidate_id: pack.metadata.candidate_id.clone(),
         inline_hooks,
         compatibility_declared: requirements.compatibility.is_some(),
+        invocation: None,
         destination: None,
     })
 }
@@ -146,7 +149,7 @@ pub(crate) fn tree_descriptors(tree: &SourceTree) -> Vec<StagedFile<'_>> {
 }
 
 pub(crate) fn activation_preview(snapshot: &SnapshotReview) -> Result<String, String> {
-    let instruction = "Enable for this chat only. This adds untrusted instructions. No files are installed, no scripts are run, and no tools or permissions are granted. Host checks are observations, not sandbox guarantees.\n\n";
+    let instruction = "Enable for this chat only. This adds untrusted instructions. No files are installed and no tools or permissions are granted. The reviewed invocation settings can apply on a normal chat turn. Host checks are observations, not sandbox guarantees.\n\n";
     approval_preview(snapshot, instruction)
 }
 
@@ -451,7 +454,7 @@ pub(crate) fn baseline_digest(tree: &SourceTree) -> Result<String, String> {
     review::snapshot_digest(&tree_descriptors(tree)).map_err(|e| e.to_string())
 }
 
-fn validate_payload_path(path: &str) -> Result<(), String> {
+pub(super) fn validate_payload_path(path: &str) -> Result<(), String> {
     pack_source::check_path(path, false).map_err(|e| e.to_string())?;
     if path
         .split('/')

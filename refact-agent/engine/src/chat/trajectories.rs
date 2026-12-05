@@ -7437,6 +7437,7 @@ fn apply_external_delete_to_session(
         id: chat_id.to_string(),
         ..Default::default()
     };
+    session.temporary_skills.clear();
     session.active_skill_instances.clear();
     session.skill_model_index.clear();
     session.mcp_skill_index_servers.clear();
@@ -7493,6 +7494,7 @@ fn apply_loaded_external_update_to_session(
     session.recovery_budget = None;
     session.thread = loaded.thread;
     session.thread.active_skill = session.thread.active_skills.as_ref().and_then(|skills| skills.first()).map(|skill| skill.id.clone());
+    session.temporary_skills.clear();
     session.active_skill_instances.clear();
     session.skill_model_index.clear();
     session.mcp_skill_index_servers.clear();
@@ -21225,6 +21227,7 @@ mod tests {
             skill_model_index: String::new(),
             mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),
+            temporary_skills: Default::default(),
             active_skill_instances: Vec::new(),
             pending_skill_invocation: None,
             skill_invocation: None,
@@ -21427,6 +21430,7 @@ mod tests {
             skill_model_index: String::new(),
             mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),
+            temporary_skills: Default::default(),
             active_skill_instances: Vec::new(),
             pending_skill_invocation: None,
             skill_invocation: None,

@@ -83,6 +83,7 @@ import {
 } from "../../features/Errors/informationSlice";
 import { ErrorCallout, InformationCallout } from "../Callout";
 import { PythonApprovalBar } from "./PythonApprovalBar";
+import { TemporarySkills } from "./TemporarySkills";
 import { ToolConfirmation } from "./ToolConfirmation";
 import { selectThreadConfirmationById } from "../../features/Chat/Thread";
 import { AttachImagesButton } from "../Dropzone";
@@ -991,6 +992,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     <div ref={setComposerNode} className={styles.composerRoot}>
       {notices}
       <PythonApprovalBar chatId={chatId} />
+      <TemporarySkills key={chatId} chatId={chatId} />
       <InterruptionBanner chatId={chatId} />
       <ReviewReadinessBanner chatId={chatId} />
       {visibleError && (

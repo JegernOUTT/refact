@@ -364,7 +364,7 @@ function PythonApprovalPrompt({
               <ScrollText
                 text={command}
                 label={
-                  request.tool_name === "skill_activate_source" ||
+                  request.tool_name === "skill_enable" ||
                   request.tool_name === "skill_install"
                     ? "Staged skill review"
                     : "Command"
@@ -408,12 +408,16 @@ function PythonApprovalPrompt({
             aria-describedby={describedBy}
             onClick={() => void decide("allow_once")}
           >
-            {request.tool_name === "skill_activate_source"
+            {request.tool_name === "skill_enable" &&
+            command?.startsWith("Enable for this chat only")
               ? "Enable for this chat"
-              : request.tool_name === "skill_install" &&
-                  command?.startsWith("Install these exact files")
-                ? "Install reviewed skill"
-                : "Allow once"}
+              : request.tool_name === "skill_enable" &&
+                  command?.startsWith("Read skill pack from")
+                ? "Read skill source"
+                : request.tool_name === "skill_install" &&
+                    command?.startsWith("Install these exact files")
+                  ? "Install reviewed skill"
+                  : "Allow once"}
           </Button>
           {permits && (
             <Button

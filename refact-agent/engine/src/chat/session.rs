@@ -1420,6 +1420,7 @@ impl ChatSession {
             delivery_wake_sources: Default::default(),
             landed_goal_wake: None,
             active_command: ActiveCommandContext::default(),
+            temporary_skills: Default::default(),
             active_skill_instances: Vec::new(),
             pending_skill_invocation: None,
             skill_invocation: None,
@@ -1626,6 +1627,7 @@ impl ChatSession {
             delivery_wake_sources: Default::default(),
             landed_goal_wake: None,
             active_command: ActiveCommandContext::default(),
+            temporary_skills: Default::default(),
             active_skill_instances: Vec::new(),
             pending_skill_invocation: None,
             skill_invocation: None,
@@ -3025,6 +3027,7 @@ impl ChatSession {
         self.clear_stream_and_confirmation_timestamps();
         self.release_turn_only_state();
         self.invalidate_review_readiness();
+        self.temporary_skills.clear();
         self.closed = true;
         self.state_changed.notify_waiters();
         self.delivery_capacity.notify_waiters();

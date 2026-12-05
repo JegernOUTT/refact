@@ -33,6 +33,30 @@ export type StageMarketplaceSkillRequest = {
 
 export type SkillReviewApproval = { stage_id: string; digest: string };
 
+export type TemporarySkill = {
+  snapshot_id: string;
+  name: string;
+  revision: string;
+  digest: string;
+  saved: boolean;
+  has_tools: boolean;
+  tools_authorized: boolean;
+};
+
+type TemporaryStageRequest = {
+  source: string;
+  allow_network?: boolean;
+  git_ref?: string;
+  path?: string;
+  candidate_id?: string;
+};
+
+function temporaryPath(chatId: string, action?: string) {
+  return `/v1/skills/temporary/${encodeURIComponent(chatId)}${
+    action ? `/${action}` : ""
+  }`;
+}
+
 type PrerequisiteCheck = {
   kind:
     | "platform_any_of"
@@ -57,6 +81,15 @@ export type StageMarketplaceSkillResponse = {
     origin: string;
     destination?: { scope: "local" | "global"; path: string };
     inline_hooks: string[];
+    invocation?: {
+      route: "inline" | "fork";
+      agent: string | null;
+      background: boolean;
+      model: string | null;
+      effort: string | null;
+      allowed_tools: string[];
+      denied_tools: string[];
+    };
     compatibility_declared: boolean;
     provenance: { source: string; revision?: string };
     digest: string;
@@ -154,6 +187,7 @@ export const extensionsMarketplaceApi = createApi({
   tagTypes: [
     "ExtensionMarketplaceSources",
     "SkillsMarketplace",
+    "TemporarySkills",
     "CommandsMarketplace",
     "SubagentsMarketplace",
   ],
@@ -167,6 +201,71 @@ export const extensionsMarketplaceApi = createApi({
     },
   }),
   endpoints: (builder) => ({
+    getTemporarySkills: builder.query<TemporarySkill[], string>({
+      queryFn: async (chatId, api, _opts, baseQuery) => {
+        const result = await baseQuery(
+          extensionsMarketplaceUrl(
+            api.getState() as RootState,
+            temporaryPath(chatId),
+          ),
+        );
+        if (result.error) return { error: result.error };
+        return { data: result.data as TemporarySkill[] };
+      },
+      providesTags: (_result, _error, id) => [{ type: "TemporarySkills", id }],
+    }),
+    reviewTemporarySkill: builder.mutation<
+      StageMarketplaceSkillResponse,
+      {
+        chatId: string;
+        request: TemporaryStageRequest | SkillReviewApproval;
+      }
+    >({
+      queryFn: async ({ chatId, request }, api, _opts, baseQuery) => {
+        const path = temporaryPath(
+          chatId,
+          "source" in request ? "stage" : "stage-save",
+        );
+        const result = await baseQuery({
+          url: extensionsMarketplaceUrl(api.getState() as RootState, path),
+          method: "POST",
+          body: request,
+        });
+        if (result.error) return { error: result.error };
+        return { data: result.data as StageMarketplaceSkillResponse };
+      },
+    }),
+    approveTemporarySkill: builder.mutation<
+      TemporarySkill,
+      {
+        chatId: string;
+        action: "enable" | "save" | "tools";
+        request: SkillReviewApproval;
+      }
+    >({
+      queryFn: async ({ chatId, action, request }, api, _opts, baseQuery) => {
+        const result = await baseQuery({
+          url: extensionsMarketplaceUrl(
+            api.getState() as RootState,
+            temporaryPath(chatId, action),
+          ),
+          method: "POST",
+          body: request,
+        });
+        if (result.error) return { error: result.error };
+        return { data: result.data as TemporarySkill };
+      },
+      invalidatesTags: (_result, _error, { chatId, action }) => [
+        { type: "TemporarySkills", id: chatId },
+        ...(action === "save" ? ["SkillsMarketplace" as const] : []),
+      ],
+      async onQueryStarted({ action }, { dispatch, queryFulfilled }) {
+        if (action === "save") {
+          await queryFulfilled;
+          dispatch(extensionsApi.util.invalidateTags(["ExtRegistry"]));
+        }
+      },
+    }),
     getExtensionMarketplaceSources: builder.query<
       { sources: ExtensionMarketplaceSource[] },
       undefined
@@ -465,6 +564,9 @@ export const {
   useRefreshExtensionMarketplaceSourceMutation,
   useLazyGetSkillCatalogsQuery,
   useGetSkillsMarketplaceQuery,
+  useGetTemporarySkillsQuery,
+  useReviewTemporarySkillMutation,
+  useApproveTemporarySkillMutation,
   useGetCommandsMarketplaceQuery,
   useGetSubagentsMarketplaceQuery,
   useStageMarketplaceSkillMutation,

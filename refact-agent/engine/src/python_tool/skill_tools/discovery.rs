@@ -1,6 +1,6 @@
 //! Metadata discovery and exact-source operations in an admitted Code Mode run.
 use refact_chat_api::PythonCallApproval;
-use refact_python_catalog::{SKILL_ACTIVATE_SOURCE, SKILL_INSPECT, SKILL_INSTALL, SKILL_SEARCH};
+use refact_python_catalog::{SKILL_ENABLE, SKILL_INSPECT, SKILL_INSTALL, SKILL_SEARCH};
 use refact_skills::{
     pack_source::{self as pack, SourceRequest},
     search,
@@ -49,7 +49,15 @@ impl NestedDispatcher {
         self.skill_discovery_policy(&live, function, kwargs, call_id)
             .await?;
         let scope = ExecutionScope::from_thread(&live.1);
-        let project = live.2.as_deref().unwrap_or(&c.project_root);
+        let chat_project;
+        let project = if matches!(function, SKILL_ENABLE | SKILL_INSPECT) {
+            chat_project = crate::ext::temporary_skills::chat_project(&live.0, scope.as_ref())
+                .await
+                .map_err(Error::Source)?;
+            chat_project.as_path()
+        } else {
+            live.2.as_deref().unwrap_or(&c.project_root)
+        };
         let offset = kwargs["offset"].as_u64().unwrap_or(0) as usize;
         let limit = kwargs["limit"].as_u64().unwrap_or(8) as usize;
         if offset >= pack::MAX_PACKS || !(1..=pack::MAX_PAGE_SIZE).contains(&limit) {
@@ -164,27 +172,54 @@ impl NestedDispatcher {
             ));
         }
         let text = |name: &str| kwargs[name].as_str().map(str::to_owned);
-        let request = SourceRequest {
-            source: text("source").ok_or(Error::InputSchema)?,
-            git_ref: text("git_ref"),
-            path: text("path"),
+        let mut candidate = text("candidate_id");
+        let source = if function == SKILL_ENABLE {
+            match (text("source_or_candidate_id"), text("source")) {
+                (Some(selector), None) if selector.starts_with("pack1_") => {
+                    if candidate.is_some() || text("git_ref").is_some() || text("path").is_some() {
+                        return Err(Error::InputSchema);
+                    }
+                    let request = live
+                        .0
+                        .lock()
+                        .await
+                        .temporary_skills
+                        .candidate(project, &selector)
+                        .ok_or_else(|| {
+                            Error::Source(
+                                "Candidate expired or not inspected in this chat; inspect it again"
+                                    .into(),
+                            )
+                        })?;
+                    candidate = Some(selector);
+                    request
+                }
+                (Some(source), None) | (None, Some(source)) => SourceRequest {
+                    source,
+                    git_ref: text("git_ref"),
+                    path: text("path"),
+                },
+                _ => return Err(Error::InputSchema),
+            }
+        } else {
+            SourceRequest {
+                source: text("source").ok_or(Error::InputSchema)?,
+                git_ref: text("git_ref"),
+                path: text("path"),
+            }
         };
-        let input = skill_sources::parse(&c.app, request)
+        if function == SKILL_INSTALL && candidate.is_none()
+            || candidate.as_ref().is_some_and(|id| {
+                id.len() != 70
+                    || !id.starts_with("pack1_")
+                    || !id[6..].bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        {
+            return Err(Error::InputSchema);
+        }
+        let input = skill_sources::parse(&c.app, source.clone())
             .await
             .map_err(source_error)?;
-        let candidate = if matches!(function, SKILL_INSTALL | SKILL_ACTIVATE_SOURCE) {
-            Some(
-                text("candidate_id")
-                    .filter(|id| {
-                        id.len() == 70
-                            && id.starts_with("pack1_")
-                            && id[6..].bytes().all(|b| b.is_ascii_hexdigit())
-                    })
-                    .ok_or(Error::InputSchema)?,
-            )
-        } else {
-            None
-        };
         let network = if let Some(url) = input.source.remote_url() {
             let mut displayed = url.clone();
             displayed.set_query(None);
@@ -287,25 +322,25 @@ impl NestedDispatcher {
                 "digest": review.report.digest }),
             );
         }
-        if function == SKILL_ACTIVATE_SOURCE {
-            let origin = resolved.review_origin;
-            let public_preview = resolved.public_preview;
+        if function == SKILL_ENABLE {
+            use crate::ext::temporary_skills;
             let selected =
                 pack::select(resolved.packs, candidate.as_deref()).map_err(source_error)?;
-            if !selected.metadata.model_invocable {
-                return Err(Error::Denied(
-                    "This skill does not permit model invocation".into(),
-                ));
-            }
-            let metadata = selected.metadata.clone();
-            let review = skill_review::describe(
-                &selected,
-                &format!("{} / {}", origin, selected.metadata.path),
-                None,
-                public_preview,
+            let candidate_id = selected.metadata.candidate_id.clone();
+            let project = project.to_owned();
+            let prepared = temporary_skills::prepare(
+                selected,
+                resolved.install_origin,
+                scope.clone(),
+                project.clone(),
+                &c.chat_id,
+                refact_chat_api::SkillActivationOrigin::Model,
+                kwargs["arguments"].as_str().unwrap_or_default(),
             )
+            .await
             .map_err(Error::Source)?;
-            let preview = skill_review::activation_preview(&review).map_err(Error::Source)?;
+            let preview =
+                skill_review::activation_preview(&prepared.review).map_err(Error::Source)?;
             self.approve_skill_source(
                 function,
                 call_id,
@@ -316,30 +351,42 @@ impl NestedDispatcher {
             )
             .await?;
             let latest = self.live_skill_authority().await?;
-            let arguments = kwargs["arguments"].as_str().unwrap_or_default();
-            let activation = crate::ext::skill_activation::activate_temporary(
-                selected,
-                arguments,
-                scope.clone(),
-                project.to_owned(),
-            )
-            .map_err(Error::Source)?;
-            let mut session = latest.0.lock().await;
-            if session.closed || ExecutionScope::from_thread(&session.thread) != scope {
+            if !std::sync::Arc::ptr_eq(&latest.0, &live.0)
+                || ExecutionScope::from_thread(&latest.1) != scope
+                || temporary_skills::chat_project(&latest.0, scope.as_ref())
+                    .await
+                    .map_err(Error::Source)?
+                    != project
+            {
                 return Err(Error::Stale);
             }
-            let changed = session
-                .apply_skill_activation(activation)
+            let result = temporary_skills::enable(&latest.0, &project, prepared)
+                .await
                 .map_err(Error::Source)?;
-            return Ok(
-                json!({"name": metadata.name, "candidate_id": metadata.candidate_id, "changed": changed, "scope":"chat", "installed":false,"digest":review.report.digest}),
-            );
+            let mut value = json!(result);
+            value["scope"] = json!("chat");
+            value["installed"] = json!(false);
+            value["candidate_id"] = json!(candidate_id);
+            return Ok(value);
         }
         debug_assert_eq!(function, SKILL_INSPECT);
         let installed = self
             .installed_for_discovery(scope.as_ref(), &live.1.model)
             .await?;
-        self.live_skill_authority().await?;
+        let latest = self.live_skill_authority().await?;
+        if !std::sync::Arc::ptr_eq(&latest.0, &live.0) || latest.2 != live.2 {
+            return Err(Error::Stale);
+        }
+        {
+            let mut session = latest.0.lock().await;
+            for pack in resolved.packs.iter().skip(offset).take(limit) {
+                session.temporary_skills.remember_candidate(
+                    project,
+                    &pack.metadata.candidate_id,
+                    &source,
+                );
+            }
+        }
         let entries = resolved
             .packs
             .into_iter()

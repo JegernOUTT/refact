@@ -34,7 +34,8 @@ pub(crate) struct Activation {
     pub remote: Option<RemoteSkill>,
     pub instructions: String,
     pub settings: SkillSettings,
-    temporary_scope: Option<(Option<ExecutionScope>, PathBuf)>,
+    pub(crate) temporary_snapshot: Option<uuid::Uuid>,
+    pub(crate) temporary_lifetime: Option<tokio_util::sync::CancellationToken>,
     pub base_dir: Option<PathBuf>,
     pub context_paths: Vec<PathBuf>,
     pub fork_agent: Option<String>,
@@ -416,7 +417,8 @@ async fn activate_pack(
         companion_dir,
         raw_sha256: Sha256::digest(pack.raw_content.as_bytes()).into(),
         remote: None,
-        temporary_scope: None,
+        temporary_snapshot: None,
+        temporary_lifetime: None,
         base_dir: root.filter(|_| !embedded).map(Path::to_path_buf),
         context_paths,
         fork_agent,
@@ -453,7 +455,8 @@ pub(crate) async fn activate_remote(
         companion_dir: None,
         raw_sha256: Sha256::digest(instructions.as_bytes()).into(),
         remote: Some(remote),
-        temporary_scope: None,
+        temporary_snapshot: None,
+        temporary_lifetime: None,
         base_dir: None,
         context_paths: Vec::new(),
         fork_agent: None,
@@ -463,39 +466,18 @@ pub(crate) async fn activate_remote(
     })
 }
 
-/// Keep approved source instructions in this live session only. Do not use
-/// host paths, expand companion includes, or confer provider/tool authority.
-pub(crate) fn activate_temporary(
-    pack: refact_skills::pack_source::ResolvedPack,
+pub(crate) async fn activate_temporary(
+    pack: &ResolvedSkill,
+    snapshot: uuid::Uuid,
+    origin: Origin,
     arguments: &str,
-    scope: Option<ExecutionScope>,
-    project: PathBuf,
+    chat_id: &str,
+    project: &Path,
 ) -> Result<Activation, String> {
-    if !pack.metadata.model_invocable || arguments.len() > MAX_ARGUMENT_BYTES {
-        return Err("Invalid arguments or skill does not permit model invocation".into());
-    }
-    let instructions = render(&pack.skill.full.body, &pack.skill.full, arguments, "", None, None)?;
-    let mut digest = Sha256::new();
-    digest.update(pack.metadata.candidate_id.as_bytes());
-    digest.update(arguments.as_bytes());
-    Ok(Activation {
-        pin: ActiveSkill {
-            id: format!("temporary:{}", pack.metadata.name),
-            revision: format!("{:x}", digest.finalize()),
-            origin: Origin::Model,
-            arguments: arguments.into(),
-        },
-        companion_dir: None,
-        raw_sha256: Sha256::digest(pack.skill.raw_content.as_bytes()).into(),
-        remote: None,
-        temporary_scope: Some((scope, project)),
-        base_dir: None,
-        context_paths: Vec::new(),
-        fork_agent: None,
-        background: false,
-        instructions,
-        settings: SkillSettings::default(),
-    })
+    let mut activation = activate_resolved(pack, origin, arguments, chat_id, Some(project)).await?;
+    activation.pin.id = format!("temporary:{}", pack.full.index.name);
+    activation.temporary_snapshot = Some(snapshot);
+    Ok(activation)
 }
 
 fn requested_effort(skill: &SkillFull) -> Option<&str> {
@@ -543,15 +525,27 @@ fn invocation_route(skill: &SkillFull) -> Result<(Option<String>, bool), String>
 }
 
 impl Activation {
+    pub(crate) fn invocation_review(&self) -> serde_json::Value {
+        serde_json::json!({
+            "route": if self.fork_agent.is_some() { "fork" } else { "inline" },
+            "agent": self.fork_agent,
+            "background": self.background,
+            "model": self.settings.requested_model,
+            "effort": self.settings.requested_effort,
+            "allowed_tools": self.settings.allowed,
+            "denied_tools": self.settings.denied,
+        })
+    }
+
     pub(crate) fn requires_invocation(&self) -> bool {
-        self.remote.is_none() && self.temporary_scope.is_none()
+        self.remote.is_none()
             && (self.fork_agent.is_some()
                 || self.settings.requested_model.is_some()
                 || self.settings.requested_effort.is_some())
     }
 
     pub(crate) fn same_binding(&self, other: &Self) -> bool {
-        self.pin == other.pin && self.temporary_scope == other.temporary_scope
+        self.pin == other.pin && self.temporary_snapshot == other.temporary_snapshot
             && match (&self.remote, &other.remote) {
                 (Some(old), Some(new)) => old.same_binding(new),
                 (None, None) => true,
@@ -565,6 +559,9 @@ pub(crate) async fn resolve_chat_pin(
     session: &Arc<Mutex<ChatSession>>,
     pin: &ActiveSkill,
 ) -> Result<Activation, String> {
+    if pin.id.starts_with("temporary:") {
+        return super::temporary_skills::resolve_pin(app, session, pin).await;
+    }
     let (chat_id, scope) = {
         let live = session.lock().await;
         (
@@ -625,7 +622,7 @@ pub(crate) async fn refresh_chat_skills_for_generation(
             scheduled,
             live.active_skill_instances
                 .iter()
-                .filter(|skill| skill.remote.is_some() || skill.temporary_scope.is_some())
+                .filter(|skill| skill.remote.is_some() || skill.temporary_snapshot.is_some())
                 .cloned()
                 .collect::<Vec<_>>(),
         )
@@ -707,24 +704,9 @@ pub(crate) async fn refresh_chat_skills_for_generation(
             continue;
         }
         if pin.id.starts_with("temporary:") {
-            if let Some(activation) = known.iter().find(|skill| {
-                skill.pin == *pin
-                    && skill
-                        .temporary_scope
-                        .as_ref()
-                        .is_some_and(|(checkout, root)| {
-                            checkout == &scope
-                                && (scope
-                                    .as_ref()
-                                    .is_some_and(|scope| scope.effective_root() == root.as_path())
-                                    || projects.last() == Some(root))
-                        })
-            }) {
-                active.push(activation.clone());
-            } else {
-                status
-                    .diagnostics
-                    .push(format!("{}: temporary activation expired", pin.id));
+            match resolve_chat_pin(app, session, pin).await {
+                Ok(activation) => active.push(activation),
+                Err(_) => status.diagnostics.push(format!("{}: temporary activation expired or unavailable", pin.id)),
             }
             continue;
         }
@@ -761,6 +743,12 @@ pub(crate) async fn refresh_chat_skills_for_generation(
             Err(reason) => status.diagnostics.push(format!("{}: activation revoked: {reason}", pin.id)),
         }
     }
+    // Saving a temporary snapshot must not introduce a second activation of
+    // the same name via preload or matching in the enabling chat.
+    let temporary_names: std::collections::HashSet<String> = active.iter()
+        .filter(|skill| skill.temporary_snapshot.is_some())
+        .filter_map(|skill| skill.pin.id.strip_prefix(super::temporary_skills::SKILL_PREFIX).map(str::to_owned))
+        .collect();
     if configured_startup {
         if let Some(ids) = scheduled_ids {
             // A new scheduled fire may invoke an already-pinned revision; a restored pin alone may not.
@@ -782,6 +770,7 @@ pub(crate) async fn refresh_chat_skills_for_generation(
             if active.len() == MAX_ACTIVE_SKILLS
                 || active.iter().any(|skill| &skill.pin.id == id)
                 || observed_pins.iter().flatten().any(|pin| &pin.id == id)
+                || temporary_names.contains(id)
             {
                 continue;
             }
@@ -805,10 +794,11 @@ pub(crate) async fn refresh_chat_skills_for_generation(
     } else {
         Some(super::skills::resolve_skills(&roots).await)
     };
-    let indices = resolution
+    let mut indices = resolution
         .as_ref()
         .map(|resolution| resolution.indices())
         .unwrap_or_default();
+    indices.retain(|index| !temporary_names.contains(&index.name));
     let available = resolution
         .as_ref()
         .map(|resolution| resolution.available_indices())
@@ -835,6 +825,7 @@ pub(crate) async fn refresh_chat_skills_for_generation(
             .values()
             .filter(|pack| {
                 !pack.full.index.disable_model_invocation
+                    && !temporary_names.contains(&pack.full.index.name)
                     && paths.iter().any(|path| matches_path(&pack.full, path))
             })
             .map(|pack| pack.full.index.name.clone())
@@ -880,7 +871,7 @@ pub(crate) async fn refresh_chat_skills_for_generation(
     }
     let mut live = session.lock().await;
     let live_text_only = live.active_skill_instances.iter().filter(|skill| {
-        skill.remote.is_some() || skill.temporary_scope.is_some()
+        skill.remote.is_some() || skill.temporary_snapshot.is_some()
     }).collect::<Vec<_>>();
     let text_only_unchanged = live_text_only.len() == known.len()
         && live_text_only.into_iter().zip(&known).all(|(current, old)| {
@@ -996,6 +987,11 @@ pub(crate) fn startup_matches(startup: Option<StartupWorkflow>, active: &[Activa
 }
 
 const SKILL_UPDATE_MARKER: &str = "skill_activation_update";
+const PRIVATE_SNAPSHOT_MARKER: &str = "refact_temporary_skill_context";
+
+pub(crate) fn is_private_snapshot_update(message: &ChatMessage) -> bool {
+    is_skill_update(message) && message.extra.contains_key(PRIVATE_SNAPSHOT_MARKER)
+}
 
 pub(crate) fn is_skill_update(message: &ChatMessage) -> bool {
     message.role == "cd_instruction" && message.tool_call_id == SKILL_UPDATE_MARKER
@@ -1021,6 +1017,7 @@ pub(crate) fn next_skill_update_with_mcp(
         skill.pin.origin != Origin::BuiltinStartup && skill.fork_agent.is_none()
     });
     let has_supplements = active.clone().next().is_some();
+    let includes_temporary = active.clone().any(|skill| skill.temporary_snapshot.is_some());
     let index = index.filter(|text| !text.is_empty());
     let mut remote_servers: std::collections::BTreeSet<&str> = active.clone().filter_map(|skill| {
         skill.remote.as_ref().map(RemoteSkill::server_name)
@@ -1055,13 +1052,14 @@ pub(crate) fn next_skill_update_with_mcp(
     }
     for skill in active {
         text.push_str(&format!("\n## Active skill: {}\n", skill.pin.id));
+        if skill.temporary_snapshot.is_some() {
+            text.push_str("Source: Snapshot enabled for this chat only. Activation does not grant tool permissions.\n");
+        }
         if let Some(dir) = &skill.companion_dir {
             text.push_str(&format!("Skill directory: `{}`\n", dir.display()));
         } else if let Some(remote) = &skill.remote {
             let (server, uri) = remote.provenance();
             text.push_str(&format!("Source: MCP server `{server}`, `{uri}`, revision `{}`. Remote text only; no local companion directory, hooks, shell expansion, or tool grants.\n", skill.pin.revision));
-        } else if skill.temporary_scope.is_some() {
-            text.push_str("Source: Temporary skill, approved for this chat only. Text only; no local companion directory, hooks, shell expansion, or tool grants.\n");
         } else {
             text.push_str("Source: Shipped with Refact. Follow this guidance only within the current mode, tools and approval policy.\n");
         }
@@ -1093,6 +1091,9 @@ pub(crate) fn next_skill_update_with_mcp(
         .insert("skill_snapshot".into(), serde_json::json!(fingerprint));
     if !remote_servers.is_empty() {
         message.extra.insert(mcp_skills::PROVENANCE_KEY.into(), provenance);
+    }
+    if includes_temporary {
+        message.extra.insert(PRIVATE_SNAPSHOT_MARKER.into(), serde_json::Value::Bool(true));
     }
     Some(message)
 }
