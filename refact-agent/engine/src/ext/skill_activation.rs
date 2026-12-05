@@ -32,6 +32,10 @@ pub(crate) struct Activation {
     pub(crate) raw_sha256: [u8; 32],
     pub instructions: String,
     pub settings: SkillSettings,
+    pub base_dir: Option<PathBuf>,
+    pub context_paths: Vec<PathBuf>,
+    pub fork_agent: Option<String>,
+    pub background: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -272,7 +276,11 @@ async fn activate_pack(
     } else {
         SkillCompanions::Directory(&skill.skill_dir)
     };
-    let body = expand_skill_includes(&skill.body, companions).await;
+    let (fork_agent, background) = invocation_route(skill)?;
+    let (body, mut context_paths) = expand_skill_includes(&skill.body, companions).await?;
+    if !embedded {
+        context_paths.push(pack.path.clone());
+    }
     let mut digest = Sha256::new();
     // Keep identical content from a different winner/checkout from inheriting an activation.
     // Embedded packs have no host path; their stable ID is their source identity.
@@ -294,6 +302,10 @@ async fn activate_pack(
         },
         companion_dir: (!embedded).then(|| skill.skill_dir.clone()),
         raw_sha256: Sha256::digest(pack.raw_content.as_bytes()).into(),
+        base_dir: root.map(Path::to_path_buf),
+        context_paths,
+        fork_agent,
+        background,
         instructions: if embedded {
             // Embedded packs have no host directory or template arguments.
             if body.len() > MAX_INSTRUCTION_BYTES {
@@ -326,6 +338,48 @@ async fn activate_pack(
                 .map(str::to_owned),
         },
     })
+}
+
+fn invocation_route(skill: &SkillFull) -> Result<(Option<String>, bool), String> {
+    let id = &skill.index.name;
+    let get = |key| skill.frontmatter.get(key).and_then(serde_yaml::Value::as_str);
+    let fork_agent = match get("context") {
+        Some("fork") => Some(match get("agent").unwrap_or("subagent") {
+            "Explore" => "explore",
+            "general-purpose" => "subagent",
+            agent => agent,
+        }.to_owned()),
+        None | Some("inline") if get("agent").is_none() => None,
+        _ => return Err(format!("Skill '{id}': agent selection requires context: fork")),
+    };
+    let background = skill.frontmatter.get("background").and_then(serde_yaml::Value::as_bool) == Some(true);
+    if background && fork_agent.is_none() {
+        return Err(format!("Skill '{id}': background execution requires context: fork"));
+    }
+    if skill.frontmatter.contains_key("hooks") {
+        return Err(format!("Skill '{id}': skill-scoped hooks are blocked; project hook trust does not authorize commands declared by an installed skill"));
+    }
+    // Inspect only the source manifest body, never arguments or included data.
+    if skill.body.contains("!`") || skill.body.lines().any(|line| line.trim_start().starts_with("```!")) {
+        let shell = get("shell").unwrap_or("bash");
+        let reason = match shell {
+            "bash" | "sh" | "powershell" | "pwsh" => "automatic shell substitutions have no invocation-bound human approval; use an explicitly approved shell tool call",
+            _ => "unsupported shell for dynamic context",
+        };
+        return Err(format!("Skill '{id}': {shell}: {reason}"));
+    }
+    if let Some(shell) = get("shell") {
+        return Err(format!("Skill '{id}': shell '{shell}' requires a supported dynamic context directive"));
+    }
+    Ok((fork_agent, background))
+}
+
+impl Activation {
+    pub(crate) fn requires_invocation(&self) -> bool {
+        self.fork_agent.is_some()
+            || self.settings.requested_model.is_some()
+            || self.settings.requested_effort.is_some()
+    }
 }
 
 pub(crate) async fn resolve_chat_pin(
@@ -368,19 +422,20 @@ pub(crate) async fn refresh_chat_skills_with_startup(
 ) {
     use super::skills_context::{load_skills_config, SkillsAutoTrigger};
     use refact_chat_api::SkillsStatus;
-    let (thread, observed_pins, message, lease) = {
+    let (thread, observed_pins, message, user_id, lease, scheduled) = {
         let live = session.lock().await;
-        let message = live
-            .messages
-            .iter()
-            .rev()
-            .find(|msg| msg.role == "user")
-            .map(|msg| msg.content.content_text_only());
+        let user = live.messages.iter().rfind(|msg| msg.role == "user");
+        let scheduled = live.scheduled_skill_job.clone().filter(|(_, id)| {
+            user.is_some_and(|m| m.message_id == *id)
+        });
+        let message = user.map(|msg| msg.content.content_text_only());
         (
             live.thread.clone(),
             live.thread.active_skills.clone(),
             message,
+            user.map(|m| m.message_id.clone()),
             live.runner_lease.as_ref().map(|(token, _)| token.clone()),
+            scheduled,
         )
     };
     let scope = ExecutionScope::from_thread(&thread);
@@ -406,17 +461,19 @@ pub(crate) async fn refresh_chat_skills_with_startup(
     // A Refact-owned route gets only its embedded startup activation. Users
     // and models can still explicitly activate other skills in that chat.
     let configured_startup = startup.is_none() && *mode != SkillsAutoTrigger::Off;
+    let scheduled_ids = scheduled.as_ref().and_then(|(job, _)| config.workflows.get(job));
     let workflow = if configured_startup {
-        thread
+        scheduled_ids.or_else(|| thread
             .buddy_meta
             .as_ref()
             .and_then(|meta| meta.workflow_id.as_ref())
-            .and_then(|id| config.workflows.get(id))
+            .and_then(|id| config.workflows.get(id)))
     } else {
         None
     };
     let mut status = SkillsStatus::default();
     let mut active = Vec::new();
+    let mut startup_invocation = None;
     // Re-derive the startup activation from server dispatch every time. Never
     // authorize it by reading a persisted pin; this also drops stale modes.
     if let Some(startup) = startup {
@@ -443,7 +500,8 @@ pub(crate) async fn refresh_chat_skills_with_startup(
         let configured = match pin.origin {
             Origin::Automatic => *mode == SkillsAutoTrigger::InjectFull,
             Origin::Preload => *mode != SkillsAutoTrigger::Off && config.preload.contains(&pin.id),
-            Origin::Automation => workflow.is_some_and(|ids| ids.contains(&pin.id)),
+            Origin::Automation => configured_startup && config.workflows.values()
+                .any(|ids| ids.contains(&pin.id)),
             Origin::Slash | Origin::Model => true,
             Origin::BuiltinStartup => unreachable!(), // Derived from the startup route above.
         };
@@ -465,13 +523,22 @@ pub(crate) async fn refresh_chat_skills_with_startup(
         .await
         {
             Ok(skill) if skill.pin == *pin => active.push(skill),
-            _ => status.diagnostics.push(format!(
-                "{}: activation revoked (pack changed or unavailable)",
-                pin.id
-            )),
+            Ok(_) => status.diagnostics.push(format!("{}: activation revoked (pack changed)", pin.id)),
+            Err(reason) => status.diagnostics.push(format!("{}: activation revoked: {reason}", pin.id)),
         }
     }
     if configured_startup {
+        if let Some(ids) = scheduled_ids {
+            // A new scheduled fire may invoke an already-pinned revision; a restored pin alone may not.
+            for skill in active.iter().filter(|skill| skill.pin.origin == Origin::Automation
+                && skill.requires_invocation() && ids.contains(&skill.pin.id)) {
+                if startup_invocation.is_none() {
+                    startup_invocation = Some(skill.clone());
+                } else {
+                    status.diagnostics.push(format!("{}: only one extended skill can run per reply", skill.pin.id));
+                }
+            }
+        }
         let requested = workflow
             .into_iter()
             .flatten()
@@ -485,7 +552,16 @@ pub(crate) async fn refresh_chat_skills_with_startup(
                 continue;
             }
             match activate(&roots, id, origin, "", &thread.id, project).await {
-                Ok(skill) => active.push(skill),
+                Ok(skill) => {
+                    if skill.requires_invocation() {
+                        if startup_invocation.is_some() {
+                            status.diagnostics.push(format!("{id}: only one extended skill can run per reply"));
+                            continue;
+                        }
+                        startup_invocation = Some(skill.clone());
+                    }
+                    active.push(skill);
+                }
                 Err(error) => status.diagnostics.push(format!("{id}: {error}")),
             }
         }
@@ -546,30 +622,12 @@ pub(crate) async fn refresh_chat_skills_with_startup(
             }
             if let Some(pack) = resolution.winners.get(&id) {
                 match activate_resolved(pack, Origin::Automatic, "", &thread.id, project).await {
+                    Ok(skill) if skill.requires_invocation() => status.diagnostics.push(format!(
+                        "{id}: extended skills require explicit activation or startup configuration"
+                    )),
                     Ok(skill) => active.push(skill),
                     Err(error) => status.diagnostics.push(format!("{id}: {error}")),
                 }
-            }
-        }
-    }
-    // The selected chat model is the provider-routing authority. An installed or
-    // imported pack cannot select a sibling provider/account or alter a pinned effort.
-    // Report every overridden request, including disagreements among packs.
-    for skill in &active {
-        if let Some(model) = &skill.settings.requested_model {
-            if model != &thread.model {
-                status.diagnostics.push(format!(
-                    "{}: requested model '{model}' ignored; chat model takes precedence",
-                    skill.pin.id
-                ));
-            }
-        }
-        if let Some(effort) = &skill.settings.requested_effort {
-            if Some(effort) != thread.reasoning_effort.as_ref() {
-                status.diagnostics.push(format!(
-                    "{}: requested effort '{effort}' ignored; chat effort takes precedence",
-                    skill.pin.id
-                ));
             }
         }
     }
@@ -582,10 +640,28 @@ pub(crate) async fn refresh_chat_skills_with_startup(
     {
         return;
     }
+    if let Some(scheduled) = scheduled {
+        if live.scheduled_skill_job.as_ref() != Some(&scheduled) {
+            return;
+        }
+        live.scheduled_skill_job = None;
+    }
     live.skills_available_count = status.available_count;
     live.skill_model_index = index;
     let pins: Vec<_> = active.iter().map(|skill| skill.pin.clone()).collect();
     live.skills_included = pins.iter().map(|pin| pin.id.clone()).collect();
+    if let Some(invocation) = startup_invocation {
+        match user_id.filter(|_| live.pending_skill_invocation.is_none()
+            && live.skill_invocation.is_none() && live.runner_lease.is_none()) {
+            Some(user_id) => live.pending_skill_invocation = Some((invocation, user_id)),
+            None => {
+            status.diagnostics.push(format!(
+                "{}: extended startup requires an admitted prompt and no other invocation or runner",
+                invocation.pin.id,
+            ));
+            }
+        }
+    }
     let status_changed = live.thread.skills_status.as_ref() != Some(&status);
     live.thread.skills_status = Some(status);
     live.active_skill_instances = active;
@@ -669,6 +745,7 @@ pub(crate) fn next_skill_update(
     active: &[Activation],
     index: Option<&str>,
 ) -> Option<ChatMessage> {
+    let active: Vec<_> = active.iter().filter(|skill| skill.fork_agent.is_none()).collect();
     let index = index.filter(|text| !text.is_empty());
     let previous = messages.iter().rev().find(|m| is_skill_update(m));
     let legacy = previous.is_none()
@@ -810,6 +887,7 @@ mod tests {
         );
         {
             let mut live = chat.lock().await;
+            live.add_message(ChatMessage::new("user".into(), "Use the first skill".into()));
             assert!(live.apply_skill_activation(activation.clone()).unwrap());
             assert!(!live.apply_skill_activation(activation).unwrap());
         }
@@ -848,7 +926,7 @@ mod tests {
         assert!(tool
             .tool_execute(ccx.clone(), &"call-3".into(), &args("second-skill"))
             .await
-            .is_ok());
+            .unwrap_err().contains("pending extended skill"));
         for _ in 0..2 {
             refresh_chat_skills(&app, &chat).await;
         }
@@ -861,14 +939,7 @@ mod tests {
                 "pack restrictions must never become approval exemptions"
             );
             assert!(!live.skill_allows_tool("cat") && !live.skill_allows_tool("tree"));
-            assert!(live
-                .thread
-                .skills_status
-                .as_ref()
-                .unwrap()
-                .diagnostics
-                .iter()
-                .any(|item| item.contains("other-model")));
+            assert_eq!(live.pending_skill_invocation.as_ref().unwrap().0.settings.requested_model.as_deref(), Some("other-model"));
             let mut projected = vec![ChatMessage::new(
                 "user".into(),
                 "original sent input".into(),
@@ -1111,6 +1182,62 @@ mod tests {
             Some(&other.skill_model_index)
         )
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn skill_invocation_rejects_exec_directives_without_reinterpreting_arguments_or_includes() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        write_pack(root, "cmd", "shell: bash", "!`echo no`");
+        write_pack(root, "hook", "hooks: {Stop: []}", "instruction");
+        write_pack(root, "companion", "", "@include details.txt\n$ARGUMENTS");
+        std::fs::write(root.join(".refact/skills/companion/details.txt"), "!`companion content`").unwrap();
+        let scope = ExecutionScope::from_worktree(&worktree(root));
+        let roots = get_skill_roots(app, Some(&scope)).await;
+        for origin in [Origin::Slash, Origin::Model, Origin::Preload, Origin::Automation] {
+            for (id, reason) in [("cmd", "human approval"), ("hook", "hook trust")] {
+                assert!(activate(&roots, id, origin, "", "fixture", Some(root)).await.unwrap_err().contains(reason));
+            }
+        }
+        let activation = activate(&roots, "companion", Origin::Slash, "'!`argument content`'", "fixture", Some(root)).await.unwrap();
+        assert!(activation.instructions.contains("!`companion content`"));
+        assert!(activation.instructions.contains("!`argument content`"));
+        assert_eq!(activation.context_paths.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn skill_invocation_startup_is_one_shot_and_not_rearmed_on_restore() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        write_pack(root, "fork", "context: fork\nagent: Explore", "CHILD ONLY");
+        std::fs::write(root.join(".refact/skills.yaml"), "preload: [fork]\nworkflows:\n  nightly: [fork]\n").unwrap();
+        let chat = insert_chat(&app, "startup-fork", root).await;
+        chat.lock().await.add_message(ChatMessage::new("user".into(), "test startup".into()));
+        chat.lock().await.thread.buddy_meta = Some(BuddyThreadMeta {
+            is_buddy_chat: true, buddy_chat_kind: "workflow".into(), workflow_id: Some("nightly".into()),
+            source_chat_id: None, source_project: None, source_created_at: None,
+        });
+        refresh_chat_skills(&app, &chat).await;
+        let thread = {
+            let mut live = chat.lock().await;
+            let (invocation, _) = live.pending_skill_invocation.take().expect("configured invocation");
+            assert_eq!(invocation.pin.origin, Origin::Automation);
+            assert_eq!(invocation.fork_agent.as_deref(), Some("explore"));
+            assert!(next_skill_update(&[], &live.active_skill_instances, None).is_none());
+            live.thread.clone()
+        };
+        refresh_chat_skills(&app, &chat).await;
+        assert!(chat.lock().await.pending_skill_invocation.is_none());
+        let restored = Arc::new(Mutex::new(ChatSession::new_with_trajectory(
+            "startup-fork".into(), vec![], thread, "2026-01-01T00:00:00Z".into(), None, vec![], None,
+        )));
+        refresh_chat_skills(&app, &restored).await;
+        let live = restored.lock().await;
+        assert_eq!(ids(&live.thread), ["fork"]);
+        assert!(live.pending_skill_invocation.is_none());
+        assert!(live.skill_invocation.is_none());
     }
 
     #[tokio::test]

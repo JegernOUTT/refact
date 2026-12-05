@@ -123,10 +123,13 @@ impl Tool for ToolActivateSkill {
         {
             return Err("Skill activation scope changed".into());
         }
-        let changed = live.apply_skill_activation(activated)?;
+        let invocation = activated.requires_invocation();
+        let changed = live.admit_skill_invocation(activated)?;
         Ok(tool_message(
             tool_call_id,
-            if changed {
+            if invocation {
+                format!("Skill '{name}' accepted for this reply.")
+            } else if changed {
                 format!("Skill '{name}' activated.")
             } else {
                 format!("Skill '{name}' is already active.")

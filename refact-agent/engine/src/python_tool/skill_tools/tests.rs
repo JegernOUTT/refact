@@ -43,7 +43,7 @@ async fn pack(
     )
     .await
     .unwrap();
-    assert_eq!(activation.companion_dir, path);
+    assert_eq!(activation.companion_dir.as_ref(), Some(&path));
     app.chat
         .sessions
         .committed_session(CHAT)

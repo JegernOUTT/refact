@@ -15,7 +15,6 @@ use refact_chat_api::TurnProgressStage;
 
 use crate::app_state::AppState;
 use crate::buddy::chat_reactions::{maybe_enqueue_chat_activity_reaction, ChatActivityCompletion};
-use crate::subchat::{resolve_subchat_config_with_parent, run_subchat};
 
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{
@@ -1783,49 +1782,122 @@ async fn handle_task_agent_reasoning_token_stop(
     true
 }
 
-async fn run_fork_subchat(
-    app: AppState,
-    agent_name: &str,
-    user_content: &str,
+async fn run_skill_fork(
+    app: &AppState,
+    session: &Arc<AMutex<ChatSession>>,
     thread: &ThreadParams,
-    parent_chat_id: &str,
-) -> Result<String, String> {
-    let gcx = app.gcx.clone();
-    let config = resolve_subchat_config_with_parent(
-        gcx.clone(),
-        agent_name,
-        false,
-        None,
-        Some(format!("Fork: {}", agent_name)),
-        Some(parent_chat_id.to_string()),
-        Some("fork".to_string()),
-        thread.root_chat_id.clone(),
-        None,
-        10,
-        true,
-        None,
-        thread.mode.clone(),
-        thread.task_meta.clone(),
-        thread.worktree.clone(),
-        None,
-        None,
-        None,
-        0,
-    )
-    .await?;
+    skill: &crate::ext::skill_activation::Activation,
+    model: &crate::caps::ChatModelRecord,
+) -> Result<(), String> {
+    if thread.task_meta.is_some() || app.agents.find_agent_id_by_child_chat_id(&thread.id).await.is_some() {
+        return Err("a managed or supervised chat cannot delegate to a transient skill fork".into());
+    }
+    let mut scope = instant_settings::capture_provider_scope();
+    if let Some(scope) = &mut scope {
+        if scope.pin.draft_receipt.is_some() {
+            return Err("a draft provider/account receipt does not authorize a skill fork".into());
+        }
+        if scope.pin.model_id != model.base.id {
+            return Err("the admitted send pins a different model; it does not authorize this fork model".into());
+        }
+        if skill.background {
+            return Err("background fork cannot outlive this versioned send's provider receipt".into());
+        }
+        scope.main_request = true;
+    }
+    let (user, abort, cancel, worktree, settings_revision) = {
+        let live = session.lock().await;
+        let user = refact_core::active_context::active_context(&live.messages)
+            .map_err(|e| e.to_string())?.messages.into_iter().rfind(|m| m.role == "user")
+            .ok_or("fork requires an admitted user message")?;
+        (user, live.execution_abort.clone(), live.execution_cancellation.child_token(),
+            live.thread.worktree.clone(), live.settings_revision())
+    };
+    let child = crate::ext::skill_invocation::prepare_fork(
+        app, thread, skill, user, model, abort, cancel.clone(),
+    ).await?;
+    let paths = Arc::from(skill.context_paths.clone());
+    let execute = |app: AppState, cancel: tokio_util::sync::CancellationToken| async move {
+        let shutdown = app.gcx.shutdown.clone();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("fork cancelled".into()),
+            _ = shutdown.cancelled() => Err("fork cancelled during shutdown".into()),
+            result = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                super::stream_core::FLATTENED_CONTEXT_PATHS.scope(paths, child.run(app)),
+            ) => {
+                result.unwrap_or_else(|_| Err("fork timed out after 120 seconds".into()))
+            }
+        }
+    };
+    let current = |live: &ChatSession| !live.closed && !cancel.is_cancelled()
+        && live.thread.worktree == worktree && live.settings_revision() == settings_revision;
+    if skill.background {
+        let mut live = session.lock().await;
+        if !current(&live) {
+            return Err("fork settings, checkout, or execution changed during preparation".into());
+        }
+        if live.background_skill_fork.as_ref().is_some_and(|fork| !fork.is_finished()) {
+            return Err("this chat already has a background skill fork".into());
+        }
+        let owner = Arc::downgrade(session);
+        let app = app.clone();
+        let id = skill.pin.id.clone();
+        live.add_message(ChatMessage::new("assistant".into(), format!("Skill '{id}' started in the background.")));
+        live.set_runtime_state(SessionState::Idle, None);
+        live.background_skill_fork = Some(tokio::spawn(async move {
+            let result = execute(app.clone(), cancel.clone()).await;
+            let Some(session) = owner.upgrade() else { return; };
+            let mut live = session.lock().await;
+            if live.closed || cancel.is_cancelled() || live.thread.worktree != worktree { return; }
+            let text = match result {
+                Ok(text) => format!("Skill '{id}' completed:\n{text}"),
+                Err(error) => format!("Skill '{id}' failed: {}", safe_provider_error_diagnostic(&error)),
+            };
+            let mut message = crate::chat::internal_roles::event(
+                crate::chat::internal_roles::EventSubkind::SystemNotice, "skill.fork", json!({"skill_id": id}), text,
+            );
+            message.extra.insert("_ui_only".into(), json!(true));
+            let _ = queue_context_at_tail(&mut live, "skill.fork", message);
+            drop(live);
+            crate::chat::delivery::drain_deliveries_at_boundary(app.clone(), session.clone()).await;
+            maybe_save_trajectory_background(app, session);
+        }));
+    } else {
+        {
+            let mut live = session.lock().await;
+            if !current(&live) {
+                return Err("fork settings, checkout, or execution changed during preparation".into());
+            }
+            live.set_runtime_state(SessionState::Generating, None);
+        }
+        let text = instant_settings::with_provider_scope(scope, execute(app.clone(), cancel.clone())).await?;
+        let mut live = session.lock().await;
+        if !current(&live) { return Err("fork cancelled or its settings changed before publishing the result".into()); }
+        live.add_message(ChatMessage::new("assistant".into(), text));
+        live.set_runtime_state(SessionState::Idle, None);
+    }
+    Ok(())
+}
 
-    let messages = vec![ChatMessage {
-        role: "user".to_string(),
-        content: ChatContent::SimpleText(user_content.to_string()),
-        ..Default::default()
-    }];
-
-    let result = run_subchat(gcx, messages, config).await?;
-
-    let last_assistant = result.messages.iter().rev().find(|m| m.role == "assistant");
-    Ok(last_assistant
-        .map(|m| m.content.content_text_only())
-        .unwrap_or_else(|| "Fork skill completed but produced no response.".to_string()))
+async fn apply_invocation_settings(
+    app: &AppState,
+    thread: &mut ThreadParams,
+    skill: &crate::ext::skill_activation::Activation,
+) -> Result<Arc<crate::caps::ChatModelRecord>, String> {
+    let caps = instant_settings::published_caps(&app.gcx).await.map_err(|e| e.message)?;
+    let model = crate::ext::skill_invocation::invocation_model(caps, &thread.model, skill.settings.requested_model.as_deref())?;
+    if let Some(effort) = crate::ext::skill_invocation::invocation_effort(&model, skill.settings.requested_effort.as_deref())? {
+        thread.reasoning_effort = Some(effort.to_string());
+    }
+    if let Some(scope) = instant_settings::capture_provider_scope() {
+        if !scope.pin.model_id.is_empty() && scope.pin.model_id != model.base.id {
+            return Err("the admitted send pins a different model; the skill override requires an unpinned reply".into());
+        }
+    }
+    thread.model.clone_from(&model.base.id);
+    Ok(model)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1852,7 +1924,6 @@ fn active_progress_turn(session: &ChatSession) -> Option<u32> {
 }
 
 enum GenerationAttemptStart {
-    Continue,
     Stop,
     Generated {
         context: GenerationAttemptContext,
@@ -1976,70 +2047,64 @@ async fn start_generation_iteration(
     }
 
     let chat_label = generation_chat_label(&thread);
+    if user_stop_requested(session_arc).await {
+        return GenerationAttemptStart::Stop;
+    }
 
-    let fork_agent_name = {
-        let session = session_arc.lock().await;
-        session.active_command.context_fork.clone()
-    };
-
-    if let Some(agent_name) = fork_agent_name {
-        if instant_settings::capture_provider_scope().is_some() || goal_execution.is_some() {
-            let error = "This reply cannot start with a context fork".to_owned();
-            let mut session = session_arc.lock().await;
-            session.append_error_message_deduped(&error);
-            session.set_runtime_state(SessionState::Error, Some(error));
-            return GenerationAttemptStart::Stop;
-        }
-        let user_content_opt = {
-            let session = session_arc.lock().await;
-            refact_core::active_context::active_context(&session.messages)
-                .ok()
-                .and_then(|view| {
-                    view.messages
-                        .into_iter()
-                        .rev()
-                        .find(|message| message.role == "user")
-                        .map(|message| message.content.content_text_only())
-                })
-        };
-        {
-            let mut session = session_arc.lock().await;
-            session.active_command.context_fork = None;
-        }
-        let user_content = match user_content_opt {
-            Some(c) => c,
-            None => {
-                warn!(
-                    "Fork skill '{}' skipped: no user message found in session {}",
-                    agent_name, chat_id
-                );
-                return GenerationAttemptStart::Continue;
-            }
-        };
-
-        let fork_result =
-            run_fork_subchat(app.clone(), &agent_name, &user_content, &thread, &chat_id).await;
-
-        match fork_result {
-            Ok(assistant_content) => {
-                let mut session = session_arc.lock().await;
-                session.add_message(ChatMessage {
-                    role: "assistant".to_string(),
-                    content: ChatContent::SimpleText(assistant_content),
-                    ..Default::default()
-                });
-                session.set_runtime_state(SessionState::Idle, None);
-                drop(session);
-                spawn_completion_activity_reaction(app.clone(), session_arc.clone()).await;
-                maybe_save_trajectory_background(app.clone(), session_arc.clone());
+    let startup = crate::ext::skill_activation::StartupWorkflow::for_mode(&thread.mode);
+    crate::ext::skill_activation::refresh_chat_skills_with_startup(app, session_arc, startup).await;
+    let invocation = {
+        let mut live = session_arc.lock().await;
+        if let Some((next, user_id)) = live.pending_skill_invocation.take() {
+            if !live.messages.iter().rfind(|m| m.role == "user").is_some_and(|m| m.message_id == user_id) {
+                let error = format!("Skill '{}': the invocation's user message was superseded before dispatch", next.pin.id);
+                live.append_error_message_deduped(&error);
+                live.set_runtime_state(SessionState::Error, Some(error));
+                live.drop_turn_settings();
                 return GenerationAttemptStart::Stop;
             }
-            Err(e) => {
-                warn!(
-                    "Fork skill subchat failed ({}), falling back to normal generation",
-                    e
-                );
-                return GenerationAttemptStart::Continue;
+            live.skill_invocation = Some(next);
+        }
+        live.skill_invocation.clone()
+    };
+    if let Some(skill) = &invocation {
+        let outcome = async {
+            let current = crate::ext::skill_activation::resolve_chat_pin(app, session_arc, &skill.pin).await?;
+            if current.base_dir != skill.base_dir {
+                return Err("the skill project scope changed before dispatch".into());
+            }
+            if goal_execution.is_some() {
+                return Err("the durable goal's admitted execution does not authorize skill routing overrides".to_owned());
+            }
+            let model = apply_invocation_settings(app, &mut thread, skill).await?;
+            if skill.fork_agent.is_some() {
+                run_skill_fork(app, session_arc, &thread, skill, &model).await?;
+                return Ok::<_, String>(true);
+            }
+            Ok(false)
+        }.await;
+        match outcome {
+            Ok(false) => {}
+            completion => {
+                let mut live = session_arc.lock().await;
+                live.skill_invocation = None;
+                if live.closed || live.execution_cancellation.is_cancelled() {
+                    return GenerationAttemptStart::Stop;
+                }
+                match completion {
+                    Ok(true) => live.advance_current_turn_progress(TurnProgressStage::Completed),
+                    Err(error) => {
+                        let detail = format!("Skill '{}': {}", skill.pin.id, safe_provider_error_diagnostic(&error));
+                        live.drop_turn_settings();
+                        live.append_error_message_deduped(&detail);
+                        live.set_runtime_state(SessionState::Error, Some(detail));
+                        live.advance_current_turn_progress(TurnProgressStage::Failed);
+                    }
+                    _ => unreachable!(),
+                }
+                drop(live);
+                maybe_save_trajectory_background(app.clone(), session_arc.clone());
+                return GenerationAttemptStart::Stop;
             }
         }
     }
@@ -2087,8 +2152,6 @@ async fn start_generation_iteration(
     }
 
     ensure_session_preamble(app.clone(), session_arc.clone()).await;
-    let startup = crate::ext::skill_activation::StartupWorkflow::for_mode(&thread.mode);
-    crate::ext::skill_activation::refresh_chat_skills_with_startup(app, session_arc, startup).await;
     if let Err(error) = prepare_review_context_at_boundary(app, session_arc, &chat_id).await {
         let abort_flag = session_arc.lock().await.abort_flag.clone();
         return GenerationAttemptStart::Generated {
@@ -2124,6 +2187,10 @@ async fn start_generation_iteration(
             session.active_command.model_override.as_deref(),
         )
         .to_owned();
+        if invocation.is_some() {
+            refreshed.model.clone_from(&thread.model);
+            refreshed.reasoning_effort.clone_from(&thread.reasoning_effort);
+        }
         (refreshed, session.thread.model.clone())
     };
     thread = refreshed_thread;
@@ -2461,7 +2528,7 @@ async fn process_successful_generation(
         let session = session_arc.lock().await;
         (
             session.thread.mode.clone(),
-            session.thread.model.clone(),
+            if session.skill_invocation.is_some() { context.thread.model.clone() } else { session.thread.model.clone() },
             session.thread.context_tokens_cap,
         )
     };
@@ -3057,7 +3124,6 @@ fn start_generation_inner(
                 break;
             };
             let (context, generation_result) = match attempt {
-                GenerationAttemptStart::Continue => continue,
                 GenerationAttemptStart::Stop => break,
                 GenerationAttemptStart::Generated {
                     context,
@@ -3116,6 +3182,8 @@ fn start_generation_inner(
         {
             let mut session = session_arc.lock().await;
             session.recovery_budget = None;
+            session.pending_skill_invocation = None;
+            session.skill_invocation = None;
         }
         maybe_save_trajectory_background(app.clone(), session_arc.clone());
 
@@ -3291,6 +3359,8 @@ impl Drop for TurnDepthGuard {
         let app = self.app.clone();
         tokio::spawn(async move {
             let mut session = session_arc.lock().await;
+            session.pending_skill_invocation = None;
+            session.skill_invocation = None;
             session.turn_depth = session.turn_depth.saturating_sub(1);
             session.state_changed.notify_waiters();
             if session.turn_depth == 0 {
@@ -3621,10 +3691,10 @@ async fn run_llm_generation_with_progress(
     let intent = tool_catalog_intent_for_thread(&app, &thread).await;
     let existing_catalog = {
         let session = session_arc.lock().await;
-        session
-            .tool_catalog
-            .clone()
-            .filter(|catalog| catalog.intent == intent)
+        let model_overridden = session.skill_invocation.as_ref().is_some_and(|skill| {
+            skill.settings.requested_model.is_some() && thread.model != stored_thread.model
+        });
+        session.tool_catalog.clone().filter(|catalog| !model_overridden && catalog.intent == intent)
     };
     let catalog = match existing_catalog {
         Some(catalog) => catalog,
@@ -3646,7 +3716,13 @@ async fn run_llm_generation_with_progress(
         Default::default()
     };
     // Skill restrictions gate dispatch, not previously advertised provider schemas.
-    let skill_pins = session_arc.lock().await.thread.active_skills.clone();
+    let (skill_pins, skill_paths) = {
+        let live = session_arc.lock().await;
+        let paths: Arc<[std::path::PathBuf]> = live.active_skill_instances.iter()
+            .filter(|skill| skill.fork_agent.is_none())
+            .flat_map(|skill| skill.context_paths.iter().cloned()).collect::<Vec<_>>().into();
+        (live.thread.active_skills.clone(), paths)
+    };
     let (tools, code_mode) = project_provider_tools(
         &app,
         &thread,
@@ -3750,7 +3826,7 @@ async fn run_llm_generation_with_progress(
         }
         if !settings_current(&session) || session.thread.active_skills != skill_pins {
             return Err(
-                "Chat parameters or active skills changed while preparing the request. Please retry."
+                "Chat parameters changed, or active skills changed, while preparing the request. Please retry."
                     .to_string()
                     .into(),
             );
@@ -3908,7 +3984,7 @@ async fn run_llm_generation_with_progress(
         }
         if !settings_current(&session) || session.thread.active_skills != skill_pins {
             return Err(
-                "Chat parameters or active skills changed while preparing the request. Please retry."
+                "Chat parameters changed, or active skills changed, while preparing the request. Please retry."
                     .to_string()
                     .into(),
             );
@@ -3919,7 +3995,7 @@ async fn run_llm_generation_with_progress(
     }
 
     check_aborted_before_stream(&abort_flag)?;
-    super::stream_core::with_published_provider(
+    super::stream_core::FLATTENED_CONTEXT_PATHS.scope(skill_paths, super::stream_core::with_published_provider(
         published_provider,
         run_streaming_generation(
             app,
@@ -3933,7 +4009,7 @@ async fn run_llm_generation_with_progress(
             progress,
             goal_execution,
         ),
-    )
+    ))
     .await
 }
 
@@ -5414,6 +5490,10 @@ fn maybe_downgrade_bogus_tool_calls_finish_reason(result: &mut ChoiceFinal, stag
     );
     result.finish_reason = Some("stop".to_string());
 }
+
+#[cfg(test)]
+#[path = "skill_fork_tests.rs"]
+mod skill_fork_tests;
 
 #[cfg(test)]
 #[path = "generation_emitter_order_tests.rs"]

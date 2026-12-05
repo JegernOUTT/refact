@@ -2238,7 +2238,13 @@ async fn handle_browser_context_decision(
         }
     };
     let resolved_skill = if let Some(pin) = &pending.skill_activation {
-        crate::ext::skill_activation::resolve_chat_pin(&app, &session_arc, pin).await.ok()
+        match crate::ext::skill_activation::resolve_chat_pin(&app, &session_arc, pin).await {
+            Ok(skill) => Some(skill),
+            Err(error) => {
+                reject_unappended_send(&mut *session_arc.lock().await, request_id, error);
+                return QueueCommandOutcome::Continue;
+            }
+        }
     } else {
         None
     };
@@ -2350,7 +2356,7 @@ async fn handle_browser_context_decision(
         note_user_turn_resets_goal_pursuit(&mut session);
 
         if let Some(activation) = resolved_skill {
-            if let Err(error) = session.apply_skill_activation(activation) {
+            if let Err(error) = session.admit_skill_invocation(activation) {
                 session.append_error_message_deduped(&error);
             }
         }
@@ -2443,6 +2449,7 @@ pub(super) struct PreparedUserMessage {
     client_message_id: Option<String>,
     app_context_ids: Vec<String>,
     skill_activation: Option<Activation>,
+    skill_error: Option<String>,
     browser_chat_id: String,
     browser_ctx_result: Option<(browser_context::BrowserContextMessages, bool)>,
 }
@@ -2636,6 +2643,7 @@ async fn handle_user_message(
                 client_message_id,
                 app_context_ids,
                 skill_activation: None,
+                skill_error: None,
                 browser_chat_id: chat_id.clone(),
                 browser_ctx_result: None,
             },
@@ -2663,6 +2671,10 @@ async fn handle_user_message(
         ))
         .await
     };
+    if let Some(error) = &prepared.skill_error {
+        reject_unappended_send(&mut *context.session_arc.lock().await, &context.request_id, error.clone());
+        return QueueCommandOutcome::Continue;
+    }
     if appended.is_none()
         && !prepared.app_context_ids.is_empty()
         && prepared
@@ -2945,6 +2957,7 @@ async fn prepare_user_message(
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
     let mut skill_activation_info = None;
+    let mut skill_error = None;
     if let Some(text) = content.as_str() {
         let (scope, chat_id) = {
             let session = session_arc.lock().await;
@@ -2971,7 +2984,7 @@ async fn prepare_user_message(
                 session.active_command = ActiveCommandContext::default();
             }
             Err(e) => {
-                warn!("slash command expansion error: {}", e);
+                skill_error = Some(e);
                 let mut session = session_arc.lock().await;
                 session.active_command = ActiveCommandContext::default();
             }
@@ -3020,6 +3033,7 @@ async fn prepare_user_message(
         client_message_id,
         app_context_ids,
         skill_activation: skill_activation_info,
+        skill_error,
         browser_chat_id,
         browser_ctx_result,
     };
@@ -3356,6 +3370,7 @@ async fn finish_user_message(
         client_message_id,
         app_context_ids,
         skill_activation,
+        skill_error: _,
         browser_chat_id: _,
         browser_ctx_result,
     } = prepared;
@@ -3515,7 +3530,7 @@ async fn finish_user_message(
         }
 
         if let Some(activation) = skill_activation {
-            if let Err(error) = session.apply_skill_activation(activation) {
+            if let Err(error) = session.admit_skill_invocation(activation) {
                 session.append_error_message_deduped(&error);
             }
         }
@@ -3600,6 +3615,7 @@ mod legacy_planner_use_tests {
             client_message_id: None,
             app_context_ids: vec![],
             skill_activation: None,
+            skill_error: None,
             browser_chat_id: context.session_arc.lock().await.chat_id.clone(),
             browser_ctx_result: None,
         };
@@ -4014,6 +4030,7 @@ mod queued_browser_tests {
             client_message_id: None,
             app_context_ids: Vec::new(),
             skill_activation: None,
+            skill_error: None,
             browser_chat_id: "browser-context-order".into(),
             browser_ctx_result: Some((
                 browser_context::BrowserContextMessages {
@@ -4434,6 +4451,7 @@ mod recovery_acceptance_regressions {
             client_message_id: None,
             app_context_ids: vec![],
             skill_activation: None,
+            skill_error: None,
             browser_chat_id: "test".into(),
             browser_ctx_result: None,
         }

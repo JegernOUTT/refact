@@ -155,7 +155,7 @@ async fn expand_with_data(
                 };
                 return Ok(Some(ExpandedCommand {
                     expanded_text,
-                    // A skill is not a slash command grant or a request to fork.
+                    // Skill routing is admitted separately and never grants tools.
                     model_override: None,
                     allowed_tools: vec![],
                     source_command: cmd_name.to_string(),
