@@ -390,6 +390,7 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
     if let Err(error) = gcx.trajectory_index_coordinator.flush_all().await {
         tracing::warn!("trajectory index coordinator shutdown flush failed: {error}");
     }
+    gcx.goal_report_archives.shutdown().await;
     background_tasks.abort().await;
     let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
     let (_, named_cleanup) = tokio::join!(

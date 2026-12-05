@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::task::JoinSet;
 
 use crate::call_validation::{ChatMessage, ChatToolCall};
 use crate::chat::types::ChatSession;
@@ -96,6 +98,53 @@ pub(crate) fn current_request(session: &ChatSession, id: &str) -> Option<Request
         .then_some(request)
 }
 
+pub(crate) struct ReportArchives(Mutex<Option<JoinSet<()>>>);
+
+impl Default for ReportArchives {
+    fn default() -> Self {
+        Self(Mutex::new(Some(JoinSet::new())))
+    }
+}
+
+impl ReportArchives {
+    fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut guard = self.0.lock();
+        let Some(tasks) = guard.as_mut() else {
+            tracing::warn!("Verified goal report archival skipped during shutdown");
+            return;
+        };
+        while let Some(result) = tasks.try_join_next() {
+            if let Err(error) = result {
+                tracing::error!(%error, "Verified goal report archival task failed");
+            }
+        }
+        tasks.spawn(task);
+    }
+
+    #[cfg(test)]
+    pub(super) async fn wait_for_archive(&self) {
+        let mut tasks = self.0.lock().take().unwrap();
+        tasks.join_next().await.expect("archive scheduled").unwrap();
+        assert!(tasks.is_empty());
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        let tasks = self.0.lock().take();
+        if let Some(mut tasks) = tasks {
+            tasks.abort_all();
+            while let Some(result) = tasks.join_next().await {
+                if let Err(error) = result {
+                    if error.is_cancelled() {
+                        tracing::warn!("Verified goal report archival interrupted by shutdown");
+                    } else {
+                        tracing::error!(%error, "Verified goal report archival task failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Report {
     pub(crate) fn message(&self) -> ChatMessage {
         let mut markdown = format!("**{}**\n\n{}", self.summary, self.report);
@@ -111,7 +160,7 @@ impl Report {
         message
     }
 
-    pub(crate) async fn publish(
+    pub(crate) fn publish(
         self,
         gcx: Arc<GlobalContext>,
         chat_id: String,
@@ -128,6 +177,19 @@ impl Report {
         if let Some(tx) = &gcx.notification_events_tx {
             let _ = tx.send(event);
         }
+        let owner = gcx.clone();
+        owner.goal_report_archives.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = crate::background_tasks::wait_for_shutdown(gcx.clone()) => {
+                    tracing::warn!("Verified goal report archival interrupted by shutdown");
+                }
+                _ = self.archive(gcx, root_id) => {},
+            }
+        });
+    }
+
+    async fn archive(self, gcx: Arc<GlobalContext>, root_id: Option<String>) {
         let params = EnrichmentParams {
             base_tags: vec!["task-report".into(), "completed".into()],
             base_filenames: self.files_changed,

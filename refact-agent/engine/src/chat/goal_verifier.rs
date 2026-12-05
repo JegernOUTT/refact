@@ -1602,14 +1602,7 @@ pub async fn apply_goal_verdict_for_chat(
                 .or_else(|| Some(chat_id.clone()))
         };
         super::trajectories::maybe_save_trajectory_background(app.clone(), session_arc.clone());
-        let gcx = app.gcx.clone();
-        let call_id = call_id.to_string();
-        tokio::select! {
-            _ = report.publish(gcx.clone(), chat_id, root_id, call_id) => {},
-            _ = crate::background_tasks::wait_for_shutdown(gcx) => {
-                tracing::warn!("Verified goal report publication interrupted by shutdown");
-            },
-        }
+        report.publish(app.gcx.clone(), chat_id, root_id, call_id.to_string());
     }
     outcome
 }
@@ -1950,7 +1943,25 @@ mod tests {
 
     #[tokio::test]
     async fn completion_request_only_emits_report_for_current_met_verdict() {
+        use super::super::queue::take_test_command;
+        use crate::chat::{enqueue_test_send, queued_user_message};
+        use crate::http::routers::v1::sidebar::NotificationEvent;
+        use crate::knowledge_graph::kg_structs::KnowledgeFrontmatter;
+        use crate::memories::{create_frontmatter, memories_add_dedup};
+
+        let workspace = tempfile::tempdir().unwrap();
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![workspace.path().to_path_buf()];
+        let existing = memories_add_dedup(
+            app.gcx.clone(),
+            &create_frontmatter(Some("Done"), &[], &[], &[], "task-report"),
+            "Verified work",
+        )
+        .await
+        .unwrap();
+        let mut notifications = app.gcx.notification_events_tx.as_ref().unwrap().subscribe();
+        let knowledge_index = app.gcx.knowledge_index.lock().await;
         for (verdict, stale, expected) in [
             (
                 GoalVerdict::Unmet(vec!["missing evidence".into()]),
@@ -1984,7 +1995,7 @@ mod tests {
                 ));
             }
             let session = Arc::new(AMutex::new(session));
-            let outcome = apply_goal_verdict_for_chat(
+            let apply = apply_goal_verdict_for_chat(
                 &app,
                 &session,
                 super::super::goal_completion::TRIGGER,
@@ -1997,13 +2008,18 @@ mod tests {
                 fork,
                 PushMode::Append,
                 Some("complete"),
-            )
-            .await;
+            );
+            let outcome = tokio::select! {
+                biased;
+                outcome = apply => outcome,
+                event = notifications.recv() => {
+                    panic!("completion notified but still blocking the queue: {event:?}");
+                }
+            };
             assert_eq!(outcome == GoalVerificationApplyOutcome::Finalized, expected);
-            let session = session.lock().await;
+            let mut live = session.lock().await;
             assert_eq!(
-                session
-                    .messages
+                live.messages
                     .iter()
                     .filter(|message| message
                         .extra
@@ -2013,7 +2029,45 @@ mod tests {
                     .count(),
                 usize::from(expected)
             );
+            if expected {
+                assert!(matches!(
+                    notifications.try_recv().unwrap(),
+                    NotificationEvent::TaskDone { chat_id, tool_call_id, summary, knowledge_path: None }
+                        if chat_id == live.chat_id && tool_call_id == "complete" && summary == "Done"
+                ));
+                assert_eq!(live.runtime.state, SessionState::Completed);
+                for id in ["first", "second"] {
+                    enqueue_test_send(&mut live, queued_user_message(id, json!({"content": id})));
+                }
+                live.turn_depth = 1;
+                drop(live);
+                assert!(take_test_command(&session).await.is_none());
+                session.lock().await.turn_depth = 0;
+                for id in ["first", "second"] {
+                    let request = take_test_command(&session).await.unwrap();
+                    assert_eq!(request.client_request_id, id);
+                    assert!(session
+                        .lock()
+                        .await
+                        .settings
+                        .get_mut()
+                        .unwrap()
+                        .take_preparing(id)
+                        .is_some());
+                }
+                assert!(take_test_command(&session).await.is_none());
+            } else {
+                assert!(matches!(
+                    notifications.try_recv(),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                ));
+            }
         }
+        drop(knowledge_index);
+        app.gcx.goal_report_archives.wait_for_archive().await;
+        let text = tokio::fs::read_to_string(existing.path()).await.unwrap();
+        let (frontmatter, _) = KnowledgeFrontmatter::parse(&text);
+        assert_eq!(frontmatter.occurrences, 2);
     }
 
     #[tokio::test]

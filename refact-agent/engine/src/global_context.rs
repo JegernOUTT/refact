@@ -500,6 +500,7 @@ impl Discovery {
 pub struct GlobalContext {
     pub shutdown_flag: Arc<AtomicBool>,
     pub(crate) shutdown: CancellationToken,
+    pub(crate) goal_report_archives: crate::chat::goal_completion::ReportArchives,
     pub lsp_tcp_client_count: Arc<AtomicUsize>,
     pub exec_registry: Arc<ExecRegistry>,
     pub tool_jobs: Arc<crate::tool_jobs::JobRuntime>,
@@ -1642,6 +1643,7 @@ pub async fn create_global_context(
     let cx = GlobalContext {
         shutdown_flag: Arc::new(AtomicBool::new(false)),
         shutdown: CancellationToken::new(),
+        goal_report_archives: Default::default(),
         lsp_tcp_client_count: Arc::new(AtomicUsize::new(0)),
         exec_registry: Arc::new(ExecRegistry::new()),
         tool_jobs: crate::tool_jobs::JobRuntime::with_namespace(
@@ -2451,6 +2453,7 @@ pub mod tests {
         let cx = GlobalContext {
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             shutdown: CancellationToken::new(),
+            goal_report_archives: Default::default(),
             lsp_tcp_client_count: Arc::new(AtomicUsize::new(0)),
             exec_registry: Arc::new(ExecRegistry::new()),
         tool_jobs: crate::tool_jobs::JobRuntime::with_namespace(cache_dir.clone(), 256, crate::tool_jobs::RESULT_RETENTION_BYTES),
