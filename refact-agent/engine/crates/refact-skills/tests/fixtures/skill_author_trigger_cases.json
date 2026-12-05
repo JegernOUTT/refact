@@ -1,0 +1,9 @@
+[
+  {"id":"unrelated-prose","prompt":"polish prose","should_trigger":false},
+  {"id":"z-review","prompt":"review rust code","should_trigger":true},
+  {"id":"changelog","prompt":"inspect changelog","should_trigger":true},
+  {"id":"groceries","prompt":"write grocery list","should_trigger":false},
+  {"id":"a-rust","prompt":"review rust","should_trigger":true},
+  {"id":"markdown","prompt":"summarize markdown","should_trigger":true},
+  {"id":"prose-review","prompt":"prose review","should_trigger":true}
+]
