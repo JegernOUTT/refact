@@ -64,6 +64,8 @@ impl DaemonProcess {
     pub async fn start_with_extra_env(dirs: &E2eDirs, extra_env: &[(&str, &str)]) -> Self {
         let launch_nonce = uuid::Uuid::new_v4().to_string();
         let mut command = Command::new(refact_bin());
+        // The installed CLI and its worker must run without the repository as cwd.
+        command.current_dir(&dirs.home_dir);
         command
             .arg("daemon")
             .arg("--foreground")

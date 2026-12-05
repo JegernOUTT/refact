@@ -480,7 +480,8 @@ pub fn source_trust(source: &CommandSource, trusted_projects: &[String]) -> Hook
             }
         }
         CommandSource::InstalledPlugin(_) => HookTrust::InstalledPlugin,
-        CommandSource::GlobalAgents
+        CommandSource::BuiltinRefact
+        | CommandSource::GlobalAgents
         | CommandSource::ProjectAgents(_)
         | CommandSource::AdditionalSkills { .. } => HookTrust::UntrustedProject,
     }
@@ -493,7 +494,8 @@ pub fn source_label(source: &CommandSource) -> String {
         CommandSource::ProjectClaude(root) => format!("project .claude {}", root.display()),
         CommandSource::ProjectRefact(root) => format!("project refact {}", root.display()),
         CommandSource::InstalledPlugin(name) => format!("installed plugin {name}"),
-        CommandSource::GlobalAgents
+        CommandSource::BuiltinRefact
+        | CommandSource::GlobalAgents
         | CommandSource::ProjectAgents(_)
         | CommandSource::AdditionalSkills { .. } => "skill-only source".to_string(),
     }
@@ -1036,7 +1038,8 @@ pub fn hook_source_allowed(source: &CommandSource, trusted_projects: &[String]) 
         CommandSource::ProjectClaude(root) | CommandSource::ProjectRefact(root) => {
             project_root_trusted(root, trusted_projects)
         }
-        CommandSource::InstalledPlugin(_)
+        CommandSource::BuiltinRefact
+        | CommandSource::InstalledPlugin(_)
         | CommandSource::GlobalAgents
         | CommandSource::ProjectAgents(_)
         | CommandSource::AdditionalSkills { .. } => false,

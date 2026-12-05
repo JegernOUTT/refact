@@ -171,6 +171,7 @@ impl<'a> SearchCandidate<'a> {
                 add(&mut hash, skill.path.as_os_str().as_encoded_bytes());
                 use CommandSource::*;
                 let source_tag = match &skill.full.index.source {
+                    BuiltinRefact => "builtin-refact", // Not an installed search candidate.
                     GlobalAgents => "user-agents",
                     GlobalClaude => "user-claude",
                     GlobalRefact => "user-refact",
@@ -246,7 +247,7 @@ impl<'a> SearchCandidate<'a> {
             Record::Installed(skill) => match &skill.full.index.source {
                 GlobalAgents => (User, SearchSource::Agents),
                 GlobalClaude => (User, SearchSource::Claude),
-                GlobalRefact => (User, SearchSource::Refact),
+                GlobalRefact | BuiltinRefact => (User, SearchSource::Refact),
                 ProjectAgents(_) => (Project, SearchSource::Agents),
                 ProjectClaude(_) => (Project, SearchSource::Claude),
                 ProjectRefact(_) => (Project, SearchSource::Refact),

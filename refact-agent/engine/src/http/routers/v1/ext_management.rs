@@ -12,7 +12,7 @@ use crate::global_context::GlobalContext;
 use crate::custom_error::ScratchError;
 use crate::ext::config_dirs::{CommandSource, ExtDirs, get_ext_dirs, get_skill_roots};
 use crate::ext::hooks::{HookConfig, HookEvent, load_hooks};
-use crate::ext::skills::{load_skill_full, resolve_skill, resolve_skills, validate_skill_invocation_id};
+use crate::ext::skills::{load_skill_full, resolve_skill, resolve_skills, validate_available_skill_id};
 use crate::ext::slash_commands::{load_slash_commands, parse_frontmatter_and_body};
 use crate::files_correction::get_project_dirs;
 use crate::http::routers::v1::at_commands::invalidate_slash_cache;
@@ -259,6 +259,7 @@ async fn consume_draft_for_target(
 
 fn source_str(source: &CommandSource) -> String {
     match source {
+        CommandSource::BuiltinRefact => "builtin_refact".into(),
         CommandSource::GlobalClaude => "global_claude".to_string(),
         CommandSource::GlobalRefact => "global_refact".to_string(),
         CommandSource::ProjectClaude(_) => "project_claude".to_string(),
@@ -272,6 +273,7 @@ fn source_str(source: &CommandSource) -> String {
 
 fn source_label_str(source: &CommandSource) -> String {
     match source {
+        CommandSource::BuiltinRefact => "Shipped with Refact".into(),
         CommandSource::GlobalClaude => "Global (.claude)".to_string(),
         CommandSource::GlobalRefact => "Global".to_string(),
         CommandSource::ProjectClaude(_) => "Project (.claude)".to_string(),
@@ -287,6 +289,7 @@ fn scope_str(source: &CommandSource) -> String {
     match source {
         CommandSource::GlobalClaude | CommandSource::GlobalRefact | CommandSource::GlobalAgents => "global".to_string(),
         CommandSource::ProjectClaude(_) | CommandSource::ProjectRefact(_) | CommandSource::ProjectAgents(_) => "local".to_string(),
+        CommandSource::BuiltinRefact => "builtin".into(),
         CommandSource::InstalledPlugin(_) => "plugin".to_string(),
         CommandSource::AdditionalSkills { project, .. } => {
             if project.is_some() { "local" } else { "global" }.into()
@@ -297,7 +300,8 @@ fn scope_str(source: &CommandSource) -> String {
 fn is_read_only(source: &CommandSource) -> bool {
     matches!(
         source,
-        CommandSource::GlobalClaude
+        CommandSource::BuiltinRefact
+            | CommandSource::GlobalClaude
             | CommandSource::ProjectClaude(_)
             | CommandSource::InstalledPlugin(_)
             | CommandSource::GlobalAgents
@@ -704,18 +708,20 @@ pub(crate) async fn ext_registry(app: AppState) -> ExtRegistryResponse {
     let hooks = load_hooks(&ext_dirs).await;
     let has_project_root = !get_project_dirs(app.gcx.clone()).await.is_empty();
 
-    let skills: Vec<RegistrySkillEntry> = resolution.winners.values().map(|skill| {
-        let s = &skill.full.index;
-        RegistrySkillEntry {
-            name: s.name.clone(),
-            description: s.description.clone(),
+    let skills = resolution
+        .available_indices()
+        .into_iter()
+        .map(|s| RegistrySkillEntry {
+            file_path: resolution.winners.get(&s.name)
+                .map_or_else(String::new, |skill| skill.path.display().to_string()),
+            name: s.name,
+            description: s.description,
             source: source_str(&s.source),
             source_label: source_label_str(&s.source),
             scope: scope_str(&s.source),
             read_only: is_read_only(&s.source),
-            file_path: skill.path.display().to_string(),
-        }
-    }).collect();
+        })
+        .collect();
 
     let slash_commands: Vec<RegistryCommandEntry> = commands
         .iter()
@@ -788,7 +794,7 @@ pub async fn handle_v1_ext_skill_get(
     Query(query): Query<ScopeQuery>,
 ) -> Result<Response<Body>, ScratchError> {
     let gcx = app.gcx.clone();
-    if let Err(e) = validate_skill_invocation_id(&name) {
+    if let Err(e) = validate_available_skill_id(&name) {
         return json_error(StatusCode::BAD_REQUEST, &e);
     }
 
@@ -913,7 +919,7 @@ pub async fn handle_v1_ext_skill_put(
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
     let gcx = app.gcx.clone();
-    if let Err(e) = validate_name(&name) {
+    if let Err(e) = refact_skills::validate_skill_id(&name) {
         return json_error(StatusCode::BAD_REQUEST, &e);
     }
     let req: SaveSkillRequest = match serde_json::from_slice(&body_bytes) {
@@ -1065,7 +1071,7 @@ pub async fn handle_v1_ext_skill_post(
         Ok(r) => r,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
-    if let Err(e) = validate_name(&req.name) {
+    if let Err(e) = refact_skills::validate_skill_id(&req.name) {
         return json_error(StatusCode::BAD_REQUEST, &e);
     }
     if req.description.is_empty() {
@@ -1128,7 +1134,7 @@ pub async fn handle_v1_ext_skill_delete(
     Query(query): Query<ScopeQuery>,
 ) -> Result<Response<Body>, ScratchError> {
     let gcx = app.gcx.clone();
-    if let Err(e) = validate_name(&name) {
+    if let Err(e) = refact_skills::validate_skill_id(&name) {
         return json_error(StatusCode::BAD_REQUEST, &e);
     }
     let scope_str_val = match query.scope.as_deref() {

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CommandSource {
+    BuiltinRefact,
     GlobalClaude,
     GlobalRefact,
     ProjectClaude(PathBuf),

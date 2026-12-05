@@ -113,7 +113,7 @@ async fn load_slash_commands_and_skills(
     // Only the legacy workspace-wide command catalog is cached. Skill indices and
     // resolver diagnostics stay local to the request's server-resolved scope.
     let roots = get_skill_roots(app.clone(), scope.as_ref()).await;
-    let skills = resolve_skills(&roots).await.indices();
+    let skills = resolve_skills(&roots).await.available_indices();
     (load_cached_slash_commands(app).await, skills)
 }
 
@@ -146,6 +146,7 @@ async fn load_cached_slash_commands(app: AppState) -> Vec<SlashCommand> {
 
 fn source_label(source: &CommandSource) -> String {
     match source {
+        CommandSource::BuiltinRefact => "builtin_refact".into(),
         CommandSource::GlobalClaude => "global_claude".to_string(),
         CommandSource::GlobalRefact => "global_refact".to_string(),
         CommandSource::ProjectClaude(_) => "project_claude".to_string(),

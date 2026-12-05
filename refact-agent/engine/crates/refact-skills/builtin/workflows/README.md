@@ -14,13 +14,18 @@ internal skill IDs. `workflow_coverage` lists the distinctive workflow behavior
 the skill is intended to preserve, and `has_plan_template` records whether the
 source mode defines a plan template.
 
-`startup_candidate` marks **Review** and **Task Planner** as required candidates
-for deterministic startup activation by downstream trusted runtime wiring. They
-are separate, stable assets (`refact-workflow-review` and
-`refact-workflow-task-planner`). The field is not skill frontmatter, and this
-index does not activate a skill or grant permissions. `false` does not specify
-what a later runtime may choose for another mode. The assets in this directory
-alone do not change what existing chats see or can do.
+`startup_candidate` identifies **Review** and **Task Planner**. Refact's chat
+runner seeds their `builtin:workflow:…` IDs at the provider boundary, even when
+Automatic skill context is off. The server selects the seed from the already
+chosen mode, not from a user message, a local pack, or a saved activation pin.
+The other workflows remain read-only inventory entries. This mapping does not
+select a mode or grant permissions.
+
+When the existing `activate_skill` tool is authorized, use
+`builtin:catalog:capabilities` to list compact capability metadata. Activate a
+relevant `builtin:capability:…` ID to load its guide; workflow links do not expand
+capability bodies automatically. Python's own tool help remains available
+without activating a guide.
 
 ## What stays outside Markdown
 

@@ -22,9 +22,9 @@ pub mod staging;
 pub mod tool_manifest;
 
 pub use discovery::{
-    load_skill_full, load_skill_indices, resolve_skill, resolve_skills, ResolvedSkill,
-    SkillCandidate, SkillCandidateStatus, SkillError, SkillErrorCode, SkillResolution,
-    SkillRootDiagnostic, MAX_SKILL_BYTES,
+    load_skill_full, load_skill_indices, resolve_skill, resolve_skills,
+    validate_available_skill_id, ResolvedSkill, SkillCandidate, SkillCandidateStatus, SkillError,
+    SkillErrorCode, SkillResolution, SkillRootDiagnostic, MAX_SKILL_BYTES,
 };
 pub use identity::{validate_skill_id, validate_skill_invocation_id};
 pub use matching::{select_relevant_skills, skill_relevance_score};

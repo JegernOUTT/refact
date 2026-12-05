@@ -209,6 +209,40 @@ async fn assert_project_worker_ready(daemon: &DaemonProcess, project_id: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned daemon E2E runner"]
+async fn packaged_cli_daemon_serves_embedded_skills_without_installing() {
+    assert!(e2e_enabled());
+    let dirs = E2eDirs::new();
+    dirs.write_daemon_config(1800);
+    let project = make_project("embedded-skills");
+    let daemon = DaemonProcess::start(&dirs).await;
+    let opened = open_project(&daemon, project.path()).await;
+    let project_id = opened["project_id"].as_str().unwrap();
+    let ext = format!("/p/{project_id}/v1/ext");
+    let registry: Value = daemon.get(&format!("{ext}/registry")).await
+        .error_for_status().unwrap().json().await.unwrap();
+    let python = "builtin:capability:refact-python-code-mode";
+    let row = registry["skills"].as_array().unwrap().iter()
+        .find(|row| row["name"] == python).expect("embedded Code Mode capability");
+    assert_eq!(row["source"], "builtin_refact");
+    assert_eq!(row["scope"], "builtin");
+    assert_eq!(row["read_only"], true);
+    assert_eq!(row["file_path"], "");
+    assert!(row.get("body").is_none());
+    let detail: Value = daemon.get(&format!("{ext}/skills/{python}")).await
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(detail["source"], "builtin_refact");
+    assert!(detail["body"].as_str().unwrap().contains("tools()"));
+    let create = daemon.post_json(&format!("{ext}/skills"), json!({
+        "name": python, "description": "Cannot replace a shipped guide", "body": "override"
+    })).await;
+    assert_eq!(create.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(!project.path().join(".refact/skills").join(python).exists());
+    assert!(!project.path().join(".refact/skills/refact-python-code-mode").exists());
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned daemon E2E runner"]
 async fn real_worker_smoke_lifecycle_through_daemon() {
     assert!(
         e2e_enabled(),

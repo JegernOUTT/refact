@@ -27,12 +27,14 @@ const SCOPE_LABELS = {
   global: "Global",
   local: "Local",
   plugin: "Plugin",
+  builtin: "Shipped with Refact",
 } as const;
 
 const SCOPE_TONES = {
   global: "accent",
   local: "success",
   plugin: "muted",
+  builtin: "muted",
 } as const;
 
 const ITEM_ROW_GAP = 4;
@@ -96,7 +98,7 @@ export const ExtItemList: React.FC<ExtItemListProps> = ({
               >
                 {SCOPE_LABELS[item.scope]}
               </Badge>
-              {item.read_only ? (
+              {item.read_only || item.scope === "builtin" ? (
                 <span aria-hidden="true" className={styles.deletePlaceholder} />
               ) : (
                 <IconButton

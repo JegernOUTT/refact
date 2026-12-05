@@ -199,7 +199,7 @@ export const SkillEditor: React.FC<SkillEditorProps> = ({
 
   const handleSave = useCallback(async () => {
     setSaveError(null);
-    if (!localData) return;
+    if (!localData || localData.source === "builtin_refact") return;
     try {
       if (view === "raw") {
         await saveSkill({
@@ -250,7 +250,8 @@ export const SkillEditor: React.FC<SkillEditorProps> = ({
     );
   }
 
-  const isReadOnly = localData.source.startsWith("plugin:");
+  const isBuiltin = localData.source === "builtin_refact";
+  const isReadOnly = isBuiltin || localData.source.startsWith("plugin:");
 
   return (
     <div className={`${shell.editorPanel} rf-enter`}>
@@ -280,7 +281,9 @@ export const SkillEditor: React.FC<SkillEditorProps> = ({
           className={`${featureStyles.callout} ${featureStyles.calloutAccent}`}
         >
           <Icon icon={Info} size="sm" tone="accent" />
-          This item is from an installed plugin and cannot be edited.
+          {isBuiltin
+            ? "This skill is shipped with Refact and cannot be edited."
+            : "This item is from an installed plugin and cannot be edited."}
         </div>
       )}
 

@@ -2510,7 +2510,10 @@ impl ChatSession {
             }
             pins[index] = activation.pin.clone();
         } else {
-            if pins.len() >= crate::ext::skill_activation::MAX_ACTIVE_SKILLS {
+            let ordinary_pins = pins.iter().filter(|pin| {
+                pin.origin != refact_chat_api::SkillActivationOrigin::BuiltinStartup
+            }).count();
+            if ordinary_pins >= crate::ext::skill_activation::MAX_ACTIVE_SKILLS {
                 return Err("This chat has reached the active skill limit".into());
             }
             pins.push(activation.pin.clone());

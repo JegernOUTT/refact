@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::builtin::{self, BuiltinSkillIndex, BuiltinSkillKind};
 use crate::file_io::{read_utf8, ReadError};
 use crate::identity::{candidate_id, validate_skill_invocation_id};
 use crate::metadata::{parse_skill, SkillFull, SkillIndex};
@@ -99,6 +100,35 @@ impl SkillResolution {
             .map(|skill| skill.full.index.clone())
             .collect()
     }
+
+    /// The local availability index, including shipped metadata and resolved disk winners.
+    /// Built-in bodies are not parsed or added to `winners` by an index request.
+    pub fn available_indices(&self) -> Vec<SkillIndex> {
+        self.indices()
+            .into_iter()
+            .chain(builtin::index().iter().map(builtin_index))
+            .collect()
+    }
+}
+
+fn builtin_index(entry: &BuiltinSkillIndex) -> SkillIndex {
+    SkillIndex {
+        name: entry.id.to_owned(),
+        description: entry.description.to_owned(),
+        argument_hint: None,
+        user_invocable: false,
+        disable_model_invocation: !matches!(entry.kind, BuiltinSkillKind::Capability),
+        source: CommandSource::BuiltinRefact,
+    }
+}
+
+/// Validate a resolution query without loosening the grammar for disk or installed packs.
+pub fn validate_available_skill_id(id: &str) -> Result<(), String> {
+    if builtin::get(id).is_some() {
+        Ok(())
+    } else {
+        validate_skill_invocation_id(id)
+    }
 }
 
 /// Resolve all roots afresh. Only a valid candidate may shadow a lower-precedence pack.
@@ -108,6 +138,22 @@ pub async fn resolve_skills(roots: &SkillRoots) -> SkillResolution {
 
 /// Resolve one invocation ID using the same precedence and checks as the complete index.
 pub async fn resolve_skill(roots: &SkillRoots, id: &str) -> Option<ResolvedSkill> {
+    if let Some(entry) = builtin::get(id) {
+        let raw_content = builtin::load_pack(id)?;
+        let mut full = parse_skill(
+            raw_content,
+            entry.slug,
+            Path::new(""),
+            &CommandSource::BuiltinRefact,
+        )
+        .ok()?;
+        full.index = builtin_index(entry);
+        return Some(ResolvedSkill {
+            full,
+            path: PathBuf::new(), // Embedded packs have no filesystem path.
+            raw_content: raw_content.to_owned(),
+        });
+    }
     validate_skill_invocation_id(id).ok()?;
     resolve(roots, Some(id)).await.winners.remove(id)
 }
@@ -118,6 +164,9 @@ async fn resolve(roots: &SkillRoots, requested: Option<&str>) -> SkillResolution
     let mut seen = HashMap::new();
     // Retain the last occurrence of a physical root; aliases do not become collisions.
     for (i, root) in roots.0.iter().rev().enumerate() {
+        if matches!(root.source, CommandSource::BuiltinRefact) {
+            continue; // Filesystem roots cannot claim embedded provenance.
+        }
         if requested.is_none() && i == MAX_INDEX_ROOTS {
             result.root_diagnostics.push(root_diagnostic(
                 root,

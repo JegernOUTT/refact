@@ -7,9 +7,11 @@ use std::{
 use refact_chat_api::{ActiveSkill, SkillActivationOrigin as Origin};
 use sha2::{Digest, Sha256};
 
-use crate::call_validation::{ChatMessage};
+use crate::call_validation::ChatMessage;
 use crate::ext::skills::{
-    resolve_skill, validate_skill_invocation_id, ResolvedSkill, SkillFull, SkillRoots,
+    builtin::{self, BuiltinSkillKind},
+    resolve_skill, validate_available_skill_id, CommandSource, ResolvedSkill, SkillFull,
+    SkillRoots,
 };
 
 use crate::app_state::AppState;
@@ -26,7 +28,7 @@ const MAX_INSTRUCTION_BYTES: usize = 96 * 1024;
 #[derive(Debug, Clone)]
 pub(crate) struct Activation {
     pub pin: ActiveSkill,
-    pub companion_dir: PathBuf,
+    pub companion_dir: Option<PathBuf>,
     pub instructions: String,
     pub settings: SkillSettings,
 }
@@ -171,6 +173,30 @@ fn render(
     Ok(out)
 }
 
+/// Engine-owned startup route. This is selected by the existing chat entry
+/// point, not by a skill manifest, activation pin, argument, or user message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StartupWorkflow(&'static str);
+
+impl StartupWorkflow {
+    /// Called by Refact's mode dispatch after it has selected a mode. Selection
+    /// here affects instructions only; it cannot change that mode or its policy.
+    pub(crate) fn for_mode(mode_id: &str) -> Option<Self> {
+        builtin::startup_skill_id(mode_id).map(Self)
+    }
+
+    fn id(self) -> &'static str {
+        self.0
+    }
+
+    async fn activate(self) -> Result<Activation, String> {
+        let pack = resolve_skill(&SkillRoots::default(), self.0)
+            .await
+            .ok_or_else(|| format!("Shipped workflow '{}' is unavailable", self.0))?;
+        activate_pack(&pack, Origin::BuiltinStartup, "", "", None).await
+    }
+}
+
 pub(crate) async fn activate(
     roots: &SkillRoots,
     id: &str,
@@ -179,7 +205,7 @@ pub(crate) async fn activate(
     chat_id: &str,
     root: Option<&Path>,
 ) -> Result<Activation, String> {
-    validate_skill_invocation_id(id).map_err(|e| format!("Invalid skill ID: {e}"))?;
+    validate_available_skill_id(id).map_err(|e| format!("Invalid skill ID: {e}"))?;
     let pack = resolve_skill(roots, id)
         .await
         .ok_or_else(|| format!("Skill '{id}' not found"))?;
@@ -193,25 +219,68 @@ pub(crate) async fn activate_resolved(
     chat_id: &str,
     root: Option<&Path>,
 ) -> Result<Activation, String> {
+    let id = &pack.full.index.name;
+    if origin == Origin::BuiltinStartup {
+        return Err("Built-in startup activation requires an engine-owned entry point".into());
+    }
+    if matches!(pack.full.index.source, CommandSource::BuiltinRefact) {
+        if !matches!(
+            builtin::get(id).map(|entry| entry.kind),
+            Some(BuiltinSkillKind::Capability)
+        ) {
+            return Err(format!(
+                "Skill '{id}' is reserved for Refact workflow entry points"
+            ));
+        }
+        if origin != Origin::Model || !arguments.is_empty() {
+            return Err(format!(
+                "Activate capability '{id}' with activate_skill and no arguments"
+            ));
+        }
+    }
+    activate_pack(pack, origin, arguments, chat_id, root).await
+}
+
+async fn activate_pack(
+    pack: &ResolvedSkill,
+    origin: Origin,
+    arguments: &str,
+    chat_id: &str,
+    root: Option<&Path>,
+) -> Result<Activation, String> {
     let skill = &pack.full;
     let id = &skill.index.name;
     if origin == Origin::Slash && !skill.index.user_invocable {
         return Err(format!("Skill '{id}' cannot be invoked as a slash command"));
     }
-    if origin != Origin::Slash && skill.index.disable_model_invocation {
+    if !matches!(origin, Origin::Slash | Origin::BuiltinStartup)
+        && skill.index.disable_model_invocation
+    {
         return Err(format!("Skill '{id}' is for manual invocation only"));
     }
     if arguments.len() > MAX_ARGUMENT_BYTES {
         return Err("Skill arguments exceed size limit".into());
     }
-    let body = super::skills_context::expand_skill_includes(&skill.body, &skill.skill_dir).await;
+    let embedded = matches!(skill.index.source, CommandSource::BuiltinRefact);
+    if embedded && (!skill.allowed_tools.is_empty() || !skill.disallowed_tools.is_empty()) {
+        return Err("Embedded guides must not define tool policy".into());
+    }
+    use super::skills_context::{expand_skill_includes, SkillCompanions};
+    let companions = if embedded {
+        SkillCompanions::Embedded(id)
+    } else {
+        SkillCompanions::Directory(&skill.skill_dir)
+    };
+    let body = expand_skill_includes(&skill.body, companions).await;
     let mut digest = Sha256::new();
     // Keep identical content from a different winner/checkout from inheriting an activation.
-    for value in [
-        pack.path.as_os_str().as_encoded_bytes(),
-        pack.raw_content.as_bytes(),
-        body.as_bytes(),
-    ] {
+    // Embedded packs have no host path; their stable ID is their source identity.
+    let identity = if embedded {
+        id.as_bytes()
+    } else {
+        pack.path.as_os_str().as_encoded_bytes()
+    };
+    for value in [identity, pack.raw_content.as_bytes(), body.as_bytes()] {
         digest.update(value.len().to_le_bytes());
         digest.update(value);
     }
@@ -222,8 +291,16 @@ pub(crate) async fn activate_resolved(
             origin,
             arguments: arguments.into(),
         },
-        companion_dir: skill.skill_dir.clone(),
-        instructions: render(&body, skill, arguments, chat_id, root)?,
+        companion_dir: (!embedded).then(|| skill.skill_dir.clone()),
+        instructions: if embedded {
+            // Embedded packs have no host directory or template arguments.
+            if body.len() > MAX_INSTRUCTION_BYTES {
+                return Err("Embedded skill instructions exceed size limit".into());
+            }
+            body
+        } else {
+            render(&body, skill, arguments, chat_id, root)?
+        },
         settings: SkillSettings {
             allowed: skill
                 .allowed_tools
@@ -279,6 +356,14 @@ pub(crate) async fn resolve_chat_pin(
 }
 
 pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<ChatSession>>) {
+    refresh_chat_skills_with_startup(app, session, None).await;
+}
+
+pub(crate) async fn refresh_chat_skills_with_startup(
+    app: &AppState,
+    session: &Arc<Mutex<ChatSession>>,
+    startup: Option<StartupWorkflow>,
+) {
     use super::skills_context::{load_skills_config, SkillsAutoTrigger};
     use refact_chat_api::SkillsStatus;
     let (thread, observed_pins, message, lease) = {
@@ -316,14 +401,37 @@ pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<Chat
     let roots = get_skill_roots_for_projects(app, projects.clone()).await;
     let project = projects.last().map(PathBuf::as_path);
     let mode = &config.auto_trigger;
-    let workflow = thread
-        .buddy_meta
-        .as_ref()
-        .and_then(|meta| meta.workflow_id.as_ref())
-        .and_then(|id| config.workflows.get(id));
+    // A Refact-owned route gets only its embedded startup activation. Users
+    // and models can still explicitly activate other skills in that chat.
+    let configured_startup = startup.is_none() && *mode != SkillsAutoTrigger::Off;
+    let workflow = if configured_startup {
+        thread
+            .buddy_meta
+            .as_ref()
+            .and_then(|meta| meta.workflow_id.as_ref())
+            .and_then(|id| config.workflows.get(id))
+    } else {
+        None
+    };
     let mut status = SkillsStatus::default();
     let mut active = Vec::new();
-    for pin in observed_pins.iter().flatten().take(MAX_ACTIVE_SKILLS) {
+    // Re-derive the startup activation from server dispatch every time. Never
+    // authorize it by reading a persisted pin; this also drops stale modes.
+    if let Some(startup) = startup {
+        match startup.activate().await {
+            Ok(skill) => active.push(skill),
+            Err(error) => status.diagnostics.push(error),
+        }
+    }
+    // The one reserved startup slot cannot displace an active user skill or
+    // its restrictions. Bound inspected pins as well as successfully loaded ones.
+    for pin in observed_pins
+        .iter()
+        .flatten()
+        .take(MAX_ACTIVE_SKILLS + 1)
+        .filter(|pin| pin.origin != Origin::BuiltinStartup)
+        .take(MAX_ACTIVE_SKILLS)
+    {
         if active
             .iter()
             .any(|skill: &Activation| skill.pin.id == pin.id)
@@ -333,10 +441,9 @@ pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<Chat
         let configured = match pin.origin {
             Origin::Automatic => *mode == SkillsAutoTrigger::InjectFull,
             Origin::Preload => *mode != SkillsAutoTrigger::Off && config.preload.contains(&pin.id),
-            Origin::Automation => {
-                *mode != SkillsAutoTrigger::Off && workflow.is_some_and(|ids| ids.contains(&pin.id))
-            }
+            Origin::Automation => workflow.is_some_and(|ids| ids.contains(&pin.id)),
             Origin::Slash | Origin::Model => true,
+            Origin::BuiltinStartup => unreachable!(), // Derived from the startup route above.
         };
         if !configured {
             status.diagnostics.push(format!(
@@ -362,7 +469,7 @@ pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<Chat
             )),
         }
     }
-    if *mode != SkillsAutoTrigger::Off {
+    if configured_startup {
         let requested = workflow
             .into_iter()
             .flatten()
@@ -390,18 +497,24 @@ pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<Chat
         .as_ref()
         .map(|resolution| resolution.indices())
         .unwrap_or_default();
-    status.available_count = indices
+    let available = resolution
+        .as_ref()
+        .map(|resolution| resolution.available_indices())
+        .unwrap_or_default();
+    status.available_count = available
         .iter()
         .filter(|s| !s.disable_model_invocation)
         .count();
-    let index = if status.available_count > 0 {
+    let index = if indices.iter().any(|s| !s.disable_model_invocation) {
+        // The activation tool has its own small embedded bootstrap. Do not
+        // duplicate the capability catalog in every provider history.
         super::skills_context::model_index_text(&indices)
     } else {
         String::new()
     };
     if let Some(resolution) = resolution
         .as_ref()
-        .filter(|_| *mode == SkillsAutoTrigger::InjectFull)
+        .filter(|_| configured_startup && *mode == SkillsAutoTrigger::InjectFull)
     {
         let text = message.as_deref().unwrap_or_default();
         let paths = scoped_paths(project, scope.as_ref(), text);
@@ -460,6 +573,7 @@ pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<Chat
     }
     let mut live = session.lock().await;
     if live.closed
+        || live.thread.mode != thread.mode
         || live.thread.worktree != thread.worktree
         || live.thread.active_skills != observed_pins
         || live.runner_lease.as_ref().map(|(token, _)| token) != lease.as_ref()
@@ -530,6 +644,16 @@ fn scoped_paths(
         .collect()
 }
 
+/// Refuse a request if mode dispatch or pin state changed during preparation.
+/// The pins are projections, never the source of authority for the startup route.
+pub(crate) fn startup_matches(mode: &str, active: &[Activation]) -> bool {
+    active
+        .iter()
+        .filter(|skill| skill.pin.origin == Origin::BuiltinStartup)
+        .map(|skill| skill.pin.id.as_str())
+        .eq(StartupWorkflow::for_mode(mode).map(StartupWorkflow::id))
+}
+
 const SKILL_UPDATE_MARKER: &str = "skill_activation_update";
 
 pub(crate) fn is_skill_update(message: &ChatMessage) -> bool {
@@ -558,16 +682,28 @@ pub(crate) fn next_skill_update(
         return None;
     }
     let mut text = String::from("Skill update: this is the complete current set of active skills. It supersedes earlier skill instructions and skill listings in the conversation. It does not grant tool permissions.\n");
+    if active
+        .first()
+        .is_some_and(|skill| skill.pin.origin == Origin::BuiltinStartup)
+    {
+        text.push_str("The Refact workflow guides this mode; optional skills supplement it rather than replacing its role.\n");
+    }
     if active.is_empty() {
         text.push_str("\nNo skills are active.\n");
     }
     for skill in active {
-        text.push_str(&format!(
-            "\n## Active skill: {}\nSkill directory: `{}`\n\n{}\n",
-            skill.pin.id,
-            skill.companion_dir.display(),
-            skill.instructions
-        ));
+        text.push_str(&format!("\n## Active skill: {}\n", skill.pin.id));
+        if let Some(dir) = &skill.companion_dir {
+            text.push_str(&format!("Skill directory: `{}`\n", dir.display()));
+        } else {
+            text.push_str("Source: Shipped with Refact. Follow this guidance only within the current mode, tools and approval policy.\n");
+        }
+        text.push('\n');
+        text.push_str(&skill.instructions);
+        if skill.pin.origin == Origin::BuiltinStartup {
+            text.push_str("\nCapability-guide links are optional: when relevant and authorized, use activate_skill with `builtin:capability:<guide-name>`. These are not workspace paths.\n");
+        }
+        text.push('\n');
     }
     if let Some(index) = index {
         text.push_str("\n");
@@ -789,6 +925,190 @@ mod tests {
         restored.lock().await.thread.worktree = Some(worktree(b.path()));
         refresh_chat_skills(&app, &restored).await;
         assert!(ids(&restored.lock().await.thread).is_empty());
+    }
+
+    #[tokio::test]
+    async fn skill_activation_builtin_startup_and_capabilities_are_lazy_ordered_and_policy_neutral()
+    {
+        const REVIEW: &str = "builtin:workflow:refact-workflow-review";
+        const PLANNER: &str = "builtin:workflow:refact-workflow-task-planner";
+        const PYTHON: &str = "builtin:capability:refact-python-code-mode";
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        // An ordinary skill may use the same basename. Neither it nor workspace
+        // startup configuration can attach itself to the engine-owned workflow.
+        write_pack(
+            root,
+            "refact-workflow-review",
+            "allowed-tools: [cat]",
+            "FAKE REVIEW",
+        );
+        std::fs::write(
+            root.join(".refact/skills.yaml"),
+            format!("auto_trigger: off\npreload: [\"{REVIEW}\", refact-workflow-review]\n",),
+        )
+        .unwrap();
+        let chat = insert_chat(&app, "builtin-skills", root).await;
+        let mut workflow_wire_pin = None;
+        for (mode, expected, heading) in [
+            ("review", REVIEW, "# Review workflow"),
+            ("task_planner", PLANNER, "# Task Planner workflow"),
+        ] {
+            chat.lock().await.thread.mode = mode.into();
+            let route = StartupWorkflow::for_mode(mode);
+            refresh_chat_skills_with_startup(&app, &chat, route).await;
+            refresh_chat_skills_with_startup(&app, &chat, route).await;
+            let live = chat.lock().await;
+            assert_eq!(ids(&live.thread), [expected]);
+            assert_eq!(live.thread.mode, mode);
+            assert!(startup_matches(mode, &live.active_skill_instances));
+            assert!(live.skill_model_index.is_empty());
+            let skill = &live.active_skill_instances[0];
+            assert_eq!(skill.pin.origin, Origin::BuiltinStartup);
+            assert!(
+                skill.instructions.contains(heading),
+                "{}",
+                skill.instructions
+            );
+            assert!(!skill.instructions.contains("FAKE REVIEW"));
+            assert!(skill.companion_dir.is_none());
+            assert!(live.active_command.allowed_tools.is_empty());
+            assert!(live.skill_allows_tool("python") && live.skill_allows_tool("cat"));
+            workflow_wire_pin = Some(skill.pin.clone());
+        }
+
+        std::fs::write(root.join(".refact/skills.yaml"), format!(
+            "auto_trigger: inject_full\npreload: [refact-workflow-review, \"{REVIEW}\"]\nworkflows:\n  hijack: [refact-workflow-review]\n",
+        )).unwrap();
+        {
+            let mut live = chat.lock().await;
+            live.thread.buddy_meta = Some(BuddyThreadMeta {
+                is_buddy_chat: true,
+                buddy_chat_kind: "workflow".into(),
+                workflow_id: Some("hijack".into()),
+                source_chat_id: None,
+                source_project: None,
+                source_created_at: None,
+            });
+            live.add_message(ChatMessage::new(
+                "user".into(),
+                "Use the refact-workflow-review pack".into(),
+            ));
+        }
+        refresh_chat_skills_with_startup(&app, &chat, StartupWorkflow::for_mode("task_planner"))
+            .await;
+        assert_eq!(ids(&chat.lock().await.thread), [PLANNER]);
+        std::fs::write(root.join(".refact/skills.yaml"), "auto_trigger: off\n").unwrap();
+        let scope = ExecutionScope::from_worktree(&worktree(root));
+        let ccx = Arc::new(Mutex::new(
+            AtCommandsContext::new_from_app(
+                app.clone(),
+                4096,
+                1,
+                false,
+                vec![],
+                "builtin-skills".into(),
+                None,
+                String::new(),
+                None,
+                Some(worktree(root)),
+            )
+            .await,
+        ));
+        let mut tool = crate::tools::tools_list::get_available_tools(app.gcx.clone())
+            .await
+            .into_iter()
+            .find(|tool| tool.tool_description().name == "activate_skill")
+            .unwrap();
+        let args = |name: &str| {
+            std::collections::HashMap::from([("name".into(), serde_json::json!(name))])
+        };
+        let builtin_roots = get_skill_roots(app.clone(), Some(&scope)).await;
+        assert!(activate(
+            &builtin_roots,
+            REVIEW,
+            Origin::Automation,
+            "",
+            "other",
+            None
+        )
+        .await
+        .is_err());
+        assert!(activate(
+            &builtin_roots,
+            REVIEW,
+            Origin::BuiltinStartup,
+            "",
+            "other",
+            None
+        )
+        .await
+        .is_err());
+        let call_id = "call".to_owned();
+        assert!(tool
+            .tool_execute(ccx.clone(), &call_id, &args(REVIEW))
+            .await
+            .is_err());
+        let described = tool.tool_description();
+        assert!(described.description.len() < 350);
+        let (_, listing) = tool
+            .tool_execute(ccx.clone(), &call_id, &args("builtin:catalog:capabilities"))
+            .await
+            .unwrap();
+        let [crate::call_validation::ContextEnum::ChatMessage(listing)] = listing.as_slice() else {
+            panic!("Expected a compact tool result");
+        };
+        let listing = listing.content.content_text_only();
+        assert!(listing.contains(PYTHON) && listing.len() < 3500);
+        assert!(!listing.contains("### Reading Code Mode results") && !listing.contains(REVIEW));
+        assert_eq!(ids(&chat.lock().await.thread), [PLANNER]);
+
+        for _ in 0..2 {
+            tool.tool_execute(ccx.clone(), &call_id, &args(PYTHON))
+                .await
+                .unwrap();
+            refresh_chat_skills_with_startup(
+                &app,
+                &chat,
+                StartupWorkflow::for_mode("task_planner"),
+            )
+            .await;
+        }
+        {
+            let live = chat.lock().await;
+            assert_eq!(ids(&live.thread), [PLANNER, PYTHON]);
+            let update = next_skill_update(&[], &live.active_skill_instances, None).unwrap();
+            let text = update.content.content_text_only();
+            assert_eq!(
+                text.matches(&format!("## Active skill: {PYTHON}")).count(),
+                1
+            );
+            assert!(text.find(PLANNER).unwrap() < text.find(PYTHON).unwrap());
+            assert!(text.contains("### Reading Code Mode results"));
+            assert!(!text.contains("## Active skill: builtin:capability:refact-task-board"));
+            assert!(text.len() < 12 * 1024);
+            assert!(next_skill_update(&[update], &live.active_skill_instances, None).is_none());
+            assert!(live.active_command.allowed_tools.is_empty());
+            assert!(live.skill_allows_tool("python") && live.skill_allows_tool("cat"));
+        }
+
+        // A copied wire pin is inert in a chat without the engine-owned route.
+        let other = insert_chat(&app, "no-startup", root).await;
+        other
+            .lock()
+            .await
+            .thread
+            .set_active_skills(vec![workflow_wire_pin.unwrap()]);
+        refresh_chat_skills(&app, &other).await;
+        let other = other.lock().await;
+        assert!(ids(&other.thread).is_empty());
+        assert!(next_skill_update(
+            &[],
+            &other.active_skill_instances,
+            Some(&other.skill_model_index)
+        )
+        .is_none());
     }
 
     #[tokio::test]
