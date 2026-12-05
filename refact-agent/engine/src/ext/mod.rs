@@ -4,6 +4,7 @@ pub mod extensions_marketplace;
 pub mod skill_catalogs;
 pub(crate) mod skill_sources;
 pub(crate) mod skill_review;
+pub(crate) mod skill_update;
 pub mod hooks;
 #[cfg(test)]
 mod hooks_cache_key_tests;

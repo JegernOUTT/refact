@@ -8,6 +8,7 @@ pub const PYTHON_TOOL_NAME: &str = "python";
 pub const SKILL_SEARCH: &str = "skill_search";
 pub const SKILL_INSTALL: &str = "skill_install";
 pub const SKILL_DIAGNOSE: &str = "skill_diagnose";
+pub const SKILL_UPDATE: &str = "skill_update";
 pub const SKILL_INSPECT: &str = "skill_inspect";
 pub const SKILL_ENABLE: &str = "skill_enable";
 pub const SKILL_TOOL_SEARCH: &str = "skill_tool_search";
@@ -52,6 +53,7 @@ const HELPERS: &[&str] = &[
     SKILL_INSPECT,
     SKILL_INSTALL,
     SKILL_DIAGNOSE,
+    SKILL_UPDATE,
     SKILL_ENABLE,
     SKILL_TOOL_SEARCH,
     SKILL_TOOL_CALL,
@@ -130,6 +132,8 @@ impl PythonCatalog {
              json!({"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"candidate_id":{"type":"string"},"scope":{"type":"string","enum":["local","global"]},"replace":{"type":"boolean"}}), json!(["source","candidate_id","scope"])),
             (SKILL_DIAGNOSE, "Explain a skill ID in this chat and checkout. Read-only and offline; reports resolution, eligibility, and the last observed provider reply, not model reasoning.",
              json!({"name":{"type":"string","maxLength":256}}), json!(["name"])),
+            (SKILL_UPDATE, "Check the installed skill's tracked source and offer a whole-pack update. Requires person approval of the staged revision and destination. Local edits and paths absent upstream are removed. Does not activate or grant permissions.",
+             json!({"skill_id":{"type":"string"},"scope":{"type":"string","enum":["local","global"]}}), json!(["skill_id","scope"])),
             (SKILL_ENABLE, "Enable one exact search or inspection result, or a supported direct source (including a pack URL found via web_search), in this chat only. Requires person approval of the staged revision and capabilities. Does not install or authorize tools.",
              json!({"source_or_candidate_id":{"type":"string"},"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"candidate_id":{"type":"string"},"arguments":{"type":"string"}}), json!([])),
         ] {

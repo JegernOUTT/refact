@@ -65,6 +65,15 @@ impl SkillToolGrants {
         true
     }
 
+    pub(crate) fn revoke_root(&self, root: &std::path::Path) {
+        let temporary = self.temporary.lock().unwrap();
+        for grant in temporary.iter().chain(self.operator_grants()) {
+            if grant.record.active.canonical_root == root {
+                grant.lifetime.cancel();
+            }
+        }
+    }
+
     pub(super) fn for_active(
         &self,
         active: &ActiveSkillRevision,
@@ -76,21 +85,24 @@ impl SkillToolGrants {
         {
             return matching(grant, active);
         }
-        self.operator
-            .get_or_init(|| {
-                let Ok(config) = std::env::var(ENV) else {
-                    return Vec::new();
-                };
-                match parse(&config) {
-                    Some(grants) => grants,
-                    None => {
-                        tracing::warn!("invalid operator skill tool grants; no grants loaded");
-                        Vec::new()
-                    }
-                }
-            })
+        self.operator_grants()
             .iter()
             .find_map(|grant| matching(grant, active))
+    }
+
+    fn operator_grants(&self) -> &[Grant] {
+        self.operator.get_or_init(|| {
+            let Ok(config) = std::env::var(ENV) else {
+                return Vec::new();
+            };
+            match parse(&config) {
+                Some(grants) => grants,
+                None => {
+                    tracing::warn!("invalid operator skill tool grants; no grants loaded");
+                    Vec::new()
+                }
+            }
+        })
     }
 }
 

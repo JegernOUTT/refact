@@ -28,6 +28,8 @@ import styles from "./Extensions.module.css";
 import { SkillLoadDiagnosticsLookup } from "./components/SkillLoadDiagnosticsLookup";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { selectChatId } from "../Chat";
+import { SkillUpdateDialog } from "./components/SkillUpdateDialog";
+import type { SkillUpdateRequest } from "../../services/refact/extensionsMarketplace";
 import { SettingsSection } from "../Settings/SettingsSection";
 
 export type ExtensionsTab = "skills" | "commands" | "hooks";
@@ -65,6 +67,9 @@ export const Extensions: React.FC<ExtensionsProps> = ({
   embedded = false,
 }) => {
   const chatId = useAppSelector(selectChatId);
+  const [updateTarget, setUpdateTarget] = useState<SkillUpdateRequest | null>(
+    null,
+  );
   const [activeTab, setActiveTab] = useState<ExtensionsTab>(initialTab);
   const [selectedSkill, setSelectedSkill] = useState<string | null>(
     initialTab === "skills" ? initialItemId ?? null : null,
@@ -258,6 +263,9 @@ export const Extensions: React.FC<ExtensionsProps> = ({
                     onSelect={setSelectedSkill}
                     onCreate={() => openCreateDialog("skill")}
                     onDelete={handleDeleteSkill}
+                    onUpdate={(skill_id, scope) =>
+                      setUpdateTarget({ skill_id, scope })
+                    }
                   />
                 </div>
               ))}
@@ -298,6 +306,12 @@ export const Extensions: React.FC<ExtensionsProps> = ({
         hasProjectRoot={hasProjectRoot}
       />
 
+      {updateTarget && (
+        <SkillUpdateDialog
+          target={updateTarget}
+          onClose={() => setUpdateTarget(null)}
+        />
+      )}
       <Dialog
         open={deleteTarget !== null}
         onOpenChange={(open) => {

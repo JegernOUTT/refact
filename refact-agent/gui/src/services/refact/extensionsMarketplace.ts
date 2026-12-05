@@ -31,6 +31,22 @@ export type StageMarketplaceSkillRequest = {
   params: Record<string, string>;
 };
 
+export type SkillUpdateRequest = {
+  skill_id: string;
+  scope: "local" | "global";
+};
+export type SkillUpdateResult =
+  | {
+      status:
+        | "no_tracked_source"
+        | "current"
+        | "pinned"
+        | "cancelled"
+        | "updated";
+    }
+  | { status: "upstream_unavailable"; message: string }
+  | ({ status: "update_available" } & StageMarketplaceSkillResponse);
+
 export type SkillReviewApproval = { stage_id: string; digest: string };
 
 export type TemporarySkill = {
@@ -79,6 +95,12 @@ export type StageMarketplaceSkillResponse = {
   review: {
     name: string;
     origin: string;
+    installed_revision?: {
+      commit?: string;
+      version?: string;
+      source_digest?: string;
+      bundle_digest?: string;
+    };
     destination?: { scope: "local" | "global"; path: string };
     inline_hooks: string[];
     invocation?: {
@@ -456,6 +478,44 @@ export const extensionsMarketplaceApi = createApi({
       ],
     }),
 
+    stageSkillUpdate: builder.mutation<SkillUpdateResult, SkillUpdateRequest>({
+      queryFn: async (body, api, _opts, baseQuery) => {
+        const result = await baseQuery({
+          url: extensionsMarketplaceUrl(
+            api.getState() as RootState,
+            "/v1/skills/update/stage",
+          ),
+          method: "POST",
+          body,
+        });
+        if (result.error) return { error: result.error };
+        return { data: result.data as SkillUpdateResult };
+      },
+    }),
+
+    decideSkillUpdate: builder.mutation<
+      SkillUpdateResult,
+      SkillReviewApproval & { confirmed: boolean }
+    >({
+      queryFn: async (body, api, _opts, baseQuery) => {
+        const result = await baseQuery({
+          url: extensionsMarketplaceUrl(
+            api.getState() as RootState,
+            "/v1/skills/update/decide",
+          ),
+          method: "POST",
+          body,
+        });
+        if (result.error) return { error: result.error };
+        const data = result.data as SkillUpdateResult;
+        if (data.status === "updated")
+          api.dispatch(extensionsApi.util.invalidateTags(["ExtRegistry"]));
+        return { data };
+      },
+      invalidatesTags: (result) =>
+        result?.status === "updated" ? ["SkillsMarketplace"] : [],
+    }),
+
     stageMarketplaceSkill: builder.mutation<
       StageMarketplaceSkillResponse,
       StageMarketplaceSkillRequest
@@ -570,6 +630,8 @@ export const {
   useGetCommandsMarketplaceQuery,
   useGetSubagentsMarketplaceQuery,
   useStageMarketplaceSkillMutation,
+  useStageSkillUpdateMutation,
+  useDecideSkillUpdateMutation,
   useInstallMarketplaceSkillMutation,
   useInstallMarketplaceCommandMutation,
   useInstallMarketplaceSubagentMutation,

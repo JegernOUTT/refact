@@ -236,7 +236,6 @@ pub enum UpdateConflict {
     MissingProvenance,
     WrongInstallSlot,
     MissingLocalTree,
-    LocalTreeChanged,
     SelectorMismatch,
     PinnedContentChanged,
     ResolvedContentChanged,
@@ -288,9 +287,6 @@ pub fn prepare_update<'a>(
         return Err(WrongInstallSlot);
     }
     let local = local.ok_or(MissingLocalTree)?;
-    if local.digest() != installed.tree_digest() {
-        return Err(LocalTreeChanged);
-    }
     Ok(UpdateBaseline {
         installed,
         local,
@@ -310,7 +306,7 @@ impl UpdateBaseline<'_> {
         self.installed.update_selector()
     }
 
-    /// Compare the staged pack against the clean baseline. `now_ms` is Unix
+    /// Compare the staged pack against the actual local tree, which may have edits. `now_ms` is Unix
     /// epoch milliseconds for the proposed replacement's receipt.
     #[must_use]
     pub fn plan(&self, staged: &StagedSkill, now_ms: u64) -> UpdatePlan {
@@ -324,16 +320,21 @@ impl UpdateBaseline<'_> {
         if staged.requested != self.selector() {
             return Conflict(SelectorMismatch);
         }
+        let same_revision = &staged.resolved == installed.resolved();
+        let same_imported_tree = staged.tree.digest() == installed.tree_digest();
         if installed.requested().tracking() == UpdateTracking::Pinned
-            && staged.tree.digest() != local.digest()
+            && (!same_revision || !same_imported_tree)
         {
             return Conflict(PinnedContentChanged);
         }
-        if staged.tree.digest() == local.digest() {
-            return Unchanged;
-        }
-        if &staged.resolved == installed.resolved() {
+        if same_revision
+            && !same_imported_tree
+            && !matches!(staged.resolved, ResolvedRevision::Snapshot { .. })
+        {
             return Conflict(ResolvedContentChanged);
+        }
+        if same_imported_tree && staged.tree.digest() == local.digest() {
+            return Unchanged;
         }
         if now_ms < installed.updated_at_ms() {
             return Conflict(ClockWentBackwards);

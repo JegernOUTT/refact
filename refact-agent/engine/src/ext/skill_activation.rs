@@ -32,6 +32,7 @@ pub(crate) struct Activation {
     pub pin: ActiveSkill,
     pub companion_dir: Option<PathBuf>,
     pub(crate) raw_sha256: [u8; 32],
+    pub(crate) retain_after_update_in_run: Option<u64>,
     pub remote: Option<RemoteSkill>,
     pub instructions: String,
     pub settings: SkillSettings,
@@ -433,6 +434,7 @@ async fn activate_pack(
             .map_err(|_| Rejection::INSTRUCTIONS)?,
         companion_dir,
         raw_sha256: Sha256::digest(pack.raw_content.as_bytes()).into(),
+        retain_after_update_in_run: None,
         remote: None,
         temporary_snapshot: None,
         temporary_lifetime: None,
@@ -471,6 +473,7 @@ pub(crate) async fn activate_remote(
         },
         companion_dir: None,
         raw_sha256: Sha256::digest(instructions.as_bytes()).into(),
+        retain_after_update_in_run: None,
         remote: Some(remote),
         temporary_snapshot: None,
         temporary_lifetime: None,
@@ -618,6 +621,22 @@ pub(super) async fn skill_projects(app: &AppState, thread: &refact_chat_api::Thr
     }
 }
 
+/// Mark only already-active instructions in currently running turns. Re-resolution
+/// and callable grants remain live checks and never use this exception.
+pub(super) async fn retain_in_flight_for_update(app: &AppState, root: &Path) {
+    let sessions: Vec<_> = app.chat.sessions.read().await.values().cloned().collect();
+    for session in sessions {
+        let mut live = session.lock().await;
+        if live.closed || live.turn_depth == 0 { continue; }
+        let serial = live.run_serial;
+        for skill in &mut live.active_skill_instances {
+            if skill.companion_dir.as_deref() == Some(root) {
+                skill.retain_after_update_in_run = Some(serial);
+            }
+        }
+    }
+}
+
 pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<ChatSession>>) {
     refresh_chat_skills_with_startup(app, session, None).await;
 }
@@ -638,7 +657,8 @@ pub(crate) async fn refresh_chat_skills_for_generation(
 ) {
     use super::skills_context::{load_skills_config, SkillsAutoTrigger};
     use refact_chat_api::SkillsStatus;
-    let (thread, observed_pins, message, user_id, lease, scheduled, known) = {
+    let extension_generation = app.integrations.ext_cache_generation.load(std::sync::atomic::Ordering::Acquire);
+    let (thread, observed_pins, message, user_id, lease, scheduled, known, run) = {
         let live = session.lock().await;
         let user = live.messages.iter().rfind(|msg| msg.role == "user");
         let scheduled = live.scheduled_skill_job.clone().filter(|(_, id)| {
@@ -654,9 +674,11 @@ pub(crate) async fn refresh_chat_skills_for_generation(
             scheduled,
             live.active_skill_instances
                 .iter()
-                .filter(|skill| skill.remote.is_some() || skill.temporary_snapshot.is_some())
+                .filter(|skill| skill.remote.is_some() || skill.temporary_snapshot.is_some()
+                    || (live.turn_depth > 0 && skill.retain_after_update_in_run == Some(live.run_serial)))
                 .cloned()
                 .collect::<Vec<_>>(),
+            (live.turn_depth > 0).then_some(live.run_serial),
         )
     };
     let scope = ExecutionScope::from_thread(&thread);
@@ -751,6 +773,12 @@ pub(crate) async fn refresh_chat_skills_for_generation(
                 "{}: activation revoked by skill startup configuration",
                 pin.id
             ));
+            continue;
+        }
+        if let Some(snapshot) = known.iter().find(|skill| {
+            skill.pin == *pin && run.is_some() && skill.retain_after_update_in_run == run
+        }) {
+            active.push(snapshot.clone());
             continue;
         }
         match activate(
@@ -897,21 +925,33 @@ pub(crate) async fn refresh_chat_skills_for_generation(
             }
         }
     }
+    // Do not publish a refresh that raced an engine-managed tree swap. The lock
+    // covers only projection, not source reads or remote index discovery.
+    let _boundary = app.integrations.skill_review_stages.activation_boundary.lock().await;
     let mut live = session.lock().await;
+    let known_text_only = known.iter().filter(|skill| {
+        skill.remote.is_some() || skill.temporary_snapshot.is_some()
+    });
     let live_text_only = live.active_skill_instances.iter().filter(|skill| {
         skill.remote.is_some() || skill.temporary_snapshot.is_some()
     }).collect::<Vec<_>>();
-    let text_only_unchanged = live_text_only.len() == known.len()
-        && live_text_only.into_iter().zip(&known).all(|(current, old)| {
+    let text_only_unchanged = live_text_only.len() == known_text_only.clone().count()
+        && live_text_only.into_iter().zip(known_text_only).all(|(current, old)| {
             current.same_binding(old) && current.remote.as_ref().zip(old.remote.as_ref())
                 .is_none_or(|(current, old)| current.same_activation(old))
         });
     if live.closed
+        || app.integrations.ext_cache_generation.load(std::sync::atomic::Ordering::Acquire) != extension_generation
         || live.thread.mode != thread.mode
         || live.thread.worktree != thread.worktree
         || Binding::of(&live.effective_thread()) != binding
         || mcp_skills::eligible(&live.thread) != mcp_skills::eligible(&thread)
         || live.thread.active_skills != observed_pins
+        || (live.turn_depth > 0).then_some(live.run_serial) != run
+        || live.active_skill_instances.iter().any(|skill| {
+            run.is_some() && skill.retain_after_update_in_run == run
+                && !known.iter().any(|old| old.pin == skill.pin && old.retain_after_update_in_run == run)
+        })
         || !text_only_unchanged
         || live.runner_lease.as_ref().map(|(token, _)| token) != lease.as_ref()
     {

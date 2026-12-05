@@ -8,6 +8,7 @@ use std::{
 use refact_chat_api::{ActiveSkill, PythonCallStatus, ThreadParams};
 use refact_python_catalog::{
     PYTHON_TOOL_NAME, SKILL_DIAGNOSE, SKILL_ENABLE, SKILL_INSPECT, SKILL_INSTALL, SKILL_SEARCH,
+    SKILL_UPDATE,
     SKILL_TOOL_CALL, SKILL_TOOL_SEARCH,
 };
 use refact_python_kernel::{
@@ -51,6 +52,7 @@ pub(crate) fn is_skill_helper(name: &str) -> bool {
             | SKILL_INSPECT
             | SKILL_ENABLE
             | SKILL_INSTALL
+            | SKILL_UPDATE
     )
 }
 
@@ -336,7 +338,7 @@ impl NestedDispatcher {
             }
             if matches!(
                 function,
-                SKILL_SEARCH | SKILL_DIAGNOSE | SKILL_INSPECT | SKILL_ENABLE | SKILL_INSTALL
+                SKILL_SEARCH | SKILL_DIAGNOSE | SKILL_INSPECT | SKILL_ENABLE | SKILL_INSTALL | SKILL_UPDATE
             ) {
                 let data = self
                     .dispatch_skill_discovery(
@@ -394,6 +396,7 @@ impl NestedDispatcher {
                     SKILL_TOOL_SEARCH => "Active skill tool inventory searched",
                     SKILL_SEARCH => "Skill discovery searched",
                     SKILL_INSPECT => "Skill source inspected",
+                    SKILL_UPDATE => "Tracked skill update checked",
                     SKILL_INSTALL => "Skill installed without activation",
                     SKILL_DIAGNOSE => "Skill load diagnosed",
                     SKILL_ENABLE => "Skill source activated for this chat",
