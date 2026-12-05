@@ -6018,7 +6018,11 @@ mod tests {
             None,
         )
         .await;
-        assert!(matches!(result, Err(error) if error.message.contains("Chat parameters changed")));
+        assert!(matches!(
+            result,
+            Err(error) if error.message
+                == "Chat parameters or active skills changed while preparing the request. Please retry."
+        ));
         assert!(rx.try_recv().is_err());
         server.abort();
     }
