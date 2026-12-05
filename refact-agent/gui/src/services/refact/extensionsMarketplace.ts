@@ -23,6 +23,62 @@ export type SkillCatalogResults = {
   groups: { primary: SkillCatalogHit; alternatives: SkillCatalogHit[] }[];
 };
 
+export type StageMarketplaceSkillRequest = {
+  source_id: string;
+  item_id: string;
+  scope: "local" | "global";
+  overwrite: boolean;
+  params: Record<string, string>;
+};
+
+export type SkillReviewApproval = { stage_id: string; digest: string };
+
+type PrerequisiteCheck = {
+  kind:
+    | "platform_any_of"
+    | "binary"
+    | "binary_any_of"
+    | "runtime"
+    | "environment";
+  status: "met" | "missing" | "unknown";
+  names: { name: string; observation: "present" | "absent" | "unknown" }[];
+};
+
+type SkillReviewFile = {
+  path: string;
+  executable: boolean;
+  preview?: { text: string; truncated: boolean };
+};
+
+export type StageMarketplaceSkillResponse = {
+  stage_id: string;
+  review: {
+    name: string;
+    origin: string;
+    inline_hooks: string[];
+    compatibility_declared: boolean;
+    provenance: { source: string; revision?: string };
+    digest: string;
+    prerequisites: { checks: PrerequisiteCheck[] };
+    inventory: {
+      scripts: SkillReviewFile[];
+      hooks: SkillReviewFile[];
+      manifests: SkillReviewFile[];
+      tools: { id: string; entrypoint: string; entrypoint_present: boolean }[];
+    };
+    change:
+      | { kind: "install" }
+      | {
+          kind: "update";
+          destructive: boolean;
+          addedFiles: string[];
+          changedFiles: string[];
+          removedFiles: string[];
+        };
+    audit?: { label: string; issuer: string };
+  };
+};
+
 export type MarketplaceKind = "skill" | "command" | "subagent";
 
 export type MarketplaceItemParam = {
@@ -300,15 +356,27 @@ export const extensionsMarketplaceApi = createApi({
       ],
     }),
 
+    stageMarketplaceSkill: builder.mutation<
+      StageMarketplaceSkillResponse,
+      StageMarketplaceSkillRequest
+    >({
+      queryFn: async (body, api, _opts, baseQuery) => {
+        const result = await baseQuery({
+          url: extensionsMarketplaceUrl(
+            api.getState() as RootState,
+            "/v1/skills/marketplace/stage",
+          ),
+          method: "POST",
+          body,
+        });
+        if (result.error) return { error: result.error };
+        return { data: result.data as StageMarketplaceSkillResponse };
+      },
+    }),
+
     installMarketplaceSkill: builder.mutation<
       ExtensionMarketplaceInstallResponse,
-      {
-        source_id: string;
-        item_id: string;
-        scope: "local" | "global";
-        overwrite?: boolean;
-        params?: Record<string, string>;
-      }
+      SkillReviewApproval
     >({
       queryFn: async (body, api, _opts, baseQuery) => {
         const state = api.getState() as RootState;
@@ -398,6 +466,7 @@ export const {
   useGetSkillsMarketplaceQuery,
   useGetCommandsMarketplaceQuery,
   useGetSubagentsMarketplaceQuery,
+  useStageMarketplaceSkillMutation,
   useInstallMarketplaceSkillMutation,
   useInstallMarketplaceCommandMutation,
   useInstallMarketplaceSubagentMutation,

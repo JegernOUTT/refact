@@ -184,7 +184,7 @@ metadata:
     );
     assert_eq!(
         wire["inventory"]["scripts"],
-        json!([{"path": "scripts/example.sh"}])
+        json!([{"path": "scripts/example.sh", "executable": false}])
     );
     let wire = wire.to_string();
     for private in [

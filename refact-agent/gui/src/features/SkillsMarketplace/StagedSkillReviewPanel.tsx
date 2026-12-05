@@ -12,6 +12,7 @@ export type StagedSkillPrerequisite = {
 
 export type StagedSkillReviewFile = {
   path: string;
+  executable?: boolean;
   preview?: {
     text: string;
     /** True if the caller already supplied an excerpt. */
@@ -30,6 +31,11 @@ export type StagedSkillReviewSnapshot = {
     scripts: readonly StagedSkillReviewFile[];
     hooks: readonly StagedSkillReviewFile[];
     manifests: readonly StagedSkillReviewFile[];
+    tools?: readonly {
+      id: string;
+      entrypoint: string;
+      entrypoint_present: boolean;
+    }[];
   };
   change:
     | { kind: "install" }
@@ -38,7 +44,10 @@ export type StagedSkillReviewSnapshot = {
         /** Can be destructive without removals, e.g. overwriting local changes. */
         destructive: boolean;
         removedFiles: readonly string[];
+        addedFiles?: readonly string[];
+        changedFiles?: readonly string[];
       };
+  inlineHooks?: readonly string[];
   /** An attributed claim about this snapshot, never an approval or grant. */
   audit?: { label: string; issuer: string };
 };
@@ -83,11 +92,17 @@ function boundedPreview(source: string) {
   return { text, truncated: text.length < source.length };
 }
 
-function FilePreview({ path, preview }: StagedSkillReviewFile) {
+function FilePreview({ path, preview, executable }: StagedSkillReviewFile) {
+  const label = (
+    <>
+      <code>{path}</code>
+      {executable && " (executable)"}
+    </>
+  );
   if (!preview) {
     return (
       <>
-        <code>{path}</code>
+        {label}
         {" — "}
         <Text color="gray">Preview unavailable</Text>
       </>
@@ -98,7 +113,7 @@ function FilePreview({ path, preview }: StagedSkillReviewFile) {
   return (
     <details>
       <summary className={styles.summary}>
-        <code>{path}</code>
+        {label}
         {" — "}
         <Text>Plain-text preview</Text>
       </summary>
@@ -186,6 +201,27 @@ export function StagedSkillReviewPanel({
               Applying this update can overwrite or remove installed files.
             </Text>
           )}
+          {(
+            [
+              ["Files that will be added", change.addedFiles],
+              ["Files that will change", change.changedFiles],
+            ] as const
+          ).map(([label, paths]) =>
+            paths?.length ? (
+              <div key={label}>
+                <Text as="p" weight="bold">
+                  {label}
+                </Text>
+                <ul className={styles.list} aria-label={label}>
+                  {paths.map((path) => (
+                    <li key={path}>
+                      <code>{path}</code>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null,
+          )}
           {change.removedFiles.length > 0 ? (
             <>
               <Text as="p" weight="bold" id={`${titleId}-removals`}>
@@ -214,6 +250,10 @@ export function StagedSkillReviewPanel({
         <Text as={subheading} weight="bold" id={`${titleId}-prerequisites`}>
           Prerequisites
         </Text>
+        <Text as="p" color="gray">
+          Host observations do not verify sandbox availability or grant
+          permissions. Environment checks report presence only.
+        </Text>
         {prerequisites.length > 0 ? (
           <ul
             className={styles.list}
@@ -239,6 +279,37 @@ export function StagedSkillReviewPanel({
         <Text as={subheading} weight="bold">
           File inventory
         </Text>
+        {!!snapshot.inlineHooks?.length && (
+          <div>
+            <Text as="p" weight="bold">
+              Inline hooks declared in SKILL.md
+            </Text>
+            <ul className={styles.list} aria-label="Inline hooks">
+              {snapshot.inlineHooks.map((hook) => (
+                <li key={hook}>
+                  <code>{hook}</code>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {!!inventory.tools?.length && (
+          <div>
+            <Text as="p" weight="bold">
+              Declared tool entrypoints
+            </Text>
+            <ul className={styles.list} aria-label="Declared tool entrypoints">
+              {inventory.tools.map((tool) => (
+                <li key={tool.id}>
+                  <code>{tool.id}</code>
+                  {" → "}
+                  <code>{tool.entrypoint}</code>
+                  {!tool.entrypoint_present && " — Missing from snapshot"}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         {inventoryGroups.map(([group, label]) => (
           <div key={group}>
             <Text as="p" weight="bold" id={`${titleId}-${group}`}>

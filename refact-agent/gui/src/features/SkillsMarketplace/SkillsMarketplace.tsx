@@ -3,6 +3,7 @@ import { useGetExtRegistryQuery } from "../../services/refact/extensions";
 import {
   useGetSkillsMarketplaceQuery,
   useInstallMarketplaceSkillMutation,
+  useStageMarketplaceSkillMutation,
   type ExtensionMarketplaceItem,
 } from "../../services/refact/extensionsMarketplace";
 import type { Config } from "../Config/configSlice";
@@ -27,6 +28,8 @@ export const SkillsMarketplace: React.FC<SkillsMarketplaceProps> = ({
   const [installSkill, { isLoading: isInstalling }] =
     useInstallMarketplaceSkillMutation();
 
+  const [stageSkill] = useStageMarketplaceSkillMutation();
+
   const hasProjectRoot = registry?.has_project_root ?? false;
 
   return (
@@ -44,19 +47,25 @@ export const SkillsMarketplace: React.FC<SkillsMarketplaceProps> = ({
       error={error}
       isInstalling={isInstalling}
       hasProjectRoot={hasProjectRoot}
-      onInstall={async (
-        item: ExtensionMarketplaceItem,
-        scope,
-        params,
-        overwrite,
-      ) => {
-        await installSkill({
+      onStage={(item, scope, params, overwrite) =>
+        stageSkill({
           source_id: item.source_id,
           item_id: item.id,
           scope,
-          params: params ?? {},
-          overwrite: overwrite ?? false,
-        }).unwrap();
+          params,
+          overwrite,
+        }).unwrap()
+      }
+      onInstall={async (
+        _item: ExtensionMarketplaceItem,
+        _scope,
+        _params,
+        _overwrite,
+        approval,
+      ) => {
+        if (!approval)
+          throw new Error("Review the staged skill before installing");
+        await installSkill(approval).unwrap();
       }}
     />
   );

@@ -59,6 +59,15 @@ pub(crate) async fn read_utf8(base: &Path, path: &Path, limit: u64) -> Result<St
 }
 
 pub(crate) async fn read_bytes(base: &Path, path: &Path, limit: u64) -> Result<Vec<u8>, ReadError> {
+    Ok(read_regular(base, path, limit).await?.0)
+}
+
+/// Read bytes and executable status from the same regular-file handle.
+pub(crate) async fn read_regular(
+    base: &Path,
+    path: &Path,
+    limit: u64,
+) -> Result<(Vec<u8>, bool), ReadError> {
     use std::io::Read;
 
     let base = base.to_path_buf();
@@ -79,7 +88,14 @@ pub(crate) async fn read_bytes(base: &Path, path: &Path, limit: u64) -> Result<V
         if bytes.len() as u64 > limit {
             return Err(ReadError::TooLarge);
         }
-        Ok(bytes)
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = false;
+        Ok((bytes, executable))
     })
     .await
     .map_err(|err| ReadError::Io(io::Error::other(err)))?

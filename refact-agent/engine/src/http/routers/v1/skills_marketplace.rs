@@ -10,8 +10,8 @@ use crate::custom_error::ScratchError;
 use crate::ext::skill_catalogs::{discover_skill_catalogs, SkillCatalogError};
 use refact_skills::catalog_service::{CatalogInputError, CatalogResults};
 use crate::ext::extensions_marketplace::{
-    InstallMarketplaceItemRequest, InstallSourceSkillRequest, MarketplaceKind,
-    install_marketplace_item, install_source_skill, list_marketplace_items,
+    ApproveSkillRequest, StageSkillRequest, MarketplaceKind, approve_skill, stage_skill,
+    list_marketplace_items,
 };
 
 #[derive(Debug, Deserialize)]
@@ -143,41 +143,27 @@ pub async fn handle_v1_skill_source_inspect(
     ))
 }
 
-pub async fn handle_v1_skills_marketplace_install(
+pub(crate) async fn handle_v1_skills_marketplace_stage(
     State(app): State<AppState>,
-    body_bytes: hyper::body::Bytes,
+    Json(req): Json<StageSkillRequest>,
 ) -> Result<Json<serde_json::Value>, ScratchError> {
-    if serde_json::from_slice::<serde_json::Value>(&body_bytes)
-        .ok()
-        .is_some_and(|body| body.get("source").is_some())
-    {
-        let req =
-            serde_json::from_slice::<InstallSourceSkillRequest>(&body_bytes).map_err(|_| {
-                ScratchError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "Invalid exact-source installation request".to_owned(),
-                )
-            })?;
-        let installed = install_source_skill(app, req)
-            .await
-            .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
-        return Ok(Json(json!(installed)));
-    }
-    let req = serde_json::from_slice::<InstallMarketplaceItemRequest>(&body_bytes)
-        .map_err(|e| ScratchError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("JSON: {}", e)))?;
-    let installed = install_marketplace_item(app, MarketplaceKind::Skill, req)
+    let staged = stage_skill(app, req).await.map_err(|e| {
+        let status = if e == "destination already exists" {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        ScratchError::new(status, e)
+    })?;
+    Ok(Json(json!(staged)))
+}
+
+pub(crate) async fn handle_v1_skills_marketplace_install(
+    State(app): State<AppState>,
+    Json(req): Json<ApproveSkillRequest>,
+) -> Result<Json<serde_json::Value>, ScratchError> {
+    let installed = approve_skill(app, req)
         .await
-        .map_err(|e| {
-            let status = if e.contains("not found") {
-                StatusCode::NOT_FOUND
-            } else if e.contains("invalid scope") || e.contains("no project root") {
-                StatusCode::BAD_REQUEST
-            } else if e.contains("already exists") || e.contains("destination already exists") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            ScratchError::new(status, e)
-        })?;
+        .map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?;
     Ok(Json(json!(installed)))
 }

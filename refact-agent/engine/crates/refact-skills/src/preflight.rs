@@ -57,7 +57,7 @@ impl std::error::Error for InvalidDeclaration {}
 
 /// Read standard compatibility prose and the supported OpenClaw fields from
 /// already-parsed `SKILL.md` frontmatter. Runtime declarations may be supplied
-/// via the typed `Requirements` API; OpenClaw does not declare them separately.
+/// via the typed API or the Refact extension `requires.runtimes`.
 /// `always`, `primaryEnv`, config checks, and installers are not preflight inputs.
 /// A malformed supported check fails rather than silently becoming optional.
 pub fn requirements_from_frontmatter(
@@ -92,7 +92,12 @@ pub fn requirements_from_frontmatter(
             "metadata.openclaw.requires.env",
             EnvName::new,
         )?,
-        ..Requirements::default()
+        runtimes: name_list(
+            requires,
+            "runtimes",
+            "metadata.openclaw.requires.runtimes",
+            identifier,
+        )?,
     })
 }
 
