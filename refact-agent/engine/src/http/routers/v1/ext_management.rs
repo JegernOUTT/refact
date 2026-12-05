@@ -224,7 +224,7 @@ fn draft_error_response(err: DraftValidationError) -> Result<Response<Body>, Scr
     }
 }
 
-async fn validate_draft_for_target(
+pub(super) async fn validate_draft_for_target(
     gcx: Arc<GlobalContext>,
     draft_id: &str,
     expected_kind: DraftKind,
@@ -913,6 +913,44 @@ pub struct SaveSkillRequest {
     pub draft_id: Option<String>,
 }
 
+pub(super) fn render_skill_form(existing_content: &str, name: &str, req: &SaveSkillRequest) -> std::result::Result<String, String> {
+    let (existing_fm, existing_body) = parse_frontmatter_and_body(existing_content);
+    let body = req.body.as_deref().unwrap_or(&existing_body);
+    let model_opt = req.model.as_ref().map(|v| {
+        if v.is_null() {
+            None
+        } else {
+            v.as_str().map(|s| s)
+        }
+    });
+    let context_opt = req.context.as_ref().map(|v| {
+        if v.is_null() {
+            None
+        } else {
+            v.as_str().map(|s| s)
+        }
+    });
+    let agent_opt = req.agent.as_ref().map(|v| {
+        if v.is_null() {
+            None
+        } else {
+            v.as_str().map(|s| s)
+        }
+    });
+    let fm = build_skill_frontmatter(
+        existing_fm,
+        name,
+        req.description.as_deref(),
+        req.user_invocable,
+        req.argument_hint.as_deref(),
+        req.allowed_tools.as_deref(),
+        model_opt,
+        context_opt,
+        agent_opt,
+    );
+    serialize_md_content(&fm, body)
+}
+
 pub async fn handle_v1_ext_skill_put(
     State(app): State<AppState>,
     Path(name): Path<String>,
@@ -964,41 +1002,7 @@ pub async fn handle_v1_ext_skill_put(
         let existing_content = tokio::fs::read_to_string(&file_path)
             .await
             .unwrap_or_default();
-        let (existing_fm, existing_body) = parse_frontmatter_and_body(&existing_content);
-        let body = req.body.as_deref().unwrap_or(&existing_body);
-        let model_opt = req.model.as_ref().map(|v| {
-            if v.is_null() {
-                None
-            } else {
-                v.as_str().map(|s| s)
-            }
-        });
-        let context_opt = req.context.as_ref().map(|v| {
-            if v.is_null() {
-                None
-            } else {
-                v.as_str().map(|s| s)
-            }
-        });
-        let agent_opt = req.agent.as_ref().map(|v| {
-            if v.is_null() {
-                None
-            } else {
-                v.as_str().map(|s| s)
-            }
-        });
-        let fm = build_skill_frontmatter(
-            existing_fm,
-            &name,
-            req.description.as_deref(),
-            req.user_invocable,
-            req.argument_hint.as_deref(),
-            req.allowed_tools.as_deref(),
-            model_opt,
-            context_opt,
-            agent_opt,
-        );
-        let content = match serialize_md_content(&fm, body) {
+        let content = match render_skill_form(&existing_content, &name, &req) {
             Ok(c) => c,
             Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
         };

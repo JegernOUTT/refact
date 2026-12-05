@@ -4,6 +4,8 @@ export type SkillAuthorFixtureCase = Readonly<{
   id: string;
   prompt: string;
   should_trigger: boolean;
+  output_contains?: string;
+  workflow_mode?: string;
 }>;
 
 export type SkillAuthorFixtureVariant = "draft" | "installed" | "baseline";
@@ -21,6 +23,7 @@ export type SkillAuthorFixtureCaseResult = Readonly<{
   should_trigger: boolean;
   triggered: boolean;
   passed: boolean;
+  output_passed?: boolean;
   metrics?: Metrics<number>;
 }>;
 

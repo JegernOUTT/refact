@@ -51,6 +51,18 @@ impl SkillFull {
     }
 }
 
+/// Parse a draft with the installed loader's format and name rules, without a host path.
+pub fn parse_skill_snapshot(
+    content: &str,
+    dir_name: &str,
+    source: &CommandSource,
+) -> Result<SkillFull, SkillError> {
+    if content.len() as u64 > crate::MAX_SKILL_BYTES {
+        return Err(SkillError::new(SkillErrorCode::TooLarge, "Draft exceeds 100 KiB"));
+    }
+    parse_skill(content, dir_name, Path::new(""), source)
+}
+
 pub(crate) fn parse_skill(
     content: &str,
     dir_name: &str,

@@ -28,6 +28,12 @@ pub struct FixtureCase {
     pub prompt: String,
     /// `true` for a positive trigger case, `false` for a negative case.
     pub should_trigger: bool,
+    /// Optional literal substring assertion, scored only in the model lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_contains: Option<String>,
+    /// Optional trusted workflow startup mode; otherwise test automatic prompt matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -60,7 +66,7 @@ impl<'a> EvaluationInput<'a> {
         .filter_map(|(variant, skill)| Some((variant, skill?)))
     }
 
-    fn validate(self) -> Result<(), InvalidInput> {
+    pub fn validate(self) -> Result<(), InvalidInput> {
         if self.cases.is_empty() || self.cases.len() > MAX_CASES {
             return Err(InvalidInput::CaseCount);
         }
@@ -81,6 +87,11 @@ impl<'a> EvaluationInput<'a> {
                 return Err(InvalidInput::Prompt {
                     index,
                 });
+            }
+            if case.output_contains.as_ref().is_some_and(|s| !bounded_text(s, 512))
+                || case.workflow_mode.as_ref().is_some_and(|s| !valid_case_id(s))
+            {
+                return Err(InvalidInput::FixtureOption { index });
             }
             prompt_bytes += case.prompt.len();
             if prompt_bytes > MAX_TOTAL_PROMPT_BYTES {
@@ -132,6 +143,8 @@ pub struct Metrics {
 #[serde(deny_unknown_fields)]
 pub struct TriggerObservation {
     pub triggered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_passed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<Metrics>,
 }
@@ -169,6 +182,8 @@ pub struct CaseResult {
     pub should_trigger: bool,
     pub triggered: bool,
     pub passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_passed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<Metrics>,
 }
@@ -222,6 +237,7 @@ pub enum InvalidInput {
     DuplicateCaseId { index: usize },
     Prompt { index: usize },
     TotalPromptBytes,
+    FixtureOption { index: usize },
     SkillName { variant: Variant },
     SkillDescription { variant: Variant },
     ObservationCount,
@@ -237,6 +253,7 @@ impl fmt::Display for InvalidInput {
             Self::CaseId { index } => write!(f, "invalid id for fixture case at index {index}"),
             Self::DuplicateCaseId { index } => write!(f, "duplicate fixture id at index {index}"),
             Self::Prompt { index } => write!(f, "fixture prompt at index {index} is blank or exceeds {MAX_PROMPT_BYTES} bytes"),
+            Self::FixtureOption { index } => write!(f, "invalid output assertion or workflow mode at fixture index {index}"),
             Self::TotalPromptBytes => write!(f, "fixture prompts exceed {MAX_TOTAL_PROMPT_BYTES} total bytes"),
             Self::SkillName { variant } => write!(f, "{variant:?} skill name is blank or exceeds {MAX_SKILL_NAME_BYTES} bytes"),
             Self::SkillDescription { variant } => write!(f, "{variant:?} skill description is blank or exceeds {MAX_SKILL_DESCRIPTION_BYTES} bytes"),
@@ -360,7 +377,8 @@ fn build_report<E>(
         let mut metrics = MetricsSummary::default();
         for (index, case) in input.cases.iter().enumerate() {
             let observation = observe(variant, skill, index, case)?;
-            let case_passed = observation.triggered == case.should_trigger;
+            let output_passed = case.output_contains.as_ref().and(observation.output_passed);
+            let case_passed = observation.triggered == case.should_trigger && output_passed != Some(false);
             passed += usize::from(case_passed);
             if let Some(measured) = observation.metrics {
                 metrics.add(measured);
@@ -370,6 +388,7 @@ fn build_report<E>(
                 should_trigger: case.should_trigger,
                 triggered: observation.triggered,
                 passed: case_passed,
+                output_passed,
                 metrics: observation.metrics,
             });
         }

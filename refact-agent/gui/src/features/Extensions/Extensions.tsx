@@ -234,6 +234,7 @@ export const Extensions: React.FC<ExtensionsProps> = ({
             {activeTab === "skills" &&
               (selectedSkill ? (
                 <SkillEditor
+                  key={`${selectedSkill}:${draftId ?? ""}`}
                   name={selectedSkill}
                   onBack={() => setSelectedSkill(null)}
                   draftId={draftId}

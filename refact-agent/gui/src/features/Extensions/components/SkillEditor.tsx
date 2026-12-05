@@ -16,10 +16,12 @@ import {
   useGetSkillQuery,
   useSaveSkillMutation,
   type SkillDetail,
+  type SkillAuthorDraft,
 } from "../../../services/refact/extensions";
 import { useGetDraftQuery } from "../../../services/refact/buddy";
 import { StringListEditor } from "../../Customization/components/StringListEditor";
 import { Spinner } from "../../../components/Spinner";
+import { SkillAuthorEditorTests } from "./SkillAuthorEditorTests";
 import { BuddyDraftPreview } from "../../Buddy/BuddyDraftPreview";
 import styles from "./SkillEditor.module.css";
 import shell from "./editorShell.module.css";
@@ -147,6 +149,19 @@ const SkillForm: React.FC<SkillFormProps> = ({ data, onChange, disabled }) => {
   );
 };
 
+function formFields(skill: SkillDetail) {
+  return {
+    description: skill.description,
+    user_invocable: skill.user_invocable,
+    argument_hint: skill.argument_hint,
+    allowed_tools: skill.allowed_tools,
+    model: skill.model,
+    context: skill.context,
+    agent: skill.agent,
+    body: skill.body,
+  };
+}
+
 type SkillEditorProps = {
   name: string;
   onBack: () => void;
@@ -158,9 +173,9 @@ export const SkillEditor: React.FC<SkillEditorProps> = ({
   onBack,
   draftId,
 }) => {
-  const { data, isLoading, error } = useGetSkillQuery({ name });
+  const { currentData: data, isLoading, error } = useGetSkillQuery({ name });
   const {
-    data: draft,
+    currentData: draft,
     isLoading: draftLoading,
     error: draftError,
   } = useGetDraftQuery(draftId ?? skipToken);
@@ -169,13 +184,8 @@ export const SkillEditor: React.FC<SkillEditorProps> = ({
   const [localData, setLocalData] = useState<SkillDetail | null>(null);
   const [rawContent, setRawContent] = useState("");
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [draftExpired, setDraftExpired] = useState(false);
-
-  useEffect(() => {
-    if (draftError) {
-      setDraftExpired(true);
-    }
-  }, [draftError]);
+  const [showTests, setShowTests] = useState(false);
+  const draftExpired = draftError !== undefined;
 
   useEffect(() => {
     if (draft && draft.kind === "skill") {
@@ -199,27 +209,21 @@ export const SkillEditor: React.FC<SkillEditorProps> = ({
 
   const handleSave = useCallback(async () => {
     setSaveError(null);
-    if (!localData || localData.source === "builtin_refact") return;
+    if (
+      localData?.source === "builtin_refact" ||
+      localData?.source.startsWith("plugin:")
+    )
+      return;
     try {
       if (view === "raw") {
         await saveSkill({
           name,
           body: { raw_content: rawContent, draft_id: draftId },
         }).unwrap();
-      } else {
+      } else if (localData) {
         await saveSkill({
           name,
-          body: {
-            description: localData.description,
-            user_invocable: localData.user_invocable,
-            argument_hint: localData.argument_hint,
-            allowed_tools: localData.allowed_tools,
-            model: localData.model,
-            context: localData.context,
-            agent: localData.agent,
-            body: localData.body,
-            draft_id: draftId,
-          },
+          body: { ...formFields(localData), draft_id: draftId },
         }).unwrap();
       }
     } catch (e) {
@@ -228,7 +232,7 @@ export const SkillEditor: React.FC<SkillEditorProps> = ({
   }, [name, view, localData, rawContent, saveSkill, draftId]);
 
   if (isLoading || draftLoading) return <Spinner spinning />;
-  if (!localData) {
+  if (!localData && draft?.kind !== "skill") {
     return (
       <div
         className={`${featureStyles.callout} ${featureStyles.calloutDanger}`}
@@ -250,8 +254,18 @@ export const SkillEditor: React.FC<SkillEditorProps> = ({
     );
   }
 
-  const isBuiltin = localData.source === "builtin_refact";
-  const isReadOnly = isBuiltin || localData.source.startsWith("plugin:");
+  const isBuiltin = localData?.source === "builtin_refact";
+  const isReadOnly =
+    isBuiltin || localData?.source.startsWith("plugin:") === true;
+  const editorDraft: SkillAuthorDraft = isBuiltin
+    ? { kind: "shipped" }
+    : view === "form" && localData
+      ? {
+          kind: "form",
+          base_content: localData.raw_content,
+          fields: formFields(localData),
+        }
+      : { kind: "raw", content: rawContent };
 
   return (
     <div className={`${shell.editorPanel} rf-enter`}>
@@ -290,27 +304,39 @@ export const SkillEditor: React.FC<SkillEditorProps> = ({
       <div className={shell.editorHeader}>
         <h2 className={shell.editorTitle}>{name}</h2>
         <div className={shell.editorActions}>
-          <SegmentedControl
-            aria-label="Editor view"
-            className={shell.editorToggle}
+          {localData && (
+            <SegmentedControl
+              aria-label="Editor view"
+              className={shell.editorToggle}
+              size="sm"
+              value={view}
+              onValueChange={(value) => setView(value as EditorView)}
+              options={[
+                {
+                  value: "form",
+                  label: <Icon icon={SlidersHorizontal} size="sm" />,
+                  iconOnly: true,
+                  ariaLabel: "Form editor",
+                },
+                {
+                  value: "raw",
+                  label: <Icon icon={Code} size="sm" />,
+                  iconOnly: true,
+                  ariaLabel: "Raw editor",
+                },
+              ]}
+            />
+          )}
+          <Button
+            type="button"
             size="sm"
-            value={view}
-            onValueChange={(value) => setView(value as EditorView)}
-            options={[
-              {
-                value: "form",
-                label: <Icon icon={SlidersHorizontal} size="sm" />,
-                iconOnly: true,
-                ariaLabel: "Form editor",
-              },
-              {
-                value: "raw",
-                label: <Icon icon={Code} size="sm" />,
-                iconOnly: true,
-                ariaLabel: "Raw editor",
-              },
-            ]}
-          />
+            variant="soft"
+            aria-expanded={showTests}
+            onClick={() => setShowTests((open) => !open)}
+            disabled={draftExpired && !!draftId}
+          >
+            {isBuiltin ? "Run tests" : "Compare draft"}
+          </Button>
           {!isReadOnly && (
             <Button
               variant="primary"
@@ -327,7 +353,7 @@ export const SkillEditor: React.FC<SkillEditorProps> = ({
 
       {saveError && <FieldError>{saveError}</FieldError>}
 
-      {view === "form" ? (
+      {view === "form" && localData ? (
         <SkillForm
           data={localData}
           onChange={handleFormChange}
@@ -340,6 +366,15 @@ export const SkillEditor: React.FC<SkillEditorProps> = ({
           onChange={(e) => setRawContent(e.target.value)}
           disabled={isReadOnly}
           spellCheck={false}
+        />
+      )}
+      {showTests && (
+        <SkillAuthorEditorTests
+          name={name}
+          draftId={draftId}
+          draft={editorDraft}
+          installedContent={data?.raw_content}
+          shipped={isBuiltin}
         />
       )}
     </div>

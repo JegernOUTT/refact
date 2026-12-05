@@ -1,11 +1,6 @@
-// SK-19 owns the public module and matcher adapter. Test by path so this card
-// does not modify lib.rs while the shared crate tree is being integrated.
-#[path = "../src/fixture_eval.rs"]
-mod fixture_eval;
-
 use std::convert::Infallible;
 
-use fixture_eval::*;
+use refact_skills::fixture_eval::*;
 use refact_skills::{select_relevant_skills, CommandSource, SkillIndex};
 
 fn fixtures() -> Vec<FixtureCase> {
@@ -40,6 +35,7 @@ fn input<'a>(cases: &'a [FixtureCase], skills: &'a [SkillIndex; 3]) -> Evaluatio
 fn observed(triggered: bool) -> TriggerObservation {
     TriggerObservation {
         triggered,
+        output_passed: None,
         metrics: None,
     }
 }
@@ -157,6 +153,7 @@ fn playback_agrees_with_callback_and_metrics_are_optional_and_exact() {
             _ => None,
         };
         let observation = TriggerObservation {
+            output_passed: None,
             triggered: case.id == "z-review",
             metrics,
         };
@@ -309,6 +306,8 @@ fn checks_inputs_before_invoking_evaluator() {
             id: format!("case-{i}"),
             prompt: "a".repeat(MAX_PROMPT_BYTES),
             should_trigger: false,
+            output_contains: None,
+            workflow_mode: None,
         })
         .collect();
     reject(

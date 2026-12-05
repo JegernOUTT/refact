@@ -150,6 +150,7 @@ pub mod engine_observation;
 pub(crate) mod event_bus;
 pub mod exec;
 pub mod ext_management;
+mod skill_author;
 mod ext_marketplace_sources;
 mod file_edit_tools;
 pub(crate) mod files;
@@ -995,6 +996,11 @@ fn extensions_routes() -> Router<AppState> {
     Router::new()
         .route("/ext/registry", get(handle_v1_ext_registry))
         .route("/ext/skills", post(handle_v1_ext_skill_post))
+        .route(
+            "/ext/skills/:name/evaluate",
+            post(skill_author::evaluate_skill)
+                .layer(axum::extract::DefaultBodyLimit::max(skill_author::MAX_REQUEST_BYTES)),
+        )
         .route(
             "/ext/skills/:name",
             get(handle_v1_ext_skill_get)

@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod catalog_service;
 pub mod discovery;
 mod file_io;
+pub mod fixture_eval;
 pub mod identity;
 pub mod install_plan;
 pub mod matching;
