@@ -115,34 +115,32 @@ async fn prepare_index_entry_or_remove_path(
     gcx: Arc<GlobalContext>,
     service: Arc<CodeGraphService>,
     path: QueuedPath,
-) -> Result<Option<(String, String, String)>, String> {
-    let store_path = path.store_path;
-    let read_path = path.read_path;
-    let store_path_buf = PathBuf::from(&store_path);
-    let read_path_buf = PathBuf::from(&read_path);
+) -> Result<Option<(QueuedPath, String, String)>, String> {
+    let store_path_buf = PathBuf::from(&path.store_path);
+    let read_path_buf = PathBuf::from(&path.read_path);
     if let Err(err) =
         crate::files_in_workspace::check_file_privacy_for_send(gcx.clone(), &store_path_buf).await
     {
         if path_is_genuinely_absent(&store_path_buf) {
-            return remove_missing_path(service, &store_path, err)
+            return remove_missing_path(service, &path.store_path, err)
                 .await
                 .map(|_| None);
         }
-        warn!("codegraph: read {read_path} failed for {store_path}, keeping existing index: {err}");
+        warn!("codegraph: read {} failed for {}, keeping existing index: {err}", path.read_path, path.store_path);
         return Ok(None);
     }
     match crate::files_in_workspace::get_file_text_from_memory_or_disk(gcx, &read_path_buf).await {
         Ok(text) => {
-            let lang = lang_from_path(&store_path);
-            Ok(Some((store_path, text, lang.to_string())))
+            let lang = lang_from_path(&path.store_path).to_string();
+            Ok(Some((path, text, lang)))
         }
         Err(err) if path_is_genuinely_absent(&store_path_buf) => {
-            remove_missing_path(service, &store_path, err)
+            remove_missing_path(service, &path.store_path, err)
                 .await
                 .map(|_| None)
         }
         Err(err) => {
-            warn!("codegraph: read {read_path} failed for {store_path}, keeping existing index: {err}");
+            warn!("codegraph: read {} failed for {}, keeping existing index: {err}", path.read_path, path.store_path);
             Ok(None)
         }
     }
@@ -150,33 +148,37 @@ async fn prepare_index_entry_or_remove_path(
 
 fn database_is_gone(err: &str) -> bool {
     err.contains(refact_codegraph::DB_UNAVAILABLE_ERROR)
+        || err.contains(refact_codegraph::DB_CORRUPT_ERROR)
         || err.contains(refact_codegraph::store::DB_IN_USE_ERROR)
 }
 
 async fn submit_index_entries(
     gcx: &Arc<GlobalContext>,
     service: &Arc<CodeGraphService>,
-    entries: Vec<(String, String, String)>,
+    entries: Vec<(QueuedPath, String, String)>,
 ) -> bool {
     let mut all_indexed = true;
-    for chunk in entries.chunks(BATCH_TX_SIZE) {
-        let chunk_entries = chunk.to_vec();
-        if let Err(err) = service.index_files_batch(&chunk_entries).await {
+    for (chunk_index, chunk) in entries.chunks(BATCH_TX_SIZE).enumerate() {
+        let index_entries = chunk
+            .iter()
+            .map(|(path, text, lang)| (path.store_path.clone(), text.clone(), lang.clone()))
+            .collect::<Vec<_>>();
+        if let Err(err) = service.index_files_batch(&index_entries).await {
             // Splitting the batch only helps when one file is at fault. A replaced or unavailable
             // database fails every single-file retry too, so re-queue the chunk and give up now.
             if database_is_gone(&err) || service.database_replaced() {
                 error!("codegraph: index batch abandoned, database unavailable: {err}");
                 *gcx.codegraph_error.lock().unwrap() = err;
-                let paths = chunk_entries
+                let paths = entries[chunk_index * BATCH_TX_SIZE..]
                     .iter()
                     .map(|(path, _, _)| path.clone())
                     .collect::<Vec<_>>();
-                service.enqueue_files(&paths);
+                service.enqueue_paths_if_absent(&paths);
                 return false;
             }
             error!("codegraph: index batch failed: {err}");
-            for entry in chunk_entries {
-                let single = vec![entry];
+            for (queued_path, text, lang) in chunk {
+                let single = vec![(queued_path.store_path.clone(), text.clone(), lang.clone())];
                 if let Err(err) = service.index_files_batch(&single).await {
                     let entry = &single[0];
                     let path = &entry.0;
@@ -375,13 +377,13 @@ pub async fn codegraph_init(gcx: Arc<GlobalContext>) {
 /// Another engine bumping the schema deletes and recreates the sqlite files, which would leave
 /// this process writing into an unlinked inode forever. Reopen both connections on the file that
 /// now exists and replay the workspace into it; the pending queue is kept as-is.
-async fn recover_if_database_replaced(
+async fn recover_database_if_needed(
     gcx: &Arc<GlobalContext>,
     service: &Arc<CodeGraphService>,
     projection: &mut IndexingProjection,
     workspace: u64,
 ) {
-    match service.recover_replaced_database().await {
+    match service.recover_database().await {
         DatabaseRecovery::NotNeeded | DatabaseRecovery::Deferred => {}
         DatabaseRecovery::Recovered => {
             info!("codegraph: database was replaced on disk, reopened both connections");
@@ -443,7 +445,7 @@ pub async fn codegraph_background_task(gcx: Arc<GlobalContext>) {
         }
 
         let workspace = gcx.client_state.workspace_generation();
-        recover_if_database_replaced(&gcx, &service, &mut projection, workspace).await;
+        recover_database_if_needed(&gcx, &service, &mut projection, workspace).await;
         if !service.is_available() {
             projection.observe(&gcx, workspace, &service, service.queue_len(), Phase::Error);
             // A failed reopen must not turn into a busy loop: wait out the idle cadence and let
@@ -963,6 +965,54 @@ mod tests {
         assert_eq!(paths, vec![jsonl_only, kept]);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn corrupt_database_requeues_all_remaining_entries() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("codegraph.sqlite");
+        let service = Arc::new(CodeGraphService::open(db_path.clone()).unwrap());
+        let entries = (0..BATCH_TX_SIZE + 3)
+            .map(|index| {
+                (
+                    QueuedPath::new(
+                        format!("src/file_{index}.rs"),
+                        format!("worktree/src/file_{index}.rs"),
+                    ),
+                    format!("fn file_{index}() {{}}\n"),
+                    "rust".to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        let schema_version: i64 = conn
+            .pragma_query_value(None, "schema_version", |row| row.get(0))
+            .unwrap();
+        conn.pragma_update(None, "writable_schema", true).unwrap();
+        conn.execute(
+            "UPDATE sqlite_schema SET rootpage=2147483647 WHERE name='file_hashes'",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "schema_version", schema_version + 1)
+            .unwrap();
+
+        assert!(!submit_index_entries(&gcx, &service, entries.clone()).await);
+        assert_eq!(service.queue_len(), entries.len());
+        assert_eq!(
+            service.drain_batch_entries(entries.len()),
+            entries
+                .iter()
+                .map(|(path, _, _)| path.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(gcx
+            .codegraph_error
+            .lock()
+            .unwrap()
+            .contains(refact_codegraph::DB_CORRUPT_ERROR));
+    }
+
     #[tokio::test]
     async fn shutdown_set_during_drained_batch_still_indexes_paths() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
@@ -1077,7 +1127,10 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        service.index_files_batch(&[entry]).await.unwrap();
+        service
+            .index_files_batch(&[(entry.0.store_path, entry.1, entry.2)])
+            .await
+            .unwrap();
 
         assert_eq!(
             service.all_files_with_text().await.unwrap(),

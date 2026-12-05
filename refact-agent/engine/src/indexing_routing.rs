@@ -30,7 +30,11 @@ pub fn partition_paths(paths: &[String], roots: &MemoryPlaneRoots) -> (Vec<Strin
     (memory_paths, code_paths)
 }
 
-pub async fn route_index_enqueue(gcx: Arc<GlobalContext>, paths: &[String]) {
+async fn route_index_enqueue_inner(
+    gcx: Arc<GlobalContext>,
+    paths: &[String],
+    preserve_existing: bool,
+) {
     let paths: Vec<String> = paths
         .iter()
         .filter(|path| !crate::file_filter::is_transient_tmp_path(Path::new(path.as_str())))
@@ -46,6 +50,7 @@ pub async fn route_index_enqueue(gcx: Arc<GlobalContext>, paths: &[String]) {
     if !code_paths.is_empty() {
         let codegraph = gcx.codegraph.lock().await.clone();
         match codegraph {
+            Some(service) if preserve_existing => service.enqueue_files_if_absent(&code_paths),
             Some(service) => service.enqueue_files(&code_paths),
             None => {
                 tracing::warn!(
@@ -57,9 +62,46 @@ pub async fn route_index_enqueue(gcx: Arc<GlobalContext>, paths: &[String]) {
     }
 }
 
+pub async fn route_index_enqueue(gcx: Arc<GlobalContext>, paths: &[String]) {
+    route_index_enqueue_inner(gcx, paths, false).await;
+}
+
+pub async fn route_index_replay(gcx: Arc<GlobalContext>, paths: &[String]) {
+    route_index_enqueue_inner(gcx, paths, true).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn replay_preserves_mapped_read_path_but_edit_enqueue_replaces_it() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let service = Arc::new(refact_codegraph::CodeGraphService::open_in_memory().unwrap());
+        *gcx.codegraph.lock().await = Some(service.clone());
+        let store_path = gcx.cache_dir.join("source.rs").to_string_lossy().to_string();
+        let mapped = refact_codegraph::QueuedPath::new(
+            store_path.clone(),
+            gcx.cache_dir.join("worktree.rs").to_string_lossy().to_string(),
+        );
+        service.enqueue_paths_with_read_paths(std::slice::from_ref(&mapped));
+
+        route_index_replay(gcx.clone(), std::slice::from_ref(&store_path)).await;
+        assert_eq!(service.drain_batch_entries(1), vec![mapped]);
+
+        service.enqueue_paths_with_read_paths(&[refact_codegraph::QueuedPath::new(
+            store_path.clone(),
+            "older.rs".to_string(),
+        )]);
+        route_index_enqueue(gcx, std::slice::from_ref(&store_path)).await;
+        assert_eq!(
+            service.drain_batch_entries(1),
+            vec![refact_codegraph::QueuedPath::new(
+                store_path.clone(),
+                store_path
+            )]
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn partitions_memory_and_code_paths() {
         let dir = tempfile::tempdir().unwrap();

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use refact_codegraph_parsers::{RawRef, Resolver};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
@@ -314,9 +314,57 @@ pub const DB_IN_USE_ERROR: &str = "codegraph database in use by another engine";
 pub const SCHEMA_TOO_NEW_MARKER: &str = "is newer than supported";
 
 const LEASE_FILE_SUFFIX: &str = ".lease";
+const CORRUPTION_FILE_SUFFIX: &str = ".corrupt";
 
 pub fn lease_path_for(db_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}{LEASE_FILE_SUFFIX}", db_path.to_string_lossy()))
+}
+
+fn corruption_path_for(db_path: &Path) -> PathBuf {
+    PathBuf::from(format!(
+        "{}{CORRUPTION_FILE_SUFFIX}",
+        db_path.to_string_lossy()
+    ))
+}
+
+pub fn sqlite_error_is_corruption(error: &str) -> bool {
+    error.starts_with(crate::DB_CORRUPT_ERROR)
+}
+
+fn rusqlite_error_is_corruption(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
+}
+
+fn sqlite_error(context: &str, error: rusqlite::Error) -> String {
+    if rusqlite_error_is_corruption(&error) {
+        format!("{}: {context}: {error}", crate::DB_CORRUPT_ERROR)
+    } else {
+        format!("{context}: {error}")
+    }
+}
+
+pub(crate) fn mark_database_corrupt(db_path: &Path) -> Result<(), String> {
+    let marker = corruption_path_for(db_path);
+    fs::write(&marker, b"corrupt")
+        .map_err(|error| format!("codegraph write corruption marker {marker:?}: {error}"))
+}
+
+pub(crate) fn database_corruption_marked(db_path: &Path) -> bool {
+    corruption_path_for(db_path).is_file()
+}
+
+fn clear_corruption_marker(db_path: &Path) -> Result<(), String> {
+    let marker = corruption_path_for(db_path);
+    match fs::remove_file(&marker) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "codegraph remove corruption marker {marker:?}: {error}"
+        )),
+    }
 }
 
 pub fn schema_too_new_error(path: &Path, found: i64) -> String {
@@ -471,7 +519,8 @@ impl Store {
                 }
             }
         }
-        let probe = Connection::open(path).map_err(|e| format!("codegraph open {path:?}: {e}"))?;
+        let probe = Connection::open(path)
+            .map_err(|error| sqlite_error(&format!("codegraph open {path:?}"), error))?;
         let state = Self::schema_state(&probe)?;
         drop(probe);
         match state {
@@ -524,10 +573,7 @@ impl Store {
     /// Deleting the sqlite file set out from under a live connection leaves that connection
     /// writing into an unlinked inode forever, so recreation only happens when nobody else holds
     /// the shared lease. The fresh schema is written while the exclusive lease is still held.
-    fn recreate_under_exclusive_lease(path: &Path) -> Result<(), String> {
-        let Some(_exclusive) = try_acquire_exclusive_lease(path)? else {
-            return Err(format!("{DB_IN_USE_ERROR}: cannot recreate {path:?}"));
-        };
+    fn recreate_while_exclusive(path: &Path) -> Result<(), String> {
         Self::remove_sqlite_files(path)?;
         let conn =
             Connection::open(path).map_err(|e| format!("codegraph recreate {path:?}: {e}"))?;
@@ -537,8 +583,42 @@ impl Store {
             identity: Arc::new(StoreIdentity::default()),
             _lease: None,
         };
-        fresh.apply_schema()?;
-        Ok(())
+        fresh.apply_schema()
+    }
+
+    fn recreate_under_exclusive_lease(path: &Path) -> Result<(), String> {
+        let Some(_exclusive) = try_acquire_exclusive_lease(path)? else {
+            return Err(format!("{DB_IN_USE_ERROR}: cannot recreate {path:?}"));
+        };
+        Self::recreate_while_exclusive(path)
+    }
+
+    pub(crate) fn recover_corrupt_database(path: &Path) -> Result<(), String> {
+        let Some(_exclusive) = try_acquire_exclusive_lease(path)? else {
+            return Err(format!("{DB_IN_USE_ERROR}: cannot recover {path:?}"));
+        };
+        let current_is_healthy = match Connection::open(path) {
+            Ok(conn) => match Self::schema_state(&conn) {
+                Ok(SchemaState::Newer(found)) => return Err(schema_too_new_error(path, found)),
+                Ok(_) => match conn
+                    .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                {
+                    Ok(result) => result == "ok",
+                    Err(error) if rusqlite_error_is_corruption(&error) => false,
+                    Err(error) => {
+                        return Err(format!("codegraph corruption recheck {path:?}: {error}"));
+                    }
+                },
+                Err(error) if sqlite_error_is_corruption(&error) => false,
+                Err(error) => return Err(error),
+            },
+            Err(error) if rusqlite_error_is_corruption(&error) => false,
+            Err(error) => return Err(format!("codegraph corruption reopen {path:?}: {error}")),
+        };
+        if !current_is_healthy {
+            Self::recreate_while_exclusive(path)?;
+        }
+        clear_corruption_marker(path)
     }
 
     /// True when the sqlite file this connection writes to is no longer the file at our path:
@@ -632,7 +712,7 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(|e| format!("codegraph schema inspect: {e}"))?;
+            .map_err(|error| sqlite_error("codegraph schema inspect", error))?;
         if object_count == 0 {
             return Ok(SchemaState::Compatible);
         }
@@ -643,7 +723,7 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(|e| format!("codegraph meta inspect: {e}"))?;
+            .map_err(|error| sqlite_error("codegraph meta inspect", error))?;
         if meta_count == 0 {
             return Ok(SchemaState::Stale);
         }
@@ -655,7 +735,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|e| format!("codegraph schema_version inspect: {e}"))?;
+            .map_err(|error| sqlite_error("codegraph schema_version inspect", error))?;
         Ok(match raw.and_then(|v| v.parse::<i64>().ok()) {
             Some(found) if found == schema::SCHEMA_VERSION => SchemaState::Compatible,
             Some(found) if found > schema::SCHEMA_VERSION => SchemaState::Newer(found),
@@ -1488,7 +1568,7 @@ impl Store {
             |row| row.get(0),
         )
         .optional()
-        .map_err(|e| format!("codegraph file hash lookup: {e}"))
+        .map_err(|error| sqlite_error("codegraph file hash lookup", error))
     }
 
     fn file_node_id(&self, path: &str) -> Result<Option<i64>, String> {
@@ -2273,7 +2353,7 @@ impl Store {
 
     fn scalar_i64_on(conn: &Connection, sql: &str) -> Result<i64, String> {
         conn.query_row(sql, [], |row| row.get(0))
-            .map_err(|e| format!("codegraph scalar {sql:?}: {e}"))
+            .map_err(|error| sqlite_error(&format!("codegraph scalar {sql:?}"), error))
     }
 }
 

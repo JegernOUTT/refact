@@ -73,8 +73,8 @@ pub async fn remove_expired_sessions_background_task(gcx: Arc<GlobalContext>) {
     }
 }
 
-pub async fn stop_sessions(gcx: Arc<GlobalContext>) {
-    let sessions = {
+async fn take_sessions(gcx: &Arc<GlobalContext>) -> Vec<Arc<AMutex<Box<dyn IntegrationSession>>>> {
+    {
         let integration_sessions = gcx.integration_sessions.clone();
         let mut integration_sessions = integration_sessions.lock().await;
         let sessions = integration_sessions
@@ -83,11 +83,26 @@ pub async fn stop_sessions(gcx: Arc<GlobalContext>) {
             .collect::<Vec<_>>();
         integration_sessions.clear();
         sessions
+    }
+}
+
+pub async fn stop_sessions(gcx: Arc<GlobalContext>) {
+    let sessions = match tokio::time::timeout(STOP_SESSION_TIMEOUT, take_sessions(&gcx)).await {
+        Ok(sessions) => sessions,
+        Err(_) => {
+            tracing::warn!(
+                "stop_sessions: session registry remained locked for {:?}, continuing shutdown",
+                STOP_SESSION_TIMEOUT
+            );
+            return;
+        }
     };
     let mut futures = Vec::new();
     for session in sessions {
-        let future = Box::into_pin(session.lock().await.try_stop(session.clone()));
-        futures.push(tokio::time::timeout(STOP_SESSION_TIMEOUT, future));
+        futures.push(tokio::time::timeout(STOP_SESSION_TIMEOUT, async move {
+            let future = Box::into_pin(session.lock().await.try_stop(session.clone()));
+            future.await
+        }));
     }
     let results = futures::future::join_all(futures).await;
     for result in results {
@@ -97,5 +112,68 @@ pub async fn stop_sessions(gcx: Arc<GlobalContext>) {
                 STOP_SESSION_TIMEOUT
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::any::Any;
+
+    struct TestSession;
+
+    impl IntegrationSession for TestSession {
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn is_expired(&self) -> bool {
+            false
+        }
+
+        fn try_stop(
+            &mut self,
+            _self_arc: Arc<AMutex<Box<dyn IntegrationSession>>>,
+        ) -> Box<dyn std::future::Future<Output = String> + Send> {
+            Box::new(async { String::new() })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_sessions_deadline_includes_waiting_for_registry_lock() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let held = gcx.integration_sessions.lock().await;
+
+        let stopping = tokio::spawn(stop_sessions(gcx.clone()));
+        tokio::task::yield_now().await;
+        tokio::time::advance(STOP_SESSION_TIMEOUT).await;
+        tokio::task::yield_now().await;
+
+        assert!(stopping.is_finished());
+        stopping.await.unwrap();
+        drop(held);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_sessions_deadline_includes_waiting_for_session_lock() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let session: Arc<AMutex<Box<dyn IntegrationSession>>> =
+            Arc::new(AMutex::new(Box::new(TestSession)));
+        gcx.integration_sessions
+            .lock()
+            .await
+            .insert("held".to_string(), session.clone());
+        let held = session.lock().await;
+
+        let stopping = tokio::spawn(stop_sessions(gcx.clone()));
+        tokio::task::yield_now().await;
+        assert!(gcx.integration_sessions.lock().await.is_empty());
+        tokio::time::advance(STOP_SESSION_TIMEOUT).await;
+        tokio::task::yield_now().await;
+
+        assert!(stopping.is_finished());
+        stopping.await.unwrap();
+        assert!(gcx.integration_sessions.lock().await.is_empty());
+        drop(held);
     }
 }

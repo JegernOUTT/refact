@@ -21,7 +21,7 @@ use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AMutex;
 use tokio::sync::Notify;
-use tracing::debug;
+use tracing::{debug, warn};
 
 pub use store::{
     Counts, IndexedFile, ParseFailure, Store, StoreIdentity, WalCheckpointMode, WalCheckpointResult,
@@ -108,6 +108,7 @@ pub struct IndexingProjectionStats {
 }
 
 pub const DB_UNAVAILABLE_ERROR: &str = "codegraph database is unavailable";
+pub const DB_CORRUPT_ERROR: &str = "codegraph database is corrupt";
 
 fn unavailable_error() -> String {
     format!("{DB_UNAVAILABLE_ERROR}: waiting for the store to be reopened")
@@ -149,6 +150,20 @@ pub struct CodeGraphService {
     last_reopen_attempt: StdMutex<Option<Instant>>,
     writer_identity: StdMutex<Option<Arc<StoreIdentity>>>,
     store_available: AtomicBool,
+    store_corrupt: AtomicBool,
+}
+
+fn database_error_is_corruption(error: &str) -> bool {
+    if error.starts_with(DB_CORRUPT_ERROR) || store::sqlite_error_is_corruption(error) {
+        return true;
+    }
+    let sqlite_message = error
+        .rsplit_once("\": ")
+        .map(|(_, message)| message)
+        .unwrap_or(error);
+    sqlite_message.ends_with("database disk image is malformed")
+        || sqlite_message.ends_with("file is not a database")
+        || sqlite_message.contains("malformed database schema")
 }
 
 fn normalize_indexed_path(path: &str) -> String {
@@ -354,9 +369,65 @@ impl ThroughputWindow {
 }
 
 impl CodeGraphService {
+    fn unavailable(db_path: PathBuf) -> Self {
+        Self {
+            store: AMutex::new(None),
+            read_store: Some(AMutex::new(None)),
+            queue: StdMutex::new(PendingQueue::default()),
+            throughput: StdMutex::new(ThroughputWindow::default()),
+            queue_notify: Notify::new(),
+            db_path,
+            initial_index_done: AtomicBool::new(false),
+            graph_generation: AtomicU64::new(0),
+            generation_changes: tokio::sync::watch::channel(0).0,
+            analytics_cache: AMutex::new(None),
+            scoped_analytics_cache: AMutex::new(ScopedAnalyticsCache {
+                entries: VecDeque::new(),
+            }),
+            analytics_rebuild_count: AtomicUsize::new(0),
+            scoped_analytics_rebuild_count: AtomicUsize::new(0),
+            run_parse_failures: AtomicUsize::new(0),
+            store_generation: AtomicU64::new(0),
+            reopen_attempts: AtomicUsize::new(0),
+            last_reopen_attempt: StdMutex::new(None),
+            writer_identity: StdMutex::new(None),
+            store_available: AtomicBool::new(false),
+            store_corrupt: AtomicBool::new(false),
+        }
+    }
+
     pub fn open(db_path: PathBuf) -> Result<Self, String> {
-        let store = Store::open(&db_path)?;
-        let read_store = Store::open_readonly(&db_path)?;
+        let store = match Store::open(&db_path) {
+            Ok(store) => store,
+            Err(error) if error.contains(store::DB_IN_USE_ERROR) => {
+                return Ok(Self::unavailable(db_path));
+            }
+            Err(error) if database_error_is_corruption(&error) => {
+                warn!("codegraph: rebuilding corrupt store at {db_path:?}: {error}");
+                store::mark_database_corrupt(&db_path)?;
+                if let Err(recovery_error) = Store::recover_corrupt_database(&db_path) {
+                    if recovery_error.contains(store::DB_IN_USE_ERROR) {
+                        return Ok(Self::unavailable(db_path));
+                    }
+                    return Err(recovery_error);
+                }
+                match Store::open(&db_path) {
+                    Ok(store) => store,
+                    Err(error) if error.contains(store::DB_IN_USE_ERROR) => {
+                        return Ok(Self::unavailable(db_path));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        let read_store = match Store::open_readonly(&db_path) {
+            Ok(store) => store,
+            Err(error) if error.contains(store::DB_IN_USE_ERROR) => {
+                return Ok(Self::unavailable(db_path));
+            }
+            Err(error) => return Err(error),
+        };
         let identity = store.identity_handle();
         Ok(Self {
             store: AMutex::new(Some(store)),
@@ -380,6 +451,7 @@ impl CodeGraphService {
             last_reopen_attempt: StdMutex::new(None),
             writer_identity: StdMutex::new(Some(identity)),
             store_available: AtomicBool::new(true),
+            store_corrupt: AtomicBool::new(false),
         })
     }
 
@@ -407,6 +479,7 @@ impl CodeGraphService {
             last_reopen_attempt: StdMutex::new(None),
             writer_identity: StdMutex::new(None),
             store_available: AtomicBool::new(true),
+            store_corrupt: AtomicBool::new(false),
         })
     }
 
@@ -433,6 +506,30 @@ impl CodeGraphService {
             .map(|path| QueuedPath::new(path.clone(), path.clone()))
             .collect::<Vec<_>>();
         self.enqueue_paths_with_read_paths(&entries);
+    }
+
+    pub fn enqueue_files_if_absent(&self, paths: &[String]) {
+        let paths = paths
+            .iter()
+            .map(|path| QueuedPath::new(path.clone(), path.clone()))
+            .collect::<Vec<_>>();
+        self.enqueue_paths_if_absent(&paths);
+    }
+
+    pub fn enqueue_paths_if_absent(&self, paths: &[QueuedPath]) {
+        let mut queue = self.queue.lock().unwrap();
+        let mut added = false;
+        for path in paths {
+            if !queue.entries.contains_key(&path.store_path) {
+                queue.order.push_back(path.store_path.clone());
+                queue.entries.insert(path.store_path.clone(), path.clone());
+                added = true;
+            }
+        }
+        drop(queue);
+        if added {
+            self.queue_notify.notify_one();
+        }
     }
 
     pub fn enqueue_paths_with_read_paths(&self, paths: &[QueuedPath]) {
@@ -505,11 +602,37 @@ impl CodeGraphService {
     ) -> Result<T, String> {
         if let Some(store) = &self.read_store {
             let store = store.lock().await;
-            f(store.as_ref().ok_or_else(unavailable_error)?)
+            self.classify_store_result(f(store.as_ref().ok_or_else(unavailable_error)?))
         } else {
             let store = self.store.lock().await;
-            f(store.as_ref().ok_or_else(unavailable_error)?)
+            self.classify_store_result(f(store.as_ref().ok_or_else(unavailable_error)?))
         }
+    }
+
+    fn classify_store_result<T>(&self, result: Result<T, String>) -> Result<T, String> {
+        result.map_err(|error| {
+            if database_error_is_corruption(&error) {
+                self.store_corrupt.store(true, Ordering::Release);
+                self.store_available.store(false, Ordering::Release);
+                let marker_error = if self.read_store.is_some() {
+                    store::mark_database_corrupt(&self.db_path).err()
+                } else {
+                    None
+                };
+                let error = if error.starts_with(DB_CORRUPT_ERROR) {
+                    error
+                } else {
+                    format!("{DB_CORRUPT_ERROR}: {error}")
+                };
+                if let Some(marker_error) = marker_error {
+                    format!("{error}; {marker_error}")
+                } else {
+                    error
+                }
+            } else {
+                error
+            }
+        })
     }
 
     async fn with_write_store<T>(
@@ -517,7 +640,7 @@ impl CodeGraphService {
         f: impl FnOnce(&Store) -> Result<T, String>,
     ) -> Result<T, String> {
         let store = self.store.lock().await;
-        f(store.as_ref().ok_or_else(unavailable_error)?)
+        self.classify_store_result(f(store.as_ref().ok_or_else(unavailable_error)?))
     }
 
     /// Generation of the underlying sqlite files. It changes whenever the connections are
@@ -546,14 +669,16 @@ impl CodeGraphService {
         self.store_available.load(Ordering::Acquire)
     }
 
-    /// Reopen both connections on the file that now lives at `db_path`, dropping every cache
-    /// derived from the old files. The pending queue is deliberately preserved: those paths still
-    /// need indexing, and the fresh database has none of their content.
-    pub async fn recover_replaced_database(&self) -> DatabaseRecovery {
+    /// Reopen both connections after replacement or rebuild a corrupt store. The pending queue is
+    /// preserved because a fresh database has none of its content.
+    pub async fn recover_database(&self) -> DatabaseRecovery {
         if self.read_store.is_none() {
             return DatabaseRecovery::NotNeeded;
         }
-        if !self.database_replaced() && self.is_available() {
+        if !self.database_replaced()
+            && self.is_available()
+            && !store::database_corruption_marked(&self.db_path)
+        {
             return DatabaseRecovery::NotNeeded;
         }
         {
@@ -576,32 +701,46 @@ impl CodeGraphService {
         *writer = None;
         *reader = None;
 
-        let db_path = self.db_path.clone();
-        let reopened = Store::open(&db_path).and_then(|store| {
-            let read_store = Store::open_readonly(&db_path)?;
+        let corruption_pending = store::database_corruption_marked(&self.db_path)
+            || self.store_corrupt.load(Ordering::Acquire);
+        let open_stores = || {
+            let store = Store::open(&self.db_path)?;
+            let read_store = Store::open_readonly(&self.db_path)?;
             Ok((store, read_store))
-        });
+        };
+        let reopened = if corruption_pending {
+            Store::recover_corrupt_database(&self.db_path).and_then(|_| open_stores())
+        } else {
+            match open_stores() {
+                Err(error) if database_error_is_corruption(&error) => {
+                    self.store_corrupt.store(true, Ordering::Release);
+                    let _ = store::mark_database_corrupt(&self.db_path);
+                    Store::recover_corrupt_database(&self.db_path).and_then(|_| open_stores())
+                }
+                result => result,
+            }
+        };
         match reopened {
             Ok((store, read_store)) => {
                 *self.writer_identity.lock().unwrap() = Some(store.identity_handle());
                 *writer = Some(store);
                 *reader = Some(read_store);
-                drop(reader);
-                drop(writer);
                 self.store_available.store(true, Ordering::Release);
+                self.store_corrupt.store(false, Ordering::Release);
                 self.store_generation.fetch_add(1, Ordering::AcqRel);
                 self.bump_graph_generation();
+                drop(reader);
+                drop(writer);
                 self.reset_caches_after_reopen().await;
-                debug!("codegraph: reopened both connections after the database was replaced");
+                debug!("codegraph: recovered both database connections");
                 DatabaseRecovery::Recovered
             }
             Err(err) => {
-                *self.writer_identity.lock().unwrap() = None;
-                drop(reader);
-                drop(writer);
                 self.store_available.store(false, Ordering::Release);
                 self.store_generation.fetch_add(1, Ordering::AcqRel);
                 self.notify_generation_change();
+                drop(reader);
+                drop(writer);
                 DatabaseRecovery::Failed(format!("{DB_UNAVAILABLE_ERROR}: {err}"))
             }
         }
@@ -1240,6 +1379,38 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
+    #[cfg(unix)]
+    fn replace_with_malformed_database(path: &Path) {
+        let replacement = path.with_extension("corrupt.sqlite");
+        let conn = rusqlite::Connection::open(&replacement).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE broken(value INTEGER); \
+             INSERT INTO broken VALUES(1); \
+             PRAGMA writable_schema=ON; \
+             UPDATE sqlite_schema SET rootpage=2147483647 WHERE name='broken'; \
+             PRAGMA schema_version=2;",
+        )
+        .unwrap();
+        drop(conn);
+        std::fs::rename(replacement, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn corrupt_file_hash_table(path: &Path) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let schema_version: i64 = conn
+            .pragma_query_value(None, "schema_version", |row| row.get(0))
+            .unwrap();
+        conn.pragma_update(None, "writable_schema", true).unwrap();
+        conn.execute(
+            "UPDATE sqlite_schema SET rootpage=2147483647 WHERE name='file_hashes'",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "schema_version", schema_version + 1)
+            .unwrap();
+    }
+
     const BENCH_INDEX_CORPUS: &[(&str, &str)] = &[
         ("../gui/src/__tests__/buddy.test.ts", "typescript"),
         ("../gui/src/__tests__/buddy_home.test.tsx", "typescript"),
@@ -1311,6 +1482,26 @@ mod tests {
         ("src/memories.rs", "rust"),
         ("src/http/routers/v1/mcp_marketplace.rs", "rust"),
     ];
+
+    #[test]
+    fn enqueue_files_if_absent_preserves_existing_read_mapping() {
+        let service = CodeGraphService::open_in_memory().unwrap();
+        let mapped = QueuedPath::new(
+            "src/a.rs".to_string(),
+            "worktree/src/a.rs".to_string(),
+        );
+        service.enqueue_paths_with_read_paths(std::slice::from_ref(&mapped));
+
+        service.enqueue_files_if_absent(&["src/a.rs".to_string(), "src/b.rs".to_string()]);
+
+        assert_eq!(
+            service.drain_batch_entries(10),
+            vec![
+                mapped,
+                QueuedPath::new("src/b.rs".to_string(), "src/b.rs".to_string())
+            ]
+        );
+    }
 
     #[test]
     fn enqueue_files_deduplicates_pending_paths_fifo() {
@@ -1788,7 +1979,7 @@ mod tests {
 
         assert!(!service.database_replaced());
         assert_eq!(
-            service.recover_replaced_database().await,
+            service.recover_database().await,
             DatabaseRecovery::NotNeeded
         );
 
@@ -1801,7 +1992,7 @@ mod tests {
 
         let generation_before = service.store_generation();
         assert_eq!(
-            service.recover_replaced_database().await,
+            service.recover_database().await,
             DatabaseRecovery::Recovered
         );
 
@@ -1840,7 +2031,7 @@ mod tests {
         std::fs::create_dir(&db_path).unwrap();
 
         assert!(service.database_replaced());
-        match service.recover_replaced_database().await {
+        match service.recover_database().await {
             DatabaseRecovery::Failed(err) => {
                 assert!(err.contains(DB_UNAVAILABLE_ERROR), "got {err:?}")
             }
@@ -1851,7 +2042,7 @@ mod tests {
 
         for _ in 0..5 {
             assert_eq!(
-                service.recover_replaced_database().await,
+                service.recover_database().await,
                 DatabaseRecovery::Deferred,
                 "retries inside the interval must be deferred, not attempted"
             );
@@ -1867,5 +2058,88 @@ mod tests {
             "an unavailable database must not drop the queue"
         );
         assert!(service.counts().await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn corruption_marks_store_unavailable_and_rebuilds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("codegraph.sqlite");
+        let service = CodeGraphService::open(db_path.clone()).unwrap();
+        service
+            .index_file("src/before.rs", "pub fn before() {}\n", "rust")
+            .await
+            .unwrap();
+        service.enqueue_files(&["src/pending.rs".to_string()]);
+
+        corrupt_file_hash_table(&db_path);
+        let error = service
+            .index_file("src/failing.rs", "pub fn failing() {}\n", "rust")
+            .await
+            .unwrap_err();
+        assert!(error.contains(DB_CORRUPT_ERROR), "{error}");
+        assert!(!service.is_available());
+
+        assert_eq!(service.recover_database().await, DatabaseRecovery::Recovered);
+        assert!(service.is_available());
+        assert_eq!(service.queue_len(), 1);
+        assert_eq!(service.counts().await.unwrap().files, 0);
+
+        service
+            .index_file("src/after.rs", "pub fn after() {}\n", "rust")
+            .await
+            .unwrap();
+        assert_eq!(service.all_paths().await.unwrap(), vec!["src/after.rs"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn corrupt_store_reopens_when_another_engine_rebuilds_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("codegraph.sqlite");
+        let service = CodeGraphService::open(db_path.clone()).unwrap();
+
+        corrupt_file_hash_table(&db_path);
+        let error = service
+            .index_file("src/failing.rs", "pub fn failing() {}\n", "rust")
+            .await
+            .unwrap_err();
+        assert!(error.contains(DB_CORRUPT_ERROR), "{error}");
+
+        Store::remove_sqlite_files(&db_path).unwrap();
+        drop(Store::open(&db_path).unwrap());
+        assert_eq!(service.recover_database().await, DatabaseRecovery::Recovered);
+        assert!(service.is_available());
+
+        service
+            .index_file("src/after.rs", "pub fn after() {}\n", "rust")
+            .await
+            .unwrap();
+        assert_eq!(service.all_paths().await.unwrap(), vec!["src/after.rs"]);
+    }
+
+    #[test]
+    fn corruption_classifier_ignores_context_paths() {
+        assert!(!database_error_is_corruption(
+            "codegraph open \"/tmp/database disk image is malformed/codegraph.sqlite\": permission denied"
+        ));
+        assert!(!database_error_is_corruption(
+            "codegraph database \"/tmp/file is not a database/codegraph.sqlite\" schema 99 is newer than supported"
+        ));
+        assert!(database_error_is_corruption(
+            "codegraph database is corrupt: codegraph file hash lookup: database disk image is malformed"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_rebuilds_a_corrupt_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("codegraph.sqlite");
+        replace_with_malformed_database(&db_path);
+
+        let service = CodeGraphService::open(db_path).unwrap();
+        assert!(service.is_available());
+        assert_eq!(service.counts().await.unwrap().files, 0);
     }
 }

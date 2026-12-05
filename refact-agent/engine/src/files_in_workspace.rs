@@ -2688,7 +2688,7 @@ pub async fn enqueue_all_files_from_workspace_folders(
     let paths_nodups: Vec<String> = updated_paths.into_iter().collect();
 
     if !memory_only {
-        crate::indexing_routing::route_index_enqueue(gcx.clone(), &paths_nodups).await;
+        crate::indexing_routing::route_index_replay(gcx.clone(), &paths_nodups).await;
         for path in removed_paths {
             on_did_delete(gcx.clone(), &path).await;
         }
