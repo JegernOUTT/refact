@@ -1,0 +1,10 @@
+[package]
+name = "refact-ext-common"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_yaml.workspace = true
+tracing.workspace = true

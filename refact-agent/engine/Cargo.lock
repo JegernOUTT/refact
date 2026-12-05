@@ -5554,6 +5554,8 @@ dependencies = [
  "dunce",
  "hex",
  "refact-core",
+ "refact-ext-common",
+ "refact-skills",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5563,6 +5565,15 @@ dependencies = [
  "tracing",
  "uuid",
  "walkdir",
+]
+
+[[package]]
+name = "refact-ext-common"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_yaml",
+ "tracing",
 ]
 
 [[package]]
@@ -6013,6 +6024,20 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "zip 2.4.2",
+]
+
+[[package]]
+name = "refact-skills"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "refact-ext-common",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

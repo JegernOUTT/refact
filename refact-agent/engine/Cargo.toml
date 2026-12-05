@@ -26,6 +26,8 @@ members = [
     "crates/refact-integrations",
     "crates/refact-browser",
     "crates/refact-ext",
+    "crates/refact-ext-common",
+    "crates/refact-skills",
     "crates/refact-yaml-configs",
     "crates/refact-worktrees",
     "crates/refact-agentic",
