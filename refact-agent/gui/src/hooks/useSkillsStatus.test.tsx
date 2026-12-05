@@ -62,6 +62,7 @@ describe("useSkillsStatus", () => {
         status: "ready",
         skillsAvailable: 0,
         skillsEnabled: true,
+        activeSkills: [],
       }),
     );
     expect(bus.controls[0].replace?.[0].scope).toMatchObject({
@@ -79,12 +80,14 @@ describe("useSkillsStatus", () => {
     await waitFor(() =>
       expect(result.current).toMatchObject({
         activeSkill: "review",
+        activeSkills: [{ id: "review", revision: "", origin: "" }],
         skillsIncluded: ["review"],
       }),
     );
     rerender("chat-second");
     expect(result.current.status).toBe("pending");
     expect(result.current.activeSkill).toBeNull();
+    expect(result.current.activeSkills).toEqual([]);
     await waitFor(() =>
       expect(result.current).toMatchObject({
         status: "ready",
