@@ -7,6 +7,7 @@ import {
 } from "../../services/refact/extensionsMarketplace";
 import type { Config } from "../Config/configSlice";
 import { ExtensionsMarketplace } from "../ExtensionsMarketplace";
+import { PublicSkillCatalogs } from "./PublicSkillCatalogs";
 
 type SkillsMarketplaceProps = {
   host: Config["host"];
@@ -36,6 +37,7 @@ export const SkillsMarketplace: React.FC<SkillsMarketplaceProps> = ({
       kind="skill"
       back={backFromMarketplace}
       embedded={embedded}
+      additionalDiscovery={<PublicSkillCatalogs />}
       items={data?.items ?? []}
       sources={data?.sources ?? []}
       isLoading={isLoading}

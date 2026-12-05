@@ -7,11 +7,14 @@ publish = false
 [dependencies]
 refact-ext-common = { path = "../refact-ext-common" }
 dunce.workspace = true
+futures.workspace = true
+httpdate = "1"
 serde.workspace = true
 serde_json.workspace = true
+url.workspace = true
 serde_yaml.workspace = true
-# The library needs only file I/O, not the workspace's full Tokio feature set.
-tokio = { version = "1.43.0", features = ["fs", "io-util"] }
+# Keep Tokio limited to local file I/O and catalog synchronization.
+tokio = { version = "1.43.0", features = ["fs", "io-util", "sync"] }
 tracing.workspace = true
 
 [dev-dependencies]

@@ -228,7 +228,8 @@ use crate::http::routers::v1::ext_marketplace_sources::{
     handle_v1_ext_marketplace_sources_refresh,
 };
 use crate::http::routers::v1::skills_marketplace::{
-    handle_v1_skills_marketplace_get, handle_v1_skills_marketplace_install,
+    handle_v1_skill_catalogs_get, handle_v1_skills_marketplace_get,
+    handle_v1_skills_marketplace_install,
 };
 use crate::http::routers::v1::commands_marketplace::{
     handle_v1_commands_marketplace_get, handle_v1_commands_marketplace_install,
@@ -1097,6 +1098,7 @@ fn marketplace_sources_routes() -> Router<AppState> {
 fn marketplace_skills_routes() -> Router<AppState> {
     Router::new()
         .route("/skills/marketplace", get(handle_v1_skills_marketplace_get))
+        .route("/skills/marketplace/catalogs", get(handle_v1_skill_catalogs_get))
         .route(
             "/skills/marketplace/install",
             post(handle_v1_skills_marketplace_install),
@@ -1703,6 +1705,7 @@ mod router_tests {
             ("GET", "/ext/registry"),
             ("GET", "/skills_marketplace"),
             ("GET", "/skills/marketplace"),
+            ("GET", "/skills/marketplace/catalogs?provider=openai-plugins"),
             ("GET", "/commands/marketplace"),
             ("GET", "/subagents/marketplace"),
             ("GET", "/plugins/installed"),

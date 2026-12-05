@@ -3,6 +3,26 @@ import type { RootState } from "../../app/store";
 import { extensionsApi } from "./extensions";
 import { buildApiUrlFromState, type QueryParams } from "./apiUrl";
 
+export type SkillCatalogHit = {
+  source_id: string;
+  external_id: string;
+  name: string;
+  description: string | null;
+  version: string | null;
+  resolution: unknown;
+};
+
+export type SkillCatalogResults = {
+  providers: {
+    id: string;
+    label: string;
+    state: "enabled" | "disabled" | "setup-required" | "unsupported";
+    reason: string | null;
+    diagnostics: { code: string; retry_after_seconds?: number }[];
+  }[];
+  groups: { primary: SkillCatalogHit; alternatives: SkillCatalogHit[] }[];
+};
+
 export type MarketplaceKind = "skill" | "command" | "subagent";
 
 export type MarketplaceItemParam = {
@@ -201,6 +221,24 @@ export const extensionsMarketplaceApi = createApi({
       providesTags: ["SubagentsMarketplace"],
     }),
 
+    getSkillCatalogs: builder.query<SkillCatalogResults, { q?: string }>({
+      keepUnusedDataFor: 0,
+      queryFn: async (params, api, _opts, baseQuery) => {
+        const state = api.getState() as RootState;
+        const result = await baseQuery({
+          url: extensionsMarketplaceUrl(
+            state,
+            "/v1/skills/marketplace/catalogs",
+            {
+              q: params.q,
+            },
+          ),
+        });
+        if (result.error) return { error: result.error };
+        return { data: result.data as SkillCatalogResults };
+      },
+    }),
+
     getSkillsMarketplace: builder.query<
       ExtensionMarketplaceResponse,
       { source?: string; q?: string } | undefined
@@ -356,6 +394,7 @@ export const {
   useDeleteExtensionMarketplaceSourceMutation,
   useConfigureExtensionMarketplaceSourceMutation,
   useRefreshExtensionMarketplaceSourceMutation,
+  useLazyGetSkillCatalogsQuery,
   useGetSkillsMarketplaceQuery,
   useGetCommandsMarketplaceQuery,
   useGetSubagentsMarketplaceQuery,

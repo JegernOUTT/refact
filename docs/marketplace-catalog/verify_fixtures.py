@@ -8,6 +8,9 @@ import re
 import zipfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qs, urlsplit
+from unittest.mock import patch
+
+import refresh_openai
 
 
 HERE = Path(__file__).resolve().parent
@@ -22,6 +25,46 @@ def unique_object(pairs):
 
 def load(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+
+
+def verify_openai_refresh(snapshot, expected_path):
+    # Build a synthetic Git tree. The refresh must only retrieve the two regular
+    # manifests, not skill files, symlinks, or anything from the external plugin.
+    files = snapshot["files"]
+    marketplace = ".agents/plugins/marketplace.json"
+    plugin = "plugins/notes/.codex-plugin/plugin.json"
+    blobs = {path: json.dumps(files[path]).encode() for path in (marketplace, plugin)}
+    fake_files = {**blobs, f"{expected_path}/SKILL.md": b"not read"}
+    tree = [
+        {"path": path, "type": "blob", "mode": "100644", "sha": hashlib.sha1(
+            f"blob {len(content)}\0".encode() + content
+        ).hexdigest()}
+        for path, content in fake_files.items()
+    ]
+    tree += [
+        {"path": "plugins/notes/skills/symlink/SKILL.md", "type": "blob", "mode": "120000", "sha": "0" * 40},
+        {"path": "plugins/notes/skills/../outside/SKILL.md", "type": "blob", "mode": "100644", "sha": "0" * 40},
+        {"path": "plugins/notes/elsewhere/SKILL.md", "type": "blob", "mode": "100644", "sha": "0" * 40},
+    ]
+    commit = snapshot["commit"]
+    urls = {
+        f"https://api.github.com/repos/openai/plugins/git/trees/{commit}?recursive=1":
+            json.dumps({"sha": commit, "truncated": False, "tree": tree}).encode(),
+        **{f"https://raw.githubusercontent.com/openai/plugins/{commit}/{path}": body
+           for path, body in blobs.items()},
+    }
+    with patch.object(refresh_openai, "get", side_effect=lambda url, _limit: urls[url]) as get:
+        assert refresh_openai.discover(commit) == {
+            "commit": commit, "repository": snapshot["repository"], "paths": [expected_path],
+        }
+        assert get.call_count == 3
+
+    official = load(refresh_openai.DESTINATION)
+    assert official["repository"] == refresh_openai.REPO
+    assert re.fullmatch(r"[0-9a-f]{40}", official["commit"])
+    paths = official["paths"]
+    assert 0 < len(paths) <= 1024 and paths == sorted(set(paths))
+    assert all(path == refresh_openai.safe(path) for path in paths)
 
 
 def verify():
@@ -149,6 +192,7 @@ def verify():
     assert PurePosixPath(ref["path"]).parent == directory / plugin["skills"]
     assert ".." not in PurePosixPath(ref["path"]).parts
     assert expect["diagnostics"] == [{"code": "unsupported", "external_id": external["name"]}]
+    verify_openai_refresh(snapshot, ref["path"])
     content = files[f'{ref["path"]}/SKILL.md'].encode("utf-8")
     raw, expect = pair("clawhub-version")
     file, = raw["version"]["files"]
