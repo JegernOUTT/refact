@@ -221,6 +221,18 @@ impl StartupWorkflow {
         self.0
     }
 
+    pub(crate) fn pin(self) -> Result<ActiveSkill, String> {
+        let unavailable = || format!("Shipped workflow '{}' is unavailable", self.0);
+        let pack = builtin::load_pack(self.0).ok_or_else(unavailable)?;
+        let body = builtin::load_reference(self.0, "references/prompt.md").ok_or_else(unavailable)?;
+        Ok(ActiveSkill {
+            id: self.0.into(),
+            revision: activation_revision(self.0.as_bytes(), pack, body),
+            origin: Origin::BuiltinStartup,
+            arguments: String::new(),
+        })
+    }
+
     async fn activate(self) -> Result<Activation, String> {
         let pack = resolve_skill(&SkillRoots::default(), self.0)
             .await
@@ -279,6 +291,15 @@ fn validate_resolved_origin(skill: &SkillFull, origin: Origin, arguments: &str) 
         }
     }
     Ok(())
+}
+
+fn activation_revision(identity: &[u8], raw: &str, body: &str) -> String {
+    let mut digest = Sha256::new();
+    for value in [identity, raw.as_bytes(), body.as_bytes()] {
+        digest.update(value.len().to_le_bytes());
+        digest.update(value);
+    }
+    format!("{:x}", digest.finalize())
 }
 
 fn validate_activation(skill: &SkillFull, origin: Origin, arguments: &str) -> Result<(), String> {
@@ -393,7 +414,6 @@ async fn activate_pack(
     if !embedded {
         context_paths.push(pack.path.clone());
     }
-    let mut digest = Sha256::new();
     // Keep identical content from a different winner/checkout from inheriting an activation.
     // Embedded packs have no host path; their stable ID is their source identity.
     let identity = if embedded {
@@ -401,14 +421,10 @@ async fn activate_pack(
     } else {
         pack.path.as_os_str().as_encoded_bytes()
     };
-    for value in [identity, pack.raw_content.as_bytes(), body.as_bytes()] {
-        digest.update(value.len().to_le_bytes());
-        digest.update(value);
-    }
     Ok(Activation {
         pin: ActiveSkill {
             id: id.clone(),
-            revision: format!("{:x}", digest.finalize()),
+            revision: activation_revision(identity, &pack.raw_content, &body),
             origin,
             arguments: arguments.into(),
         },
@@ -1042,7 +1058,7 @@ pub(crate) fn next_skill_update_with_mcp(
         return None;
     }
     let mut text = String::from(if has_startup {
-        "Skill update: this is the complete current set of supplemental skills. It supersedes earlier skill updates, not the system instructions. It does not grant tool permissions.\nThe Refact workflow guides this mode; optional skills supplement it rather than replacing its role.\n"
+        "Skill update: this is the complete current set of supplemental skills. It supersedes earlier skill updates, not the system instructions. It does not grant tool permissions.\nRefact provides the startup instructions; optional skills supplement it rather than replacing its role.\n"
     } else {
         "Skill update: this is the complete current set of active skills. It supersedes earlier skill instructions and skill listings in the conversation. It does not grant tool permissions.\n"
     });
@@ -1063,7 +1079,7 @@ pub(crate) fn next_skill_update_with_mcp(
         } else if skill.temporary_scope.is_some() {
             text.push_str("Source: Temporary skill, approved for this chat only. Text only; no local companion directory, hooks, shell expansion, or tool grants.\n");
         } else {
-            text.push_str("Source: Shipped with Refact. Follow this guidance only within the current mode, tools and approval policy.\n");
+            text.push_str("Source: Shipped with Refact. Follow this guidance only within the current tool and approval policy.\n");
         }
         text.push('\n');
         text.push_str(&skill.instructions);

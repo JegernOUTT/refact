@@ -5,7 +5,6 @@ import {
   closeThread,
   createChatWithId,
   requestSseRefresh,
-  type TaskMeta,
   updateChatRuntimeFromSessionState,
 } from "../features/Chat/Thread/actions";
 import {
@@ -24,7 +23,7 @@ import {
 } from "../features/Tasks/tasksSlice";
 import { regenerate } from "../services/refact/chatCommands";
 import { getEngineEndpointIdentity } from "../services/refact/apiUrl";
-import type { ModeTransitionApplyResponse } from "../services/refact/trajectory";
+import type { ContinueChatResponse } from "../services/refact/trajectory";
 import { useAppSelector } from "./useAppSelector";
 
 const useAppStore = useStore.withTypes<AppStore>();
@@ -74,14 +73,8 @@ function keepSourceOpen(state: RootState, chatId: string): boolean {
   );
 }
 
-type Destination = ModeTransitionApplyResponse & {
-  mode: string;
-  keep_source_open?: boolean;
-  task_meta?: TaskMeta;
-};
-
 /** Open and start the exact child already persisted by the engine. */
-export function useChatHandoff(chatId: string, startError: string) {
+export function useChatContinuation(chatId: string, startError: string) {
   const store = useAppStore();
   const isStreaming = useAppSelector((state) =>
     selectIsStreamingById(state, chatId),
@@ -92,7 +85,7 @@ export function useChatHandoff(chatId: string, startError: string) {
 
   const run = useCallback(
     async (
-      createDestination: () => Promise<Destination>,
+      createDestination: () => Promise<ContinueChatResponse>,
       onSuccess: () => void,
     ) => {
       const state = store.getState();
@@ -138,7 +131,7 @@ export function useChatHandoff(chatId: string, startError: string) {
         const task = result.task_meta;
         const page = selectCurrentPage(current);
         if (
-          task?.role === "planner" &&
+          task?.role === "linked" &&
           page?.name === "task workspace" &&
           page.taskId === task.task_id
         ) {
@@ -147,7 +140,7 @@ export function useChatHandoff(chatId: string, startError: string) {
           store.dispatch(
             addPlannerChat({
               taskId: task.task_id,
-              planner: { id, title: "", createdAt: now, updatedAt: now },
+              planner: { id, title: "", createdAt: now, updatedAt: now, mode: result.mode },
             }),
           );
           store.dispatch(

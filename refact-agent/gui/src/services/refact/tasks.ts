@@ -903,17 +903,16 @@ export const tasksApi = createApi({
 
     createPlannerChat: builder.mutation<
       CreatePlannerChatResult,
-      { taskId: string; mode?: string }
+      { taskId: string; kind?: "planner" | "linked" }
     >({
-      queryFn: async ({ taskId, mode }, api, _opts, baseQuery) => {
+      queryFn: async ({ taskId, kind }, api, _opts, baseQuery) => {
         const state = api.getState() as RootState;
         const result = await baseQuery({
           url: buildApiUrlFromState(
             state,
-            `/v1/tasks/${encodeURIComponent(taskId)}/planner-chats`,
+            `/v1/tasks/${encodeURIComponent(taskId)}/${kind === "linked" ? "linked-chats" : "planner-chats"}`,
           ),
           method: "POST",
-          body: mode ? { mode } : {},
         });
         if (result.error) return { error: result.error };
         return { data: result.data as CreatePlannerChatResult };

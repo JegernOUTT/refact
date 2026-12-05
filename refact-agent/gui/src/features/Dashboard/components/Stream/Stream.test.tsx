@@ -330,7 +330,7 @@ describe("StreamSection", () => {
     const row = screen.getByTestId("stream-row-root");
     expect(within(row).getByText("+12")).toBeInTheDocument();
     expect(within(row).getByText("−5")).toBeInTheDocument();
-    expect(within(row).getByText("AGENT")).toBeInTheDocument();
+    expect(within(row).queryByText("AGENT")).not.toBeInTheDocument();
     const variant = encodeVariant("org-taxonomy", { kind: "topics" });
     await waitFor(() =>
       expect(

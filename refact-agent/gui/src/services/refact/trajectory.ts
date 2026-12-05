@@ -6,7 +6,6 @@ import {
   TRAJECTORY_TRANSFORM_APPLY_URL,
   TRAJECTORY_LLM_COMPRESS_PREVIEW_URL,
   TRAJECTORY_LLM_COMPRESS_APPLY_URL,
-  TRAJECTORY_MODE_TRANSITION_APPLY_URL,
   TRAJECTORY_CONTINUE_URL,
 } from "./consts";
 import { buildApiUrlFromState, getEngineEndpointIdentity } from "./apiUrl";
@@ -69,16 +68,13 @@ export type LlmCompressApplyResponse = {
   reason?: string;
 };
 
-export type ModeTransitionApplyResponse = {
+export type ContinueChatResponse = {
   new_chat_id: string;
   messages_count: number;
   root_chat_id?: string | null;
   initial_plan_document?: string | null;
   initial_plan_error?: string | null;
   python_workspace_warning?: string;
-};
-
-export type ContinueChatResponse = ModeTransitionApplyResponse & {
   mode: string;
   keep_source_open: boolean;
   task_meta?: TaskMeta;
@@ -232,37 +228,6 @@ export const trajectoryApi = createApi({
       },
     }),
 
-    applyModeTransition: builder.mutation<
-      ModeTransitionApplyResponse,
-      {
-        chatId: string;
-        targetMode: string;
-        targetModeDescription?: string;
-      }
-    >({
-      async queryFn(
-        { chatId, targetMode, targetModeDescription },
-        api,
-        _opts,
-        baseQuery,
-      ) {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(
-          state,
-          buildPath(TRAJECTORY_MODE_TRANSITION_APPLY_URL, chatId),
-        );
-        const result = await baseQuery({
-          url,
-          method: "POST",
-          body: {
-            target_mode: targetMode,
-            target_mode_description: targetModeDescription ?? "",
-          },
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as ModeTransitionApplyResponse };
-      },
-    }),
   }),
 });
 
@@ -272,6 +237,5 @@ export const {
   useApplyTransformMutation,
   usePreviewLlmCompressMutation,
   useApplyLlmCompressMutation,
-  useApplyModeTransitionMutation,
   useContinueChatMutation,
 } = trajectoryApi;

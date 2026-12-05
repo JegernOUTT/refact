@@ -515,9 +515,13 @@ export async function createFreshChat(
   apiKey: string | undefined,
   clientRequestId: string,
   input: { seed?: OrdinarySettingsPatch; title?: string },
+  entry: "chat" | "review" | { setup: string } = "chat",
 ): Promise<FreshChatReceipt> {
   const response = await fetch(
-    buildApiUrl(normalizeConnection(connection), "/v1/chats"),
+    buildApiUrl(normalizeConnection(connection),
+      typeof entry === "object"
+        ? `/v1/setup-chats/${encodeURIComponent(entry.setup)}`
+        : entry === "review" ? "/v1/review-chats" : "/v1/chats"),
     {
       method: "POST",
       headers: {

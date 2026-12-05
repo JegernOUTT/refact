@@ -861,26 +861,23 @@ pub async fn get_subagent_config(
     resolve_subagent_for_model(&registry, subagent_id, model_id)
 }
 
-pub fn map_legacy_mode_to_id(mode_str: &str) -> &str {
-    match mode_str.to_uppercase().as_str() {
-        "NO_TOOLS" => "explore",
-        "EXPLORE" => "explore",
-        "AGENT" => "agent",
-        "CONFIGURE" => "configurator",
-        "TASK_PLANNER" => "task_planner",
-        "TASK_AGENT" => "task_agent",
-        "BRAINSTORM" => "brainstorming",
-        "BRAINSTORMING" => "brainstorming",
-        _ => {
-            if mode_str
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
-            {
-                mode_str
-            } else {
-                "agent"
-            }
-        }
+/// Decode historical aliases without converting an unresolved ID into Agent.
+/// Unknown IDs stay on the compatibility path; a missing catalog entry grants no tools.
+pub fn map_legacy_mode_to_id(mode: &str) -> &str {
+    let mode = mode.trim();
+    match mode.to_ascii_lowercase().as_str() {
+        "no_tools" | "explore" => "explore",
+        "agent" => "agent",
+        "configure" | "configurator" => "configurator",
+        "task_planner" => "task_planner",
+        "task_agent" => "task_agent",
+        "brainstorm" | "brainstorming" => "brainstorming",
+        "ask" => "ask",
+        "plan" => "plan",
+        "solo" => "solo",
+        "review" => "review",
+        "buddy" => "buddy",
+        _ => mode,
     }
 }
 

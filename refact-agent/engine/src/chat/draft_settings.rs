@@ -136,11 +136,11 @@ impl DraftError {
             Self::Stale => (StatusCode::CONFLICT, "draft_settings_stale", "Draft settings are no longer valid. Resolve and confirm the settings again before sending.".into()),
             Self::Discovering => (StatusCode::SERVICE_UNAVAILABLE, "draft_model_discovering", "Model discovery is not ready. Try resolving the draft settings again shortly.".into()),
             Self::Unavailable(model) => (StatusCode::CONFLICT, "draft_model_unavailable", if model.is_empty() { "No default chat model is configured. Choose a model.".into() } else { format!("The chat model '{model}' is unavailable. Choose a model or restore its provider.") }),
-            Self::Mode => (StatusCode::CONFLICT, "mode_unavailable", "The requested chat mode is unavailable.".into()),
+            Self::Mode => (StatusCode::CONFLICT, "mode_unavailable", "The requested chat policy is unavailable.".into()),
             Self::ModesUnreadable(reason) => (
                 StatusCode::CONFLICT,
                 "chat_modes_unreadable",
-                format!("Chat modes could not be loaded ({reason}). Fix the mode configuration, then try again."),
+                format!("Chat policy configuration could not be loaded ({reason}). Fix the configuration, then try again."),
             ),
             Self::Limits => (StatusCode::CONFLICT, "draft_settings_limits", "The draft settings exceed the selected model's limits. Adjust the chat settings before sending.".into()),
             Self::Patch(PatchError::DisallowedField) => (StatusCode::FORBIDDEN, "settings_field_not_allowed", "This setting is not allowed in an ordinary draft.".into()),

@@ -1923,7 +1923,7 @@ pub(super) async fn prepend_with_workspace_discovery(
 
     if !have_system {
         let canonical_mode =
-            canonical_mode_id(&chat_meta.chat_mode).unwrap_or_else(|_| "agent".to_string());
+            canonical_mode_id(&chat_meta.chat_mode).unwrap_or_else(|_| chat_meta.chat_mode.clone());
         let base_prompt = match pinned.and_then(|pinned| pinned.template) {
             Some(template) => template.to_owned(),
             None => resolve_mode_system_prompt(app.clone(), scope, mode_id, Some(model_id)).await?,
@@ -1996,7 +1996,7 @@ pub(super) async fn prepend_with_workspace_discovery(
     }
 
     let canonical_chat_mode =
-        canonical_mode_id(&chat_meta.chat_mode).unwrap_or_else(|_| "agent".to_string());
+        canonical_mode_id(&chat_meta.chat_mode).unwrap_or_else(|_| chat_meta.chat_mode.clone());
     if matches!(canonical_chat_mode.as_str(), "task_planner" | "task_agent") {
         let task_id_opt = task_meta
             .as_ref()

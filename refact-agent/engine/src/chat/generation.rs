@@ -4929,6 +4929,25 @@ async fn run_llm_generation_with_progress(
     .await?;
     check_aborted_before_stream(&abort_flag)?;
 
+    // A removed or malformed saved policy must never run with an Agent catalog
+    // (including a frozen provider schema). Keep the saved chat open for recovery.
+    let saved_policy = crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&thread.mode);
+    if saved_policy != "agent" && !crate::buddy::companion::is_companion(&thread) {
+        use crate::yaml_configs::customization_registry::{get_mode_config, get_project_registry_for_root, resolve_mode_for_model};
+        let source = crate::coordination::scope::session_source_root(&*session_arc.lock().await);
+        let model = Some(model_rec.base.id.as_str());
+        let current = get_mode_config(gcx.clone(), saved_policy, model).await;
+        let saved = match source {
+            Some(root) => get_project_registry_for_root(gcx.clone(), Some(root), false).await.ok()
+                .and_then(|registry| resolve_mode_for_model(&registry, saved_policy, model)),
+            None => current.clone(),
+        };
+        if !matches!((saved, current), (Some(saved), Some(current))
+            if serde_json::to_value(&saved).ok() == serde_json::to_value(&current).ok())
+        {
+            return Err("This chat's saved policy is unavailable in the current project. Restore its configuration before sending.".to_owned().into());
+        }
+    }
     let execution_scope = thread
         .worktree
         .as_ref()
@@ -7866,12 +7885,14 @@ mod tests {
             String::from_utf8(request).unwrap()
         });
         let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.defaults.chat_default_model = "test/review-iteration".into();
         caps.chat_models.insert(
             "test/review-iteration".into(),
             Arc::new(crate::caps::ChatModelRecord {
                 base: crate::caps::BaseModelRecord {
                     id: "test/review-iteration".into(),
                     name: "review-iteration".into(),
+                    enabled: true,
                     endpoint: format!("http://{address}/v1/chat/completions"),
                     tokenizer: "fake".into(),
                     n_ctx: 128_000,
@@ -7927,6 +7948,54 @@ mod tests {
         .await
         .expect("bounded generation");
         provider.await.expect("first provider request")
+    }
+
+    #[tokio::test]
+    async fn fresh_chat_default_uses_resolved_agent_once_on_the_first_provider_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        write_fake_workflow(&root, "refact-workflow-agent");
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            temp.path().join("cache"), temp.path().join("config"),
+        ).await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root];
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let provider = workflow_test_provider(&app).await;
+
+        let response = super::super::handlers::handle_v1_create_chat(
+            axum::extract::State(app.clone()),
+            hyper::body::Bytes::from_static(br#"{"client_request_id":"ordinary-agent"}"#),
+        ).await;
+        let status = response.status();
+        let body: serde_json::Value = serde_json::from_slice(
+            &hyper::body::to_bytes(response.into_body()).await.unwrap(),
+        ).unwrap();
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let id = body["chat_id"].as_str().unwrap();
+        let session = app.chat.sessions.read().await[id].clone();
+        let resolved = crate::yaml_configs::customization_registry::get_mode_config(
+            gcx, "agent", Some("test/review-iteration"),
+        ).await.unwrap();
+        {
+            let mut live = session.lock().await;
+            assert_eq!(live.thread.model, "test/review-iteration");
+            assert_eq!(live.thread.mode, "agent");
+            assert_eq!(live.thread.primary_skill(), None);
+            assert_eq!(live.thread.auto_approve_editing_tools, resolved.thread_defaults.auto_approve_editing_tools.unwrap_or(false));
+            assert_eq!(live.thread.auto_approve_dangerous_commands, resolved.thread_defaults.auto_approve_dangerous_commands.unwrap_or(false));
+            live.thread.include_project_info = false;
+            live.thread.is_title_generated = true;
+            live.thread.auto_compact_enabled = Some(false);
+            live.add_message(make_user_msg("Start an ordinary chat"));
+            live.set_runtime_state(SessionState::Idle, None);
+        }
+        let request = run_workflow_first_iteration(&app, &session, provider).await;
+        let signature = resolved.prompt.lines().next().unwrap();
+        assert!(!signature.is_empty());
+        assert_eq!(request.matches(signature).count(), 1);
+        assert!(!request.contains("FAKE WORKFLOW"));
+        let live = session.lock().await;
+        assert_eq!(live.thread.primary_skill(), None);
     }
 
     #[tokio::test]
@@ -7999,7 +8068,7 @@ mod tests {
         let app = AppState::from_gcx(gcx.clone()).await;
         let axum::Json(created) = crate::http::routers::v1::tasks::handle_create_planner_chat(
             axum::extract::State(app.clone()), axum::extract::Path(task.id.clone()),
-            hyper::body::Bytes::from_static(br#"{"mode":"TASK_PLANNER"}"#),
+            hyper::body::Bytes::new(),
         ).await.unwrap();
         let chat_id = created["chat_id"].as_str().unwrap();
         assert_eq!(created["mode"], "task_planner");
@@ -8010,6 +8079,8 @@ mod tests {
         let provider = workflow_test_provider(&app).await;
         {
             let mut live = session.lock().await;
+            assert_eq!(live.thread.primary_skill(), Some("builtin:workflow:refact-workflow-task-planner"));
+            live.thread.include_project_info = false;
             live.add_message(make_user_msg("Plan this task"));
             live.thread.model = "test/review-iteration".into();
             live.thread.title = "Task Planner iteration".into();

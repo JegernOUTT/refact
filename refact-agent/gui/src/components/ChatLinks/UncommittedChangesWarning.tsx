@@ -12,7 +12,6 @@ import {
 } from "../../features/Chat";
 import { getErrorMessage } from "../../features/Errors/errorsSlice";
 import { getInformationMessage } from "../../features/Errors/informationSlice";
-import { useGetChatModesQuery } from "../../services/refact/chatModes";
 
 export const UncommittedChangesWarning = React.memo(
   function UncommittedChangesWarning() {
@@ -25,21 +24,14 @@ export const UncommittedChangesWarning = React.memo(
     const hasMessages = useAppSelector((state) =>
       selectHasMessagesById(state, selectCurrentThreadId(state)),
     );
-    const modesQuery = useGetChatModesQuery(undefined);
-
-    const modeHasEditing = React.useMemo(() => {
-      if (!modesQuery.data?.modes) return false;
-      const modeInfo = modesQuery.data.modes.find((m) => m.id === currentMode);
-      if (!modeInfo) return currentMode === "agent";
-      return modeInfo.ui.tags.includes("editing");
-    }, [modesQuery.data?.modes, currentMode]);
+    const isAgentBaseline = currentMode === "agent";
 
     const hasCallout = React.useMemo(() => {
       return !!error || !!information;
     }, [error, information]);
 
     if (
-      !modeHasEditing ||
+      !isAgentBaseline ||
       hasMessages ||
       hasCallout ||
       isStreaming ||

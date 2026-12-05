@@ -845,6 +845,7 @@ async fn get_or_create_session(
 pub(super) enum FreshChatError {
     NotReady,
     StorageUnavailable(String),
+    ReviewProjectRequired,
     Invalid(super::draft_settings::DraftError),
     Closing,
 }
@@ -863,8 +864,9 @@ pub(super) async fn create_fresh_ordinary_chat(
     app: &AppState,
     seed: Option<&super::versioned_settings::OrdinaryPatch>,
     title: Option<String>,
+    review: bool,
 ) -> Result<(String, refact_chat_api::versioned_settings::SettingsRevision), FreshChatError> {
-    create_ordinary_chat(app, seed, title, None).await
+    create_ordinary_chat(app, seed, title, None, review).await
 }
 
 pub(super) async fn create_worker_recovery_chat(
@@ -872,7 +874,7 @@ pub(super) async fn create_worker_recovery_chat(
     source_root: std::path::PathBuf,
     history: Vec<ChatMessage>,
 ) -> Result<(String, refact_chat_api::versioned_settings::SettingsRevision), FreshChatError> {
-    create_ordinary_chat(app, None, Some("Detached worker conversation".into()), Some((source_root, history))).await
+    create_ordinary_chat(app, None, Some("Detached worker conversation".into()), Some((source_root, history)), false).await
 }
 
 async fn create_ordinary_chat(
@@ -880,6 +882,7 @@ async fn create_ordinary_chat(
     seed: Option<&super::versioned_settings::OrdinaryPatch>,
     title: Option<String>,
     recovery_history: Option<(std::path::PathBuf, Vec<ChatMessage>)>,
+    review: bool,
 ) -> Result<
     (
         String,
@@ -969,6 +972,18 @@ async fn create_ordinary_chat(
     let mut candidate = ChatSession::new(String::new());
     super::draft_settings::seed_fresh_thread(&mut candidate.thread, &caps, &modes.registry, seed)
         .map_err(FreshChatError::Invalid)?;
+    if review && !modes.has_workspace {
+        return Err(FreshChatError::ReviewProjectRequired);
+    }
+    if review {
+        let config = crate::yaml_configs::customization_registry::resolve_mode_for_model(
+            &modes.registry, "review", Some(&candidate.thread.model),
+        ).expect("Review policy was resolved when seeding the thread");
+        if let Some(workflow) = crate::ext::skill_activation::StartupWorkflow::for_prompt("review", &config.prompt) {
+            let pin = workflow.pin().map_err(FreshChatError::StorageUnavailable)?;
+            candidate.thread.set_active_skills(vec![pin]);
+        }
+    }
     if let Some(title) = title {
         candidate.thread.title = title;
     }

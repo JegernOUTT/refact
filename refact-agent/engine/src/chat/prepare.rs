@@ -660,7 +660,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
                 &unanswered_calls,
                 &messages,
                 &prerun_thread,
-                "agent",
+                mode_id,
                 Some(&prerun_thread.model),
                 super::tools::ExecuteToolsOptions::default(),
             )

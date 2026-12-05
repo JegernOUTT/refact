@@ -197,8 +197,12 @@ async fn seed_model(app: &AppState) -> &'static str {
 }
 
 async fn create(app: &AppState, body: Value) -> (StatusCode, Value) {
+    create_at(app, "/v1/chats", body).await
+}
+
+async fn create_at(app: &AppState, uri: &str, body: Value) -> (StatusCode, Value) {
     use tower::ServiceExt;
-    let request = axum::http::Request::post("/v1/chats")
+    let request = axum::http::Request::post(uri)
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
@@ -209,6 +213,24 @@ async fn create(app: &AppState, body: Value) -> (StatusCode, Value) {
     let status = response.status();
     let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
     (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn skill_activation_new_review_is_pinned_before_create_returns() {
+    let (_workspace, app) = app_with_workspace().await;
+    seed_model(&app).await;
+    let endpoint = "/v1/review-chats";
+    let (status, _) = create_at(&app, endpoint, json!({
+        "client_request_id": "forged-review-policy", "seed": {"mode": "task_planner"}
+    })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = create_at(&app, endpoint, json!({"client_request_id": "new-review"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["chat_id"].as_str().unwrap();
+    let live = app.chat.sessions.read().await[id].clone();
+    let live = live.lock().await;
+    assert_eq!(live.thread.primary_skill(), Some("builtin:workflow:refact-workflow-review"));
+    assert!(live.thread.task_meta.is_none());
 }
 
 #[tokio::test]

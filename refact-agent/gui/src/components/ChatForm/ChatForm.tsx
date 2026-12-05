@@ -60,7 +60,6 @@ import { Callout } from "../Callout";
 import { ComboBox } from "../ComboBox";
 import { UnifiedAttachmentsTray } from "./UnifiedAttachmentsTray";
 import { ChatSettingsDropdown } from "./ChatSettingsDropdown";
-import { ModeSelect } from "./ModeSelect";
 import { WorktreeControl } from "../../features/Worktrees";
 import { addCheckboxValuesToInput } from "./utils";
 import { stripUnfilledPlaceholders } from "../ComboBox/argumentPlaceholders";
@@ -98,13 +97,10 @@ import {
   selectRecoveryById,
   selectRuntimeById,
   selectIsWaitingById,
-  selectThreadModeById,
   selectTurnProgressById,
   selectManualPreviewItemsById,
   removeManualPreviewItem,
   resetThreadImages,
-  setThreadMode,
-  DEFAULT_MODE,
   selectIsBuddyChat,
   selectIsCompanionChat,
   useThreadId,
@@ -309,9 +305,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   const hasMessages = useAppSelector((state) =>
     selectHasMessagesById(state, chatId),
   );
-  const threadMode = useAppSelector((state) =>
-    selectThreadModeById(state, chatId),
-  );
   const manualPreviewItems = useAppSelector((state) =>
     selectManualPreviewItemsById(state, chatId),
   );
@@ -334,19 +327,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   const { abort, regenerate } = useChatActions(chatId);
   useFirstSendAutoFlip();
 
-  const onSetMode = useCallback(
-    (
-      modeId: string,
-      threadDefaults?: Parameters<typeof setThreadMode>[0]["threadDefaults"],
-    ) => {
-      if (chatId) {
-        dispatch(setThreadMode({ chatId, mode: modeId, threadDefaults }));
-      }
-    },
-    [dispatch, chatId],
-  );
-
-  const isModeDisabled = useMemo(() => isStreaming, [isStreaming]);
   const attachedFiles = useAttachedFiles();
   const microphoneRef = React.useRef<MicrophoneButtonRef>(null);
 
@@ -1304,19 +1284,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     content: (
                       <ChatSettingsDropdown
                         disabled={isBuddyChat}
-                        onOpenChange={handleComposerMenuOpenChange}
-                      />
-                    ),
-                  },
-                  {
-                    id: "mode",
-                    row: "bottom",
-                    hidden: isBuddyChat,
-                    content: (
-                      <ModeSelect
-                        selectedMode={threadMode ?? DEFAULT_MODE}
-                        onModeChange={onSetMode}
-                        disabled={isBuddyChat || isModeDisabled}
                         onOpenChange={handleComposerMenuOpenChange}
                       />
                     ),

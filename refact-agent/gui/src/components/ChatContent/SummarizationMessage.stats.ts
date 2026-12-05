@@ -134,6 +134,9 @@ export function reconstructionTriggerLabel(trigger: string): string {
       return "automatic at cap";
     case "overflow":
       return "after provider limit";
+    case "mode_transition":
+    case "handoff":
+      return "continued in a new chat";
     case "manual":
       return "manual";
     default:

@@ -995,41 +995,39 @@ async fn continue_or_switch(
     };
     let same_workflow = switch.is_none();
     let (target_mode, target_mode_description) = match switch {
-        Some(target) => target,
+        Some(target) => {
+            if target.0 == canonical_transition_mode(&thread.mode) {
+                return Err(ScratchError::new(
+                    StatusCode::CONFLICT,
+                    "To continue this chat in a new chat, use Compression → Continue in a new chat.".into(),
+                ));
+            }
+            target
+        }
         None => {
             let mode = canonical_transition_mode(&thread.mode);
             use crate::yaml_configs::customization_registry::{get_project_registry_for_root, resolve_mode_for_model};
-            let description = get_project_registry_for_root(gcx.clone(), source_project, false)
+            let registry = get_project_registry_for_root(gcx.clone(), source_project, false)
                 .await
-                .ok()
-                .and_then(|registry| resolve_mode_for_model(&registry, &mode, Some(&thread.model)))
-                .map(|config| config.description)
-                .unwrap_or_default();
+                .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
+            let description = resolve_mode_for_model(&registry, &mode, Some(&thread.model))
+                .ok_or_else(|| ScratchError::new(StatusCode::CONFLICT,
+                    "The saved chat policy is unavailable. Restore it before continuing.".into()))?
+                .description;
             (mode, description)
         }
     };
-    let mut task_meta = if same_workflow {
+    let task_meta = if same_workflow {
         thread.task_meta.clone()
     } else {
         transitioned_task_meta(thread.task_meta.clone(), &target_mode)
     };
-    let planner_task = if same_workflow {
-        match (target_mode.as_str(), task_meta.as_ref().map(|meta| meta.role.as_str())) {
-            (_, Some("agents" | "subchats")) => {
-                // Execution authority is pinned to the original chat ID by the controller.
-                return Err(ScratchError::new(StatusCode::CONFLICT,
-                    "This chat is managed by a task or agent. Compress in place or continue from its controller.".into()));
-            }
-            ("task_planner", Some("planner")) => task_meta.as_ref().map(|meta| meta.task_id.clone()),
-            ("task_planner", _) | (_, Some("planner")) => {
-                return Err(ScratchError::new(StatusCode::CONFLICT,
-                    "Continuing a task planner requires its owning planner chat.".into()));
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
+    if same_workflow && (target_mode == "task_planner" || target_mode == "task_agent"
+        || task_meta.as_ref().is_some_and(|meta| matches!(meta.role.as_str(), "planner" | "agent" | "agents" | "subchats")))
+    {
+        return Err(ScratchError::new(StatusCode::CONFLICT,
+            "This managed chat can only compress in place. Transfer task ownership separately.".into()));
+    }
     if same_workflow && (thread.buddy_meta.is_some()
         || thread.link_type.as_deref().is_some_and(|link| matches!(link, "subagent" | "delegate")
             || crate::chat::trajectories::is_internal_trace_link_type(Some(link))))
@@ -1037,19 +1035,6 @@ async fn continue_or_switch(
         return Err(ScratchError::new(StatusCode::CONFLICT,
             "This managed chat can only compress in place.".into()));
     }
-    if let Some(task_id) = &planner_task {
-        // Continuation transfers custody; it must never claim an unowned board.
-        let board = crate::tasks::storage::load_board(gcx.clone(), task_id).await
-            .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
-        board.require_owner(&chat_id)
-            .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
-        crate::tasks::goal::preflight_planner_transition(
-            gcx.clone(), task_id, &chat_id, &chat_id, source_goal.as_ref(),
-        )
-        .await
-        .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
-    }
-
     if messages.is_empty() {
         return Err(ScratchError::new(
             StatusCode::BAD_REQUEST,
@@ -1089,17 +1074,7 @@ async fn continue_or_switch(
     let mut new_messages = rebuilt.messages;
     let _decisions = rebuilt.decisions;
 
-    let new_chat_id = if let Some(task_id) = planner_task {
-        let id = crate::tasks::storage::next_planner_chat_id(gcx.clone(), &task_id)
-            .await
-            .map_err(|error| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
-        if let Some(meta) = task_meta.as_mut() {
-            meta.planner_chat_id = Some(id.clone());
-        }
-        id
-    } else {
-        Uuid::new_v4().to_string()
-    };
+    let new_chat_id = Uuid::new_v4().to_string();
     let transferred_goal = transition_goal(
         &messages,
         source_goal.as_ref(),
@@ -1130,7 +1105,7 @@ async fn continue_or_switch(
         .or_else(|| Some(chat_id.clone()));
 
     let mut snapshot = TrajectorySnapshot {
-        generation_baseline: None,
+        generation_baseline: if same_workflow { thread.generation_baseline.clone() } else { None },
         persistence: None,
         recovery: None,
         recovery_policy: None,
@@ -1577,6 +1552,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn continuation_is_the_only_same_workflow_restart() {
+        let (_dir, app, source) = continuation_fixture().await;
+        let response = handle_mode_transition_apply(
+            State(app), Path("continue-source".into()),
+            r#"{"target_mode":"AGENT"}"#.into(),
+        ).await.unwrap_err();
+        assert_eq!(response.status_code, StatusCode::CONFLICT);
+        assert!(response.message.contains("Compression"));
+        assert_eq!(source.lock().await.messages.len(), 1);
+    }
+
+    #[tokio::test]
     async fn continuation_requires_daemon_auth_before_opening_source() {
         let dir = tempfile::tempdir().unwrap();
         let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
@@ -1625,26 +1612,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn continuation_transfers_planner_custody_and_rejects_the_former_owner() {
+    async fn continuation_refuses_planners_without_moving_custody() {
         let (_dir, app, task_id, source) = planner_restart_fixture().await;
-        let response = TRANSITION_RECONSTRUCTION.scope(
-            std::cell::RefCell::new(Some(reconstructed_planner_context())),
-            continue_test_request(app.clone(), "restart-source", ""),
-        ).await.unwrap();
-        let child_id = response["new_chat_id"].as_str().unwrap();
-        assert_eq!(response["mode"], "task_planner");
-        assert_eq!(response["root_chat_id"], "restart-source");
-        let board = crate::tasks::storage::load_board(app.gcx.clone(), &task_id).await.unwrap();
-        assert_eq!(board.owner_chat_id.as_deref(), Some(child_id));
-        let child = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), child_id).await.unwrap();
-        let meta = child.thread.task_meta.unwrap();
-        assert_eq!(meta.role, "planner");
-        assert_eq!(meta.task_id, task_id);
-        assert_eq!(meta.planner_chat_id.as_deref(), Some(child_id));
-        assert_eq!(child.thread.parent_id.as_deref(), Some("restart-source"));
+        let before = crate::tasks::storage::load_board(app.gcx.clone(), &task_id).await.unwrap();
+        let err = continue_test_request(app.clone(), "restart-source", "").await.unwrap_err();
+        assert_eq!(err.status_code, StatusCode::CONFLICT);
+        let after = crate::tasks::storage::load_board(app.gcx.clone(), &task_id).await.unwrap();
+        assert_eq!(after.owner_chat_id, before.owner_chat_id);
+        assert_eq!(after.owner_epoch, before.owner_epoch);
         assert!(!source.lock().await.closed);
-        tokio::task::yield_now().await;
-        assert_eq!(continue_test_request(app, "restart-source", "").await.unwrap_err().status_code, StatusCode::CONFLICT);
     }
 
     #[test]

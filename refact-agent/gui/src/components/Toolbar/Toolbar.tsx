@@ -4,7 +4,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useStore } from "react-redux";
 import type { AppStore } from "../../app/store";
 
-import { newOrdinaryChat } from "../../features/Chat/Thread/actions";
+import { createChatWithId, newOrdinaryChat } from "../../features/Chat/Thread/actions";
 import {
   clearThreadPauseReasons,
   closeThread,
@@ -14,6 +14,11 @@ import {
   switchToThread,
 } from "../../features/Chat/Thread";
 import { popBackTo, push } from "../../features/Pages/pagesSlice";
+import { v4 as uuidv4 } from "uuid";
+import { selectApiKey } from "../../features/Config/configSlice";
+import { setError } from "../../features/Errors/errorsSlice";
+import { sameSettingsConnection } from "../../features/Chat/Thread/versionedSettings";
+import { createFreshChat } from "../../services/refact/chatCommands";
 import { openTask } from "../../features/Tasks";
 import {
   selectTabs,
@@ -147,8 +152,8 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
     [dispatch, openSettings],
   );
 
-  const onCreateNewChat = useCallback(
-    (mode?: string) => {
+  const openNewChat = useCallback(
+    (reviewChatId?: string) => {
       // These values matter only when creating a chat. Read them at click time
       // instead of subscribing the toolbar to every streamed message.
       const state = store.getState();
@@ -186,11 +191,32 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
         dispatch(closeThread({ id: toolbarChatId }));
       }
 
-      dispatch(newOrdinaryChat(mode ? { mode } : undefined));
+      if (reviewChatId) {
+        dispatch(createChatWithId({ id: reviewChatId, mode: "review" }));
+      } else {
+        dispatch(newOrdinaryChat());
+      }
       handleNavigation("chat");
     },
     [activeChatId, dispatch, handleNavigation, store],
   );
+
+  const creatingReview = useRef(false);
+  const onCreateNewReview = useCallback(() => {
+    if (creatingReview.current) return;
+    creatingReview.current = true;
+    const state = store.getState();
+    void createFreshChat(state.config, selectApiKey(state) ?? undefined, uuidv4(), {}, "review")
+      .then(({ chat_id }) => {
+        if (sameSettingsConnection(state, store.getState())) openNewChat(chat_id);
+      })
+      .catch((error: unknown) => {
+        if (sameSettingsConnection(state, store.getState())) {
+          dispatch(setError(error instanceof Error ? error.message : "Could not create a review."));
+        }
+      })
+      .finally(() => { creatingReview.current = false; });
+  }, [dispatch, openNewChat, store]);
 
   const onCreateNewTask = useCallback(() => {
     void createTask({ name: "New Task" })
@@ -227,9 +253,9 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
 
       <div className={classNames(styles.toolbarSection, styles.actionSection)}>
         <NewSplitButton
-          onCreateNewChat={() => onCreateNewChat()}
+          onCreateNewChat={() => openNewChat()}
           onCreateNewTask={onCreateNewTask}
-          onCreateNewReview={() => onCreateNewChat("review")}
+          onCreateNewReview={onCreateNewReview}
         />
       </div>
 

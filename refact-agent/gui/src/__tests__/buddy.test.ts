@@ -161,15 +161,27 @@ function isActionWithType(action: unknown, type: string): boolean {
   return candidate.type === type;
 }
 
-function isCreateWithModeAction(action: unknown, mode: string): boolean {
-  if (typeof action !== "object" || action === null) return false;
-  const candidate = action as { payload?: unknown; type?: unknown };
-  if (candidate.type !== "chatThread/createWithId") return false;
-  if (typeof candidate.payload !== "object" || candidate.payload === null) {
-    return false;
-  }
-  const payload = candidate.payload as { mode?: unknown };
-  return payload.mode === mode;
+function mockSetupRequests() {
+  const requests = vi.fn();
+  server.use(
+    http.post("*/v1/setup-chats/:target", async ({ params, request }) => {
+      const body = (await request.json()) as { client_request_id: string };
+      requests(params.target, body);
+      return HttpResponse.json({
+        status: "created",
+        chat_id: "01234567-89ab-cdef-0123-456789abcdef",
+        settings_revision: "setup-test",
+        client_request_id: body.client_request_id,
+      });
+    }),
+  );
+  return requests;
+}
+
+function expectSetupRequest(requests: ReturnType<typeof mockSetupRequests>, target: string) {
+  expect(requests).toHaveBeenCalledWith(target, {
+    client_request_id: expect.any(String),
+  });
 }
 
 function makeThunkDispatch(authorityResponse?: unknown) {
@@ -180,7 +192,7 @@ function makeThunkDispatch(authorityResponse?: unknown) {
     if (typeof action === "function") {
       return (action as CapturedThunk)(
         innerDispatch,
-        () => ({ config: { lspPort: 0, apiKey: null } }),
+        () => ({ config: { host: "web", lspUrl: "http://127.0.0.1:8001", apiKey: null } }),
         undefined,
       );
     }
@@ -4051,17 +4063,15 @@ describe("executeBuddyNavigation dispatches for each BuddyPage variant", () => {
     expect(action.payload).toEqual({ name: "tasks list" });
   });
 
-  test("dispatches setup_mode through openChatInModeAndStart", () => {
-    const { dispatch, innerDispatch } = makeThunkDispatch();
+  test("adapts a legacy setup link to the scoped setup endpoint", async () => {
+    const requests = mockSetupRequests();
+    const { dispatch } = makeThunkDispatch();
     executeBuddyNavigation(
       { type: "setup_mode", mode: "setup_mcp" },
       dispatch as never,
     );
     expect(dispatch).toHaveBeenCalledTimes(1);
-    const actions = innerDispatch.mock.calls.map(([action]) => action);
-    expect(
-      actions.some((action) => isCreateWithModeAction(action, "setup_mcp")),
-    ).toBe(true);
+    await waitFor(() => expectSetupRequest(requests, "mcp"));
   });
 
   test("ignores invalid setup_mode navigation", () => {
@@ -4148,16 +4158,17 @@ describe("executeBuddyAction setup controls", () => {
     }
   });
 
-  test("legacy setup controls dispatch their setup modes", async () => {
+  test("legacy setup controls use scoped actions without mode settings", async () => {
+    const requests = mockSetupRequests();
     const cases: [string, string][] = [
-      ["open_setup_mcp", "setup_mcp"],
-      ["open_setup_skills", "setup_skills"],
-      ["open_setup_commands", "setup_commands"],
-      ["open_setup_agents_md", "setup_agents_md"],
-      ["open_setup_subagents", "setup_subagents"],
+      ["open_setup_mcp", "mcp"],
+      ["open_setup_skills", "skills"],
+      ["open_setup_commands", "commands"],
+      ["open_setup_agents_md", "instructions"],
+      ["open_setup_subagents", "subagents"],
     ];
 
-    for (const [action, expectedMode] of cases) {
+    for (const [action, target] of cases) {
       const { dispatch, innerDispatch } = makeThunkDispatch();
       const control: BuddyControl = {
         id: action,
@@ -4170,11 +4181,7 @@ describe("executeBuddyAction setup controls", () => {
       const actions = innerDispatch.mock.calls.map(
         ([dispatched]) => dispatched,
       );
-      expect(
-        actions.some((dispatched) =>
-          isCreateWithModeAction(dispatched, expectedMode),
-        ),
-      ).toBe(true);
+      await waitFor(() => expectSetupRequest(requests, target));
       expect(
         actions.some((dispatched) =>
           isActionWithType(dispatched, clearActiveSpeech.type),
@@ -4183,8 +4190,9 @@ describe("executeBuddyAction setup controls", () => {
     }
   });
 
-  test("open_setup_mode falls back to generic setup for invalid action_param", async () => {
-    const { dispatch, innerDispatch } = makeThunkDispatch();
+  test("an invalid legacy setup target opens generic project setup", async () => {
+    const requests = mockSetupRequests();
+    const { dispatch } = makeThunkDispatch();
     const control: BuddyControl = {
       id: "bad-setup",
       label: "Setup",
@@ -4193,10 +4201,7 @@ describe("executeBuddyAction setup controls", () => {
       style: "secondary",
     };
     await executeBuddyAction(control, dispatch as never);
-    const actions = innerDispatch.mock.calls.map(([action]) => action);
-    expect(
-      actions.some((action) => isCreateWithModeAction(action, "setup")),
-    ).toBe(true);
+    await waitFor(() => expectSetupRequest(requests, "project"));
   });
 
   test("worktree controls route consistently to the tasks list", async () => {
@@ -4375,12 +4380,12 @@ describe("executeBuddyAction setup controls", () => {
 });
 
 describe("routeDraftByKind preserves draft IDs", () => {
-  test("dispatches a draft-aware consumer for every DraftKind", () => {
+  test("dispatches supported drafts and redirects retired mode drafts without opening an editor", () => {
     const cases: [DraftKind, string, Record<string, unknown>][] = [
       ["skill", "extensions", { tab: "skills", draftId: "draft-x" }],
       ["command", "extensions", { tab: "commands", draftId: "draft-x" }],
       ["delegate", "customization", { kind: "subagents", draftId: "draft-x" }],
-      ["mode", "customization", { kind: "modes", draftId: "draft-x" }],
+      ["mode", "extensions", { tab: "skills" }],
       ["agents_md", "buddy", { draftId: "draft-x" }],
       ["defaults_model", "default models", { draftId: "draft-x" }],
       ["hook", "extensions", { tab: "hooks", draftId: "draft-x" }],

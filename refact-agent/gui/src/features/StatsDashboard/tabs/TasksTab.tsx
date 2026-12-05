@@ -3,7 +3,6 @@ import {
   Bot,
   CheckCircle2,
   Clock4,
-  GitBranch,
   Layers,
   ListChecks,
   RefreshCw,
@@ -122,7 +121,6 @@ export const TasksTab: React.FC<Props> = ({ dateRange }) => {
   if (isError) return <ErrorCallout>Failed to load stats</ErrorCallout>;
 
   const totals = data?.totals;
-  const modes = data?.by_mode ?? [];
   const roles = data?.by_task_role ?? [];
   const agents = data?.by_agent ?? [];
   const tasks = data?.by_task ?? [];
@@ -160,12 +158,6 @@ export const TasksTab: React.FC<Props> = ({ dateRange }) => {
           subtitle="distinct agents spawned"
         />
         <StatCard
-          icon={GitBranch}
-          title="Modes Used"
-          value={formatNumber(modes.length)}
-          subtitle="distinct chat modes"
-        />
-        <StatCard
           icon={CheckCircle2}
           tone="success"
           title="Success Rate"
@@ -182,7 +174,7 @@ export const TasksTab: React.FC<Props> = ({ dateRange }) => {
           tone={totalErrorCalls > 0 ? "danger" : "muted"}
           title="Failed Calls"
           value={formatNumber(totalErrorCalls)}
-          subtitle="across all modes"
+          subtitle="across all task activity"
         />
         <StatCard
           icon={RefreshCw}
@@ -191,73 +183,6 @@ export const TasksTab: React.FC<Props> = ({ dateRange }) => {
           subtitle={`${formatNumber(totals?.total_retries ?? 0)} total retries`}
         />
       </StatSection>
-
-      <section className={styles.section}>
-        <h3 className={styles.sectionTitle}>
-          <Layers size={16} /> By Mode
-        </h3>
-        {modes.length === 0 ? (
-          <p className={styles.emptyText}>No usage data by mode yet.</p>
-        ) : (
-          <Surface
-            animated="rise"
-            className={styles.tableWrapper}
-            variant="glass"
-          >
-            <table className={styles.table}>
-              <thead>
-                <tr>
-                  <th className={styles.th}>Mode</th>
-                  <th className={styles.th}>Calls</th>
-                  <th className={styles.th}>Success</th>
-                  <th className={styles.th}>Prompt</th>
-                  <th className={styles.th}>Completion</th>
-                  <th className={styles.th}>Tokens</th>
-                  <th className={styles.th}>Cache</th>
-                  <th className={styles.th}>Cost</th>
-                  <th className={styles.th}>Avg Duration</th>
-                  <th className={styles.th}>Chats</th>
-                </tr>
-              </thead>
-              <tbody className="rf-stagger">
-                {modes.map((m) => (
-                  <tr key={m.mode} className="rf-enter-rise">
-                    <td className={styles.td}>{m.mode}</td>
-                    <td className={styles.td}>{formatNumber(m.total_calls)}</td>
-                    <td className={styles.td}>
-                      {formatRatioPercent(
-                        m.successful_calls ?? 0,
-                        m.total_calls,
-                      )}
-                    </td>
-                    <td className={styles.td}>
-                      {formatTokenCount(m.total_prompt_tokens ?? 0)}
-                    </td>
-                    <td className={styles.td}>
-                      {formatTokenCount(m.total_completion_tokens ?? 0)}
-                    </td>
-                    <td className={styles.td}>
-                      {formatTokenCount(m.total_tokens)}
-                    </td>
-                    <td className={styles.td}>
-                      {formatTokenCount(m.total_cache_read_tokens ?? 0)}
-                    </td>
-                    <td className={styles.td}>
-                      {formatCostDisplay(m.total_cost_usd)}
-                    </td>
-                    <td className={styles.td}>
-                      {formatDuration(m.avg_duration_ms ?? 0)}
-                    </td>
-                    <td className={styles.td}>
-                      {formatNumber(m.conversations ?? 0)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </Surface>
-        )}
-      </section>
 
       {roles.length > 0 && (
         <section className={styles.section}>
@@ -323,7 +248,6 @@ export const TasksTab: React.FC<Props> = ({ dateRange }) => {
               <thead>
                 <tr>
                   <th className={styles.th}>Agent</th>
-                  <th className={styles.th}>Mode</th>
                   <th className={styles.th}>Calls</th>
                   <th className={styles.th}>Success</th>
                   <th className={styles.th}>Tokens</th>
@@ -340,7 +264,6 @@ export const TasksTab: React.FC<Props> = ({ dateRange }) => {
                         {shortId(a.agent_id, 12)}
                       </span>
                     </td>
-                    <td className={styles.td}>{a.primary_mode || "—"}</td>
                     <td className={styles.td}>{formatNumber(a.total_calls)}</td>
                     <td className={styles.td}>
                       {formatRatioPercent(a.successful_calls, a.total_calls)}

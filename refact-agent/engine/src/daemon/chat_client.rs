@@ -151,17 +151,30 @@ impl ProxyChatClient {
         Self::new(daemon_base_url(info), project_id, info.auth_token.clone())
     }
 
-    pub(crate) async fn open_chat(
+    pub(crate) async fn create_fresh_chat(
         &self,
-        chat_id: &str,
-    ) -> Result<serde_json::Value, ChatClientError> {
-        let response = self.send_command_json(
-            chat_id,
-            json!({"type": "open_chat", "client_request_id": uuid::Uuid::new_v4().to_string()}),
-        ).await?;
-        let revision = response.get("settings_revision").filter(|revision| !revision.is_null()).cloned()
-            .ok_or_else(|| ChatClientError::Json("open_chat response has no settings_revision".into()))?;
-        Ok(revision)
+        client_request_id: &str,
+        seed: serde_json::Value,
+    ) -> Result<String, ChatClientError> {
+        let url = format!("{}/p/{}/v1/chats", self.base_url, self.project_id);
+        let request = refact_chat_api::CreateChatRequest {
+            client_request_id: client_request_id.to_owned(),
+            seed: seed.as_object().filter(|fields| !fields.is_empty()).map(|_| seed.clone()),
+            title: None,
+        };
+        let response = send_with_timeout(self.with_auth(self.client.post(url).json(&request)),
+            "failed to create chat").await?;
+        if !response.status().is_success() {
+            return Err(status_error(response).await);
+        }
+        let receipt: refact_chat_api::CreateChatResponse =
+            tokio::time::timeout(CHAT_REQUEST_TIMEOUT, response.json()).await
+                .map_err(|_| ChatClientError::Http("create chat response timed out".into()))?
+                .map_err(|error| ChatClientError::Json(format!("invalid create chat response: {error}")))?;
+        if receipt.client_request_id != client_request_id || uuid::Uuid::parse_str(&receipt.chat_id).is_err() {
+            return Err(ChatClientError::Json("the worker did not confirm the new chat identity".into()));
+        }
+        Ok(receipt.chat_id)
     }
 
     pub async fn subscribe(&self, chat_id: &str) -> Result<ChatEventStream, ChatClientError> {
@@ -192,28 +205,6 @@ impl ProxyChatClient {
             }
         }
         .boxed())
-    }
-
-    pub(super) async fn set_params_versioned(
-        &self,
-        chat_id: &str,
-        client_request_id: String,
-        settings_revision: serde_json::Value,
-        patch: serde_json::Value,
-    ) -> Result<(), ChatClientError> {
-        self.send_command(
-            chat_id,
-            json!({
-                "client_request_id": client_request_id,
-                "type": "set_params_versioned",
-                "mutation": {
-                    "expected_revision": settings_revision,
-                    "mutation_id": uuid::Uuid::new_v4(),
-                    "patch": patch,
-                },
-            }),
-        )
-        .await
     }
 
     pub async fn send_user_message(
@@ -271,24 +262,6 @@ impl ProxyChatClient {
         body: serde_json::Value,
     ) -> Result<(), ChatClientError> {
         self.post_command(chat_id, body).await.map(drop)
-    }
-
-    async fn send_command_json(
-        &self,
-        chat_id: &str,
-        body: serde_json::Value,
-    ) -> Result<serde_json::Value, ChatClientError> {
-        let response = self.post_command(chat_id, body).await?;
-        match tokio::time::timeout(CHAT_REQUEST_TIMEOUT, response.json()).await {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => Err(ChatClientError::Json(format!(
-                "invalid chat command response: {error}"
-            ))),
-            Err(_) => Err(ChatClientError::Http(format!(
-                "chat command response timed out after {} seconds",
-                CHAT_REQUEST_TIMEOUT.as_secs()
-            ))),
-        }
     }
 
     async fn post_command(

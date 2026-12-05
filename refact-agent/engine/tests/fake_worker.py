@@ -64,6 +64,18 @@ class WorkerHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("content-length", "0") or "0")
             self.send_echo(self.rfile.read(length))
             return
+        if self.path == "/v1/chats":
+            import uuid
+
+            length = int(self.headers.get("content-length", "0") or "0")
+            request = json.loads(self.rfile.read(length))
+            self.send_json({
+                "status": "created",
+                "chat_id": str(uuid.uuid4()),
+                "settings_revision": "00000000000000000000000000000001.0000000000000000",
+                "client_request_id": request["client_request_id"],
+            })
+            return
         if self.path.startswith("/v1/chats/") and self.path.endswith("/commands"):
             self.handle_chat_command()
             return

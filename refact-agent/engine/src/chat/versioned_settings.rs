@@ -64,8 +64,8 @@ impl OrdinaryPatch {
                         unreachable!()
                     };
                     Value::String(
-                        crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&mode)
-                            .to_string(),
+                        crate::call_validation::canonical_mode_id(&mode)
+                            .map_err(|_| PatchError::InvalidValue)?,
                     )
                 }
                 "tool_use" => bounded_string(raw, MAX_TOOL_USE_BYTES)?,
