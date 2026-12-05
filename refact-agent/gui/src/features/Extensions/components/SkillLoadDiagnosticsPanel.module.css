@@ -1,0 +1,24 @@
+.panel {
+  min-width: 0;
+  padding: var(--rf-panel-pad);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-card);
+  background: var(--rf-surface-1);
+  overflow-wrap: anywhere;
+}
+
+.diagnostics {
+  display: grid;
+  gap: var(--rf-space-2);
+  margin: var(--rf-space-2) 0 0;
+  padding-inline-start: var(--rf-space-4);
+}
+
+.copy,
+.detail {
+  margin: 0;
+}
+
+.detail {
+  white-space: pre-wrap;
+}
