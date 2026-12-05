@@ -12,6 +12,10 @@ user-invocable: false
 4. Use typed task memory only for durable, evidence-backed decisions, pitfalls or investigation results, not a transcript or a copy of the plan. Use task documents for durable supporting material. Check in with the planner about blockers and keep the report focused on this card.
 5. Call `agent_finish` **exactly once** with a structured report, including on failure. Give an outcome, changed files, tests added/updated, exact verification commands and results, follow-ups, risks/caveats and assumptions. Set success only when the card's criteria are met. A final chat reply does not mark the card finished.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md) · [Plan template](references/plan-template.md)
+
 ## Capability guides
 
 - [refact-task-board](../../capabilities/refact-task-board/SKILL.md)

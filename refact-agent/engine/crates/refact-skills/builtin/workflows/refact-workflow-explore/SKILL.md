@@ -10,6 +10,10 @@ user-invocable: false
 - Use read-only source and history tools. If separate searches would help, inspect existing agents and delegate focused questions with an explicit available read-only tool set, such as `search_pattern` and `cat` for a call-site inventory. No default editing, shell, worktree, integration side effects or subdelegation.
 - Explain what you found with file and line references, what is inferred, and what remains open. Propose changes rather than making them. Only follow a narrow edit exception if supplied by the runtime and specifically authorized; this skill does not create such an exception. App mutations, when requested and exposed, follow the separate App approval workflow; MCP discovery alone does not make tools read-only.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-code-navigation](../../capabilities/refact-code-navigation/SKILL.md)

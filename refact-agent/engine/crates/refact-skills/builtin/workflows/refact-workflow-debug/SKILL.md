@@ -11,6 +11,10 @@ user-invocable: false
 3. For a complex diagnosis, use narrowly scoped read-only workers with explicit tool lists. Ask them to challenge hypotheses against the same authorized source and evidence. Adjudicate with evidence, not votes; distinguish source reasoning from executed observations. Keep unresolved hypotheses and checks you couldn't run visible.
 4. Report the symptom, reproduction status, most specific cause you can support (file/line and path through the code), evidence for and against it, and the smallest proposed fix with a verification plan. If the cause is not confirmed, say exactly what would discriminate the remaining alternatives. Hand off to an implementation mode for edits.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-code-navigation](../../capabilities/refact-code-navigation/SKILL.md)

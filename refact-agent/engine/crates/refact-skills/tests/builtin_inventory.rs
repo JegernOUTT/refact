@@ -3,7 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use refact_skills::builtin::{
-    index, load_body, startup_skill_id, BuiltinSkillKind, BuiltinSkillProvenance,
+    index, load_body, load_reference, startup_skill_id, workflow_instructions, BuiltinSkillKind,
+    BuiltinSkillProvenance,
 };
 use refact_skills::{validate_skill_id, validate_skill_invocation_id};
 use serde::Deserialize;
@@ -103,6 +104,44 @@ struct WorkflowMapping {
     mode_id: String,
     skill_path: String,
     startup_candidate: bool,
+}
+
+#[derive(Deserialize)]
+struct ShippedMode {
+    id: String,
+    prompt: String,
+    plan_template: Option<String>,
+}
+
+#[test]
+fn workflow_references_match_shipped_mode_slots() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let defaults = root.join("../refact-yaml-configs/src/defaults/modes");
+    let mut modes = BTreeSet::new();
+    for entry in fs::read_dir(defaults).unwrap() {
+        let path = entry.unwrap().path();
+        if !matches!(path.extension().and_then(|ext| ext.to_str()), Some("yaml" | "yml")) {
+            continue;
+        }
+        let mode: ShippedMode = serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(path.file_stem().unwrap(), mode.id.as_str());
+        assert_eq!(mode.prompt, "@refact-workflow-prompt\n", "{}", mode.id);
+        let templates = mode.plan_template.as_deref();
+        assert!(templates.is_none_or(|value| value == "@refact-workflow-plan-template\n"));
+        let refs = workflow_instructions(&mode.id).unwrap();
+        let id = format!("builtin:workflow:refact-workflow-{}", mode.id.replace('_', "-"));
+        assert_eq!(Some(refs.prompt), load_reference(&id, "references/prompt.md"));
+        assert!(!refs.prompt.trim().is_empty());
+        assert_eq!(templates.is_some(), refs.plan_template.is_some());
+        assert_eq!(refs.plan_template, load_reference(&id, "references/plan-template.md"));
+        assert!(load_reference(&id, "references/../references/prompt.md").is_none());
+        assert!(modes.insert(mode.id));
+    }
+    let expected = index().iter().filter_map(|entry| match entry.kind {
+        BuiltinSkillKind::Workflow { mode_id, .. } => Some(mode_id.to_owned()),
+        _ => None,
+    }).collect();
+    assert_eq!(modes, expected);
 }
 
 #[derive(Deserialize)]

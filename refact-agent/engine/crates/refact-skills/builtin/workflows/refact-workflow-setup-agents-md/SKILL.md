@@ -11,6 +11,10 @@ user-invocable: false
 3. Verify build/run/test/lint commands in their intended directory and include exact required CI checks. Capture stack, key entry points, conventions, sharp edges and environment prerequisites without secret values. Include only advice that applies to work under that file.
 4. Apply only the approved content and never silently overwrite an existing file. Reread the files, check scope, verify commands and related artifact paths, and report which commands could not be run.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-workspace-files](../../capabilities/refact-workspace-files/SKILL.md)

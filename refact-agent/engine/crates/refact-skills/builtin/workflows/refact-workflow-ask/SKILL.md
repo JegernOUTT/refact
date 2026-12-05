@@ -10,6 +10,10 @@ user-invocable: false
 - For multi-source research, check active agents first. Delegate only focused read-only questions with an explicit `tools` list drawn from the available `web_search` and `web` tools. Do not inherit the parent's broader surface or assume task wording constrains the child. Inspect and steer owned children; use their results, not their mere completion, as evidence.
 - Use `ask_questions` for questions and confirmations; ordinary answers stay in chat. Configured MCP tools are not inherently read-only: check their effects and do not take side effects without authorization.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-web-search](../../capabilities/refact-web-search/SKILL.md)

@@ -10,6 +10,10 @@ user-invocable: false
 2. When the search spans several topics, delegate only focused read-only history lookups. Check existing agents and explicitly restrict the child's available tools to `search_trajectories`, `get_trajectory_context` and `knowledge` as needed.
 3. Summarize by topic: cite past conversations by trajectory ID, describe what was discussed versus implemented, then list relevant saved knowledge and explain how it applies now. Do not turn stale plans into current facts. Say what you could not find rather than inferring a decision from silence.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-knowledge-history](../../capabilities/refact-knowledge-history/SKILL.md)

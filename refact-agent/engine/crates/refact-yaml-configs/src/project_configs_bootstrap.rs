@@ -449,6 +449,38 @@ async fn remove_retired_default(
     }
 }
 
+/// Expand slots in the embedded YAML only. The materialized file keeps the
+/// ordinary mode schema; user and project YAML never resolve these markers.
+pub fn embedded_default(kind: &str, filename: &str) -> Option<String> {
+    let file = DefaultConfigs::get(&format!("{kind}/{filename}"))?;
+    let yaml = std::str::from_utf8(file.data.as_ref()).ok()?;
+    let mut content = yaml.to_owned();
+    if kind == "modes" {
+        let mode = filename.strip_suffix(".yaml").or_else(|| filename.strip_suffix(".yml"))?;
+        let workflow = refact_skills::builtin::workflow_instructions(mode)
+            .unwrap_or_else(|| panic!("shipped mode {mode} needs a workflow pack"));
+        expand_workflow_slot(&mut content, "prompt", "prompt", workflow.prompt);
+        if let Some(template) = workflow.plan_template {
+            expand_workflow_slot(&mut content, "plan_template", "plan-template", template);
+        }
+    }
+    Some(content)
+}
+
+fn expand_workflow_slot(yaml: &mut String, field: &str, asset: &str, body: &str) {
+    let slot = format!("\n{field}: |\n  @refact-workflow-{asset}\n");
+    assert!(yaml.contains(&slot), "missing shipped mode slot: {field}");
+    let mut block = format!("\n{field}: |\n");
+    for line in body.lines() {
+        if !line.is_empty() {
+            block.push_str("  ");
+            block.push_str(line);
+        }
+        block.push('\n');
+    }
+    *yaml = yaml.replacen(&slot, &block, 1);
+}
+
 fn get_defaults_for_kind(kind: &str) -> Vec<(String, String)> {
     let prefix = format!("{}/", kind);
     DefaultConfigs::iter()
@@ -463,9 +495,8 @@ fn get_defaults_for_kind(kind: &str) -> Vec<(String, String)> {
             if filename.contains('/') {
                 return None;
             }
-            let content = DefaultConfigs::get(&path)?;
-            let content_str = std::str::from_utf8(content.data.as_ref()).ok()?;
-            Some((filename, content_str.to_string()))
+            let content = embedded_default(kind, &filename)?;
+            Some((filename, content))
         })
         .collect()
 }
@@ -475,10 +506,7 @@ pub fn embedded_defaults(kind: &str) -> Vec<(String, String)> {
 }
 
 pub fn get_default_checksum(kind: &str, filename: &str) -> Option<String> {
-    let path = format!("{}/{}", kind, filename);
-    let file = DefaultConfigs::get(&path)?;
-    let content = std::str::from_utf8(file.data.as_ref()).ok()?;
-    Some(compute_checksum(content))
+    embedded_default(kind, filename).map(|content| compute_checksum(&content))
 }
 
 #[cfg(test)]

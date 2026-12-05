@@ -182,8 +182,31 @@ pub(crate) struct StartupWorkflow(&'static str);
 impl StartupWorkflow {
     /// Called by Refact's mode dispatch after it has selected a mode. Selection
     /// here affects instructions only; it cannot change that mode or its policy.
-    pub(crate) fn for_mode(mode_id: &str) -> Option<Self> {
-        builtin::startup_skill_id(mode_id).map(Self)
+    fn for_mode(mode: &str) -> Option<Self> {
+        let mode_id = crate::call_validation::canonical_mode_id(mode).ok()?;
+        builtin::startup_skill_id(&mode_id).map(Self)
+    }
+
+    /// Attach only when the effective prompt is the shared shipped prompt. A
+    /// local replacement or model-specific prompt override stays on its own path.
+    pub(crate) fn for_prompt(mode: &str, prompt: &str) -> Option<Self> {
+        let workflow = Self::for_mode(mode)?;
+        (builtin::load_reference(workflow.id(), "references/prompt.md")? == prompt)
+            .then_some(workflow)
+    }
+
+    const PREAMBLE_KEY: &str = "refact_builtin_workflow";
+
+    pub(crate) fn mark_preamble(self, system: &mut ChatMessage) {
+        system.extra.insert(Self::PREAMBLE_KEY.into(), serde_json::json!(self.id()));
+    }
+
+    /// The effective system message already carries the single rendered copy.
+    /// An older unmarked history stays unmarked on resume, as do custom prompts.
+    pub(crate) fn from_preamble(mode: &str, active: &[ChatMessage]) -> Option<Self> {
+        let workflow = Self::for_mode(mode)?;
+        let system = active.first().filter(|message| message.role == "system")?;
+        (system.extra.get(Self::PREAMBLE_KEY)?.as_str()? == workflow.id()).then_some(workflow)
     }
 
     fn id(self) -> &'static str {
@@ -272,7 +295,13 @@ async fn activate_pack(
     } else {
         SkillCompanions::Directory(&skill.skill_dir)
     };
-    let body = expand_skill_includes(&skill.body, companions).await;
+    let body = if origin == Origin::BuiltinStartup {
+        builtin::load_reference(id, "references/prompt.md")
+            .ok_or_else(|| format!("Shipped workflow '{id}' has no prompt"))?
+            .to_owned()
+    } else {
+        expand_skill_includes(&skill.body, companions).await
+    };
     let mut digest = Sha256::new();
     // Keep identical content from a different winner/checkout from inheriting an activation.
     // Embedded packs have no host path; their stable ID is their source identity.
@@ -648,12 +677,12 @@ fn scoped_paths(
 
 /// Refuse a request if mode dispatch or pin state changed during preparation.
 /// The pins are projections, never the source of authority for the startup route.
-pub(crate) fn startup_matches(mode: &str, active: &[Activation]) -> bool {
+pub(crate) fn startup_matches(startup: Option<StartupWorkflow>, active: &[Activation]) -> bool {
     active
         .iter()
         .filter(|skill| skill.pin.origin == Origin::BuiltinStartup)
         .map(|skill| skill.pin.id.as_str())
-        .eq(StartupWorkflow::for_mode(mode).map(StartupWorkflow::id))
+        .eq(startup.map(StartupWorkflow::id))
 }
 
 const SKILL_UPDATE_MARKER: &str = "skill_activation_update";
@@ -669,6 +698,11 @@ pub(crate) fn next_skill_update(
     active: &[Activation],
     index: Option<&str>,
 ) -> Option<ChatMessage> {
+    // Startup is rendered in the system preamble (with mode variables expanded),
+    // never in the generic skill snapshot. Only supplemental skill bodies go here.
+    let has_startup = active.iter().any(|skill| skill.pin.origin == Origin::BuiltinStartup);
+    let active = active.iter().filter(|skill| skill.pin.origin != Origin::BuiltinStartup);
+    let has_supplements = active.clone().next().is_some();
     let index = index.filter(|text| !text.is_empty());
     let previous = messages.iter().rev().find(|m| is_skill_update(m));
     let legacy = previous.is_none()
@@ -680,18 +714,20 @@ pub(crate) fn next_skill_update(
                         .content_text_only()
                         .starts_with("💿 SKILL_ACTIVATED "))
         });
-    if active.is_empty() && index.is_none() && previous.is_none() && !legacy {
+    if !has_supplements && index.is_none() && previous.is_none() && !legacy {
         return None;
     }
-    let mut text = String::from("Skill update: this is the complete current set of active skills. It supersedes earlier skill instructions and skill listings in the conversation. It does not grant tool permissions.\n");
-    if active
-        .first()
-        .is_some_and(|skill| skill.pin.origin == Origin::BuiltinStartup)
-    {
-        text.push_str("The Refact workflow guides this mode; optional skills supplement it rather than replacing its role.\n");
-    }
-    if active.is_empty() {
-        text.push_str("\nNo skills are active.\n");
+    let mut text = String::from(if has_startup {
+        "Skill update: this is the complete current set of supplemental skills. It supersedes earlier skill updates, not the system instructions. It does not grant tool permissions.\nThe Refact workflow guides this mode; optional skills supplement it rather than replacing its role.\n"
+    } else {
+        "Skill update: this is the complete current set of active skills. It supersedes earlier skill instructions and skill listings in the conversation. It does not grant tool permissions.\n"
+    });
+    if !has_supplements {
+        text.push_str(if has_startup {
+            "\nNo supplemental skills are active.\n"
+        } else {
+            "\nNo skills are active.\n"
+        });
     }
     for skill in active {
         text.push_str(&format!("\n## Active skill: {}\n", skill.pin.id));
@@ -702,9 +738,6 @@ pub(crate) fn next_skill_update(
         }
         text.push('\n');
         text.push_str(&skill.instructions);
-        if skill.pin.origin == Origin::BuiltinStartup {
-            text.push_str("\nCapability-guide links are optional: when relevant and authorized, use activate_skill with `builtin:capability:<guide-name>`. These are not workspace paths.\n");
-        }
         text.push('\n');
     }
     if let Some(index) = index {
@@ -929,6 +962,27 @@ mod tests {
         assert!(ids(&restored.lock().await.thread).is_empty());
     }
 
+    #[test]
+    fn skill_activation_preamble_preserves_legacy_and_custom_histories() {
+        let prompt = builtin::workflow_instructions("review").unwrap().prompt;
+        let workflow = StartupWorkflow::for_prompt("REVIEW", prompt).unwrap();
+        assert!(StartupWorkflow::for_prompt("review", "custom review prompt").is_none());
+        assert!(StartupWorkflow::for_prompt("plan", prompt).is_none());
+        let mut history = vec![
+            ChatMessage::new("system".into(), prompt.into()),
+            ChatMessage::new("user".into(), "Review this".into()),
+            ChatMessage::new("assistant".into(), "Old reply".into()),
+        ];
+        assert_eq!(StartupWorkflow::from_preamble("review", &history), None);
+        workflow.mark_preamble(&mut history[0]);
+        let saved = serde_json::to_vec(&history).unwrap();
+        let resumed: Vec<ChatMessage> = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(StartupWorkflow::from_preamble("review", &resumed), Some(workflow));
+        // A fork can copy a preamble, but the old route cannot follow a mode change.
+        assert_eq!(StartupWorkflow::from_preamble("task_planner", &resumed), None);
+        assert_eq!(StartupWorkflow::from_preamble("plan", &resumed), None);
+    }
+
     #[tokio::test]
     async fn skill_activation_builtin_startup_and_capabilities_are_lazy_ordered_and_policy_neutral()
     {
@@ -954,8 +1008,8 @@ mod tests {
         let chat = insert_chat(&app, "builtin-skills", root).await;
         let mut workflow_wire_pin = None;
         for (mode, expected, heading) in [
-            ("review", REVIEW, "# Review workflow"),
-            ("task_planner", PLANNER, "# Task Planner workflow"),
+            ("review", REVIEW, "# How a review runs"),
+            ("task_planner", PLANNER, "## 1) Start: Read Board and Plan Artifacts"),
         ] {
             chat.lock().await.thread.mode = mode.into();
             let route = StartupWorkflow::for_mode(mode);
@@ -964,7 +1018,8 @@ mod tests {
             let live = chat.lock().await;
             assert_eq!(ids(&live.thread), [expected]);
             assert_eq!(live.thread.mode, mode);
-            assert!(startup_matches(mode, &live.active_skill_instances));
+            assert!(startup_matches(route, &live.active_skill_instances));
+            assert!(next_skill_update(&[], &live.active_skill_instances, None).is_none());
             assert!(live.skill_model_index.is_empty());
             let skill = &live.active_skill_instances[0];
             assert_eq!(skill.pin.origin, Origin::BuiltinStartup);
@@ -1086,7 +1141,8 @@ mod tests {
                 text.matches(&format!("## Active skill: {PYTHON}")).count(),
                 1
             );
-            assert!(text.find(PLANNER).unwrap() < text.find(PYTHON).unwrap());
+            assert!(!text.contains(PLANNER));
+            assert!(text.contains("optional skills supplement"));
             assert!(text.contains("### Reading Code Mode results"));
             assert!(!text.contains("## Active skill: builtin:capability:refact-task-board"));
             assert!(text.len() < 12 * 1024);
