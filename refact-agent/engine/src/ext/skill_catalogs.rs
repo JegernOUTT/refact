@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use refact_skills::catalog::{CatalogDiagnostic, CatalogProvider, MAX_CATALOG_BODY_BYTES};
 use refact_skills::catalog_service::{
-    CatalogClient, CatalogConfig, CatalogHttpResponse, CatalogInputError, CatalogRequest,
-    CatalogResults, CatalogTransport,
+    CatalogClient, CatalogConfig, CatalogHit, CatalogHttpResponse, CatalogInputError,
+    CatalogRequest, CatalogResults, CatalogTransport,
 };
 
 #[derive(Debug)]
@@ -23,15 +23,36 @@ pub async fn discover_skill_catalogs(
     query: Option<&str>,
     provider: Option<&str>,
 ) -> Result<CatalogResults, SkillCatalogError> {
-    static CLIENT: OnceLock<CatalogClient<HttpTransport>> = OnceLock::new();
     let config = CatalogConfig::load(config_dir)
         .await
         .map_err(|_| SkillCatalogError::Configuration)?;
-    CLIENT
-        .get_or_init(|| CatalogClient::new(HttpTransport::new()))
+    client()
         .discover(&config, query, provider, credential)
         .await
         .map_err(SkillCatalogError::Input)
+}
+
+fn client() -> &'static CatalogClient<HttpTransport> {
+    static CLIENT: OnceLock<CatalogClient<HttpTransport>> = OnceLock::new();
+    CLIENT.get_or_init(|| CatalogClient::new(HttpTransport::new()))
+}
+
+pub async fn offline_skill_catalogs(
+    config_dir: &Path,
+    query: &str,
+) -> Result<CatalogResults, SkillCatalogError> {
+    let config = CatalogConfig::load(config_dir)
+        .await
+        .map_err(|_| SkillCatalogError::Configuration)?;
+    client()
+        .discover_offline(&config, query)
+        .await
+        .map_err(SkillCatalogError::Input)
+}
+
+pub async fn exact_skill_catalog_candidate(config_dir: &Path, id: &str) -> Option<CatalogHit> {
+    let config = CatalogConfig::load(config_dir).await.ok()?;
+    client().exact_candidate(&config, id)
 }
 
 fn credential(provider: CatalogProvider) -> Option<String> {

@@ -1,5 +1,6 @@
 //! Execution substrate for the dedicated Code Mode bridge. Not a registered native Tool.
 mod bridge;
+mod discovery;
 mod error;
 mod grants;
 mod inventory;
@@ -7,7 +8,7 @@ mod runner;
 #[cfg(all(test, unix))]
 mod tests;
 
-pub(crate) use bridge::{is_skill_only_name, Authority, RunSkillTools};
+pub(crate) use bridge::{is_skill_helper, is_skill_only_name, Authority, RunSkillTools};
 pub(crate) use grants::SkillToolGrants;
 use inventory::AuthorizedSkillTools;
 

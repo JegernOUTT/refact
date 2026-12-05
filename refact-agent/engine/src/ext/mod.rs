@@ -2,6 +2,7 @@ pub mod competitor_import;
 pub mod config_dirs;
 pub mod extensions_marketplace;
 pub mod skill_catalogs;
+pub(crate) mod skill_sources;
 pub mod hooks;
 #[cfg(test)]
 mod hooks_cache_key_tests;
