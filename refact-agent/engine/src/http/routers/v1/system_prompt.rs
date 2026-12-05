@@ -63,9 +63,15 @@ mod tests {
             (" TASK_PLANNER ", "task_planner", true),
             ("PLAN", "plan", false),
         ] {
+            let chat_id = format!("workflow-preview-{canonical}");
+            let session = get_or_create_session_with_trajectory(
+                app.clone(), &app.chat.sessions, &chat_id,
+            ).await.unwrap();
+            session.lock().await.thread.mode = canonical.into();
             let post = PrependSystemPromptPost {
                 messages: vec![ChatMessage::new("user".into(), "hello".into())],
                 chat_meta: ChatMeta {
+                    chat_id,
                     chat_mode: requested.into(),
                     include_project_info: false,
                     ..Default::default()
