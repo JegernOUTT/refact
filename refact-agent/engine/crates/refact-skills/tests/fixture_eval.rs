@@ -22,6 +22,7 @@ fn skills() -> [SkillIndex; 3] {
         name: "review".into(),
         description: description.into(),
         user_invocable: true,
+        disable_model_invocation: false,
         source: CommandSource::GlobalRefact,
     })
 }
