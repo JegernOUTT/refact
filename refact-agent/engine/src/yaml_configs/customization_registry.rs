@@ -884,7 +884,20 @@ pub fn map_legacy_mode_to_id(mode: &str) -> &str {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::yaml_configs::mode_scope::{committed_registry, ModeScope};
     use std::collections::HashMap;
+
+    /// Publish fixture policy before exercising paths that never wait for a cold registry.
+    pub(crate) async fn commit_project_registry(gcx: &Arc<GlobalContext>, root: &Path) {
+        get_project_registry_for_root(gcx.clone(), Some(root.to_path_buf()), false)
+            .await
+            .expect("load fixture project registry");
+        let scope = ModeScope::Project(root.to_path_buf());
+        assert!(
+            committed_registry(gcx, &scope).await.is_some(),
+            "fixture registry was not committed for {scope:?}"
+        );
+    }
 
     type PublicationHook = Box<dyn FnOnce(&GlobalContext, &Path)>;
     thread_local! {
