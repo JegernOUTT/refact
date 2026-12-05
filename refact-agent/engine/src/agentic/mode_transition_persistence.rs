@@ -48,6 +48,7 @@ pub(crate) fn transition_report(
 
 pub(crate) fn transition_fingerprint(session: &crate::chat::types::ChatSession) -> Value {
     json!({"thread": session.thread, "goal": session.goal, "ledger": session.goal_ledger,
+        "project": session.work_project_root, "paused": session.runtime.paused,
         "deliveries": session.pending_deliveries_for_snapshot(), "live": crate::chat::context_rebuild::live_state_fingerprint(session)})
 }
 
@@ -154,6 +155,7 @@ pub(crate) struct TransitionPin {
     marker: Option<Value>,
     abort: Arc<std::sync::atomic::AtomicBool>,
     aborted: bool,
+    continuation: bool,
 }
 
 impl TransitionPin {
@@ -164,7 +166,13 @@ impl TransitionPin {
             marker: source.pending_mode_handoff.clone(),
             abort: source.abort_flag.clone(),
             aborted: source.abort_flag.load(std::sync::atomic::Ordering::Acquire),
+            continuation: false,
         }
+    }
+
+    pub(crate) fn for_continuation(mut self) -> Self {
+        self.continuation = true;
+        self
     }
 
     fn check(&self, source: &crate::chat::types::ChatSession) -> Result<(), TransitionCommitError> {
@@ -192,20 +200,30 @@ pub(crate) async fn persist_transition(
     use crate::chat::trajectories::{
         activate_transition, publish_transition_source, save_trajectory_snapshot, stage_transition,
     };
-    let (source_id, source_mode, source_goal) = {
+    let (source_id, source_mode, source_goal, project) = {
         let source = source.lock().await;
         pin.check(&source)?;
         (
             source.chat_id.clone(),
             source.thread.mode.clone(),
             source.goal.clone(),
+            crate::coordination::scope::session_source_root(&source),
         )
     };
     let planner = snapshot
         .task_meta
         .as_ref()
         .filter(|meta| snapshot.mode == "task_planner" && meta.role == "planner");
+    let destination_dir = if pin.continuation && snapshot.task_meta.is_none() {
+        crate::chat::trajectories::continuation_destination_dir(gcx.clone(), project.as_deref(), &source_id).await?
+    } else {
+        None
+    };
     if planner.is_none() && !transfer.transferred() {
+        if let Some(dir) = destination_dir.as_deref() {
+            return crate::chat::trajectories::save_continuation_snapshot(gcx, snapshot.clone(), dir)
+                .await.map_err(Into::into);
+        }
         return save_trajectory_snapshot(gcx, snapshot.clone())
             .await
             .map_err(Into::into);
@@ -245,7 +263,7 @@ pub(crate) async fn persist_transition(
         source_mode.clone(),
         snapshot.mode.clone(),
     )?;
-    let destination_pin = stage_transition(gcx.clone(), staged).await?;
+    let destination_pin = stage_transition(gcx.clone(), staged, destination_dir.as_deref()).await?;
     #[cfg(test)]
     if let Some(race) = AFTER_PLANNER_STAGED
         .try_with(|race| race.borrow_mut().take())
@@ -267,6 +285,7 @@ pub(crate) async fn persist_transition(
             &meta.task_id,
             &source_id,
             &snapshot.chat_id,
+            pin.continuation,
             move || abort.load(std::sync::atomic::Ordering::Acquire) == aborted,
         )
         .await
@@ -343,7 +362,7 @@ pub(crate) async fn persist_transition(
             })?;
     }
     destination.version += 1;
-    activate_transition(gcx, destination, &destination_pin)
+    activate_transition(gcx, destination, &destination_pin, destination_dir.as_deref())
         .await
         .map_err(|error| {
             TransitionCommitError::Failed(format!(

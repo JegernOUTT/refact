@@ -5,6 +5,7 @@ use axum::extract::State;
 use hyper::Body;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use serde_json::Value;
 
 use crate::app_state::AppState;
 use crate::global_context::GlobalContext;
@@ -12,7 +13,7 @@ use crate::chat::trajectory_ops::{CompressOptions, TransformStats, compress_in_p
 #[cfg(test)]
 use crate::call_validation::ChatMessage;
 use crate::agentic::mode_transition::{
-    GoalTransferResult, ReconstructionOutcome, ReconstructionRequest, reconstruct_context,
+    GoalTransferResult, ReconstructionOutcome, ReconstructionRequest,
     insert_goal_messages_before_plan,
 };
 #[cfg(test)]
@@ -27,6 +28,7 @@ struct TransitionReservation {
     abort_token: tokio_util::sync::CancellationToken,
     session: Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
     marker: serde_json::Value,
+    continuation: bool,
     fingerprint: serde_json::Value,
     abort: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -62,6 +64,7 @@ impl TransitionReservation {
         Ok(Self {
             session,
             marker,
+            continuation: false,
             fingerprint,
             abort,
             abort_token: tokio_util::sync::CancellationToken::new(),
@@ -476,6 +479,10 @@ pub struct ModeTransitionApplyRequest {
     pub target_mode_description: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContinueChatRequest {}
+
 #[derive(Serialize)]
 pub struct ModeTransitionApplyResponse {
     pub new_chat_id: String,
@@ -772,7 +779,10 @@ async fn commit_transition_snapshot(
         ));
     }
     let source_id = session.chat_id.clone();
-    let pin = TransitionPin::capture(&session);
+    let mut pin = TransitionPin::capture(&session);
+    if reservation.is_some_and(|reservation| reservation.continuation) {
+        pin = pin.for_continuation();
+    }
     drop(session);
     persist_transition(gcx.clone(), session_arc, pin, &snapshot, transferred_goal).await?;
     let app = AppState::from_gcx(gcx).await;
@@ -800,24 +810,25 @@ fn transition_commit_failure(error: TransitionCommitError) -> ScratchError {
 
 #[cfg(test)]
 tokio::task_local! {
-    static PLANNER_RECONSTRUCTION: std::cell::RefCell<
+    static TRANSITION_RECONSTRUCTION: std::cell::RefCell<
         Option<futures::future::BoxFuture<'static, Result<ReconstructionOutcome, String>>>,
     >;
 }
 
-async fn reconstruct_planner_context(
+async fn reconstruct_transition_context(
     gcx: Arc<GlobalContext>,
     request: ReconstructionRequest<'_>,
+    carried_skills: &[crate::call_validation::ChatMessage],
 ) -> Result<ReconstructionOutcome, String> {
     #[cfg(test)]
-    if let Some(rebuilt) = PLANNER_RECONSTRUCTION
+    if let Some(rebuilt) = TRANSITION_RECONSTRUCTION
         .try_with(|rebuilt| rebuilt.borrow_mut().take())
         .ok()
         .flatten()
     {
         return rebuilt.await;
     }
-    reconstruct_context(gcx, request).await
+    crate::agentic::mode_transition::reconstruct_context_with_carried_skills(gcx, request, carried_skills).await
 }
 
 #[cfg(test)]
@@ -847,7 +858,6 @@ pub async fn handle_mode_transition_apply(
     Path(chat_id): Path<String>,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
     let req: ModeTransitionApplyRequest = serde_json::from_slice(&body_bytes)
         .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, format!("Invalid JSON: {}", e)))?;
     let target_mode = canonical_transition_mode(&req.target_mode);
@@ -859,33 +869,185 @@ pub async fn handle_mode_transition_apply(
         ));
     }
 
-    let sessions = gcx.chat_sessions.clone();
-    let session_arc = get_or_create_session_with_trajectory(
-        AppState::from_gcx(gcx.clone()).await,
-        &sessions,
-        &chat_id,
-    )
-    .await?;
+    let (response, _, _, _) = continue_or_switch(app, chat_id, Some((target_mode, req.target_mode_description))).await?;
+    json_response(&response)
+}
 
-    let reservation = TransitionReservation::acquire(session_arc.clone()).await?;
-    let (messages, thread, task_meta, source_goal, session_state, source_version) = {
+pub async fn handle_continue_chat(
+    State(app): State<AppState>,
+    Path(chat_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    body_bytes: hyper::body::Bytes,
+) -> Result<Response<Body>, ScratchError> {
+    super::work::authorize(&app, &headers).map_err(|_| {
+        ScratchError::new(StatusCode::UNAUTHORIZED, "Daemon authorization required".into())
+    })?;
+    // No destination workflow or settings can be supplied by the client.
+    if !body_bytes.is_empty() {
+        serde_json::from_slice::<ContinueChatRequest>(&body_bytes)
+            .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")))?;
+    }
+    let (transition, mode, keep_source_open, task_meta) = continue_or_switch(app, chat_id, None).await?;
+    #[derive(Serialize)]
+    struct ContinueChatResponse {
+        #[serde(flatten)]
+        transition: ModeTransitionApplyResponse,
+        mode: String,
+        keep_source_open: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        task_meta: Option<refact_chat_api::TaskMeta>,
+    }
+    json_response(&ContinueChatResponse { transition, mode, keep_source_open, task_meta })
+}
+
+// Carry already-loaded instructions as text, never the command's tool/model overrides.
+// Retain the startup marker so the new chat does not inject the same skill again.
+fn continuation_skills(
+    messages: &[crate::call_validation::ChatMessage],
+    active_skill: Option<&str>,
+) -> Vec<crate::call_validation::ChatMessage> {
+    use crate::call_validation::{ChatContent, ChatMessage};
+    use crate::ext::skills_context::SKILLS_CONTEXT_MARKER;
+    use refact_core::chat_types::ContextFile;
+
+    let mut seen = std::collections::HashSet::new();
+    let mut files = Vec::new();
+    for message in messages.iter().rev() {
+        if message.extra.contains_key(crate::coordination::capsule::CAPSULE_MARKER_KEY) {
+            continue;
+        }
+        match (&*message.role, &message.content) {
+            ("context_file", ChatContent::ContextFiles(context))
+                if message.tool_call_id == SKILLS_CONTEXT_MARKER =>
+            {
+                files.extend(context.iter().filter(|file| {
+                    file.file_name.strip_prefix("skill://").is_some_and(|name| {
+                        crate::ext::skills::validate_skill_id(name).is_ok()
+                            && seen.insert(file.file_name.clone())
+                    })
+                }).cloned());
+            }
+            ("cd_instruction", ChatContent::SimpleText(text)) => {
+                let Some(name) = active_skill else { continue };
+                let Some((header, rest)) = text.strip_prefix("💿 SKILL_ACTIVATED ")
+                    .and_then(|text| text.split_once("\n\n")) else { continue };
+                let Ok(meta) = serde_json::from_str::<Value>(header) else { continue };
+                if meta.get("name").and_then(Value::as_str) != Some(name)
+                    || crate::ext::skills::validate_skill_id(name).is_err() {
+                    continue;
+                }
+                let Some(body) = rest.splitn(3, "\n\n").nth(2) else { continue };
+                let file_name = format!("skill://{name}");
+                if seen.insert(file_name.clone()) {
+                    files.push(ContextFile {
+                        file_name,
+                        file_content: body.to_string(),
+                        line1: 1,
+                        line2: body.lines().count().max(1),
+                        file_rev: None,
+                        symbols: Vec::new(),
+                        gradient_type: 0,
+                        usefulness: 95.0,
+                        skip_pp: true,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if files.is_empty() {
+        return Vec::new();
+    }
+    vec![ChatMessage {
+        role: "context_file".into(),
+        content: ChatContent::ContextFiles(files),
+        tool_call_id: SKILLS_CONTEXT_MARKER.into(),
+        ..Default::default()
+    }]
+}
+
+fn keep_continuation_source_open(session: &ChatSession) -> bool {
+    session.runtime.paused
+        || matches!(session.runtime.state, SessionState::Paused | SessionState::WaitingIde | SessionState::WaitingUserInput)
+        || session.pending_questions.iter().any(|set| set.status == refact_chat_api::PendingQuestionStatus::Pending)
+}
+
+async fn continue_or_switch(
+    app: AppState,
+    chat_id: String,
+    switch: Option<(String, String)>,
+) -> Result<(ModeTransitionApplyResponse, String, bool, Option<refact_chat_api::TaskMeta>), ScratchError> {
+    let gcx = app.gcx.clone();
+    let session_arc = get_or_create_session_with_trajectory(app, &gcx.chat_sessions, &chat_id).await?;
+    let mut reservation = TransitionReservation::acquire(session_arc.clone()).await?;
+    reservation.continuation = switch.is_none();
+    let (messages, thread, source_goal, source_version, keep_source_open, live_ids, source_project) = {
         let session = session_arc.lock().await;
         (
             session.messages.clone(),
             session.thread.clone(),
-            transitioned_task_meta(session.thread.task_meta.clone(), &target_mode),
             transition_source_goal(&session),
-            session.runtime.state.clone(),
             session.trajectory_version,
+            keep_continuation_source_open(&session),
+            live_tool_call_ids(&session),
+            crate::coordination::scope::session_source_root(&session),
         )
     };
-
-    // Check session state - only block when actively streaming (generating)
-    if matches!(session_state, SessionState::Generating) {
-        return Err(ScratchError::new(
-            StatusCode::CONFLICT,
-            format!("Cannot transition chat while generating, please wait or abort first"),
-        ));
+    let same_workflow = switch.is_none();
+    let (target_mode, target_mode_description) = match switch {
+        Some(target) => target,
+        None => {
+            let mode = canonical_transition_mode(&thread.mode);
+            use crate::yaml_configs::customization_registry::{get_project_registry_for_root, resolve_mode_for_model};
+            let description = get_project_registry_for_root(gcx.clone(), source_project, false)
+                .await
+                .ok()
+                .and_then(|registry| resolve_mode_for_model(&registry, &mode, Some(&thread.model)))
+                .map(|config| config.description)
+                .unwrap_or_default();
+            (mode, description)
+        }
+    };
+    let mut task_meta = if same_workflow {
+        thread.task_meta.clone()
+    } else {
+        transitioned_task_meta(thread.task_meta.clone(), &target_mode)
+    };
+    let planner_task = if same_workflow {
+        match (target_mode.as_str(), task_meta.as_ref().map(|meta| meta.role.as_str())) {
+            (_, Some("agents" | "subchats")) => {
+                // Execution authority is pinned to the original chat ID by the controller.
+                return Err(ScratchError::new(StatusCode::CONFLICT,
+                    "This chat is managed by a task or agent. Compress in place or continue from its controller.".into()));
+            }
+            ("task_planner", Some("planner")) => task_meta.as_ref().map(|meta| meta.task_id.clone()),
+            ("task_planner", _) | (_, Some("planner")) => {
+                return Err(ScratchError::new(StatusCode::CONFLICT,
+                    "Continuing a task planner requires its owning planner chat.".into()));
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if same_workflow && (thread.buddy_meta.is_some()
+        || thread.link_type.as_deref().is_some_and(|link| matches!(link, "subagent" | "delegate")
+            || crate::chat::trajectories::is_internal_trace_link_type(Some(link))))
+    {
+        return Err(ScratchError::new(StatusCode::CONFLICT,
+            "This managed chat can only compress in place.".into()));
+    }
+    if let Some(task_id) = &planner_task {
+        // Continuation transfers custody; it must never claim an unowned board.
+        let board = crate::tasks::storage::load_board(gcx.clone(), task_id).await
+            .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
+        board.require_owner(&chat_id)
+            .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
+        crate::tasks::goal::preflight_planner_transition(
+            gcx.clone(), task_id, &chat_id, &chat_id, source_goal.as_ref(),
+        )
+        .await
+        .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
     }
 
     if messages.is_empty() {
@@ -895,15 +1057,20 @@ pub async fn handle_mode_transition_apply(
         ));
     }
     let reconstruction_input =
-        transition_completed_input(&messages, &live_tool_call_ids(&*session_arc.lock().await))
+        transition_completed_input(&messages, &live_ids)
             .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let carried_skills = if same_workflow {
+        continuation_skills(&reconstruction_input, thread.active_skill.as_deref())
+    } else {
+        Vec::new()
+    };
 
-    let rebuilt = reconstruct_context(
+    let rebuilt = reconstruct_transition_context(
         gcx.clone(),
         ReconstructionRequest {
             messages: &reconstruction_input,
             target_mode: &target_mode,
-            target_mode_description: &req.target_mode_description,
+            target_mode_description: &target_mode_description,
             parent_chat_id: Some(chat_id.as_str()),
             model_override: None,
             chat_model: Some(thread.model.clone()),
@@ -914,13 +1081,24 @@ pub async fn handle_mode_transition_apply(
             preserve_goal_messages: false,
             live_agents_scope: None,
         },
+        &carried_skills,
     )
     .await
     .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let mut new_messages = rebuilt.messages;
     let _decisions = rebuilt.decisions;
 
-    let new_chat_id = Uuid::new_v4().to_string();
+    let new_chat_id = if let Some(task_id) = planner_task {
+        let id = crate::tasks::storage::next_planner_chat_id(gcx.clone(), &task_id)
+            .await
+            .map_err(|error| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+        if let Some(meta) = task_meta.as_mut() {
+            meta.planner_chat_id = Some(id.clone());
+        }
+        id
+    } else {
+        Uuid::new_v4().to_string()
+    };
     let transferred_goal = transition_goal(
         &messages,
         source_goal.as_ref(),
@@ -984,7 +1162,7 @@ pub async fn handle_mode_transition_apply(
         auto_approve_dangerous_commands: thread.auto_approve_dangerous_commands,
         autonomous_no_confirm: thread.autonomous_no_confirm,
         version: 1,
-        task_meta,
+        task_meta: task_meta.clone(),
         worktree: thread.worktree.clone(),
         parent_id: Some(chat_id.clone()),
         link_type: Some("mode_transition".to_string()),
@@ -1027,20 +1205,12 @@ pub async fn handle_mode_transition_apply(
     .await
     .map_err(transition_commit_failure)?;
 
-    let response = ModeTransitionApplyResponse {
+    Ok((ModeTransitionApplyResponse {
         new_chat_id,
         messages_count: new_messages.len(),
         root_chat_id,
         python_workspace_warning,
-    };
-
-    let body = serde_json::to_vec(&response)
-        .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/json")
-        .body(Body::from(body))
-        .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    }, target_mode, keep_source_open, task_meta))
 }
 
 pub async fn handle_planner_from_transition(
@@ -1129,7 +1299,7 @@ pub async fn handle_planner_from_transition(
     .await
     .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
 
-    let rebuilt = reconstruct_planner_context(
+    let rebuilt = reconstruct_transition_context(
         gcx.clone(),
         ReconstructionRequest {
             messages: &reconstruction_input,
@@ -1145,6 +1315,7 @@ pub async fn handle_planner_from_transition(
             preserve_goal_messages: false,
             live_agents_scope: None,
         },
+        &[],
     )
     .await
     .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -1289,6 +1460,201 @@ pub async fn handle_planner_from_transition(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn continuation_fixture() -> (
+        tempfile::TempDir,
+        AppState,
+        Arc<tokio::sync::Mutex<ChatSession>>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"), dir.path().join("config"),
+        ).await;
+        let first = dir.path().join("first");
+        let project = dir.path().join("source-project");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![first, project.clone()];
+        let mut session = ChatSession::new("continue-source".into());
+        session.work_project_root = Some(project);
+        session.thread.mode = "agent".into();
+        session.thread.model = "source-model".into();
+        session.thread.root_chat_id = Some("original-root".into());
+        session.thread.previous_response_id = Some("source-provider-id".into());
+        session.thread.auto_compact_enabled = Some(false);
+        session.thread.temperature = Some(0.25);
+        session.add_message(ChatMessage::new("user".into(), "Preserve the source".into()));
+        let session = Arc::new(tokio::sync::Mutex::new(session));
+        gcx.chat_sessions.write().await.insert("continue-source".into(), session.clone());
+        (dir, AppState::from_gcx(gcx).await, session)
+    }
+
+    async fn continue_test_request(app: AppState, source: &str, body: &'static str) -> Result<Value, ScratchError> {
+        let response = handle_continue_chat(State(app), Path(source.into()), Default::default(), body.into()).await?;
+        Ok(serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn continuation_persists_fresh_linked_chat_in_source_project() {
+        let (dir, app, source) = continuation_fixture().await;
+        let before = {
+            let mut source = source.lock().await;
+            source.runtime.state = SessionState::WaitingUserInput;
+            source.pending_questions.push(refact_chat_api::PendingQuestionSet {
+                tool_call_id: "ask-1".into(),
+                questions: vec![refact_chat_api::PendingQuestion {
+                    id: "proceed".into(), question_type: "yes_no".into(),
+                    text: "Proceed?".into(), options: None,
+                }],
+                asked_at_ms: 1,
+                status: refact_chat_api::PendingQuestionStatus::Pending,
+                answers: Vec::new(), resolution_id: None,
+                response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
+                response: None,
+            });
+            serde_json::to_value(&source.messages).unwrap()
+        };
+        let source_file = dir.path().join("source-project/.refact/trajectories");
+        let source_snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(&*source.lock().await);
+        crate::chat::trajectories::save_continuation_snapshot(app.gcx.clone(), source_snapshot, &source_file).await.unwrap();
+        let source_file = source_file.join("original-root/continue-source.json");
+        let source_bytes = tokio::fs::read(&source_file).await.unwrap();
+        let response = TRANSITION_RECONSTRUCTION.scope(
+            std::cell::RefCell::new(Some(reconstructed_planner_context())),
+            continue_test_request(app.clone(), "continue-source", "{}"),
+        ).await.unwrap();
+        let child_id = response["new_chat_id"].as_str().unwrap();
+        assert_ne!(child_id, "continue-source");
+        assert_eq!(response["mode"], "agent");
+        assert_eq!(response["root_chat_id"], "original-root");
+        assert_eq!(response["keep_source_open"], true);
+        let child = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), child_id).await.unwrap();
+        assert!(child.source_path.starts_with(dir.path().join("source-project")));
+        assert_eq!(child.thread.id, child_id);
+        assert_eq!(child.thread.parent_id.as_deref(), Some("continue-source"));
+        assert_eq!(child.thread.root_chat_id.as_deref(), Some("original-root"));
+        assert_eq!(child.thread.link_type.as_deref(), Some("mode_transition"));
+        assert_eq!(child.thread.model, "source-model");
+        assert_eq!(child.thread.temperature, Some(0.25));
+        assert_eq!(child.thread.auto_compact_enabled, Some(false));
+        assert!(child.thread.previous_response_id.is_none());
+        assert!(child.thread.sent_provider_history.is_none());
+        assert!(child.thread.frozen_request_prefix.is_none());
+        assert!(child.pending_questions.is_empty());
+        let active = refact_core::active_context::active_context(&child.messages).unwrap();
+        assert!(active.messages.iter().any(|message| message.content.content_text_only() == "Continue the release plan"));
+        let source = source.lock().await;
+        assert!(!source.closed);
+        assert_eq!(source.runtime.state, SessionState::WaitingUserInput);
+        assert_eq!(source.pending_questions[0].status, refact_chat_api::PendingQuestionStatus::Pending);
+        assert_eq!(source.thread.previous_response_id.as_deref(), Some("source-provider-id"));
+        assert_eq!(serde_json::to_value(&source.messages).unwrap(), before);
+        drop(source);
+        assert_eq!(tokio::fs::read(source_file).await.unwrap(), source_bytes);
+    }
+
+    #[tokio::test]
+    async fn continuation_rejects_target_fields_and_busy_or_managed_chats() {
+        let (_dir, app, source) = continuation_fixture().await;
+        assert_eq!(continue_test_request(app.clone(), "continue-source", r#"{"target_mode":"task_planner"}"#).await.unwrap_err().status_code, StatusCode::BAD_REQUEST);
+        source.lock().await.runtime.state = SessionState::Generating;
+        assert_eq!(continue_test_request(app.clone(), "continue-source", "").await.unwrap_err().status_code, StatusCode::CONFLICT);
+        {
+            let mut source = source.lock().await;
+            source.runtime.state = SessionState::Idle;
+            source.thread.task_meta = Some(refact_chat_api::TaskMeta { role: "agents".into(), ..Default::default() });
+        }
+        assert_eq!(continue_test_request(app, "continue-source", "").await.unwrap_err().status_code, StatusCode::CONFLICT);
+        assert_eq!(source.lock().await.messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn continuation_requires_daemon_auth_before_opening_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"), dir.path().join("config"),
+        ).await;
+        Arc::get_mut(&mut gcx).unwrap().cmdline.daemon_auth_token = Some("test-token".into());
+        let app = AppState::from_gcx(gcx).await;
+        let error = continue_test_request(app.clone(), "missing", "").await.unwrap_err();
+        assert_eq!(error.status_code, StatusCode::UNAUTHORIZED);
+        assert!(app.gcx.chat_sessions.read().await.get("missing").is_none());
+    }
+
+    #[tokio::test]
+    async fn continuation_failure_preserves_source_and_releases_reservation() {
+        let (_dir, app, source) = continuation_fixture().await;
+        let error = TRANSITION_RECONSTRUCTION.scope(
+            std::cell::RefCell::new(Some(Box::pin(async { Err("summary failed".into()) }))),
+            continue_test_request(app, "continue-source", ""),
+        ).await.unwrap_err();
+        assert_eq!(error.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.message, "summary failed");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if source.lock().await.pending_mode_handoff.is_none() { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let source = source.lock().await;
+        assert_eq!(source.messages[0].content.content_text_only(), "Preserve the source");
+        assert!(!source.closed);
+    }
+
+    #[tokio::test]
+    async fn explicit_compression_applies_to_the_same_chat() {
+        let (_dir, app, source) = continuation_fixture().await;
+        let response = handle_transform_apply(State(app.clone()), Path("continue-source".into()),
+            r#"{"options":{}}"#.into()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let current = get_or_create_session_with_trajectory(app.clone(), &app.gcx.chat_sessions, "continue-source").await.unwrap();
+        assert!(Arc::ptr_eq(&source, &current));
+        assert_eq!(source.lock().await.chat_id, "continue-source");
+        let source = source.lock().await;
+        assert!(source.thread.previous_response_id.is_none());
+        let active = refact_core::active_context::active_context(&source.messages).unwrap();
+        assert!(active.messages.iter().any(|message| message.content.content_text_only() == "Preserve the source"));
+    }
+
+    #[tokio::test]
+    async fn continuation_transfers_planner_custody_and_rejects_the_former_owner() {
+        let (_dir, app, task_id, source) = planner_restart_fixture().await;
+        let response = TRANSITION_RECONSTRUCTION.scope(
+            std::cell::RefCell::new(Some(reconstructed_planner_context())),
+            continue_test_request(app.clone(), "restart-source", ""),
+        ).await.unwrap();
+        let child_id = response["new_chat_id"].as_str().unwrap();
+        assert_eq!(response["mode"], "task_planner");
+        assert_eq!(response["root_chat_id"], "restart-source");
+        let board = crate::tasks::storage::load_board(app.gcx.clone(), &task_id).await.unwrap();
+        assert_eq!(board.owner_chat_id.as_deref(), Some(child_id));
+        let child = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), child_id).await.unwrap();
+        let meta = child.thread.task_meta.unwrap();
+        assert_eq!(meta.role, "planner");
+        assert_eq!(meta.task_id, task_id);
+        assert_eq!(meta.planner_chat_id.as_deref(), Some(child_id));
+        assert_eq!(child.thread.parent_id.as_deref(), Some("restart-source"));
+        assert!(!source.lock().await.closed);
+        tokio::task::yield_now().await;
+        assert_eq!(continue_test_request(app, "restart-source", "").await.unwrap_err().status_code, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn continuation_deduplicates_skill_text_and_strips_activation_authority() {
+        let message = ChatMessage::new("cd_instruction".into(), concat!(
+            "💿 SKILL_ACTIVATED {\"name\":\"review\",\"allowed_tools\":[\"shell\"],\"model_override\":\"other\"}",
+            "\n\nSkill directory\n\nCompanion paths\n\nReview carefully",
+        ).into());
+        let carried = continuation_skills(&[message.clone(), message], Some("review"));
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].tool_call_id, crate::ext::skills_context::SKILLS_CONTEXT_MARKER);
+        let crate::call_validation::ChatContent::ContextFiles(files) = &carried[0].content else { panic!("expected skill text") };
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name, "skill://review");
+        assert_eq!(files[0].file_content, "Review carefully");
+        assert!(carried[0].extra.is_empty());
+    }
+
 
     #[test]
     fn transition_pending_context_never_wraps_bare_error_content() {
@@ -2575,7 +2941,7 @@ mod tests {
                 .unwrap();
             reconstructed_planner_context().await
         });
-        let error = PLANNER_RECONSTRUCTION
+        let error = TRANSITION_RECONSTRUCTION
             .scope(
                 std::cell::RefCell::new(Some(reconstruction)),
                 restart_planner(app.clone(), task.clone()),
@@ -2638,7 +3004,7 @@ mod tests {
         let error = crate::agentic::mode_transition_persistence::AFTER_PLANNER_STAGED
             .scope(
                 std::cell::RefCell::new(Some(staged_race)),
-                PLANNER_RECONSTRUCTION.scope(
+                TRANSITION_RECONSTRUCTION.scope(
                     std::cell::RefCell::new(Some(reconstructed_planner_context())),
                     restart_planner(app.clone(), task.clone()),
                 ),
@@ -2691,7 +3057,7 @@ mod tests {
                 .unwrap();
             reconstructed_planner_context().await
         });
-        let error = PLANNER_RECONSTRUCTION
+        let error = TRANSITION_RECONSTRUCTION
             .scope(
                 std::cell::RefCell::new(Some(reconstruction)),
                 restart_planner(app.clone(), task.clone()),

@@ -30,6 +30,8 @@ export const TRAJECTORY_LLM_COMPRESS_PREVIEW_URL =
   "/v1/chats/{chat_id}/trajectory/llm-compress/preview";
 export const TRAJECTORY_LLM_COMPRESS_APPLY_URL =
   "/v1/chats/{chat_id}/trajectory/llm-compress/apply";
+export const TRAJECTORY_CONTINUE_URL =
+  "/v1/chats/{chat_id}/trajectory/continue";
 export const TRAJECTORY_MODE_TRANSITION_APPLY_URL =
   "/v1/chats/{chat_id}/trajectory/mode-transition/apply";
 

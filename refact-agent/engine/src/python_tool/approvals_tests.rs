@@ -90,6 +90,40 @@ async fn allow_once_resumes_waiter() {
     .await;
 }
 #[tokio::test]
+async fn skill_tool_approval_requires_a_person_and_cannot_be_cached() {
+    let app = fixture().await;
+    let _run = app.python_tool.register_run("chat", "python", "run");
+    let waiter = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut ask = ask(false);
+            ask.tool_name = "library/fiction/echo@v1".into();
+            ask.rule = crate::chat::tools::ForcedAsk::SkillToolExecution
+                .rule()
+                .into();
+            app.python_tool.approvals.request(&app, ask).await
+        })
+    };
+    let id = pending(&app).await;
+    let session = app.chat.sessions.read().await["chat"].clone();
+    assert!(session.lock().await.runtime.python_approvals[0].needs_person);
+    for reusable in [Decision::AllowForRun, Decision::AllowForChat] {
+        assert!(app
+            .python_tool
+            .approvals
+            .decide(&app, "chat", &id, reusable)
+            .await
+            .is_err());
+    }
+    app.python_tool
+        .approvals
+        .decide(&app, "chat", &id, Decision::Deny)
+        .await
+        .unwrap();
+    assert_eq!(waiter.await.unwrap(), ApprovalOutcome::Denied);
+}
+
+#[tokio::test]
 async fn deny_resolves_denied() {
     decision_case(Decision::Deny, ApprovalOutcome::Denied, false).await;
 }

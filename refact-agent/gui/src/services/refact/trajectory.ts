@@ -1,11 +1,13 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import { RootState } from "../../app/store";
+import type { TaskMeta } from "../../features/Chat/Thread/actions";
 import {
   TRAJECTORY_TRANSFORM_PREVIEW_URL,
   TRAJECTORY_TRANSFORM_APPLY_URL,
   TRAJECTORY_LLM_COMPRESS_PREVIEW_URL,
   TRAJECTORY_LLM_COMPRESS_APPLY_URL,
   TRAJECTORY_MODE_TRANSITION_APPLY_URL,
+  TRAJECTORY_CONTINUE_URL,
 } from "./consts";
 import { buildApiUrlFromState, getEngineEndpointIdentity } from "./apiUrl";
 
@@ -74,6 +76,12 @@ export type ModeTransitionApplyResponse = {
   initial_plan_document?: string | null;
   initial_plan_error?: string | null;
   python_workspace_warning?: string;
+};
+
+export type ContinueChatResponse = ModeTransitionApplyResponse & {
+  mode: string;
+  keep_source_open: boolean;
+  task_meta?: TaskMeta;
 };
 
 function buildPath(template: string, chatId: string): string {
@@ -209,6 +217,21 @@ export const trajectoryApi = createApi({
       },
     }),
 
+    continueChat: builder.mutation<ContinueChatResponse, { chatId: string }>({
+      async queryFn({ chatId }, api, _opts, baseQuery) {
+        const state = api.getState() as RootState;
+        const result = await baseQuery({
+          url: buildApiUrlFromState(
+            state,
+            buildPath(TRAJECTORY_CONTINUE_URL, chatId),
+          ),
+          method: "POST",
+        });
+        if (result.error) return { error: result.error };
+        return { data: result.data as ContinueChatResponse };
+      },
+    }),
+
     applyModeTransition: builder.mutation<
       ModeTransitionApplyResponse,
       {
@@ -250,4 +273,5 @@ export const {
   usePreviewLlmCompressMutation,
   useApplyLlmCompressMutation,
   useApplyModeTransitionMutation,
+  useContinueChatMutation,
 } = trajectoryApi;
