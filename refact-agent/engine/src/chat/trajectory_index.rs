@@ -1825,9 +1825,21 @@ impl TrajectoryIndexCoordinator {
     }
 
     pub async fn upsert(&self, dir: &Path, entry: TrajectoryIndexEntry) -> Result<(), String> {
+        self.upsert_if(dir, entry, || true).await.map(|_| ())
+    }
+
+    async fn upsert_if(
+        &self,
+        dir: &Path,
+        entry: TrajectoryIndexEntry,
+        current: impl FnOnce() -> bool + Send,
+    ) -> Result<bool, String> {
         validate_trajectory_index_entry(&entry)?;
         let state = self.directory_state(dir).await?;
         let mut state_guard = state.lock().await;
+        if !current() {
+            return Ok(false);
+        }
         state_guard.apply_mutation(&TrajectoryIndexMutation::Upsert(entry.clone()))?;
         refresh_generation_for_entry(&mut state_guard, dir, &entry.file_name);
         self.entry_locations_mut().register(
@@ -1838,7 +1850,7 @@ impl TrajectoryIndexCoordinator {
         self.sync_generation_verified_at(&state_guard);
         crate::coordination::catalog_cache::publish_session(&entry.id);
         push_pending_mutation(&mut state_guard, TrajectoryIndexMutation::Upsert(entry));
-        Ok(())
+        Ok(true)
     }
 
     pub async fn remove(&self, dir: &Path, chat_ids: HashSet<String>) -> Result<(), String> {
@@ -4123,6 +4135,16 @@ pub async fn upsert_trajectory_index_entry(
     dir: &Path,
     entry: TrajectoryIndexEntry,
 ) -> Result<(), String> {
+    upsert_trajectory_index_entry_if(dir, entry, || true)
+        .await
+        .map(|_| ())
+}
+
+async fn upsert_trajectory_index_entry_if(
+    dir: &Path,
+    entry: TrajectoryIndexEntry,
+    current: impl FnOnce() -> bool + Send,
+) -> Result<bool, String> {
     let diagnostics_enabled = perf_diagnostics::is_enabled();
     let lock_span = diagnostics_enabled.then(|| {
         let index_path = trajectory_index_path(dir);
@@ -4152,6 +4174,9 @@ pub async fn upsert_trajectory_index_entry(
             }
         }
     };
+    if !current() {
+        return Ok(false);
+    }
     crate::coordination::catalog_cache::publish_session(&entry.id);
     index.entries.retain(|existing| existing.id != entry.id);
     index
@@ -4159,7 +4184,21 @@ pub async fn upsert_trajectory_index_entry(
         .retain(|skipped| skipped.file_name != entry.file_name);
     index.entries.push(entry);
     index.updated_at = Utc::now().to_rfc3339();
-    write_trajectory_index_atomic_owned(dir, index).await
+    write_trajectory_index_atomic_owned(dir, index).await?;
+    Ok(true)
+}
+
+pub(super) async fn upsert_current_trajectory_index_entry(
+    coordinator: &TrajectoryIndexCoordinator,
+    dir: &Path,
+    entry: TrajectoryIndexEntry,
+    current: impl FnOnce() -> bool + Send,
+) -> Result<bool, String> {
+    if trajectory_index_coordinator_rollout_enabled() {
+        coordinator.upsert_if(dir, entry, current).await
+    } else {
+        upsert_trajectory_index_entry_if(dir, entry, current).await
+    }
 }
 
 pub async fn upsert_trajectory_index_entry_with_rollout(
@@ -5265,6 +5304,34 @@ mod tests {
             .await
             .unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_watcher_projection_cannot_replace_newer_entry() {
+        use crate::chat::persistence::CommitStamp;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = write_trajectory(dir, "chat-1", "Old", "agent").await;
+        let stamp = CommitStamp::at(&path).unwrap();
+        let old_entry = entry_for_path(dir, &path).await;
+        let replacement = write_trajectory(dir, "staged", "New", "agent").await;
+        let value = fs::read_to_string(&replacement)
+            .await
+            .unwrap()
+            .replace("staged", "chat-1");
+        fs::write(&replacement, value).await.unwrap();
+        fs::rename(replacement, &path).await.unwrap();
+        let new_entry = entry_for_path(dir, &path).await;
+        let coordinator = TrajectoryIndexCoordinator::new();
+        coordinator.upsert(dir, new_entry).await.unwrap();
+        assert!(!coordinator
+            .upsert_if(dir, old_entry, || CommitStamp::at(&path) == Some(stamp))
+            .await
+            .unwrap());
+        let state = coordinator.directory_state(dir).await.unwrap();
+        let state = state.lock().await;
+        assert_eq!(state.pending.len(), 1);
     }
 
     #[tokio::test]

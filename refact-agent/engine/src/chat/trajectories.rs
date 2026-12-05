@@ -2385,12 +2385,22 @@ struct ValidTrajectoryCandidate {
     path: PathBuf,
     content: String,
     json: serde_json::Value,
+    stamp: Option<super::persistence::CommitStamp>,
 }
 
 async fn read_valid_trajectory_candidate(
     path: PathBuf,
     chat_id: &str,
 ) -> Option<ValidTrajectoryCandidate> {
+    let stamp = if cfg!(unix) {
+        fs::symlink_metadata(&path)
+            .await
+            .ok()
+            .as_ref()
+            .and_then(super::persistence::CommitStamp::from_metadata)
+    } else {
+        None
+    };
     let content = match fs::read_to_string(&path).await {
         Ok(content) => content,
         Err(e) => {
@@ -2402,6 +2412,16 @@ async fn read_valid_trajectory_candidate(
             );
             return None;
         }
+    };
+    let stamp = match stamp {
+        Some(stamp)
+            if fs::symlink_metadata(&path)
+                .await
+                .is_ok_and(|metadata| stamp.matches(&metadata)) =>
+        {
+            Some(stamp)
+        }
+        _ => None,
     };
     let parsed = tokio::task::spawn_blocking(move || {
         serde_json::from_str(&content).map(|json| (content, json))
@@ -2435,6 +2455,7 @@ async fn read_valid_trajectory_candidate(
         path,
         content,
         json,
+        stamp,
     })
 }
 
@@ -3663,14 +3684,30 @@ async fn load_trajectory_candidate_with_delivery_view(
     candidate: ValidTrajectoryCandidate,
     durable_deliveries: bool,
 ) -> Option<LoadedTrajectory> {
+    let (path, value, pin) = pin_trajectory_candidate(candidate).await?;
+    load_pinned_trajectory(gcx, chat_id, path, value, pin, durable_deliveries).await
+}
+
+async fn pin_trajectory_candidate(
+    candidate: ValidTrajectoryCandidate,
+) -> Option<(PathBuf, Value, super::persistence::FilePin)> {
+    tokio::task::spawn_blocking(move || {
+        let pin = super::persistence::pin_for_bytes(candidate.content.as_bytes());
+        (candidate.path, candidate.json, pin)
+    })
+    .await
+    .ok()
+}
+
+async fn load_pinned_trajectory(
+    gcx: Arc<GlobalContext>,
+    chat_id: &str,
+    traj_path: PathBuf,
+    mut t: Value,
+    source_pin: super::persistence::FilePin,
+    durable_deliveries: bool,
+) -> Option<LoadedTrajectory> {
     let app = AppState::from_gcx(gcx.clone()).await;
-    let traj_path = candidate.path;
-    let content = candidate.content;
-    let source_pin =
-        tokio::task::spawn_blocking(move || super::persistence::pin_for_bytes(content.as_bytes()))
-            .await
-            .ok()?;
-    let mut t = candidate.json;
     let persistence = t
         .as_object_mut()
         .and_then(|t| t.remove("persistence"))
@@ -4261,6 +4298,7 @@ pub(super) async fn load_goal_source_at(
             path,
             content,
             json,
+            stamp: None,
         })
     })
     .await
@@ -4543,16 +4581,54 @@ async fn load_generic_trajectory_for_chat_matching_source(
     chat_id: &str,
     source: &TrajectorySourceIdentity,
 ) -> Option<LoadedTrajectory> {
+    let candidate = find_trajectory_candidate_matching_source(gcx.clone(), chat_id, source).await?;
+    load_trajectory_candidate(gcx, chat_id, candidate).await
+}
+
+async fn find_trajectory_candidate_matching_source(
+    gcx: Arc<GlobalContext>,
+    chat_id: &str,
+    source: &TrajectorySourceIdentity,
+) -> Option<ValidTrajectoryCandidate> {
     validate_trajectory_id(chat_id).ok()?;
     let task_roots = get_all_task_roots(gcx.clone()).await;
-    let paths = trajectory_candidate_paths(gcx.clone(), chat_id).await;
+    let direct = direct_normal_trajectory_candidate_paths(gcx.clone(), chat_id).await;
+    if let Some(candidate) =
+        first_matching_trajectory_candidate(direct.iter().cloned(), chat_id, source, &task_roots)
+            .await
+    {
+        return Some(candidate);
+    }
+    let mut seen: std::collections::HashSet<_> = direct.into_iter().collect();
+    let mut remaining = Vec::new();
+    extend_unique_paths(
+        &mut remaining,
+        &mut seen,
+        indexed_candidate_paths_in_dirs(
+            &gcx,
+            &get_all_trajectories_dirs(gcx.clone()).await,
+            chat_id,
+            trajectory_index::TrajectoryIndexListingCaller::ChatPathLookup,
+        )
+        .await,
+    );
+    remaining.extend(task_trajectory_candidate_paths(gcx, chat_id).await);
+    first_matching_trajectory_candidate(remaining, chat_id, source, &task_roots).await
+}
+
+async fn first_matching_trajectory_candidate(
+    paths: impl IntoIterator<Item = PathBuf>,
+    chat_id: &str,
+    source: &TrajectorySourceIdentity,
+    task_roots: &[PathBuf],
+) -> Option<ValidTrajectoryCandidate> {
     for path in paths {
         let Some(candidate) = read_valid_trajectory_candidate(path, chat_id).await else {
             continue;
         };
         let candidate_source = match TrajectorySourceIdentity::from_json(&candidate.json) {
             Ok(candidate_source) => {
-                effective_trajectory_source_for_path(candidate_source, &candidate.path, &task_roots)
+                effective_trajectory_source_for_path(candidate_source, &candidate.path, task_roots)
             }
             Err(e) => {
                 warn!(
@@ -4567,7 +4643,7 @@ async fn load_generic_trajectory_for_chat_matching_source(
         if !trajectory_source_matches_hint(&candidate_source, source) {
             continue;
         }
-        return load_trajectory_candidate(gcx, chat_id, candidate).await;
+        return Some(candidate);
     }
     None
 }
@@ -6371,6 +6447,50 @@ pub(super) fn bind_fresh_writer(
     register_live_writer(app, session, owner, key, relative, path, None, None)
 }
 
+struct LiveSnapshotMessages<'a> {
+    history: &'a super::persistence::history::History,
+    projection: &'a std::cell::RefCell<(usize, SnapshotMetrics)>,
+}
+
+impl Serialize for LiveSnapshotMessages<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeSeq};
+        let mut seq = serializer.serialize_seq(None)?;
+        for message in self
+            .history
+            .iter()
+            .filter(|message| retain_in_snapshot(message))
+        {
+            let value = encode_live_snapshot_message(message).map_err(S::Error::custom)?;
+            let mut projection = self.projection.borrow_mut();
+            projection.0 += 1;
+            projection.1.observe(&value);
+            seq.serialize_element(&value)?;
+        }
+        seq.end()
+    }
+}
+
+struct LiveSnapshotDocument<'a> {
+    metadata: &'a serde_json::Map<String, Value>,
+    messages: LiveSnapshotMessages<'a>,
+}
+
+impl Serialize for LiveSnapshotDocument<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.metadata.len()))?;
+        for (key, value) in self.metadata {
+            if key == "messages" {
+                map.serialize_entry(key, &self.messages)?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
 fn register_live_writer(
     app: &AppState,
     session: &mut ChatSession,
@@ -6424,12 +6544,7 @@ fn register_live_writer(
                     Some(SnapshotView {
                         version,
                         encode: Box::new(move |out| {
-                            let messages = history
-                                .iter()
-                                .filter(|message| retain_in_snapshot(message))
-                                .map(|message| encode_live_snapshot_message(&message))
-                                .collect::<Result<Vec<_>, _>>()?;
-                            let mut value = trajectory_value_from_snapshot(&snapshot, messages)
+                            let mut value = trajectory_value_from_snapshot(&snapshot, Vec::new())
                                 .map_err(|err| serde_json::Error::io(std::io::Error::other(err)))?;
                             preserve_existing_trajectory_metadata(
                                 &mut value,
@@ -6437,7 +6552,18 @@ fn register_live_writer(
                             );
                             value["updated_at"] =
                                 serde_json::Value::String(chrono::Utc::now().to_rfc3339());
-                            serde_json::to_writer_pretty(out, &value)
+                            let projection = std::cell::RefCell::new((0, SnapshotMetrics::default()));
+                            let metadata = value.as_object().expect("trajectory snapshot is an object");
+                            serde_json::to_writer_pretty(out, &LiveSnapshotDocument {
+                                metadata,
+                                messages: LiveSnapshotMessages { history: &history, projection: &projection },
+                            })?;
+                            let (message_count, metrics) = projection.into_inner();
+                            Ok(Some(super::persistence::Projection {
+                                metadata: value,
+                                message_count,
+                                metrics: metrics.finish(),
+                            }))
                         }),
                     })
                 })
@@ -6463,13 +6589,8 @@ fn register_live_writer(
             let state = status.borrow_and_update().clone();
             let Some(owner) = weak.upgrade() else { return };
             let mut live = owner.lock().await;
-            if !live
-                .persistence_source
-                .as_ref()
-                .is_some_and(|source| source.id() == state.incarnation)
-            {
-                return;
-            }
+            let Some(source) = live.persistence_source.as_ref()
+                .filter(|source| source.id() == state.incarnation).cloned() else { return };
             let was_dirty = live.trajectory_dirty;
             if let Some(saved) = state.saved_version {
                 live.complete_trajectory_commit(saved);
@@ -6487,9 +6608,11 @@ fn register_live_writer(
                     .event_bus
                     .publish(Partition::Project, key.clone(), &state, Some(&state));
             if became_clean {
-                if let Err(error) =
-                    refresh_trajectory_index_entry_for_path(context.clone(), &path, None).await
-                {
+                let result = match state.saved_version.and_then(|version| source.take_projection(version)) {
+                    Some(committed) => index_live_commit(context.clone(), &path, &source, committed).await,
+                    None => Ok(()),
+                };
+                if let Err(error) = result {
                     warn!(%error, "Saved trajectory index can be rebuilt from the snapshot");
                 }
                 let Some(owner) = weak.upgrade() else { return };
@@ -7771,6 +7894,56 @@ async fn drain_external_reload_pending(
     }
 }
 
+async fn index_live_commit(
+    gcx: Arc<GlobalContext>,
+    path: &Path,
+    source: &super::persistence::Source,
+    commit: super::persistence::CommittedProjection,
+) -> Result<(), String> {
+    if !cfg!(unix) {
+        return refresh_trajectory_index_entry_for_path(gcx, path, None).await;
+    }
+    let verify_path = path.to_path_buf();
+    let pin = commit.pin;
+    let stamp = tokio::task::spawn_blocking(move || {
+        super::persistence::verified_commit_stamp(&verify_path, pin)
+    })
+    .await
+    .map_err(|error| format!("Trajectory commit verification task failed: {error}"))?
+    .map_err(|error| format!("Trajectory commit verification failed: {error}"))?;
+    let Some(stamp) = stamp else { return Ok(()) };
+    let app = AppState::from_gcx(gcx.clone()).await;
+    let dir = index_dir_for_trajectory_file(gcx, path)
+        .await
+        .ok_or_else(|| format!("Trajectory path has no parent: {}", path.display()))?;
+    let path_owned = path.to_path_buf();
+    let dir_owned = dir.clone();
+    let entry = tokio::task::spawn_blocking(move || {
+        trajectory_index::entry_from_saved_trajectory(
+            &dir_owned,
+            &path_owned,
+            commit.projection.metadata,
+            None,
+            commit.pin,
+            commit.projection.message_count,
+            &commit.projection.metrics,
+        )
+    })
+    .await
+    .map_err(|error| format!("Trajectory index projection task failed: {error}"))??;
+    if trajectory_index::upsert_current_trajectory_index_entry(
+        &app.chat.trajectory_index_coordinator,
+        &dir,
+        entry,
+        || source.owns_commit(pin) && super::persistence::CommitStamp::at(path) == Some(stamp),
+    )
+    .await?
+    {
+        source.mark_indexed(pin, stamp);
+    }
+    Ok(())
+}
+
 async fn refresh_trajectory_index_entry_for_path(
     gcx: Arc<GlobalContext>,
     path: &Path,
@@ -7943,29 +8116,93 @@ async fn process_trajectory_change_for_source(
         return;
     }
 
-    let mut loaded = match changed_source.as_ref() {
+    let candidate = match changed_source.as_ref() {
         Some(source) => {
-            load_generic_trajectory_for_chat_matching_source(gcx.clone(), chat_id, source).await
+            find_trajectory_candidate_matching_source(gcx.clone(), chat_id, source).await
         }
-        None => load_generic_trajectory_for_chat(gcx.clone(), chat_id).await,
+        None => find_trajectory_file(gcx.clone(), chat_id).await,
     };
-
-    if let Some(loaded_for_index) = loaded.as_ref() {
-        let source_hint = changed_source.clone().or_else(|| {
-            Some(TrajectorySourceIdentity::from_session_parts(
-                &loaded_for_index.thread,
-            ))
-        });
-        if let Err(e) = refresh_trajectory_index_entry_for_path(
-            gcx.clone(),
-            &loaded_for_index.source_path,
-            source_hint,
-        )
-        .await
-        {
-            warn!("Failed to refresh trajectory index for {}: {}", chat_id, e);
+    let mut loaded = None;
+    if let Some(candidate) = candidate {
+        let stamp = candidate.stamp;
+        if let Some((path, document, pin)) = pin_trajectory_candidate(candidate).await {
+            let (document, projection) = if let (Some(stamp), Some(pin)) = (stamp, pin) {
+                let app_dir = index_dir_for_trajectory_file(gcx.clone(), &path).await;
+                let path_for_projection = path.clone();
+                let source_hint = changed_source.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let projection = app_dir.map(|dir| {
+                        let messages = document["messages"]
+                            .as_array()
+                            .expect("validated trajectory");
+                        let metrics = scan_saved_trajectory_metrics(messages);
+                        let count = messages.len();
+                        let metadata = Value::Object(
+                            document
+                                .as_object()
+                                .expect("validated trajectory")
+                                .iter()
+                                .filter(|(key, _)| key.as_str() != "messages")
+                                .map(|(key, value)| (key.clone(), value.clone()))
+                                .collect(),
+                        );
+                        let entry = trajectory_index::entry_from_saved_trajectory(
+                            &dir,
+                            &path_for_projection,
+                            metadata,
+                            source_hint,
+                            pin,
+                            count,
+                            &metrics,
+                        );
+                        (dir, entry, stamp)
+                    });
+                    (document, projection)
+                })
+                .await;
+                match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        warn!(%error, "Trajectory watcher projection task failed");
+                        return;
+                    }
+                }
+            } else {
+                (document, None)
+            };
+            loaded =
+                load_pinned_trajectory(gcx.clone(), chat_id, path.clone(), document, pin, false)
+                    .await;
+            if loaded.is_some() {
+                let result = match projection {
+                    Some((dir, Ok(entry), stamp)) => {
+                        trajectory_index::upsert_current_trajectory_index_entry(
+                            &app.chat.trajectory_index_coordinator,
+                            &dir,
+                            entry,
+                            || super::persistence::CommitStamp::at(&path) == Some(stamp),
+                        )
+                        .await
+                        .map(|_| ())
+                    }
+                    Some((_, Err(error), _)) => Err(error),
+                    None if !cfg!(unix) => {
+                        refresh_trajectory_index_entry_for_path(
+                            gcx.clone(),
+                            &path,
+                            changed_source.clone(),
+                        )
+                        .await
+                    }
+                    None => Ok(()),
+                };
+                if let Err(error) = result {
+                    warn!(%error, "Failed to refresh trajectory index for {chat_id}");
+                }
+            }
         }
-    } else if stale_entry_cleanup_allowed(chat_id) {
+    }
+    if loaded.is_none() && stale_entry_cleanup_allowed(chat_id) {
         remove_stale_trajectory_index_entries(gcx.clone(), chat_id).await;
     }
 
@@ -8121,8 +8358,12 @@ fn should_dispatch_trajectory_path(path: &Path, task_roots: &[PathBuf]) -> bool 
 fn is_trajectory_temporary_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .and_then(|name| name.rsplit_once(".tmp."))
-        .is_some_and(|(prefix, random)| prefix.ends_with(".json") && !random.is_empty())
+        .is_some_and(|name| {
+            (name.starts_with(".trajectory-") && name.ends_with(".tmp"))
+                || name
+                    .rsplit_once(".tmp.")
+                    .is_some_and(|(prefix, random)| prefix.ends_with(".json") && !random.is_empty())
+        })
 }
 
 fn trajectory_source_identity_from_path(
@@ -8340,12 +8581,31 @@ async fn process_trajectory_watcher_change(
     source: TrajectorySourceIdentity,
     path: PathBuf,
 ) {
-    if trajectory_watcher_self_write_rollout_enabled()
-        && (consume_trajectory_self_write(&path, &source).await
+    if trajectory_watcher_self_write_rollout_enabled() {
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let session = app.chat.sessions.read().await.get(&chat_id).cloned();
+        let stamp = if let Some(session) = session {
+            let live = session.lock().await;
+            live.persistence_source
+                .as_ref()
+                .and_then(|writer| writer.indexed_stamp(&path))
+        } else {
+            None
+        };
+        if let Some(stamp) = stamp {
+            if fs::symlink_metadata(&path)
+                .await
+                .is_ok_and(|metadata| stamp.matches(&metadata))
+            {
+                return;
+            }
+        }
+        if consume_trajectory_self_write(&path, &source).await
             || (!matches!(source, TrajectorySourceIdentity::Normal)
-                && consume_trajectory_self_write(&path, &TrajectorySourceIdentity::Normal).await))
-    {
-        return;
+                && consume_trajectory_self_write(&path, &TrajectorySourceIdentity::Normal).await)
+        {
+            return;
+        }
     }
     // Some watchers report removal of the old file during an atomic replacement.
     let is_remove = is_remove && !is_real_file(&path).await;
@@ -9424,11 +9684,16 @@ pub(crate) struct TrajectoryMetrics {
     pub(crate) measured_tokens: Option<u64>,
 }
 
-fn scan_saved_trajectory_metrics(messages: &[serde_json::Value]) -> TrajectoryMetrics {
-    let mut metrics = TrajectoryMetrics::default();
-    let mut successful_tool_ids = std::collections::HashSet::new();
-    let mut tasks_set_calls = Vec::new();
-    for msg in messages {
+#[derive(Default)]
+struct SnapshotMetrics {
+    totals: TrajectoryMetrics,
+    successful_tool_ids: std::collections::HashSet<String>,
+    tasks_set_calls: Vec<(String, String)>,
+}
+
+impl SnapshotMetrics {
+    fn observe(&mut self, msg: &Value) {
+        let metrics = &mut self.totals;
         let one = std::slice::from_ref(msg);
         let lines = calculate_line_changes_from_messages(one);
         metrics.line_changes.0 += lines.0;
@@ -9459,7 +9724,7 @@ fn scan_saved_trajectory_metrics(messages: &[serde_json::Value]) -> TrajectoryMe
                     .unwrap_or(false) =>
             {
                 if let Some(id) = msg.get("tool_call_id").and_then(|v| v.as_str()) {
-                    successful_tool_ids.insert(id);
+                    self.successful_tool_ids.insert(id.into());
                 }
             }
             Some("assistant") => {
@@ -9473,8 +9738,7 @@ fn scan_saved_trajectory_metrics(messages: &[serde_json::Value]) -> TrajectoryMe
                     if function["name"].as_str() == Some("tasks_set") {
                         let id = call["id"].as_str().unwrap_or("");
                         if !id.is_empty() {
-                            tasks_set_calls
-                                .push((id, function["arguments"].as_str().unwrap_or("")));
+                            self.tasks_set_calls.push((id.into(), function["arguments"].as_str().unwrap_or("").into()));
                         }
                     }
                 }
@@ -9482,13 +9746,25 @@ fn scan_saved_trajectory_metrics(messages: &[serde_json::Value]) -> TrajectoryMe
             _ => {}
         }
     }
-    metrics.task_progress = tasks_set_calls
-        .into_iter()
-        .rev()
-        .filter(|(id, _)| successful_tool_ids.contains(id))
-        .find_map(|(_, args)| task_progress_from_tasks_set_arguments(args))
-        .unwrap_or_default();
-    metrics
+
+    fn finish(mut self) -> TrajectoryMetrics {
+        self.totals.task_progress = self
+            .tasks_set_calls
+            .into_iter()
+            .rev()
+            .filter(|(id, _)| self.successful_tool_ids.contains(id))
+            .find_map(|(_, args)| task_progress_from_tasks_set_arguments(&args))
+            .unwrap_or_default();
+        self.totals
+    }
+}
+
+fn scan_saved_trajectory_metrics(messages: &[Value]) -> TrajectoryMetrics {
+    let mut metrics = SnapshotMetrics::default();
+    for message in messages {
+        metrics.observe(message);
+    }
+    metrics.finish()
 }
 
 fn goal_task_progress(goal: Option<&GoalSnapshot>) -> Option<(i32, i32, i32)> {
@@ -18073,6 +18349,52 @@ mod tests {
             "expected exactly one file for {id}: {found:?}"
         );
         found.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn live_snapshot_stream_matches_pretty_bytes_and_metrics() {
+        let mut messages = projection_rich_messages();
+        messages.push(ChatMessage::new("assistant".into(), String::new()));
+        let snapshot = test_snapshot("live-stream-parity", "Parity", Vec::new());
+        let history = super::super::persistence::history::History::from_slice(&messages);
+        let projection = std::cell::RefCell::new((0, SnapshotMetrics::default()));
+        let mut metadata = trajectory_value_from_snapshot(&snapshot, Vec::new()).unwrap();
+        metadata["updated_at"] = json!("2024-01-02T00:00:00Z");
+        metadata["custom_future_field"] = json!({"nested": ["quoted \"", "line\nbreak", "Ω"]});
+        let encoded = serde_json::to_vec_pretty(&LiveSnapshotDocument {
+            metadata: metadata.as_object().unwrap(),
+            messages: LiveSnapshotMessages {
+                history: &history,
+                projection: &projection,
+            },
+        })
+        .unwrap();
+        let values: Vec<Value> = messages
+            .iter()
+            .filter(|message| retain_in_snapshot(message))
+            .map(|message| serde_json::to_value(message).unwrap())
+            .collect();
+        assert!(
+            values.len() < messages.len(),
+            "fixture must cover filtered messages"
+        );
+        let (count, metrics) = projection.into_inner();
+        assert_eq!(count, values.len());
+        let metrics = metrics.finish();
+        assert_eq!(
+            metrics.line_changes,
+            calculate_line_changes_from_messages(&values)
+        );
+        assert_eq!(
+            metrics.task_progress,
+            calculate_task_progress_from_messages(&values)
+        );
+        assert_eq!(
+            metrics.token_totals.total_tokens,
+            calculate_token_totals_from_messages(&values).total_tokens
+        );
+        metadata["messages"] = Value::Array(values);
+        assert_eq!(encoded, serde_json::to_vec_pretty(&metadata).unwrap());
     }
 
     #[serial(trajectory_perf)]

@@ -14,7 +14,9 @@ fn key(root: &Path, chat_id: &str) -> SourceKey {
 }
 
 fn encode(version: u64) -> Encoder {
-    Box::new(move |out| serde_json::to_writer_pretty(out, &json!({ "version": version })))
+    Box::new(move |out| {
+        serde_json::to_writer_pretty(out, &json!({ "version": version })).map(|()| None)
+    })
 }
 
 fn disk_version(path: &Path) -> u64 {
@@ -176,6 +178,48 @@ async fn shutdown_reports_exact_unflushed_source_without_blocking_other_writers(
     assert!(registry.close(Instant::now() + BOUND).await.is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn verification_rejects_an_in_place_edit_after_publish() {
+    use std::os::unix::fs::MetadataExt;
+    let root = tempfile::tempdir().unwrap();
+    let relative = Path::new("chat.json");
+    let path = root.path().join(relative);
+    let mut pin = None;
+    publish_snapshot(
+        root.path(),
+        relative,
+        &mut pin,
+        encode(1),
+        |_| true,
+        sync_directory,
+    )
+    .unwrap();
+    let pin = pin.unwrap();
+    let stamp = verified_commit_stamp(&path, pin)
+        .unwrap()
+        .expect("writer bytes matched");
+    let original = path.metadata().unwrap();
+    let file = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    serde_json::to_writer_pretty(&file, &json!({"version": 2})).unwrap();
+    file.set_modified(original.modified().unwrap()).unwrap();
+    assert_eq!(path.metadata().unwrap().ino(), original.ino());
+    assert_eq!(path.metadata().unwrap().len(), original.len());
+    assert_eq!(
+        path.metadata().unwrap().modified().unwrap(),
+        original.modified().unwrap()
+    );
+    assert!(verified_commit_stamp(&path, pin).unwrap().is_none());
+    assert!(
+        !stamp.matches(&path.metadata().unwrap()),
+        "a same-size in-place edit must not be suppressed"
+    );
+}
+
 #[test]
 fn publication_is_atomic_and_uncertain_sync_does_not_lose_ownership() {
     let dir = tempfile::tempdir().unwrap();
@@ -206,7 +250,7 @@ fn publication_is_atomic_and_uncertain_sync_does_not_lose_ownership() {
         |_| true,
         sync_directory,
     );
-    assert_eq!(failed, Err(Failure::StorageUnavailable));
+    assert!(matches!(failed, Err(Failure::StorageUnavailable)));
     assert_eq!(disk_version(&path), 1);
     let uncertain = publish_snapshot(
         &root,
@@ -216,7 +260,7 @@ fn publication_is_atomic_and_uncertain_sync_does_not_lose_ownership() {
         |_| true,
         |_| Err(io::Error::other("injected directory sync failure")),
     );
-    assert_eq!(uncertain, Err(Failure::DurabilityUncertain));
+    assert!(matches!(uncertain, Err(Failure::DurabilityUncertain)));
     assert_eq!(disk_version(&path), 2);
     publish_snapshot(
         &root,
@@ -228,6 +272,7 @@ fn publication_is_atomic_and_uncertain_sync_does_not_lose_ownership() {
     )
     .unwrap();
     assert_eq!(disk_version(&path), 3);
+    assert_eq!(pin, pin_for_bytes(&std::fs::read(&path).unwrap()));
     assert_eq!(
         std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
         2

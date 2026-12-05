@@ -34,7 +34,57 @@ pub(super) struct SourceKey {
 }
 
 pub(super) type FilePin = Option<[u8; 32]>;
-type Encoder = Box<dyn FnOnce(&mut dyn Write) -> serde_json::Result<()> + Send>;
+type Encoder = Box<dyn FnOnce(&mut dyn Write) -> serde_json::Result<Option<Projection>> + Send>;
+
+pub(super) struct Projection {
+    pub metadata: serde_json::Value,
+    pub message_count: usize,
+    pub metrics: super::trajectories::TrajectoryMetrics,
+}
+
+pub(super) struct CommittedProjection {
+    pub pin: [u8; 32],
+    pub projection: Projection,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct CommitStamp {
+    #[cfg(unix)]
+    identity: (u64, u64, u64, i64, i64, i64, i64),
+}
+
+impl CommitStamp {
+    pub(super) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            metadata.is_file().then(|| Self {
+                identity: (
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.len(),
+                    metadata.mtime(),
+                    metadata.mtime_nsec(),
+                    metadata.ctime(),
+                    metadata.ctime_nsec(),
+                ),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            None
+        }
+    }
+
+    pub(super) fn matches(self, metadata: &std::fs::Metadata) -> bool {
+        Self::from_metadata(metadata) == Some(self)
+    }
+
+    pub(super) fn at(path: &Path) -> Option<Self> {
+        Self::from_metadata(&std::fs::symlink_metadata(path).ok()?)
+    }
+}
 type CaptureFuture = Pin<Box<dyn Future<Output = Option<SnapshotView>> + Send>>;
 type Capture = Box<dyn Fn() -> CaptureFuture + Send + Sync>;
 
@@ -61,6 +111,8 @@ struct Incarnation {
 struct Backing {
     pin: FilePin,
     publishing: FilePin,
+    committed: Option<(u64, CommittedProjection)>,
+    indexed: Option<CommitStamp>,
 }
 
 struct DirtyState {
@@ -135,6 +187,32 @@ impl Source {
     pub(super) fn matches_backing(&self, pin: FilePin) -> bool {
         let backing = self.0.backing.lock().unwrap();
         pin.is_some() && (backing.publishing == pin || backing.pin == pin)
+    }
+
+    pub(super) fn take_projection(&self, version: u64) -> Option<CommittedProjection> {
+        let mut backing = self.0.backing.lock().unwrap();
+        if backing.committed.as_ref()?.0 != version {
+            return None;
+        }
+        backing.committed.take().map(|(_, commit)| commit)
+    }
+
+    pub(super) fn owns_commit(&self, pin: [u8; 32]) -> bool {
+        !self.is_revoked() && self.0.backing.lock().unwrap().pin == Some(pin)
+    }
+
+    pub(super) fn mark_indexed(&self, pin: [u8; 32], stamp: CommitStamp) {
+        let mut backing = self.0.backing.lock().unwrap();
+        if backing.pin == Some(pin) {
+            backing.indexed = Some(stamp);
+        }
+    }
+
+    pub(super) fn indexed_stamp(&self, path: &Path) -> Option<CommitStamp> {
+        if self.is_revoked() || self.0.key.root.join(&self.0.relative_path) != path {
+            return None;
+        }
+        self.0.backing.lock().unwrap().indexed
     }
 
     pub(super) fn revoke(&self) {
@@ -236,6 +314,8 @@ impl Registry {
             backing: Mutex::new(Backing {
                 pin,
                 publishing: None,
+                committed: None,
+                indexed: None,
             }),
             state: Mutex::new(state),
             revoked: AtomicBool::new(false),
@@ -399,10 +479,15 @@ async fn run_source(registry: std::sync::Weak<RegistryInner>, key: SourceKey, sl
                             },
                             sync_directory,
                         );
-                        *source.0.backing.lock().unwrap() = Backing {
-                            pin,
-                            publishing: None,
-                        };
+                        let mut backing = source.0.backing.lock().unwrap();
+                        if backing.pin != pin {
+                            backing.indexed = None;
+                        }
+                        backing.pin = pin;
+                        backing.publishing = None;
+                        let result = result.map(|committed| {
+                            backing.committed = committed.map(|value| (version, value));
+                        });
                         let _ = tx.send(result);
                     });
                 let result = if started.is_ok() {
@@ -460,6 +545,13 @@ pub(super) fn pin_for_bytes(bytes: &[u8]) -> FilePin {
     Some(Sha256::digest(bytes).into())
 }
 
+pub(super) fn verified_commit_stamp(path: &Path, pin: [u8; 32]) -> io::Result<Option<CommitStamp>> {
+    let Some(stamp) = CommitStamp::at(path) else {
+        return Ok(None);
+    };
+    Ok((file_pin(path)? == Some(pin) && CommitStamp::at(path) == Some(stamp)).then_some(stamp))
+}
+
 pub(super) fn file_pin(path: &Path) -> io::Result<FilePin> {
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -474,6 +566,23 @@ pub(super) fn file_pin(path: &Path) -> io::Result<FilePin> {
             return Ok(Some(digest.finalize().into()));
         }
         digest.update(&bytes[..read]);
+    }
+}
+
+struct PinWriter<W> {
+    inner: W,
+    digest: Sha256,
+}
+
+impl<W: Write> Write for PinWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        self.digest.update(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -502,7 +611,7 @@ fn publish_snapshot(
     encode: Encoder,
     current: impl Fn(FilePin) -> bool,
     sync: impl Fn(&Path) -> io::Result<()>,
-) -> Result<(), Failure> {
+) -> Result<Option<CommittedProjection>, Failure> {
     let checked = |relative| {
         super::trajectory_archive::checked_path(root, relative)
             .map_err(|_| Failure::StorageUnavailable)
@@ -516,9 +625,13 @@ fn publish_snapshot(
         .suffix(".tmp")
         .tempfile_in(parent)
         .map_err(|_| Failure::StorageUnavailable)?;
-    {
-        let mut buffered = BufWriter::new(temporary.as_file_mut());
-        encode(&mut buffered).map_err(|error| {
+    let (new_pin, projection) = {
+        let mut writer = PinWriter {
+            inner: temporary.as_file_mut(),
+            digest: Sha256::new(),
+        };
+        let mut buffered = BufWriter::new(&mut writer);
+        let projection = encode(&mut buffered).map_err(|error| {
             if error.is_io() {
                 Failure::StorageUnavailable
             } else {
@@ -526,32 +639,31 @@ fn publish_snapshot(
             }
         })?;
         buffered.flush().map_err(|_| Failure::StorageUnavailable)?;
-    }
+        drop(buffered);
+        (writer.digest.finalize().into(), projection)
+    };
     temporary
         .as_file()
         .sync_all()
         .map_err(|_| Failure::StorageUnavailable)?;
-    let new_pin = file_pin(temporary.path()).map_err(|_| Failure::StorageUnavailable)?;
     let lock_path = relative.with_extension("trajectory.lock");
     let _lock = source_lock(&checked(&lock_path)?)?;
     checked(relative)?;
     if file_pin(&path).map_err(|_| Failure::StorageUnavailable)? != *pin {
         return Err(Failure::SourceConflict);
     }
-    if !current(new_pin) {
+    if !current(Some(new_pin)) {
         return Err(Failure::OwnerUnavailable);
     }
-    atomic_replace(temporary, &path).map_err(|_| Failure::StorageUnavailable)?;
-    *pin = new_pin;
+    replace_file(temporary.path(), &path).map_err(|_| Failure::StorageUnavailable)?;
+    *pin = Some(new_pin);
     for dir in parent.ancestors().take_while(|dir| dir.starts_with(root)) {
         sync(dir).map_err(|_| Failure::DurabilityUncertain)?;
     }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn atomic_replace(temporary: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
-    replace_file(temporary.path(), path)
+    Ok(projection.map(|projection| CommittedProjection {
+        pin: new_pin,
+        projection,
+    }))
 }
 
 #[cfg(not(windows))]
@@ -562,11 +674,6 @@ pub(super) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(unix)]
 fn sync_directory(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
-}
-
-#[cfg(windows)]
-fn atomic_replace(temporary: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
-    replace_file(temporary.path(), path)
 }
 
 #[cfg(windows)]
