@@ -13,6 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 serde_yaml.workspace = true
+sha2.workspace = true
 # Keep Tokio limited to local file I/O and catalog synchronization.
 tokio = { version = "1.43.0", features = ["fs", "io-util", "sync"] }
 tracing.workspace = true

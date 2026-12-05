@@ -13,6 +13,7 @@ pub mod metadata;
 pub mod preflight;
 pub mod provenance;
 pub mod rendering;
+pub mod search;
 pub mod source;
 pub mod staging;
 pub mod tool_manifest;
