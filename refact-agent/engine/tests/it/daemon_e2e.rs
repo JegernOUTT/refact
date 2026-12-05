@@ -220,6 +220,25 @@ async fn packaged_cli_daemon_serves_embedded_skills_without_installing() {
     let ext = format!("/p/{project_id}/v1/ext");
     let registry: Value = daemon.get(&format!("{ext}/registry")).await
         .error_for_status().unwrap().json().await.unwrap();
+    let rows: Vec<_> = registry["skills"].as_array().unwrap().iter()
+        .filter(|row| row["source"] == "builtin_refact").collect();
+    let expected = refact_skills::builtin::index();
+    assert_eq!(rows.len(), expected.len());
+    for embedded in expected {
+        let row = rows.iter().find(|row| row["name"] == embedded.id)
+            .unwrap_or_else(|| panic!("missing embedded pack {}", embedded.id));
+        assert_eq!(row["description"], embedded.description);
+        assert_eq!(row["scope"], "builtin");
+        assert_eq!(row["read_only"], true);
+        assert_eq!(row["file_path"], "");
+        assert!(row.get("body").is_none());
+        let detail: Value = daemon.get(&format!("{ext}/skills/{}", embedded.id)).await
+            .error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(detail["source"], "builtin_refact");
+        assert_eq!(detail["body"].as_str().unwrap().trim(),
+            refact_skills::builtin::load_body(embedded.id).unwrap().trim());
+    }
+    assert!(!project.path().join(".refact/skills").exists());
     let python = "builtin:capability:refact-python-code-mode";
     let row = registry["skills"].as_array().unwrap().iter()
         .find(|row| row["name"] == python).expect("embedded Code Mode capability");
@@ -239,6 +258,254 @@ async fn packaged_cli_daemon_serves_embedded_skills_without_installing() {
     assert!(!project.path().join(".refact/skills").join(python).exists());
     assert!(!project.path().join(".refact/skills/refact-python-code-mode").exists());
     daemon.shutdown().await;
+}
+
+/// The Skills UI's real HTTP path through the daemon and its owned project worker.
+/// The configured registry is a local fake marketplace, not a public catalog or
+/// a network transport substitute. A second project skill exercises independent
+/// search/enable/save, while the first verifies install visibility and update.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned daemon E2E runner and atomic directory exchange"]
+async fn daemon_skill_marketplace_review_install_save_and_update() {
+    use std::{collections::BTreeMap, fs, path::Path};
+
+    fn write(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        fn walk(base: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    walk(base, &path, files);
+                } else {
+                    assert!(entry.file_type().unwrap().is_file());
+                    files.insert(
+                        path.strip_prefix(base).unwrap().to_str().unwrap().into(),
+                        fs::read(&path).unwrap(),
+                    );
+                }
+            }
+        }
+        let mut files = BTreeMap::new();
+        walk(root, root, &mut files);
+        files
+    }
+
+    async fn value(response: reqwest::Response) -> Value {
+        let status = response.status();
+        let path = response.url().path().to_owned();
+        let raw = response.text().await.unwrap();
+        let body: Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("HTTP {status} at {path}: {error}: {raw}"));
+        assert!(status.is_success(), "HTTP {status} at {path}: {body}");
+        body
+    }
+
+    fn approval(staged: &Value) -> Value {
+        assert!(staged["stage_id"].is_string());
+        assert!(staged["review"]["digest"].is_string());
+        json!({"stage_id": staged["stage_id"], "digest": staged["review"]["digest"]})
+    }
+
+    fn manifest(name: &str, version: &str) -> String {
+        format!("---\nname: {name}\ndescription: Fixture for {name}\n---\nWORKER-SKILL-{version}\n")
+    }
+
+    assert!(e2e_enabled());
+    let dirs = E2eDirs::new();
+    dirs.write_daemon_config(1800);
+    let project = make_project("worker-skill-marketplace");
+    let root = project.path();
+    let registry = root.join("registry");
+    let installed = root.join(".refact/skills");
+    let names = ["worker-install", "worker-snapshot"];
+    let entries = names.map(|name| {
+        let pack = registry.join(name);
+        write(&pack.join("SKILL.md"), &manifest(name, "V1"));
+        write(&pack.join("references/obsolete.md"), "reviewed companion V1");
+        if name == names[1] {
+            let schema = json!({"type":"object", "additionalProperties":false,
+                "required":["label"], "properties":{"label":{"type":"string"}}});
+            write(&pack.join("tools.json"), &json!({"schema_version":1,"tools":[{
+                "id":"fixture/echo@v1", "description":"Echo a fixture label",
+                "entrypoint":"echo.py", "input_schema":schema, "output_schema":schema,
+                "limits":{"timeout_ms":3000,"max_input_bytes":256,"max_output_bytes":256}
+            }]}).to_string());
+            write(&pack.join("echo.py"), "ARGS\n");
+        }
+        // This would make an observable file if run. It is never invoked.
+        let sentinel = root.join(format!("{name}-ran"));
+        write(
+            &pack.join("scripts/no_run.py"),
+            &format!("from pathlib import Path\nPath({sentinel:?}).touch()\n"),
+        );
+        json!({"id": name, "name": name, "description": "Worker fixture",
+               "path": name})
+    });
+    write(
+        &registry.join("marketplace.json"),
+        &json!({"name": "Fixture Registry", "skills": entries}).to_string(),
+    );
+    let bundled: Value = serde_json::from_str(include_str!(
+        "../../src/yaml_configs/extensions_marketplace_sources.json"
+    )).unwrap();
+    let mut sources = bundled["sources"].as_array().unwrap().clone();
+    // Listing may warm enabled remote sources before filtering by source ID.
+    for source in &mut sources {
+        source["enabled"] = json!(false);
+    }
+    sources.push(json!({"id":"fixture-registry", "label":"Fixture Registry",
+        "enabled":true, "builtin":false, "removable":true,
+        "source_kind":"user_github", "repo_url":registry,
+        "supported_kinds":["skill"], "parser_mode":"manifest"}));
+    let config = dirs.home_dir.join(".config");
+    write(&config.join("refact/extensions_marketplace_sources.json"),
+        &json!({"sources": sources}).to_string());
+    let env = [("REFACT_DISABLE_SCHEDULER", "1"), ("REFACT_DAEMON_NO_UPGRADE", "1"),
+        ("XDG_CONFIG_HOME", config.to_str().unwrap())];
+    // Creating a chat needs an available model, but none of these user actions
+    // may contact it. A bound, unserved loopback endpoint witnesses this.
+    let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    write(
+        &config.join("refact/providers.d/localstub.yaml"),
+        &format!(concat!(
+            "base_provider: custom\ndisplay_name: Local stub\nenabled: true\napi_key: local-only\n",
+            "chat_endpoint: http://{}/v1/chat/completions\nwire_format: openai_chat_completions\n",
+            "enabled_models: [fixture]\ncustom_models:\n  fixture:\n    n_ctx: 32768\n",
+            "    supports_tools: true\n    max_output_tokens: 2048\n"
+        ), provider.local_addr().unwrap()),
+    );
+    let daemon = DaemonProcess::start_with_extra_env(&dirs, &env).await;
+    let opened = open_project(&daemon, root).await;
+    let project_id = opened["project_id"].as_str().unwrap();
+    assert_project_worker_ready(&daemon, project_id).await;
+    let api = format!("/p/{project_id}/v1");
+    let market = format!("{api}/skills/marketplace");
+    let create = |id: &str| json!({"client_request_id": id, "seed": {"model": "localstub/fixture"}});
+    let chat = value(daemon.post_json(&format!("{api}/chats"), create("skills-main")).await).await;
+    let other = value(daemon.post_json(&format!("{api}/chats"), create("skills-other")).await).await;
+    let temp = format!("{api}/skills/temporary/{}", chat["chat_id"].as_str().unwrap());
+    let other_temp = format!("{api}/skills/temporary/{}", other["chat_id"].as_str().unwrap());
+
+    let q = format!("{market}?source=fixture-registry&q=worker-install");
+    let initial = value(daemon.get(&q).await).await;
+    assert_eq!(initial["items"].as_array().unwrap().len(), 1);
+    assert_eq!(initial["items"][0]["installed_scopes"], json!([]));
+    let inspect = |name: &str| json!({"source": format!("marketplace:fixture-registry/{name}")});
+    let inspected = value(daemon.post_json(&format!("{market}/inspect"), inspect(names[0])).await).await;
+    assert_eq!(inspected["verification"], "pack_validated_not_trusted");
+    assert_eq!(inspected["results"][0]["installed"], false);
+    let stage = value(daemon.post_json(&format!("{market}/stage"), json!({
+        "source": inspect(names[0])["source"], "scope": "local",
+        "candidate_id": inspected["results"][0]["candidate_id"]
+    })).await).await;
+    assert!(stage["review"].to_string().contains("scripts/no_run.py"));
+    assert!(!installed.exists());
+    assert_eq!(value(daemon.get(&temp).await).await, json!([]));
+    let mut bad = approval(&stage);
+    bad["digest"] = json!("0".repeat(64));
+    assert_eq!(daemon.post_json(&format!("{market}/install"), bad).await.status(), 409);
+    assert_eq!(value(daemon.get(&q).await).await["items"], initial["items"]);
+    assert!(!installed.exists());
+    let installed_approval = approval(&stage);
+    value(daemon.post_json(&format!("{market}/install"), installed_approval.clone()).await).await;
+    assert_eq!(value(daemon.get(&q).await).await["items"][0]["installed_scopes"], json!(["local"]));
+    assert_eq!(value(daemon.get(&temp).await).await, json!([]));
+    assert_eq!(daemon.post_json(&format!("{market}/install"), installed_approval).await.status(), 409);
+
+    let staged = value(daemon.post_json(&format!("{temp}/stage"), inspect(names[1])).await).await;
+    let snapshot_origin = tree(&registry.join(names[1]));
+    assert_eq!(value(daemon.get(&temp).await).await, json!([]));
+    assert!(!installed.join(names[1]).exists());
+    let enabled = value(daemon.post_json(&format!("{temp}/enable"), approval(&staged)).await).await;
+    assert_eq!(enabled["saved"], false);
+    assert_eq!(enabled["has_tools"], true);
+    assert_eq!(enabled["tools_authorized"], false);
+    assert_eq!(value(daemon.get(&other_temp).await).await, json!([]));
+    assert!(!installed.join(names[1]).exists());
+    let snapshot = json!({"stage_id": enabled["snapshot_id"], "digest": enabled["digest"]});
+    assert_eq!(daemon.post_json(&format!("{other_temp}/stage-save"), snapshot.clone()).await.status(), 409);
+    assert_eq!(daemon.post_json(&format!("{other_temp}/tools"), snapshot.clone()).await.status(), 409);
+    let granted = value(daemon.post_json(&format!("{temp}/tools"), snapshot.clone()).await).await;
+    assert_eq!(granted["tools_authorized"], true);
+    assert_eq!(granted["revision"], enabled["revision"]);
+    assert!(!installed.join(names[1]).exists());
+    // Mutate upstream before review of Save. The saved bytes must be the activated revision.
+    write(&registry.join(names[1]).join("SKILL.md"), &manifest(names[1], "V2"));
+    let save = value(daemon.post_json(&format!("{temp}/stage-save"), snapshot).await).await;
+    assert!(!installed.join(names[1]).exists());
+    let saved = value(daemon.post_json(&format!("{temp}/save"), approval(&save)).await).await;
+    assert_eq!(saved["saved"], true);
+    assert_eq!(saved["revision"], enabled["revision"]);
+    let receipt = ".refact-skill-install.json";
+    let mut saved_files = tree(&installed.join(names[1]));
+    let saved_receipt = saved_files.remove(receipt).unwrap();
+    assert_eq!(saved_files, snapshot_origin);
+    assert_eq!(value(daemon.get(&other_temp).await).await, json!([]));
+    daemon.shutdown().await;
+
+    let daemon = DaemonProcess::start_with_extra_env(&dirs, &env).await;
+    let opened = open_project(&daemon, root).await;
+    assert_eq!(opened["project_id"], project_id);
+    assert_project_worker_ready(&daemon, project_id).await;
+    let chat = value(daemon.post_json(&format!("{api}/chats"), create("skills-restarted")).await).await;
+    let fresh_temp = format!("{api}/skills/temporary/{}", chat["chat_id"].as_str().unwrap());
+    assert_eq!(value(daemon.get(&fresh_temp).await).await, json!([]));
+    assert_eq!(fs::read(installed.join(names[1]).join(receipt)).unwrap(), saved_receipt);
+    let update = format!("{api}/skills/update");
+    for name in names {
+        let target = installed.join(name);
+        let upstream = registry.join(name);
+        write(&target.join("local-edit.md"), "remove on approval");
+        write(&target.join("SKILL.md"), &manifest(name, "LOCAL-DRIFT"));
+        let baseline = tree(&target);
+        let request = json!({"skill_id": name, "scope": "local"});
+        write(&upstream.join("SKILL.md"), "not a skill");
+        let invalid = value(daemon.post_json(&format!("{update}/stage"), request.clone()).await).await;
+        assert_eq!(invalid["status"], "upstream_unavailable");
+        assert_eq!(tree(&target), baseline);
+        write(&upstream.join("SKILL.md"), &manifest(name, "V3"));
+        fs::remove_file(upstream.join("references/obsolete.md")).unwrap();
+        fs::remove_dir(upstream.join("references")).unwrap();
+        let stale = value(daemon.post_json(&format!("{update}/stage"), request.clone()).await).await;
+        write(&target.join("local-edit.md"), "edit raced with review");
+        let raced = tree(&target);
+        let mut decision = approval(&stale);
+        decision["confirmed"] = json!(true);
+        assert_eq!(daemon.post_json(&format!("{update}/decide"), decision).await.status(), 409);
+        assert_eq!(tree(&target), raced);
+        write(&target.join("local-edit.md"), "remove on approval");
+        for confirmed in [false, true] {
+            let plan = value(daemon.post_json(&format!("{update}/stage"), request.clone()).await).await;
+            assert_eq!(plan["status"], "update_available");
+            assert!(plan["review"].to_string().contains("references/obsolete.md"));
+            assert!(plan["review"].to_string().contains("local-edit.md"));
+            assert_eq!(tree(&target), baseline);
+            let mut decision = approval(&plan);
+            decision["confirmed"] = json!(confirmed);
+            let outcome = value(daemon.post_json(&format!("{update}/decide"), decision).await).await;
+            if !confirmed {
+                assert_eq!(outcome["status"], "cancelled");
+                assert_eq!(tree(&target), baseline);
+            } else {
+                assert_eq!(outcome["status"], "updated");
+                let mut updated = tree(&target);
+                assert_ne!(updated.remove(receipt).unwrap(), baseline[receipt]);
+                assert_eq!(updated, tree(&upstream));
+            }
+        }
+        assert!(!root.join(format!("{name}-ran")).exists());
+    }
+    assert_eq!(value(daemon.get(&fresh_temp).await).await, json!([]));
+    assert_eq!(daemon.post_json(&format!("{fresh_temp}/deactivate"), json!({})).await.status(), 404);
+    daemon.shutdown().await;
+    assert!(tokio::time::timeout(Duration::from_millis(100), provider.accept()).await.is_err(),
+        "Skill discovery, review, install, enable and save must not contact a provider");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -12,3 +12,4 @@ x-catalog:
   reviewed: true
 ---
 Start with [the reference](references/REFERENCE.md) before manipulating PDF files.
+For a report, use [the summary template](assets/template.txt).

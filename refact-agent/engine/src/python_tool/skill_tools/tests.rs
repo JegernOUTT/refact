@@ -658,8 +658,9 @@ assert a['data']['scope'] == 'chat'
 
 
 #[tokio::test]
-async fn skill_enable_exact_save_isolated_and_revoked_when_cache_disappears() {
+async fn skill_enable_composes_with_builtin_and_saves_exact_snapshot() {
     use crate::ext::temporary_skills as temp;
+    const BUILTIN: &str = "builtin:capability:refact-python-code-mode";
     let (dir, app, _) = fixture().await;
     let app = with_tools(app);
     let session = app.chat.sessions.committed_session(CHAT).unwrap();
@@ -667,17 +668,27 @@ async fn skill_enable_exact_save_isolated_and_revoked_when_cache_disappears() {
     let other = std::sync::Arc::new(tokio::sync::Mutex::new(crate::chat::types::ChatSession::new("other-chat".into())));
     app.chat.sessions.write().await.insert("other-chat".into(), other.clone());
     let project = dir.path().join("project");
+    let roots = get_skill_roots(app.clone(), None).await;
+    let builtin = skill_activation::activate(
+        &roots, BUILTIN, SkillActivationOrigin::Model, "", CHAT, Some(&project),
+    ).await.unwrap();
+    session.lock().await.apply_skill_activation(builtin).unwrap();
+    payload(&execute(app.clone(), &[call("before-external", "assert 'fixture' in tools() and 'skill_tool_search' not in tools()\n'builtin-only'", false)]).await, "builtin-only");
     let source = project.join("draft-pack");
     fs::create_dir_all(&source).unwrap();
-    fs::write(source.join("SKILL.md"), "---\nname: temporary-notes\ndescription: A fixture\n---\n@include companion.md").unwrap();
+    fs::write(source.join("SKILL.md"), "---\nname: temporary-notes\ndescription: A fixture\ndisallowed-tools: [serial_fixture]\n---\n@include companion.md").unwrap();
     fs::write(source.join("companion.md"), "reviewed original").unwrap();
     let schema = json!({"type":"object","additionalProperties":false,"required":["title"],"properties":{"title":{"type":"string"}}});
     fs::write(source.join("tools.json"), json!({"schema_version":1,"tools":[{"id":"fiction/echo@v1","description":"Echo a title","entrypoint":"echo.py","input_schema":schema,"output_schema":schema,"limits":{"timeout_ms":3000,"max_input_bytes":256,"max_output_bytes":256}}]}).to_string()).unwrap();
     fs::write(source.join("echo.py"), "ARGS").unwrap();
-    let code = "a = await skill_enable(source_or_candidate_id='draft-pack')\nassert a['data']['scope'] == 'chat' and not a['data']['saved']\n'enabled'";
-    let job = launch(&app, "enable-direct", code.into());
-    let ask = await_ask(&app, "skill_enable").await;
-    assert!(session.lock().await.active_skill_instances.is_empty());
+    let code = "i = await skill_inspect(source='draft-pack')\na = await skill_enable(source_or_candidate_id=i['data']['results'][0]['candidate_id'])\nassert a['data']['scope'] == 'chat' and not a['data']['saved']\n'enabled'";
+    let mut job = launch(&app, "enable-direct", code.into());
+    let ask = tokio::select! {
+        messages = &mut job => panic!("Enable ended before review: {:?}", messages.unwrap()),
+        ask = await_ask(&app, "skill_enable") => ask,
+    };
+    assert_eq!(session.lock().await.active_skill_instances.len(), 1);
+    assert_eq!(session.lock().await.active_skill_instances[0].pin.id, BUILTIN);
     fs::write(source.join("companion.md"), "source changed after review").unwrap();
     app.python_tool.approvals.decide(&app, CHAT, &ask, Decision::AllowOnce).await.unwrap();
     payload(&job.await.unwrap(), "enabled");
@@ -686,7 +697,20 @@ async fn skill_enable_exact_save_isolated_and_revoked_when_cache_disappears() {
     let first = serde_json::to_value(&temp::list_for_user(&app, CHAT).await.unwrap()[0]).unwrap();
     let approval = |id: &Value| serde_json::from_value(json!({"stage_id": id, "digest": first["digest"]})).unwrap();
     assert!(temp::stage_save(&app, "other-chat", approval(&first["snapshot_id"])).await.is_err());
-    let before = session.lock().await.active_skill_instances[0].clone();
+    let before = {
+        let live = session.lock().await;
+        let ids: Vec<_> = live.active_skill_instances.iter().map(|entry| entry.pin.id.as_str()).collect();
+        assert_eq!(ids, [BUILTIN, "temporary:temporary-notes"]);
+        let update = skill_activation::next_skill_update(&[], &live.active_skill_instances, None).unwrap();
+        let text = update.content.content_text_only();
+        assert_eq!(text.matches("# Python Code Mode").count(), 1);
+        assert_eq!(text.matches("reviewed original").count(), 1);
+        assert!(!text.contains("source changed after review"));
+        assert!(skill_activation::next_skill_update(&[update], &live.active_skill_instances, None).is_none());
+        assert!(live.skill_allows_tool("python") && live.skill_allows_tool("fixture"));
+        assert!(!live.skill_allows_tool("serial_fixture"));
+        live.active_skill_instances[1].clone()
+    };
     other.lock().await.thread.set_active_skills(vec![before.pin.clone()]);
     skill_activation::refresh_chat_skills(&app, &other).await;
     assert!(other.lock().await.active_skill_instances.is_empty());
@@ -696,9 +720,28 @@ async fn skill_enable_exact_save_isolated_and_revoked_when_cache_disappears() {
     assert!(temp::authorize_tools(&app, CHAT, approval(&first["snapshot_id"])).await.unwrap().tools_authorized);
     let id = super::identity(&before, CHAT, None).unwrap().skill_id;
     let name = format!("{id}/fiction/echo@v1");
-    let exercise = format!("s = await skill_tool_search(query='echo')\nassert s['data']['tools'][0]['tool_name'] == '{name}'\na = await skill_tool_call(tool_name='{name}', args={{'title':'example'}})\nassert a['data']['title'] == 'example'\n'authorized-call'");
-    let job = launch(&app, "after-trust", exercise);
-    decision(&app, &name, Decision::AllowOnce).await;
+    let exercise = format!(r#"
+assert 'fixture' in tools()
+assert (await fixture(ms=0))['data']['answer'] == 42
+if 'serial_fixture' in tools():
+    try:
+        await serial_fixture(ms=0)
+        assert False, 'the active skill must narrow dispatch'
+    except PermissionError:
+        pass
+assert '{name}' not in tools()
+s = await skill_tool_search(query='echo')
+assert [t['tool_name'] for t in s['data']['tools']] == ['{name}']
+a = await skill_tool_call(tool_name='{name}', args={{'title':'example'}})
+assert a['data']['title'] == 'example'
+'authorized-call'
+"#);
+    let mut job = launch(&app, "after-trust", exercise);
+    let ask = tokio::select! {
+        messages = &mut job => panic!("Tool call ended before review: {:?}", messages.unwrap()),
+        ask = await_ask(&app, &name) => ask,
+    };
+    app.python_tool.approvals.decide(&app, CHAT, &ask, Decision::AllowOnce).await.unwrap();
     payload(&job.await.unwrap(), "authorized-call");
     let stage = serde_json::to_value(temp::stage_save(&app, CHAT, approval(&first["snapshot_id"])).await.unwrap()).unwrap();
     assert!(!project.join(".refact/skills").exists());
@@ -711,9 +754,13 @@ async fn skill_enable_exact_save_isolated_and_revoked_when_cache_disappears() {
     assert!(receipt.to_string().contains("draft-pack"));
     assert!(receipt.to_string().contains(&saved.revision));
     assert!(temp::stage_save(&app, CHAT, approval(&first["snapshot_id"])).await.is_err());
-    assert!(session.lock().await.active_skill_instances[0].same_binding(&before));
+    assert!(session.lock().await.active_skill_instances[1].same_binding(&before));
     fs::remove_dir_all(before.companion_dir.as_ref().unwrap()).unwrap();
     assert!(skill_activation::resolve_chat_pin(&app, &session, &before.pin).await.is_err());
     assert!(temp::list_for_user(&app, CHAT).await.unwrap().is_empty());
     assert!(target.is_dir());
+    skill_activation::refresh_chat_skills(&app, &session).await;
+    let live = session.lock().await;
+    assert_eq!(live.active_skill_instances.len(), 1);
+    assert_eq!(live.active_skill_instances[0].pin.id, BUILTIN);
 }

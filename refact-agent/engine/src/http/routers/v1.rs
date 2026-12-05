@@ -1118,12 +1118,12 @@ fn marketplace_skills_routes() -> Router<AppState> {
         .route("/skills/marketplace/stage", post(handle_v1_skills_marketplace_stage))
         .route("/skills/update/stage", post(skill_update_stage))
         .route("/skills/update/decide", post(skill_update_decide))
-        .route("/skills/temporary/{chat_id}", get(skills_marketplace::temporary_list))
-        .route("/skills/temporary/{chat_id}/stage", post(skills_marketplace::temporary_stage))
-        .route("/skills/temporary/{chat_id}/enable", post(skills_marketplace::temporary_enable))
-        .route("/skills/temporary/{chat_id}/stage-save", post(skills_marketplace::temporary_stage_save))
-        .route("/skills/temporary/{chat_id}/save", post(skills_marketplace::temporary_save))
-        .route("/skills/temporary/{chat_id}/tools", post(skills_marketplace::temporary_tools))
+        .route("/skills/temporary/:chat_id", get(skills_marketplace::temporary_list))
+        .route("/skills/temporary/:chat_id/stage", post(skills_marketplace::temporary_stage))
+        .route("/skills/temporary/:chat_id/enable", post(skills_marketplace::temporary_enable))
+        .route("/skills/temporary/:chat_id/stage-save", post(skills_marketplace::temporary_stage_save))
+        .route("/skills/temporary/:chat_id/save", post(skills_marketplace::temporary_save))
+        .route("/skills/temporary/:chat_id/tools", post(skills_marketplace::temporary_tools))
         .route(
             "/skills/marketplace/install",
             post(handle_v1_skills_marketplace_install),
