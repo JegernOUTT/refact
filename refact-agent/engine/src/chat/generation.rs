@@ -2087,7 +2087,8 @@ async fn start_generation_iteration(
     }
 
     ensure_session_preamble(app.clone(), session_arc.clone()).await;
-    crate::ext::skill_activation::refresh_chat_skills(app, session_arc).await;
+    let startup = crate::ext::skill_activation::StartupWorkflow::for_mode(&thread.mode);
+    crate::ext::skill_activation::refresh_chat_skills_with_startup(app, session_arc, startup).await;
     if let Err(error) = prepare_review_context_at_boundary(app, session_arc, &chat_id).await {
         let abort_flag = session_arc.lock().await.abort_flag.clone();
         return GenerationAttemptStart::Generated {
@@ -3697,6 +3698,10 @@ async fn run_llm_generation_with_progress(
                 session.increment_version();
                 session.touch();
             }
+        }
+        if !crate::ext::skill_activation::startup_matches(&thread.mode, &session.active_skill_instances) {
+            return Err("Startup skill changed while preparing the request. Retry the reply."
+                .to_owned().into());
         }
         if !session.has_pending_tool_result_window() {
             let index = tools.iter().any(|tool| tool.name == "activate_skill")
@@ -6388,7 +6393,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn review_context_production_iteration_precedes_generated_assistant() {
+    async fn skill_activation_builtin_review_precedes_first_provider_request() {
         let (_temp, app, session, _ccx, _) =
             crate::review::context::tests::review_bound_test_session().await;
         {
@@ -6403,10 +6408,22 @@ mod tests {
             .await
             .expect("listener");
         let address = listener.local_addr().expect("address");
-        let (_calls, server) = super::super::generation_retry_tests::serve_statuses(
-            listener, vec![(200, None,
-                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")],
-        ).await;
+        let provider = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = super::super::generation_retry_tests::read_provider_request(&mut socket).await;
+            let answer = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len(),
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8(request).unwrap()
+        });
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(
             "test/review-iteration".into(),
@@ -6439,7 +6456,7 @@ mod tests {
             let mut live = session.lock().await;
             live.messages.insert(0, make_user_msg("Review the change"));
             live.thread.model = "test/review-iteration".into();
-            live.thread.mode = "agent".into();
+            live.thread.mode = "review".into();
             live.thread.title = "Review iteration".into();
             live.thread.is_title_generated = true;
             live.thread.auto_compact_enabled = Some(false);
@@ -6470,7 +6487,9 @@ mod tests {
         })
         .await
         .expect("bounded generation");
-        server.abort();
+        let request = provider.await.expect("first provider request");
+        assert!(request.contains("# Review workflow"));
+        assert!(!request.contains("### Reading Code Mode results"));
         let live = session.lock().await;
         let context_index = live
             .messages
@@ -6490,6 +6509,11 @@ mod tests {
             })
             .expect("generated assistant");
         assert!(context_index < assistant_index);
+        let startup_index = live.messages.iter().position(|message| {
+            crate::ext::skill_activation::is_skill_update(message)
+                && message.content.content_text_only().contains("# Review workflow")
+        }).expect("production generation must admit the startup workflow");
+        assert!(startup_index < assistant_index);
     }
 
     #[tokio::test]

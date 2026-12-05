@@ -7,7 +7,7 @@ export interface SkillRegistryItem {
   description: string;
   source: string;
   source_label: string;
-  scope: "global" | "local" | "plugin";
+  scope: "global" | "local" | "plugin" | "builtin";
   read_only: boolean;
   file_path: string;
 }

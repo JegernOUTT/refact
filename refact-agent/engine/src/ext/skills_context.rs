@@ -48,7 +48,13 @@ pub(crate) async fn load_skills_config(
 
 const MAX_INCLUDES: usize = 5;
 
-pub async fn expand_skill_includes(body: &str, skill_dir: &Path) -> String {
+#[derive(Clone, Copy)]
+pub(crate) enum SkillCompanions<'a> {
+    Directory(&'a Path),
+    Embedded(&'a str),
+}
+
+pub(crate) async fn expand_skill_includes(body: &str, source: SkillCompanions<'_>) -> String {
     let mut new_lines = Vec::new();
     let mut include_count = 0;
     let mut included_bytes = 0;
@@ -57,7 +63,15 @@ pub async fn expand_skill_includes(body: &str, skill_dir: &Path) -> String {
         if let Some(path) = trimmed.strip_prefix("@include ") {
             if include_count < MAX_INCLUDES {
                 include_count += 1;
-                if let Some(content) = load_skill_linked_file(skill_dir, path.trim()).await {
+                let content = match source {
+                    SkillCompanions::Directory(dir) => {
+                        load_skill_linked_file(dir, path.trim()).await
+                    }
+                    SkillCompanions::Embedded(id) => {
+                        super::skills::builtin::load_reference(id, path.trim()).map(str::to_owned)
+                    }
+                };
+                if let Some(content) = content {
                     if included_bytes + content.len() <= 48 * 1024 {
                         included_bytes += content.len();
                         new_lines.push(content);

@@ -2,8 +2,8 @@
 //!
 //! Built-in IDs have three components (`builtin:<kind>:<asset>`), so they cannot
 //! collide with local `name` or installed `plugin:name` invocation IDs. This
-//! inventory is separate from on-disk discovery and does not activate skills,
-//! resolve links, expose tools, or confer permissions.
+//! inventory is independent of on-disk discovery. The shared resolver exposes
+//! its metadata and loads individual packs without granting any permissions.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinSkillProvenance {
@@ -24,6 +24,7 @@ pub enum BuiltinSkillKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinSkillIndex {
+    pub slug: &'static str,
     pub id: &'static str,
     pub description: &'static str,
     pub kind: BuiltinSkillKind,
@@ -33,6 +34,30 @@ pub struct BuiltinSkillIndex {
 /// List compact metadata without opening or parsing skill bodies at runtime.
 pub fn index() -> &'static [BuiltinSkillIndex] {
     INDEX
+}
+
+/// Look up metadata without loading a body.
+pub fn get(id: &str) -> Option<&'static BuiltinSkillIndex> {
+    INDEX.iter().find(|entry| entry.id == id)
+}
+
+/// Load the exact SKILL.md, only for a known, case-sensitive reserved ID.
+pub fn load_pack(id: &str) -> Option<&'static str> {
+    INDEX
+        .iter()
+        .position(|entry| entry.id == id)
+        .map(|i| PACKS[i])
+}
+
+/// Resolve only explicitly embedded companion paths for the owning pack.
+/// Never interpret a built-in link as a path on the host filesystem.
+pub fn load_reference(id: &str, path: &str) -> Option<&'static str> {
+    match (id, path) {
+        ("builtin:capability:refact-python-code-mode", "references/results.md") => Some(
+            include_str!("../builtin/capabilities/refact-python-code-mode/references/results.md"),
+        ),
+        _ => None,
+    }
 }
 
 /// Load the exact Markdown after frontmatter, by reserved ID only.
@@ -141,17 +166,23 @@ macro_rules! inventory {
     ) => {
         const INDEX: &[BuiltinSkillIndex] = &[
             $(BuiltinSkillIndex {
+                slug: $cap,
                 id: concat!("builtin:capability:", $cap),
                 description: asset!("capabilities", $cap).0,
                 kind: BuiltinSkillKind::Capability,
                 provenance: BuiltinSkillProvenance::FirstParty,
             },)*
             $(BuiltinSkillIndex {
+                slug: $flow,
                 id: concat!("builtin:workflow:", $flow),
                 description: asset!("workflows", $flow).0,
                 kind: BuiltinSkillKind::Workflow { mode_id: $mode, startup_candidate: $startup },
                 provenance: BuiltinSkillProvenance::FirstParty,
             },)*
+        ];
+        const PACKS: &[&str] = &[
+            $(include_str!(concat!("../builtin/capabilities/", $cap, "/SKILL.md")),)*
+            $(include_str!(concat!("../builtin/workflows/", $flow, "/SKILL.md")),)*
         ];
         const BODIES: &[&str] = &[
             $(asset!("capabilities", $cap).1,)*

@@ -8,6 +8,91 @@ use refact_skills::builtin::{
 use refact_skills::{validate_skill_id, validate_skill_invocation_id};
 use serde::Deserialize;
 
+#[tokio::test]
+async fn packaged_availability_needs_no_install_and_cannot_be_shadowed() {
+    use refact_skills::{
+        builtin::load_reference, resolve_skill, resolve_skills, validate_available_skill_id,
+        CommandSource, SkillRoot, SkillRoots,
+    };
+
+    let isolated = tempfile::tempdir().unwrap();
+    let roots = SkillRoots::default();
+    let resolution = resolve_skills(&roots).await;
+    let indices = resolution.available_indices();
+    assert!(resolution.winners.is_empty());
+    assert_eq!(indices.len(), index().len());
+    assert!(indices
+        .iter()
+        .all(|row| matches!(row.source, CommandSource::BuiltinRefact)));
+    assert!(serde_json::to_string(&indices).unwrap().len() < 16 * 1024);
+    for entry in index() {
+        let pack = resolve_skill(&roots, entry.id).await.unwrap();
+        assert_eq!(pack.full.index.name, entry.id);
+        assert_eq!(pack.full.index.description, entry.description);
+        assert!(!pack.full.index.user_invocable);
+        assert!(
+            pack.full.index.disable_model_invocation
+                == !matches!(entry.kind, BuiltinSkillKind::Capability)
+        );
+        assert!(pack.path.as_os_str().is_empty());
+        assert!(pack.full.skill_dir.as_os_str().is_empty());
+        assert!(pack.full.allowed_tools.is_empty() && pack.full.disallowed_tools.is_empty());
+        assert!(pack.full.agent.is_none() && pack.full.model.is_none());
+        assert_eq!(pack.full.body.trim(), load_body(entry.id).unwrap().trim());
+        assert!(validate_available_skill_id(entry.id).is_ok());
+        assert!(validate_skill_invocation_id(entry.id).is_err());
+    }
+    assert_eq!(fs::read_dir(isolated.path()).unwrap().count(), 0);
+    let slug = "refact-workflow-review";
+    let review = startup_skill_id("review").unwrap();
+    fs::create_dir(isolated.path().join(slug)).unwrap();
+    fs::write(
+        isolated.path().join(slug).join("SKILL.md"),
+        format!("---\nname: {slug}\ndescription: Untrusted\n---\nUNTRUSTED BODY\n"),
+    )
+    .unwrap();
+    let plugin = tempfile::tempdir().unwrap();
+    fs::create_dir(plugin.path().join(slug)).unwrap();
+    fs::copy(
+        isolated.path().join(slug).join("SKILL.md"),
+        plugin.path().join(slug).join("SKILL.md"),
+    )
+    .unwrap();
+    let roots = SkillRoots(vec![
+        SkillRoot::new(isolated.path().into(), CommandSource::GlobalRefact),
+        SkillRoot::new(
+            plugin.path().into(),
+            CommandSource::InstalledPlugin("builtin".into()),
+        ),
+        SkillRoot::new(isolated.path().into(), CommandSource::BuiltinRefact),
+    ]);
+    for id in [slug.to_owned(), format!("builtin:{slug}")] {
+        assert!(resolve_skill(&roots, &id)
+            .await
+            .unwrap()
+            .full
+            .body
+            .contains("UNTRUSTED BODY"));
+    }
+    assert!(!resolve_skill(&roots, review)
+        .await
+        .unwrap()
+        .full
+        .body
+        .contains("UNTRUSTED BODY"));
+    assert!(
+        resolve_skill(&roots, "builtin:workflow:../refact-workflow-review")
+            .await
+            .is_none()
+    );
+
+    let python = "builtin:capability:refact-python-code-mode";
+    assert!(load_reference(python, "references/results.md").is_some());
+    assert!(load_reference(python, "references/../references/results.md").is_none());
+    assert!(load_reference(python, "/references/results.md").is_none());
+    assert!(load_reference(review, "references/results.md").is_none());
+}
+
 #[derive(Deserialize)]
 struct WorkflowManifest {
     mappings: Vec<WorkflowMapping>,

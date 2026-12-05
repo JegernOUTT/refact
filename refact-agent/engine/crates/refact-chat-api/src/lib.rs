@@ -719,6 +719,8 @@ pub enum SkillActivationOrigin {
     Automatic,
     Preload,
     Automation,
+    /// Selected by an engine-owned entry point, not replayed from a client pin.
+    BuiltinStartup,
 }
 
 /// A chat-owned activation pin. The engine resolves the pack again before using it;

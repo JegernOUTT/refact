@@ -14,3 +14,5 @@ user-invocable: false
 ```python
 help("read") if "read" in tools() else help()
 ```
+
+@include references/results.md
