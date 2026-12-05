@@ -134,7 +134,7 @@ fn durable_records_reject_unsupported_malformed_or_secret_bearing_input() {
 }
 
 #[test]
-fn prepare_update_refuses_to_infer_a_source_or_overwrite_drift() {
+fn prepare_update_refuses_to_infer_a_source_and_binds_local_drift() {
     let receipt = fixture_receipt();
     let local = one_file(ORIGINAL);
     let requested_id = id(InstallScope::Local);
@@ -174,10 +174,13 @@ fn prepare_update_refuses_to_infer_a_source_or_overwrite_drift() {
         .unwrap(),
     ];
     for tree in drifted {
-        assert_eq!(
-            prepare_update(&requested_id, Some(&receipt), Some(&tree)).unwrap_err(),
-            UpdateConflict::LocalTreeChanged
-        );
+        let baseline = prepare_update(&requested_id, Some(&receipt), Some(&tree)).unwrap();
+        let upstream = StagedSkill::new(branch(), commit(COMMIT_A), local.clone()).unwrap();
+        let UpdatePlan::Replace(plan) = baseline.plan(&upstream, UPDATE_AT) else {
+            panic!("reviewed drift must support restoring the original revision");
+        };
+        assert_eq!(plan.expected_local_digest, tree.digest());
+        assert_eq!(plan.next_record.tree_digest(), receipt.tree_digest());
     }
 }
 
@@ -313,6 +316,13 @@ fn tag_is_pinned_to_the_original_commit_and_cannot_be_silently_retargeted() {
     );
     let same = StagedSkill::new(locked, commit(COMMIT_A), local.clone()).unwrap();
     assert_eq!(baseline.plan(&same, UPDATE_AT), UpdatePlan::Unchanged);
+    let edited = one_file(b"local edit");
+    let drift = prepare_update(receipt.id(), Some(&receipt), Some(&edited)).unwrap();
+    let UpdatePlan::Replace(plan) = drift.plan(&same, UPDATE_AT) else {
+        panic!("restore exact pin")
+    };
+    assert_eq!(plan.next_record.requested(), receipt.requested());
+    assert_eq!(plan.next_record.resolved(), receipt.resolved());
 }
 
 #[test]

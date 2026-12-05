@@ -61,6 +61,14 @@ never overwrite; `replace=true` is an explicit replacement request. Install does
 not activate the pack or grant execution permission. See `ext/SKILL_REVIEW.md`
 for exact review and receipt semantics.
 
+`skill_update(skill_id=…, scope="local" | "global")` uses only the installed
+receipt's canonical upstream. It reports missing tracking, unavailable source,
+current or pinned content, cancellation, or replacement. Remote access and
+whole-pack replacement require separate person approvals. The review includes
+obsolete paths; approving removes local edits without activating the replacement
+or granting tools. To change the tracked selector, use an explicit new install
+review rather than an update.
+
 `skill_enable(source_or_candidate_id=…)` accepts a `catalog_id` from search,
 an exact candidate ID from this chat's inspection, or a supported direct source
 such as a pack URL from ordinary `web_search`. If a source contains multiple packs,

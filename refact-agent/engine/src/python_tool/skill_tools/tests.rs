@@ -319,6 +319,7 @@ async fn skill_tools_non_code_child_and_forged_native_are_closed() {
         .unwrap()
         .contains("skill_tool_"));
     assert!(!serde_json::to_string(&provider).unwrap().contains(A));
+    assert!(!serde_json::to_string(&provider).unwrap().contains("skill_update"));
     let alias = refact_tool_api::tool_name_alias::generate_tool_alias(A, 64);
     for name in [
         A,
@@ -328,6 +329,7 @@ async fn skill_tools_non_code_child_and_forged_native_are_closed() {
         "skill_inspect",
         "skill_enable",
         "skill_install",
+        "skill_update",
         alias.as_str(),
         "fiction/echo@v1",
     ] {
@@ -452,6 +454,97 @@ assert a['data']['scope'] == 'chat' and not a['data']['installed']
     assert!(snapshot.content.content_text_only().contains("Snapshot enabled for this chat only"));
     assert!(!snapshot.content.content_text_only().contains("Shipped with Refact"));
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn skill_update_requires_a_person_and_preserves_active_instructions() {
+    use crate::ext::extensions_marketplace::{self as market, ApproveSkillRequest, StageSkillRequest};
+    use refact_skills::pack_source::INSTALL_RECEIPT_FILE;
+    let (dir, app, _) = fixture().await;
+    let app = with_tools(app);
+    let session = app.chat.sessions.committed_session(CHAT).unwrap();
+    session.lock().await.thread.code_mode_enabled = Some(true);
+    let project = dir.path().join("project");
+    let (grant, _) = pack(&app, &project, "library-a", "ARGS").await;
+    let target = project.join(".refact/skills/library-a");
+    let source = project.join("upstream/library-a");
+    fs::create_dir_all(&source).unwrap();
+    for name in ["SKILL.md", "tools.json", "echo.py"] {
+        fs::copy(target.join(name), source.join(name)).unwrap();
+    }
+    let stage = market::stage_skill(app.clone(), StageSkillRequest::Source {
+        source: "upstream/library-a".into(), git_ref: None, path: None, candidate_id: None,
+        scope: "local".into(), allow_network: false, update: true,
+    }).await.unwrap();
+    market::approve_skill(app.clone(), ApproveSkillRequest { stage_id: stage.stage_id, digest: stage.review.report.digest }).await.unwrap();
+    let old_receipt = fs::read(target.join(INSTALL_RECEIPT_FILE)).unwrap();
+    let old_activation = session.lock().await.active_skill_instances[0].clone();
+    let current = launch(&app, "update-current", r#"
+try:
+    await skill_update(skill_id='library-a', scope='local', source='unrelated')
+    assert False
+except TypeError:
+    pass
+assert (await skill_update(skill_id='library-a', scope='global'))['data']['status'] == 'no_tracked_source'
+assert (await skill_update(skill_id='library-a', scope='local'))['data']['status'] == 'current'
+'update-current-ok'
+"#.into());
+    payload(&current.await.unwrap(), "update-current-ok");
+    fs::remove_file(source.join("tools.json")).unwrap();
+    fs::remove_file(source.join("echo.py")).unwrap();
+    let upstream = "---\nname: library-a\ndescription: Updated title fixture\n---\nReview a title.";
+    fs::write(source.join("SKILL.md"), upstream).unwrap();
+    fs::write(target.join("local-note.md"), "discard only if approved").unwrap();
+    fs::create_dir(target.join("empty-local-directory")).unwrap();
+    let code = r#"
+r = await skill_update(skill_id='library-a', scope='local')
+assert r['data']['status'] == 'cancelled'
+r = await skill_update(skill_id='library-a', scope='local')
+assert r['data']['status'] == 'updated'
+s = await skill_tool_search(query='echo')
+assert s['data']['tools'] == []
+'update-ok'
+"#;
+    // Simulate the enclosing admitted generation, including another refresh after
+    // the tool call, as happens before the next provider request of the same turn.
+    session.lock().await.turn_depth = 1;
+    let mut update = launch(&app, "skill-update-replace", code.into());
+    let denied = tokio::select! {
+        result = &mut update => panic!("Update ended before approval: {:?}", result.unwrap()),
+        ask = await_ask(&app, "skill_update") => ask,
+    };
+    app.python_tool.approvals.decide(&app, CHAT, &denied, Decision::Deny).await.unwrap();
+    let approved = tokio::select! {
+        result = &mut update => panic!("Update ended before approval: {:?}", result.unwrap()),
+        ask = await_ask(&app, "skill_update") => ask,
+    };
+    assert!(!grant.is_cancelled());
+    assert_eq!(fs::read(target.join(INSTALL_RECEIPT_FILE)).unwrap(), old_receipt);
+    assert!(target.join("local-note.md").exists());
+    fs::write(source.join("SKILL.md"), "changed after staging").unwrap();
+    app.python_tool.approvals.decide(&app, CHAT, &approved, Decision::AllowOnce).await.unwrap();
+    payload(&update.await.unwrap(), "update-ok");
+    assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(), upstream);
+    for name in ["tools.json", "echo.py", "local-note.md", "empty-local-directory"] {
+        assert!(!target.join(name).exists(), "{name} survived the swap");
+    }
+    let receipt: refact_skills::provenance::InstalledSkill = serde_json::from_slice(&fs::read(target.join(INSTALL_RECEIPT_FILE)).unwrap()).unwrap();
+    let old_receipt: refact_skills::provenance::InstalledSkill = serde_json::from_slice(&old_receipt).unwrap();
+    assert_eq!(receipt.installed_at_ms(), old_receipt.installed_at_ms());
+    assert_eq!(receipt.requested(), old_receipt.requested());
+    assert_ne!(receipt.tree_digest(), old_receipt.tree_digest());
+    assert!(grant.is_cancelled());
+    skill_activation::refresh_chat_skills(&app, &session).await;
+    let current = session.lock().await;
+    assert_eq!(current.active_skill_instances[0].instructions, old_activation.instructions);
+    assert_eq!(current.active_skill_instances[0].pin, old_activation.pin);
+    drop(current);
+    session.lock().await.turn_depth = 0;
+    skill_activation::refresh_chat_skills(&app, &session).await;
+    assert!(session.lock().await.active_skill_instances.is_empty());
+    let new = skill_activation::activate(&get_skill_roots(app.clone(), None).await, "library-a", SkillActivationOrigin::Slash, "", CHAT, Some(&project)).await.unwrap();
+    assert!(new.instructions.contains("Review a title"));
+}
+
 #[tokio::test]
 async fn skill_install_requires_person_and_keeps_activation_separate() {
     let (dir, app, _) = fixture().await;

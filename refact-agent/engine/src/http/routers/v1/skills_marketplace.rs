@@ -7,6 +7,7 @@ use serde_json::json;
 
 use crate::app_state::AppState;
 use crate::custom_error::ScratchError;
+use crate::ext::{skill_sources::SourceContext, skill_update};
 use crate::ext::skill_catalogs::{discover_skill_catalogs, SkillCatalogError};
 use refact_skills::catalog_service::{CatalogInputError, CatalogResults};
 use crate::ext::extensions_marketplace::{
@@ -168,6 +169,53 @@ pub(crate) async fn handle_v1_skills_marketplace_install(
     Ok(Json(json!(installed)))
 }
 
+
+pub(crate) async fn skill_update_stage(
+    State(app): State<AppState>,
+    Json(req): Json<skill_update::UpdateRequest>,
+) -> Result<Json<serde_json::Value>, ScratchError> {
+    use crate::ext::config_dirs::{get_skill_roots, CommandSource};
+    use refact_skills::provenance::{InstallScope, InstalledSkillId};
+    InstalledSkillId::new(req.scope, &req.skill_id)
+        .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let project = if req.scope == InstallScope::Local {
+        // The Skills list presents resolver winners, which can come from any open
+        // project. Do not update a same-named pack in a different project.
+        let roots = get_skill_roots(app.clone(), None).await;
+        let resolution = refact_skills::resolve_skills(&roots).await;
+        match resolution.winners.get(&req.skill_id).map(|skill| &skill.full.index.source) {
+            Some(CommandSource::ProjectRefact(project)) => project.clone(),
+            _ => return Ok(Json(json!(skill_update::UpdateStatus::NoTrackedSource))),
+        }
+    } else {
+        crate::files_correction::get_active_project_path(app.gcx.clone()).await.unwrap_or_default()
+    };
+    let target = skill_update::target(&app, &project, req).await
+        .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
+    let result = match target {
+        Some(target) => target.stage(SourceContext { app: &app, project: &project, network: true, model: None })
+            .await.map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?,
+        None => skill_update::UpdateStatus::NoTrackedSource,
+    };
+    Ok(Json(json!(result)))
+}
+
+pub(crate) async fn skill_update_decide(
+    State(app): State<AppState>,
+    Json(req): Json<SkillUpdateDecision>,
+) -> Result<Json<serde_json::Value>, ScratchError> {
+    let result = skill_update::decide(&app, ApproveSkillRequest { stage_id: req.stage_id, digest: req.digest }, req.confirmed)
+        .await.map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?;
+    Ok(Json(json!(result)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SkillUpdateDecision {
+    stage_id: uuid::Uuid,
+    digest: String,
+    confirmed: bool,
+}
 
 use crate::ext::temporary_skills as temporary;
 use axum::extract::Path;

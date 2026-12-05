@@ -1,5 +1,5 @@
 import React from "react";
-import { Plus, Trash2 } from "lucide-react";
+import { Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
   Badge,
   Button,
@@ -20,6 +20,7 @@ type ExtItemListProps = {
   selectedId: string | null;
   onSelect: (name: string) => void;
   onCreate: () => void;
+  onUpdate?: (name: string, scope: "local" | "global") => void;
   onDelete: (name: string, scope: "global" | "local" | "plugin") => void;
 };
 
@@ -45,6 +46,7 @@ export const ExtItemList: React.FC<ExtItemListProps> = ({
   onSelect,
   onCreate,
   onDelete,
+  onUpdate,
 }) => {
   return (
     <div className={`${styles.list} rf-stagger`}>
@@ -98,6 +100,23 @@ export const ExtItemList: React.FC<ExtItemListProps> = ({
               >
                 {SCOPE_LABELS[item.scope]}
               </Badge>
+              {onUpdate &&
+                !item.read_only &&
+                (item.scope === "local" || item.scope === "global") && (
+                  <IconButton
+                    variant="ghost"
+                    size="sm"
+                    icon={RefreshCw}
+                    aria-label={`Check for ${item.name} updates`}
+                    title="Check for upstream updates"
+                    onKeyDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (item.scope === "local" || item.scope === "global")
+                        onUpdate(item.name, item.scope);
+                    }}
+                  />
+                )}
               {item.read_only || item.scope === "builtin" ? (
                 <span aria-hidden="true" className={styles.deletePlaceholder} />
               ) : (
@@ -109,7 +128,8 @@ export const ExtItemList: React.FC<ExtItemListProps> = ({
                   aria-label={`Delete ${item.name}`}
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (item.scope !== "builtin") onDelete(item.name, item.scope);
+                    if (item.scope !== "builtin")
+                      onDelete(item.name, item.scope);
                   }}
                 />
               )}

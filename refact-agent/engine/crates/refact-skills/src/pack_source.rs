@@ -355,6 +355,7 @@ pub fn check_path(path: &str, allow_empty: bool) -> Result<(), SourceError> {
 #[derive(Default)]
 pub struct SourceTree {
     files: BTreeMap<String, Vec<u8>>,
+    installed_dirs: std::collections::BTreeSet<String>,
     executable: std::collections::BTreeSet<String>,
     folded: std::collections::HashMap<String, String>,
     total: usize,
@@ -367,6 +368,11 @@ impl SourceTree {
 
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.files.keys().map(String::as_str)
+    }
+
+    /// Explicit directories captured when reading an installed tree.
+    pub fn installed_dirs(&self) -> impl Iterator<Item = &str> {
+        self.installed_dirs.iter().map(String::as_str)
     }
 
     pub fn insert(&mut self, path: String, bytes: Vec<u8>) -> Result<(), SourceError> {
@@ -760,6 +766,9 @@ async fn read_directory_tree(
                 .await
                 .map_err(|_| SourceError::Unavailable)?;
             if kind.is_dir() {
+                if strict {
+                    tree.installed_dirs.insert(path.clone());
+                }
                 pending.push(path);
             } else if kind.is_file() {
                 let (bytes, executable) = crate::file_io::read_regular(

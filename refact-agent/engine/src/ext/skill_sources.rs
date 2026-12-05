@@ -10,6 +10,7 @@ use std::{
 
 use refact_skills::{
     catalog::ResolutionCandidate,
+    provenance::{GitHubRequest, PackageRequest, RequestedSelector, ResolvedRevision},
     pack_source::{
         self as pack, PackSource, ResolvedPack, SourceError as E, SourceRequest, SourceTree,
         MAX_TREE_BYTES, MAX_TREE_ENTRIES,
@@ -72,16 +73,13 @@ pub(crate) async fn parse(app: &AppState, request: SourceRequest) -> Result<Sour
             slug,
             version,
         } => {
-            let mut url = Url::parse("https://clawhub.ai/api/v1/download").expect("fixed URL");
-            url.query_pairs_mut()
-                .append_pair("ownerHandle", owner_handle)
-                .append_pair("slug", slug)
-                .append_pair("version", version);
-            clawhub = Some(ClawHubVersion {
+            let selected = ClawHubVersion {
                 owner: owner_handle.clone(),
                 slug: slug.clone(),
                 version: version.clone(),
-            });
+            };
+            let url = clawhub_download_url(&selected);
+            clawhub = Some(selected);
             PackSource::Bundle {
                 url,
                 path: String::new(),
@@ -145,7 +143,7 @@ pub(crate) struct InstallOrigin {
     catalog_id: Option<String>,
     clawhub: Option<(String, String, String)>,
     workspace: Option<PathBuf>,
-    marketplace: Option<(market::ExtensionsMarketplaceSource, String)>,
+    marketplace: Option<(market::ExtensionsMarketplaceSource, String, PathBuf)>,
     pub marketplace_item: Option<market::MarketplaceItem>,
     pub review_origin: String,
     pub public_preview: bool,
@@ -238,7 +236,7 @@ impl InstallOrigin {
                 id,
                 item,
             } => {
-                let (definition, path) = self
+                let (definition, path, root) = self
                     .marketplace
                     .as_ref()
                     .ok_or("Missing marketplace source identity")?;
@@ -255,17 +253,15 @@ impl InstallOrigin {
                         },
                     )
                 } else {
-                    let canonical_reference = definition
-                        .repo_url
-                        .as_deref()
-                        .and_then(|url| pack::https_url(url).ok())
-                        .map(|url| url.to_string());
+                    let (canonical_reference, local_root) =
+                        marketplace_identity(definition, root).map_err(|e| e.to_string())?;
                     (
                         Selector::Marketplace {
                             source_id: id.clone(),
                             item_id: item.clone(),
                             path: join(path),
                             canonical_reference,
+                            local_root,
                         },
                         Exact::Snapshot {
                             source_digest: digest()?,
@@ -338,8 +334,13 @@ impl SourceContext<'_> {
                 }
                 let auth = configured_auth(self.app, repository).await?;
                 public_preview = auth.is_none();
-                let (tree, commit) =
+                let (tree, commit, selected_ref) =
                     fetch_git(repository.clone(), git_ref.clone(), path.clone(), auth).await?;
+                resolved_locator = PackSource::Git {
+                    repository: repository.clone(),
+                    git_ref: git_ref.as_ref().map(|_| selected_ref),
+                    path: path.clone(),
+                };
                 pack::resolve_tree(tree, &identity, Some(&commit))?
             }
             PackSource::Bundle {
@@ -384,7 +385,7 @@ impl SourceContext<'_> {
                     match sniffed {
                         Ok(tree) => pack::resolve_tree(tree, &identity, None)?,
                         Err(E::DirectPackRequired) if is_smart_git(url, auth.as_ref()).await? => {
-                            let (tree, commit) =
+                            let (tree, commit, _) =
                                 fetch_git(url.clone(), None, path.clone(), auth).await?;
                             resolved_locator = PackSource::Git {
                                 repository: url.clone(),
@@ -444,7 +445,7 @@ impl SourceContext<'_> {
                         review_origin.push_str(&format!(" — {url}"));
                     }
                 }
-                marketplace = Some((definition.clone(), path.to_owned()));
+                marketplace = Some((definition.clone(), path.to_owned(), root.clone()));
                 let tree = pack::directory_tree(&root, path).await?;
                 self.audit(&root.join(path), &tree)?;
                 // Cached checkout contents may differ from HEAD; the exact tree digest is the revision.
@@ -497,17 +498,435 @@ impl SourceContext<'_> {
     }
 }
 
+/// A configured ID alone is not authority to follow a repointed source.
+fn marketplace_identity(
+    definition: &market::ExtensionsMarketplaceSource,
+    root: &Path,
+) -> Result<(Option<String>, Option<String>), E> {
+    let Some(url) = definition.repo_url.as_deref() else {
+        return if definition.source_kind == market::MarketplaceSourceKind::BuiltinEmbedded {
+            Ok((None, None))
+        } else {
+            Err(E::InvalidSource)
+        };
+    };
+    if market::is_local_source(url) {
+        let root = dunce::canonicalize(root).map_err(|_| E::NotFound)?;
+        return Ok((None, Some(root.to_str().ok_or(E::UnsafePath)?.into())));
+    }
+    let canonical = pack::https_url(url)?;
+    Ok((Some(canonical.to_string()), None))
+}
+
+async fn marketplace_definition(
+    app: &AppState,
+    id: &str,
+) -> Result<market::ExtensionsMarketplaceSource, E> {
+    let definition = market::load_all_sources(&app.paths.config_dir)
+        .await
+        .map_err(|_| E::Unavailable)?
+        .into_iter()
+        .find(|s| s.id == id && s.supported_kinds.contains(&market::MarketplaceKind::Skill))
+        .ok_or(E::NotFound)?;
+    if !definition.enabled {
+        return Err(E::Disabled);
+    }
+    Ok(definition)
+}
+
+/// Used for a distinct source-read approval. No transport or credentials are consulted here.
+pub(super) fn tracked_network_source(selector: &RequestedSelector) -> Option<&str> {
+    match selector {
+        RequestedSelector::Git {
+            repository, ..
+        } => Some(repository),
+        RequestedSelector::Web {
+            url, ..
+        } => Some(url),
+        RequestedSelector::GitHub {
+            ..
+        } => Some("https://github.com"),
+        RequestedSelector::ClawHub {
+            ..
+        } => Some("https://clawhub.ai"),
+        RequestedSelector::Marketplace {
+            canonical_reference,
+            ..
+        } => canonical_reference.as_deref(),
+        _ => None,
+    }
+}
+
+pub(super) struct TrackedPack {
+    pub pack: ResolvedPack,
+    pub revision: ResolvedRevision,
+    pub origin: String,
+    pub public_preview: bool,
+}
+
+impl SourceContext<'_> {
+    /// Resolve only the installed locator's exact pack directory; never pick a different
+    /// directory, transport, or source from the response.
+    pub(super) async fn resolve_tracked(
+        &self,
+        selector: &RequestedSelector,
+    ) -> Result<TrackedPack, E> {
+        use RequestedSelector as S;
+        use ResolvedRevision as R;
+        selector.validate().map_err(|_| E::InvalidSource)?;
+        if tracked_network_source(selector).is_some() && !self.network {
+            return Err(E::NotAllowed);
+        }
+        let mut marketplace_commit = None;
+        let (tree, exact, origin, public_preview) = match selector {
+            S::Workspace {
+                root,
+                path,
+            } => {
+                let root = Path::new(root);
+                if !self.project.is_absolute()
+                    || dunce::canonicalize(self.project).ok().as_deref() != Some(root)
+                {
+                    return Err(E::NotAllowed);
+                }
+                let tree = pack::directory_tree(root, path).await?;
+                self.audit(&root.join(path), &tree)?;
+                (
+                    tree,
+                    None,
+                    format!("Workspace: {}", root.join(path).display()),
+                    false,
+                )
+            }
+            S::Git {
+                repository,
+                reference,
+                path,
+                ..
+            } => {
+                let url = pack::https_url(repository)?;
+                let auth = configured_auth(self.app, &url).await?;
+                let public = auth.is_none();
+                let (tree, commit, _) =
+                    fetch_git(url, reference.clone(), path.clone(), auth).await?;
+                (
+                    tree,
+                    Some(R::Git {
+                        commit,
+                    }),
+                    format!("Git: {repository} / {path}"),
+                    public,
+                )
+            }
+            S::GitHub {
+                owner,
+                repo,
+                revision,
+                path,
+            } => {
+                let url = pack::https_url(&format!("https://github.com/{owner}/{repo}.git"))?;
+                let reference = match revision {
+                    GitHubRequest::DefaultBranch {} => None,
+                    GitHubRequest::Branch {
+                        name,
+                    } => Some(format!("refs/heads/{name}")),
+                    GitHubRequest::Tag {
+                        name,
+                    } => Some(format!("refs/tags/{name}")),
+                    GitHubRequest::Commit {
+                        oid,
+                    } => Some(oid.clone()),
+                };
+                let auth = configured_auth(self.app, &url).await?;
+                let public = auth.is_none();
+                let origin = format!("GitHub: {url} / {path}");
+                let (tree, commit, _) = fetch_git(url, reference, path.clone(), auth).await?;
+                (
+                    tree,
+                    Some(R::GitHub {
+                        commit,
+                    }),
+                    origin,
+                    public,
+                )
+            }
+            S::Web {
+                url,
+                path,
+                ..
+            } => {
+                let canonical = pack::https_url(url)?;
+                let auth = configured_auth(self.app, &canonical).await?;
+                let bytes = download_with_auth(&canonical, HTTP_LIMIT, auth.as_ref()).await?;
+                let dir = path.clone();
+                let tree = tokio::task::spawn_blocking(move || direct_tree(bytes, &dir))
+                    .await
+                    .map_err(|_| E::Unavailable)??;
+                (
+                    tree,
+                    None,
+                    format!("HTTPS: {canonical} / {path}"),
+                    auth.is_none(),
+                )
+            }
+            S::ClawHub {
+                owner,
+                slug,
+                version,
+            } => {
+                let version = match version {
+                    PackageRequest::Exact {
+                        version,
+                    } => version.clone(),
+                    PackageRequest::Latest {} => clawhub_latest(owner, slug).await?,
+                };
+                let requested = ClawHubVersion {
+                    owner: owner.clone(),
+                    slug: slug.clone(),
+                    version: version.clone(),
+                };
+                let inventory = clawhub_inventory(&requested).await?;
+                let bytes = download(&clawhub_download_url(&requested), HTTP_LIMIT).await?;
+                let tree = tokio::task::spawn_blocking(move || zip_tree(bytes, ""))
+                    .await
+                    .map_err(|_| E::Unavailable)??;
+                verify_clawhub_inventory(&tree, &inventory)?;
+                (
+                    tree,
+                    Some(R::ClawHub {
+                        version,
+                    }),
+                    format!("ClawHub: {owner}/{slug}"),
+                    true,
+                )
+            }
+            S::Embedded {
+                source_id,
+                item_id,
+            } => {
+                let (definition, root) = marketplace_root(self.app, source_id).await?;
+                if definition.source_kind != market::MarketplaceSourceKind::BuiltinEmbedded {
+                    return Err(E::NotAllowed);
+                }
+                let path = tracked_item_path(&definition, &root, item_id).await?;
+                let tree = pack::directory_tree(&root, &path).await?;
+                (
+                    tree,
+                    None,
+                    format!("Bundled marketplace: {source_id}/{item_id}"),
+                    true,
+                )
+            }
+            S::Marketplace {
+                source_id,
+                item_id,
+                path,
+                canonical_reference,
+                local_root,
+            } => {
+                let definition = marketplace_definition(self.app, source_id).await?;
+                if definition.source_kind == market::MarketplaceSourceKind::BuiltinEmbedded {
+                    if canonical_reference.is_some() || local_root.is_some() || item_id.is_some() {
+                        return Err(E::NotAllowed);
+                    }
+                    let root = configured_marketplace_root(self.app, &definition)?;
+                    let tree = pack::directory_tree(&root, path).await?;
+                    (
+                        tree,
+                        None,
+                        format!("Bundled marketplace: {source_id} / {path}"),
+                        true,
+                    )
+                } else if let Some(reference) = canonical_reference {
+                    let (canonical, _) = marketplace_identity(&definition, Path::new(""))?;
+                    if canonical.as_ref() != Some(reference) {
+                        return Err(E::NotAllowed);
+                    }
+                    let (repo, _) =
+                        market::normalize_github_source(reference).map_err(|_| E::InvalidSource)?;
+                    let url = pack::https_url(&format!("https://github.com/{repo}.git"))?;
+                    let auth = configured_auth(self.app, &url).await?;
+                    let (tree, commit, _) = fetch_git(
+                        url,
+                        None,
+                        if item_id.is_some() {
+                            String::new()
+                        } else {
+                            path.clone()
+                        },
+                        auth,
+                    )
+                    .await?;
+                    marketplace_commit = Some(commit);
+                    // Resolve the item in the fetched revision, not a previously cached checkout.
+                    let tree = if let Some(item) = item_id {
+                        let temp = materialize_marketplace_index(&tree).await?;
+                        if tracked_item_path(&definition, temp.path(), item).await? != *path {
+                            return Err(E::StaleCandidate);
+                        }
+                        tree.scoped(path)?
+                    } else {
+                        tree
+                    };
+                    (
+                        tree,
+                        None,
+                        format!("Marketplace: {source_id} — {reference} / {path}"),
+                        false,
+                    )
+                } else {
+                    let root = configured_marketplace_root(self.app, &definition)?;
+                    let (_, canonical) = marketplace_identity(&definition, &root)?;
+                    let canonical = canonical
+                        .filter(|canonical| Some(canonical) == local_root.as_ref())
+                        .ok_or(E::NotAllowed)?;
+                    let root = Path::new(&canonical);
+                    if let Some(item) = item_id {
+                        if tracked_item_path(&definition, root, item).await? != *path {
+                            return Err(E::StaleCandidate);
+                        }
+                    }
+                    let tree = pack::directory_tree(root, path).await?;
+                    self.audit(&root.join(path), &tree)?;
+                    (
+                        tree,
+                        None,
+                        format!("Marketplace: {source_id} / {path}"),
+                        false,
+                    )
+                }
+            }
+        };
+        let revision_label = match &exact {
+            Some(
+                R::Git {
+                    commit,
+                }
+                | R::GitHub {
+                    commit,
+                },
+            ) => Some(commit.as_str()),
+            Some(R::ClawHub {
+                version,
+            }) => Some(version.as_str()),
+            _ => None,
+        };
+        let identity = serde_json::to_string(selector).map_err(|_| E::InvalidSource)?;
+        let mut pack = pack::resolve_tree(tree, &identity, revision_label)?
+            .into_iter()
+            .find(|p| p.metadata.path.is_empty())
+            .ok_or(E::InvalidPack)?;
+        let revision = match exact {
+            Some(revision) => revision,
+            None => {
+                let digest = pack
+                    .metadata
+                    .revision
+                    .clone()
+                    .try_into()
+                    .map_err(|_| E::InvalidPack)?;
+                if let Some(commit) = marketplace_commit {
+                    pack.metadata.revision = commit.clone();
+                    R::MarketplaceGit {
+                        commit,
+                        source_digest: digest,
+                    }
+                } else if matches!(selector, S::Embedded { .. }) {
+                    R::Embedded {
+                        bundle_digest: digest,
+                    }
+                } else {
+                    R::Snapshot {
+                        source_digest: digest,
+                    }
+                }
+            }
+        };
+        Ok(TrackedPack {
+            pack,
+            revision,
+            origin,
+            public_preview,
+        })
+    }
+}
+
+async fn tracked_item_path(
+    definition: &market::ExtensionsMarketplaceSource,
+    root: &Path,
+    id: &str,
+) -> Result<String, E> {
+    let items = market::load_items_for_source(root, definition, market::MarketplaceKind::Skill)
+        .await
+        .map_err(|_| E::Unavailable)?;
+    let mut matches = items.into_iter().filter(|item| item.id == id);
+    let item = matches.next().ok_or(E::NotFound)?;
+    if matches.next().is_some() {
+        return Err(E::Ambiguous);
+    }
+    let path = item.path.trim_start_matches("./");
+    pack::check_path(path, true)?;
+    Ok(path.into())
+}
+
+/// The existing marketplace parser reads directories. Materialize only its input
+/// metadata in a private scratch directory, never a Git checkout or executable file.
+async fn materialize_marketplace_index(tree: &SourceTree) -> Result<tempfile::TempDir, E> {
+    let temp = tempfile::tempdir().map_err(|_| E::Unavailable)?;
+    for path in tree
+        .paths()
+        .filter(|path| path.ends_with(".json") || path.ends_with("SKILL.md"))
+    {
+        let file = temp.path().join(path);
+        tokio::fs::create_dir_all(file.parent().ok_or(E::UnsafePath)?)
+            .await
+            .map_err(|_| E::Unavailable)?;
+        tokio::fs::write(file, tree.file(path).ok_or(E::InvalidPack)?)
+            .await
+            .map_err(|_| E::Unavailable)?;
+    }
+    Ok(temp)
+}
+
+fn clawhub_download_url(version: &ClawHubVersion) -> Url {
+    let mut url = Url::parse("https://clawhub.ai/api/v1/download").expect("fixed URL");
+    url.query_pairs_mut()
+        .append_pair("ownerHandle", &version.owner)
+        .append_pair("slug", &version.slug)
+        .append_pair("version", &version.version);
+    url
+}
+
+async fn clawhub_latest(owner: &str, slug: &str) -> Result<String, E> {
+    let mut url = Url::parse("https://clawhub.ai/api/v1/skills/").expect("fixed URL");
+    url.path_segments_mut()
+        .expect("hierarchical URL")
+        .pop_if_empty()
+        .push(slug);
+    url.query_pairs_mut().append_pair("ownerHandle", owner);
+    let value: serde_json::Value =
+        serde_json::from_slice(&download(&url, 512 * 1024).await?).map_err(|_| E::InvalidPack)?;
+    let version = value["latestVersion"]["version"]
+        .as_str()
+        .ok_or(E::InvalidPack)?
+        .to_owned();
+    RequestedSelector::ClawHub {
+        owner: owner.into(),
+        slug: slug.into(),
+        version: PackageRequest::Exact {
+            version: version.clone(),
+        },
+    }
+    .validate()
+    .map_err(|_| E::InvalidPack)?;
+    Ok(version)
+}
+
 pub(super) async fn marketplace_root(
     app: &AppState,
     id: &str,
 ) -> Result<(market::ExtensionsMarketplaceSource, PathBuf), E> {
-    let sources = market::load_all_sources(&app.paths.config_dir)
-        .await
-        .map_err(|_| E::Unavailable)?;
-    let definition = sources
-        .into_iter()
-        .find(|s| s.id == id && s.supported_kinds.contains(&market::MarketplaceKind::Skill))
-        .ok_or(E::NotFound)?;
+    let definition = marketplace_definition(app, id).await?;
     let root = configured_marketplace_root(app, &definition)?;
     Ok((definition, root))
 }
@@ -1087,7 +1506,7 @@ async fn fetch_git(
     git_ref: Option<String>,
     path: String,
     auth: Option<SourceAuth>,
-) -> Result<(SourceTree, String), E> {
+) -> Result<(SourceTree, String, String), E> {
     let addresses = public_addresses(&repo).await?;
     let proxy = GitTunnel::bind(&repo, addresses).await?;
     let proxy_address = proxy.url.clone();
@@ -1106,7 +1525,7 @@ fn git_tree(
     subdir: &str,
     proxy: &str,
     auth: Option<SourceAuth>,
-) -> Result<(SourceTree, String), E> {
+) -> Result<(SourceTree, String, String), E> {
     let _slot = GIT_LANES.try_acquire().map_err(|_| E::Unavailable)?;
     let start = std::time::Instant::now();
     let temporary = tempfile::tempdir().map_err(|_| E::Unavailable)?;
@@ -1173,7 +1592,7 @@ fn git_tree(
             format!("refs/tags/{requested}"),
         ]
     };
-    let fetched = refs.iter().any(|r| {
+    let fetched = refs.into_iter().find(|r| {
         remote
             .fetch(
                 &[format!("+{r}:refs/refact/pack")],
@@ -1183,13 +1602,13 @@ fn git_tree(
             .is_ok()
     });
     drop(options);
-    if !fetched {
+    let Some(fetched) = fetched else {
         return Err(if exceeded {
             E::LimitExceeded
         } else {
             E::Unavailable
         });
-    }
+    };
     let commit = repo
         .find_reference("refs/refact/pack")
         .and_then(|r| r.peel_to_commit())
@@ -1250,7 +1669,13 @@ fn git_tree(
         Ok(())
     }
     walk(&repo, &git_tree, "", &mut tree, &mut count, &mut remaining)?;
-    Ok((tree, commit.id().to_string()))
+    let commit = commit.id().to_string();
+    let fetched = if fetched.len() == 40 && fetched.bytes().all(|x| x.is_ascii_hexdigit()) {
+        commit.clone()
+    } else {
+        fetched
+    };
+    Ok((tree, commit, fetched))
 }
 
 #[cfg(test)]

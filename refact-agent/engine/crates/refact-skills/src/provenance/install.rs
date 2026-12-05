@@ -44,6 +44,12 @@ impl InstalledSkillId {
     }
 }
 
+fn workspace_root(root: &str) -> bool {
+    std::path::Path::new(root).is_absolute()
+        && root.len() <= 4096
+        && !root.chars().any(char::is_control)
+}
+
 fn check_install_name(name: &str) -> Result<(), ProvenanceError> {
     if !crate::identity::portable_component(name) || validate_skill_id(name).is_err() {
         return Err(ProvenanceError::InvalidInstallName);
@@ -143,6 +149,8 @@ pub enum RequestedSelector {
         item_id: Option<String>,
         path: String,
         canonical_reference: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_root: Option<String>,
     },
     Embedded {
         source_id: String,
@@ -196,7 +204,7 @@ impl RequestedSelector {
             Self::Git {
                 reference: Some(reference),
                 ..
-            } if lower_hex(reference, 40) || reference.starts_with("refs/tags/") => Pinned,
+            } if reference != "HEAD" && !reference.starts_with("refs/heads/") => Pinned,
             _ => Floating,
         }
     }
@@ -268,22 +276,20 @@ impl RequestedSelector {
             Self::Workspace {
                 root,
                 path,
-            } => {
-                std::path::Path::new(root).is_absolute()
-                    && root.len() <= 4096
-                    && !root.chars().any(char::is_control)
-                    && pack_path(path)
-            }
+            } => workspace_root(root) && pack_path(path),
             Self::Marketplace {
                 source_id,
                 item_id,
                 path,
                 canonical_reference,
+                local_root,
             } => {
                 safe_segment(source_id)
                     && item_id.as_deref().is_none_or(safe_segment)
                     && pack_path(path)
                     && canonical_reference.as_deref().is_none_or(public_url)
+                    && local_root.as_deref().is_none_or(workspace_root)
+                    && (canonical_reference.is_none() || local_root.is_none())
             }
         };
         if valid {
@@ -356,6 +362,15 @@ impl RequestedSelector {
                     ..
                 },
             ) => true,
+            (
+                Self::Marketplace {
+                    canonical_reference: Some(_),
+                    ..
+                },
+                ResolvedRevision::MarketplaceGit {
+                    commit, ..
+                },
+            ) => lower_hex(commit, 40),
             _ => false,
         };
         if matches {
@@ -420,6 +435,11 @@ pub enum ResolvedRevision {
     Snapshot {
         source_digest: Sha256Digest,
     },
+    /// A live configured Git marketplace revision and the exact selected item snapshot.
+    MarketplaceGit {
+        commit: String,
+        source_digest: Sha256Digest,
+    },
     /// Digest identifying the immutable embedded input (before materialization).
     Embedded {
         bundle_digest: Sha256Digest,
@@ -474,6 +494,14 @@ impl InstalledSkill {
 
     pub fn resolved(&self) -> &ResolvedRevision {
         &self.resolved
+    }
+
+    /// Set the materialization time at publication, not when review began.
+    pub fn record_materialized_at(&mut self, now_ms: u64, first_install: bool) {
+        self.updated_at_ms = self.updated_at_ms.max(now_ms);
+        if first_install {
+            self.installed_at_ms = self.updated_at_ms;
+        }
     }
 
     pub fn tree_digest(&self) -> Sha256Digest {

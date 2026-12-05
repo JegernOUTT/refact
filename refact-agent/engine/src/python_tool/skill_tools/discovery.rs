@@ -1,6 +1,6 @@
 //! Metadata discovery and exact-source operations in an admitted Code Mode run.
 use refact_chat_api::PythonCallApproval;
-use refact_python_catalog::{SKILL_ENABLE, SKILL_INSPECT, SKILL_INSTALL, SKILL_SEARCH};
+use refact_python_catalog::{SKILL_ENABLE, SKILL_INSPECT, SKILL_INSTALL, SKILL_SEARCH, SKILL_UPDATE};
 use refact_skills::{
     pack_source::{self as pack, SourceRequest},
     search,
@@ -11,7 +11,7 @@ use super::{bridge::Live, SkillToolError as Error};
 use crate::{
     ext::{
         config_dirs::get_skill_roots,
-        skill_catalogs, skill_review,
+        skill_catalogs, skill_review, skill_update,
         skill_sources::{self, SourceContext},
     },
     chat::tools::ForcedAsk,
@@ -58,6 +58,9 @@ impl NestedDispatcher {
         } else {
             live.2.as_deref().unwrap_or(&c.project_root)
         };
+        if function == SKILL_UPDATE {
+            return self.update_skill(kwargs, call_id, approval, &live, scope.as_ref(), project).await;
+        }
         let offset = kwargs["offset"].as_u64().unwrap_or(0) as usize;
         let limit = kwargs["limit"].as_u64().unwrap_or(8) as usize;
         if offset >= pack::MAX_PACKS || !(1..=pack::MAX_PAGE_SIZE).contains(&limit) {
@@ -280,42 +283,7 @@ impl NestedDispatcher {
             let installed = crate::ext::extensions_marketplace::promote_skill(&c.app, stage)
                 .await
                 .map_err(Error::Source)?;
-            // Refresh discovery only. The regular refresh can apply configured startup activations.
-            if let Ok(index) = self
-                .installed_for_discovery(scope.as_ref(), &latest.1.model)
-                .await
-            {
-                let mut current = latest.0.lock().await;
-                if !current.closed
-                    && ExecutionScope::from_thread(&current.thread) == scope
-                    && current.effective_thread().model == latest.1.model
-                {
-                    let indices = index.indices();
-                    let count = index
-                        .available_indices()
-                        .iter()
-                        .filter(|skill| !skill.disable_model_invocation)
-                        .count();
-                    // Keep the already-authorized MCP projection, if present.
-                    const MCP_INDEX: &str =
-                        "\n## MCP skills (activate by typing the slash command)";
-                    let mut model_index = crate::ext::skills_context::model_index_text(&indices);
-                    let mut total = count;
-                    if let Some(i) = current.skill_model_index.find(MCP_INDEX) {
-                        let mcp = &current.skill_model_index[i..];
-                        total += mcp.lines().filter(|line| line.starts_with("- `/")).count();
-                        model_index.push_str(mcp);
-                    }
-                    current.skill_model_index = model_index;
-                    current.skills_available_count = total;
-                    current
-                        .thread
-                        .skills_status
-                        .get_or_insert_with(Default::default)
-                        .available_count = total;
-                    current.emit_skill_projection();
-                }
-            }
+            self.refresh_installed_discovery(&latest, scope.as_ref()).await;
             return Ok(
                 json!({"installed": true, "activated": false, "scope": installed.scope,
                 "name": installed.name, "candidate_id": installed.item_id, "revision": revision,
@@ -412,6 +380,100 @@ impl NestedDispatcher {
             limit,
             json!({"source": resolved.locator, "catalog_id":resolved.catalog_id, "provider":resolved.provider, "version":resolved.version, "verification":"pack_validated_not_trusted"}),
         ))
+    }
+
+    async fn update_skill(
+        &self, kwargs: &Value, call_id: &str, approval: &mut PythonCallApproval,
+        live: &Live, scope: Option<&ExecutionScope>, project: &std::path::Path,
+    ) -> Result<Value, Error> {
+        use crate::ext::extensions_marketplace::ApproveSkillRequest;
+        use skill_update::UpdateStatus as Status;
+        let c = &self.config;
+        let req = serde_json::from_value(kwargs.clone()).map_err(|_| Error::InputSchema)?;
+        let Some(target) = skill_update::target(&c.app, project, req).await.map_err(Error::Source)? else {
+            return Ok(json!(Status::NoTrackedSource));
+        };
+        let network = if let Some(source) = target.remote_source() {
+            match self.approve_skill_source(
+                SKILL_UPDATE, call_id, kwargs,
+                format!("Read tracked skill pack from {source}; no chat or repository context is sent"),
+                ForcedAsk::SkillSourceAccess, approval,
+            ).await {
+                Ok(()) => true,
+                Err(Error::Cancelled | Error::Denied(_)) => return Ok(json!(Status::Cancelled)),
+                Err(e) => return Err(e),
+            }
+        } else {
+            false
+        };
+        let staged = target.stage(SourceContext { app: &c.app, project, network, model: Some(&live.1.model) })
+            .await.map_err(Error::Source)?;
+        let Status::UpdateAvailable { stage_id, review } = staged else {
+            return Ok(json!(staged));
+        };
+        let decision = ApproveSkillRequest { stage_id, digest: review.report.digest.clone() };
+        let preview = match skill_review::update_preview(&review) {
+            Ok(preview) => preview,
+            Err(e) => {
+                let _ = skill_update::decide(&c.app, decision, false).await;
+                return Err(Error::Source(e));
+            }
+        };
+        if let Err(error) = self.approve_skill_source(SKILL_UPDATE, call_id, kwargs, preview,
+            ForcedAsk::SkillInstallation, approval).await {
+            let _ = skill_update::decide(&c.app, decision, false).await;
+            return match error {
+                Error::Cancelled | Error::Denied(_) => Ok(json!(Status::Cancelled)),
+                other => Err(other),
+            };
+        }
+        let latest = self.live_skill_authority().await?;
+        if latest.2 != live.2 || ExecutionScope::from_thread(&latest.1).as_ref() != scope || latest.1.model != live.1.model {
+            let _ = skill_update::decide(&c.app, decision, false).await;
+            return Err(Error::Stale);
+        }
+        let result = skill_update::decide(&c.app, decision, true).await.map_err(Error::Source)?;
+        self.refresh_installed_discovery(&latest, scope).await;
+        Ok(json!(result))
+    }
+
+    async fn refresh_installed_discovery(&self, latest: &Live, scope: Option<&ExecutionScope>) {
+            // Refresh discovery only. The regular refresh can apply configured startup activations.
+            if let Ok(index) = self
+                .installed_for_discovery(scope, &latest.1.model)
+                .await
+            {
+                let mut current = latest.0.lock().await;
+                if !current.closed
+                    && ExecutionScope::from_thread(&current.thread).as_ref() == scope
+                    && current.effective_thread().model == latest.1.model
+                {
+                    let indices = index.indices();
+                    let count = index
+                        .available_indices()
+                        .iter()
+                        .filter(|skill| !skill.disable_model_invocation)
+                        .count();
+                    // Keep the already-authorized MCP projection, if present.
+                    const MCP_INDEX: &str =
+                        "\n## MCP skills (activate by typing the slash command)";
+                    let mut model_index = crate::ext::skills_context::model_index_text(&indices);
+                    let mut total = count;
+                    if let Some(i) = current.skill_model_index.find(MCP_INDEX) {
+                        let mcp = &current.skill_model_index[i..];
+                        total += mcp.lines().filter(|line| line.starts_with("- `/")).count();
+                        model_index.push_str(mcp);
+                    }
+                    current.skill_model_index = model_index;
+                    current.skills_available_count = total;
+                    current
+                        .thread
+                        .skills_status
+                        .get_or_insert_with(Default::default)
+                        .available_count = total;
+                    current.emit_skill_projection();
+                }
+            }
     }
 
     async fn installed_for_discovery(

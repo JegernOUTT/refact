@@ -1741,16 +1741,7 @@ pub(crate) async fn prepare_resolved_install(
 > {
     use super::skill_review;
     // Use the same checkout for source and destination, even if the UI switches roots mid-request.
-    let base = match scope {
-        "global" => {
-            dunce::canonicalize(&app.paths.config_dir).map_err(|_| "Invalid install scope")?
-        }
-        "local" if project.is_absolute() => dunce::canonicalize(&project)
-            .map_err(|_| "Invalid project root")?
-            .join(".refact"),
-        _ => return Err("Invalid scope or no project root".into()),
-    };
-    check_skill_base(&base, scope)?;
+    let base = skill_install_base(app, project, scope)?;
     let public_preview = params.is_empty() && origin.public_preview;
     let receipt_source = origin.provenance(&pack)?;
     if !cfg!(unix) && !pack.executable.is_empty() {
@@ -1821,6 +1812,17 @@ pub(crate) async fn prepare_resolved_install(
     Ok((stage, review))
 }
 
+pub(super) fn skill_install_base(app: &AppState, project: &Path, scope: &str) -> Result<PathBuf, String> {
+    let base = match scope {
+        "global" => dunce::canonicalize(&app.paths.config_dir).map_err(|_| "Invalid install scope")?,
+        "local" if project.is_absolute() => dunce::canonicalize(project)
+            .map_err(|_| "Invalid project root")?.join(".refact"),
+        _ => return Err("Invalid scope or no project root".into()),
+    };
+    check_skill_base(&base, scope)?;
+    Ok(base)
+}
+
 fn check_skill_base(base: &Path, scope: &str) -> Result<(), String> {
     if scope == "local" {
         let project = base.parent().ok_or("Invalid project scope")?;
@@ -1882,7 +1884,7 @@ async fn commit_skill(
     let stage = app
         .integrations
         .skill_review_stages
-        .take(req.stage_id, &req.digest)?;
+        .take(req.stage_id, &req.digest, false)?;
     promote_skill(&app, stage).await
 }
 
@@ -1894,12 +1896,28 @@ pub(crate) async fn promote_skill(
 ) -> Result<InstallMarketplaceItemResponse, String> {
     let app = app.clone();
     tokio::spawn(async move {
-        let _publish = app.integrations.skill_review_stages.publish.lock().await;
+        let _boundary = if stage.upstream_update {
+            Some(app.integrations.skill_review_stages.activation_boundary.lock().await)
+        } else {
+            None
+        };
+        let publish = app.integrations.skill_review_stages.publish.lock().await;
         check_skill_base(&stage.base, &stage.scope)?;
         let file_path = super::skill_review::publish_skill(&stage).await?;
+        if stage.upstream_update {
+            if let Some(root) = file_path.parent() {
+                app.python_tool.skill_tool_grants.revoke_root(root);
+            }
+        }
         app.integrations
             .ext_cache_generation
-            .fetch_add(1, Ordering::Relaxed);
+            .fetch_add(1, Ordering::Release);
+        drop(publish);
+        if stage.upstream_update {
+            if let Some(root) = file_path.parent() {
+                super::skill_activation::retain_in_flight_for_update(&app, root).await;
+            }
+        }
         invalidate_slash_cache().await;
         Ok(InstallMarketplaceItemResponse {
             installed: true,
