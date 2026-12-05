@@ -7,6 +7,7 @@ pub mod discovery;
 pub mod identity;
 pub mod matching;
 pub mod metadata;
+pub mod preflight;
 pub mod provenance;
 pub mod rendering;
 pub mod source;
