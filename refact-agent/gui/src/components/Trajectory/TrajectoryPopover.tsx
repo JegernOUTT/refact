@@ -332,7 +332,7 @@ export const TrajectoryPopoverContent: React.FC<
           disabled={!sourceChatId || isStreaming || continuing || compressing}
           onClick={() =>
             void continuation.run(
-              () => continueChat({ chatId: sourceChatId }).unwrap(),
+              (operationId) => continueChat({ chatId: sourceChatId, operationId }).unwrap(),
               onClose,
             )
           }

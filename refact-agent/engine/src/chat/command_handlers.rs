@@ -670,6 +670,20 @@ pub(super) async fn handle_selected_command(
         ChatCommand::PatchMessages {
             patch,
         } => Box::pin(handle_patch_messages(&context, patch)).await,
+        ChatCommand::StartCompressionContinuation {} => {
+            // If an explicit turn got ahead of this command, never answer it again.
+            if !fresh_compression_child(&*context.session_arc.lock().await) {
+                return QueueCommandOutcome::Continue;
+            }
+            let enrichment = prepare_session_preamble_and_knowledge(
+                context.app.clone(), context.session_arc.clone(),
+            ).await;
+            if aborted_before_start_generation(&context.session_arc).await {
+                return QueueCommandOutcome::Continue;
+            }
+            start_generation_with_enrichment(context.app, context.session_arc, enrichment).await;
+            QueueCommandOutcome::Finished
+        }
         ChatCommand::Regenerate {} => Box::pin(handle_regenerate(&context, goal_wake)).await,
         ChatCommand::RestoreMessages {
             messages,

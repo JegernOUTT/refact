@@ -4956,13 +4956,39 @@ async fn run_llm_generation_with_progress(
     let saved_policy = crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&thread.mode);
     if saved_policy != "agent" && !crate::buddy::companion::is_companion(&thread) {
         use crate::yaml_configs::customization_registry::{get_mode_config, get_project_registry_for_root, resolve_mode_for_model};
-        let source = crate::coordination::scope::session_source_root(&*session_arc.lock().await);
+        use crate::yaml_configs::mode_scope::{committed_mode_config, ScopeBinding};
+        let (source, binding, fresh_continuation) = {
+            let session = session_arc.lock().await;
+            (
+                crate::coordination::scope::session_source_root(&session),
+                ScopeBinding::of(&session),
+                session.turn_origin.as_ref().and_then(|origin| origin.automation.as_deref())
+                    == Some(refact_chat_history::history_gates::COMPRESSION_CONTINUATION_ORIGIN),
+            )
+        };
         let model = Some(model_rec.base.id.as_str());
-        let current = get_mode_config(gcx.clone(), saved_policy, model).await;
-        let saved = match source {
-            Some(root) => get_project_registry_for_root(gcx.clone(), Some(root), false).await.ok()
-                .and_then(|registry| resolve_mode_for_model(&registry, saved_policy, model)),
-            None => current.clone(),
+        let (saved, current) = if fresh_continuation {
+            // The child is governed by its persisted source scope, not the first workspace.
+            // Require that same scope at the final native generation boundary.
+            let scope = binding.resolve(&gcx);
+            let saved = get_project_registry_for_root(
+                gcx.clone(), scope.root().map(std::path::Path::to_path_buf), false,
+            ).await.ok().and_then(|registry| resolve_mode_for_model(&registry, saved_policy, model));
+            let current = match &governance {
+                Some(decision) if decision.scope == scope => {
+                    committed_mode_config(&gcx, &scope, saved_policy, model).await
+                }
+                _ => None,
+            };
+            (saved, current)
+        } else {
+            let current = get_mode_config(gcx.clone(), saved_policy, model).await;
+            let saved = match source {
+                Some(root) => get_project_registry_for_root(gcx.clone(), Some(root), false).await.ok()
+                    .and_then(|registry| resolve_mode_for_model(&registry, saved_policy, model)),
+                None => current.clone(),
+            };
+            (saved, current)
         };
         if !matches!((saved, current), (Some(saved), Some(current))
             if serde_json::to_value(&saved).ok() == serde_json::to_value(&current).ok())

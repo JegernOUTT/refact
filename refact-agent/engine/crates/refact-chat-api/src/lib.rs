@@ -1706,6 +1706,9 @@ pub enum ChatCommand {
         patch: QueuedPatch,
     },
     Regenerate {},
+    /// Engine-owned first reply from a newly persisted Compression report.
+    #[serde(skip_deserializing)]
+    StartCompressionContinuation {},
     RestoreMessages {
         messages: Vec<serde_json::Value>,
     },
@@ -2103,6 +2106,9 @@ impl CommandRequest {
                 String::new(),
             ),
             ChatCommand::Regenerate {} => ("regenerate".to_string(), String::new(), String::new()),
+            ChatCommand::StartCompressionContinuation {} => (
+                "start_compression_continuation".to_string(), String::new(), String::new(),
+            ),
             ChatCommand::RestoreMessages {
                 messages,
             } => (

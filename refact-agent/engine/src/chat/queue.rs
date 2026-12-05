@@ -448,6 +448,7 @@ fn command_triggers_generation(cmd: &ChatCommand) -> bool {
         ChatCommand::UserMessage { .. }
             | ChatCommand::RetryFromIndex { .. }
             | ChatCommand::Regenerate {}
+            | ChatCommand::StartCompressionContinuation {}
     )
 }
 
@@ -1754,6 +1755,66 @@ async fn resolve_worktree_setparams_update_inner(
     }
 
     Ok(None)
+}
+
+fn fresh_compression_child(session: &ChatSession) -> bool {
+    session.persistence_binding.is_some()
+        && session.thread.link_type.as_deref() == Some("mode_transition")
+        && session.thread.previous_response_id.is_none()
+        && session.thread.sent_provider_history.is_none()
+        && session.messages.len() == 1
+        && session.messages[0].role == "compression_report"
+}
+
+/// Only called by the modern Compression transaction after the child is saved.
+pub(crate) async fn queue_compression_first_reply(
+    app: AppState,
+    child_id: &str,
+    parent_id: &str,
+    expected_scope: &crate::yaml_configs::mode_scope::ModeScope,
+) -> Result<(), String> {
+    let child = super::get_or_create_session_with_trajectory(
+        app.clone(), &app.chat.sessions, child_id,
+    ).await.map_err(|error| error.to_string())?;
+    let request = CommandRequest {
+        client_request_id: format!("compression-start-{child_id}"),
+        command: ChatCommand::StartCompressionContinuation {},
+        priority: false,
+        supervision_guard: None,
+        native_approval_guard: None,
+    };
+    let binding = crate::yaml_configs::mode_scope::ScopeBinding::of(&*child.lock().await);
+    if &binding.resolve(&app.gcx) != expected_scope {
+        return Err("The saved continuation's project scope changed before its first reply".into());
+    }
+    let mut session = child.lock().await;
+    if session.recent_request_ids_set.contains(&request.client_request_id) {
+        return Ok(());
+    }
+    if guarded_retry_blocked_at_dispatch(&session)
+        || crate::yaml_configs::mode_scope::ScopeBinding::of(&session) != binding
+        || session.commands_taken != 0
+        || !session.command_queue.is_empty()
+        || session.runtime.state != SessionState::Idle
+        || session.thread.parent_id.as_deref() != Some(parent_id)
+        || !fresh_compression_child(&session)
+    {
+        return Err("The saved continuation changed before its first reply could start".into());
+    }
+    match session.enqueue_command(request) {
+        EnqueueCommandOutcome::Accepted => {},
+        EnqueueCommandOutcome::Duplicate => return Ok(()),
+        _ => return Err("Couldn't queue the saved continuation's first reply".into()),
+    }
+    let notify = session.queue_notify.clone();
+    let running = session.queue_processor_running.clone();
+    drop(session);
+    if !running.swap(true, Ordering::SeqCst) {
+        tokio::spawn(process_command_queue(app, child, running));
+    } else {
+        notify.notify_one();
+    }
+    Ok(())
 }
 
 pub fn process_command_queue(

@@ -5080,13 +5080,22 @@ pub(crate) async fn continuation_destination_dir(
     Ok(None)
 }
 
+#[cfg(test)]
 pub(crate) async fn save_continuation_snapshot(
     gcx: Arc<GlobalContext>,
     snapshot: TrajectorySnapshot,
     destination_dir: &Path,
 ) -> Result<(), String> {
+    save_new_continuation_snapshot(gcx, snapshot, Some(destination_dir)).await
+}
+
+pub(crate) async fn save_new_continuation_snapshot(
+    gcx: Arc<GlobalContext>,
+    snapshot: TrajectorySnapshot,
+    destination_dir: Option<&Path>,
+) -> Result<(), String> {
     let empty_pin = TrajectoryDiskPin { path: None, stamp: None };
-    persist_trajectory_snapshot(gcx, snapshot, None, false, Some(&empty_pin), None, Some(destination_dir))
+    persist_trajectory_snapshot(gcx, snapshot, None, false, Some(&empty_pin), None, destination_dir)
         .await?
         .ok_or("Continuation destination has no snapshot")?
         .publish()
@@ -6533,6 +6542,9 @@ async fn persist_trajectory_snapshot(
         )
         .await?;
     let mut trajectory = trajectory_value_from_snapshot(&snapshot, messages_json)?;
+    if let Some(scope) = &snapshot.admission_scope {
+        trajectory["admission_scope"] = json!(scope);
+    }
     if let Some(creation) = initial_planner_creation {
         trajectory[INITIAL_PLANNER_CREATION_KEY] = json!(creation);
     }

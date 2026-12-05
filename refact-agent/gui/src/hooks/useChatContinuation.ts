@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 import { useStore } from "react-redux";
+import { v4 as uuidv4 } from "uuid";
 import type { AppStore, RootState } from "../app/store";
 import {
   closeThread,
@@ -14,14 +15,13 @@ import {
   selectThreadById,
   selectThreadPauseById,
 } from "../features/Chat/Thread/selectors";
-import { selectApiKey, selectConfig } from "../features/Config/configSlice";
+import { selectConfig } from "../features/Config/configSlice";
 import { setInformation } from "../features/Errors/informationSlice";
 import { push, selectCurrentPage } from "../features/Pages/pagesSlice";
 import {
   addPlannerChat,
   setTaskActiveChat,
 } from "../features/Tasks/tasksSlice";
-import { regenerate } from "../services/refact/chatCommands";
 import { getEngineEndpointIdentity } from "../services/refact/apiUrl";
 import type { ContinueChatResponse } from "../services/refact/trajectory";
 import { useAppSelector } from "./useAppSelector";
@@ -42,25 +42,16 @@ function extractErrorMessage(err: unknown): string {
   return "Failed to prepare the new chat";
 }
 
-type TransitionPhase = "analyzing" | "opening" | "starting";
+// Survives closing/reopening the popover and transient reconnects. Never reuse an
+// operation on a different endpoint or source. No automatic network retries.
+const pendingOperations = new Map<string, string>();
+
+type TransitionPhase = "analyzing" | "opening";
 
 export const TRANSITION_PHASES: Record<TransitionPhase, { label: string }> = {
   analyzing: { label: "Analyzing conversation..." },
   opening: { label: "Opening new chat..." },
-  starting: { label: "Starting assistant..." },
 };
-
-function waitForNextFrame(): Promise<void> {
-  if (
-    typeof window === "undefined" ||
-    typeof window.requestAnimationFrame !== "function"
-  ) {
-    return Promise.resolve();
-  }
-  return new Promise((resolve) => {
-    window.requestAnimationFrame(() => resolve());
-  });
-}
 
 function keepSourceOpen(state: RootState, chatId: string): boolean {
   return (
@@ -85,7 +76,7 @@ export function useChatContinuation(chatId: string, startError: string) {
 
   const run = useCallback(
     async (
-      createDestination: () => Promise<ContinueChatResponse>,
+      createDestination: (operationId: string) => Promise<ContinueChatResponse>,
       onSuccess: () => void,
     ) => {
       const state = store.getState();
@@ -93,14 +84,16 @@ export function useChatContinuation(chatId: string, startError: string) {
         return;
       const config = selectConfig(state);
       const engine = getEngineEndpointIdentity(config);
-      const apiKey = selectApiKey(state);
+      const operationKey = JSON.stringify([engine, chatId]);
+      const operationId = pendingOperations.get(operationKey) ?? uuidv4();
+      pendingOperations.set(operationKey, operationId);
       const keepAtStart = keepSourceOpen(state, chatId);
       const worktree = selectThreadById(state, chatId)?.worktree;
       running.current = true;
       setError(null);
       setPhase("analyzing");
       try {
-        const result = await createDestination();
+        const result = await createDestination(operationId);
         const current = store.getState();
         if (getEngineEndpointIdentity(selectConfig(current)) !== engine) {
           throw new Error(
@@ -152,23 +145,23 @@ export function useChatContinuation(chatId: string, startError: string) {
         } else {
           store.dispatch(push({ name: "chat" }));
         }
-        await waitForNextFrame();
-        setPhase("starting");
-        try {
-          await regenerate(id, config, apiKey ?? undefined);
-        } catch (err) {
+        if (result.first_reply_error) {
           store.dispatch(
             updateChatRuntimeFromSessionState({
               id,
               session_state: "error",
-              error: `${startError}: ${extractErrorMessage(err)}`,
+              error: `${startError}: ${result.first_reply_error}`,
             }),
           );
         }
-        await waitForNextFrame();
+        pendingOperations.delete(operationKey);
         onSuccess();
         if (result.python_workspace_warning) {
           store.dispatch(setInformation(result.python_workspace_warning));
+        } else if (result.recovered) {
+          store.dispatch(setInformation(
+            "Opened the saved continuation without restarting its first reply. If no reply was started, you can send a new message here.",
+          ));
         }
       } catch (err) {
         setError(extractErrorMessage(err));
