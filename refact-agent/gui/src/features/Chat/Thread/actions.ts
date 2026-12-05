@@ -63,6 +63,8 @@ import {
   selectRuntimeById,
 } from "./selectors";
 import { push } from "../../Pages/pagesSlice";
+import { SETUP_MODES } from "../../Setup/setupModes";
+import { setError } from "../../Errors/errorsSlice";
 import type {
   DiagnosticContext,
   BuddyConversationEntry,
@@ -777,7 +779,6 @@ const SETUP_START_MESSAGES: Record<string, string> = {
   setup_mcp: "Help me find and configure MCPs for this project.",
   setup_commands: "Help me define project commands.",
   setup_subagents: "Help me define project subagents.",
-  setup_modes: "Help me create a custom chat mode for this project.",
   setup_hooks: "Help me set up lifecycle hooks for this project.",
   setup_knowledge: "Help me seed durable project knowledge.",
 };
@@ -789,28 +790,26 @@ export const openChatInModeAndStart = createAsyncThunk<
 >(
   "chatThread/openChatInModeAndStart",
   async ({ mode, initialMessage }, api) => {
-    const chatId = uuidv4();
-    api.dispatch(
-      createChatWithId({
-        id: chatId,
-        mode,
-        locallyCreated: true,
-        isNewChat: true,
-      }),
-    );
-    api.dispatch(push({ name: "chat" }));
-
+    const action = SETUP_MODES.find((action) => action.mode === mode);
     const state = api.getState();
     const connection = selectConfig(state);
-    if (!hasUsableEngineEndpoint(connection)) return undefined;
-
-    const startMessage =
-      initialMessage ?? (SETUP_START_MESSAGES[mode] || "Start setup.");
-    await submitChatMessage(pendingSubmissionStore(api.getState), {
-      chatId,
-      content: startMessage,
-      initialSettings: { mode },
-    });
+    if (!action || !hasUsableEngineEndpoint(connection)) return undefined;
+    try {
+      const { chat_id: chatId } = await createFreshChat(
+        connection, selectApiKey(state) ?? undefined, uuidv4(), {}, { setup: action.target },
+      );
+      if (!sameSettingsConnection(state, api.getState())) return undefined;
+      api.dispatch(createChatWithId({ id: chatId, mode }));
+      api.dispatch(push({ name: "chat" }));
+      await submitChatMessage(pendingSubmissionStore(api.getState), {
+        chatId,
+        content: initialMessage ?? SETUP_START_MESSAGES[mode],
+      });
+    } catch (error) {
+      if (sameSettingsConnection(state, api.getState())) {
+        api.dispatch(setError(error instanceof Error ? error.message : "Could not start project setup."));
+      }
+    }
   },
 );
 

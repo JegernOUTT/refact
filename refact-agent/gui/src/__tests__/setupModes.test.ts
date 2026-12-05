@@ -17,7 +17,7 @@ describe("SETUP_MODES", () => {
     expect(modes).toContain("setup_mcp");
     expect(modes).toContain("setup_commands");
     expect(modes).toContain("setup_subagents");
-    expect(modes).toContain("setup_modes");
+    expect(modes).not.toContain("setup_modes");
     expect(modes).toContain("setup_hooks");
     expect(modes).toContain("setup_knowledge");
   });

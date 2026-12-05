@@ -121,15 +121,6 @@ const ReconstructedHistoryReport: React.FC<{
           },
         ]
       : []),
-    ...((metadata.from_mode ?? metadata.to_mode) &&
-    metadata.from_mode !== metadata.to_mode
-      ? [
-          {
-            label: "Mode",
-            value: `${metadata.from_mode ?? "—"} → ${metadata.to_mode ?? "—"}`,
-          },
-        ]
-      : []),
     ...statFacts(stats),
   ];
 

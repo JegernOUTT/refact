@@ -3996,9 +3996,11 @@ async fn load_pinned_trajectory(
             .get("generation_baseline")
             .and_then(|value| serde_json::from_value(value.clone()).ok()),
         mode: crate::yaml_configs::customization_registry::map_legacy_mode_to_id(
-            t.get("mode").and_then(|v| v.as_str()).unwrap_or("agent"),
-        )
-        .to_string(),
+            // Very old snapshots may only have tool_use. Keep the legacy restriction.
+            t.get("mode").and_then(|v| v.as_str()).filter(|id| !id.trim().is_empty())
+                .or_else(|| t.get("tool_use").and_then(|v| v.as_str()).filter(|id| !id.trim().is_empty()))
+                .unwrap_or("agent"),
+        ).to_owned(),
         tool_use: t
             .get("tool_use")
             .and_then(|v| v.as_str())
@@ -4728,6 +4730,19 @@ pub(crate) async fn save_initial_task_chat(
     task_meta: TaskMeta,
     creation: Option<&str>,
 ) -> Result<(), String> {
+    let active_skills = if mode == "task_planner" && task_meta.role == "planner" && creation.is_some() {
+        // Only board-authorized creation pre-seeds a planner. Custom prompt overrides
+        // stay on the compatibility path; model-specific overrides are checked at render.
+        let config = crate::yaml_configs::customization_registry::get_mode_config(
+            gcx.clone(), "task_planner", None,
+        ).await;
+        match config.and_then(|config| crate::ext::skill_activation::StartupWorkflow::for_prompt(mode, &config.prompt)) {
+            Some(workflow) => Some(vec![workflow.pin()?]),
+            None => None,
+        }
+    } else {
+        None
+    };
     let snapshot = TrajectorySnapshot {
         generation_baseline: None,
         persistence: None,
@@ -4777,7 +4792,7 @@ pub(crate) async fn save_initial_task_chat(
         sent_provider_history: None,
         codex_developer_instructions: true,
         active_skill: None,
-        active_skills: None,
+        active_skills,
         buddy_meta: None,
         auto_compact_enabled: None,
         frozen_request_prefix: None,
@@ -13691,6 +13706,32 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_policy_resume_keeps_restricted_and_custom_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gcx, _) = make_app_with_workspace(dir.path()).await;
+        for (chat_id, mode, tool_use, expected) in [
+            ("legacy-read-only", None, "NO_TOOLS", "explore"),
+            ("legacy-ask", Some("ASK"), "agent", "ask"),
+            ("legacy-custom", Some("custom-read-only"), "agent", "custom-read-only"),
+            ("legacy-invalid", Some("unknown policy"), "agent", "unknown policy"),
+        ] {
+            let mut legacy = sample_trajectory(chat_id, "Legacy chat", "2024-01-01T00:00:00Z");
+            legacy.as_object_mut().unwrap().remove("mode");
+            if let Some(mode) = mode {
+                legacy["mode"] = json!(mode);
+            }
+            legacy["tool_use"] = json!(tool_use);
+            let path = nested_trajectory_path(dir.path(), chat_id, chat_id);
+            tokio::fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+            let bytes = serde_json::to_vec(&legacy).unwrap();
+            tokio::fs::write(&path, &bytes).await.unwrap();
+            let loaded = load_trajectory_for_chat(gcx.clone(), chat_id).await.unwrap();
+            assert_eq!(loaded.thread.mode, expected, "{chat_id}");
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
         }
     }
 

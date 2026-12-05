@@ -23,7 +23,6 @@ import {
   within,
 } from "../../utils/test-utils";
 import { PlannerItem, TaskWorkspace } from "./TaskWorkspace";
-import { TaskPlannerDialog } from "../../components/ChatForm/TaskPlannerDialog";
 import { taskChatKindLabel } from "./linkedChat";
 import {
   isActionableWorktree,
@@ -1293,7 +1292,7 @@ describe("PlannerItem waiting chips", () => {
     expect(onSelect).toHaveBeenCalledOnce();
   });
 
-  it("renders a mode badge for non-planner chats", () => {
+  it("renders the linked role without a mode badge", () => {
     const planner = { ...makePlanner(), mode: "agent" };
 
     render(
@@ -1306,7 +1305,8 @@ describe("PlannerItem waiting chips", () => {
       { preloadedState: makePreloadedState("idle") },
     );
 
-    expect(screen.getByText("agent")).toBeInTheDocument();
+    expect(screen.queryByText("agent")).not.toBeInTheDocument();
+    expect(screen.getByText("Linked chat")).toBeInTheDocument();
   });
 
   it("does not render a mode badge for task_planner chats", () => {
@@ -3318,7 +3318,7 @@ describe("TaskWorkspace planner CRUD", () => {
     };
   }
 
-  it("keeps the planner selected by the composer dialog while the list refetch lags", async () => {
+  it("keeps the planner selected from the task workspace while the list refetch lags", async () => {
     let releaseList: () => void = () => undefined;
     const heldList = new Promise<void>((resolve) => {
       releaseList = resolve;
@@ -3346,15 +3346,7 @@ describe("TaskWorkspace planner CRUD", () => {
       }),
     );
     const { store, user } = render(
-      <>
-        <TaskWorkspace taskId={TASK_ID} />
-        <TaskPlannerDialog
-          sourceChatId={PLANNER_ID}
-          taskId={TASK_ID}
-          open
-          onOpenChange={() => undefined}
-        />
-      </>,
+      <TaskWorkspace taskId={TASK_ID} />,
       { preloadedState: workspacePreloadedState(PLANNER_ID) },
     );
     try {
@@ -3363,7 +3355,7 @@ describe("TaskWorkspace planner CRUD", () => {
           PLANNER_ID,
         ),
       );
-      await user.click(screen.getByRole("button", { name: "Create Planner" }));
+      await user.click(screen.getByRole("button", { name: "New task planner" }));
       await waitFor(() =>
         expect(store.getState().chat.threads[newId]).toBeDefined(),
       );
@@ -3670,7 +3662,7 @@ describe("TaskWorkspace planner CRUD", () => {
       name: "New task planner",
     });
     expect(createButton).toBeDisabled();
-    expect(screen.getByRole("button", { name: "New chat" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "New linked chat" })).toBeDisabled();
     await user.click(createButton);
     expect(createCalls).toHaveBeenCalledOnce();
     finishCreate();
@@ -4222,92 +4214,11 @@ describe("TaskWorkspace CardDetail dialog", () => {
   });
 });
 
-describe("TaskWorkspace new-chat mode picker", () => {
+describe("TaskWorkspace linked-chat action", () => {
   const stopTaskBuses: import("../../app/store").AppStore[] = [];
   afterEach(() => {
     for (const store of stopTaskBuses.splice(0)) store.dispatch(stopEventBus());
   });
-  const RICH_MODES = {
-    modes: [
-      {
-        id: "agent",
-        title: "Agent",
-        description: "Autonomous task execution with the full toolset enabled",
-        tools_count: 57,
-        thread_defaults: {
-          include_project_info: true,
-          auto_approve_editing_tools: false,
-          auto_approve_dangerous_commands: false,
-        },
-        ui: { order: 1, tags: ["coding", "autonomous"] },
-      },
-      {
-        id: "explore",
-        title: "Explore",
-        description: "Read-only context gathering with quick tools",
-        tools_count: 20,
-        thread_defaults: {
-          include_project_info: true,
-          auto_approve_editing_tools: false,
-          auto_approve_dangerous_commands: false,
-        },
-        ui: { order: 2, tags: ["read-only"] },
-      },
-      {
-        id: "task_planner",
-        title: "Task Planner",
-        description: "Plan and manage a task",
-        tools_count: 0,
-        thread_defaults: {
-          include_project_info: false,
-          auto_approve_editing_tools: false,
-          auto_approve_dangerous_commands: false,
-        },
-        ui: { order: 999, tags: ["tasks"] },
-      },
-    ],
-    errors: [],
-  };
-
-  function configWithModes(base: ReturnType<typeof workspacePreloadedState>) {
-    return { ...base.config, dev: true };
-  }
-
-  it("renders rich mode rows and excludes planner/agent modes", async () => {
-    registerHandlers(...taskWorkspaceHandlers(makeCard(), []));
-    catalogSnapshots({
-      "catalog.modes": { schema_version: 1, sections: { modes: RICH_MODES } },
-    });
-
-    const preloaded = workspacePreloadedState();
-    const { store, user } = render(<TaskWorkspace taskId={TASK_ID} />, {
-      preloadedState: { ...preloaded, config: configWithModes(preloaded) },
-    });
-
-    stopTaskBuses.push(store);
-    act(() => {
-      store.dispatch(startEventBus());
-    });
-    await user.click(await screen.findByRole("button", { name: "New chat" }));
-
-    // Rich row content reused from the chat composer's ModeSelect:
-    // title + description + tags + tool count (not a bare title + tools list).
-    expect(
-      await screen.findByText(
-        "Autonomous task execution with the full toolset enabled",
-      ),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Read-only context gathering with quick tools"),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/coding/)).toBeInTheDocument();
-    expect(screen.getByText(/read-only/)).toBeInTheDocument();
-    expect(screen.getByText(/57 tools/)).toBeInTheDocument();
-
-    // task_planner / task_agent must not appear in the new-chat menu.
-    expect(screen.queryByText("Task Planner")).toBeNull();
-  });
-
   it("stays on the just-created chat and does not bounce to an older planner", async () => {
     registerHandlers(...taskWorkspaceHandlers(makeCard(), []));
     registerHandlers(
@@ -4329,25 +4240,21 @@ describe("TaskWorkspace new-chat mode picker", () => {
           },
         ]),
       ),
-      http.post(`*/v1/tasks/${TASK_ID}/planner-chats`, async ({ request }) => {
-        const body = (await request.json()) as { mode?: string };
+      http.post(`*/v1/tasks/${TASK_ID}/linked-chats`, async ({ request }) => {
+        expect(await request.text()).toBe("");
         return HttpResponse.json({
           chat_id: "planner-new",
-          mode: body.mode ?? "agent",
+          mode: "agent",
           task_role: "linked",
           planner_chat_id: "planner-existing",
         });
       }),
     );
 
-    catalogSnapshots({
-      "catalog.modes": { schema_version: 1, sections: { modes: RICH_MODES } },
-    });
     const preloaded = workspacePreloadedState("planner-existing");
     const { store, user } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: {
         ...preloaded,
-        config: configWithModes(preloaded),
         tasksUI: {
           openTasks: [
             {
@@ -4376,14 +4283,7 @@ describe("TaskWorkspace new-chat mode picker", () => {
     act(() => {
       store.dispatch(startEventBus());
     });
-    await user.click(await screen.findByRole("button", { name: "New chat" }));
-    const agentRow = await screen.findByText(
-      "Autonomous task execution with the full toolset enabled",
-    );
-    const agentButton = agentRow.closest("button");
-    if (!agentButton) throw new Error("Agent mode row button not found");
-    await user.click(agentButton);
-
+    await user.click(await screen.findByRole("button", { name: "New linked chat" }));
     await waitFor(() =>
       expect(store.getState().chat.threads["planner-new"]?.thread.mode).toBe(
         "agent",

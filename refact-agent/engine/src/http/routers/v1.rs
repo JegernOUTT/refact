@@ -749,6 +749,8 @@ fn trajectories_routes() -> Router<AppState> {
 fn chats_routes() -> Router<AppState> {
     Router::new()
         .route("/chats", post(crate::chat::handle_v1_create_chat))
+        .route("/review-chats", post(crate::chat::handle_v1_create_review_chat))
+        .route("/setup-chats/:target", post(crate::chat::handle_v1_create_setup_chat))
         .route("/chats/:chat_id/commands", post(handle_v1_chat_command_http))
         .route("/chats/:chat_id/history", get(crate::chat::ui_history::get_history))
         .route("/chats/:chat_id/history/message", get(crate::chat::ui_history::get_history_message))
@@ -884,6 +886,7 @@ fn tasks_routes() -> Router<AppState> {
             "/tasks/:task_id/planner-chats",
             post(handle_create_planner_chat),
         )
+        .route("/tasks/:task_id/linked-chats", post(tasks::handle_create_linked_chat))
         .route(
             "/tasks/:task_id/planner-chats/:chat_id",
             delete(handle_delete_planner_chat),

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { LoaderCircle } from "lucide-react";
-import { useChatHandoff, TRANSITION_PHASES } from "../../hooks/useChatHandoff";
+import { useChatContinuation, TRANSITION_PHASES } from "../../hooks/useChatContinuation";
 import { useContinueChatMutation } from "../../services/refact/trajectory";
 import { Popover } from "../LongTailPrimitives";
 import {
@@ -21,6 +21,8 @@ import {
   useTrajectoryOps,
   type TrajectoryTab,
 } from "../../hooks/useTrajectoryOps";
+import { useAppSelector } from "../../hooks/useAppSelector";
+import { selectThreadById } from "../../features/Chat/Thread/selectors";
 import { useCapsForToolUse } from "../../hooks/useCapsForToolUse";
 import { ModelSelector } from "../Chat/ModelSelector";
 import { formatContextWindow } from "../../features/Providers/ProviderForm/ProviderModelsList/utils/groupModelsWithPricing";
@@ -62,7 +64,7 @@ export const TrajectoryPopoverContent: React.FC<
   const caps = useCapsForToolUse();
   const [choice, setChoice] = useState("in-place");
   const [continueChat] = useContinueChatMutation();
-  const continuation = useChatHandoff(
+  const continuation = useChatContinuation(
     sourceChatId,
     "Failed to start assistant in the new chat",
   );
@@ -72,6 +74,12 @@ export const TrajectoryPopoverContent: React.FC<
     isPreviewingLlmCompress ||
     isApplyingLlmCompress;
   const continuing = continuation.phase !== null;
+  const inPlaceOnly = useAppSelector((state) => {
+    const thread = selectThreadById(state, sourceChatId);
+    return thread?.mode === "task_planner" || thread?.mode === "task_agent" ||
+      ["planner", "agent", "agents", "subchats"].includes(thread?.task_meta?.role ?? "") ||
+      ["subagent", "delegate"].includes(thread?.link_type ?? "");
+  });
   useEffect(() => {
     onContinuationBusyChange(continuing);
     return () => onContinuationBusyChange(false);
@@ -353,7 +361,7 @@ export const TrajectoryPopoverContent: React.FC<
       <KitPanel>
         <KitHeader title="Compression" />
         <KitTabs
-          value={choice}
+          value={inPlaceOnly ? "in-place" : choice}
           onValueChange={(value) => {
             if (continuing || compressing) return;
             setChoice(value);
@@ -366,11 +374,11 @@ export const TrajectoryPopoverContent: React.FC<
               label: "Compress in place",
               content: inPlaceMethods,
             },
-            {
+            ...(inPlaceOnly ? [] : [{
               value: "new-chat",
               label: "Continue in a new chat",
               content: continueInNewChat,
-            },
+            }]),
           ]}
         />
         <KitDivider />

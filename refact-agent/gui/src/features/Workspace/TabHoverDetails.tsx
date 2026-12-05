@@ -24,7 +24,6 @@ export function TabHoverDetails({ display }: { display: TabDisplayInfo }) {
           ? display.tooltip
           : undefined),
     ],
-    ["Mode", display.mode ? humanizeIdentifier(display.mode) : undefined],
     [
       "Session",
       display.session_state

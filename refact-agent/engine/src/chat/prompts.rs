@@ -1672,7 +1672,7 @@ pub(super) async fn prepend_with_workspace_discovery(
 
     if !have_system {
         let canonical_mode =
-            canonical_mode_id(&chat_meta.chat_mode).unwrap_or_else(|_| "agent".to_string());
+            canonical_mode_id(&chat_meta.chat_mode).unwrap_or_else(|_| chat_meta.chat_mode.clone());
         match canonical_mode.as_str() {
             "configurator" => {
                 crate::integrations::config_chat::mix_config_messages(
@@ -1732,7 +1732,7 @@ pub(super) async fn prepend_with_workspace_discovery(
     }
 
     let canonical_chat_mode =
-        canonical_mode_id(&chat_meta.chat_mode).unwrap_or_else(|_| "agent".to_string());
+        canonical_mode_id(&chat_meta.chat_mode).unwrap_or_else(|_| chat_meta.chat_mode.clone());
     if matches!(canonical_chat_mode.as_str(), "task_planner" | "task_agent") {
         let task_id_opt = task_meta
             .as_ref()

@@ -12,7 +12,6 @@ export type { ToolParameter } from "./ToolParametersEditor";
 
 export { CodeLensForm } from "./CodeLensForm";
 export { ToolboxCommandForm } from "./ToolboxCommandForm";
-export { ModeForm } from "./ModeForm";
 export { SubagentForm } from "./SubagentForm";
 
 export {

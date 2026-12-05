@@ -161,7 +161,7 @@ pub use trajectories::{
 pub(crate) use handlers::handle_v1_chat_command_http;
 pub use handlers::{
     handle_v1_chats_subscribe_many, handle_v1_chat_subscribe, handle_v1_chat_command,
-    handle_v1_create_chat, handle_v1_chat_cancel_queued, handle_v1_chat_reprioritize_queued,
+    handle_v1_create_chat, handle_v1_create_review_chat, handle_v1_create_setup_chat, handle_v1_chat_cancel_queued, handle_v1_chat_reprioritize_queued,
     handle_v1_chat_app_workspace,
 };
 pub use app_workspace::{get_app_workspace, set_app_workspace};

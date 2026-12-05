@@ -520,6 +520,8 @@ fn requires_worker_authorization(method: &reqwest::Method, path: &str) -> bool {
             matches!(
                 path,
                 INDEXING_REFRESH_PATH
+                    | "/v1/chats"
+                    | "/v1/review-chats"
                     | "/v1/providers/quotas/refresh"
                     | "/v1/browser-settings"
                     | "/v1/browser-settings/reveal-launch"
@@ -534,7 +536,8 @@ fn requires_worker_authorization(method: &reqwest::Method, path: &str) -> bool {
                     | "/v1/mcp/oauth/exchange"
                     | "/v1/mcp/oauth/logout"
                     | "/v1/mcp/oauth/cancel"
-            ) || voice_stream_command(path)
+            ) || path.strip_prefix("/v1/setup-chats/").is_some_and(|target| !target.is_empty() && !target.contains('/'))
+                || voice_stream_command(path)
                 || path.strip_prefix("/v1/chats/")
                     .and_then(|tail| tail.split_once('/'))
                     .is_some_and(|(id, action)| !id.is_empty() && action == "commands")

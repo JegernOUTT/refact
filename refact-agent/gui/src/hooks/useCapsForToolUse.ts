@@ -1,11 +1,9 @@
 import { useCallback, useMemo } from "react";
 import {
   selectModelById,
-  selectThreadModeById,
 } from "../features/Chat/Thread/selectors";
 import { useAppSelector, useGetCapsQuery, useAppDispatch } from ".";
 import { useThreadId } from "../features/Chat/Thread";
-import { useGetChatModesQuery } from "../services/refact/chatModes";
 
 import { setChatModel } from "../features/Chat";
 import {
@@ -26,11 +24,7 @@ export const UNLIMITED_PRO_MODELS_LIST = ["gpt-4o-mini"];
 
 export function useCapsForToolUse() {
   const caps = useGetCapsQuery();
-  const modesQuery = useGetChatModesQuery(undefined);
   const chatId = useThreadId();
-  const currentMode = useAppSelector((state) =>
-    selectThreadModeById(state, chatId),
-  );
   const dispatch = useAppDispatch();
 
   const defaultCap = caps.data?.chat_default_model ?? "";
@@ -68,21 +62,6 @@ export function useCapsForToolUse() {
       caps.data.metadata?.pending_model_discovery?.includes(
         currentModel.slice(0, providerSeparator),
       ) === true);
-
-  const modeInfo = useMemo(() => {
-    if (!modesQuery.data?.modes) return null;
-    return modesQuery.data.modes.find((m) => m.id === currentMode) ?? null;
-  }, [modesQuery.data?.modes, currentMode]);
-
-  const modeRequiresTools = useMemo(() => {
-    if (!modeInfo) return false;
-    return modeInfo.tools_count > 0;
-  }, [modeInfo]);
-
-  const modeRequiresAgent = useMemo(() => {
-    if (!modeInfo) return false;
-    return modeInfo.ui.tags.includes("editing");
-  }, [modeInfo]);
 
   const setCapModel = useCallback(
     (value: string) => {
@@ -155,7 +134,5 @@ export function useCapsForToolUse() {
     data: caps.data,
     modelsSupportingTools,
     modelsSupportingAgent,
-    modeRequiresTools,
-    modeRequiresAgent,
   };
 }

@@ -109,7 +109,7 @@ export const ExtItemList: React.FC<ExtItemListProps> = ({
                   aria-label={`Delete ${item.name}`}
                   onClick={(e) => {
                     e.stopPropagation();
-                    onDelete(item.name, item.scope);
+                    if (item.scope !== "builtin") onDelete(item.name, item.scope);
                   }}
                 />
               )}

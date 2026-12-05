@@ -542,7 +542,7 @@ describe("ChatForm", () => {
     }
   });
 
-  test("Buddy chats hide model and mode pickers instead of disabling them", async () => {
+  test("retains the Model control outside Buddy without a workflow picker", async () => {
     const width = vi
       .spyOn(HTMLElement.prototype, "clientWidth", "get")
       .mockImplementation(() => 4000);
@@ -565,7 +565,7 @@ describe("ChatForm", () => {
       await waitFor(() =>
         expect(hidden(regular.container, "model")).toBe("false"),
       );
-      expect(hidden(regular.container, "mode")).toBe("false");
+      expect(hidden(regular.container, "mode")).toBeUndefined();
       regular.unmount();
 
       const buddy = render(<App />, {
@@ -580,7 +580,7 @@ describe("ChatForm", () => {
       await waitFor(() =>
         expect(hidden(buddy.container, "model")).toBe("true"),
       );
-      expect(hidden(buddy.container, "mode")).toBe("true");
+      expect(hidden(buddy.container, "mode")).toBeUndefined();
     } finally {
       width.mockRestore();
       rect.mockRestore();

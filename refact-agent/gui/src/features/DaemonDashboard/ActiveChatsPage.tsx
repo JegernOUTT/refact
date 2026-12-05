@@ -112,7 +112,6 @@ export function ActiveChatsPage() {
                       : humanizeIdentifier(chat.session_state)}
                   </Badge>
                   <span className={styles.muted}>
-                    {humanizeIdentifier(chat.mode)} ·{" "}
                     {humanizeIdentifier(chat.kind)}
                   </span>
                 </div>

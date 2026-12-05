@@ -1005,7 +1005,7 @@ startListening({
             error:
               error instanceof Error
                 ? error.message
-                : "Could not set the initial chat mode.",
+                : "Could not apply the requested chat settings.",
           }),
         );
       },

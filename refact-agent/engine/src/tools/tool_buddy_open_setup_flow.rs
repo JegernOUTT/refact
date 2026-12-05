@@ -34,7 +34,7 @@ impl Tool for ToolBuddyOpenSetupFlow {
             },
             experimental: false,
             allow_parallel: false,
-            description: "Navigate the frontend to a specific setup flow. The GUI will open the specified setup mode as a new chat.".to_string(),
+            description: "Navigate the frontend to a specific setup flow. This opens a new guided project setup chat for the selected task.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {

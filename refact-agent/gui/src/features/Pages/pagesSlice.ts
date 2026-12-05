@@ -48,7 +48,7 @@ export interface CodeIntelPage {
 
 export interface CustomizationPage {
   name: "customization";
-  kind?: "modes" | "subagents" | "toolbox_commands" | "code_lens";
+  kind?: "subagents" | "toolbox_commands" | "code_lens";
   configId?: string;
   draftId?: string;
 }

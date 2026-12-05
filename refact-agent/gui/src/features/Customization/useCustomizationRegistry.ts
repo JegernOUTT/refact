@@ -9,7 +9,6 @@ import { useAppSelector } from "../../hooks";
 
 const topic = { topic: "catalog.customization" as const };
 const configKinds = [
-  "modes",
   "subagents",
   "toolbox_commands",
   "code_lens",
