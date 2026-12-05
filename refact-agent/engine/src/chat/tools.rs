@@ -5104,8 +5104,20 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
         None,
     );
 
+    let chat_id = ccx.lock().await.chat_id.clone();
     let mut project_git = None;
     for tool_call in tool_calls {
+        if let Err(rule) = crate::agents::tool_authority::ensure_skill_tool(&app, &chat_id, &tool_call.function.name).await {
+            denials.push(PauseReason {
+                reason_type: "denial".into(),
+                tool_call_id: tool_call.id.clone(),
+                tool_name: tool_call.function.name.clone(),
+                command: String::new(),
+                rule,
+                integr_config_path: None,
+            });
+            continue;
+        }
         if super::stream_core::truncated_tool_arguments(tool_call) {
             denials.push(PauseReason {
                 reason_type: "invalid_arguments".into(),

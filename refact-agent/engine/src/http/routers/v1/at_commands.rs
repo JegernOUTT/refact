@@ -74,6 +74,8 @@ pub struct SlashCommandInfo {
 pub struct SkillInfo {
     pub name: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
     pub user_invocable: bool,
     pub source: String,
 }
@@ -194,7 +196,7 @@ pub fn slash_completions_for_prefix(
                 name_with_slash.clone(),
                 CompletionDetail {
                     description: skill.description.clone(),
-                    argument_hint: None,
+                    argument_hint: skill.argument_hint.clone(),
                     source: source_label(&skill.source),
                     kind: "skill".to_string(),
                 },
@@ -798,6 +800,7 @@ pub(crate) async fn commands_projection(app: AppState) -> SlashCommandsListRespo
             .map(|skill| SkillInfo {
                 name: skill.name.clone(),
                 description: skill.description.clone(),
+                argument_hint: skill.argument_hint.clone(),
                 user_invocable: skill.user_invocable,
                 source: source_label(&skill.source),
             })
@@ -845,6 +848,7 @@ mod tests {
         SkillIndex {
             name: name.to_string(),
             description: desc.to_string(),
+            argument_hint: None,
             user_invocable,
             disable_model_invocation: false,
             source: CommandSource::GlobalRefact,

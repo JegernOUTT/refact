@@ -72,6 +72,7 @@ async fn create_warning_chat(gcx: Arc<GlobalContext>, reason: &str) -> Result<St
         sent_provider_history: None,
         codex_developer_instructions: true,
         active_skill: None,
+        active_skills: None,
         auto_enrichment_enabled: None,
         code_mode_enabled: Some(true),
         buddy_meta: Some(BuddyThreadMeta {

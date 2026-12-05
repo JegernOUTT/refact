@@ -3367,6 +3367,25 @@ async fn runner_model_turn_with_phase(
             }
         }
         let history_session = subchat_history_session(&ccx, config).await?;
+        let workflow_owner = history_session.as_ref().filter(|_| {
+            config.stateful && config.buddy_meta.as_ref().and_then(|meta| meta.workflow_id.as_ref()).is_some()
+        });
+        if let Some(owner) = workflow_owner {
+            crate::ext::skill_activation::refresh_chat_skills(&app, owner).await;
+            let live = owner.lock().await;
+            let active_history = refact_core::active_context::active_context(messages)
+                .map_err(|error| error.to_string())?.messages;
+            let index = tools_subset.as_ref().is_some_and(|names| names.iter().any(|name| name == "activate_skill"))
+                .then_some(live.skill_model_index.as_str());
+            let update = crate::ext::skill_activation::next_skill_update(&active_history, &live.active_skill_instances, index);
+            drop(live);
+            if let Some(update) = update {
+                messages.push(update);
+                if let Ok(progress) = SUBCHAT_ERROR_CONTEXT.try_with(|(_, progress, _)| progress.clone()) {
+                    persist_subchat_progress(&ccx, config, &progress, messages).await?;
+                }
+            }
+        }
         let (live_thread, history) = if let Some(owner) = &history_session {
             let live = owner.lock().await;
             let thread = config.parent_inherited_launch.as_ref().filter(|_| config.stateful)
@@ -5208,6 +5227,13 @@ async fn subchat_stream_for_thread(
     let progress_tool_call_id = progress_tool_call_id.map(|s| s.to_string());
 
     let chat_session = app.chat.sessions.read().await.get(&stats_chat_id).cloned();
+    if llm_request.native_web_search_enabled {
+        if let Some(session) = &chat_session {
+            if !session.lock().await.skill_allows_tool("web_search") {
+                return Err("An active skill blocks provider-hosted web search; the original request was not changed or sent.".into());
+            }
+        }
+    }
     let (session_root, session_overrides) = match &chat_session {
         Some(session) => {
             let session = session.lock().await;

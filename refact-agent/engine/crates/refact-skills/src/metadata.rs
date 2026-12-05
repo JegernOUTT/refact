@@ -14,6 +14,8 @@ pub struct SkillIndex {
     /// Invocation ID, qualified with `plugin:` for installed packs.
     pub name: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
     pub user_invocable: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub disable_model_invocation: bool,
@@ -150,15 +152,18 @@ pub(crate) fn parse_skill(
             )
         })?;
     }
+    let argument_hint = text(&fm, "argument-hint")?.unwrap_or_default().to_owned();
     Ok(SkillFull {
         index: SkillIndex {
             name: candidate_id(source, dir_name),
             description: description.to_owned(),
+            argument_hint: (!argument_hint.is_empty())
+                .then(|| argument_hint.chars().take(256).collect()),
             user_invocable: boolean(&fm, "user-invocable", true)?,
             disable_model_invocation: boolean(&fm, "disable-model-invocation", false)?,
             source: source.clone(),
         },
-        argument_hint: text(&fm, "argument-hint")?.unwrap_or_default().to_owned(),
+        argument_hint,
         allowed_tools: list(&fm, "allowed-tools", ListKind::Tools)?,
         disallowed_tools: list(&fm, "disallowed-tools", ListKind::Tools)?,
         model: text(&fm, "model")?.map(str::to_owned),

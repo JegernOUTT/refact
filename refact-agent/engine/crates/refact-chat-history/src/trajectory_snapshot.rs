@@ -90,6 +90,8 @@ pub struct TrajectorySnapshot {
     #[serde(default)]
     pub codex_developer_instructions: bool,
     pub active_skill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_skills: Option<Vec<refact_chat_api::ActiveSkill>>,
     pub auto_enrichment_enabled: Option<bool>,
     pub code_mode_enabled: Option<bool>,
     pub buddy_meta: Option<BuddyThreadMeta>,
@@ -180,7 +182,8 @@ impl TrajectorySnapshot {
             previous_response_id: thread.previous_response_id.clone(),
             sent_provider_history: thread.sent_provider_history.clone(),
             codex_developer_instructions: thread.codex_developer_instructions,
-            active_skill: thread.active_skill.clone(),
+            active_skill: thread.primary_skill().map(str::to_owned),
+            active_skills: thread.active_skills.clone(),
             auto_enrichment_enabled: thread.auto_enrichment_enabled,
             code_mode_enabled: thread.code_mode_enabled,
             buddy_meta: thread.buddy_meta.clone(),

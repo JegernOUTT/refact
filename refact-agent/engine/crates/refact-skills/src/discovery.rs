@@ -13,6 +13,8 @@ use crate::source::{ExtDirs, SkillRoot, SkillRoots};
 use crate::CommandSource;
 
 pub const MAX_SKILL_BYTES: u64 = 100 * 1024;
+const MAX_INDEX_CANDIDATES_PER_ROOT: usize = 256;
+const MAX_INDEX_ROOTS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,7 +117,14 @@ async fn resolve(roots: &SkillRoots, requested: Option<&str>) -> SkillResolution
     let mut unique = Vec::new();
     let mut seen = HashMap::new();
     // Retain the last occurrence of a physical root; aliases do not become collisions.
-    for root in roots.0.iter().rev() {
+    for (i, root) in roots.0.iter().rev().enumerate() {
+        if requested.is_none() && i == MAX_INDEX_ROOTS {
+            result.root_diagnostics.push(root_diagnostic(
+                root,
+                SkillError::new(SkillErrorCode::TooLarge, "Skill index root limit reached"),
+            ));
+            break;
+        }
         match canonical_root(root).await {
             Ok(Some(path)) => {
                 if let Some(winner) = seen.get(&path) {
@@ -217,6 +226,21 @@ async fn scan(
     source: &CommandSource,
     requested: Option<&str>,
 ) -> Result<Vec<(String, PathBuf)>, SkillError> {
+    if let Some(id) = requested {
+        let name = id.rsplit(':').next().unwrap_or(id);
+        if candidate_id(source, name) != id {
+            return Ok(vec![]);
+        }
+        let path = root.join(name);
+        return match tokio::fs::symlink_metadata(&path).await {
+            Ok(meta) if meta.is_dir() || meta.file_type().is_symlink() => {
+                Ok(vec![(id.into(), path)])
+            }
+            Ok(_) => Ok(vec![]),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(vec![]),
+            Err(err) => Err(unreadable("skill candidate", err)),
+        };
+    }
     let mut dirs = Vec::new();
     let mut entries = tokio::fs::read_dir(root)
         .await
@@ -231,12 +255,12 @@ async fn scan(
             continue;
         }
         let id = candidate_id(source, &dir_name.to_string_lossy());
-        if requested.is_some_and(|name| id != name) {
-            continue;
-        }
         // Report symlink candidates as invalid without following them.
         if let Ok(kind) = entry.file_type().await {
             if kind.is_dir() || kind.is_symlink() {
+                if dirs.len() == MAX_INDEX_CANDIDATES_PER_ROOT {
+                    return Err(SkillError::new(SkillErrorCode::TooLarge, "Too many skill candidates to index this root; activate by ID or split the root"));
+                }
                 dirs.push((id, entry.path()));
             }
         }

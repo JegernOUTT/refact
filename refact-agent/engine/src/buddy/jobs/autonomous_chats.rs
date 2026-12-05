@@ -2716,7 +2716,7 @@ async fn observe_autonomous_run(
         buddy_chat_kind: "system".to_string(),
         workflow_id: Some(spec.workflow_id.clone()),
         source_chat_id: None,
-        source_project: None,
+        source_project: (!spec.project_root.is_empty()).then(|| spec.project_root.clone()),
         source_created_at: None,
     });
 

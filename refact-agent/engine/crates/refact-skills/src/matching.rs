@@ -31,7 +31,7 @@ pub fn select_relevant_skills(
 ) -> Vec<String> {
     let mut scored: Vec<(f32, String)> = skills
         .iter()
-        .filter(|s| s.user_invocable && !s.disable_model_invocation)
+        .filter(|s| !s.disable_model_invocation)
         .filter_map(|s| {
             let score = skill_relevance_score(&s.description, user_message);
             if score >= threshold {
@@ -55,6 +55,7 @@ mod tests {
         SkillIndex {
             name: name.to_string(),
             description: description.to_string(),
+            argument_hint: None,
             user_invocable: true,
             disable_model_invocation: false,
             source: CommandSource::GlobalRefact,
@@ -106,18 +107,19 @@ mod tests {
     }
 
     #[test]
-    fn test_skills_select_user_invocable_false_prevents_auto_trigger() {
+    fn test_skills_select_disabled_model_invocation_prevents_auto_trigger() {
         let skills = vec![SkillIndex {
             name: "security-review".to_string(),
             description: "reviews security vulnerabilities code".to_string(),
-            user_invocable: false,
-            disable_model_invocation: false,
+            argument_hint: None,
+            user_invocable: true,
+            disable_model_invocation: true,
             source: CommandSource::GlobalRefact,
         }];
         let selected = select_relevant_skills(&skills, "security review vulnerabilities", 2, 0.1);
         assert!(
             selected.is_empty(),
-            "user_invocable=false should prevent auto-trigger"
+            "disable_model_invocation=true should prevent auto-trigger"
         );
     }
 }

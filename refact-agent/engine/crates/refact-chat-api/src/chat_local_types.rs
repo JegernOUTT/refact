@@ -181,8 +181,7 @@ pub struct PendingBrowserMessage {
     pub client_message_id: Option<String>,
     pub context_files: Vec<serde_json::Value>,
     pub suppress_auto_enrichment: bool,
-    pub skill_activation_name: Option<String>,
-    pub skill_context_msg: Option<ChatMessage>,
+    pub skill_activation: Option<crate::ActiveSkill>,
 }
 
 pub fn is_segment_summary(message: &ChatMessage) -> bool {

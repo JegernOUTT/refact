@@ -8,59 +8,14 @@ use tokio::sync::Mutex as AMutex;
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::ext::config_dirs::get_skill_roots;
-use crate::ext::skills::{resolve_skill, validate_skill_invocation_id, SkillRoots};
-use crate::ext::skills_context::expand_skill_includes;
+use crate::ext::skills::validate_skill_invocation_id;
+use refact_chat_api::SkillActivationOrigin;
 use crate::tools::tools_description::{
     Tool, ToolDesc, ToolSource, ToolSourceType, json_schema_from_params,
 };
 
 pub struct ToolActivateSkill {
     pub config_path: String,
-}
-
-#[derive(Debug)]
-struct ActivatedSkill {
-    body: String,
-    allowed_tools: Vec<String>,
-    model_override: Option<String>,
-    skill_dir: String,
-}
-
-fn build_cd_instruction_content(name: &str, activated: &ActivatedSkill) -> String {
-    let header_json = serde_json::json!({
-        "name": name,
-        "allowed_tools": &activated.allowed_tools,
-        "model_override": &activated.model_override,
-        "skill_dir": &activated.skill_dir,
-    });
-    format!(
-        "💿 SKILL_ACTIVATED {}\n\nSkill directory: `{}`\n\nUse absolute paths under this directory when reading skill companion files (docs, scripts, assets). Do not use workspace-relative paths like `skills/{}/...`.\n\n{}",
-        header_json, activated.skill_dir, name, activated.body
-    )
-}
-
-async fn activate_skill_inner(roots: &SkillRoots, name: &str) -> Result<ActivatedSkill, String> {
-    if let Err(e) = validate_skill_invocation_id(name) {
-        return Err(format!("Invalid skill name '{}': {}", name, e));
-    }
-    let skill = resolve_skill(roots, name)
-        .await
-        .ok_or_else(|| format!("Skill '{}' not found", name))?
-        .full;
-    if skill.index.disable_model_invocation {
-        return Err(format!("Skill '{name}' is for manual invocation only"));
-    }
-    if !skill.index.user_invocable {
-        return Err(format!("Skill '{}' is not available for activation", name));
-    }
-    let body = expand_skill_includes(&skill.body, &skill.skill_dir).await;
-    let model_override = skill.model_override().map(str::to_owned);
-    Ok(ActivatedSkill {
-        body,
-        allowed_tools: skill.allowed_tools,
-        model_override,
-        skill_dir: skill.skill_dir.display().to_string(),
-    })
 }
 
 #[async_trait]
@@ -77,7 +32,7 @@ impl Tool for ToolActivateSkill {
             allow_parallel: false,
             description: "Load a skill's full instructions into the current context. Use when you determine a skill from the available index is relevant to the user's request. Once activated, the skill's instructions guide your approach.".to_string(),
             input_schema: json_schema_from_params(
-                &[("name", "string", "Name of the skill to activate")],
+                &[("name", "string", "Canonical ID of the skill to activate"), ("arguments", "string", "Optional raw arguments for the skill template")],
                 &["name"],
             ),
             output_schema: None,
@@ -100,52 +55,54 @@ impl Tool for ToolActivateSkill {
             return Err(format!("Invalid skill name '{}': {}", name, e));
         }
 
-        let (gcx, chat_id, scope) = {
-            let cgcx = ccx.lock().await;
+        let arguments = match args.get("arguments") {
+            Some(Value::String(value)) => value.as_str(),
+            None => "",
+            _ => return Err("argument `arguments` is not a string".into()),
+        };
+        let (app, chat_id, scope) = {
+            let context = ccx.lock().await;
             (
-                cgcx.app.gcx.clone(),
-                cgcx.chat_id.clone(),
-                cgcx.execution_scope.clone(),
+                context.app.clone(),
+                context.chat_id.clone(),
+                context.execution_scope.clone(),
             )
         };
-
-        // A fresh explicit activation must not return an old result just because
-        // the same ID was active before an edit, deletion, or scope change.
-        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-        let roots = get_skill_roots(app, scope.as_ref()).await;
-        let activated = activate_skill_inner(&roots, &name).await?;
-
+        let session = app
+            .chat
+            .sessions
+            .committed_session(&chat_id)
+            .ok_or("No live chat to activate a skill in")?;
+        let roots = get_skill_roots(app.clone(), scope.as_ref()).await;
+        let projects = crate::ext::config_dirs::skill_project_dirs(&app, scope.as_ref()).await;
+        let activated = crate::ext::skill_activation::activate(
+            &roots,
+            &name,
+            SkillActivationOrigin::Model,
+            arguments,
+            &chat_id,
+            projects.last().map(|dir| dir.as_path()),
+        )
+        .await?;
+        let mut live = session.lock().await;
+        if live.closed
+            || crate::worktrees::scope::ExecutionScope::from_thread(&live.thread) != scope
         {
-            let session_arc_opt = {
-                let sessions = gcx.chat_sessions.read().await;
-                sessions.get(&chat_id).cloned()
-            };
-            if let Some(session_arc) = session_arc_opt {
-                let mut session = session_arc.lock().await;
-                session.active_command.name = name.clone();
-                session.active_command.allowed_tools = activated.allowed_tools.clone();
-                session.active_command.model_override = activated.model_override.clone();
-                session.set_active_skill(name.clone());
-            }
+            return Err("Skill activation scope changed".into());
         }
-
-        let cd_instruction_content = build_cd_instruction_content(&name, &activated);
-
+        let changed = live.apply_skill_activation(activated)?;
         Ok((
             false,
-            vec![
-                ContextEnum::ChatMessage(ChatMessage {
-                    role: "tool".to_string(),
-                    content: ChatContent::SimpleText(format!("Skill '{}' activated.", name)),
-                    tool_call_id: tool_call_id.clone(),
-                    ..Default::default()
+            vec![ContextEnum::ChatMessage(ChatMessage {
+                role: "tool".into(),
+                content: ChatContent::SimpleText(if changed {
+                    format!("Skill '{name}' activated.")
+                } else {
+                    format!("Skill '{name}' is already active.")
                 }),
-                ContextEnum::ChatMessage(ChatMessage {
-                    role: "cd_instruction".to_string(),
-                    content: ChatContent::SimpleText(cd_instruction_content),
-                    ..Default::default()
-                }),
-            ],
+                tool_call_id: tool_call_id.clone(),
+                ..Default::default()
+            })],
         ))
     }
 }
@@ -153,73 +110,6 @@ impl Tool for ToolActivateSkill {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ext::config_dirs::ExtDirs;
-    use std::path::Path;
-
-    fn make_ext_dirs(root: &Path) -> ExtDirs {
-        ExtDirs {
-            global_dirs: vec![root.to_path_buf()],
-            installed_dirs: vec![],
-            project_dirs: vec![],
-        }
-    }
-
-    async fn write_skill(root: &Path, name: &str, frontmatter: &str, body: &str) {
-        let skill_dir = root.join("skills").join(name);
-        tokio::fs::create_dir_all(&skill_dir).await.unwrap();
-        let content = format!("---\n{}\n---\n{}", frontmatter, body);
-        tokio::fs::write(skill_dir.join("SKILL.md"), content)
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_activate_known_skill() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_skill(
-            tmp.path(),
-            "my-skill",
-            "name: my-skill\ndescription: A useful skill\nuser-invocable: true",
-            "Do something useful with $ARGUMENTS",
-        )
-        .await;
-
-        let ext_dirs = make_ext_dirs(tmp.path());
-        let result = activate_skill_inner(&(&ext_dirs).into(), "my-skill").await;
-        assert!(result.is_ok(), "Expected Ok, got {:?}", result);
-        let activated = result.unwrap();
-        assert!(
-            activated
-                .body
-                .contains("Do something useful with $ARGUMENTS")
-        );
-        assert!(activated.allowed_tools.is_empty());
-        assert!(activated.model_override.is_none());
-        assert!(Path::new(&activated.skill_dir).ends_with(Path::new("skills").join("my-skill")));
-    }
-
-    #[tokio::test]
-    async fn test_activate_non_invocable_skill() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_skill(
-            tmp.path(),
-            "hidden-skill",
-            "name: hidden-skill\ndescription: Internal skill\nuser-invocable: false",
-            "Internal instructions",
-        )
-        .await;
-
-        let ext_dirs = make_ext_dirs(tmp.path());
-        let result = activate_skill_inner(&(&ext_dirs).into(), "hidden-skill").await;
-        assert!(result.is_err());
-        let msg = result.unwrap_err();
-        assert!(
-            msg.contains("not available for activation"),
-            "Expected 'not available for activation' in error: {}",
-            msg
-        );
-    }
-
     #[test]
     fn test_activate_skill_not_parallel() {
         let tool = ToolActivateSkill {

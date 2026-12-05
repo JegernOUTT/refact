@@ -531,8 +531,7 @@ mod tests {
                 client_message_id: None,
                 context_files: vec![],
                 suppress_auto_enrichment: false,
-                skill_activation_name: None,
-                skill_context_msg: None,
+                skill_activation: None,
             });
             app.chat.sessions.write().await.insert(
                 id.into(),
@@ -895,8 +894,7 @@ mod tests {
             client_message_id: None,
             context_files: vec![],
             suppress_auto_enrichment: false,
-            skill_activation_name: None,
-            skill_context_msg: None,
+            skill_activation: None,
         });
         let response = |id: &str| ApprovalResponse::Browser {
             pending_message_id: id.into(),

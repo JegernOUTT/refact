@@ -385,6 +385,39 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn skill_activation_updates_preserve_sent_provider_history() {
+        use refact_core::chat_types::ChatMessage;
+        use refact_llm::adapter::{get_adapter, AdapterSettings};
+        use refact_llm::canonical::LlmRequest;
+        let settings = AdapterSettings {
+            api_key: String::new(), auth_token: String::new(),
+            endpoint: "https://example.invalid/v1/chat/completions".into(),
+            extra_headers: Default::default(), model_name: "test-model".into(),
+            supports_tools: true, supports_reasoning: false, reasoning_type: None,
+            supports_temperature: true, supports_max_completion_tokens: false,
+            eof_is_done: false, native_web_search_enabled: false, supports_cache_control: false,
+        };
+        for wire in [WireFormat::OpenaiChatCompletions, WireFormat::OpenaiResponses, WireFormat::AnthropicMessages] {
+            let mut request = LlmRequest::new("test-model".into(), vec![
+                ChatMessage::new("system".into(), "stable instructions".into()),
+                ChatMessage::new("user".into(), "first request".into()),
+            ]);
+            request.append_only_history = true;
+            let mut previous = None;
+            for index in [Some("skill one"), Some("skill two"), None, None] {
+                if let Some(update) = crate::ext::skill_activation::next_skill_update(&request.messages, &[], index) {
+                    request.messages.push(update);
+                }
+                let body = get_adapter(wire).build_http(&request, &settings).unwrap().body;
+                let checkpoint = prepare_sent_history("route".into(), &body, wire, false, previous.as_ref(), || Ok(())).unwrap();
+                previous = Some(checkpoint.checkpoint(previous.as_ref()).unwrap().clone());
+                request.messages.push(ChatMessage::new("assistant".into(), "reply".into()));
+                request.messages.push(ChatMessage::new("user".into(), "continue".into()));
+            }
+        }
+    }
+
+    #[test]
     fn terminal_tool_removal_checks_the_same_conversation_prefix() {
         let prepare = |body: Value| {
             prepare_sent_history("route".into(), &body, WireFormat::OpenaiResponses, false, None, || Ok(())).unwrap()
