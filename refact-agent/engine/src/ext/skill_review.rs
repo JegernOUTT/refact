@@ -166,7 +166,7 @@ fn approval_preview(snapshot: &SnapshotReview, instruction: &str) -> Result<Stri
     Ok(text)
 }
 
-fn observe(
+pub(super) fn observe(
     req: &Requirements,
     os: &str,
     path: Option<&std::ffi::OsStr>,

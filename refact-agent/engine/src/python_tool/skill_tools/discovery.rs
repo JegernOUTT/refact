@@ -1,6 +1,6 @@
 //! Metadata discovery and exact-source operations in an admitted Code Mode run.
 use refact_chat_api::PythonCallApproval;
-use refact_python_catalog::{SKILL_ACTIVATE_SOURCE, SKILL_INSPECT, SKILL_INSTALL, SKILL_SEARCH};
+use refact_python_catalog::{SKILL_ACTIVATE_SOURCE, SKILL_DIAGNOSE, SKILL_INSPECT, SKILL_INSTALL, SKILL_SEARCH};
 use refact_skills::{
     pack_source::{self as pack, SourceRequest},
     search,
@@ -49,6 +49,16 @@ impl NestedDispatcher {
         self.skill_discovery_policy(&live, function, kwargs, call_id)
             .await?;
         let scope = ExecutionScope::from_thread(&live.1);
+        if function == SKILL_DIAGNOSE {
+            let id = kwargs["name"].as_str().ok_or(Error::InputSchema)?;
+            use crate::ext::skill_load_diagnostics::{explain, ReadError};
+            let report = explain(&c.app, &live.0, scope.as_ref(), id).await.map_err(|error| match error {
+                ReadError::InvalidId => Error::InputSchema,
+                ReadError::Stale => Error::Stale,
+            })?;
+            self.live_skill_authority().await?;
+            return serde_json::to_value(report).map_err(|_| Error::Worker);
+        }
         let project = live.2.as_deref().unwrap_or(&c.project_root);
         let offset = kwargs["offset"].as_u64().unwrap_or(0) as usize;
         let limit = kwargs["limit"].as_u64().unwrap_or(8) as usize;
@@ -255,7 +265,6 @@ impl NestedDispatcher {
                     && ExecutionScope::from_thread(&current.thread) == scope
                     && current.effective_thread().model == latest.1.model
                 {
-                    let indices = index.indices();
                     let count = index
                         .available_indices()
                         .iter()
@@ -264,7 +273,12 @@ impl NestedDispatcher {
                     // Keep the already-authorized MCP projection, if present.
                     const MCP_INDEX: &str =
                         "\n## MCP skills (activate by typing the slash command)";
-                    let mut model_index = crate::ext::skills_context::model_index_text(&indices);
+                    let (mut model_index, offered, omitted) =
+                        crate::ext::skill_activation::local_catalog(&index);
+                    let binding = crate::ext::skill_load_diagnostics::Binding::of(&current.effective_thread());
+                    current.skill_load_diagnostics.bind(binding);
+                    current.skill_load_diagnostics.catalog.offered = offered;
+                    current.skill_load_diagnostics.catalog.omitted = omitted;
                     let mut total = count;
                     if let Some(i) = current.skill_model_index.find(MCP_INDEX) {
                         let mcp = &current.skill_model_index[i..];

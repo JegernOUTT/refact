@@ -328,6 +328,7 @@ async fn skill_tools_non_code_child_and_forged_native_are_closed() {
         "skill_inspect",
         "skill_activate_source",
         "skill_install",
+        "skill_diagnose",
         alias.as_str(),
         "fiction/echo@v1",
     ] {
@@ -422,6 +423,10 @@ async fn skill_source_discovery_without_active_skill_tools() {
     }
     let script = r#"
 assert 'skill_inspect' in tools() and 'skill_tool_search' not in tools()
+assert 'skill_diagnose' in tools() and 'skill_install' in tools()
+d = await skill_diagnose(name='notes')
+assert any(row['code'] == 'winner' for row in d['data']['diagnostics'])
+assert 'PRIVATE_BODY' not in str(d)
 s = await skill_search(query='meeting notes')
 assert any(x['name'] == 'notes' and x['installed'] for x in s['data']['results'])
 i = await skill_inspect(source='sibling/notes')

@@ -4824,6 +4824,7 @@ async fn run_llm_generation_with_progress(
     goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
     governance: Option<Governance>,
 ) -> Result<GenerationResult, LlmStreamError> {
+    use crate::ext::skill_load_diagnostics::{Binding, ProviderObservation};
     let effective_thread = thread.clone();
     let mut stored_thread = thread.clone();
     stored_thread.model = stored_model;
@@ -5034,7 +5035,7 @@ async fn run_llm_generation_with_progress(
     if let Some(hook) = preamble_hooks::at(&chat_id, preamble_hooks::Point::BeforeDispatch) {
         hook().await;
     }
-    let (mut messages, existing_frozen_prefix, history_version, settings_revision, identity_now) = {
+    let (mut messages, existing_frozen_prefix, history_version, settings_revision, identity_now, skill_binding, skill_update, optional_skill_catalog) = {
         let mut session = session_arc.lock().await;
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
@@ -5060,20 +5061,30 @@ async fn run_llm_generation_with_progress(
             return Err("Startup skill changed while preparing the request. Retry the reply."
                 .to_owned().into());
         }
+        let mut update = None;
+        let mut optional = None;
         if !session.has_pending_tool_result_window() {
             let index = view.tools.iter().any(|tool| tool.name == "activate_skill")
-                .then_some(session.skill_model_index.as_str());
-            if let Some(update) = crate::ext::skill_activation::next_skill_update_with_mcp(
-                &messages,
-                &session.active_skill_instances,
-                index,
-                &session.mcp_skill_index_servers,
-            ) {
-                session.append_admitted_input(update);
-                messages.extend(session.messages.last().cloned());
+                .then_some(session.skill_model_index.as_str()).filter(|index| !index.is_empty());
+            let facts = session.skill_load_diagnostics.catalog.clone();
+            update = crate::ext::skill_activation::next_skill_update_with_facts(
+                &messages, &session.active_skill_instances, index, &session.mcp_skill_index_servers, facts.clone(),
+            );
+            if let Some(message) = &update {
+                if index.is_some() {
+                    optional = Some(super::prepare::OptionalSkillCatalog {
+                        message_id: message.message_id.clone(),
+                        without_catalog: crate::ext::skill_activation::next_skill_update_with_facts(
+                            &messages, &session.active_skill_instances, None, &[], Default::default(),
+                        ),
+                        offered: facts.offered,
+                    });
+                }
+                messages.push(message.clone());
             }
         }
-        (messages, session.thread.frozen_request_prefix.clone(), session.trajectory_version, session.settings_revision(), PreambleIdentity::of(&session).0)
+        (messages, session.thread.frozen_request_prefix.clone(), session.trajectory_version,
+            session.settings_revision(), PreambleIdentity::of(&session).0, Binding::of(&session.effective_thread()), update, optional)
     };
     // The last line of defence: the request carries exactly the governance the final boundary
     // decided; whatever is published or refreshed after it reaches the next turn. Only a change
@@ -5143,7 +5154,7 @@ async fn run_llm_generation_with_progress(
                 && prefix.system_prompt.as_deref().is_some_and(|text| !text.is_empty())
                 && prefix.system_prompt != system_prompt)
     });
-    let (frozen_request_prefix, installed_frozen_prefix, overflow_source) = {
+    let (frozen_request_prefix, installed_frozen_prefix, overflow_source, prepared_history_version) = {
         let mut session = session_arc.lock().await;
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
@@ -5159,12 +5170,15 @@ async fn run_llm_generation_with_progress(
         if sent_head.is_some_and(|pin| pin.verify_locked(&session).is_err()) {
             return Ok(GenerationResult::RefusedSentHead);
         }
+        let history_current = session.trajectory_version == history_version;
+        if skill_update.is_some() && !history_current {
+            return Err("Chat history changed while preparing skill context. Please retry.".to_owned().into());
+        }
         if exposure_changed {
             session.invalidate_request_prefix();
             thread.previous_response_id = None;
         }
-        let overflow_source_current = session.trajectory_version == history_version
-            && session.settings_revision() == settings_revision;
+        let overflow_source_current = history_current && session.settings_revision() == settings_revision;
         let installed = ensure_frozen_prefix_for_exposure(
             &mut session,
             system_prompt,
@@ -5185,7 +5199,7 @@ async fn run_llm_generation_with_progress(
                 }),
             }),
         });
-        (session.thread.frozen_request_prefix.clone(), installed, overflow_source)
+        (session.thread.frozen_request_prefix.clone(), installed, overflow_source, session.trajectory_version)
     };
     if installed_frozen_prefix {
         maybe_save_trajectory_background(app.clone(), session_arc.clone());
@@ -5258,6 +5272,7 @@ async fn run_llm_generation_with_progress(
         code_mode: code_mode_active,
         code_mode_mcp_lazy: mcp_lazy_active,
         code_mode_execution_tools: code_mode_active.then(|| catalog.index.tools.clone()),
+        optional_skill_catalog,
         ..Default::default()
     };
 
@@ -5360,12 +5375,29 @@ async fn run_llm_generation_with_progress(
         if sent_head.is_some_and(|pin| pin.verify_locked(&session).is_err()) {
             return Ok(GenerationResult::RefusedSentHead);
         }
+        if let Some(update) = skill_update {
+            if session.trajectory_version != prepared_history_version {
+                return Err("Chat history changed while preparing skill context. Please retry.".to_owned().into());
+            }
+            let admitted_id = if prepared.skill_window_omissions.is_none() {
+                Some(update.message_id.as_str())
+            } else {
+                options.optional_skill_catalog.as_ref().and_then(|catalog| catalog.without_catalog.as_ref())
+                    .map(|notice| notice.message_id.as_str())
+            };
+            if let Some(message) = admitted_id.and_then(|id| prepared.llm_request.messages.iter().find(|message| message.message_id == id)) {
+                session.append_admitted_input(message.clone());
+            }
+        }
         session.last_prompt_messages = prepared.limited_messages.clone();
         session.tool_catalog = Some(catalog);
         append_prepared_context(&mut session, &prepared.rag_results);
         break;
     }
 
+    let skill_observation = ProviderObservation::from_request(
+        skill_binding, &prepared.llm_request, prepared.skill_window_omissions.unwrap_or_default(),
+    );
     check_aborted_before_stream(&abort_flag)?;
     let provider_governance = governance.as_ref().map(|decision| super::stream_core::GovernedRequest {
         pin: decision.provider_pin(chat_id),
@@ -5385,6 +5417,7 @@ async fn run_llm_generation_with_progress(
             progress,
             goal_execution,
             provider_governance,
+            Some(skill_observation),
         ),
     ))
     .await
@@ -6140,7 +6173,11 @@ async fn complete_stream_generation(
     needs_manual_length_stop: bool,
     draft_id: Option<&str>,
     goal_stream: Option<&GoalStreamExecution>,
+    mut skill_observation: Option<crate::ext::skill_load_diagnostics::ProviderObservation>,
 ) -> bool {
+    if let Some(observation) = skill_observation.as_mut() {
+        observation.record_selection(&result.tool_calls_raw);
+    }
     let usage_for_pricing = session_arc.lock().await.draft_usage.clone();
     let metering_usd = usage_for_pricing
         .as_ref()
@@ -6159,14 +6196,16 @@ async fn complete_stream_generation(
                 tracing::warn!("stats: channel full, dropping LLM call event");
             }
         }
-    reconcile_stream_draft(
-            session,
-        model_rec,
-        result,
-        metering_usd,
-        needs_manual_length_stop,
-        draft_id,
-    )
+        let committed = reconcile_stream_draft(
+            session, model_rec, result, metering_usd, needs_manual_length_stop, draft_id,
+        );
+        if committed {
+            if let Some(observation) = skill_observation {
+                let current = crate::ext::skill_load_diagnostics::Binding::of(&session.effective_thread());
+                session.skill_load_diagnostics.observe(observation, &current);
+            }
+        }
+        committed
     })
     .await
     .unwrap_or(false)
@@ -6537,6 +6576,7 @@ async fn run_streaming_generation(
     progress: Option<StreamProgress>,
     goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
     governance: Option<super::stream_core::GovernedRequest>,
+    skill_observation: Option<crate::ext::skill_load_diagnostics::ProviderObservation>,
 ) -> Result<GenerationResult, LlmStreamError> {
     info!(
         "session generation: model={}, messages={}",
@@ -6695,6 +6735,7 @@ async fn run_streaming_generation(
         needs_manual_length_stop,
         draft_id.as_deref(),
         goal_stream.as_deref(),
+        skill_observation,
     )
     .await
     {
@@ -8898,6 +8939,7 @@ mod tests {
             None,
             Some(goal_execution),
             None,
+            None,
         );
         let request = async {
             if stop_at_commit {
@@ -9073,6 +9115,7 @@ mod tests {
                             None,
                             None,
                             proof,
+                            None,
                             None,
                         ),
                     )

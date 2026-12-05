@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 pub const PYTHON_TOOL_NAME: &str = "python";
 pub const SKILL_SEARCH: &str = "skill_search";
 pub const SKILL_INSTALL: &str = "skill_install";
+pub const SKILL_DIAGNOSE: &str = "skill_diagnose";
 pub const SKILL_INSPECT: &str = "skill_inspect";
 pub const SKILL_ACTIVATE_SOURCE: &str = "skill_activate_source";
 pub const SKILL_TOOL_SEARCH: &str = "skill_tool_search";
@@ -50,6 +51,7 @@ const HELPERS: &[&str] = &[
     SKILL_SEARCH,
     SKILL_INSPECT,
     SKILL_INSTALL,
+    SKILL_DIAGNOSE,
     SKILL_ACTIVATE_SOURCE,
     SKILL_TOOL_SEARCH,
     SKILL_TOOL_CALL,
@@ -126,6 +128,8 @@ impl PythonCatalog {
              json!({"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"offset":page,"limit":limit}), json!(["source"])),
             (SKILL_INSTALL, "Install one exact candidate returned by skill_inspect to local (.refact) or global scope. Always requires a separate person approval of the staged pack and destination. Set replace=true only for intentional replacement. Does not activate the skill or grant runtime permissions.",
              json!({"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"candidate_id":{"type":"string"},"scope":{"type":"string","enum":["local","global"]},"replace":{"type":"boolean"}}), json!(["source","candidate_id","scope"])),
+            (SKILL_DIAGNOSE, "Explain a skill ID in this chat and checkout. Read-only and offline; reports resolution, eligibility, and the last observed provider reply, not model reasoning.",
+             json!({"name":{"type":"string","maxLength":256}}), json!(["name"])),
             (SKILL_ACTIVATE_SOURCE, "Temporarily activate a previously inspected candidate in this chat. Pass the same source/ref/path and exact candidate_id. Requires person approval of the exact candidate; does not install it.",
              json!({"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"candidate_id":{"type":"string"},"arguments":{"type":"string"}}), json!(["source","candidate_id"])),
         ] {

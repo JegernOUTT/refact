@@ -24,7 +24,7 @@ pub mod staging;
 pub mod tool_manifest;
 
 pub use discovery::{
-    load_skill_full, load_skill_indices, resolve_skill, resolve_skills,
+    load_skill_full, load_skill_indices, resolve_skill, resolve_skill_candidates, resolve_skills,
     validate_available_skill_id, ResolvedSkill, SkillCandidate, SkillCandidateStatus, SkillError,
     SkillErrorCode, SkillResolution, SkillRootDiagnostic, MAX_SKILL_BYTES,
 };

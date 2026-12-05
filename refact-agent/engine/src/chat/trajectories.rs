@@ -7454,6 +7454,7 @@ fn apply_external_delete_to_session(
     };
     session.active_skill_instances.clear();
     session.skill_model_index.clear();
+    session.skill_load_diagnostics = Default::default();
     session.mcp_skill_index_servers.clear();
     session.reset_settings_incarnation();
     session.runtime.code_mode = None;
@@ -7510,6 +7511,7 @@ fn apply_loaded_external_update_to_session(
     session.thread.active_skill = session.thread.active_skills.as_ref().and_then(|skills| skills.first()).map(|skill| skill.id.clone());
     session.active_skill_instances.clear();
     session.skill_model_index.clear();
+    session.skill_load_diagnostics = Default::default();
     session.mcp_skill_index_servers.clear();
     session.runtime.code_mode = None;
     session.reset_compaction_runtime_state();
@@ -21264,6 +21266,7 @@ mod tests {
             active_command: ActiveCommandContext::default(),
             skills_available_count: 0,
             skill_model_index: String::new(),
+            skill_load_diagnostics: Default::default(),
             mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),
             active_skill_instances: Vec::new(),
@@ -21466,6 +21469,7 @@ mod tests {
             active_command: ActiveCommandContext::default(),
             skills_available_count: 0,
             skill_model_index: String::new(),
+            skill_load_diagnostics: Default::default(),
             mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),
             active_skill_instances: Vec::new(),

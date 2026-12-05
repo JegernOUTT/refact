@@ -155,7 +155,7 @@ impl Tool for ToolActivateSkill {
         }
         let roots = get_skill_roots(app.clone(), scope.as_ref()).await;
         let projects = crate::ext::config_dirs::skill_project_dirs(&app, scope.as_ref()).await;
-        let activated = crate::ext::skill_activation::activate(
+        let activation = crate::ext::skill_activation::activate(
             &roots,
             &name,
             SkillActivationOrigin::Model,
@@ -163,13 +163,20 @@ impl Tool for ToolActivateSkill {
             &chat_id,
             projects.last().map(|dir| dir.as_path()),
         )
-        .await?;
+        .await;
         let mut live = session.lock().await;
         if live.closed
             || crate::worktrees::scope::ExecutionScope::from_thread(&live.thread) != scope
         {
             return Err("Skill activation scope changed".into());
         }
+        let activated = match activation {
+            Ok(activated) => activated,
+            Err(reason) => {
+                live.record_skill_rejection(&name, SkillActivationOrigin::Model, reason);
+                return Err(reason.into());
+            }
+        };
         let invocation = activated.requires_invocation();
         let changed = live.admit_skill_invocation(activated)?;
         Ok(tool_message(
