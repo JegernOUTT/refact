@@ -14,9 +14,9 @@ use itertools::Itertools;
 use tokenizers::Tokenizer;
 use tracing::info;
 
-use crate::ext::config_dirs::{CommandSource, get_ext_dirs};
+use crate::ext::config_dirs::{CommandSource, get_ext_dirs, get_skill_roots, skill_execution_scope};
 use crate::ext::slash_commands::{SlashCommand, load_slash_commands};
-use crate::ext::skills::{SkillIndex, load_skill_indices};
+use crate::ext::skills::{SkillIndex, resolve_skills};
 use crate::integrations::mcp::mcp_prompts::mcp_prompts_as_slash_commands;
 
 use crate::at_commands::execute_at::run_at_commands_locally;
@@ -86,7 +86,6 @@ const SLASH_CACHE_TTL: Duration = Duration::from_secs(5);
 
 struct SlashCacheEntry {
     commands: Vec<SlashCommand>,
-    skills: Vec<SkillIndex>,
     loaded_at: Instant,
     generation: u64,
 }
@@ -99,7 +98,13 @@ pub async fn invalidate_slash_cache() {
     }
 }
 
-async fn load_slash_commands_and_skills(app: AppState) -> (Vec<SlashCommand>, Vec<SkillIndex>) {
+async fn load_slash_commands_and_skills(app: AppState, chat_id: Option<&str>) -> (Vec<SlashCommand>, Vec<SkillIndex>) {
+    let scope = match chat_id {
+        Some(chat_id) => skill_execution_scope(&app, chat_id).await,
+        None => None,
+    };
+    let roots = get_skill_roots(app.clone(), scope.as_ref()).await;
+    let skills = resolve_skills(&roots).await.indices();
     let current_gen = app
         .integrations
         .ext_cache_generation
@@ -109,7 +114,7 @@ async fn load_slash_commands_and_skills(app: AppState) -> (Vec<SlashCommand>, Ve
         let read = lock.read().await;
         if let Some(entry) = &*read {
             if entry.loaded_at.elapsed() < SLASH_CACHE_TTL && entry.generation == current_gen {
-                return (entry.commands.clone(), entry.skills.clone());
+                return (entry.commands.clone(), skills);
             }
         }
     }
@@ -117,11 +122,9 @@ async fn load_slash_commands_and_skills(app: AppState) -> (Vec<SlashCommand>, Ve
     let mut commands = load_slash_commands(&ext_dirs).await;
     let mcp_commands = mcp_prompts_as_slash_commands(app.gcx.clone()).await;
     commands.extend(mcp_commands);
-    let skills = load_skill_indices(&ext_dirs).await;
     let mut write = lock.write().await;
     *write = Some(SlashCacheEntry {
         commands: commands.clone(),
-        skills: skills.clone(),
         loaded_at: Instant::now(),
         generation: current_gen,
     });
@@ -135,6 +138,9 @@ fn source_label(source: &CommandSource) -> String {
         CommandSource::ProjectClaude(_) => "project_claude".to_string(),
         CommandSource::ProjectRefact(_) => "project_refact".to_string(),
         CommandSource::InstalledPlugin(name) => format!("plugin:{}", name),
+        CommandSource::GlobalAgents => "global_agents".to_string(),
+        CommandSource::ProjectAgents(_) => "project_agents".to_string(),
+        CommandSource::AdditionalSkills { .. } => "additional_skills".to_string(),
     }
 }
 
@@ -284,7 +290,7 @@ pub async fn handle_v1_command_completion(
         info!("args: {:?}", args);
         let focused_slash = args.iter().find(|a| a.focused && a.value.starts_with('/'));
         if let Some(focused) = focused_slash {
-            let (slash_cmds, skills) = load_slash_commands_and_skills(app.clone()).await;
+            let (slash_cmds, skills) = load_slash_commands_and_skills(app.clone(), Some(&post.meta.chat_id)).await;
             let (raw_completions, details) =
                 slash_completions_for_prefix(&slash_cmds, &skills, &focused.value);
             is_cmd_executable = raw_completions.iter().any(|c| c == &focused.value);
@@ -760,7 +766,7 @@ pub async fn handle_v1_slash_commands(
 }
 
 pub(crate) async fn commands_projection(app: AppState) -> SlashCommandsListResponse {
-    let (commands, skills) = load_slash_commands_and_skills(app.clone()).await;
+    let (commands, skills) = load_slash_commands_and_skills(app.clone(), None).await;
     SlashCommandsListResponse {
         commands: commands
             .iter()
@@ -812,6 +818,7 @@ mod tests {
             name: name.to_string(),
             description: desc.to_string(),
             user_invocable,
+            disable_model_invocation: false,
             source: CommandSource::GlobalRefact,
         }
     }

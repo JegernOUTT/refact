@@ -10,9 +10,9 @@ use std::sync::Arc;
 use crate::app_state::AppState;
 use crate::global_context::GlobalContext;
 use crate::custom_error::ScratchError;
-use crate::ext::config_dirs::{CommandSource, ExtDirs, get_ext_dirs};
+use crate::ext::config_dirs::{CommandSource, ExtDirs, get_ext_dirs, get_skill_roots};
 use crate::ext::hooks::{HookConfig, HookEvent, load_hooks};
-use crate::ext::skills::{load_skill_full, load_skill_indices};
+use crate::ext::skills::{load_skill_full, resolve_skill, resolve_skills, validate_skill_invocation_id};
 use crate::ext::slash_commands::{load_slash_commands, parse_frontmatter_and_body};
 use crate::files_correction::get_project_dirs;
 use crate::http::routers::v1::at_commands::invalidate_slash_cache;
@@ -264,6 +264,9 @@ fn source_str(source: &CommandSource) -> String {
         CommandSource::ProjectClaude(_) => "project_claude".to_string(),
         CommandSource::ProjectRefact(_) => "project_refact".to_string(),
         CommandSource::InstalledPlugin(name) => format!("plugin:{}", name),
+        CommandSource::GlobalAgents => "global_agents".into(),
+        CommandSource::ProjectAgents(_) => "project_agents".into(),
+        CommandSource::AdditionalSkills { .. } => "additional_skills".into(),
     }
 }
 
@@ -274,14 +277,20 @@ fn source_label_str(source: &CommandSource) -> String {
         CommandSource::ProjectClaude(_) => "Project (.claude)".to_string(),
         CommandSource::ProjectRefact(_) => "Project (.refact)".to_string(),
         CommandSource::InstalledPlugin(name) => format!("Plugin ({})", name),
+        CommandSource::GlobalAgents => "Global (.agents)".into(),
+        CommandSource::ProjectAgents(_) => "Project (.agents)".into(),
+        CommandSource::AdditionalSkills { path, .. } => format!("Additional skills ({})", path.display()),
     }
 }
 
 fn scope_str(source: &CommandSource) -> String {
     match source {
-        CommandSource::GlobalClaude | CommandSource::GlobalRefact => "global".to_string(),
-        CommandSource::ProjectClaude(_) | CommandSource::ProjectRefact(_) => "local".to_string(),
+        CommandSource::GlobalClaude | CommandSource::GlobalRefact | CommandSource::GlobalAgents => "global".to_string(),
+        CommandSource::ProjectClaude(_) | CommandSource::ProjectRefact(_) | CommandSource::ProjectAgents(_) => "local".to_string(),
         CommandSource::InstalledPlugin(_) => "plugin".to_string(),
+        CommandSource::AdditionalSkills { project, .. } => {
+            if project.is_some() { "local" } else { "global" }.into()
+        }
     }
 }
 
@@ -291,51 +300,10 @@ fn is_read_only(source: &CommandSource) -> bool {
         CommandSource::GlobalClaude
             | CommandSource::ProjectClaude(_)
             | CommandSource::InstalledPlugin(_)
+            | CommandSource::GlobalAgents
+            | CommandSource::ProjectAgents(_)
+            | CommandSource::AdditionalSkills { .. }
     )
-}
-
-fn skill_file_path(source: &CommandSource, config_dir: &std::path::Path, name: &str) -> String {
-    match source {
-        CommandSource::GlobalRefact => config_dir
-            .join("skills")
-            .join(name)
-            .join("SKILL.md")
-            .display()
-            .to_string(),
-        CommandSource::GlobalClaude => home::home_dir()
-            .map(|h| {
-                h.join(".claude")
-                    .join("skills")
-                    .join(name)
-                    .join("SKILL.md")
-                    .display()
-                    .to_string()
-            })
-            .unwrap_or_default(),
-        CommandSource::ProjectRefact(root) => root
-            .join(".refact")
-            .join("skills")
-            .join(name)
-            .join("SKILL.md")
-            .display()
-            .to_string(),
-        CommandSource::ProjectClaude(root) => root
-            .join(".claude")
-            .join("skills")
-            .join(name)
-            .join("SKILL.md")
-            .display()
-            .to_string(),
-        CommandSource::InstalledPlugin(plugin_name) => config_dir
-            .join("plugins")
-            .join("installed")
-            .join(plugin_name)
-            .join("skills")
-            .join(name)
-            .join("SKILL.md")
-            .display()
-            .to_string(),
-    }
 }
 
 fn validate_name(name: &str) -> std::result::Result<(), String> {
@@ -726,34 +694,28 @@ pub async fn handle_v1_ext_registry(
     json_response(StatusCode::OK, &ext_registry(app).await)
 }
 
-/// Skills, slash commands and hooks of every scope, Claude-sourced skills and commands left out.
+/// Resolved skills and extension commands/hooks from the current workspace.
 pub(crate) async fn ext_registry(app: AppState) -> ExtRegistryResponse {
-    let config_dir = app.paths.config_dir.clone();
     let ext_dirs = get_ext_dirs(app.clone()).await;
 
-    let skill_indices = load_skill_indices(&ext_dirs).await;
+    let roots = get_skill_roots(app.clone(), None).await;
+    let resolution = resolve_skills(&roots).await;
     let commands = load_slash_commands(&ext_dirs).await;
     let hooks = load_hooks(&ext_dirs).await;
     let has_project_root = !get_project_dirs(app.gcx.clone()).await.is_empty();
 
-    let skills: Vec<RegistrySkillEntry> = skill_indices
-        .iter()
-        .filter(|s| {
-            !matches!(
-                s.source,
-                CommandSource::GlobalClaude | CommandSource::ProjectClaude(_)
-            )
-        })
-        .map(|s| RegistrySkillEntry {
+    let skills: Vec<RegistrySkillEntry> = resolution.winners.values().map(|skill| {
+        let s = &skill.full.index;
+        RegistrySkillEntry {
             name: s.name.clone(),
             description: s.description.clone(),
             source: source_str(&s.source),
             source_label: source_label_str(&s.source),
             scope: scope_str(&s.source),
             read_only: is_read_only(&s.source),
-            file_path: skill_file_path(&s.source, &config_dir, &s.name),
-        })
-        .collect();
+            file_path: skill.path.display().to_string(),
+        }
+    }).collect();
 
     let slash_commands: Vec<RegistryCommandEntry> = commands
         .iter()
@@ -826,7 +788,7 @@ pub async fn handle_v1_ext_skill_get(
     Query(query): Query<ScopeQuery>,
 ) -> Result<Response<Body>, ScratchError> {
     let gcx = app.gcx.clone();
-    if let Err(e) = validate_name(&name) {
+    if let Err(e) = validate_skill_invocation_id(&name) {
         return json_error(StatusCode::BAD_REQUEST, &e);
     }
 
@@ -883,25 +845,21 @@ pub async fn handle_v1_ext_skill_get(
         };
     }
 
-    let config_dir = app.paths.config_dir.clone();
-    let ext_dirs = match query.scope.as_deref() {
+    let roots = match query.scope.as_deref() {
         Some(s @ "global") | Some(s @ "local") => {
             match resolve_scope_dir(gcx.clone(), Some(s), true).await {
-                Ok((dir, scope)) => make_scope_ext_dirs(dir, &scope),
+                Ok((dir, scope)) => (&make_scope_ext_dirs(dir, &scope)).into(),
                 Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
             }
         }
-        _ => get_ext_dirs(app.clone()).await,
+        _ => get_skill_roots(app.clone(), None).await,
     };
 
-    let skill = load_skill_full(&ext_dirs, &name).await;
+    let skill = resolve_skill(&roots, &name).await;
     match skill {
         None => json_error(StatusCode::NOT_FOUND, "skill not found"),
-        Some(full) => {
-            let file_path = full.skill_dir.join("SKILL.md");
-            let raw_content = tokio::fs::read_to_string(&file_path)
-                .await
-                .unwrap_or_default();
+        Some(skill) => {
+            let full = skill.full;
             json_response(
                 StatusCode::OK,
                 &SkillDetailResponse {
@@ -914,9 +872,9 @@ pub async fn handle_v1_ext_skill_get(
                     agent: full.agent.clone(),
                     argument_hint: full.argument_hint.clone(),
                     body: full.body.clone(),
-                    raw_content,
+                    raw_content: skill.raw_content,
                     source: source_str(&full.index.source),
-                    file_path: skill_file_path(&full.index.source, &config_dir, &full.index.name),
+                    file_path: skill.path.display().to_string(),
                 },
             )
         }

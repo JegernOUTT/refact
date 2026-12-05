@@ -1,4 +1,39 @@
-//! Skill names and, eventually, canonical pack identities.
+//! Logical skill IDs and directory-name constraints.
+
+use crate::CommandSource;
+
+pub(crate) fn candidate_id(source: &CommandSource, dir_name: &str) -> String {
+    match source {
+        CommandSource::InstalledPlugin(plugin) => format!("{plugin}:{dir_name}"),
+        _ => dir_name.to_owned(),
+    }
+}
+
+/// Validates a canonical invocation ID (`name` or `plugin:name`).
+/// This is not a filesystem path validator; use `validate_skill_id` for a single segment.
+pub fn validate_skill_invocation_id(id: &str) -> Result<(), String> {
+    if let Some((plugin, name)) = id.split_once(':') {
+        validate_skill_id(plugin).map_err(|err| format!("invalid plugin namespace: {err}"))?;
+        validate_skill_id(name)
+    } else {
+        validate_skill_id(id)
+    }
+}
+
+pub(crate) fn validate_portable_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 64
+        || name.starts_with('-')
+        || name.ends_with('-')
+        || name.contains("--")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("use 1–64 lowercase ASCII letters, digits, or hyphens, with no leading, trailing, or consecutive hyphens".into());
+    }
+    Ok(())
+}
 
 /// Validates a legacy skill directory name, not a canonical pack identity.
 pub fn validate_skill_id(name: &str) -> Result<(), String> {

@@ -2944,7 +2944,11 @@ async fn prepare_user_message(
     let session_arc = context.session_arc.clone();
     let mut skill_activation_info = None;
     if let Some(text) = content.as_str() {
-        match expand_slash_command(app.clone(), text).await {
+        let scope = {
+            let session = session_arc.lock().await;
+            crate::worktrees::scope::ExecutionScope::from_thread(&session.thread)
+        };
+        match expand_slash_command(app.clone(), text, scope.as_ref()).await {
             Ok(Some(expanded)) => {
                 skill_activation_info = expanded.skill_to_activate;
                 content = serde_json::Value::String(expanded.expanded_text);

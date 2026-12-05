@@ -1,20 +1,27 @@
-//! Serialized skill metadata and validation of the legacy `SKILL.md` header.
+//! Format-aware parsing of a bounded UTF-8 `SKILL.md`.
 
 use std::path::{Path, PathBuf};
 
-use refact_ext_common::frontmatter::parse_frontmatter_and_body;
-use refact_ext_common::yaml_util::{yaml_bool, yaml_str, yaml_str_list};
 use serde::{Deserialize, Serialize};
-use serde_yaml::Value;
+use serde_yaml::{Mapping, Value};
 
-use crate::provenance::CommandSource;
+use crate::discovery::{SkillError, SkillErrorCode};
+use crate::identity::{candidate_id, validate_portable_name, validate_skill_id};
+use crate::CommandSource;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillIndex {
+    /// Invocation ID, qualified with `plugin:` for installed packs.
     pub name: String,
     pub description: String,
     pub user_invocable: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disable_model_invocation: bool,
     pub source: CommandSource,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,90 +34,309 @@ pub struct SkillFull {
     pub agent: Option<String>,
     pub body: String,
     pub skill_dir: PathBuf,
+    /// Parsed YAML including original representations of recognized and unfamiliar fields.
+    /// Metadata is descriptive; it cannot grant trust or run hooks, commands, or tools.
+    #[serde(default, skip_serializing_if = "Mapping::is_empty")]
+    pub frontmatter: Mapping,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disallowed_tools: Vec<String>,
 }
 
-pub(crate) fn parse_skill_full(
+impl SkillFull {
+    /// Claude's `inherit` marker leaves the session model unchanged.
+    pub fn model_override(&self) -> Option<&str> {
+        self.model.as_deref().filter(|model| *model != "inherit")
+    }
+}
+
+pub(crate) fn parse_skill(
     content: &str,
+    dir_name: &str,
     skill_dir: &Path,
-    skill_md: &Path,
-    source: CommandSource,
-) -> Option<SkillFull> {
-    let (fm, body) = parse_frontmatter_and_body(content);
-    let index = validate_index(&fm, skill_dir, skill_md, source, true)?;
-    let argument_hint = yaml_str(&fm, "argument-hint");
-    let allowed_tools = yaml_str_list(&fm, "allowed-tools");
-    let model = fm
-        .get("model")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let context = fm
-        .get("context")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let agent = fm
-        .get("agent")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    Some(SkillFull {
-        index,
-        argument_hint,
-        allowed_tools,
-        model,
-        context,
-        agent,
-        body,
-        skill_dir: skill_dir.to_path_buf(),
-    })
-}
-
-pub(crate) fn parse_skill_index(
-    header: &str,
-    skill_dir: &Path,
-    skill_md: &Path,
-    source: CommandSource,
-) -> Option<SkillIndex> {
-    let (fm, _) = parse_frontmatter_and_body(header);
-    validate_index(&fm, skill_dir, skill_md, source, false)
-}
-
-fn validate_index(
-    fm: &Value,
-    skill_dir: &Path,
-    skill_md: &Path,
-    source: CommandSource,
-    warn_on_missing: bool,
-) -> Option<SkillIndex> {
-    let name = yaml_str(fm, "name");
-    if name.is_empty() {
-        if warn_on_missing {
-            tracing::warn!("SKILL.md missing required 'name' field: {:?}", skill_md);
-        }
-        return None;
-    }
-    let dir_name = skill_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if name != dir_name {
-        tracing::warn!(
-            "SKILL.md name '{}' doesn't match directory name '{}', skipping: {:?}",
-            name,
-            dir_name,
-            skill_md
-        );
-        return None;
-    }
-    let description = yaml_str(fm, "description");
-    if description.is_empty() {
-        if warn_on_missing {
-            tracing::warn!(
-                "SKILL.md missing required 'description' field: {:?}",
-                skill_md
-            );
-        }
-        return None;
-    }
-    Some(SkillIndex {
-        name,
-        description,
-        user_invocable: yaml_bool(fm, "user-invocable", true),
+    source: &CommandSource,
+) -> Result<SkillFull, SkillError> {
+    let portable = matches!(
         source,
+        CommandSource::GlobalAgents | CommandSource::ProjectAgents(_)
+    );
+    let claude = matches!(
+        source,
+        CommandSource::GlobalClaude | CommandSource::ProjectClaude(_)
+    );
+    (if portable {
+        validate_portable_name(dir_name)
+    } else {
+        validate_skill_id(dir_name)
     })
+    .map_err(|err| {
+        SkillError::new(
+            SkillErrorCode::InvalidId,
+            format!("Invalid skill directory name {dir_name:?}: {err}"),
+        )
+    })?;
+    let (fm, body) = split_frontmatter(content, claude)?;
+    let declared_name = text(&fm, "name")?
+        .or(claude.then_some(dir_name))
+        .ok_or_else(|| field("name", "is required"))?;
+    if declared_name != dir_name {
+        return Err(SkillError::new(
+            SkillErrorCode::NameMismatch,
+            format!("Change `name` to match the directory {dir_name:?} (found {declared_name:?})"),
+        ));
+    }
+    let description = text(&fm, "description")?
+        .or_else(|| {
+            claude
+                .then(|| body.lines().map(str::trim).find(|line| !line.is_empty()))
+                .flatten()
+        })
+        .ok_or_else(|| {
+            field(
+                "description",
+                "is required (with no Claude header, add a non-empty body line)",
+            )
+        })?;
+    if description.trim().is_empty() || (portable && description.chars().count() > 1024) {
+        return Err(field(
+            "description",
+            if portable {
+                "must contain 1–1024 characters"
+            } else {
+                "must not be blank"
+            },
+        ));
+    }
+    if text(&fm, "compatibility")?.is_some_and(|s| s.trim().is_empty() || s.chars().count() > 500) {
+        return Err(field("compatibility", "must contain 1–500 characters"));
+    }
+    text(&fm, "license")?;
+    text(&fm, "when_to_use")?;
+    if let Some(meta) = mapping(&fm, "metadata")? {
+        if portable && meta.iter().any(|(k, v)| !k.is_string() || !v.is_string()) {
+            return Err(field(
+                "metadata",
+                "must map string keys to string values in Agent Skills packs",
+            ));
+        }
+    }
+    if let Some(hooks) = mapping(&fm, "hooks")? {
+        if hooks
+            .iter()
+            .any(|(key, actions)| !key.is_string() || !actions.is_sequence())
+        {
+            return Err(field("hooks", "must map event names to YAML lists"));
+        }
+    }
+    boolean(&fm, "background", true)?;
+    for (key, accepted) in [
+        ("effort", &["low", "medium", "high", "xhigh", "max"][..]),
+        ("context", &["fork", "inline"][..]),
+        ("shell", &["bash", "powershell"][..]),
+    ] {
+        if text(&fm, key)?.is_some_and(|value| !accepted.contains(&value)) {
+            return Err(field(
+                key,
+                &format!("must be one of {}", accepted.join(", ")),
+            ));
+        }
+    }
+    list(&fm, "paths", ListKind::Comma)?;
+    list(&fm, "arguments", ListKind::Whitespace)?;
+    if let CommandSource::InstalledPlugin(plugin) = source {
+        validate_skill_id(plugin).map_err(|err| {
+            SkillError::new(
+                SkillErrorCode::InvalidId,
+                format!("Invalid plugin namespace {plugin:?}: {err}"),
+            )
+        })?;
+    }
+    Ok(SkillFull {
+        index: SkillIndex {
+            name: candidate_id(source, dir_name),
+            description: description.to_owned(),
+            user_invocable: boolean(&fm, "user-invocable", true)?,
+            disable_model_invocation: boolean(&fm, "disable-model-invocation", false)?,
+            source: source.clone(),
+        },
+        argument_hint: text(&fm, "argument-hint")?.unwrap_or_default().to_owned(),
+        allowed_tools: list(&fm, "allowed-tools", ListKind::Tools)?,
+        disallowed_tools: list(&fm, "disallowed-tools", ListKind::Tools)?,
+        model: text(&fm, "model")?.map(str::to_owned),
+        context: text(&fm, "context")?.map(str::to_owned),
+        agent: text(&fm, "agent")?.map(str::to_owned),
+        body: body.to_owned(),
+        skill_dir: skill_dir.to_path_buf(),
+        frontmatter: fm,
+    })
+}
+
+fn split_frontmatter(content: &str, optional: bool) -> Result<(Mapping, &str), SkillError> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut lines = content.split_inclusive('\n');
+    let opening = lines.next().unwrap_or("");
+    if opening.trim_end_matches(['\r', '\n']) != "---" {
+        return if optional && !opening.starts_with("---") {
+            Ok((Mapping::new(), content))
+        } else {
+            Err(SkillError::new(
+                SkillErrorCode::Frontmatter,
+                "Start SKILL.md with `---` on a line of its own",
+            ))
+        };
+    }
+    let mut end = opening.len();
+    for line in lines {
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            let header = &content[opening.len()..end];
+            let fm = if header.trim().is_empty() {
+                Mapping::new()
+            } else {
+                serde_yaml::from_str(header).map_err(|err| {
+                    SkillError::new(
+                        SkillErrorCode::Frontmatter,
+                        format!("Fix the YAML frontmatter mapping: {err}"),
+                    )
+                })?
+            };
+            return Ok((fm, &content[end + line.len()..]));
+        }
+        end += line.len();
+    }
+    Err(SkillError::new(
+        SkillErrorCode::Frontmatter,
+        "Close the YAML frontmatter with `---` on a line of its own",
+    ))
+}
+
+fn field(key: &str, problem: &str) -> SkillError {
+    SkillError::new(
+        SkillErrorCode::InvalidField,
+        format!("Frontmatter `{key}` {problem}"),
+    )
+}
+
+fn text<'a>(fm: &'a Mapping, key: &str) -> Result<Option<&'a str>, SkillError> {
+    fm.get(key)
+        .map(|v| v.as_str().ok_or_else(|| field(key, "must be a string")))
+        .transpose()
+}
+
+fn mapping<'a>(fm: &'a Mapping, key: &str) -> Result<Option<&'a Mapping>, SkillError> {
+    fm.get(key)
+        .map(|v| {
+            v.as_mapping()
+                .ok_or_else(|| field(key, "must be a YAML map"))
+        })
+        .transpose()
+}
+
+fn boolean(fm: &Mapping, key: &str, default: bool) -> Result<bool, SkillError> {
+    fm.get(key).map_or(Ok(default), |v| {
+        v.as_bool()
+            .ok_or_else(|| field(key, "must be `true` or `false` (unquoted)"))
+    })
+}
+
+#[derive(Clone, Copy)]
+enum ListKind {
+    Tools,
+    Comma,
+    Whitespace,
+}
+
+fn list(fm: &Mapping, key: &str, kind: ListKind) -> Result<Vec<String>, SkillError> {
+    let invalid = || {
+        field(key, match kind {
+        ListKind::Tools => "must be a space- or comma-separated string or YAML list of tool names with balanced permission patterns",
+        ListKind::Comma => "must be a comma-separated string or YAML list of non-empty strings",
+        ListKind::Whitespace => "must be a space-separated string or YAML list of non-empty names",
+    })
+    };
+    let entries: Vec<&str> = match fm.get(key) {
+        None => return Ok(Vec::new()),
+        Some(Value::String(s)) => match kind {
+            ListKind::Tools => tool_tokens(s).ok_or_else(invalid)?,
+            ListKind::Comma => s.split(',').collect(),
+            ListKind::Whitespace => s.split_whitespace().collect(),
+        },
+        Some(Value::Sequence(seq)) => seq
+            .iter()
+            .map(|v| v.as_str().ok_or_else(invalid))
+            .collect::<Result<_, _>>()?,
+        _ => return Err(invalid()),
+    };
+    let mut normalized = Vec::new();
+    for entry in entries {
+        let entry = entry.trim();
+        if entry.is_empty()
+            || match kind {
+                ListKind::Tools => {
+                    tool_tokens(entry).is_none_or(|tokens| tokens.as_slice() != [entry])
+                }
+                ListKind::Whitespace => entry.chars().any(char::is_whitespace),
+                ListKind::Comma => false,
+            }
+        {
+            return Err(invalid());
+        }
+        normalized.push(entry.to_owned());
+    }
+    Ok(normalized)
+}
+
+/// Split only outside parenthesized tool permission patterns. `Bash(git log:*)`
+/// and `Grep(foo, bar)` each remain one string; no pattern is interpreted here.
+fn tool_tokens(input: &str) -> Option<Vec<&str>> {
+    let mut tokens = Vec::new();
+    let mut start = None;
+    let mut depth = 0usize;
+    let mut pattern_closed = false;
+    let mut escaped = false;
+    let mut after_comma = false;
+    for (i, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if depth != 0 {
+            match ch {
+                '\\' => escaped = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    pattern_closed = depth == 0;
+                }
+                _ => (),
+            }
+        } else if ch.is_whitespace() || ch == ',' {
+            if let Some(s) = start.take() {
+                tokens.push(&input[s..i]);
+                after_comma = false;
+            }
+            if ch == ',' {
+                if after_comma || tokens.is_empty() {
+                    return None;
+                }
+                after_comma = true;
+            }
+            pattern_closed = false;
+        } else {
+            if pattern_closed || ch == ')' {
+                return None;
+            }
+            if ch == '(' {
+                start?;
+                depth = 1;
+            } else {
+                start.get_or_insert(i);
+            }
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    if let Some(s) = start {
+        tokens.push(&input[s..]);
+    } else if after_comma {
+        return None;
+    }
+    (!tokens.is_empty()).then_some(tokens)
 }

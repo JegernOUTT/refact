@@ -676,7 +676,8 @@ pub async fn system_prompt_add_extra_instructions(
     if system_prompt.contains("%SKILLS_INSTRUCTIONS%") {
         let has_activate = tool_names.contains("activate_skill");
         if has_activate {
-            let skills_text = build_skills_prompt_text(app.clone(), has_activate).await;
+            let scope = crate::ext::config_dirs::skill_execution_scope(&app, &chat_meta.chat_id).await;
+            let skills_text = build_skills_prompt_text(app.clone(), has_activate, scope.as_ref()).await;
             system_prompt = system_prompt.replace("%SKILLS_INSTRUCTIONS%", &skills_text);
         } else {
             system_prompt = system_prompt.replace("%SKILLS_INSTRUCTIONS%", "");
@@ -1728,7 +1729,7 @@ pub(super) async fn prepend_with_workspace_discovery(
 
     let mut skills_tracking = SkillsTrackingInfo::default();
     if chat_meta.include_project_info && !have_project_context {
-        match gather_and_inject_system_context(&app, &mut messages, stream_back_to_user, discovery).await {
+        match gather_and_inject_system_context(&app, &mut messages, stream_back_to_user, discovery, &chat_meta.chat_id).await {
             Ok(info) => {
                 skills_tracking = info;
             }
@@ -2540,6 +2541,7 @@ async fn gather_and_inject_system_context(
     messages: &mut Vec<ChatMessage>,
     stream_back_to_user: &mut HasRagResults,
     discovery: Option<&system_context::WorkspaceInstructionDiscovery>,
+    chat_id: &str,
 ) -> Result<SkillsTrackingInfo, String> {
     let (instruction_files, memories) = system_context::gather_preamble_context(app.gcx.clone(), discovery).await;
 
@@ -2628,8 +2630,9 @@ async fn gather_and_inject_system_context(
                 _ => None,
             })
             .unwrap_or_default();
+        let scope = crate::ext::config_dirs::skill_execution_scope(app, chat_id).await;
         let (skills_msgs, tracking) =
-            build_skills_context_messages_tracked(app.clone(), &last_user_text, None).await;
+            build_skills_context_messages_tracked(app.clone(), &last_user_text, None, scope.as_ref()).await;
         for skills_msg in skills_msgs {
             let insert_pos = messages
                 .iter()

@@ -6032,6 +6032,7 @@ version = "0.1.0"
 dependencies = [
  "dunce",
  "refact-ext-common",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "serde_yaml",
