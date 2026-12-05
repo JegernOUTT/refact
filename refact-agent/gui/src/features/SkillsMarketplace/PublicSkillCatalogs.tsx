@@ -18,7 +18,10 @@ const diagnosticLabels: Record<string, string | undefined> = {
   "skipped-rows": "Some provider results could not be used",
 };
 
-export function PublicSkillCatalogs() {
+export function PublicSkillCatalogs({
+  onReview,
+  disabled = false,
+}: { onReview?: (id: string) => void; disabled?: boolean } = {}) {
   const [query, setQuery] = useState("");
   const [discover, { currentData, isFetching, isError }] =
     useLazyGetSkillCatalogsQuery();
@@ -30,8 +33,12 @@ export function PublicSkillCatalogs() {
       <summary>Public skill catalogs</summary>
       <p>
         Search public directories or leave the query blank to browse. Your
-        search terms are sent to enabled online providers. These results are
-        discovery only and cannot be installed from this panel.
+        search terms are sent to enabled online providers.{" "}
+        {onReview
+          ? "Select a resolvable result to inspect its packs before approval."
+          : "These results are discovery only and cannot be installed from this panel."}{" "}
+        Providers are configured in the engine’s{" "}
+        <code>skill_catalogs.json</code>.
       </p>
       <form
         className={styles.form}
@@ -98,6 +105,21 @@ export function PublicSkillCatalogs() {
                         ),
                       ).join(", ")}`}
                   </p>
+                  {onReview &&
+                    (primary.catalog_id ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={disabled}
+                        onClick={() => {
+                          if (primary.catalog_id) onReview(primary.catalog_id);
+                        }}
+                      >
+                        Inspect {primary.name} for this chat
+                      </Button>
+                    ) : (
+                      <p>No exact pack is available from this result.</p>
+                    ))}
                 </li>
               ))}
             </ul>

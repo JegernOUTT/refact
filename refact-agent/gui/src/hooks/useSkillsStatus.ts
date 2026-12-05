@@ -15,5 +15,11 @@ export function useSkillsStatus(chatId: string) {
     skillsAvailable: data?.skills_available ?? 0,
     skillsIncluded: data?.skills_included ?? noSkills,
     activeSkill: data?.active_skill ?? null,
+    activeSkills:
+      data?.active_skills ??
+      (data?.active_skill
+        ? [{ id: data.active_skill, revision: "", origin: "" }]
+        : []),
+    automaticContextOff: data?.automatic_context_off,
   } as const;
 }

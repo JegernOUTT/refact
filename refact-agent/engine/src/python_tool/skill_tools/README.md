@@ -76,7 +76,7 @@ inspect first and choose the exact candidate. Remote reads and activation have
 separate person-only approvals. The activation review binds the whole staged
 pack and its invocation settings. No installation or tool authority is granted.
 
-The chat's **Skills for this chat** panel can independently authorize lazy tool
+The chat's **Add skills to this chat** panel and active cards can independently authorize lazy tool
 discovery for a reviewed snapshot. Each `skill_tool_call` still requires its own
 person-only approval. Tool helpers become available on the next eligible Code
 Mode run, not by changing the catalog of the current run. **Save to project**

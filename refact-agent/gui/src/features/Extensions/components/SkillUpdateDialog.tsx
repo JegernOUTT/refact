@@ -108,7 +108,7 @@ export function SkillUpdateDialog({
         {error && <FieldError>{error}</FieldError>}
         {result && !staged && <p role="status">{resultMessage(result)}</p>}
         {staged && (
-          <>
+          <div>
             <p>
               Destination: <code>{staged.review.destination?.path}</code>
             </p>
@@ -125,7 +125,7 @@ export function SkillUpdateDialog({
               snapshot={toStagedSkillReviewSnapshot(staged.review)}
               headingLevel={3}
             />
-          </>
+          </div>
         )}
         {staged ? (
           <>

@@ -467,6 +467,22 @@ async fn chat_forward(
     }
 }
 
+fn skills_payload(session: &ChatSession) -> ChatSkillsPayload {
+    use refact_runtime_api::event_bus::payload::ActiveSkillSummary;
+    ChatSkillsPayload {
+        skills_available: session.skills_available_count,
+        skills_enabled: session.skills_available_count > 0,
+        skills_included: session.skills_included.clone(),
+        active_skill: session.thread.active_skill.clone(),
+        active_skills: session.thread.active_skills.iter().flatten().map(|pin| ActiveSkillSummary {
+            id: pin.id.clone(),
+            revision: pin.revision.clone(),
+            origin: pin.origin,
+        }).collect(),
+        automatic_context_off: session.thread.skills_status.as_ref().and_then(|status| status.automatic_context_off),
+    }
+}
+
 async fn forward_chat(
     gcx: &Weak<GlobalContext>,
     id: &str,
@@ -479,6 +495,7 @@ async fn forward_chat(
     let mut repair = BTreeSet::new();
     let mut unavailable = BTreeSet::new();
     let mut pending_thread_cut = None;
+    let mut last_skills = None;
     let Some(context) = gcx.upgrade() else {
         return ForwardExit::Shutdown;
     };
@@ -501,12 +518,7 @@ async fn forward_chat(
                 return ForwardExit::Unloaded;
             };
             let snapshot_seq = locked.event_seq;
-            let skills = ChatSkillsPayload {
-                skills_available: locked.skills_available_count,
-                skills_enabled: locked.skills_available_count > 0,
-                skills_included: locked.skills_included.clone(),
-                active_skill: locked.thread.active_skill.clone(),
-            };
+            let skills = skills_payload(&locked);
             if first {
                 stream = Some(locked.subscribe_ui_thread());
                 expected_inner = snapshot_seq;
@@ -571,7 +583,8 @@ async fn forward_chat(
                 &chat_key(&context, Topic::ChatSkills, id),
             )
         {
-            publish_skills(&context, id, skills);
+            publish_skills(&context, id, skills.clone());
+            last_skills = Some(skills);
         }
         first = false;
         drop(context);
@@ -652,6 +665,21 @@ async fn forward_chat(
                 _ => Topic::ChatThread,
             };
             let snapshot = event["type"] == "snapshot";
+            let skill_update = event["type"] == "thread_updated" && event["params"].get("active_skills").is_some();
+            if snapshot || skill_update {
+                let locked = session.lock().await;
+                if locked.closed {
+                    return ForwardExit::Unloaded;
+                }
+                if !in_project(&locked, &dirs) {
+                    return ForwardExit::Revoked;
+                }
+                let skills = skills_payload(&locked);
+                if last_skills.as_ref() != Some(&skills) {
+                    publish_skills(&context, id, skills.clone());
+                    last_skills = Some(skills);
+                }
+            }
             if snapshot {
                 prepare_thread_snapshot(&mut event);
             }
@@ -879,6 +907,40 @@ mod tests {
             epoch: frame.epoch.clone(),
             seq: frame.seq,
         }
+    }
+
+    #[tokio::test]
+    async fn chat_skills_projection_updates_all_active_skills_without_reconnect() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let key = chat_key(&gcx, Topic::ChatSkills, &id);
+        let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
+        gcx.chat_sessions.write().await.insert(id.clone(), session.clone());
+        let mut conn = subscribe(&gcx, vec![(key, None)], true).await;
+        let _worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(chat_forward(
+            Arc::downgrade(&gcx), id, session.clone(),
+        )));
+        let _initial = data(&mut conn).await;
+        let pin = |id: &str| refact_chat_api::ActiveSkill {
+            id: id.into(), revision: "exact-revision".into(),
+            origin: refact_chat_api::SkillActivationOrigin::Slash,
+            arguments: "not part of chat.skills".into(),
+        };
+        {
+            let mut live = session.lock().await;
+            live.thread.skills_status = Some(refact_chat_api::SkillsStatus {
+                automatic_context_off: Some(true), ..Default::default()
+            });
+            live.install_skill_pins(vec![pin("first")]);
+        }
+        let first = data(&mut conn).await;
+        assert_eq!(first.payload["automatic_context_off"], true);
+        assert_eq!(first.payload["active_skills"][0]["id"], "first");
+        session.lock().await.install_skill_pins(vec![pin("first"), pin("temporary:second")]);
+        let second = data(&mut conn).await;
+        assert_eq!(second.payload["active_skills"][0]["id"], "first");
+        assert_eq!(second.payload["active_skills"][1]["id"], "temporary:second");
+        assert!(second.payload["active_skills"][1].get("arguments").is_none());
     }
 
     #[tokio::test]

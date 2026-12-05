@@ -93,6 +93,24 @@ export const ExtItemList: React.FC<ExtItemListProps> = ({
                 <span className={styles.rowDescription}>
                   {item.description}
                 </span>
+                {"kind" in item && (
+                  <span className={styles.rowDescription}>
+                    {item.kind === "capability"
+                      ? "First-party capability guide"
+                      : item.kind === "workflow"
+                        ? "First-party workflow"
+                        : item.kind === "compatibility"
+                          ? "Compatibility source"
+                          : "Installed pack"}
+                    {` · ${item.source_label}`}
+                    {item.user_invocable !== undefined &&
+                      (item.user_invocable
+                        ? " · Manual"
+                        : " · Not in manual picker")}
+                    {item.model_invocable === false &&
+                      " · Model activation disabled"}
+                  </span>
+                )}
               </div>
               <Badge
                 className={styles.scopeBadge}
@@ -107,8 +125,8 @@ export const ExtItemList: React.FC<ExtItemListProps> = ({
                     variant="ghost"
                     size="sm"
                     icon={RefreshCw}
-                    aria-label={`Check for ${item.name} updates`}
-                    title="Check for upstream updates"
+                    aria-label={`Update ${item.name} from upstream`}
+                    title="Update from upstream"
                     onKeyDown={(e) => e.stopPropagation()}
                     onClick={(e) => {
                       e.stopPropagation();

@@ -26,6 +26,9 @@ import {
 } from "./components";
 import styles from "./Extensions.module.css";
 import { SkillLoadDiagnosticsLookup } from "./components/SkillLoadDiagnosticsLookup";
+import { PublicSkillCatalogs } from "../SkillsMarketplace/PublicSkillCatalogs";
+import { useAppDispatch } from "../../hooks/useAppDispatch";
+import { push } from "../Pages/pagesSlice";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { selectChatId } from "../Chat";
 import { SkillUpdateDialog } from "./components/SkillUpdateDialog";
@@ -67,6 +70,7 @@ export const Extensions: React.FC<ExtensionsProps> = ({
   embedded = false,
 }) => {
   const chatId = useAppSelector(selectChatId);
+  const dispatch = useAppDispatch();
   const [updateTarget, setUpdateTarget] = useState<SkillUpdateRequest | null>(
     null,
   );
@@ -257,6 +261,15 @@ export const Extensions: React.FC<ExtensionsProps> = ({
                 />
               ) : (
                 <div className={styles.itemListContainer}>
+                  <Button
+                    variant="soft"
+                    onClick={() =>
+                      dispatch(push({ name: "skills marketplace" }))
+                    }
+                  >
+                    Open Skills Marketplace
+                  </Button>
+                  <PublicSkillCatalogs />
                   <ExtItemList
                     items={registry?.skills ?? []}
                     selectedId={selectedSkill}

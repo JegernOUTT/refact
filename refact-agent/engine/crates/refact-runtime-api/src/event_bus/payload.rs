@@ -222,6 +222,18 @@ pub struct ChatSkillsPayload {
     pub skills_included: Vec<String>,
     pub skills_enabled: bool,
     pub active_skill: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_skills: Vec<ActiveSkillSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_context_off: Option<bool>,
+}
+
+/// UI metadata only. Authorization stays in the live chat and snapshot services.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSkillSummary {
+    pub id: String,
+    pub revision: String,
+    pub origin: refact_chat_api::SkillActivationOrigin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

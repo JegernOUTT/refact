@@ -19,6 +19,9 @@ export interface SkillRegistryItem {
   source: string;
   source_label: string;
   scope: "global" | "local" | "plugin" | "builtin";
+  kind?: "capability" | "workflow" | "installed" | "compatibility";
+  user_invocable?: boolean;
+  model_invocable?: boolean;
   read_only: boolean;
   file_path: string;
 }
@@ -49,6 +52,30 @@ export interface ExtRegistryResponse {
   has_project_root: boolean;
 }
 
+export type InstalledSkillReceipt = {
+  requested: {
+    kind: string;
+    repository?: string;
+    url?: string;
+    owner?: string;
+    repo?: string;
+    source_id?: string;
+    item_id?: string;
+    canonical_reference?: string;
+    path?: string;
+    slug?: string;
+  };
+  resolved: {
+    commit?: string;
+    version?: string;
+    source_digest?: string;
+    bundle_digest?: string;
+  };
+  tree_digest: string;
+  installed_at_ms: number;
+  updated_at_ms: number;
+};
+
 export interface SkillDetail {
   name: string;
   description: string;
@@ -62,6 +89,10 @@ export interface SkillDetail {
   raw_content: string;
   source: string;
   file_path: string;
+  read_only?: boolean;
+  source_label?: string;
+  scope?: "local" | "global" | "plugin" | "builtin";
+  installation?: InstalledSkillReceipt | null;
 }
 
 export interface CommandDetail {
@@ -168,6 +199,20 @@ export const extensionsApi = createApi({
           const payload = (await response.json()) as SkillAuthorRunResponse;
           return !response.ok && "detail" in payload ? payload.detail : payload;
         },
+      })),
+    }),
+
+    validateSkill: builder.mutation<
+      { warnings: string[] },
+      { name: string; body: Record<string, unknown> }
+    >({
+      queryFn: lspQueryFn<
+        { name: string; body: Record<string, unknown> },
+        { warnings: string[] }
+      >(({ name, body }) => ({
+        url: `/v1/ext/skills/${encodeURIComponent(name)}`,
+        method: "PUT",
+        body: { ...body, validate_only: true },
       })),
     }),
 
@@ -294,6 +339,7 @@ export const {
   useEvaluateSkillMutation,
   useGetSkillLoadDiagnosticsQuery,
   useSaveSkillMutation,
+  useValidateSkillMutation,
   useCreateSkillMutation,
   useDeleteSkillMutation,
   useGetCommandQuery,

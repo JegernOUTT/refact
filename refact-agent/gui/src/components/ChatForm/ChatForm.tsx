@@ -972,7 +972,14 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     <div ref={setComposerNode} className={styles.composerRoot}>
       {notices}
       <PythonApprovalBar chatId={chatId} />
-      <TemporarySkills key={chatId} chatId={chatId} />
+      <TemporarySkills
+        key={chatId}
+        chatId={chatId}
+        onPick={(command) => {
+          setValue((existing) => `${command} ${existing}`);
+          setLineSelectionInteracted(true);
+        }}
+      />
       <InterruptionBanner chatId={chatId} />
       <ReviewReadinessBanner chatId={chatId} />
       {visibleError && (

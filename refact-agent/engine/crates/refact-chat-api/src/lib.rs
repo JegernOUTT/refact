@@ -737,6 +737,8 @@ pub struct ActiveSkill {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SkillsStatus {
     pub available_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_context_off: Option<bool>,
     pub matched: Vec<String>,
     pub diagnostics: Vec<String>,
 }
