@@ -1818,7 +1818,7 @@ fn trace_thread_from_config(chat_id: &str, config: &SubchatConfig) -> ThreadPara
 }
 
 fn should_persist_subchat_trajectory(config: &SubchatConfig) -> bool {
-    config.stateful || config.tool_name != "mode_transition"
+    config.stateful || !matches!(config.tool_name.as_str(), "mode_transition" | "skill_fork")
 }
 
 type SubchatProgressMessages = Arc<SubchatProgressState>;
@@ -5024,6 +5024,7 @@ async fn subchat_stream_for_thread(
     } else {
         Default::default()
     };
+    let turn_blocks_native_search = turn_child_ceiling.as_ref().is_some_and(|ceiling| !crate::agents::tool_authority::allows_dispatch(ceiling, "web_search"));
     if let Some(turn_ceiling) = turn_child_ceiling {
         authority.1 = Some(authority.1.as_ref().map_or_else(
             || turn_ceiling.clone(),
@@ -5228,6 +5229,9 @@ async fn subchat_stream_for_thread(
 
     let chat_session = app.chat.sessions.read().await.get(&stats_chat_id).cloned();
     if llm_request.native_web_search_enabled {
+        if turn_blocks_native_search {
+            return Err("This child tool ceiling blocks provider-hosted web search".into());
+        }
         if let Some(session) = &chat_session {
             if !session.lock().await.skill_allows_tool("web_search") {
                 return Err("An active skill blocks provider-hosted web search; the original request was not changed or sent.".into());

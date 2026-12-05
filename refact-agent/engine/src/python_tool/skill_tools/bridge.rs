@@ -203,6 +203,7 @@ impl RunSkillTools {
                         .as_ref()
                         .is_some_and(|pins| pins.contains(&activation.pin))
                 })
+                .filter(|activation| activation.fork_agent.is_none())
                 .filter_map(|activation| {
                     let active = identity(activation, authority.chat, checkout.clone())?;
                     Some((activation.pin.clone(), active))

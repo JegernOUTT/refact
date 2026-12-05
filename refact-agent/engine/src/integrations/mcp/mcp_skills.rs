@@ -984,7 +984,10 @@ mod tests {
             ["server/discover", "skills/list", "skills/list"]
         );
         let activation = f.activate().await.unwrap();
-        assert!(activation.companion_dir.is_none());
+        assert!(activation.companion_dir.is_none() && activation.base_dir.is_none());
+        assert!(activation.context_paths.is_empty());
+        assert!(!activation.requires_invocation());
+        assert!(activation.fork_agent.is_none() && !activation.background);
         assert!(activation.instructions.contains("@include credentials.txt"));
         assert!(activation.instructions.contains("!`never-run-this`"));
         assert!(activation.instructions.contains("${CLAUDE_PROJECT_DIR}"));
