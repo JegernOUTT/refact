@@ -569,7 +569,7 @@ pub(crate) fn github_tree_candidate(value: &Value) -> Option<ResolutionCandidate
     })
 }
 
-fn exact_semver(s: &str) -> bool {
+pub(crate) fn exact_semver(s: &str) -> bool {
     fn integer(s: &str) -> bool {
         !s.is_empty() && (s == "0" || !s.starts_with('0')) && s.bytes().all(|b| b.is_ascii_digit())
     }

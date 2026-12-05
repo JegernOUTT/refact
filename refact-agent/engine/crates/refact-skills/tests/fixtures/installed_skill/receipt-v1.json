@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "id": {
+    "scope": "local",
+    "name": "notes"
+  },
+  "requested": {
+    "kind": "github",
+    "owner": "example",
+    "repo": "skill-packs",
+    "path": "packs/notes",
+    "revision": {
+      "kind": "branch",
+      "name": "release/stable"
+    }
+  },
+  "resolved": {
+    "kind": "github",
+    "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "tree_digest": "9083502c71427927712173abd78c275a3e29ce368b60110c5f4c2ba28db5fd9f",
+  "installed_at_ms": 1700000001000,
+  "updated_at_ms": 1700000001000
+}

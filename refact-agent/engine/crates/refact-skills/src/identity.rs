@@ -55,6 +55,32 @@ pub fn validate_skill_id(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks portable length/trailing characters and Windows device names.
+/// Callers still need to validate permitted characters for their own context.
+pub(crate) fn portable_component(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.ends_with([' ', '.']) {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|number| {
+            matches!(
+                number,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
