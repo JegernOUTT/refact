@@ -410,8 +410,7 @@ pub(crate) async fn save_skills_auto_trigger(app: &AppState, value: &str) -> Res
         serde_json::from_value(serde_json::json!({ "auto_trigger": value }))
             .map_err(|e| e.to_string())?;
     let path = skills_path(app).await.map_err(|e| e.message)?;
-    let yaml = serde_yaml::to_string(&settings).map_err(|e| e.to_string())?;
-    atomic_write(&path, &yaml).await.map_err(|e| e.message)?;
+    write_skills_auto_trigger(&path, &settings).await.map_err(|e| e.message)?;
     crate::event_bus::metadata::changed(&app.gcx);
     Ok(())
 }
@@ -421,6 +420,20 @@ async fn skills_path(app: &AppState) -> Result<PathBuf, ScratchError> {
         .await?
         .join(".refact")
         .join("skills.yaml"))
+}
+
+async fn write_skills_auto_trigger(path: &Path, settings: &SkillsSettings) -> Result<(), ScratchError> {
+    let mut document: serde_yaml::Mapping = match tokio::fs::read_to_string(path).await {
+        Ok(raw) => serde_yaml::from_str(&raw)
+            .map_err(|e| bad_request(format!("invalid skills YAML in {}: {e}", path.display())))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(server_error(format!("cannot read {}: {e}", path.display()))),
+    };
+    document.insert("auto_trigger".into(), serde_yaml::to_value(&settings.auto_trigger)
+        .map_err(|e| server_error(format!("cannot serialize skills settings: {e}")))?);
+    let yaml = serde_yaml::to_string(&document)
+        .map_err(|e| server_error(format!("cannot serialize skills settings: {e}")))?;
+    atomic_write(path, &yaml).await
 }
 
 async fn load_skills(path: &Path) -> Result<SkillsSettings, ScratchError> {
@@ -459,9 +472,7 @@ pub async fn handle_v1_skills_settings_post(
         )
     })?;
     let path = skills_path(&app).await?;
-    let yaml = serde_yaml::to_string(&settings)
-        .map_err(|e| server_error(format!("cannot serialize skills settings: {}", e)))?;
-    atomic_write(&path, &yaml).await?;
+    write_skills_auto_trigger(&path, &settings).await?;
     crate::event_bus::metadata::changed(&app.gcx);
     Ok(Json(settings))
 }

@@ -81,7 +81,6 @@ fn send_settings(thread: &ThreadParams) -> Value {
         "auto_enrichment_enabled": thread.auto_enrichment_enabled,
         "code_mode_enabled": thread.code_mode_enabled,
         "auto_compact_enabled": thread.auto_compact_enabled,
-        "active_skill": thread.active_skill,
         "task_meta": thread.task_meta,
         "buddy_meta": thread.buddy_meta,
         "parent_id": thread.parent_id,

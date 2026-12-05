@@ -707,6 +707,7 @@ pub async fn handle_v1_buddy_conversations_create(
         sent_provider_history: None,
         codex_developer_instructions: true,
         active_skill: None,
+        active_skills: None,
         auto_enrichment_enabled: Some(true),
         code_mode_enabled: Some(true),
         buddy_meta: Some(crate::buddy::types::BuddyThreadMeta {
@@ -884,6 +885,7 @@ pub async fn handle_v1_buddy_conversations_create_setup(
         sent_provider_history: None,
         codex_developer_instructions: true,
         active_skill: None,
+        active_skills: None,
         auto_enrichment_enabled: None,
         code_mode_enabled: Some(true),
         buddy_meta: Some(crate::buddy::types::BuddyThreadMeta {

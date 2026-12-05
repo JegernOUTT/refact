@@ -96,8 +96,7 @@ mod tests {
             client_message_id: Some("optimistic-1".to_string()),
             context_files: vec![],
             suppress_auto_enrichment: false,
-            skill_activation_name: None,
-            skill_context_msg: None,
+            skill_activation: None,
         }
     }
 

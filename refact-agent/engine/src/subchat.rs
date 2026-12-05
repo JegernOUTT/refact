@@ -3367,6 +3367,12 @@ async fn runner_model_turn_with_phase(
             }
         }
         let history_session = subchat_history_session(&ccx, config).await?;
+        let workflow_owner = history_session.as_ref().filter(|_| {
+            config.stateful && config.buddy_meta.as_ref().and_then(|meta| meta.workflow_id.as_ref()).is_some()
+        });
+        if let Some(owner) = workflow_owner {
+            crate::ext::skill_activation::refresh_chat_skills(&app, owner).await;
+        }
         let (live_thread, history) = if let Some(owner) = &history_session {
             let live = owner.lock().await;
             let thread = config.parent_inherited_launch.as_ref().filter(|_| config.stateful)
@@ -3409,9 +3415,20 @@ async fn runner_model_turn_with_phase(
             retained.truncate(common);
             retained.extend(messages[common..].iter().cloned());
         });
-        let projected = refact_core::active_context::active_context(messages)
+        let mut projected = refact_core::active_context::active_context(messages)
             .map_err(|e| e.to_string())?
             .messages;
+        let mut tools_subset = tools_subset.clone();
+        if let Some(owner) = workflow_owner {
+            if tools_subset.is_none() && owner.lock().await.thread.active_skills.as_ref().is_some_and(|skills| !skills.is_empty()) {
+                tools_subset = Some(crate::tools::tools_list::get_tools_for_mode(app.gcx.clone(), &config.mode, Some(&config.model)).await.into_iter().map(|tool| tool.tool_description().name).collect());
+            }
+            let live = owner.lock().await;
+            if let Some(tools) = &mut tools_subset {
+                tools.retain(|name| live.skill_allows_tool(name));
+            }
+            crate::ext::skill_activation::project_instructions(&mut projected, &live.active_skill_instances, None);
+        }
         let projected_len = projected.len();
         let result = {
             let generation = subchat_single_internal(

@@ -1372,7 +1372,9 @@ fn queue_context_at_tail(
 fn append_prepared_context(session: &mut ChatSession, rag_results: &[serde_json::Value]) {
     for value in rag_results {
         if let Ok(message) = serde_json::from_value::<ChatMessage>(value.clone()) {
-            if matches!(message.role.as_str(), "context_file" | "plain_text") {
+            if matches!(message.role.as_str(), "context_file" | "plain_text")
+                && message.tool_call_id != crate::ext::skills_context::SKILLS_CONTEXT_MARKER
+            {
                 session.append_admitted_input(message);
             }
         }
@@ -2085,6 +2087,7 @@ async fn start_generation_iteration(
     }
 
     ensure_session_preamble(app.clone(), session_arc.clone()).await;
+    crate::ext::skill_activation::refresh_chat_skills(app, session_arc).await;
     if let Err(error) = prepare_review_context_at_boundary(app, session_arc, &chat_id).await {
         let abort_flag = session_arc.lock().await.abort_flag.clone();
         return GenerationAttemptStart::Generated {
@@ -3641,11 +3644,18 @@ async fn run_llm_generation_with_progress(
     } else {
         Default::default()
     };
+    let (skill_catalog, skill_pins) = {
+        let live = session_arc.lock().await;
+        let mut index = catalog.index.clone();
+        index.tools.retain(|tool| live.skill_allows_tool(&tool.name));
+        index.mcp_tool_index.retain(|(name, _)| live.skill_allows_tool(name));
+        (index, live.thread.active_skills.clone())
+    };
     let (tools, code_mode) = project_provider_tools(
         &app,
         &thread,
         model_rec.supports_tools,
-        &catalog.index.tools,
+        &skill_catalog.tools,
         |name| provider_tool_allowed(&authority, name),
     )
     .await;
@@ -3655,7 +3665,7 @@ async fn run_llm_generation_with_progress(
         let (authorized, lazy, restricted) = crate::tools::tools_list::render_code_mode_authority(
             &app,
             &thread.id,
-            &catalog.index,
+            &skill_catalog,
             &authority,
             &mut tools,
         )
@@ -3693,6 +3703,11 @@ async fn run_llm_generation_with_progress(
                 session.touch();
             }
         }
+        crate::ext::skill_activation::project_instructions(
+            &mut messages,
+            &session.active_skill_instances,
+            tools.iter().any(|tool| tool.name == "activate_skill").then_some(session.skill_model_index.as_str()),
+        );
         (messages, session.thread.frozen_request_prefix.clone(), session.trajectory_version, session.settings_revision())
     };
     let canonical_tools = build_canonical_openai_tools_from_aliases(
@@ -3706,7 +3721,7 @@ async fn run_llm_generation_with_progress(
         &app,
         &mut messages,
         &thread,
-        authorized.as_deref().unwrap_or(&catalog.index.tools),
+        authorized.as_deref().unwrap_or(&skill_catalog.tools),
         &tools,
         code_mode_active,
         mcp_lazy_active,
@@ -3726,9 +3741,9 @@ async fn run_llm_generation_with_progress(
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
         }
-        if !settings_current(&session) {
+        if !settings_current(&session) || session.thread.active_skills != skill_pins {
             return Err(
-                "Chat parameters changed while preparing the request. Please retry."
+                "Chat parameters or active skills changed while preparing the request. Please retry."
                     .to_string()
                     .into(),
             );
@@ -3823,7 +3838,7 @@ async fn run_llm_generation_with_progress(
         frozen_request_prefix: frozen_request_prefix.clone(),
         code_mode: code_mode_active,
         code_mode_mcp_lazy: mcp_lazy_active,
-        code_mode_execution_tools: code_mode_active.then(|| catalog.index.tools.clone()),
+        code_mode_execution_tools: code_mode_active.then(|| skill_catalog.tools.clone()),
         ..Default::default()
     };
 
@@ -3878,9 +3893,9 @@ async fn run_llm_generation_with_progress(
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
         }
-        if !settings_current(&session) {
+        if !settings_current(&session) || session.thread.active_skills != skill_pins {
             return Err(
-                "Chat parameters changed while preparing the request. Please retry."
+                "Chat parameters or active skills changed while preparing the request. Please retry."
                     .to_string()
                     .into(),
             );

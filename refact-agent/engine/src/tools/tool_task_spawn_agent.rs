@@ -1342,6 +1342,8 @@ pub(crate) fn build_agent_thread_params(
         codex_developer_instructions: true,
         browser_meta: None,
         active_skill: None,
+        active_skills: None,
+        skills_status: None,
         auto_enrichment_enabled: None,
         code_mode_enabled: Some(true),
         buddy_meta: None,

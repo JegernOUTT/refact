@@ -1307,11 +1307,13 @@ impl ChatSession {
             delivery_wake_sources: Default::default(),
             landed_goal_wake: None,
             active_command: ActiveCommandContext::default(),
+            active_skill_instances: Vec::new(),
             review_readiness_pending: None,
             review_readiness_resume_nonce: None,
             verifier_readiness_pending: None,
             verifier_readiness_resume_nonce: None,
             skills_available_count: 0,
+            skill_model_index: String::new(),
             skills_included: Vec::new(),
             post_turn_task_handles: Vec::new(),
             openai_codex_websocket: Default::default(),
@@ -1341,7 +1343,8 @@ impl ChatSession {
         waiting_for_card_ids: Vec<String>,
         goal: Option<GoalSnapshot>,
     ) -> Self {
-        thread.active_skill = None;
+        // A legacy name is UI/history metadata, not an instruction or grant to restore.
+        thread.active_skill = thread.active_skills.as_ref().and_then(|skills| skills.first()).map(|skill| skill.id.clone());
         let goal = goal_snapshot_from_messages(&messages, goal.as_ref()).or(goal);
         let (goal_active, goal_status, goal_turns_used, goal_tokens_used, goal_no_progress_turns) =
             goal_runtime_projection(goal.as_ref());
@@ -1500,11 +1503,13 @@ impl ChatSession {
             delivery_wake_sources: Default::default(),
             landed_goal_wake: None,
             active_command: ActiveCommandContext::default(),
+            active_skill_instances: Vec::new(),
             review_readiness_pending: None,
             review_readiness_resume_nonce: None,
             verifier_readiness_pending: None,
             verifier_readiness_resume_nonce: None,
             skills_available_count: 0,
+            skill_model_index: String::new(),
             skills_included: Vec::new(),
             post_turn_task_handles: Vec::new(),
             openai_codex_websocket: Default::default(),
@@ -2497,9 +2502,48 @@ impl ChatSession {
         self.touch();
     }
 
-    pub fn set_active_skill(&mut self, name: String) {
-        self.thread.active_skill = Some(name);
+    pub(crate) fn apply_skill_activation(&mut self, activation: crate::ext::skill_activation::Activation) -> Result<bool, String> {
+        let mut pins = self.thread.active_skills.clone().unwrap_or_default();
+        if let Some(index) = pins.iter().position(|pin| pin.id == activation.pin.id) {
+            if pins[index].revision == activation.pin.revision {
+                return Ok(false);
+            }
+            pins[index] = activation.pin.clone();
+        } else {
+            if pins.len() >= crate::ext::skill_activation::MAX_ACTIVE_SKILLS {
+                return Err("This chat has reached the active skill limit".into());
+            }
+            pins.push(activation.pin.clone());
+        }
+        self.active_skill_instances.retain(|active| active.pin.id != activation.pin.id);
+        self.active_skill_instances.push(activation);
+        self.install_skill_pins(pins);
+        Ok(true)
+    }
+
+    pub(crate) fn install_skill_pins(&mut self, pins: Vec<refact_chat_api::ActiveSkill>) {
+        self.active_skill_instances.sort_by_key(|active| pins.iter().position(|pin| pin.id == active.pin.id));
+        self.thread.set_active_skills(pins);
+        self.reset_sent_provider_history();
         self.increment_version();
+        self.emit_skill_projection();
+    }
+
+    pub(crate) fn emit_skill_projection(&mut self) {
+        self.emit(ChatEvent::ThreadUpdated { params: serde_json::json!({
+            "active_skill": self.thread.primary_skill(),
+            "active_skills": self.thread.active_skills,
+            "skills_status": self.thread.skills_status,
+        }) });
+    }
+
+    pub(crate) fn skill_allows_tool(&self, name: &str) -> bool {
+        // Restored pins have no authority before the first scoped revalidation.
+        self.thread.active_skills.as_ref().is_none_or(|pins| {
+            pins.len() == self.active_skill_instances.len()
+                && pins.iter().zip(&self.active_skill_instances).all(|(pin, skill)| pin == &skill.pin)
+        })
+            && self.active_skill_instances.iter().all(|skill| skill.settings.allows(name))
     }
 
     pub fn touch(&mut self) {
@@ -11498,15 +11542,6 @@ mod tests {
             envelope.seq,
             snapshot_seq
         );
-    }
-
-    #[test]
-    fn test_set_active_skill() {
-        let mut session = make_session();
-        assert!(session.thread.active_skill.is_none());
-        session.set_active_skill("test-skill".to_string());
-        assert_eq!(session.thread.active_skill, Some("test-skill".to_string()));
-        assert!(session.trajectory_dirty);
     }
 
     #[test]

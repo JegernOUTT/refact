@@ -4960,8 +4960,7 @@ mod tests {
             client_message_id: None,
             context_files: vec![],
             suppress_auto_enrichment: false,
-            skill_activation_name: None,
-            skill_context_msg: None,
+            skill_activation: None,
         });
         let guard = refact_chat_api::NativeApprovalGuard {
             project_root: root.clone(),
@@ -5484,8 +5483,7 @@ mod tests {
             client_message_id: None,
             context_files: vec![],
             suppress_auto_enrichment: false,
-            skill_activation_name: None,
-            skill_context_msg: None,
+            skill_activation: None,
         }
     }
 
@@ -6902,8 +6900,7 @@ mod tests {
             client_message_id: None,
             context_files: vec![],
             suppress_auto_enrichment: false,
-            skill_activation_name: None,
-            skill_context_msg: None,
+            skill_activation: None,
         });
         session
             .command_queue
@@ -7888,8 +7885,7 @@ mod tests {
                 client_message_id: None,
                 context_files: vec![],
                 suppress_auto_enrichment: false,
-                skill_activation_name: None,
-                skill_context_msg: None,
+                skill_activation: None,
             });
             session.set_runtime_state(SessionState::WaitingUserInput, None);
             session

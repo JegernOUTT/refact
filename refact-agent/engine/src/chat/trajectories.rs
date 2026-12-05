@@ -3060,6 +3060,7 @@ fn is_known_trajectory_top_level_key(key: &str) -> bool {
             | "codex_developer_instructions"
             | "parallel_tool_calls"
             | "active_skill"
+            | "active_skills"
             | "auto_enrichment_enabled"
             | "code_mode_enabled"
             | "buddy_meta"
@@ -4078,6 +4079,8 @@ async fn load_pinned_trajectory(
             .get("active_skill")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
+        active_skills: t.get("active_skills").and_then(|v| serde_json::from_value(v.clone()).ok()),
+        skills_status: None,
 
         auto_enrichment_enabled: t.get("auto_enrichment_enabled").and_then(|v| v.as_bool()),
         code_mode_enabled: t.get("code_mode_enabled").and_then(|v| v.as_bool()),
@@ -4766,6 +4769,7 @@ pub(crate) async fn save_initial_task_chat(
         sent_provider_history: None,
         codex_developer_instructions: true,
         active_skill: None,
+        active_skills: None,
         buddy_meta: None,
         auto_compact_enabled: None,
         frozen_request_prefix: None,
@@ -4866,7 +4870,8 @@ pub async fn save_trajectory_as_checked(
         previous_response_id: thread.previous_response_id.clone(),
         sent_provider_history: thread.sent_provider_history.clone(),
         codex_developer_instructions: thread.codex_developer_instructions,
-        active_skill: thread.active_skill.clone(),
+        active_skill: thread.primary_skill().map(str::to_owned),
+        active_skills: thread.active_skills.clone(),
         auto_enrichment_enabled: thread.auto_enrichment_enabled,
         code_mode_enabled: thread.code_mode_enabled,
         buddy_meta: thread.buddy_meta.clone(),
@@ -5313,6 +5318,9 @@ fn trajectory_value_from_snapshot(
     }
     if let Some(parallel) = snapshot.parallel_tool_calls {
         trajectory["parallel_tool_calls"] = json!(parallel);
+    }
+    if let Some(ref active) = snapshot.active_skills {
+        trajectory["active_skills"] = json!(active);
     }
     if let Some(ref skill) = snapshot.active_skill {
         trajectory["active_skill"] = serde_json::Value::String(skill.clone());
@@ -7170,6 +7178,8 @@ fn apply_external_delete_to_session(
         id: chat_id.to_string(),
         ..Default::default()
     };
+    session.active_skill_instances.clear();
+    session.skill_model_index.clear();
     session.reset_settings_incarnation();
     session.runtime.code_mode = None;
     session.created_at = chrono::Utc::now().to_rfc3339();
@@ -7222,6 +7232,9 @@ fn apply_loaded_external_update_to_session(
     session.runtime.recovery = loaded.recovery;
     session.recovery_budget = None;
     session.thread = loaded.thread;
+    session.thread.active_skill = session.thread.active_skills.as_ref().and_then(|skills| skills.first()).map(|skill| skill.id.clone());
+    session.active_skill_instances.clear();
+    session.skill_model_index.clear();
     session.runtime.code_mode = None;
     session.reset_compaction_runtime_state();
     session.set_goal_ledger(loaded.goal_ledger);
@@ -14648,6 +14661,7 @@ mod tests {
             sent_provider_history: None,
             codex_developer_instructions: true,
             active_skill: None,
+            active_skills: None,
             auto_enrichment_enabled: None,
             code_mode_enabled: None,
             buddy_meta: None,
@@ -20706,6 +20720,8 @@ mod tests {
                 codex_developer_instructions: true,
                 browser_meta: None,
                 active_skill: None,
+                active_skills: None,
+                skills_status: None,
                 auto_enrichment_enabled: None,
                 code_mode_enabled: None,
                 buddy_meta: None,
@@ -20816,7 +20832,9 @@ mod tests {
             post_tool_side_effects: VecDeque::new(),
             active_command: ActiveCommandContext::default(),
             skills_available_count: 0,
+            skill_model_index: String::new(),
             skills_included: Vec::new(),
+            active_skill_instances: Vec::new(),
             post_turn_task_handles: Vec::new(),
             openai_codex_websocket: Default::default(),
             suppress_auto_enrichment_for_next_turn: false,
@@ -20902,6 +20920,7 @@ mod tests {
                 recovery_policy: None,
                 id: "skill-test".to_string(),
                 active_skill: Some("my-skill".to_string()),
+                active_skills: None,
                 ..Default::default()
             },
             messages: vec![ChatMessage::new("user".to_string(), "Hello".to_string())],
@@ -21005,7 +21024,9 @@ mod tests {
             post_tool_side_effects: VecDeque::new(),
             active_command: ActiveCommandContext::default(),
             skills_available_count: 0,
+            skill_model_index: String::new(),
             skills_included: Vec::new(),
+            active_skill_instances: Vec::new(),
             post_turn_task_handles: Vec::new(),
             openai_codex_websocket: Default::default(),
             suppress_auto_enrichment_for_next_turn: false,
@@ -21632,8 +21653,7 @@ mod tests {
             client_message_id: Some("optimistic-browser".into()),
             context_files: vec![],
             suppress_auto_enrichment: false,
-            skill_activation_name: None,
-            skill_context_msg: None,
+            skill_activation: None,
         });
 
         save_trajectory_snapshot(gcx.clone(), trajectory_snapshot_from_session(&session))
@@ -21829,6 +21849,7 @@ mod tests {
             sent_provider_history: None,
             codex_developer_instructions: true,
             active_skill: None,
+            active_skills: None,
             auto_enrichment_enabled: None,
             code_mode_enabled: None,
             buddy_meta: None,

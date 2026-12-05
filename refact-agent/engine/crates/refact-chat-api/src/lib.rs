@@ -711,6 +711,34 @@ pub struct GenerationBaseline {
     pub frequency_penalty: Option<f32>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillActivationOrigin {
+    Slash,
+    Model,
+    Automatic,
+    Preload,
+    Automation,
+}
+
+/// A chat-owned activation pin. The engine resolves the pack again before using it;
+/// no instructions or authority are restored directly from this wire record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveSkill {
+    pub id: String,
+    pub revision: String,
+    pub origin: SkillActivationOrigin,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillsStatus {
+    pub available_count: usize,
+    pub matched: Vec<String>,
+    pub diagnostics: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadParams {
     #[serde(default)]
@@ -772,6 +800,11 @@ pub struct ThreadParams {
     pub browser_meta: Option<BrowserMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_skill: Option<String>,
+    /// None means a pre-list wire record. Some(empty) is authoritative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_skills: Option<Vec<ActiveSkill>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub skills_status: Option<SkillsStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_enrichment_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -816,6 +849,18 @@ pub fn default_auto_compression_cap(
 }
 
 impl ThreadParams {
+    pub fn primary_skill(&self) -> Option<&str> {
+        match &self.active_skills {
+            Some(skills) => skills.first().map(|skill| skill.id.as_str()),
+            None => self.active_skill.as_deref(),
+        }
+    }
+
+    pub fn set_active_skills(&mut self, skills: Vec<ActiveSkill>) {
+        self.active_skill = skills.first().map(|skill| skill.id.clone());
+        self.active_skills = Some(skills);
+    }
+
     /// Call only for NEW chats once their model/request windows are known. Never
     /// call while loading persisted chats. Explicit values (including zero) win;
     /// model switches leave the cap unchanged, and an explicit reset can call this
@@ -903,6 +948,8 @@ impl Default for ThreadParams {
             codex_developer_instructions: true,
             browser_meta: None,
             active_skill: None,
+            active_skills: None,
+            skills_status: None,
             auto_enrichment_enabled: None,
             code_mode_enabled: None,
             buddy_meta: None,
@@ -2151,6 +2198,25 @@ pub struct ActiveCommandContext {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn active_skills_list_is_authoritative_over_legacy_primary() {
+        let mut legacy = serde_json::to_value(ThreadParams::default()).unwrap();
+        legacy["active_skill"] = json!("legacy");
+        let mut thread: ThreadParams = serde_json::from_value(legacy).unwrap();
+        assert_eq!(thread.primary_skill(), Some("legacy"));
+        thread.set_active_skills(vec![ActiveSkill {
+            id: "first".into(),
+            revision: "revision".into(),
+            origin: SkillActivationOrigin::Slash,
+            arguments: "quoted args".into(),
+        }]);
+        let mut wire = serde_json::to_value(&thread).unwrap();
+        assert_eq!(wire["active_skill"], "first");
+        assert_eq!(wire["active_skills"][0]["origin"], "slash");
+        wire["active_skills"] = json!([]);
+        assert!(serde_json::from_value::<ThreadParams>(wire).unwrap().primary_skill().is_none());
+    }
 
     #[test]
     fn retry_from_index_guard_is_optional_on_the_wire() {

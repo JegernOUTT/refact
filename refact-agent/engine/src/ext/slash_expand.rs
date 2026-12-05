@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -9,6 +9,8 @@ use crate::worktrees::scope::ExecutionScope;
 #[cfg(test)]
 use crate::ext::config_dirs::ExtDirs;
 use crate::ext::skills::{resolve_skill, SkillRoots};
+use crate::ext::skill_activation::{activate_resolved, Activation};
+use refact_chat_api::SkillActivationOrigin;
 use crate::ext::slash_commands::{load_slash_commands, SlashCommand};
 use crate::integrations::mcp::mcp_prompts::{MCP_PROMPT_PREFIX, execute_mcp_prompt};
 
@@ -28,19 +30,13 @@ fn placeholder_regex() -> &'static regex::Regex {
     PLACEHOLDER_RE.get_or_init(|| regex::Regex::new(r"\$(\d+)").unwrap())
 }
 
-pub struct SkillActivationInfo {
-    pub name: String,
-    pub body: String,
-    pub skill_dir: PathBuf,
-}
-
 pub struct ExpandedCommand {
     pub expanded_text: String,
     pub model_override: Option<String>,
     pub allowed_tools: Vec<String>,
     pub source_command: String,
     pub context_fork: Option<String>,
-    pub skill_to_activate: Option<SkillActivationInfo>,
+    pub(crate) skill_to_activate: Option<Activation>,
 }
 
 fn shell_split(s: &str) -> Vec<String> {
@@ -102,6 +98,8 @@ async fn expand_with_data(
     commands: &[SlashCommand],
     roots: &SkillRoots,
     raw_input: &str,
+    chat_id: &str,
+    root: Option<&Path>,
 ) -> Result<Option<ExpandedCommand>, String> {
     let commands_map: std::collections::HashMap<&str, &SlashCommand> =
         commands.iter().map(|c| (c.name.as_str(), c)).collect();
@@ -141,36 +139,28 @@ async fn expand_with_data(
             }));
         }
         if let Some(resolved) = resolve_skill(roots, cmd_name).await {
-            let skill = resolved.full;
-            if skill.index.user_invocable {
-                let agent_name = skill
-                    .agent
-                    .clone()
-                    .unwrap_or_else(|| "subagent".to_string());
-                let context_fork = if skill.context.as_deref() == Some("fork") {
-                    Some(agent_name)
-                } else {
-                    None
-                };
+            if resolved.full.index.user_invocable {
+                let activation = activate_resolved(
+                    &resolved,
+                    SkillActivationOrigin::Slash,
+                    &args_str,
+                    chat_id,
+                    root,
+                )
+                .await?;
                 let expanded_text = if args_str.is_empty() {
-                    format!(
-                        "{}Follow the instructions from the {} skill.",
-                        prefix, cmd_name
-                    )
+                    format!("{prefix}Follow the instructions from the {cmd_name} skill.")
                 } else {
-                    format!("{}{}", prefix, args_str)
+                    format!("{prefix}{args_str}")
                 };
                 return Ok(Some(ExpandedCommand {
                     expanded_text,
-                    model_override: skill.model_override().map(str::to_owned),
-                    allowed_tools: skill.allowed_tools.clone(),
+                    // A skill is not a slash command grant or a request to fork.
+                    model_override: None,
+                    allowed_tools: vec![],
                     source_command: cmd_name.to_string(),
-                    context_fork,
-                    skill_to_activate: Some(SkillActivationInfo {
-                        name: cmd_name.to_string(),
-                        body: skill.body.clone(),
-                        skill_dir: skill.skill_dir.clone(),
-                    }),
+                    context_fork: None,
+                    skill_to_activate: Some(activation),
                 }));
             }
         }
@@ -187,13 +177,14 @@ async fn expand_with_dirs(
         return Ok(None);
     }
     let commands = load_slash_commands(ext_dirs).await;
-    expand_with_data(&commands, &ext_dirs.into(), raw_input).await
+    expand_with_data(&commands, &ext_dirs.into(), raw_input, "test-chat", None).await
 }
 
 pub async fn expand_slash_command(
     app: AppState,
     raw_input: &str,
     scope: Option<&ExecutionScope>,
+    chat_id: &str,
 ) -> Result<Option<ExpandedCommand>, String> {
     if !raw_input.contains('/') {
         return Ok(None);
@@ -228,7 +219,16 @@ pub async fn expand_slash_command(
         }
     };
     let roots = get_skill_roots(app.clone(), scope).await;
-    if let Some(expanded) = expand_with_data(&commands, &roots, raw_input).await? {
+    let project_dirs = crate::ext::config_dirs::skill_project_dirs(&app, scope).await;
+    if let Some(expanded) = expand_with_data(
+        &commands,
+        &roots,
+        raw_input,
+        chat_id,
+        project_dirs.last().map(|dir| dir.as_path()),
+    )
+    .await?
+    {
         return Ok(Some(expanded));
     }
     expand_mcp_prompt_command(app, raw_input).await
@@ -327,15 +327,17 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.expanded_text, "some args");
-        assert_eq!(result.model_override, Some("gpt-4o".to_string()));
-        assert_eq!(result.allowed_tools, vec!["cat"]);
+        assert!(result.model_override.is_none());
+        assert!(result.allowed_tools.is_empty());
         assert_eq!(result.source_command, "my-skill");
         assert!(result.context_fork.is_none());
         let info = result
             .skill_to_activate
             .expect("skill_to_activate must be Some for skill invocation");
-        assert_eq!(info.name, "my-skill");
-        assert!(info.body.contains("Do something with $ARGUMENTS"));
+        assert_eq!(info.pin.id, "my-skill");
+        assert!(info.instructions.contains("Do something with some args"));
+        assert_eq!(info.settings.requested_model.as_deref(), Some("gpt-4o"));
+        assert!(!info.settings.allows("shell"));
     }
 
     #[tokio::test]

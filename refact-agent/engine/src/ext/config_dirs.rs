@@ -49,6 +49,11 @@ pub async fn get_skill_roots(
     app: AppState,
     scope: Option<&crate::worktrees::scope::ExecutionScope>,
 ) -> crate::ext::skills::SkillRoots {
+    let projects = skill_project_dirs(&app, scope).await;
+    get_skill_roots_for_projects(&app, projects).await
+}
+
+pub(crate) async fn get_skill_roots_for_projects(app: &AppState, projects: Vec<std::path::PathBuf>) -> crate::ext::skills::SkillRoots {
     use crate::ext::skills::{SkillRoot, SkillRoots};
 
     let config = &app.paths.config_dir;
@@ -103,7 +108,6 @@ pub async fn get_skill_roots(
             },
         ));
     }
-    let projects = skill_project_dirs(&app, scope).await;
     roots.extend(project_skill_roots(projects).await);
     SkillRoots(roots)
 }
@@ -158,7 +162,7 @@ async fn project_skill_roots(
     roots
 }
 
-pub(super) async fn skill_project_dirs(
+pub(crate) async fn skill_project_dirs(
     app: &AppState,
     scope: Option<&crate::worktrees::scope::ExecutionScope>,
 ) -> Vec<std::path::PathBuf> {
