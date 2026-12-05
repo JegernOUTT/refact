@@ -1,0 +1,60 @@
+.panel {
+  display: grid;
+  min-width: 0;
+  gap: var(--rf-section-gap);
+  overflow-wrap: anywhere;
+}
+
+.panel p,
+.panel h2,
+.panel h3,
+.panel h4 {
+  margin: 0;
+}
+
+.provenance {
+  margin: var(--rf-space-1) 0;
+}
+
+.provenance dt {
+  font-weight: var(--rf-weight-semibold);
+}
+
+.provenance dd {
+  margin: 0 0 var(--rf-space-1);
+}
+
+.list {
+  display: grid;
+  gap: var(--rf-space-1);
+  margin: var(--rf-space-1) 0 0;
+  padding-inline-start: var(--rf-space-4);
+}
+
+.inventory,
+.update {
+  display: grid;
+  gap: var(--rf-space-1);
+}
+
+.warning {
+  color: var(--rf-color-warning);
+}
+
+.summary {
+  cursor: pointer;
+}
+
+.summary:focus-visible {
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: var(--rf-focus-ring-offset);
+}
+
+.preview {
+  margin: var(--rf-space-1) 0;
+  padding: var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-chip);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
