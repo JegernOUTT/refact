@@ -59,6 +59,7 @@ pub(super) async fn prepare_user_message_for_test(
 ) -> PreparedUserMessage {
     prepare_user_message(context, content, vec![], vec![], false, None, vec![])
         .await
+        .unwrap()
         .0
 }
 
@@ -2652,7 +2653,7 @@ async fn handle_user_message(
         };
         drop(_owner);
         drop(session);
-        Box::pin(prepare_user_message(
+        match Box::pin(prepare_user_message(
             context,
             content,
             attachments,
@@ -2660,8 +2661,13 @@ async fn handle_user_message(
             suppress_auto_enrichment,
             client_message_id,
             app_context_ids,
-        ))
-        .await
+        )).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                reject_unappended_send(&mut *context.session_arc.lock().await, &context.request_id, error);
+                return QueueCommandOutcome::Continue;
+            }
+        }
     };
     if appended.is_none()
         && !prepared.app_context_ids.is_empty()
@@ -2941,7 +2947,7 @@ async fn prepare_user_message(
     suppress_auto_enrichment: bool,
     client_message_id: Option<String>,
     app_context_ids: Vec<String>,
-) -> (PreparedUserMessage, Option<BrowserPreparation>) {
+) -> Result<(PreparedUserMessage, Option<BrowserPreparation>), String> {
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
     let mut skill_activation_info = None;
@@ -2950,7 +2956,14 @@ async fn prepare_user_message(
             let session = session_arc.lock().await;
             (crate::worktrees::scope::ExecutionScope::from_thread(&session.thread), session.chat_id.clone())
         };
-        match expand_slash_command(app.clone(), text, scope.as_ref(), &chat_id).await {
+        let remote_slash = crate::ext::slash_expand::remote_slash_parts(text).is_some();
+        let expanded = if remote_slash && (context.native_guard.is_some() || context.supervision_guard.is_some()
+            || context.request_id.starts_with(refact_chat_history::history_gates::ENGINE_REQUEST_PREFIX)) {
+            Err("MCP skills require direct user invocation".into())
+        } else {
+            expand_slash_command(app.clone(), text, scope.as_ref(), &chat_id).await
+        };
+        match expanded {
             Ok(Some(expanded)) => {
                 skill_activation_info = expanded.skill_to_activate;
                 content = serde_json::Value::String(expanded.expanded_text);
@@ -2974,6 +2987,9 @@ async fn prepare_user_message(
                 warn!("slash command expansion error: {}", e);
                 let mut session = session_arc.lock().await;
                 session.active_command = ActiveCommandContext::default();
+                if remote_slash {
+                    return Err(e);
+                }
             }
         }
     }
@@ -3023,7 +3039,7 @@ async fn prepare_user_message(
         browser_chat_id,
         browser_ctx_result,
     };
-    (prepared, browser_preparation)
+    Ok((prepared, browser_preparation))
 }
 
 #[cfg(test)]
@@ -4758,7 +4774,7 @@ mod recovery_acceptance_regressions {
             None,
             vec![],
         )
-        .await;
+        .await.unwrap();
         assert!(add_user_messages(&context, prepared).await);
         let session = context.session_arc.lock().await;
         assert!(session.runtime.recovery.is_none());

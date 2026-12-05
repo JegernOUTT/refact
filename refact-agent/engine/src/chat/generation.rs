@@ -3718,10 +3718,11 @@ async fn run_llm_generation_with_progress(
         if !session.has_pending_tool_result_window() {
             let index = tools.iter().any(|tool| tool.name == "activate_skill")
                 .then_some(session.skill_model_index.as_str());
-            if let Some(update) = crate::ext::skill_activation::next_skill_update(
+            if let Some(update) = crate::ext::skill_activation::next_skill_update_with_mcp(
                 &messages,
                 &session.active_skill_instances,
                 index,
+                &session.mcp_skill_index_servers,
             ) {
                 session.append_admitted_input(update);
                 messages.extend(session.messages.last().cloned());

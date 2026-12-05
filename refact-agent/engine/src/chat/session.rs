@@ -1314,6 +1314,7 @@ impl ChatSession {
             verifier_readiness_resume_nonce: None,
             skills_available_count: 0,
             skill_model_index: String::new(),
+            mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),
             post_turn_task_handles: Vec::new(),
             openai_codex_websocket: Default::default(),
@@ -1510,6 +1511,7 @@ impl ChatSession {
             verifier_readiness_resume_nonce: None,
             skills_available_count: 0,
             skill_model_index: String::new(),
+            mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),
             post_turn_task_handles: Vec::new(),
             openai_codex_websocket: Default::default(),
@@ -2505,7 +2507,12 @@ impl ChatSession {
     pub(crate) fn apply_skill_activation(&mut self, activation: crate::ext::skill_activation::Activation) -> Result<bool, String> {
         let mut pins = self.thread.active_skills.clone().unwrap_or_default();
         if let Some(index) = pins.iter().position(|pin| pin.id == activation.pin.id) {
-            if pins[index].revision == activation.pin.revision {
+            if pins[index].revision == activation.pin.revision
+                && (activation.remote.is_none() || self.active_skill_instances.iter().any(|active| {
+                    active.pin.id == activation.pin.id && active.remote.as_ref().zip(activation.remote.as_ref())
+                        .is_some_and(|(old, new)| old.same_binding(new))
+                }))
+            {
                 return Ok(false);
             }
             pins[index] = activation.pin.clone();

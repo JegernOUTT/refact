@@ -187,7 +187,10 @@ pub(crate) fn parse_skill(
     })
 }
 
-fn split_frontmatter(content: &str, optional: bool) -> Result<(Mapping, &str), SkillError> {
+pub(crate) fn split_frontmatter(
+    content: &str,
+    optional: bool,
+) -> Result<(Mapping, &str), SkillError> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut lines = content.split_inclusive('\n');
     let opening = lines.next().unwrap_or("");

@@ -7237,6 +7237,7 @@ fn apply_external_delete_to_session(
     };
     session.active_skill_instances.clear();
     session.skill_model_index.clear();
+    session.mcp_skill_index_servers.clear();
     session.reset_settings_incarnation();
     session.runtime.code_mode = None;
     session.created_at = chrono::Utc::now().to_rfc3339();
@@ -7292,6 +7293,7 @@ fn apply_loaded_external_update_to_session(
     session.thread.active_skill = session.thread.active_skills.as_ref().and_then(|skills| skills.first()).map(|skill| skill.id.clone());
     session.active_skill_instances.clear();
     session.skill_model_index.clear();
+    session.mcp_skill_index_servers.clear();
     session.runtime.code_mode = None;
     session.reset_compaction_runtime_state();
     session.set_goal_ledger(loaded.goal_ledger);
@@ -20890,6 +20892,7 @@ mod tests {
             active_command: ActiveCommandContext::default(),
             skills_available_count: 0,
             skill_model_index: String::new(),
+            mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),
             active_skill_instances: Vec::new(),
             post_turn_task_handles: Vec::new(),
@@ -21082,6 +21085,7 @@ mod tests {
             active_command: ActiveCommandContext::default(),
             skills_available_count: 0,
             skill_model_index: String::new(),
+            mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),
             active_skill_instances: Vec::new(),
             post_turn_task_handles: Vec::new(),

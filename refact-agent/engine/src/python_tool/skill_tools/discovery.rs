@@ -1,0 +1,418 @@
+//! Metadata discovery and exact-source operations in an admitted Code Mode run.
+use refact_chat_api::PythonCallApproval;
+use refact_python_catalog::{SKILL_ACTIVATE_SOURCE, SKILL_INSPECT, SKILL_SEARCH};
+use refact_skills::{
+    pack_source::{self as pack, SourceRequest},
+    search,
+};
+use serde_json::{json, Value};
+
+use super::{bridge::Live, SkillToolError as Error};
+use crate::{
+    ext::{
+        config_dirs::get_skill_roots,
+        skill_catalogs,
+        skill_sources::{self, SourceContext},
+    },
+    chat::tools::ForcedAsk,
+    python_tool::{
+        approvals::{ApprovalAsk, ApprovalOutcome},
+        dispatcher::NestedDispatcher,
+    },
+    worktrees::scope::ExecutionScope,
+};
+
+impl NestedDispatcher {
+    pub(super) async fn dispatch_skill_discovery(
+        &self,
+        function: &str,
+        kwargs: &Value,
+        call_id: &str,
+        approval: &mut PythonCallApproval,
+    ) -> Result<Value, Error> {
+        tokio::select! {
+            biased;
+            _ = self.config.cancel.cancelled() => Err(Error::Cancelled),
+            result = self.skill_discovery(function, kwargs, call_id, approval) => result,
+        }
+    }
+
+    async fn skill_discovery(
+        &self,
+        function: &str,
+        kwargs: &Value,
+        call_id: &str,
+        approval: &mut PythonCallApproval,
+    ) -> Result<Value, Error> {
+        let c = &self.config;
+        let live = self.live_skill_authority().await?;
+        self.skill_discovery_policy(&live, function, kwargs, call_id)
+            .await?;
+        let scope = ExecutionScope::from_thread(&live.1);
+        let project = live.2.as_deref().unwrap_or(&c.project_root);
+        let offset = kwargs["offset"].as_u64().unwrap_or(0) as usize;
+        let limit = kwargs["limit"].as_u64().unwrap_or(8) as usize;
+        if offset >= pack::MAX_PACKS || !(1..=pack::MAX_PAGE_SIZE).contains(&limit) {
+            return Err(Error::InputLimit);
+        }
+        if function == SKILL_SEARCH {
+            let query = kwargs["query"].as_str().ok_or(Error::InputSchema)?;
+            if query.trim().is_empty()
+                || query.len() > search::MAX_SEARCH_QUERY_BYTES
+                || query.chars().any(char::is_control)
+            {
+                return Err(Error::InputLimit);
+            }
+            let provider = kwargs["provider"].as_str();
+            if let Some(provider) = provider {
+                match refact_skills::catalog_service::provider_needs_network(provider) {
+                    Some(true) => {
+                        self.approve_skill_source(
+                            function,
+                            call_id,
+                            kwargs,
+                            format!(
+                                "Provider: {provider}\nOnly this keyword query is sent: {query}"
+                            ),
+                            ForcedAsk::SkillSourceAccess,
+                            approval,
+                        )
+                        .await?
+                    }
+                    Some(false) => {}
+                    None => {
+                        return Err(Error::Source(
+                            "Unknown public skill catalog provider".into(),
+                        ))
+                    }
+                }
+            }
+            let catalog = if let Some(provider) = provider {
+                skill_catalogs::discover_skill_catalogs(
+                    &c.app.paths.config_dir,
+                    Some(query),
+                    Some(provider),
+                )
+                .await
+            } else {
+                skill_catalogs::offline_skill_catalogs(&c.app.paths.config_dir, query).await
+            };
+            let (catalog, error) = match catalog {
+                Ok(catalog) => (Some(catalog), None),
+                Err(skill_catalogs::SkillCatalogError::Configuration) => (
+                    None,
+                    Some("Invalid local skill_catalogs.json configuration"),
+                ),
+                Err(_) => (
+                    None,
+                    Some("Invalid query or unknown skill catalog provider"),
+                ),
+            };
+            let installed = self
+                .installed_for_discovery(scope.as_ref(), &live.1.model)
+                .await?;
+            let hits = search::search_skills_bounded(
+                query,
+                search::installed_candidates(&installed)
+                    .chain(catalog.iter().flat_map(search::catalog_candidates)),
+                128,
+            );
+            let (marketplace, marketplace_states) =
+                skill_sources::cached_marketplace_leads(&c.app, query).await;
+            self.live_skill_authority().await?;
+            let locators: std::collections::BTreeMap<_, _> = catalog
+                .iter()
+                .flat_map(search::catalog_candidates)
+                .filter_map(|candidate| {
+                    Some((candidate.candidate_key(), candidate.catalog_item()?))
+                })
+                .collect();
+            let mut results = Vec::new();
+            for hit in hits {
+                let scopes = installed_scopes(&installed, &hit.name);
+                let installed = !scopes.is_empty();
+                let mut value = serde_json::to_value(&hit).map_err(|_| Error::Worker)?;
+                if let Some(item) = locators.get(&hit.primary.candidate_key) {
+                    value["catalog_id"] = json!(hit.primary.candidate_key);
+                    value["source_url"] = json!(item.catalog_url);
+                    value["locator"] = json!(item.resolution);
+                }
+                value["installed"] = json!(installed);
+                value["installed_scopes"] = json!(scopes);
+                value["verification"] =
+                    json!(if hit.primary.kind == search::SearchKind::Installed {
+                        "installed"
+                    } else {
+                        "unverified"
+                    });
+                results.push(value);
+            }
+            for lead in marketplace {
+                let mut value = serde_json::to_value(&lead).map_err(|_| Error::Worker)?;
+                let scopes = installed_scopes(&installed, &lead.name);
+                value["scope"] = json!("catalog");
+                value["installed"] = json!(!scopes.is_empty());
+                value["installed_scopes"] = json!(scopes);
+                results.push(value);
+            }
+            results.truncate(256);
+            return Ok(page(
+                results,
+                offset,
+                limit,
+                json!({"providers": catalog.map(|r| r.providers), "catalog_error": error, "marketplace_states": marketplace_states}),
+            ));
+        }
+        let text = |name: &str| kwargs[name].as_str().map(str::to_owned);
+        let request = SourceRequest {
+            source: text("source").ok_or(Error::InputSchema)?,
+            git_ref: text("git_ref"),
+            path: text("path"),
+        };
+        let input = skill_sources::parse(&c.app, request)
+            .await
+            .map_err(source_error)?;
+        let network = if let Some(url) = input.source.remote_url() {
+            self.approve_skill_source(
+                function,
+                call_id,
+                kwargs,
+                format!("Read skill pack from {url}; no chat or repository context is sent"),
+                ForcedAsk::SkillSourceAccess,
+                approval,
+            )
+            .await?;
+            true
+        } else {
+            false
+        };
+        let resolved = SourceContext {
+            app: &c.app,
+            project,
+            network,
+            model: Some(&live.1.model),
+        }
+        .resolve(input)
+        .await
+        .map_err(source_error)?;
+        if function == SKILL_ACTIVATE_SOURCE {
+            let candidate = text("candidate_id")
+                .filter(|id| id.len() == 70 && id.starts_with("pack1_"))
+                .ok_or(Error::InputSchema)?;
+            let selected = pack::select(resolved.packs, Some(&candidate)).map_err(source_error)?;
+            if !selected.metadata.model_invocable {
+                return Err(Error::Denied(
+                    "This skill does not permit model invocation".into(),
+                ));
+            }
+            let metadata = selected.metadata.clone();
+            self.approve_skill_source(function, call_id, kwargs, format!("Temporarily activate {} ({}) in this chat only. This can add untrusted instructions to the conversation; no scripts run, tools are not granted, and nothing is installed.", metadata.name, metadata.candidate_id), ForcedAsk::SkillSourceActivation, approval).await?;
+            let latest = self.live_skill_authority().await?;
+            let arguments = kwargs["arguments"].as_str().unwrap_or_default();
+            let activation = crate::ext::skill_activation::activate_temporary(
+                selected,
+                arguments,
+                scope.clone(),
+                project.to_owned(),
+            )
+            .map_err(Error::Source)?;
+            let mut session = latest.0.lock().await;
+            if session.closed || ExecutionScope::from_thread(&session.thread) != scope {
+                return Err(Error::Stale);
+            }
+            let changed = session
+                .apply_skill_activation(activation)
+                .map_err(Error::Source)?;
+            return Ok(
+                json!({"name": metadata.name, "candidate_id": metadata.candidate_id, "changed": changed, "scope":"chat", "installed":false}),
+            );
+        }
+        debug_assert_eq!(function, SKILL_INSPECT);
+        let installed = self
+            .installed_for_discovery(scope.as_ref(), &live.1.model)
+            .await?;
+        self.live_skill_authority().await?;
+        let entries = resolved
+            .packs
+            .into_iter()
+            .map(|pack| {
+                let scopes = installed_scopes(&installed, &pack.metadata.name);
+                let mut value = json!(pack.metadata);
+                value["installed"] = json!(!scopes.is_empty());
+                value["installed_scopes"] = json!(scopes);
+                value["scope"] = json!(if matches!(
+                    &resolved.locator,
+                    pack::PackSource::Local { .. }
+                ) {
+                    "project"
+                } else {
+                    "catalog"
+                });
+                value
+            })
+            .collect();
+        Ok(page(
+            entries,
+            offset,
+            limit,
+            json!({"source": resolved.locator, "catalog_id":resolved.catalog_id, "provider":resolved.provider, "version":resolved.version, "verification":"pack_validated_not_trusted"}),
+        ))
+    }
+
+    async fn installed_for_discovery(
+        &self,
+        scope: Option<&ExecutionScope>,
+        model: &str,
+    ) -> Result<refact_skills::SkillResolution, Error> {
+        let app = &self.config.app;
+        let roots = get_skill_roots(app.clone(), scope).await;
+        let mut installed = refact_skills::resolve_skills(&roots).await;
+        let filter = crate::privacy::filename_filter::committed(&app.gcx).map_err(Error::Denied)?;
+        let destination = crate::privacy::records::provider_destination(model);
+        installed.winners.retain(|_, pack| {
+            matches!(
+                pack.full.index.source,
+                refact_skills::CommandSource::BuiltinRefact
+            ) || filter
+                .audit(&app.gcx, &destination, [pack.path.as_path()])
+                .is_ok()
+        });
+        Ok(installed)
+    }
+
+    async fn skill_discovery_policy(
+        &self,
+        live: &Live,
+        function: &str,
+        kwargs: &Value,
+        call_id: &str,
+    ) -> Result<(), Error> {
+        use crate::yaml_configs::customization_registry::{
+            get_mode_config, map_legacy_mode_to_id, match_tool_confirm_action,
+        };
+        let c = &self.config;
+        crate::agents::tool_authority::ensure_skill_tool(&c.app, &c.chat_id, function)
+            .await
+            .map_err(Error::Denied)?;
+        let mode = get_mode_config(
+            c.app.gcx.clone(),
+            map_legacy_mode_to_id(&live.1.mode),
+            Some(&live.1.model),
+        )
+        .await
+        .ok_or_else(|| Error::Denied("Cannot resolve current mode policy".into()))?;
+        if [refact_python_catalog::PYTHON_TOOL_NAME, function]
+            .iter()
+            .any(|name| {
+                match_tool_confirm_action(&mode.tool_confirm.rules, name).as_deref() == Some("deny")
+            })
+        {
+            return Err(Error::Denied("Mode policy denies skill discovery".into()));
+        }
+        match self.pre_tool_use(function, kwargs.clone(), call_id).await {
+            crate::ext::hooks_runner::ControlVerdict::Allow => Ok(()),
+            crate::ext::hooks_runner::ControlVerdict::Deny(reason) => Err(Error::Denied(reason)),
+            crate::ext::hooks_runner::ControlVerdict::Rewrite(_) => Err(Error::Denied(
+                "Skill source arguments cannot be rewritten by hooks".into(),
+            )),
+        }
+    }
+
+    async fn approve_skill_source(
+        &self,
+        function: &str,
+        call_id: &str,
+        kwargs: &Value,
+        preview: String,
+        rule: ForcedAsk,
+        approval: &mut PythonCallApproval,
+    ) -> Result<(), Error> {
+        let c = &self.config;
+        *approval = PythonCallApproval::Cancelled;
+        match c
+            .app
+            .python_tool
+            .approvals
+            .request(
+                &c.app,
+                ApprovalAsk {
+                    chat_id: c.chat_id.clone(),
+                    tool_call_id: c.outer_tool_call_id.clone(),
+                    run_id: c.run_id.clone(),
+                    call_id: call_id.into(),
+                    tool_name: function.into(),
+                    args_preview: kwargs.to_string(),
+                    command: Some(preview),
+                    rule: rule.rule().into(),
+                    editing_tool: false,
+                    engine: None,
+                },
+            )
+            .await
+        {
+            ApprovalOutcome::Allowed {
+                for_chat: false,
+            } => {
+                *approval = PythonCallApproval::Allowed;
+                let live = self.live_skill_authority().await?;
+                self.skill_discovery_policy(&live, function, kwargs, call_id)
+                    .await
+            }
+            ApprovalOutcome::Cancelled | ApprovalOutcome::Stopped => Err(Error::Cancelled),
+            _ => {
+                *approval = PythonCallApproval::Denied;
+                Err(Error::Denied("Person-only approval not granted".into()))
+            }
+        }
+    }
+}
+
+fn source_error(error: pack::SourceError) -> Error {
+    Error::Source(error.to_string())
+}
+
+fn page(results: Vec<Value>, offset: usize, limit: usize, mut data: Value) -> Value {
+    let total = results.len();
+    data["results"] = json!(results
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect::<Vec<_>>());
+    data["next_offset"] = json!((offset + limit < total).then_some(offset + limit));
+    data
+}
+
+fn installed_scopes(
+    installed: &refact_skills::SkillResolution,
+    name: &str,
+) -> Vec<search::SearchScope> {
+    use refact_skills::CommandSource::*;
+    let mut scopes = Vec::new();
+    for skill in installed
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.id == name)
+    {
+        let Some(winner) = installed.winners.get(name) else {
+            break;
+        };
+        // Never infer outside the currently visible resolver winners.
+        if winner.path != skill.path {
+            continue;
+        }
+        let scope = match winner.full.index.source {
+            ProjectAgents(_)
+            | ProjectClaude(_)
+            | ProjectRefact(_)
+            | AdditionalSkills {
+                project: Some(_), ..
+            } => search::SearchScope::Project,
+            BuiltinRefact => continue,
+            _ => search::SearchScope::User,
+        };
+        if !scopes.contains(&scope) {
+            scopes.push(scope);
+        }
+    }
+    scopes
+}

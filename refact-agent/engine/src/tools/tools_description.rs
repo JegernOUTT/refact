@@ -179,7 +179,7 @@ pub struct ToolGroup {
     pub tools: Vec<Box<dyn Tool + Send>>,
 }
 
-fn match_command_against_confirm_deny(
+pub(crate) fn match_command_against_confirm_deny(
     command_to_match: String,
     rules: Option<IntegrationConfirmation>,
 ) -> Result<MatchConfirmDeny, String> {

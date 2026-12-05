@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const PYTHON_TOOL_NAME: &str = "python";
+pub const SKILL_SEARCH: &str = "skill_search";
+pub const SKILL_INSPECT: &str = "skill_inspect";
+pub const SKILL_ACTIVATE_SOURCE: &str = "skill_activate_source";
 pub const SKILL_TOOL_SEARCH: &str = "skill_tool_search";
 pub const SKILL_TOOL_CALL: &str = "skill_tool_call";
 pub const NATIVE_ONLY_TOOLS: &[&str] = &[
@@ -19,6 +22,9 @@ pub const NATIVE_ONLY_TOOLS: &[&str] = &[
     "worktree_create",
     "worktree_merge",
     "review_open",
+    // Keep MCP skill resource provenance on the native tool result. A script
+    // could copy the text into stdout, dropping the outbound privacy marker.
+    "activate_skill",
     "mcp_tool_search",
     "mcp_call",
     "agent_finish",
@@ -40,6 +46,9 @@ const HELPERS: &[&str] = &[
     "virtual_path",
     "mcp_search",
     "mcp_call",
+    SKILL_SEARCH,
+    SKILL_INSPECT,
+    SKILL_ACTIVATE_SOURCE,
     SKILL_TOOL_SEARCH,
     SKILL_TOOL_CALL,
     "llm",
@@ -104,6 +113,25 @@ pub struct PythonCatalog {
 }
 
 impl PythonCatalog {
+    /// Model discovery is lazy and distinct from the active callable inventory.
+    pub fn bind_skill_source_helpers(&mut self) {
+        let page = json!({"type":"integer","minimum":0,"maximum":255});
+        let limit = json!({"type":"integer","minimum":1,"maximum":16});
+        for (name, description, properties, required) in [
+            (SKILL_SEARCH, "Find installed skills and unverified marketplace leads. Offline unless an exact public provider is selected and approved; only the explicit query is sent. Use web_search separately for unverified URL leads.",
+             json!({"query":{"type":"string"},"provider":{"type":"string"},"offset":page,"limit":limit}), json!(["query"])),
+            (SKILL_INSPECT, "Inspect metadata without activating: exact catalog ID, workspace-relative directory, HTTPS Git repository with optional git_ref/path, or HTTPS ZIP. Remote access requires approval. No instruction body is returned.",
+             json!({"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"offset":page,"limit":limit}), json!(["source"])),
+            (SKILL_ACTIVATE_SOURCE, "Temporarily activate a previously inspected candidate in this chat. Pass the same source/ref/path and exact candidate_id. Requires person approval of the exact candidate; does not install it.",
+             json!({"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"candidate_id":{"type":"string"},"arguments":{"type":"string"}}), json!(["source","candidate_id"])),
+        ] {
+            self.helpers.push(CatalogFunction {
+                py_name: name.into(), tool_name: name.into(), description: description.into(), summary: description.into(),
+                input_schema: json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}), output_schema: None, is_async: true,
+            });
+        }
+    }
+
     /// Only the run host can bind these. Do not use this for provider tool descriptions.
     pub fn bind_skill_tool_helpers(&mut self) {
         for (name, description, schema) in [

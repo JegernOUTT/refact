@@ -13,6 +13,7 @@ pub mod identity;
 pub mod install_plan;
 pub mod matching;
 pub mod metadata;
+pub mod pack_source;
 pub mod preflight;
 pub mod provenance;
 pub mod rendering;

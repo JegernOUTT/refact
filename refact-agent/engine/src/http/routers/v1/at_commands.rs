@@ -17,7 +17,7 @@ use tracing::info;
 use crate::ext::config_dirs::{CommandSource, get_ext_dirs, get_skill_roots, skill_execution_scope};
 use crate::ext::slash_commands::{SlashCommand, load_slash_commands};
 use crate::ext::skills::{SkillIndex, resolve_skills};
-use crate::integrations::mcp::mcp_prompts::mcp_prompts_as_slash_commands;
+use crate::integrations::mcp::{mcp_prompts::mcp_prompts_as_slash_commands, mcp_skills};
 
 use crate::at_commands::execute_at::run_at_commands_locally;
 use crate::indexing_utils::wait_for_indexing_if_needed;
@@ -305,9 +305,31 @@ pub async fn handle_v1_command_completion(
         let focused_slash = args.iter().find(|a| a.focused && a.value.starts_with('/'));
         if let Some(focused) = focused_slash {
             let (slash_cmds, skills) =
-                load_slash_commands_and_skills(app, post.chat_id.as_deref()).await;
-            let (raw_completions, details) =
+                load_slash_commands_and_skills(app.clone(), post.chat_id.as_deref()).await;
+            let (mut raw_completions, mut details) =
                 slash_completions_for_prefix(&slash_cmds, &skills, &focused.value);
+            if let Some(session) = post.chat_id.as_deref().and_then(|id| app.chat.sessions.committed_session(id)) {
+                let (scope, model, mode, eligible) = {
+                    let live = session.lock().await;
+                    let effective = live.effective_thread();
+                    (crate::worktrees::scope::ExecutionScope::from_thread(&live.thread), effective.model, effective.mode,
+                        !live.closed && live.thread.browser_meta.is_none() && mcp_skills::eligible(&live.thread))
+                };
+                if eligible && mcp_skills::mode_allowed(&app, &mode, &model).await {
+                    let projects = crate::ext::config_dirs::skill_project_dirs(&app, scope.as_ref()).await;
+                    for skill in mcp_skills::list(&app, &model, &projects).await.into_iter().filter(|skill| skill.user_invocable()) {
+                        let name = format!("/{}", skill.id);
+                        if name.starts_with(&focused.value) {
+                            raw_completions.push(name.clone());
+                            details.insert(name, CompletionDetail {
+                                description: skill.description, argument_hint: None,
+                                source: "mcp".into(), kind: "skill".into(),
+                            });
+                        }
+                    }
+                    raw_completions.sort();
+                }
+            }
             is_cmd_executable = raw_completions.iter().any(|c| c == &focused.value);
             pos1 = focused.pos1;
             pos2 = focused.pos2;
