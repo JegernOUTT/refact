@@ -175,10 +175,25 @@ fn privacy(app: &AppState, model: &str, server: &str) -> Result<(), String> {
 
 impl Server {
     fn permitted(&self, operation: &str, id: Option<&str>) -> Result<(), String> {
+        // Bare integration globs normally match an executable basename. These
+        // are RPC identifiers, so also match the full identifier (including /).
+        let rules = |rules: &[String]| -> Vec<String> {
+            rules
+                .iter()
+                .flat_map(|rule| {
+                    let bare = !["exec:", "argv:", "re:", "raw:"]
+                        .iter()
+                        .any(|prefix| rule.starts_with(prefix));
+                    std::iter::once(rule.clone()).chain(bare.then(|| format!("raw:{rule}")))
+                })
+                .collect()
+        };
+        let rules = IntegrationConfirmation {
+            ask_user: rules(&self.confirmation.ask_user),
+            deny: rules(&self.confirmation.deny),
+        };
         for name in [Some(operation), id].into_iter().flatten() {
-            match match_command_against_confirm_deny(name.into(), Some(self.confirmation.clone()))?
-                .result
-            {
+            match match_command_against_confirm_deny(name.into(), Some(rules.clone()))?.result {
                 MatchConfirmDenyResult::DENY => {
                     return Err("MCP server settings deny this skill operation".into());
                 }
