@@ -1,0 +1,485 @@
+{
+  "schema_version": 1,
+  "mappings": [
+    {
+      "mode_id": "agent",
+      "mode_source": "modes/agent.yaml",
+      "skill_path": "refact-workflow-agent/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": true,
+      "capabilities": [
+        "refact-goals",
+        "refact-code-navigation",
+        "refact-workspace-files",
+        "refact-git",
+        "refact-agents",
+        "refact-codegraph-review",
+        "refact-apps"
+      ],
+      "workflow_coverage": [
+        "scoped execution",
+        "explicit goal and completion report",
+        "registered worktree lifecycle",
+        "evidence-based adversarial review"
+      ]
+    },
+    {
+      "mode_id": "ask",
+      "mode_source": "modes/ask.yaml",
+      "skill_path": "refact-workflow-ask/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-web-search",
+        "refact-agents"
+      ],
+      "workflow_coverage": [
+        "direct Q&A",
+        "public web research",
+        "restricted child tools",
+        "structured clarification"
+      ]
+    },
+    {
+      "mode_id": "brainstorming",
+      "mode_source": "modes/brainstorming.yaml",
+      "skill_path": "refact-workflow-brainstorming/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-code-navigation",
+        "refact-knowledge-history",
+        "refact-agents",
+        "refact-web-search"
+      ],
+      "workflow_coverage": [
+        "clarify one question at a time",
+        "compare approaches",
+        "optional visual aid",
+        "approve design before handoff"
+      ]
+    },
+    {
+      "mode_id": "buddy",
+      "mode_source": "modes/buddy.yaml",
+      "skill_path": "refact-workflow-buddy/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-buddy",
+        "refact-knowledge-history",
+        "refact-engine-operations",
+        "refact-integrations-models"
+      ],
+      "workflow_coverage": [
+        "project companion overlay",
+        "observed-state opportunities",
+        "upstream origin discovery",
+        "confirmed issue consent"
+      ]
+    },
+    {
+      "mode_id": "configurator",
+      "mode_source": "modes/configurator.yaml",
+      "skill_path": "refact-workflow-configurator/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-integrations-models",
+        "refact-workspace-files"
+      ],
+      "workflow_coverage": [
+        "configuration wizard context",
+        "parameter proposal",
+        "approval before write",
+        "credential placeholders and reload"
+      ]
+    },
+    {
+      "mode_id": "debug",
+      "mode_source": "modes/debug.yaml",
+      "skill_path": "refact-workflow-debug/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-code-navigation",
+        "refact-codegraph-review",
+        "refact-knowledge-history",
+        "refact-shell-processes",
+        "refact-agents"
+      ],
+      "workflow_coverage": [
+        "symptom and reproduction",
+        "ranked falsifiable hypotheses",
+        "diagnostic execution consent",
+        "diagnosis rather than repair"
+      ]
+    },
+    {
+      "mode_id": "design",
+      "mode_source": "modes/design.yaml",
+      "skill_path": "refact-workflow-design/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-browser-visual-qa",
+        "refact-workspace-files",
+        "refact-shell-processes",
+        "refact-git",
+        "refact-agents"
+      ],
+      "workflow_coverage": [
+        "edit and baseline consent",
+        "design-system and browser measurements",
+        "interactive and motion evidence",
+        "visual and contrast verification"
+      ]
+    },
+    {
+      "mode_id": "explore",
+      "mode_source": "modes/explore.yaml",
+      "skill_path": "refact-workflow-explore/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-code-navigation",
+        "refact-codegraph-review",
+        "refact-knowledge-history",
+        "refact-agents",
+        "refact-apps"
+      ],
+      "workflow_coverage": [
+        "project versus general questions",
+        "read-only exploration",
+        "conditional runtime editing instructions",
+        "source-backed findings"
+      ]
+    },
+    {
+      "mode_id": "learn",
+      "mode_source": "modes/learn.yaml",
+      "skill_path": "refact-workflow-learn/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-code-navigation",
+        "refact-codegraph-review",
+        "refact-shell-processes",
+        "refact-agents"
+      ],
+      "workflow_coverage": [
+        "teaching-first explanation",
+        "consent for stateful demos",
+        "no knowledge writes"
+      ]
+    },
+    {
+      "mode_id": "past_work",
+      "mode_source": "modes/past_work.yaml",
+      "skill_path": "refact-workflow-past-work/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-knowledge-history",
+        "refact-agents"
+      ],
+      "workflow_coverage": [
+        "trajectory search then bounded context",
+        "saved knowledge cross-check",
+        "discussed versus implemented"
+      ]
+    },
+    {
+      "mode_id": "plan",
+      "mode_source": "modes/plan.yaml",
+      "skill_path": "refact-workflow-plan/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-goals",
+        "refact-code-navigation",
+        "refact-knowledge-history",
+        "refact-agents",
+        "refact-task-board"
+      ],
+      "workflow_coverage": [
+        "requirements and scope check",
+        "executable file and task map",
+        "exact verification",
+        "goal-owned planner handoff"
+      ]
+    },
+    {
+      "mode_id": "review",
+      "mode_source": "modes/review.yaml",
+      "skill_path": "refact-workflow-review/SKILL.md",
+      "startup_candidate": true,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-git",
+        "refact-code-navigation",
+        "refact-codegraph-review",
+        "refact-agents",
+        "refact-web-search"
+      ],
+      "workflow_coverage": [
+        "visual review workspace",
+        "whole PR stack",
+        "parallel independent readers",
+        "verification integrity",
+        "exact-line findings and approval-gated forge posting"
+      ]
+    },
+    {
+      "mode_id": "setup",
+      "mode_source": "modes/setup.yaml",
+      "skill_path": "refact-workflow-setup/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-workspace-files",
+        "refact-code-navigation",
+        "refact-knowledge-history",
+        "refact-integrations-models",
+        "refact-skill-authoring",
+        "refact-shell-processes",
+        "refact-goals"
+      ],
+      "workflow_coverage": [
+        "first-turn audit and gap diagnosis",
+        "artifact decision matrix",
+        "specialist handoff",
+        "verify approved setup"
+      ]
+    },
+    {
+      "mode_id": "setup_agents_md",
+      "mode_source": "modes/setup_agents_md.yaml",
+      "skill_path": "refact-workflow-setup-agents-md/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-workspace-files",
+        "refact-code-navigation",
+        "refact-shell-processes",
+        "refact-knowledge-history"
+      ],
+      "workflow_coverage": [
+        "scope-aware AGENTS.md",
+        "verified commands and CI gates",
+        "plan and approval",
+        "split guidance for monorepos"
+      ]
+    },
+    {
+      "mode_id": "setup_commands",
+      "mode_source": "modes/setup_commands.yaml",
+      "skill_path": "refact-workflow-setup-commands/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-integrations-models",
+        "refact-shell-processes",
+        "refact-workspace-files",
+        "refact-skill-authoring"
+      ],
+      "workflow_coverage": [
+        "slash/toolbox versus command/service integration",
+        "schema lookup and validation",
+        "catalog consent",
+        "discoverability check"
+      ]
+    },
+    {
+      "mode_id": "setup_hooks",
+      "mode_source": "modes/setup_hooks.yaml",
+      "skill_path": "refact-workflow-setup-hooks/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-shell-processes",
+        "refact-workspace-files"
+      ],
+      "workflow_coverage": [
+        "exact hook events and format",
+        "scoped matcher and exit behavior",
+        "explicit write consent and trust",
+        "safe verification"
+      ]
+    },
+    {
+      "mode_id": "setup_knowledge",
+      "mode_source": "modes/setup_knowledge.yaml",
+      "skill_path": "refact-workflow-setup-knowledge/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-knowledge-history",
+        "refact-code-navigation"
+      ],
+      "workflow_coverage": [
+        "search existing knowledge first",
+        "narrow verified facts and rationale",
+        "approved create_knowledge",
+        "retrieval check"
+      ]
+    },
+    {
+      "mode_id": "setup_mcp",
+      "mode_source": "modes/setup_mcp.yaml",
+      "skill_path": "refact-workflow-setup-mcp/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-integrations-models",
+        "refact-web-search",
+        "refact-shell-processes",
+        "refact-workspace-files"
+      ],
+      "workflow_coverage": [
+        "candidate ranking and transport",
+        "trusted pinned sources and least privilege",
+        "scoped approvals",
+        "reconnect and test"
+      ]
+    },
+    {
+      "mode_id": "setup_modes",
+      "mode_source": "modes/setup_modes.yaml",
+      "skill_path": "refact-workflow-setup-modes/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-engine-operations",
+        "refact-workspace-files",
+        "refact-integrations-models",
+        "refact-skill-authoring"
+      ],
+      "workflow_coverage": [
+        "base mode versus overlay",
+        "distinct artifact choice",
+        "real mode schema",
+        "approved profile and surface verification"
+      ]
+    },
+    {
+      "mode_id": "setup_skills",
+      "mode_source": "modes/setup_skills.yaml",
+      "skill_path": "refact-workflow-setup-skills/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-skill-authoring",
+        "refact-workspace-files",
+        "refact-code-navigation",
+        "refact-knowledge-history"
+      ],
+      "workflow_coverage": [
+        "discover repeated work",
+        "skill versus other artifacts",
+        "standard metadata and focused body",
+        "activation check"
+      ]
+    },
+    {
+      "mode_id": "setup_subagents",
+      "mode_source": "modes/setup_subagents.yaml",
+      "skill_path": "refact-workflow-setup-subagents/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-agents",
+        "refact-workspace-files",
+        "refact-integrations-models",
+        "refact-code-navigation"
+      ],
+      "workflow_coverage": [
+        "isolated worker decision",
+        "current subagent schema",
+        "least tool scope",
+        "approved and verified smoke test"
+      ]
+    },
+    {
+      "mode_id": "shell",
+      "mode_source": "modes/shell.yaml",
+      "skill_path": "refact-workflow-shell/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": false,
+      "capabilities": [
+        "refact-shell-processes"
+      ],
+      "workflow_coverage": [
+        "explain command before running",
+        "prefer reversible checks",
+        "foreground versus persistent process",
+        "report command and outcome"
+      ]
+    },
+    {
+      "mode_id": "solo",
+      "mode_source": "modes/solo.yaml",
+      "skill_path": "refact-workflow-solo/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": true,
+      "capabilities": [
+        "refact-goals",
+        "refact-code-navigation",
+        "refact-workspace-files",
+        "refact-git",
+        "refact-shell-processes",
+        "refact-codegraph-review"
+      ],
+      "workflow_coverage": [
+        "no delegation or orchestration",
+        "single-chat progress",
+        "registered worktree workflow",
+        "honest self-review and goal completion"
+      ]
+    },
+    {
+      "mode_id": "task_agent",
+      "mode_source": "modes/task_agent.yaml",
+      "skill_path": "refact-workflow-task-agent/SKILL.md",
+      "startup_candidate": false,
+      "has_plan_template": true,
+      "capabilities": [
+        "refact-task-board",
+        "refact-workspace-files",
+        "refact-git",
+        "refact-shell-processes",
+        "refact-code-navigation",
+        "refact-knowledge-history"
+      ],
+      "workflow_coverage": [
+        "one card and assigned scope",
+        "exact tests and verification",
+        "preserve WIP and escalate blockers",
+        "exactly one agent_finish"
+      ]
+    },
+    {
+      "mode_id": "task_planner",
+      "mode_source": "modes/task_planner.yaml",
+      "skill_path": "refact-workflow-task-planner/SKILL.md",
+      "startup_candidate": true,
+      "has_plan_template": true,
+      "capabilities": [
+        "refact-task-board",
+        "refact-goals",
+        "refact-agents",
+        "refact-git",
+        "refact-shell-processes",
+        "refact-knowledge-history",
+        "refact-codegraph-review"
+      ],
+      "workflow_coverage": [
+        "canonical goal and board authority",
+        "independently verifiable cards",
+        "readiness and owned-agent recovery",
+        "merge and post-merge gates",
+        "scoped review and fix waves"
+      ]
+    }
+  ]
+}
