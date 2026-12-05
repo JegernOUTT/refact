@@ -296,16 +296,35 @@ fn description_is_bounded_nonblank_text() {
 }
 
 #[test]
+fn optional_output_and_strict_payload_values() {
+    let mut declaration = tool("library/list@v1");
+    declaration.as_object_mut().unwrap().remove("output_schema");
+    declaration["input_schema"] = json!({"type":"object", "additionalProperties":false,
+        "required":["values"], "properties":{"values":{"type":"array", "items":{"type":"integer"}}}});
+    let manifest = parse_tools(vec![declaration.clone()]).unwrap();
+    let tool = &manifest.inventory()[0];
+    assert!(tool.output_schema.is_none());
+    assert!(serde_json::to_value(&manifest).unwrap()["tools"][0]
+        .get("output_schema")
+        .is_none());
+    assert!(tool.input_schema.accepts(&json!({"values":[1,2]})));
+    for invalid in [
+        json!({}),
+        json!({"values":[1.0]}),
+        json!({"values":["1"]}),
+        json!({"values":[],"extra":true}),
+        json!({"values":null}),
+    ] {
+        assert!(!tool.input_schema.accepts(&invalid));
+    }
+    declaration["output_schema"] = Value::Null;
+    assert!(parse_tools(vec![declaration]).is_err());
+}
+
+#[test]
 fn rejects_unknown_duplicate_and_incomplete_declarations() {
     let declaration = tool("library/list@v1");
-    for key in [
-        "id",
-        "entrypoint",
-        "description",
-        "input_schema",
-        "output_schema",
-        "limits",
-    ] {
+    for key in ["id", "entrypoint", "description", "input_schema", "limits"] {
         let mut incomplete = declaration.clone();
         incomplete.as_object_mut().unwrap().remove(key);
         assert!(

@@ -356,6 +356,7 @@ refact-chat-history = { path = "crates/refact-chat-history" }
 refact-integrations = { path = "crates/refact-integrations" }
 refact-browser = { path = "crates/refact-browser" }
 refact-ext = { path = "crates/refact-ext" }
+refact-skills = { path = "crates/refact-skills" }
 refact-yaml-configs = { path = "crates/refact-yaml-configs" }
 refact-worktrees = { path = "crates/refact-worktrees" }
 refact-agentic = { path = "crates/refact-agentic" }

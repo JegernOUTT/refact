@@ -2,8 +2,8 @@
 //!
 //! A manifest is a UTF-8 JSON object with `schema_version: 1` and a `tools` array.
 //! Each declaration has an `id`, `description`, `entrypoint`, `input_schema`,
-//! `output_schema`, and `limits`. Both schemas describe JSON objects using the
-//! closed subset documented by [`ToolSchema`]. Manifest format and tool contract
+//! and `limits`, with an optional `output_schema`. Both schemas describe JSON
+//! objects using the closed subset documented by [`ToolSchema`]. Manifest format and tool contract
 //! versions are independent: a manifest can list several versions of a tool.
 //!
 //! ```
@@ -138,7 +138,7 @@ fn validate_id(id: &str) -> Result<(), InvalidSkillToolId> {
 /// scalar types. Objects declare `additionalProperties: false`; `properties`
 /// and `required` may be omitted if empty. Arrays require `items`. Unknown
 /// keywords (including `$ref`), type unions, and free-form object schemas are
-/// not supported. This validates the declaration, not input or result values.
+/// not supported. Use [`ToolSchema::accepts`] to check a JSON instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ToolSchema {
@@ -167,6 +167,43 @@ pub enum ToolSchema {
     Integer {},
     Number {},
     Null {},
+}
+
+impl ToolSchema {
+    /// Checks a JSON instance without coercions. In the V1 wire contract an integer
+    /// is encoded as an integral JSON number, not as a float or a string.
+    pub fn accepts(&self, value: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        match (self, value) {
+            (
+                Self::Object {
+                    properties,
+                    required,
+                    additional_properties: false,
+                },
+                Value::Object(object),
+            ) => {
+                required.iter().all(|key| object.contains_key(key))
+                    && object.iter().all(|(key, value)| {
+                        properties
+                            .get(key)
+                            .is_some_and(|schema| schema.accepts(value))
+                    })
+            }
+            (
+                Self::Array {
+                    items,
+                },
+                Value::Array(array),
+            ) => array.iter().all(|value| items.accepts(value)),
+            (Self::Integer {}, Value::Number(n)) => n.is_i64() || n.is_u64(),
+            (Self::String {}, Value::String(_))
+            | (Self::Boolean {}, Value::Bool(_))
+            | (Self::Number {}, Value::Number(_))
+            | (Self::Null {}, Value::Null) => true,
+            _ => false,
+        }
+    }
 }
 
 // Derived struct and internally tagged enum deserializers may accept sequences
@@ -258,6 +295,13 @@ pub struct SkillToolLimits {
     pub max_output_bytes: u32,
 }
 
+// Omission is allowed; an explicitly supplied output schema must still be an object.
+fn deserialize_optional_schema<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ToolSchema>, D::Error> {
+    deserialize_object(deserializer).map(Some)
+}
+
 /// Inventory metadata, not an authorized or resolved tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -271,8 +315,12 @@ pub struct SkillToolDeclaration {
     pub entrypoint: String,
     #[serde(deserialize_with = "deserialize_object")]
     pub input_schema: ToolSchema,
-    #[serde(deserialize_with = "deserialize_object")]
-    pub output_schema: ToolSchema,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_schema",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub output_schema: Option<ToolSchema>,
     #[serde(deserialize_with = "deserialize_object")]
     pub limits: SkillToolLimits,
 }
@@ -442,10 +490,11 @@ fn validate_tool(tool: &SkillToolDeclaration, field: &str) -> Result<(), Manifes
             ));
         }
     }
-    for (name, schema) in [
-        ("input_schema", &tool.input_schema),
-        ("output_schema", &tool.output_schema),
-    ] {
+    for (name, schema) in std::iter::once(("input_schema", &tool.input_schema)).chain(
+        tool.output_schema
+            .as_ref()
+            .map(|schema| ("output_schema", schema)),
+    ) {
         let field = format!("{field}.{name}");
         if !matches!(schema, ToolSchema::Object { .. }) {
             return Err(invalid(field, "schema root must be an object"));

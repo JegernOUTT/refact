@@ -5768,6 +5768,7 @@ dependencies = [
  "refact-scope-utils",
  "refact-scratchpads",
  "refact-self-update",
+ "refact-skills",
  "refact-stats",
  "refact-tasks",
  "refact-tool-api",
