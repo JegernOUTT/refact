@@ -825,6 +825,7 @@ async fn fixture() -> (NestedDispatcher, tempfile::TempDir) {
         sink: Arc::new(Sink),
         llm: None,
         engine: None,
+        skill_tools: Default::default(),
         project_root: dir.path().into(),
         workspace_folders: vec![dir.path().into()],
         deny_read: Default::default(),

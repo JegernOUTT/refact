@@ -157,6 +157,10 @@ fn is_integration_mcp_tool(t: &Box<dyn Tool + Send>) -> bool {
 }
 
 pub fn apply_mcp_lazy_filter(mut tools: Vec<Box<dyn Tool + Send>>) -> ToolsForMode {
+    // Host-only names and qualified skill IDs are not native tools (including aliases).
+    tools.retain(|tool| {
+        !crate::python_tool::skill_tools::is_skill_only_name(&tool.tool_description().name)
+    });
     let mcp_tool_index: Vec<(String, String)> = tools
         .iter()
         .filter(|tool| is_integration_mcp_tool(tool))

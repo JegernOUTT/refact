@@ -24,7 +24,9 @@ pub mod diagnostics;
 mod generation;
 mod instant_enrichment;
 mod instant_progress;
-pub(crate) use generation::{effective_generation_model, tool_catalog_intent_for_thread};
+pub(crate) use generation::{
+    compute_code_mode_status, effective_generation_model, tool_catalog_intent_for_thread,
+};
 pub mod live_diagnostics;
 pub(crate) use generation::{
     length_stop_continue_instruction, normalize_stop_reason, LengthStopKind, NormalizedStopReason,

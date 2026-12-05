@@ -1045,6 +1045,12 @@ impl AppToolRegistry {
         tool_name: &str,
     ) -> Option<&'a refact_tool_api::ToolDesc> {
         let resolved = crate::llm::adapters::claude_code_compat::cc_resolve_tool_name(tool_name);
+        if [tool_name, resolved.as_str()]
+            .into_iter()
+            .any(crate::python_tool::skill_tools::is_skill_only_name)
+        {
+            return None;
+        }
         catalog
             .index
             .tools

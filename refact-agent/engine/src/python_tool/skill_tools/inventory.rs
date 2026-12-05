@@ -116,7 +116,7 @@ impl AuthorizedSkillTools {
     }
 }
 
-fn valid_skill_id(id: &str) -> bool {
+pub(super) fn valid_skill_id(id: &str) -> bool {
     // Permit exactly one optional plugin prefix; keep the qualifier disjoint from the
     // manifest's namespace and from the separator used in dispatch IDs.
     let part = |s: &str| s.len() <= 64 && refact_skills::validate_skill_id(s).is_ok();

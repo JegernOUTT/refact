@@ -1,9 +1,23 @@
-# Skill tools (SK-3 handoff)
+# Code Mode skill tools
 
-The skill-root `tools.json` uses `refact_skills::tool_manifest` V1 without a second schema. `output_schema` may be omitted; if present it is a closed object schema. An entrypoint is a UTF-8 `.py` regular file (64 KiB max), interpreted by the existing Monty runtime. The file receives `ARGS` as a typed JSON object and its last expression supplies a JSON result. Example: `{"count": len(ARGS["titles"])}`. There is no shell, stdout, host filesystem, network, ambient environment, native helper, or persistent interpreter state.
+An active pack may declare tools in `tools.json` (the `refact_skills::tool_manifest` V1 format). An entrypoint is a bounded UTF-8 `.py` regular file. It receives `ARGS` as a typed JSON object, and its last expression supplies the JSON result. It has no shell, stdout, host filesystem, network, ambient environment, native helpers, or persistent interpreter state.
 
-- **SK-2 → SK-4:** Use the actual active resolver winner (including the `plugin:name` qualifier), canonical skill root, and hash of the exact bounded `SKILL.md` bytes used for activation. Set `chat_id` and scoped effective checkout on `ActiveSkillRevision`. Do not substitute a shadowed candidate or infer trust from root or source type.
-- **Trust → SK-4:** Supply a matching `SkillToolGrant` from a separately authorized engine record, pinning exact raw manifest and every entrypoint digest. Hashes check the record; they do not create it. Revoke `valid_until` when activation, trust or scope changes. Do not put grant creation or arbitrary paths in a model-visible call. Before advertising inventory, filter by the live chat's eligibility and filename privacy policy. Keep bound snapshots owned by that chat/run, not a global lookup reachable by model-controlled IDs.
-- **SK-4 bridge:** `AuthorizedSkillTools::bind(active, grant, valid_until)` and `.inventory()` yield metadata only. Expose exact `<canonical skill ID>/<manifest ID>` (e.g. `vendor:library/fiction/echo@v1`). Use `skill_tools::invoke(&NestedDispatcher, &AuthorizedSkillTools, call_id, id, args)` only inside Code Mode, with a host-allocated call ID and normal call/result records. The adapter charges the nested-call budget itself, honors run cancellation and scope, checks live mode rules and hooks, and requires an explicit person-only allow-once. Rewritten arguments are denied. Restricted/child chats are not eligible. Do not register a native Tool or forward to `shell`.
+An eligible Code Mode run discovers the helpers via `tools()` and `help(name)`. Use `await skill_tool_search(query="title")` (or `query=""`) to get up to 16 entries in `result["data"]["tools"]`, with input and optional output schemas. Pass the exact ID, such as `vendor:library/fiction/echo@v1`, to `await skill_tool_call(tool_name=..., args={...})`. A hit is not a grant. Every invocation requires a person to approve it once. As with other Python host calls, denied calls raise `PermissionError` and invalid arguments raise `TypeError`; results and failures appear in the run's call records. There is no native registration or alias for either helper or any skill tool.
 
-Binding and invocation re-check bounded, descriptor-relative file opens and refuse symlinks at any component. The worker executes the bound bytes, not a reopened path. The engine currently fails closed on non-Unix platforms; a handle-relative equivalent is required before enabling this feature there. SK-3 does not wire activation, catalog, dispatch, trust storage or UI.
+## Operator trust
+
+The engine does not infer authorization from installation, activation, or a skill's own claims. The local operator can configure `REFACT_SKILL_TOOL_GRANTS_JSON` in the **engine process environment** before starting it. The value is a JSON array (64 records and 64 KiB at most). Each record has these fields:
+
+| Field | Value |
+| --- | --- |
+| `chat_id` | The exact destination chat ID |
+| `checkout` | The canonical enforced checkout path, or `null` for an unscoped chat |
+| `skill_id` | The exact active skill ID, including any `plugin:` qualifier |
+| `canonical_root` | The canonical skill directory containing `SKILL.md` |
+| `skill_sha256` | The SHA-256 hex digest of the exact `SKILL.md` bytes |
+| `manifest_sha256` | The SHA-256 hex digest of the exact `tools.json` bytes |
+| `entrypoints` | Map of all manifest entrypoint paths to the SHA-256 hex digests of their exact bytes |
+
+Pin content only after review. Restart the engine with a changed environment to replace or revoke operator grants. Internal temporary grants use independent cancellation tokens: the trusted snapshot owner must cancel its token on expiry or revocation. Neither grant source is accessible through tool calls.
+
+The bridge revalidates the actual activation and resolver winner, run/session and worktree scope, Code Mode availability, live skill/mode restrictions and filename privacy policy. The runner checks the pinned files before and after approval using bounded descriptor-relative opens that refuse symlinks, then executes the pinned bytes. An expired or invalid pack does not disable unrelated active packs. Binding fails closed on non-Unix platforms.

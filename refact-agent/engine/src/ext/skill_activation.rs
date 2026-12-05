@@ -29,6 +29,7 @@ const MAX_INSTRUCTION_BYTES: usize = 96 * 1024;
 pub(crate) struct Activation {
     pub pin: ActiveSkill,
     pub companion_dir: Option<PathBuf>,
+    pub(crate) raw_sha256: [u8; 32],
     pub instructions: String,
     pub settings: SkillSettings,
 }
@@ -292,6 +293,7 @@ async fn activate_pack(
             arguments: arguments.into(),
         },
         companion_dir: (!embedded).then(|| skill.skill_dir.clone()),
+        raw_sha256: Sha256::digest(pack.raw_content.as_bytes()).into(),
         instructions: if embedded {
             // Embedded packs have no host directory or template arguments.
             if body.len() > MAX_INSTRUCTION_BYTES {

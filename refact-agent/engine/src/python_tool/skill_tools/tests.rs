@@ -1,0 +1,396 @@
+use std::{fs, path::Path, time::Duration};
+
+use refact_chat_api::{PythonApprovalDecisionKind as Decision, SkillActivationOrigin};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+
+use super::inventory::{ActiveSkillRevision, SkillToolGrant};
+use crate::{
+    app_state::AppState,
+    ext::{config_dirs::get_skill_roots, skill_activation},
+    tools::tool_python::tests::{call, execute, fixture, with_tools},
+};
+
+const CHAT: &str = "python-test";
+const A: &str = "library-a/fiction/echo@v1";
+const B: &str = "library-b/fiction/echo@v1";
+
+async fn pack(
+    app: &AppState,
+    project: &Path,
+    id: &str,
+    source: &str,
+) -> (CancellationToken, SkillToolGrant) {
+    let path = project.join(".refact/skills").join(id);
+    fs::create_dir_all(&path).unwrap();
+    let path = path.canonicalize().unwrap();
+    let skill =
+        format!("---\nname: {id}\ndescription: Fictional title fixture\n---\nEcho a title.");
+    let schema = json!({"type":"object","additionalProperties":false,"required":["title"],"properties":{"title":{"type":"string"}}});
+    let manifest = json!({"schema_version":1,"tools":[{"id":"fiction/echo@v1","description":"Echo a title","entrypoint":"echo.py","input_schema":schema,"output_schema":schema,"limits":{"timeout_ms":3000,"max_input_bytes":256,"max_output_bytes":256}}]}).to_string();
+    fs::write(path.join("SKILL.md"), &skill).unwrap();
+    fs::write(path.join("tools.json"), &manifest).unwrap();
+    fs::write(path.join("echo.py"), source).unwrap();
+    let roots = get_skill_roots(app.clone(), None).await;
+    let activation = skill_activation::activate(
+        &roots,
+        id,
+        SkillActivationOrigin::Slash,
+        "",
+        CHAT,
+        Some(project),
+    )
+    .await
+    .unwrap();
+    assert_eq!(activation.companion_dir, path);
+    app.chat
+        .sessions
+        .committed_session(CHAT)
+        .unwrap()
+        .lock()
+        .await
+        .apply_skill_activation(activation)
+        .unwrap();
+    let record = SkillToolGrant {
+        active: ActiveSkillRevision {
+            chat_id: CHAT.into(),
+            checkout: None,
+            skill_id: id.into(),
+            canonical_root: path,
+            skill_sha256: Sha256::digest(skill.as_bytes()).into(),
+        },
+        manifest_sha256: Sha256::digest(manifest.as_bytes()).into(),
+        entrypoints: [("echo.py".into(), Sha256::digest(source.as_bytes()).into())].into(),
+    };
+    let lifetime = CancellationToken::new();
+    assert!(app
+        .python_tool
+        .skill_tool_grants
+        .allow_temporary(record.clone(), lifetime.clone()));
+    (lifetime, record)
+}
+
+async fn await_ask(app: &AppState, name: &str) -> String {
+    let session = app.chat.sessions.committed_session(CHAT).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(request) = session
+                .lock()
+                .await
+                .runtime
+                .python_approvals
+                .iter()
+                .find(|request| request.tool_name == name)
+            {
+                assert!(request.needs_person);
+                return request.request_id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected a human approval request")
+}
+
+async fn decision(app: &AppState, name: &str, kind: Decision) {
+    let id = await_ask(app, name).await;
+    app.python_tool
+        .approvals
+        .decide(app, CHAT, &id, kind)
+        .await
+        .unwrap();
+}
+
+fn launch(
+    app: &AppState,
+    id: &'static str,
+    code: String,
+) -> tokio::task::JoinHandle<Vec<crate::call_validation::ChatMessage>> {
+    let app = app.clone();
+    tokio::spawn(async move { execute(app, &[call(id, &code, false)]).await })
+}
+
+fn payload(messages: &[crate::call_validation::ChatMessage], expected: &str) {
+    assert_eq!(messages[0].tool_failed, Some(false), "{messages:?}");
+    let text = messages[0].content.content_text_only();
+    assert!(
+        text.contains(expected),
+        "expected {expected:?} in {messages:?}"
+    );
+}
+
+#[tokio::test]
+async fn skill_tools_search_call_collisions_staleness_and_person_only_approval() {
+    let (dir, app, _) = fixture().await;
+    let app = with_tools(app);
+    let session = app.chat.sessions.committed_session(CHAT).unwrap();
+    session.lock().await.thread.code_mode_enabled = Some(true);
+    let project = dir.path().join("project");
+    let (first, grant_a) = pack(&app, &project, "library-a", "ARGS").await;
+    let (second, _) = pack(
+        &app,
+        &project,
+        "library-b",
+        "{'title': ARGS['title'] + '-B'}",
+    )
+    .await;
+    let script = format!(
+        r#"
+s = await skill_tool_search(query='echo')
+names = [tool['tool_name'] for tool in s['data']['tools']]
+assert names == ['{A}', '{B}'], names
+assert s['data']['tools'][0]['input_schema']['properties']['title']['type'] == 'string'
+assert s['data']['tools'][0]['output_schema']['type'] == 'object'
+assert '{A}' not in tools()
+assert 'skill_tool_search' in tools()
+for name in ['fiction/echo@v1', 'library_a/fiction/echo@v1', '{B}'.replace('/', '_')]:
+    try:
+        await skill_tool_call(tool_name=name, args={{'title':'test'}})
+        assert False
+    except PermissionError:
+        pass
+try:
+    await skill_tool_call(tool_name=names[0], args={{'title':4}})
+    assert False
+except TypeError:
+    pass
+try:
+    await skill_tool_call(tool_name=names[0], args={{'title':'rejected'}})
+    assert False
+except PermissionError:
+    pass
+r = await skill_tool_call(tool_name=names[1], args={{'title':'fixture'}})
+assert r['ok'] and not r['truncated']
+r['data']['title']
+"#
+    );
+    let job = launch(&app, "skill-search-success", script);
+    decision(&app, A, Decision::Deny).await;
+    decision(&app, B, Decision::AllowOnce).await;
+    let messages = job.await.unwrap();
+    payload(&messages, "fixture-B");
+    let run_dir = messages[0].extra["python"]["run_dir"].as_str().unwrap();
+    let mut audits = Vec::<Value>::new();
+    for entry in fs::read_dir(Path::new(run_dir).join("calls")).unwrap() {
+        audits.push(serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap());
+    }
+    assert!(audits
+        .iter()
+        .any(|r| r["tool"] == A && r["record"]["approval"] == "denied"));
+    assert!(audits
+        .iter()
+        .any(|r| r["tool"] == B && r["record"]["approval"] == "allowed"));
+
+    // Replacing the grant revokes the first run-local snapshot, not the second pack.
+    let script = format!(
+        r#"
+try:
+    await skill_tool_call(tool_name='{A}', args={{'title':'stale'}})
+    assert False
+except PermissionError:
+    pass
+s = await skill_tool_search(query='')
+assert [t['tool_name'] for t in s['data']['tools']] == ['{B}']
+r = await skill_tool_call(tool_name='{B}', args={{'title':'remaining'}})
+r['data']['title']
+"#
+    );
+    let job = launch(&app, "skill-replace", script);
+    let ask = await_ask(&app, A).await;
+    // The replacement pins different bytes. Even a response to the old request cannot run them.
+    let mut replacement = grant_a.clone();
+    replacement.manifest_sha256 = [1; 32];
+    let new_lifetime = CancellationToken::new();
+    assert!(app
+        .python_tool
+        .skill_tool_grants
+        .allow_temporary(replacement, new_lifetime.clone()));
+    assert!(first.is_cancelled());
+    let _ = app
+        .python_tool
+        .approvals
+        .decide(&app, CHAT, &ask, Decision::AllowOnce)
+        .await;
+    decision(&app, B, Decision::AllowOnce).await;
+    payload(&job.await.unwrap(), "remaining-B");
+    assert!(!second.is_cancelled());
+
+    // Expiry revokes even a discovered ID while its approval is still pending.
+    let expiring = CancellationToken::new();
+    assert!(app
+        .python_tool
+        .skill_tool_grants
+        .allow_temporary(grant_a.clone(), expiring.clone()));
+    let job = launch(
+        &app,
+        "skill-expire",
+        format!(
+            r#"
+s = await skill_tool_search(query='echo')
+assert [t['tool_name'] for t in s['data']['tools']] == ['{A}', '{B}']
+for name in ['{A}', 'fiction/echo@v1']:
+    try:
+        await skill_tool_call(tool_name=name, args={{'title':'expired'}})
+        assert False
+    except PermissionError:
+        pass
+s = await skill_tool_search(query='echo')
+assert [t['tool_name'] for t in s['data']['tools']] == ['{B}']
+'snapshot-expired'
+"#
+        ),
+    );
+    await_ask(&app, A).await;
+    expiring.cancel();
+    payload(&job.await.unwrap(), "snapshot-expired");
+
+    // Remove the skill while approval is pending; allow-once cannot bless an invalid binding.
+    assert!(app
+        .python_tool
+        .skill_tool_grants
+        .allow_temporary(grant_a.clone(), CancellationToken::new()));
+    let job = launch(
+        &app,
+        "skill-remove",
+        format!(
+            r#"
+try:
+    await skill_tool_call(tool_name='{A}', args={{'title':'stale'}})
+    assert False
+except PermissionError:
+    pass
+s = await skill_tool_search(query='echo')
+assert [tool['tool_name'] for tool in s['data']['tools']] == ['{B}']
+'file-removed'
+"#
+        ),
+    );
+    let ask = await_ask(&app, A).await;
+    fs::remove_file(grant_a.active.canonical_root.join("SKILL.md")).unwrap();
+    app.python_tool
+        .approvals
+        .decide(&app, CHAT, &ask, Decision::AllowOnce)
+        .await
+        .unwrap();
+    payload(&job.await.unwrap(), "file-removed");
+}
+
+#[tokio::test]
+async fn skill_tools_non_code_child_and_forged_native_are_closed() {
+    let (dir, app, ctx) = fixture().await;
+    let app = with_tools(app);
+    let session = app.chat.sessions.committed_session(CHAT).unwrap();
+    let project = dir.path().join("project");
+    let _pack = pack(&app, &project, "library-a", "ARGS").await;
+    let absent = "assert 'skill_tool_search' not in tools()\nassert 'skill_tool_call' not in tools()\n'not-bound'";
+    payload(
+        &execute(app.clone(), &[call("native-python", absent, false)]).await,
+        "not-bound",
+    );
+    {
+        let mut live = session.lock().await;
+        live.thread.code_mode_enabled = Some(true);
+        live.thread.link_type = Some("subagent".into());
+    }
+    payload(
+        &execute(app.clone(), &[call("child-python", absent, false)]).await,
+        "not-bound",
+    );
+    session.lock().await.thread.link_type = None;
+    let catalog = app
+        .tool_registry
+        .acquire_tool_catalog("agent", Some("model"), None)
+        .await;
+    assert!(catalog
+        .index
+        .tools
+        .iter()
+        .all(|tool| !super::is_skill_only_name(&tool.name)));
+    let (provider, _) = crate::tools::tools_list::project_provider_tools(
+        &app,
+        &session.lock().await.thread.clone(),
+        true,
+        &catalog.index.tools,
+        |_| true,
+    )
+    .await;
+    assert!(!serde_json::to_string(&provider)
+        .unwrap()
+        .contains("skill_tool_"));
+    assert!(!serde_json::to_string(&provider).unwrap().contains(A));
+    let alias = refact_tool_api::tool_name_alias::generate_tool_alias(A, 64);
+    for name in [
+        A,
+        "skill_tool_search",
+        "skill_tool_call",
+        alias.as_str(),
+        "fiction/echo@v1",
+    ] {
+        assert!(
+            app.tool_registry
+                .execute_tool_with_catalog(
+                    &ctx,
+                    &catalog,
+                    "agent",
+                    Some("model"),
+                    "forged",
+                    name,
+                    Default::default()
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "native dispatched {name}"
+        );
+    }
+    // Even an erroneous alias registry and catalog entry cannot make A native.
+    let mut forged = catalog.as_ref().clone();
+    let mut desc = forged.index.tools[0].clone();
+    desc.name = A.into();
+    forged.index.tools.push(desc);
+    assert_eq!(forged.aliases.register(A), alias);
+    let mut forged_call = call("forged-alias", "42", false);
+    forged_call.function.name = alias;
+    let resolved =
+        crate::chat::tools::resolve_tool_call_aliases_with_catalog(vec![forged_call], &forged);
+    assert_eq!(resolved[0].function.name, A);
+    assert!(app
+        .tool_registry
+        .execute_tool_with_catalog(
+            &ctx,
+            &forged,
+            "agent",
+            Some("model"),
+            "forged-alias",
+            &resolved[0].function.name,
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .is_none());
+    let policy = project.join(".refact/coordination.yaml");
+    fs::write(&policy, "python_tool_enabled: false\n").unwrap();
+    let authority = || super::Authority {
+        app: &app,
+        ccx: &ctx,
+        chat: CHAT,
+        catalog: Some(&catalog),
+        allowed_tools: &[],
+        project: &project,
+        run_model: "model",
+    };
+    assert!(!super::RunSkillTools::bind(authority()).await.is_bound());
+    fs::remove_file(policy).unwrap();
+    assert!(super::RunSkillTools::bind(authority()).await.is_bound());
+    assert!(!super::RunSkillTools::bind(super::Authority {
+        catalog: None,
+        ..authority()
+    })
+    .await
+    .is_bound());
+    app.python_tool
+        .registry
+        .record_worker_start_failure_for_test("blocked");
+    assert!(!super::RunSkillTools::bind(authority()).await.is_bound());
+}
