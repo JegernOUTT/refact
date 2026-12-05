@@ -2,6 +2,8 @@
 
 Format references (consulted 2026-12-05): [Agent Skills specification](https://agentskills.io/specification) and [Claude Code skills reference](https://code.claude.com/docs/en/skills). The checked-in fixtures pin the supported behavior; discovery never fetches either reference.
 
+The engine also supports [MCP-provided skills](../../../../docs/skills/mcp-skills.md) as a separate, remote-only source; they are not local packs.
+
 ## Resolution
 
 - A root directly contains `<pack>/SKILL.md`; no recursive root search or arbitrary `.md` discovery. The filename is case-sensitive, including on case-insensitive filesystems. Hidden pack directories are ignored.

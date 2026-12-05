@@ -591,11 +591,35 @@ fn check(
     }
 }
 
+pub(crate) fn mcp_skill_servers(messages: &[ChatMessage]) -> std::collections::BTreeSet<String> {
+    messages.iter().filter_map(|message| {
+        message.extra.get(crate::integrations::mcp::mcp_skills::PROVENANCE_KEY)?.as_array()
+    }).flatten().filter_map(|entry| entry.as_str().map(str::to_owned)).collect()
+}
+
+pub(crate) fn check_mcp_skill_servers(
+    gcx: &SharedGlobalContext,
+    servers: &std::collections::BTreeSet<String>,
+    model: &str,
+) -> Result<(), PathCheckError> {
+    if servers.is_empty() { return Ok(()); }
+    let snapshot = committed(gcx).map_err(PathCheckError::Unavailable)?;
+    let policy = snapshot.access_policy().map_err(PathCheckError::Unavailable)?;
+    let provider = crate::tools::tools_list::provider_of_model(model);
+    if !policy.tool_access.providers.is_empty() && (provider.is_empty()
+        || servers.iter().any(|server| !policy.tool_access.mcp_allowed(provider, server)))
+    {
+        return Err(PathCheckError::Denied("This conversation contains MCP skill content that privacy settings do not permit sending to this provider. Use a permitted model or start a new chat.".into()));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_messages(
     gcx: &SharedGlobalContext,
     messages: &[ChatMessage],
     model: &str,
 ) -> Result<(), PathCheckError> {
+    check_mcp_skill_servers(gcx, &mcp_skill_servers(messages), model)?;
     check_paths(
         gcx,
         &super::records::provider_destination(model),

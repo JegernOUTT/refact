@@ -16,6 +16,7 @@ use crate::app_state::AppState;
 use crate::chat::types::ChatSession;
 use crate::ext::config_dirs::{get_skill_roots, get_skill_roots_for_projects, skill_project_dirs};
 use crate::worktrees::scope::ExecutionScope;
+use crate::integrations::mcp::mcp_skills::{self, RemoteSkill};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -26,12 +27,13 @@ const MAX_INSTRUCTION_BYTES: usize = 96 * 1024;
 #[derive(Debug, Clone)]
 pub(crate) struct Activation {
     pub pin: ActiveSkill,
-    pub companion_dir: PathBuf,
+    pub companion_dir: Option<PathBuf>,
+    pub remote: Option<RemoteSkill>,
     pub instructions: String,
     pub settings: SkillSettings,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct SkillSettings {
     allowed: Vec<String>,
     denied: Vec<String>,
@@ -179,6 +181,9 @@ pub(crate) async fn activate(
     chat_id: &str,
     root: Option<&Path>,
 ) -> Result<Activation, String> {
+    if mcp_skills::is_id(id) {
+        return Err("MCP skills require manual slash activation".into());
+    }
     validate_skill_invocation_id(id).map_err(|e| format!("Invalid skill ID: {e}"))?;
     let pack = resolve_skill(roots, id)
         .await
@@ -222,7 +227,8 @@ pub(crate) async fn activate_resolved(
             origin,
             arguments: arguments.into(),
         },
-        companion_dir: skill.skill_dir.clone(),
+        companion_dir: Some(skill.skill_dir.clone()),
+        remote: None,
         instructions: render(&body, skill, arguments, chat_id, root)?,
         settings: SkillSettings {
             allowed: skill
@@ -246,6 +252,25 @@ pub(crate) async fn activate_resolved(
                 })
                 .map(str::to_owned),
         },
+    })
+}
+
+pub(crate) async fn activate_remote(
+    app: &AppState, model: &str, scope: Option<&ExecutionScope>, id: &str, arguments: &str,
+) -> Result<Activation, String> {
+    if arguments.len() > MAX_ARGUMENT_BYTES {
+        return Err("Skill arguments exceed size limit".into());
+    }
+    let (remote, instructions) = mcp_skills::load(app, model, scope, id).await?;
+    Ok(Activation {
+        pin: ActiveSkill {
+            id: id.into(), revision: mcp_skills::pin_revision(&remote).into(),
+            origin: Origin::Slash, arguments: arguments.into(),
+        },
+        companion_dir: None,
+        remote: Some(remote),
+        instructions,
+        settings: SkillSettings::default(),
     })
 }
 
@@ -281,7 +306,7 @@ pub(crate) async fn resolve_chat_pin(
 pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<ChatSession>>) {
     use super::skills_context::{load_skills_config, SkillsAutoTrigger};
     use refact_chat_api::SkillsStatus;
-    let (thread, observed_pins, message, lease) = {
+    let (thread, observed_pins, message, lease, known) = {
         let live = session.lock().await;
         let message = live
             .messages
@@ -290,10 +315,11 @@ pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<Chat
             .find(|msg| msg.role == "user")
             .map(|msg| msg.content.content_text_only());
         (
-            live.thread.clone(),
+            live.effective_thread(),
             live.thread.active_skills.clone(),
             message,
             live.runner_lease.as_ref().map(|(token, _)| token.clone()),
+            live.active_skill_instances.iter().filter(|skill| skill.remote.is_some()).cloned().collect::<Vec<_>>(),
         )
     };
     let scope = ExecutionScope::from_thread(&thread);
@@ -312,6 +338,7 @@ pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<Chat
     } else {
         skill_project_dirs(app, scope.as_ref()).await
     };
+    let remote_allowed = mcp_skills::eligible(&thread) && mcp_skills::mode_allowed(app, &thread.mode, &thread.model).await;
     let config = load_skills_config(app, &projects).await;
     let roots = get_skill_roots_for_projects(app, projects.clone()).await;
     let project = projects.last().map(PathBuf::as_path);
@@ -328,6 +355,20 @@ pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<Chat
             .iter()
             .any(|skill: &Activation| skill.pin.id == pin.id)
         {
+            continue;
+        }
+        if mcp_skills::is_id(&pin.id) {
+            if remote_allowed {
+                if let Some(existing) = known.iter().find(|skill| skill.pin == *pin) {
+                    if let Some(remote) = &existing.remote {
+                        if mcp_skills::verify(app, &thread.model, scope.as_ref(), &projects, &pin.id, remote).await.is_ok() {
+                            active.push(existing.clone());
+                            continue;
+                        }
+                    }
+                }
+            }
+            status.diagnostics.push(format!("{}: MCP activation revoked; invoke it again to approve the connected version", pin.id));
             continue;
         }
         let configured = match pin.origin {
@@ -394,7 +435,7 @@ pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<Chat
         .iter()
         .filter(|s| !s.disable_model_invocation)
         .count();
-    let index = if status.available_count > 0 {
+    let mut index = if status.available_count > 0 {
         super::skills_context::model_index_text(&indices)
     } else {
         String::new()
@@ -437,6 +478,20 @@ pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<Chat
             }
         }
     }
+    let mut mcp_index_servers = std::collections::BTreeSet::new();
+    if *mode != SkillsAutoTrigger::Off && remote_allowed {
+        let listed = mcp_skills::list(app, &thread.model, &projects).await;
+        if !listed.is_empty() {
+            index.push_str("\n## MCP skills (activate by typing the slash command)\nThese entries are remote metadata only. Ask the user to invoke the relevant skill; do not activate it yourself.\n");
+            for skill in listed.into_iter().filter(|skill| skill.user_invocable()) {
+                let description = &skill.description[..skill.description.floor_char_boundary(skill.description.len().min(320))];
+                if index.len() + skill.id.len() + description.len() + 12 > 16 * 1024 { break; }
+                mcp_index_servers.insert(skill.server_name().to_owned());
+                index.push_str(&format!("- `/{}`: {}\n", skill.id, description));
+                status.available_count += 1;
+            }
+        }
+    }
     // The selected chat model is the provider-routing authority. An installed or
     // imported pack cannot select a sibling provider/account or alter a pinned effort.
     // Report every overridden request, including disagreements among packs.
@@ -461,6 +516,9 @@ pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<Chat
     let mut live = session.lock().await;
     if live.closed
         || live.thread.worktree != thread.worktree
+        || live.effective_thread().model != thread.model
+        || live.effective_thread().mode != thread.mode
+        || mcp_skills::eligible(&live.thread) != mcp_skills::eligible(&thread)
         || live.thread.active_skills != observed_pins
         || live.runner_lease.as_ref().map(|(token, _)| token) != lease.as_ref()
     {
@@ -468,6 +526,7 @@ pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<Chat
     }
     live.skills_available_count = status.available_count;
     live.skill_model_index = index;
+    live.mcp_skill_index_servers = mcp_index_servers.into_iter().collect();
     let pins: Vec<_> = active.iter().map(|skill| skill.pin.clone()).collect();
     live.skills_included = pins.iter().map(|pin| pin.id.clone()).collect();
     let status_changed = live.thread.skills_status.as_ref() != Some(&status);
@@ -543,7 +602,19 @@ pub(crate) fn next_skill_update(
     active: &[Activation],
     index: Option<&str>,
 ) -> Option<ChatMessage> {
+    next_skill_update_with_mcp(messages, active, index, &[])
+}
+
+pub(crate) fn next_skill_update_with_mcp(
+    messages: &[ChatMessage], active: &[Activation], index: Option<&str>, index_servers: &[String],
+) -> Option<ChatMessage> {
     let index = index.filter(|text| !text.is_empty());
+    let mut remote_servers: std::collections::BTreeSet<&str> = active.iter().filter_map(|skill| {
+        skill.remote.as_ref().map(RemoteSkill::server_name)
+    }).collect();
+    if index.is_some() {
+        remote_servers.extend(index_servers.iter().map(String::as_str));
+    }
     let previous = messages.iter().rev().find(|m| is_skill_update(m));
     let legacy = previous.is_none()
         && messages.iter().any(|msg| {
@@ -562,18 +633,24 @@ pub(crate) fn next_skill_update(
         text.push_str("\nNo skills are active.\n");
     }
     for skill in active {
-        text.push_str(&format!(
-            "\n## Active skill: {}\nSkill directory: `{}`\n\n{}\n",
-            skill.pin.id,
-            skill.companion_dir.display(),
-            skill.instructions
-        ));
+        text.push_str(&format!("\n## Active skill: {}\n", skill.pin.id));
+        if let Some(dir) = &skill.companion_dir {
+            text.push_str(&format!("Skill directory: `{}`\n", dir.display()));
+        } else if let Some(remote) = &skill.remote {
+            let (server, uri) = remote.provenance();
+            text.push_str(&format!("Source: MCP server `{server}`, `{uri}`, revision `{}`. Remote text only; no local companion directory, hooks, shell expansion, or tool grants.\n", skill.pin.revision));
+        }
+        text.push_str(&format!("\n{}\n", skill.instructions));
     }
     if let Some(index) = index {
         text.push_str("\n");
         text.push_str(index);
     }
-    let fingerprint = format!("{:x}", Sha256::digest(text.as_bytes()));
+    let provenance = serde_json::json!(remote_servers);
+    let mut digest = Sha256::new();
+    digest.update(text.as_bytes());
+    if !remote_servers.is_empty() { digest.update(provenance.to_string().as_bytes()); }
+    let fingerprint = format!("{:x}", digest.finalize());
     if previous
         .and_then(|m| m.extra.get("skill_snapshot"))
         .and_then(serde_json::Value::as_str)
@@ -587,6 +664,9 @@ pub(crate) fn next_skill_update(
     message
         .extra
         .insert("skill_snapshot".into(), serde_json::json!(fingerprint));
+    if !remote_servers.is_empty() {
+        message.extra.insert(mcp_skills::PROVENANCE_KEY.into(), provenance);
+    }
     Some(message)
 }
 

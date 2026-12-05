@@ -9,6 +9,8 @@ use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::ext::config_dirs::get_skill_roots;
 use crate::ext::skills::validate_skill_invocation_id;
+use crate::integrations::mcp::mcp_skills;
+use crate::worktrees::scope::ExecutionScope;
 use refact_chat_api::SkillActivationOrigin;
 use crate::tools::tools_description::{
     Tool, ToolDesc, ToolSource, ToolSourceType, json_schema_from_params,
@@ -30,9 +32,9 @@ impl Tool for ToolActivateSkill {
             },
             experimental: false,
             allow_parallel: false,
-            description: "Load a skill's full instructions into the current context. Use when you determine a skill from the available index is relevant to the user's request. Once activated, the skill's instructions guide your approach.".to_string(),
+            description: "Load a skill's full instructions into the current context. Use when a listed local skill is relevant. For a user-activated MCP skill, supply `resource` to read one of its listed supporting text files; ask the user to type the slash command to activate it first.".to_string(),
             input_schema: json_schema_from_params(
-                &[("name", "string", "Canonical ID of the skill to activate"), ("arguments", "string", "Optional raw arguments for the skill template")],
+                &[("name", "string", "Canonical ID of the skill to activate"), ("arguments", "string", "Optional raw arguments for the local skill template"), ("resource", "string", "Listed URI or relative path of a supporting file of an active MCP skill")],
                 &["name"],
             ),
             output_schema: None,
@@ -51,6 +53,51 @@ impl Tool for ToolActivateSkill {
             Some(v) => return Err(format!("argument `name` is not a string: {:?}", v)),
             None => return Err("argument `name` is missing".to_string()),
         };
+        if mcp_skills::is_id(&name) {
+            let uri = args.get("resource").and_then(Value::as_str)
+                .ok_or("Ask the user to invoke the MCP skill by its slash command first; only resource reads are available here")?;
+            let (app, chat_id, scope, model, child) = {
+                let context = ccx.lock().await;
+                (context.app.clone(), context.chat_id.clone(), context.execution_scope.clone(),
+                    context.current_model.clone(), context.child_tool_ceiling.is_some() || context.background_agent_id.is_some())
+            };
+            let session = app.chat.sessions.committed_session(&chat_id).ok_or("No live chat")?;
+            let (remote, mode) = {
+                let live = session.lock().await;
+                let effective = live.effective_thread();
+                if child || live.closed || !mcp_skills::eligible(&live.thread)
+                    || ExecutionScope::from_thread(&live.thread) != scope || effective.model != model
+                    || !live.skill_allows_tool("activate_skill")
+                {
+                    return Err("MCP skill resource access is not available in this chat context".into());
+                }
+                let remote = live.active_skill_instances.iter().find(|skill| skill.pin.id == name)
+                    .and_then(|skill| skill.remote.clone()).ok_or("MCP skill is not active in this chat")?;
+                (remote, effective.mode)
+            };
+            if !mcp_skills::mode_allowed(&app, &mode, &model).await {
+                return Err("This chat mode does not allow MCP skills".into());
+            }
+            let text = mcp_skills::supporting_text(&app, &model, scope.as_ref(), &name, &remote, uri).await?;
+            let live = session.lock().await;
+            let effective = live.effective_thread();
+            if live.closed || !mcp_skills::eligible(&live.thread) || effective.model != model || effective.mode != mode
+                || ExecutionScope::from_thread(&live.thread) != scope || !live.skill_allows_tool("activate_skill")
+                || !live.active_skill_instances.iter().any(|skill| skill.pin.id == name
+                    && skill.remote.as_ref().is_some_and(|active| active.same_activation(&remote)))
+            {
+                return Err("MCP skill resource approval is no longer current".into());
+            }
+            return Ok((false, vec![ContextEnum::ChatMessage(ChatMessage {
+                role: "tool".into(), content: ChatContent::SimpleText(text),
+                tool_call_id: tool_call_id.clone(),
+                extra: serde_json::Map::from_iter([(mcp_skills::PROVENANCE_KEY.into(), serde_json::json!([remote.server_name()]))]),
+                ..Default::default()
+            })]));
+        }
+        if args.contains_key("resource") {
+            return Err("Resource reads are only available for active MCP skills".into());
+        }
         if let Err(e) = validate_skill_invocation_id(&name) {
             return Err(format!("Invalid skill name '{}': {}", name, e));
         }
