@@ -284,7 +284,8 @@ tokio::task_local! {
 
 async fn send_llm_http_request(
     client: &reqwest::Client,
-    http_parts: &HttpParts,
+    url: &str,
+    headers: reqwest::header::HeaderMap,
     body: hyper::body::Bytes,
     wire_format: WireFormat,
     abort_flag: Option<Arc<AtomicBool>>,
@@ -293,7 +294,7 @@ async fn send_llm_http_request(
     quota_source: Option<XaiQuotaSource<'_>>,
     header_deadline: Option<Duration>,
 ) -> Result<LlmHttpAttemptResponse, String> {
-    let mut request = build_llm_http_request(client, http_parts, body, wire_format)
+    let mut request = build_llm_http_request(client, url, headers, body, wire_format)
         .map_err(|error| format!("LLM request failed: {error}"))?;
     let rotated = tokio::select! {
         biased;
@@ -350,7 +351,8 @@ async fn send_llm_http_request(
 
 fn build_llm_http_request(
     client: &reqwest::Client,
-    http_parts: &HttpParts,
+    url: &str,
+    mut headers: reqwest::header::HeaderMap,
     body: hyper::body::Bytes,
     wire_format: WireFormat,
 ) -> Result<reqwest::Request, reqwest::Error> {
@@ -358,7 +360,6 @@ fn build_llm_http_request(
         WireFormat::OllamaNative => "application/x-ndjson",
         _ => "text/event-stream",
     };
-    let mut headers = http_parts.headers.clone();
     headers.entry(reqwest::header::CONTENT_TYPE).or_insert(
         reqwest::header::HeaderValue::from_static("application/json"),
     );
@@ -367,7 +368,7 @@ fn build_llm_http_request(
         authorization.set_sensitive(true);
     }
     client
-        .post(&http_parts.url)
+        .post(url)
         .headers(headers)
         .header(reqwest::header::ACCEPT, accept)
         .body(body)
@@ -452,25 +453,21 @@ async fn with_response_header_deadline<T>(
 async fn send_llm_http_stream_attempts(
     prepared: &PreparedLlmStreamRequest,
     params: &StreamRunParams,
-    http_parts: &HttpParts,
+    headers: reqwest::header::HeaderMap,
     progress: Option<&StreamProgress>,
     quota_source: Option<XaiQuotaSource<'_>>,
 ) -> Result<LlmHttpAttemptResponse, String> {
-    let deadline = if http_parts.url == prepared.http_parts.url {
-        prepared.header_deadline
-    } else {
-        llm_http_header_deadline(&params.model_rec, &http_parts.url)
-    };
     send_llm_http_request(
         &prepared.client,
-        http_parts,
+        &prepared.http_parts.url,
+        headers,
         prepared.http_body.clone(),
         prepared.wire_format,
         params.abort_flag.clone(),
         params.abort_token.clone(),
         progress,
         quota_source,
-        deadline,
+        prepared.header_deadline,
     )
     .await
 }
@@ -5159,7 +5156,7 @@ async fn send_http_stream_request_with_progress(
                 send_llm_http_stream_attempts(
                     prepared,
                     params,
-                    &prepared.http_parts,
+                    prepared.http_parts.headers.clone(),
                     progress,
                     quota_source,
                 )
@@ -5231,12 +5228,8 @@ async fn send_http_stream_request_with_progress(
             .as_deref()
             .filter(|_| rejected_command_credential.is_some())
         {
-            let mut retry_parts = HttpParts {
-                url: http_parts.url.clone(),
-                headers: http_parts.headers.clone(),
-                body: http_parts.body.clone(),
-            };
-            set_bearer_authorization_header(&mut retry_parts.headers, retry_value)
+            let mut headers = http_parts.headers.clone();
+            set_bearer_authorization_header(&mut headers, retry_value)
                 .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
             reserve_model_send(params.recovery_budget.as_ref())
                 .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
@@ -5248,7 +5241,7 @@ async fn send_http_stream_request_with_progress(
                         send_llm_http_stream_attempts(
                             prepared,
                             params,
-                            &retry_parts,
+                            headers,
                             progress,
                             quota_source,
                         ),
@@ -5287,13 +5280,13 @@ async fn send_http_stream_request_with_progress(
                         .await?;
                         return Ok((response, None));
                     }
-                    let mut retry_parts = copy_http_parts(http_parts);
-                    set_oauth_retry_headers(&mut retry_parts.headers, &receipt.model)?;
+                    let mut headers = http_parts.headers.clone();
+                    set_oauth_retry_headers(&mut headers, &receipt.model)?;
                     reserve_model_send(params.recovery_budget.as_ref())?;
                     send_llm_http_stream_attempts(
                         prepared,
                         params,
-                        &retry_parts,
+                        headers,
                         progress,
                         quota_source,
                     )
@@ -12345,20 +12338,18 @@ mod tests {
 
     #[test]
     fn http_request_sends_the_prepared_body_bytes() {
-        let parts = HttpParts {
-            url: "https://example.invalid/".into(),
-            headers: Default::default(),
-            body: json!({"wrong": true}),
-        };
         let body = hyper::body::Bytes::from_static(br#"{"prepared":true}"#);
         let request = build_llm_http_request(
             &reqwest::Client::new(),
-            &parts,
+            "https://example.invalid/",
+            Default::default(),
             body.clone(),
             WireFormat::OpenaiChatCompletions,
         )
         .unwrap();
-        assert_eq!(request.body().unwrap().as_bytes(), Some(body.as_ref()));
+        let sent = request.body().unwrap().as_bytes().unwrap();
+        assert_eq!(sent, body.as_ref());
+        assert_eq!(sent.as_ptr(), body.as_ptr(), "must reuse frozen bytes");
         assert_eq!(
             request.headers()[reqwest::header::CONTENT_TYPE],
             "application/json"
@@ -12370,11 +12361,7 @@ mod tests {
         // Keep an allocated but non-listening port reserved throughout both attempts.
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let parts = HttpParts {
-            url: format!("http://{}/", socket.local_addr().unwrap()),
-            headers: Default::default(),
-            body: json!({}),
-        };
+        let url = format!("http://{}/", socket.local_addr().unwrap());
         let executions = Arc::new(AtomicU64::new(0));
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let start = Instant::now();
@@ -12384,7 +12371,8 @@ mod tests {
                 executions.clone(),
                 send_llm_http_request(
                     &client,
-                    &parts,
+                    &url,
+                    Default::default(),
                     hyper::body::Bytes::from_static(b"{}"),
                     WireFormat::OpenaiChatCompletions,
                     None,

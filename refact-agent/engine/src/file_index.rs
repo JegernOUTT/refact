@@ -204,6 +204,75 @@ pub struct FileIndexStatus {
     pub next_walk_not_before_ms: u64,
 }
 
+#[derive(Default)]
+struct ScopedEntryCounts {
+    files: usize,
+    bytes: u64,
+    links: HashMap<(u64, u64), usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCOPED_COUNT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl ScopedEntryCounts {
+    fn scan(entries: &HashMap<PathBuf, Option<FileFacts>>, roots: &[PathBuf]) -> Self {
+        #[cfg(test)]
+        SCOPED_COUNT_SCANS.with(|scans| scans.set(scans.get() + 1));
+        let mut counts = Self::default();
+        for (path, facts) in entries.iter().filter(|(path, _)| in_roots(path, roots)) {
+            counts.update(entry_cost(path), None, Some(*facts));
+        }
+        counts
+    }
+
+    fn update(
+        &mut self,
+        cost: u64,
+        previous: Option<Option<FileFacts>>,
+        next: Option<Option<FileFacts>>,
+    ) {
+        match (previous.is_some(), next.is_some()) {
+            (false, true) => self.bytes += cost,
+            (true, false) => self.bytes -= cost,
+            _ => {}
+        }
+        match (previous.flatten().is_some(), next.flatten().is_some()) {
+            (false, true) => self.files += 1,
+            (true, false) => self.files -= 1,
+            _ => {}
+        }
+        let previous_key = hard_link_key(previous.flatten());
+        let next_key = hard_link_key(next.flatten());
+        if previous_key != next_key {
+            if let Some(key) = previous_key {
+                let std::collections::hash_map::Entry::Occupied(mut entry) = self.links.entry(key)
+                else {
+                    unreachable!("indexed hard-link identity missing from scoped counts");
+                };
+                *entry.get_mut() -= 1;
+                if *entry.get() == 0 {
+                    entry.remove();
+                }
+            }
+            if let Some(key) = next_key {
+                *self.links.entry(key).or_default() += 1;
+            }
+        }
+    }
+
+    fn totals(&self) -> (usize, usize, u64) {
+        (self.files, self.links.len(), self.bytes)
+    }
+}
+
+#[derive(Default)]
+struct ScopedEntries {
+    roots: Vec<PathBuf>,
+    counts: ScopedEntryCounts,
+}
+
 pub struct FileIndex {
     entries: StdRwLock<HashMap<PathBuf, Option<FileFacts>>>,
     identities: StdRwLock<HashMap<(u64, u64), Vec<PathBuf>>>,
@@ -227,7 +296,9 @@ pub struct FileIndex {
     merge_batch_hook: std::sync::Mutex<Option<MergeBatchHook>>,
     generation: AtomicU64,
     built_roots: StdRwLock<Vec<PathBuf>>,
-    attempt_roots: StdRwLock<Vec<PathBuf>>,
+    // Always take the entries lock first. This tracks live entries within the attempted
+    // (not canonicalized) roots, including during or after an incomplete walk.
+    scoped_entries: StdRwLock<ScopedEntries>,
     pending_watcher_drops: AtomicU64,
     processed_watcher_drops: AtomicU64,
     status_changed: tokio::sync::watch::Sender<()>,
@@ -264,7 +335,7 @@ impl FileIndex {
             merge_batch_hook: std::sync::Mutex::new(None),
             generation: AtomicU64::new(0),
             built_roots: StdRwLock::new(Vec::new()),
-            attempt_roots: StdRwLock::new(Vec::new()),
+            scoped_entries: StdRwLock::new(ScopedEntries::default()),
             pending_watcher_drops: AtomicU64::new(0),
             processed_watcher_drops: AtomicU64::new(0),
             status_changed: tokio::sync::watch::channel(()).0,
@@ -353,12 +424,12 @@ impl FileIndex {
             (true, false) => { self.file_count.fetch_sub(1, Ordering::Relaxed); }
             _ => {}
         }
-        let hard_link = |facts: Option<FileFacts>| {
-            facts.filter(|facts| facts.nlink > 1).map(|facts| (facts.dev, facts.ino))
-        };
         let status_changed = previous.is_none()
             || previous.flatten().is_some() != facts.is_some()
-            || hard_link(previous.flatten()) != hard_link(facts);
+            || hard_link_key(previous.flatten()) != hard_link_key(facts);
+        if status_changed {
+            self.update_scoped_entries(path, cost, previous, Some(facts));
+        }
         if let Some(Some(previous)) = previous {
             self.identity_forget(path, &previous);
         }
@@ -374,9 +445,11 @@ impl FileIndex {
     pub fn remove(&self, path: &Path) {
         let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
         self.generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(facts) = guard.remove(path) {
+        if let Some((stored_path, facts)) = guard.remove_entry(path) {
             let cost = entry_cost(path).min(self.bytes.load(Ordering::Relaxed));
             self.bytes.fetch_sub(cost, Ordering::Relaxed);
+            // Scoped costs are defined by the stored path, not an equivalent spelling.
+            self.update_scoped_entries(&stored_path, entry_cost(&stored_path), Some(facts), None);
             if let Some(facts) = facts {
                 self.file_count.fetch_sub(1, Ordering::Relaxed);
                 self.identity_forget(path, &facts);
@@ -387,19 +460,22 @@ impl FileIndex {
 
     /// Metadata inventory only: None denotes a real directory, never a symlink.
     pub fn snapshot(&self) -> Vec<(PathBuf, Option<FileFacts>)> {
+        self.snapshot_matching(|_| true)
+    }
+
+    fn snapshot_matching(&self, matches: impl Fn(&Path) -> bool) -> Vec<(PathBuf, Option<FileFacts>)> {
         self.entries
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
+            .filter(|(path, _)| matches(path))
             .map(|(path, facts)| (path.clone(), *facts))
             .collect()
     }
 
     pub fn remove_subtree(&self, path: &Path) {
-        for (known, _) in self.snapshot() {
-            if known.starts_with(path) {
-                self.remove(&known);
-            }
+        for (known, _) in self.snapshot_matching(|known| known.starts_with(path)) {
+            self.remove(&known);
         }
     }
 
@@ -680,8 +756,18 @@ impl FileIndex {
     }
 
     fn begin_build_for_roots(&self, roots: &[PathBuf]) {
-        let _entries = self.entries.write().unwrap_or_else(|p| p.into_inner());
-        *self.attempt_roots.write().unwrap_or_else(|p| p.into_inner()) = roots.to_vec();
+        let entries = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        let mut scoped = self.scoped_entries.write().unwrap_or_else(|p| p.into_inner());
+        let previous_counts = if !same_scope(roots, &scoped.roots) {
+            Some(std::mem::replace(
+                &mut scoped.counts,
+                ScopedEntryCounts::scan(&entries, roots),
+            ))
+        } else {
+            None
+        };
+        scoped.roots = roots.to_vec();
+        drop(scoped);
         self.last_attempt_outcome.store(0, Ordering::Relaxed);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.set_state(FileIndexState::Building);
@@ -690,6 +776,22 @@ impl FileIndex {
         self.started_at_ms.store(now_ms(), Ordering::Relaxed);
         self.finished_at_ms.store(0, Ordering::Relaxed);
         self.notify_status_changed();
+        drop(entries);
+        drop(previous_counts);
+    }
+
+    // The entries write guard also protects aggregate updates from status readers.
+    fn update_scoped_entries(
+        &self,
+        path: &Path,
+        cost: u64,
+        previous: Option<Option<FileFacts>>,
+        next: Option<Option<FileFacts>>,
+    ) {
+        let mut scoped = self.scoped_entries.write().unwrap_or_else(|p| p.into_inner());
+        if in_roots(path, &scoped.roots) {
+            scoped.counts.update(cost, previous, next);
+        }
     }
 
     pub fn finish_build(&self) {
@@ -795,30 +897,18 @@ impl FileIndex {
 
     fn status_for_roots(&self, roots: Option<&[PathBuf]>) -> Option<FileIndexStatus> {
         let entries = self.entries.read().unwrap_or_else(|p| p.into_inner());
-        let same_roots = |a: &[PathBuf], b: &[PathBuf]| {
-            a.len() == b.len() && a.iter().all(|root| b.contains(root))
-        };
         let (file_count, hard_linked_identities, bytes) = if let Some(roots) = roots {
-            let attempted = self.attempt_roots.read().unwrap_or_else(|p| p.into_inner());
-            if roots.is_empty() || !same_roots(roots, &attempted) {
+            let scoped = self.scoped_entries.read().unwrap_or_else(|p| p.into_inner());
+            if roots.is_empty() || !same_roots(roots, &scoped.roots) {
                 return None;
             }
-            let mut files = 0;
-            let mut bytes = 0;
-            let mut identities = std::collections::HashSet::new();
-            for (path, facts) in entries.iter() {
-                if !roots.iter().any(|root| path.starts_with(root)) {
-                    continue;
-                }
-                bytes += entry_cost(path);
-                if let Some(facts) = facts {
-                    files += 1;
-                    if facts.nlink > 1 {
-                        identities.insert((facts.dev, facts.ino));
-                    }
-                }
+            if same_scope(roots, &scoped.roots) {
+                scoped.counts.totals()
+            } else {
+                // Duplicate requested roots can pass the historical (one-way) match
+                // even when they cover less than the attempted roots.
+                ScopedEntryCounts::scan(&entries, roots).totals()
             }
-            (files, identities.len(), bytes)
         } else {
             (
                 self.len(),
@@ -976,6 +1066,22 @@ fn inventory_directory_visible(root: &Path, path: &Path) -> bool {
             !name.starts_with('.') && !matches!(name.as_ref(), "target" | "node_modules")
         })
     })
+}
+
+fn in_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
+}
+
+fn same_roots(a: &[PathBuf], b: &[PathBuf]) -> bool {
+    a.len() == b.len() && a.iter().all(|root| b.contains(root))
+}
+
+fn same_scope(a: &[PathBuf], b: &[PathBuf]) -> bool {
+    a == b || (a.iter().all(|root| b.contains(root)) && b.iter().all(|root| a.contains(root)))
+}
+
+fn hard_link_key(facts: Option<FileFacts>) -> Option<(u64, u64)> {
+    facts.filter(|facts| facts.nlink > 1).map(|facts| (facts.dev, facts.ino))
 }
 
 fn entry_cost(path: &Path) -> u64 {
@@ -1142,7 +1248,12 @@ fn build_attempt(
     if let Some(started) = started.take() {
         started();
     }
-    let staged = FileIndex::new(index.cap_bytes.load(Ordering::Relaxed));
+    let mut staged = FileIndex::new(index.cap_bytes.load(Ordering::Relaxed));
+    staged
+        .scoped_entries
+        .get_mut()
+        .unwrap_or_else(|p| p.into_inner())
+        .roots = roots.to_vec();
     let canonical_roots: Vec<_> = roots
         .iter()
         .filter_map(|root| {
@@ -1156,12 +1267,10 @@ fn build_attempt(
         .read()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
-    for (path, facts) in index.snapshot() {
-        if !previous_roots.iter().any(|root| path.starts_with(root))
-            && !canonical_roots.iter().any(|root| path.starts_with(root))
-        {
-            staged.upsert_entry(&path, facts);
-        }
+    for (path, facts) in index.snapshot_matching(|path| {
+        !in_roots(path, &previous_roots) && !in_roots(path, &canonical_roots)
+    }) {
+        staged.upsert_entry(&path, facts);
     }
     let mut walk_error = canonical_roots.len() != roots.len();
     let mut pending: Vec<PathBuf> = Vec::with_capacity(MERGE_BATCH);
@@ -1239,6 +1348,7 @@ fn build_attempt(
                 }
                 entries.insert(path.clone(), facts);
                 index.bytes.fetch_add(cost, Ordering::Relaxed);
+                index.update_scoped_entries(&path, cost, None, Some(facts));
                 if let Some(facts) = facts {
                     index.file_count.fetch_add(1, Ordering::Relaxed);
                     index.identity_record(&path, &facts);
@@ -1345,6 +1455,13 @@ fn build_attempt(
             .into_inner()
             .unwrap_or_else(|p| p.into_inner()),
     );
+    let previous_scoped = std::mem::replace(
+        &mut *index.scoped_entries.write().unwrap_or_else(|p| p.into_inner()),
+        staged
+            .scoped_entries
+            .into_inner()
+            .unwrap_or_else(|p| p.into_inner()),
+    );
     index.file_count.store(staged.file_count.load(Ordering::Relaxed), Ordering::Relaxed);
     index
         .bytes
@@ -1365,7 +1482,7 @@ fn build_attempt(
     drop(identities);
     drop(entries);
     // Free the replaced generation only after readers are released.
-    drop((previous_entries, previous_identities));
+    drop((previous_entries, previous_identities, previous_scoped));
     false
 }
 
@@ -1483,6 +1600,126 @@ fn spawn_walk_worker(
 mod tests {
     use super::*;
 
+    fn scoped_totals(index: &FileIndex, roots: &[PathBuf]) -> (usize, usize, u64) {
+        let status = index.status_for_roots(Some(roots)).unwrap();
+        (status.entries, status.hard_linked_identities, status.bytes)
+    }
+
+    #[test]
+    fn scoped_counts_follow_updates_and_subtree_removal() {
+        let root = crate::test_paths::abs("workspace");
+        let nested = root.join("nested");
+        let first = nested.join("a");
+        let second = nested.join("b");
+        let outside = crate::test_paths::abs("workspace-other/a");
+        let linked = FileFacts {
+            dev: 1,
+            ino: 2,
+            nlink: 3,
+            size: 0,
+            mtime_ms: 0,
+        };
+        let index = FileIndex::default();
+        index.upsert(&first, linked);
+        index.upsert(&outside, linked);
+        let roots = [root.clone(), nested.clone()];
+        index.begin_build_for_roots(&roots);
+        assert_eq!(scoped_totals(&index, &roots), (1, 1, entry_cost(&first)));
+
+        index.upsert_entry(&nested, None);
+        index.upsert(&second, linked);
+        assert_eq!(
+            scoped_totals(&index, &[nested.clone(), root.clone()]),
+            (2, 1, entry_cost(&nested) + entry_cost(&first) + entry_cost(&second)),
+        );
+        index.upsert(&second, FileFacts { ino: 3, ..linked });
+        assert_eq!(scoped_totals(&index, &roots).1, 2);
+        index.upsert_entry(&second, None);
+        assert_eq!(
+            scoped_totals(&index, &roots),
+            (1, 1, entry_cost(&nested) + entry_cost(&first) + entry_cost(&second)),
+        );
+        index.remove(&nested.join(".").join("a"));
+        assert_eq!(
+            scoped_totals(&index, &roots),
+            (0, 0, entry_cost(&nested) + entry_cost(&second)),
+        );
+        index.upsert(&second, FileFacts { nlink: 1, ..linked });
+        assert_eq!(
+            scoped_totals(&index, &roots),
+            (1, 0, entry_cost(&nested) + entry_cost(&second)),
+        );
+        index.remove_subtree(&root);
+        assert_eq!(scoped_totals(&index, &roots), (0, 0, 0));
+        assert_eq!(index.snapshot(), vec![(outside.clone(), Some(linked))]);
+
+        let other_roots = [outside.parent().unwrap().to_path_buf()];
+        index.begin_build_for_roots(&other_roots);
+        assert!(index.status_for_roots(Some(&roots)).is_none());
+        assert_eq!(scoped_totals(&index, &other_roots), (1, 1, entry_cost(&outside)));
+    }
+
+    #[test]
+    fn duplicate_scope_request_cannot_count_an_omitted_root() {
+        let a = crate::test_paths::abs("a");
+        let b = crate::test_paths::abs("b");
+        let index = FileIndex::default();
+        index.upsert_entry(&a, None);
+        index.upsert_entry(&b, None);
+        index.begin_build_for_roots(&[a.clone(), b.clone()]);
+        let initial_scans = SCOPED_COUNT_SCANS.with(|scans| scans.get());
+        assert_eq!(
+            scoped_totals(&index, &[a.clone(), a.clone()]),
+            (0, 0, entry_cost(&a)),
+        );
+        assert_eq!(SCOPED_COUNT_SCANS.with(|scans| scans.get()), initial_scans + 1);
+        for roots in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+            assert_eq!(scoped_totals(&index, &roots), (0, 0, entry_cost(&a) + entry_cost(&b)));
+        }
+        assert_eq!(SCOPED_COUNT_SCANS.with(|scans| scans.get()), initial_scans + 1);
+    }
+
+    #[test]
+    fn scoped_counts_track_partial_merge_and_successful_replacement() {
+        let temp = crate::test_paths::tempdir();
+        let root = temp.path().join("new");
+        let old = temp.path().join("old");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        let old_file = old.join("old.txt");
+        let stale = root.join("stale.txt");
+        let fresh = root.join("fresh.txt");
+        std::fs::write(&old_file, "old").unwrap();
+        std::fs::write(&fresh, "fresh").unwrap();
+        let index = FileIndex::default();
+        let shutdown = AtomicBool::new(false);
+        index.upsert_entry(&outside, None);
+        build_blocking(&index, std::slice::from_ref(&old), &shutdown);
+        index.upsert(&stale, facts_for(&fresh).unwrap());
+
+        let partial_roots = [root.clone(), temp.path().join("missing")];
+        build_blocking(&index, &partial_roots, &shutdown);
+        assert_eq!(index.last_attempt_outcome(), FileIndexWalkOutcome::WalkError);
+        assert_eq!(
+            scoped_totals(&index, &partial_roots),
+            (2, 0, entry_cost(&root) + entry_cost(&fresh) + entry_cost(&stale)),
+        );
+        assert!(index.get(&old_file).is_some());
+
+        let roots = [root.clone()];
+        build_blocking(&index, &roots, &shutdown);
+        assert_eq!(index.last_attempt_outcome(), FileIndexWalkOutcome::Complete);
+        assert_eq!(scoped_totals(&index, &roots), (1, 0, entry_cost(&root) + entry_cost(&fresh)));
+        assert!(index.status_for_roots(Some(&partial_roots)).is_none());
+        assert_eq!(
+            index.status().bytes,
+            entry_cost(&root) + entry_cost(&fresh) + entry_cost(&outside),
+        );
+        assert!(index.get(&old_file).is_none());
+        assert!(index.get(&stale).is_none());
+    }
+
     #[test]
     fn a_capped_new_walk_does_not_publish_previous_workspace_counts() {
         let temp = tempfile::tempdir().unwrap();
@@ -1505,6 +1742,8 @@ mod tests {
         assert_eq!(next.state, FileIndexState::Degraded);
         assert_eq!(next.incomplete_reason, Some(FileIndexIncompleteReason::CapLimited));
         assert_eq!(next.entries, 0);
+        assert_eq!(next.bytes, 0);
+        assert_eq!(next.hard_linked_identities, 0);
         assert!(next.skipped_over_cap > 0);
         assert!(index.status_for_roots(Some(&[a])).is_none());
         assert_eq!(index.status().entries, 1);

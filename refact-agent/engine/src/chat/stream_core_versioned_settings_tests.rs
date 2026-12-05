@@ -1333,7 +1333,10 @@ async fn definitive_401_refreshes_once_unless_stopped() {
                 assert!(second
                     .to_ascii_lowercase()
                     .contains("authorization: bearer refreshed-key"));
-                assert!(second.contains("hello"));
+                let first_body = first.split_once("\r\n\r\n").unwrap().1;
+                let second_body = second.split_once("\r\n\r\n").unwrap().1;
+                assert!(first_body.contains("hello"));
+                assert_eq!(second_body, first_body, "refresh must not change wire bytes");
                 reply(&mut socket, "200 OK", SSE, COMPLETED).await;
             }
         };
@@ -1401,7 +1404,13 @@ async fn privacy_change_while_admission_waits_does_not_block_generation_or_count
         Some(scope.clone()),
         handoff.scope(REQUEST_FENCE.scope(
             prepared.fence.clone(),
-            send_llm_http_stream_attempts(&prepared, &params, &prepared.http_parts, None, None),
+            send_llm_http_stream_attempts(
+                &prepared,
+                &params,
+                prepared.http_parts.headers.clone(),
+                None,
+                None,
+            ),
         )),
     );
     tokio::pin!(send);

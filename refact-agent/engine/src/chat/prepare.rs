@@ -155,22 +155,15 @@ pub fn build_canonical_openai_tools_from_aliases(
     mode_supports_strict: bool,
     supports_tools: bool,
 ) -> CanonicalOpenAiTools {
-    let filtered_tools: Vec<ToolDesc> = if supports_tools {
-        tools.to_vec()
-    } else {
-        vec![]
-    };
-    let openai_tools = filtered_tools
+    let tools = if supports_tools { tools } else { &[] };
+    let openai_tools = tools
         .iter()
         .map(|tool| {
-            let alias = aliases
-                .get_alias(&tool.name)
-                .unwrap_or(&tool.name)
-                .to_string();
+            let alias = aliases.get_alias(&tool.name).unwrap_or(&tool.name);
             let mut value = tool.clone().into_openai_style(mode_supports_strict);
             if alias != tool.name {
                 if let Some(function) = value.get_mut("function") {
-                    function["name"] = serde_json::Value::String(alias);
+                    function["name"] = serde_json::Value::String(alias.to_owned());
                 }
             }
             value
@@ -188,34 +181,12 @@ pub async fn build_canonical_openai_tools(
     mode_supports_strict: bool,
     supports_tools: bool,
 ) -> CanonicalOpenAiTools {
-    let filtered_tools: Vec<ToolDesc> = if supports_tools {
-        tools.to_vec()
-    } else {
-        vec![]
-    };
-    let tool_names: Vec<String> = filtered_tools.iter().map(|t| t.name.clone()).collect();
-    let alias_registry = build_registry_from_names(&tool_names);
-    let openai_tools: Vec<Value> = filtered_tools
-        .iter()
-        .map(|tool| {
-            let alias = alias_registry
-                .get_alias(&tool.name)
-                .unwrap_or(&tool.name)
-                .to_string();
-            let mut v = tool.clone().into_openai_style(mode_supports_strict);
-            if alias != tool.name {
-                if let Some(func) = v.get_mut("function") {
-                    func["name"] = serde_json::Value::String(alias);
-                }
-            }
-            v
-        })
-        .collect();
-
-    CanonicalOpenAiTools {
-        tools: openai_tools,
-        alias_registry,
+    let tools = if supports_tools { tools } else { &[] };
+    let mut aliases = ToolAliasRegistry::new();
+    for tool in tools {
+        aliases.register(&tool.name);
     }
+    build_canonical_openai_tools_from_aliases(tools, aliases, mode_supports_strict, true)
 }
 
 fn responses_stateful_tail(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
@@ -1153,6 +1124,44 @@ mod tests {
     use super::*;
 
     use serde_json::json;
+
+    #[tokio::test]
+    async fn canonical_tool_builders_preserve_alias_order_strict_and_unsupported_behavior() {
+        use refact_tool_api::{ToolSource, ToolSourceType};
+
+        let descriptor = |name: &str| ToolDesc {
+            name: name.to_string(),
+            display_name: name.to_string(),
+            source: ToolSource { source_type: ToolSourceType::Builtin, config_path: String::new() },
+            experimental: false,
+            allow_parallel: false,
+            description: format!("{name} description"),
+            input_schema: json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}),
+            output_schema: None,
+            annotations: None,
+        };
+        let tools = vec![descriptor("du p"), descriptor("abc"), descriptor("du p")];
+        let mut aliases = ToolAliasRegistry::new();
+        let alias = aliases.register("du p");
+        assert_ne!(alias, "du p");
+
+        let from_aliases = build_canonical_openai_tools_from_aliases(&tools, aliases.clone(), true, true);
+        let names = |tools: &[Value]| tools.iter().map(|tool| tool["function"]["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(&from_aliases.tools), [alias.as_str(), "abc", alias.as_str()]);
+        assert!(from_aliases.tools.iter().all(|tool| tool["function"]["strict"] == true));
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let generated = build_canonical_openai_tools(gcx.clone(), &tools, true, true).await;
+        assert_eq!(generated.tools, from_aliases.tools);
+        assert_eq!(generated.alias_registry.get_alias("du p"), Some(alias.as_str()));
+
+        let unsupported = build_canonical_openai_tools_from_aliases(&tools, aliases, true, false);
+        assert!(unsupported.tools.is_empty());
+        assert_eq!(unsupported.alias_registry.get_alias("du p"), Some(alias.as_str()));
+        let unsupported = build_canonical_openai_tools(gcx, &tools, true, false).await;
+        assert!(unsupported.tools.is_empty());
+        assert!(unsupported.alias_registry.get_alias("du p").is_none());
+    }
 
     fn make_model_record_no_reasoning() -> ChatModelRecord {
         ChatModelRecord {

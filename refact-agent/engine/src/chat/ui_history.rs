@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use crate::call_validation::{ChatUsage, MeteringUsd};
 use refact_core::active_context::{is_boundary_candidate, is_legacy_summary, parse_reconstruction_report, ActiveContextError};
 use refact_runtime_api::event_bus::MAX_RECORD_BYTES;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 use tokio::sync::Mutex;
 
 use crate::app_state::AppState;
@@ -55,13 +56,14 @@ fn wire_size(value: &impl Serialize, limit: usize) -> Option<usize> {
     Some(limit - budget.0)
 }
 
-fn bounded_message(message: &ChatMessage, limit: usize) -> (usize, ChatMessage) {
+fn bounded_message(message: &ChatMessage, limit: usize) -> (usize, Cow<'_, ChatMessage>) {
     if message.message_id.len() <= MESSAGE_ID_BYTES {
         if let Some(size) = wire_size(message, limit) {
-            return (size, message.clone());
+            return (size, Cow::Borrowed(message));
         }
     }
-    summarize_message(message)
+    let (size, summary) = summarize_message(message);
+    (size, Cow::Owned(summary))
 }
 
 fn short_python_preview(value: &Value) -> Value {
@@ -223,13 +225,28 @@ fn old_history_end(messages: &[ChatMessage]) -> usize {
     }
 }
 
-fn collect_window(
+fn collect_window<'a>(
     end: usize,
-    messages: &[ChatMessage],
-    draft: Option<&ChatMessage>,
+    messages: &'a [ChatMessage],
+    draft: Option<&'a ChatMessage>,
     limit: usize,
     old_end: usize,
-) -> (usize, Vec<ChatMessage>) {
+) -> (usize, Vec<Cow<'a, ChatMessage>>) {
+    collect_window_with(end, messages, draft, limit, old_end,
+        |message, limit| wire_size(message, limit).map(|size| (size, Cow::Borrowed(message))),
+        |message| { let (size, summary) = summarize_message(message); (size, Cow::Owned(summary)) },
+    )
+}
+
+fn collect_window_with<'a, Row>(
+    end: usize,
+    messages: &'a [ChatMessage],
+    draft: Option<&'a ChatMessage>,
+    limit: usize,
+    old_end: usize,
+    full_row: impl Fn(&'a ChatMessage, usize) -> Option<(usize, Row)>,
+    summary: impl Fn(&'a ChatMessage) -> (usize, Row),
+) -> (usize, Vec<Row>) {
     let row = |index: usize| if index == messages.len() { draft.unwrap() } else { &messages[index] };
     let mut remaining = limit;
     let mut window = Vec::new();
@@ -253,40 +270,40 @@ fn collect_window(
             for index in (first..start).rev() {
                 let message = row(index);
                 let row_limit = if index < old_end && message.role == "tool" { limit.min(OLD_TOOL_ROW_BYTES + 1) } else { limit };
-                let (size, projected) = if compact {
-                    summarize_message(message)
+                let full = if !compact && message.message_id.len() <= MESSAGE_ID_BYTES {
+                    full_row(message, row_limit.saturating_sub(1))
                 } else {
-                    bounded_message(message, row_limit.saturating_sub(1))
+                    None
                 };
+                let (size, projected) = full.unwrap_or_else(|| summary(message));
                 let Some(next) = budget.checked_sub(size + 1) else {
                     return (budget, group, false);
                 };
                 budget = next;
-                group.push(projected);
+                group.push((size, projected));
             }
             (budget, group, true)
         };
         let (budget, mut group, complete) = collect_group(false);
         if complete {
             remaining = budget;
-            window.append(&mut group);
+            window.extend(group.drain(..).map(|(_, message)| message));
         } else if window.is_empty() {
             let (mut budget, mut compact_group, complete) = collect_group(true);
-            for (index, summary) in (first..start).rev().zip(compact_group.iter_mut()) {
+            for (index, (summary_size, summary)) in (first..start).rev().zip(compact_group.iter_mut()) {
                 let message = row(index);
                 if message.message_id.len() > MESSAGE_ID_BYTES || (index < old_end && message.role == "tool") {
                     continue;
                 }
-                let summary_size = wire_size(summary, limit).expect("summary fits history window");
-                if let Some(size) = wire_size(message, budget + summary_size) {
-                    *summary = message.clone();
-                    budget = budget + summary_size - size;
+                if let Some((size, full)) = full_row(message, budget + *summary_size) {
+                    *summary = full;
+                    budget = budget + *summary_size - size;
                 } else {
                     break;
                 }
             }
             remaining = budget;
-            window.append(&mut compact_group);
+            window.extend(compact_group.drain(..).map(|(_, message)| message));
             if !complete {
                 break;
             }
@@ -307,13 +324,46 @@ struct Cursor<'a> {
     usage_before: Option<ChatUsage>,
 }
 
+struct BoundedRow {
+    remaining: Remaining,
+    bytes: Vec<u8>,
+}
+
+impl Write for BoundedRow {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.remaining.write(bytes)?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_row(message: &ChatMessage, limit: usize) -> Option<(usize, Box<RawValue>)> {
+    let mut row = BoundedRow { remaining: Remaining(limit), bytes: Vec::new() };
+    serde_json::to_writer(&mut row, message).ok()?;
+    let size = row.bytes.len();
+    let text = String::from_utf8(row.bytes).ok()?;
+    Some((size, RawValue::from_string(text).ok()?))
+}
+
 #[derive(Serialize)]
 struct Page {
     start: usize,
     revision: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage_before: Option<ChatUsage>,
-    messages: Vec<ChatMessage>,
+    messages: Vec<Box<RawValue>>,
+}
+
+fn encode_page_rows(before: usize, prefix: &[ChatMessage], old_end: usize) -> (usize, Vec<Box<RawValue>>) {
+    collect_window_with(before, prefix, None, PAGE_BYTES, old_end, encode_row, |message| {
+        let (size, summary) = summarize_message(message);
+        let row = serde_json::value::to_raw_value(&summary).expect("measured history summary serializes");
+        (size, row)
+    })
 }
 
 /// Clients total usage over loaded rows, so they need the usage of rows outside the window.
@@ -437,10 +487,12 @@ pub(super) fn event_payload(
             if message.extra.get("deferred_history_row") == Some(&Value::Bool(true)) {
                 return checkpoint(session, seq);
             }
-            serialize_event(session, seq, &ChatEvent::MessageAdded {
-                message,
-                index: *index,
-            })?
+            let mut payload = json!({
+                "chat_id": session.chat_id, "seq": seq.to_string(), "type": "message_added",
+                "message": null, "index": *index,
+            });
+            payload["message"] = serde_json::to_value(message)?;
+            payload
         }
         ChatEvent::MessageUpdated { message_id, message } => {
             let (_, message) = bounded_message(message, LIVE_PAYLOAD_BYTES - 2 * MESSAGE_ID_BYTES);
@@ -449,10 +501,12 @@ pub(super) fn event_payload(
             {
                 return checkpoint(session, seq);
             }
-            serialize_event(session, seq, &ChatEvent::MessageUpdated {
-                message_id: message_id.clone(),
-                message,
-            })?
+            let mut payload = json!({
+                "chat_id": session.chat_id, "seq": seq.to_string(), "type": "message_updated",
+                "message_id": message_id, "message": null,
+            });
+            payload["message"] = serde_json::to_value(message)?;
+            payload
         }
         ChatEvent::MessageRemoved { message_id }
         | ChatEvent::StreamStarted { message_id }
@@ -609,7 +663,7 @@ pub(crate) async fn get_history(
     let Some(prefix) = live.messages.get(..query.before) else {
         return no_store(StatusCode::BAD_REQUEST.into_response());
     };
-    let (start, messages) = collect_window(query.before, prefix, None, PAGE_BYTES, old_history_end(&live.messages));
+    let (start, messages) = encode_page_rows(query.before, prefix, old_history_end(&live.messages));
     let usage_before = usage_before(&prefix[..start]);
     let revision = live.ui_history_revision.clone();
     drop(live);
@@ -681,6 +735,38 @@ mod tests {
         assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn window_borrows_full_rows_and_owns_summaries_without_changing_wire_data() {
+        let small = ChatMessage::new("user".into(), "hello \"world\"".into());
+        let large = ChatMessage::new("tool".into(), "x".repeat(OLD_TOOL_ROW_BYTES * 2));
+        let messages = vec![small, large];
+        let (start, window) = collect_window(2, &messages, None, PAGE_BYTES, 2);
+        assert_eq!(start, 0);
+        assert!(matches!(&window[0], Cow::Borrowed(_)));
+        assert!(matches!(&window[1], Cow::Owned(_)));
+        assert_eq!(serde_json::to_value(&window[0]).unwrap(), serde_json::to_value(&messages[0]).unwrap());
+        let (summary_size, summary) = summarize_message(&messages[1]);
+        assert_eq!(serde_json::to_value(&window[1]).unwrap(), serde_json::to_value(&summary).unwrap());
+        assert_eq!(summary_size, wire_size(&window[1], PAGE_BYTES).unwrap());
+    }
+
+    #[test]
+    fn encoded_page_reuses_exact_bounded_rows() {
+        let messages = vec![
+            ChatMessage::new("user".into(), "quotes \" and unicode Ω\n".into()),
+            ChatMessage::new("tool".into(), "\n".repeat(OLD_TOOL_ROW_BYTES)),
+        ];
+        let (start, raw) = encode_page_rows(2, &messages, 2);
+        let (plain_start, plain) = collect_window(2, &messages, None, PAGE_BYTES, 2);
+        assert_eq!(start, 0);
+        assert_eq!(start, plain_start);
+        assert_eq!(serde_json::to_vec(&raw).unwrap(), serde_json::to_vec(&plain).unwrap());
+        assert!(serde_json::from_str::<Value>(raw[1].get()).unwrap()["deferred_output"].as_bool().unwrap());
+        let full_size = wire_size(&messages[0], PAGE_BYTES).unwrap();
+        assert!(encode_row(&messages[0], full_size - 1).is_none());
+        assert_eq!(encode_row(&messages[0], full_size).unwrap().0, full_size);
     }
 
     #[test]
