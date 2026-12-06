@@ -3972,6 +3972,20 @@ async fn handle_tool_step_outcome(
     GenerationLoopControl::Continue
 }
 
+/// Finalizing the enclosing Send receipt dirties persistence without changing the
+/// history or scope that Review checked. Carry forward only a still-current ticket,
+/// in the same lock that records this receipt-only version change.
+pub(super) fn record_send_receipt_completion(session: &mut ChatSession) {
+    let current = session.review_readiness_pending.as_ref().is_some_and(|pending| {
+        review_continuation_is_current(session, pending)
+    });
+    session.increment_version();
+    if current {
+        session.review_readiness_pending.as_mut().unwrap().trajectory_version =
+            session.trajectory_version;
+    }
+}
+
 fn review_continuation_is_current(
     session: &ChatSession,
     pending: &ReviewReadinessContinuation,
@@ -3996,6 +4010,8 @@ impl ReadyReviewResume {
         let mut live = session.lock().await;
         if live.review_readiness_resume_nonce.as_deref() == Some(self.nonce.as_str()) {
             live.review_readiness_resume_nonce = None;
+            live.recovery_budget = None;
+            live.end_turn_settings();
         }
     }
 }
@@ -4027,6 +4043,11 @@ pub(super) async fn take_ready_review_continuation(
         .take()
         .expect("checked pending");
     session.active_command = pending.command;
+    if let Some((budget, source)) = pending.recovery {
+        session.recovery_budget = Some(budget);
+        session.recovery_policy_source = source;
+    }
+    session.settings.get_mut().unwrap().turn_settings = pending.turn_settings;
     session.review_readiness_resume_nonce = Some(pending.turn_nonce.clone());
     Some(ReadyReviewResume {
         nonce: pending.turn_nonce,
@@ -4056,11 +4077,18 @@ async fn park_review_readiness(
         // tool result, or a fabricated successful completion.
         session.finish_stream_with_next_state(None, SessionState::Idle);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let turn_settings = session.settings.get_mut().unwrap().turn_settings.clone();
         session.review_readiness_pending = Some(ReviewReadinessContinuation {
             turn_nonce: turn_nonce.clone(),
             receipt: receipt.clone(),
             command,
             goal_wake,
+            // A readiness wait is not another attempt and must not restart its budget.
+            recovery: session
+                .recovery_budget
+                .clone()
+                .map(|budget| (budget, session.recovery_policy_source)),
+            turn_settings,
             trajectory_version: session.trajectory_version,
             thread_fingerprint: serde_json::to_value(&session.thread).unwrap_or_default(),
             cancelled: cancelled.clone(),
@@ -8527,6 +8555,8 @@ mod tests {
             },
             command: session.active_command.clone(),
             goal_wake: None,
+            recovery: None,
+            turn_settings: None,
             trajectory_version: session.trajectory_version,
             thread_fingerprint: serde_json::to_value(&session.thread).unwrap(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -8534,11 +8564,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn send_receipt_completion_preserves_only_a_current_review_ticket() {
+        for already_stale in [false, true] {
+            let mut session = ChatSession::new("readiness-receipt".into());
+            session.review_readiness_pending = Some(ready_continuation(&session, "attempt"));
+            if already_stale {
+                session.increment_version();
+            }
+            let before = session.trajectory_version;
+            record_send_receipt_completion(&mut session);
+            assert_eq!(session.trajectory_version, before + 1);
+            let pending = session.review_readiness_pending.as_ref().unwrap();
+            assert_eq!(review_continuation_is_current(&session, pending), !already_stale);
+        }
+    }
+
     #[tokio::test]
     async fn readiness_resume_is_single_use_and_preserves_original_command() {
         let mut session = ChatSession::new("readiness-resume".into());
         session.active_command.model_override = Some("restricted-model".into());
-        session.review_readiness_pending = Some(ready_continuation(&session, "original-attempt"));
+        let budget = Arc::new(refact_core::recovery::RecoveryBudget::new(Default::default()));
+        budget.reserve_send().unwrap();
+        let mut ticket = ready_continuation(&session, "original-attempt");
+        ticket.recovery = Some((budget.clone(), refact_core::recovery::RecoveryPolicySource::Project));
+        session.review_readiness_pending = Some(ticket);
         session.active_command = ActiveCommandContext::default();
         let session = Arc::new(AMutex::new(session));
         assert!(take_ready_review_continuation(&session).await.is_some());
@@ -8553,6 +8603,9 @@ mod tests {
             Some("original-attempt")
         );
         assert!(locked.messages.is_empty());
+        assert!(Arc::ptr_eq(locked.recovery_budget.as_ref().unwrap(), &budget));
+        assert_eq!(budget.sends_used(), 1);
+        assert_eq!(locked.recovery_policy_source, refact_core::recovery::RecoveryPolicySource::Project);
     }
 
     #[tokio::test]

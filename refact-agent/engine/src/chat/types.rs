@@ -285,6 +285,11 @@ pub(crate) struct ReviewReadinessContinuation {
     pub receipt: crate::tool_jobs::JobReceipt,
     pub command: ActiveCommandContext,
     pub(super) goal_wake: Option<super::queue::GoalWakePin>,
+    pub(super) recovery: Option<(
+        Arc<refact_core::recovery::RecoveryBudget>,
+        refact_core::recovery::RecoveryPolicySource,
+    )>,
+    pub(super) turn_settings: Option<Arc<super::handlers::instant_settings::PinnedOrdinary>>,
     pub trajectory_version: u64,
     pub thread_fingerprint: serde_json::Value,
     pub cancelled: Arc<AtomicBool>,

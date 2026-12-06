@@ -2500,7 +2500,7 @@ async fn process_command_queue_inner(
                 refact_chat_history::trajectory_snapshot::SendReceiptDisposition::Completed
             };
             if !pinned && settings.sends.finish(&request_id, disposition) {
-                session.increment_version();
+                super::generation::record_send_receipt_completion(&mut session);
             }
             session.state_changed.notify_waiters();
             if let Some(turn_id) = turn_id {
