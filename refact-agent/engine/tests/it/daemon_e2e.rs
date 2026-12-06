@@ -20,6 +20,10 @@ use serde_json::{json, Value};
 #[path = "daemon_skill_code_mode.rs"]
 mod skill_code_mode;
 
+#[cfg(target_os = "linux")]
+#[path = "daemon_skill_typed_workflows.rs"]
+mod skill_typed_workflows;
+
 fn future_minute_cron(offset_secs: i64) -> (String, u64) {
     let tz = refact_lsp::scheduler::scheduler_timezone();
     let target = Utc::now().with_timezone(&tz) + chrono::Duration::seconds(offset_secs);
