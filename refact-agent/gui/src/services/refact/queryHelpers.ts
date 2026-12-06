@@ -59,6 +59,7 @@ function normalizeRequest(
 
 export function lspQueryFn<TArg, TResult>(
   buildRequest: (arg: TArg, state: QueryState) => string | FetchArgs,
+  { preserveError = false }: { preserveError?: boolean } = {},
 ) {
   return async (
     arg: TArg,
@@ -70,6 +71,7 @@ export function lspQueryFn<TArg, TResult>(
     const request = normalizeRequest(state, buildRequest(arg, state));
     const result = await baseQuery(request);
     if (result.error) {
+      if (preserveError) return { error: result.error };
       return {
         error: {
           status: result.error.status as number,

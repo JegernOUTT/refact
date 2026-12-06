@@ -14,6 +14,8 @@ import {
   useCreateSkillMutation,
   useCreateCommandMutation,
 } from "../../../services/refact/extensions";
+import { isRTKResponseErrorWithDetailMessage } from "../../../utils/isDetailMessage";
+import { isRecord } from "../../../utils/isRecord";
 import styles from "./ExtensionDialog.module.css";
 
 type ItemType = "skill" | "command";
@@ -31,6 +33,25 @@ function validateName(name: string): string | null {
   if (/[\s/.]/.test(name))
     return "Name must not contain spaces, slashes, or dots";
   return null;
+}
+
+const MAX_ERROR_MESSAGE_LENGTH = 300;
+
+function createErrorMessage(error: unknown, type: ItemType): string {
+  const fallback = `Could not create the ${type}. Please try again.`;
+  // Only show recognized JSON fields from HTTP errors, not transport diagnostics
+  // or raw response bodies (including RTK Query parsing errors).
+  if (!isRecord(error) || typeof error.status !== "number") return fallback;
+  const response = { error }; // unwrap() rejects with the inner RTK Query error.
+  const data = error.data;
+  const message =
+    (isRecord(data) && typeof data.error === "string" && data.error.trim()) ||
+    (isRTKResponseErrorWithDetailMessage(response) &&
+      response.error.data.detail.trim());
+  if (!message) return fallback;
+  return message.length > MAX_ERROR_MESSAGE_LENGTH
+    ? `${message.slice(0, MAX_ERROR_MESSAGE_LENGTH - 1)}…`
+    : message;
 }
 
 export const CreateItemDialog: React.FC<CreateItemDialogProps> = ({
@@ -80,8 +101,8 @@ export const CreateItemDialog: React.FC<CreateItemDialogProps> = ({
       }
       onOpenChange(false);
       onCreated(name);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+    } catch (error) {
+      setError(createErrorMessage(error, type));
     }
   }, [
     type,
