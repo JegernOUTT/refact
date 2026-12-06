@@ -536,11 +536,16 @@ fn requires_worker_authorization(method: &reqwest::Method, path: &str) -> bool {
                     | "/v1/mcp/oauth/exchange"
                     | "/v1/mcp/oauth/logout"
                     | "/v1/mcp/oauth/cancel"
-            ) || path.strip_prefix("/v1/setup-chats/").is_some_and(|target| !target.is_empty() && !target.contains('/'))
+            ) || path
+                .strip_prefix("/v1/setup-chats/")
+                .is_some_and(|target| !target.is_empty() && !target.contains('/'))
                 || voice_stream_command(path)
-                || path.strip_prefix("/v1/chats/")
+                || path
+                    .strip_prefix("/v1/chats/")
                     .and_then(|tail| tail.split_once('/'))
-                    .is_some_and(|(id, action)| !id.is_empty() && action == "commands")
+                    .is_some_and(|(id, action)| {
+                        !id.is_empty() && matches!(action, "commands" | "trajectory/continue")
+                    })
         }
         _ => false,
     }
@@ -1159,6 +1164,11 @@ mod tests {
             COOKIE,
             HeaderValue::from_static("refact_daemon_auth=secret; theme=dark"),
         );
+        headers.insert(WORKER_FORWARD_HEADER, HeaderValue::from_static("spoofed"));
+        headers.insert(
+            RECOVERY_OPERATOR_HEADER,
+            HeaderValue::from_static("spoofed"),
+        );
         headers.insert(
             axum::http::header::ORIGIN,
             HeaderValue::from_static("http://browser.invalid"),
@@ -1189,6 +1199,31 @@ mod tests {
                 (Method::POST, "/v1/chats/chat/commands", true),
                 (Method::GET, "/v1/chats/chat/commands", false),
                 (Method::POST, "/v1/chats/chat/commands/extra", false),
+                (Method::POST, "/v1/chats/chat/trajectory/continue", true),
+                (Method::GET, "/v1/chats/chat/trajectory/continue", false),
+                (Method::PUT, "/v1/chats/chat/trajectory/continue", false),
+                (Method::POST, "/v1/chats//trajectory/continue", false),
+                (Method::POST, "/v1/chats/chat/trajectory/continue/", false),
+                (
+                    Method::POST,
+                    "/v1/chats/chat/trajectory/continue-extra",
+                    false,
+                ),
+                (
+                    Method::POST,
+                    "/v1/chats/chat/nested/trajectory/continue",
+                    false,
+                ),
+                (
+                    Method::POST,
+                    "/v1/chats/chat/trajectory/llm-compress/apply",
+                    false,
+                ),
+                (
+                    Method::POST,
+                    "/v1/chats/chat/trajectory/mode-transition/apply",
+                    false,
+                ),
                 (Method::GET, INDEXING_REFRESH_PATH, false),
                 (
                     Method::POST,
@@ -1293,6 +1328,8 @@ mod tests {
                     token.filter(|_| protected).map(|_| "Bearer worker-token"),
                     "{method} {path}"
                 );
+                assert!(!outgoing.headers().contains_key(WORKER_FORWARD_HEADER));
+                assert!(!outgoing.headers().contains_key(RECOVERY_OPERATOR_HEADER));
                 assert_eq!(outgoing.headers().get(PROJECT_HEADER).unwrap(), "project");
                 assert_eq!(outgoing.headers()[reqwest::header::HOST], "browser.invalid");
                 assert_eq!(
