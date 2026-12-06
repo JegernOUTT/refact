@@ -195,13 +195,14 @@ async fn daemon_skill_portable_activation_and_fork() {
             .unwrap()
             .serve(router.into_make_service()),
     ));
+    // Leave room for the native agent tool schemas and the chat prompt.
     write(
         &config.join("refact/providers.d/localstub.yaml"),
         &format!(
             concat!(
         "base_provider: custom\ndisplay_name: Local stub\nenabled: true\napi_key: local-only\n",
         "chat_endpoint: http://{}/v1/chat/completions\nwire_format: openai_chat_completions\n",
-        "enabled_models: [fixture]\ncustom_models:\n  fixture:\n    n_ctx: 32768\n",
+        "enabled_models: [fixture]\ncustom_models:\n  fixture:\n    n_ctx: 131072\n",
         "    supports_tools: true\n    max_output_tokens: 2048\n",
     ),
             address

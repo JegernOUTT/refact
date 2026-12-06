@@ -66,7 +66,9 @@ pub(crate) struct PreparedFork {
 
 impl PreparedFork {
     pub(crate) async fn run(self, app: AppState) -> Result<String, String> {
-        let result = subchat::run_subchat(app.gcx, self.messages, self.config).await?;
+        // Avoid embedding the subchat future in the parent generation stack.
+        // Poll it in place to preserve task-local provider scope and cancellation.
+        let result = Box::pin(subchat::run_subchat(app.gcx, self.messages, self.config)).await?;
         if result.aborted {
             return Err("fork cancelled".into());
         }
