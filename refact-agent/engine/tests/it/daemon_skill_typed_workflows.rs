@@ -179,6 +179,18 @@ async fn send(daemon: &DaemonProcess, commands: &str, content: &str) {
 }
 
 async fn reopen(daemon: &DaemonProcess, project_id: &str, chat_id: &str) -> TestBus {
+    // Subscribing observes an open session; it does not load a saved trajectory.
+    let opened = http(
+        daemon
+            .post_json(
+                &format!("/p/{project_id}/v1/chats/{chat_id}/commands"),
+                json!({"type":"open_chat", "client_request_id":uuid::Uuid::new_v4()}),
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(opened["status"], "existing");
+    assert!(opened.get("worker_custody").is_none());
     let mut bus = daemon.project_bus(project_id).await;
     bus.replace(&[(
         Topic::ChatThread,
