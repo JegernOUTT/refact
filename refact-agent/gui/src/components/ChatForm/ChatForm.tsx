@@ -82,7 +82,6 @@ import {
 } from "../../features/Errors/informationSlice";
 import { ErrorCallout, InformationCallout } from "../Callout";
 import { PythonApprovalBar } from "./PythonApprovalBar";
-import { TemporarySkills } from "./TemporarySkills";
 import { ToolConfirmation } from "./ToolConfirmation";
 import { selectThreadConfirmationById } from "../../features/Chat/Thread";
 import { AttachImagesButton } from "../Dropzone";
@@ -119,7 +118,6 @@ import classNames from "classnames";
 import { useComposerActivity } from "./useComposerActivity";
 import { ComposerToolbar } from "./ComposerToolbar";
 import { ComposerSkillsControl } from "./ComposerSkillsControl";
-import { useSkillsStatus } from "../../hooks/useSkillsStatus";
 import { AppContextTray } from "./AppContextTray";
 import {
   inFlightAppContextKeys,
@@ -318,7 +316,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     () => planAppContexts(stagedAppContexts).included.length > 0,
     [stagedAppContexts],
   );
-  const { activeSkill } = useSkillsStatus(chatId);
   const autoFocusOnce = useAutoFocusOnce();
   const autoFocus =
     autoFocusOnce &&
@@ -972,14 +969,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     <div ref={setComposerNode} className={styles.composerRoot}>
       {notices}
       <PythonApprovalBar chatId={chatId} />
-      <TemporarySkills
-        key={chatId}
-        chatId={chatId}
-        onPick={(command) => {
-          setValue((existing) => `${command} ${existing}`);
-          setLineSelectionInteracted(true);
-        }}
-      />
       <InterruptionBanner chatId={chatId} />
       <ReviewReadinessBanner chatId={chatId} />
       {visibleError && (
@@ -1312,13 +1301,10 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     id: "skills",
                     row: "bottom",
                     side: "right",
-                    pinned: activeSkill !== null,
                     hidden:
-                      isCompanionChat ||
-                      (!isComposerExpanded && activeSkill === null),
-                    content: (
+                      isCompanionChat || editingHistory || !isComposerExpanded,
+                    content: !editingHistory && (
                       <ComposerSkillsControl
-                        chatId={chatId}
                         disabled={isBuddyChat}
                         onOpenChange={handleComposerMenuOpenChange}
                       />

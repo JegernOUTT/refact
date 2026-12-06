@@ -30,6 +30,7 @@ import type { ChatEventEnvelope } from "../../services/refact/chatSubscription";
 import type { CommandCompletionResponse } from "../../services/refact/commands";
 import type { ExtRegistryResponse } from "../../services/refact/extensions";
 import { selectCurrentPage } from "../../features/Pages/pagesSlice";
+import { busProjectionReceived } from "../../services/refact/eventBus/store";
 
 import {
   server,
@@ -789,7 +790,66 @@ describe("ChatForm", () => {
     expect(fakeOnSubmit).toHaveBeenCalledWith(expected, "after_flow");
   });
 
-  test("shows registry skills in a new draft without treating slash completion as activation", async () => {
+  test("leaves Skills unpinned with an active skill and Automatic Off, and keeps normal Send", async () => {
+    const onSubmit = vi.fn();
+    const { store, user } = render(<App onSubmit={onSubmit} />, {
+      preloadedState: engineConfigState,
+    });
+    const { byKey } = store.getState().eventBus;
+    const skillProjection = Object.entries(byKey).find(
+      ([, projection]) => projection?.frame?.topic === "chat.skills",
+    );
+    if (!skillProjection?.[1]?.frame) throw new Error("Missing Skills fixture");
+    const [id, { frame }] = skillProjection;
+    act(() => {
+      store.dispatch(
+        busProjectionReceived({
+          id,
+          projection: {
+            ready: true,
+            frame: {
+              ...frame,
+              type: "snapshot",
+              payload: {
+                skills_available: 0,
+                skills_enabled: false,
+                skills_included: ["temporary:old-review"],
+                active_skill: "temporary:old-review",
+                active_skills: [
+                  {
+                    id: "temporary:old-review",
+                    revision: "r1",
+                    origin: "slash",
+                  },
+                ],
+                automatic_context_off: true,
+              },
+            },
+          },
+        }),
+      );
+    });
+
+    const textarea = screen.getByTestId("chat-form-textarea");
+    const skills = await screen.findByTestId("composer-skills-control");
+    expect(skills.closest('[data-composer-control="skills"]')).toHaveAttribute(
+      "data-hidden",
+      "true",
+    );
+    expect(skills).toHaveAccessibleName("Skills");
+    await user.type(textarea, "Hello");
+    expect(skills).toBeVisible();
+    expect(
+      screen.queryByText(
+        /add skills to this chat|automatic (skill )?context:? off|old-review/i,
+      ),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(onSubmit).toHaveBeenCalledWith("Hello\n", "after_flow");
+  });
+
+  test("discovers project Skills in a new draft without activation or sending", async () => {
     const registry: ExtRegistryResponse = {
       skills: [
         {
@@ -810,10 +870,12 @@ describe("ChatForm", () => {
       has_project_root: true,
     };
     const completion: CommandCompletionResponse = {
-      completions: ["/review"],
+      completions: ["/optimize", "/review"],
       completion_details: {
         "/review": {
           description: registry.skills[0].description,
+          argument_hint: "[path]",
+          source: "project_agents",
           kind: "skill",
         },
       },
@@ -837,23 +899,38 @@ describe("ChatForm", () => {
     const textarea = screen.getByTestId("chat-form-textarea");
     await user.type(textarea, "/");
     expect(await screen.findByText("/review")).toBeVisible();
+    await user.keyboard("{ArrowDown}");
+    expect(textarea).toHaveValue("/");
+    expect(onSubmit).not.toHaveBeenCalled();
     await user.keyboard("{Enter}");
-    expect(textarea).toHaveValue("/review ");
+    expect(textarea).toHaveValue("/review [path]");
     expect(onSubmit).not.toHaveBeenCalled();
 
-    const skills = await screen.findByTestId("composer-skills-control");
-    expect(skills).toHaveTextContent(/^Skills$/);
-    expect(skills).toHaveAccessibleName("Skills: No active skill");
+    const skills = await screen.findByRole("button", { name: "Skills" });
     await user.click(skills);
     expect(await screen.findByText("1 skill in registry")).toBeVisible();
-    expect(skills).toHaveAccessibleName("Skills: 1 skill in registry");
-    expect(screen.getByText("No active skill")).toBeVisible();
-    expect(screen.queryByText("No skills installed")).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Manage skills" }));
+    expect(skills).toHaveAccessibleName("Skills");
+    expect(textarea).toHaveValue("/review [path]");
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(
+      screen.queryByText(/add skills to this chat|no active skill/i),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Manage Skills" }));
     expect(selectCurrentPage(store.getState())).toEqual({
       name: "extensions",
       tab: "skills",
     });
+  });
+
+  test("submits a directly typed Skill without opening a discovery control", async () => {
+    const onSubmit = vi.fn();
+    const { user } = render(<App onSubmit={onSubmit} />, {
+      preloadedState: engineConfigState,
+    });
+    await user.type(screen.getByTestId("chat-form-textarea"), "/review src");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(onSubmit).toHaveBeenCalledWith("/review src\n", "after_flow");
   });
 
   test("accepting a slash command pastes it without submitting, then Enter sends it", async () => {
