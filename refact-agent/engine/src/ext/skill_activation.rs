@@ -1156,12 +1156,12 @@ pub(crate) fn next_skill_update_with_facts(
         if skill.temporary_snapshot.is_some() {
             text.push_str("Source: Snapshot enabled for this chat only. Activation does not grant tool permissions.\n");
         }
-        if let Some(dir) = &skill.companion_dir {
-            text.push_str(&format!("Skill directory: `{}`\n", dir.display()));
-        } else if let Some(remote) = &skill.remote {
+        // Keep host paths as activation provenance, not generated inline text.
+        // Explicit directory substitutions are already part of the authored instructions.
+        if let Some(remote) = &skill.remote {
             let (server, uri) = remote.provenance();
             text.push_str(&format!("Source: MCP server `{server}`, `{uri}`, revision `{}`. Remote text only; no local companion directory, hooks, shell expansion, or tool grants.\n", skill.pin.revision));
-        } else {
+        } else if skill.companion_dir.is_none() {
             text.push_str("Source: Shipped with Refact. Follow this guidance only within the current tool and approval policy.\n");
         }
         text.push('\n');
@@ -1282,7 +1282,16 @@ mod tests {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
-        write_pack(a.path(), "first-skill", "disable-model-invocation: true\nallowed-tools: [cat, activate_skill]\narguments: target", "FIRST: $ARGUMENTS ${target} $1 $ARGUMENTS[0] ${CLAUDE_SESSION_ID}");
+        write_pack(
+            a.path(),
+            "first-skill",
+            "disable-model-invocation: true\nallowed-tools: [cat, activate_skill]\narguments: target",
+            concat!(
+                "FIRST: $ARGUMENTS ${target} $1 $ARGUMENTS[0] ${CLAUDE_SESSION_ID}\n",
+                "Authored skill paths: ${REFACT_SKILL_DIR} | ${CLAUDE_SKILL_DIR}\n",
+                "Authored project paths: ${REFACT_PROJECT_DIR} | ${CLAUDE_PROJECT_DIR}",
+            ),
+        );
         write_pack(
             a.path(),
             "second-skill",
@@ -1305,6 +1314,10 @@ mod tests {
             .instructions
             .contains("FIRST: 'file name' --key='$1' file name file name file name activation-a"));
         assert_eq!(activation.pin.origin, Origin::Slash);
+        let dir = activation.companion_dir.as_deref().unwrap().display().to_string();
+        let root = activation.base_dir.as_deref().unwrap().display().to_string();
+        let authored_skill_paths = format!("Authored skill paths: {dir} | {dir}");
+        let authored_project_paths = format!("Authored project paths: {root} | {root}");
         assert!(
             expand_slash_command(app.clone(), "/second-skill", Some(&scope), "activation-a")
                 .await
@@ -1386,6 +1399,9 @@ mod tests {
             assert!(next_skill_update(&projected, &live.active_skill_instances, None).is_none());
             let notice = projected[1].content.content_text_only();
             assert!(notice.find("first-skill").unwrap() < notice.find("second-skill").unwrap());
+            assert!(notice.contains(&authored_skill_paths));
+            assert!(notice.contains(&authored_project_paths));
+            assert!(!notice.contains("Skill directory:"));
             let checkpoint = serde_json::to_value(&projected).unwrap();
             projected.push(next_skill_update(&projected, &[], None).unwrap());
             assert_eq!(serde_json::to_value(&projected[..2]).unwrap(), checkpoint);
