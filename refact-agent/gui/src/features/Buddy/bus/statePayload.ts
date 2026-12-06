@@ -67,6 +67,7 @@ const conversations = z.object({
     z.object({
       id: text,
       kind: text,
+      flow: text.optional(),
       title: text,
       created_at: text,
       updated_at: text,

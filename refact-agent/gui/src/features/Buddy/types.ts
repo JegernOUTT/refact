@@ -1311,6 +1311,7 @@ export interface BuddyConversationMeta {
 export interface BuddyConversationEntry {
   id: string;
   kind: string;
+  flow?: string;
   title: string;
   created_at: string;
   updated_at: string;
