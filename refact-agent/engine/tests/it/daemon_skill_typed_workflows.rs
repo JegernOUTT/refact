@@ -98,7 +98,7 @@ async fn next(rx: &mut mpsc::UnboundedReceiver<Wire>, prompt: &str, user: &str) 
     assert_eq!(
         messages
             .iter()
-            .filter(|m| m["role"] == "user" && content(m).contains(user))
+            .filter(|m| m["role"] == "user" && m["content"] == user)
             .count(),
         1,
         "wrong user turn for {user}: {messages:?}"
