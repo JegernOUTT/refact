@@ -1,0 +1,70 @@
+.panel,
+.group,
+.results {
+  display: grid;
+  gap: var(--rf-space-2);
+  min-width: 0;
+}
+
+.panel {
+  padding: var(--rf-panel-pad);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-card);
+  overflow-wrap: anywhere;
+}
+
+.group {
+  margin: 0;
+  padding: var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-card);
+}
+
+.group legend {
+  padding-inline: var(--rf-space-1);
+  font-weight: var(--rf-weight-semibold);
+}
+
+.group > button {
+  justify-self: start;
+}
+
+.fixture {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--rf-space-1);
+}
+
+.fixture > div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--rf-space-2);
+}
+
+.panel :where(h3, h4, h5, p, ul, ol) {
+  margin: 0;
+}
+
+.results :where(ul, ol) {
+  padding-inline-start: var(--rf-space-4);
+}
+
+.outcomes {
+  display: grid;
+  gap: var(--rf-space-2);
+}
+
+.caseHeading {
+  font-size: var(--rf-text-2);
+  font-weight: var(--rf-weight-semibold);
+}
+
+.literal {
+  white-space: pre-wrap;
+}

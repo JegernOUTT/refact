@@ -108,6 +108,7 @@ pub struct IntegrationServices {
         Arc<AMutex<HashMap<String, Arc<AMutex<Box<dyn IntegrationSession>>>>>>,
     pub browser_runtimes: Arc<AMutex<HashMap<String, Arc<AMutex<BrowserRuntime>>>>>,
     pub ext_cache_generation: Arc<AtomicU64>,
+    pub(crate) skill_review_stages: Arc<crate::ext::skill_review::InstallStages>,
     pub project_registry_cache: Arc<StdRwLock<RegistryCacheManager>>,
     pub git_operations_abort_flag: Arc<AtomicBool>,
 }
@@ -1179,6 +1180,12 @@ impl AppToolRegistry {
         tool_name: &str,
     ) -> Option<&'a refact_tool_api::ToolDesc> {
         let resolved = crate::llm::adapters::claude_code_compat::cc_resolve_tool_name(tool_name);
+        if [tool_name, resolved.as_str()]
+            .into_iter()
+            .any(crate::python_tool::skill_tools::is_skill_only_name)
+        {
+            return None;
+        }
         catalog
             .index
             .tools

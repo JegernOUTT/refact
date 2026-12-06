@@ -1,0 +1,25 @@
+.panel {
+  margin-block: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.panel summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.results {
+  max-height: 22rem;
+  overflow: auto;
+}
+
+.results p {
+  margin-block: 0.25rem;
+}

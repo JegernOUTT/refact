@@ -215,6 +215,8 @@ export function normalizeLegacyMode(mode: string | undefined): ChatModeId {
       return "agent";
     case "CONFIGURE":
       return "configurator";
+    case "BRAINSTORM":
+      return "brainstorming";
     case "PROJECT_SUMMARY":
       return "setup";
     case "SETUP":
@@ -224,8 +226,7 @@ export function normalizeLegacyMode(mode: string | undefined): ChatModeId {
     case "TASK_AGENT":
       return "task_agent";
     default:
-      if (mode === mode.toLowerCase()) return mode;
-      return DEFAULT_MODE;
+      return mode;
   }
 }
 

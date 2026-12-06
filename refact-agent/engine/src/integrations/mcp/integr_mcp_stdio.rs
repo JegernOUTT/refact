@@ -322,6 +322,13 @@ impl IntegrationTrait for IntegrationMCPUnified {
         }
     }
 
+    fn mcp_config_path(&self) -> Option<&str> {
+        match &self.inner {
+            UnifiedMCPInner::Stdio(integration) => integration.mcp_config_path(),
+            UnifiedMCPInner::Http(integration) => integration.mcp_config_path(),
+        }
+    }
+
     async fn integr_tools(
         &self,
         integr_name: &str,

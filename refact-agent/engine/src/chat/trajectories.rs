@@ -3135,6 +3135,7 @@ fn is_known_trajectory_top_level_key(key: &str) -> bool {
             | "codex_developer_instructions"
             | "parallel_tool_calls"
             | "active_skill"
+            | "active_skills"
             | "auto_enrichment_enabled"
             | "code_mode_enabled"
             | "buddy_meta"
@@ -3280,6 +3281,14 @@ async fn safe_new_nested_trajectory_file(
 ) -> Result<PathBuf, String> {
     validate_trajectory_id(chat_id).map_err(|e| e.message)?;
     let base = normal_chat_trajectories_dir(gcx, link_type).await?;
+    new_nested_trajectory_file_in(base, chat_id, root_chat_id).await
+}
+
+async fn new_nested_trajectory_file_in(
+    base: PathBuf,
+    chat_id: &str,
+    root_chat_id: Option<&str>,
+) -> Result<PathBuf, String> {
     ensure_legacy_flat_slot_is_safe(&base, chat_id).await?;
     let folder = chat_folder_name(chat_id, root_chat_id);
     let dir = base.join(folder);
@@ -4065,9 +4074,11 @@ async fn load_pinned_trajectory(
             .get("generation_baseline")
             .and_then(|value| serde_json::from_value(value.clone()).ok()),
         mode: crate::yaml_configs::customization_registry::map_legacy_mode_to_id(
-            t.get("mode").and_then(|v| v.as_str()).unwrap_or("agent"),
-        )
-        .to_string(),
+            // Very old snapshots may only have tool_use. Keep the legacy restriction.
+            t.get("mode").and_then(|v| v.as_str()).filter(|id| !id.trim().is_empty())
+                .or_else(|| t.get("tool_use").and_then(|v| v.as_str()).filter(|id| !id.trim().is_empty()))
+                .unwrap_or("agent"),
+        ).to_owned(),
         tool_use: t
             .get("tool_use")
             .and_then(|v| v.as_str())
@@ -4156,6 +4167,8 @@ async fn load_pinned_trajectory(
             .get("active_skill")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
+        active_skills: t.get("active_skills").and_then(|v| serde_json::from_value(v.clone()).ok()),
+        skills_status: None,
 
         auto_enrichment_enabled: t.get("auto_enrichment_enabled").and_then(|v| v.as_bool()),
         code_mode_enabled: t.get("code_mode_enabled").and_then(|v| v.as_bool()),
@@ -4857,6 +4870,19 @@ pub(crate) async fn save_initial_task_chat(
     task_meta: TaskMeta,
     creation: Option<&str>,
 ) -> Result<(), String> {
+    let active_skills = if mode == "task_planner" && task_meta.role == "planner" && creation.is_some() {
+        // Only board-authorized creation pre-seeds a planner. Custom prompt overrides
+        // stay on the compatibility path; model-specific overrides are checked at render.
+        let config = crate::yaml_configs::customization_registry::get_mode_config(
+            gcx.clone(), "task_planner", None,
+        ).await;
+        match config.and_then(|config| crate::ext::skill_activation::StartupWorkflow::for_prompt(mode, &config.prompt)) {
+            Some(workflow) => Some(vec![workflow.pin()?]),
+            None => None,
+        }
+    } else {
+        None
+    };
     let snapshot = TrajectorySnapshot {
         generation_baseline: None,
         persistence: None,
@@ -4906,6 +4932,7 @@ pub(crate) async fn save_initial_task_chat(
         sent_provider_history: None,
         codex_developer_instructions: true,
         active_skill: None,
+        active_skills,
         buddy_meta: None,
         auto_compact_enabled: None,
         frozen_request_prefix: None,
@@ -4920,7 +4947,7 @@ pub(crate) async fn save_initial_task_chat(
         empty_prompt_governance: None,
     };
 
-    match persist_trajectory_snapshot(gcx, snapshot, None, false, None, creation).await? {
+    match persist_trajectory_snapshot(gcx, snapshot, None, false, None, creation, None).await? {
         Some(publication) => publication.publish().await,
         None => Ok(()),
     }
@@ -5008,7 +5035,8 @@ pub async fn save_trajectory_as_checked(
         previous_response_id: thread.previous_response_id.clone(),
         sent_provider_history: thread.sent_provider_history.clone(),
         codex_developer_instructions: thread.codex_developer_instructions,
-        active_skill: thread.active_skill.clone(),
+        active_skill: thread.primary_skill().map(str::to_owned),
+        active_skills: thread.active_skills.clone(),
         auto_enrichment_enabled: thread.auto_enrichment_enabled,
         code_mode_enabled: thread.code_mode_enabled,
         buddy_meta: thread.buddy_meta.clone(),
@@ -5027,9 +5055,57 @@ pub async fn save_trajectory_as_checked(
     save_trajectory_snapshot(gcx, snapshot).await
 }
 
+/// Use the source's verified project, not whichever workspace is listed first.
+/// A backed global chat stays global; an unbound fresh chat retains the default.
+pub(crate) async fn continuation_destination_dir(
+    gcx: Arc<GlobalContext>,
+    source_root: Option<&Path>,
+    source_chat_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(root) = source_root {
+        let root = dunce::canonicalize(root).map_err(|error| error.to_string())?;
+        for project in get_project_dirs(gcx.clone()).await {
+            if dunce::canonicalize(&project).is_ok_and(|project| project == root) {
+                return Ok(Some(root.join(".refact").join("trajectories")));
+            }
+        }
+        return Err("The source chat's project is not open in this engine".into());
+    }
+    if let Some(source) = find_normal_snapshot_file(gcx.clone(), source_chat_id, None, true).await {
+        let global = get_global_trajectories_dir(gcx).await;
+        if canonical_child_path_under_root(&global, &source.path).await.is_ok() {
+            return Ok(Some(global));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+pub(crate) async fn save_continuation_snapshot(
+    gcx: Arc<GlobalContext>,
+    snapshot: TrajectorySnapshot,
+    destination_dir: &Path,
+) -> Result<(), String> {
+    save_new_continuation_snapshot(gcx, snapshot, Some(destination_dir)).await
+}
+
+pub(crate) async fn save_new_continuation_snapshot(
+    gcx: Arc<GlobalContext>,
+    snapshot: TrajectorySnapshot,
+    destination_dir: Option<&Path>,
+) -> Result<(), String> {
+    let empty_pin = TrajectoryDiskPin { path: None, stamp: None };
+    persist_trajectory_snapshot(gcx, snapshot, None, false, Some(&empty_pin), None, destination_dir)
+        .await?
+        .ok_or("Continuation destination has no snapshot")?
+        .publish()
+        .await
+}
+
 pub(crate) async fn stage_transition(
     gcx: Arc<GlobalContext>,
     snapshot: TrajectorySnapshot,
+    destination_dir: Option<&Path>,
 ) -> Result<TrajectoryDiskPin, String> {
     let empty_pin = TrajectoryDiskPin {
         path: None,
@@ -5042,6 +5118,7 @@ pub(crate) async fn stage_transition(
         false,
         Some(&empty_pin),
         Some(INACTIVE_TRANSITION),
+        destination_dir,
     )
     .await?
     .ok_or("Transition destination has no snapshot")?;
@@ -5062,8 +5139,9 @@ pub(crate) async fn activate_transition(
     gcx: Arc<GlobalContext>,
     snapshot: TrajectorySnapshot,
     pin: &TrajectoryDiskPin,
+    destination_dir: Option<&Path>,
 ) -> Result<(), String> {
-    persist_trajectory_snapshot(gcx, snapshot, None, false, Some(pin), None)
+    persist_trajectory_snapshot(gcx, snapshot, None, false, Some(pin), None, destination_dir)
         .await?
         .ok_or("Transition destination has no snapshot")?
         .publish()
@@ -5458,6 +5536,9 @@ fn trajectory_value_from_snapshot(
     if let Some(parallel) = snapshot.parallel_tool_calls {
         trajectory["parallel_tool_calls"] = json!(parallel);
     }
+    if let Some(ref active) = snapshot.active_skills {
+        trajectory["active_skills"] = json!(active);
+    }
     if let Some(ref skill) = snapshot.active_skill {
         trajectory["active_skill"] = serde_json::Value::String(skill.clone());
     }
@@ -5726,6 +5807,7 @@ async fn persist_trajectory_snapshot_file(
     message_count: usize,
     serialize_span: perf_diagnostics::PerfSpan,
     expected: Option<&TrajectoryDiskPin>,
+    destination_dir: Option<&Path>,
 ) -> Result<SavedSnapshotFile, String> {
     let mut first_span = Some(serialize_span);
     for _ in 0..4 {
@@ -5746,6 +5828,7 @@ async fn persist_trajectory_snapshot_file(
             message_count,
             span,
             expected,
+            destination_dir,
         )
         .await?
         {
@@ -5777,6 +5860,7 @@ async fn persist_trajectory_snapshot_file_coordinated(
     message_count: usize,
     mut serialize_span: perf_diagnostics::PerfSpan,
     expected: Option<&TrajectoryDiskPin>,
+    destination_dir: Option<&Path>,
 ) -> Result<SnapshotPersistAttempt, String> {
     let bound_task = crate::tasks::storage::bound_task_matches(
         snapshot
@@ -5821,6 +5905,8 @@ async fn persist_trajectory_snapshot_file_coordinated(
         safe_new_buddy_trajectory_file(gcx.clone(), &snapshot.chat_id).await
     } else if let Some(path) = existing_no_meta_path.as_ref() {
         Ok(path.clone())
+    } else if let Some(base) = destination_dir {
+        new_nested_trajectory_file_in(base.to_owned(), &snapshot.chat_id, snapshot.root_chat_id.as_deref()).await
     } else {
         safe_new_nested_trajectory_file(
             gcx.clone(),
@@ -6377,6 +6463,7 @@ async fn save_trajectory_snapshot_inner_options(
         allow_background_generation,
         None,
         None,
+        None,
     )
     .await?
     {
@@ -6399,6 +6486,7 @@ async fn persist_trajectory_snapshot(
     allow_background_generation: bool,
     expected: Option<&TrajectoryDiskPin>,
     initial_planner_creation: Option<&str>,
+    destination_dir: Option<&Path>,
 ) -> Result<Option<SnapshotPublication>, String> {
     validate_trajectory_id(&snapshot.chat_id).map_err(|e| e.message)?;
     let chat_id = snapshot.chat_id.clone();
@@ -6454,6 +6542,9 @@ async fn persist_trajectory_snapshot(
         )
         .await?;
     let mut trajectory = trajectory_value_from_snapshot(&snapshot, messages_json)?;
+    if let Some(scope) = &snapshot.admission_scope {
+        trajectory["admission_scope"] = json!(scope);
+    }
     if let Some(creation) = initial_planner_creation {
         trajectory[INITIAL_PLANNER_CREATION_KEY] = json!(creation);
     }
@@ -6475,6 +6566,7 @@ async fn persist_trajectory_snapshot(
             message_count,
             serialize_span,
             expected,
+            destination_dir,
         )
         .await?;
     Ok(Some(SnapshotPublication {
@@ -7372,6 +7464,11 @@ fn apply_external_delete_to_session(
         id: chat_id.to_string(),
         ..Default::default()
     };
+    session.temporary_skills.clear();
+    session.active_skill_instances.clear();
+    session.skill_model_index.clear();
+    session.skill_load_diagnostics = Default::default();
+    session.mcp_skill_index_servers.clear();
     session.reset_settings_incarnation();
     session.runtime.code_mode = None;
     session.created_at = chrono::Utc::now().to_rfc3339();
@@ -7424,6 +7521,12 @@ fn apply_loaded_external_update_to_session(
     session.runtime.recovery = loaded.recovery;
     session.recovery_budget = None;
     session.thread = loaded.thread;
+    session.thread.active_skill = session.thread.active_skills.as_ref().and_then(|skills| skills.first()).map(|skill| skill.id.clone());
+    session.temporary_skills.clear();
+    session.active_skill_instances.clear();
+    session.skill_model_index.clear();
+    session.skill_load_diagnostics = Default::default();
+    session.mcp_skill_index_servers.clear();
     session.runtime.code_mode = None;
     session.reset_compaction_runtime_state();
     session.set_goal_ledger(loaded.goal_ledger);
@@ -13891,6 +13994,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_policy_resume_keeps_restricted_and_custom_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gcx, _) = make_app_with_workspace(dir.path()).await;
+        for (chat_id, mode, tool_use, expected) in [
+            ("legacy-read-only", None, "NO_TOOLS", "explore"),
+            ("legacy-ask", Some("ASK"), "agent", "ask"),
+            ("legacy-custom", Some("custom-read-only"), "agent", "custom-read-only"),
+            ("legacy-invalid", Some("unknown policy"), "agent", "unknown policy"),
+        ] {
+            let mut legacy = sample_trajectory(chat_id, "Legacy chat", "2024-01-01T00:00:00Z");
+            legacy.as_object_mut().unwrap().remove("mode");
+            if let Some(mode) = mode {
+                legacy["mode"] = json!(mode);
+            }
+            legacy["tool_use"] = json!(tool_use);
+            let path = nested_trajectory_path(dir.path(), chat_id, chat_id);
+            tokio::fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+            let bytes = serde_json::to_vec(&legacy).unwrap();
+            tokio::fs::write(&path, &bytes).await.unwrap();
+            let loaded = load_trajectory_for_chat(gcx.clone(), chat_id).await.unwrap();
+            assert_eq!(loaded.thread.mode, expected, "{chat_id}");
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+        }
+    }
+
+    #[tokio::test]
     async fn trajectory_boost_reasoning_restores_legacy_explicit_and_missing_fields() {
         let dir = tempfile::tempdir().unwrap();
         let (gcx, _) = make_app_with_workspace(dir.path()).await;
@@ -14914,6 +15043,7 @@ mod tests {
             sent_provider_history: None,
             codex_developer_instructions: true,
             active_skill: None,
+            active_skills: None,
             auto_enrichment_enabled: None,
             code_mode_enabled: None,
             buddy_meta: None,
@@ -21032,6 +21162,8 @@ mod tests {
                 codex_developer_instructions: true,
                 browser_meta: None,
                 active_skill: None,
+                active_skills: None,
+                skills_status: None,
                 auto_enrichment_enabled: None,
                 code_mode_enabled: None,
                 buddy_meta: None,
@@ -21147,7 +21279,16 @@ mod tests {
             post_tool_side_effects: VecDeque::new(),
             active_command: ActiveCommandContext::default(),
             skills_available_count: 0,
+            skill_model_index: String::new(),
+            skill_load_diagnostics: Default::default(),
+            mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),
+            temporary_skills: Default::default(),
+            active_skill_instances: Vec::new(),
+            pending_skill_invocation: None,
+            skill_invocation: None,
+            background_skill_fork: None,
+            scheduled_skill_job: None,
             post_turn_task_handles: Vec::new(),
             openai_codex_websocket: Default::default(),
             suppress_auto_enrichment_for_next_turn: false,
@@ -21233,6 +21374,7 @@ mod tests {
                 recovery_policy: None,
                 id: "skill-test".to_string(),
                 active_skill: Some("my-skill".to_string()),
+                active_skills: None,
                 ..Default::default()
             },
             messages: vec![ChatMessage::new("user".to_string(), "Hello".to_string())],
@@ -21341,7 +21483,16 @@ mod tests {
             post_tool_side_effects: VecDeque::new(),
             active_command: ActiveCommandContext::default(),
             skills_available_count: 0,
+            skill_model_index: String::new(),
+            skill_load_diagnostics: Default::default(),
+            mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),
+            temporary_skills: Default::default(),
+            active_skill_instances: Vec::new(),
+            pending_skill_invocation: None,
+            skill_invocation: None,
+            background_skill_fork: None,
+            scheduled_skill_job: None,
             post_turn_task_handles: Vec::new(),
             openai_codex_websocket: Default::default(),
             suppress_auto_enrichment_for_next_turn: false,
@@ -21968,8 +22119,7 @@ mod tests {
             client_message_id: Some("optimistic-browser".into()),
             context_files: vec![],
             suppress_auto_enrichment: false,
-            skill_activation_name: None,
-            skill_context_msg: None,
+            skill_activation: None,
         });
 
         save_trajectory_snapshot(gcx.clone(), trajectory_snapshot_from_session(&session))
@@ -22165,6 +22315,7 @@ mod tests {
             sent_provider_history: None,
             codex_developer_instructions: true,
             active_skill: None,
+            active_skills: None,
             auto_enrichment_enabled: None,
             code_mode_enabled: None,
             buddy_meta: None,

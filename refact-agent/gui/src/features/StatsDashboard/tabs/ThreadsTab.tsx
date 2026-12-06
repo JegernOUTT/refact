@@ -193,7 +193,6 @@ export const ThreadsTab: React.FC<Props> = ({ dateRange }) => {
                 <th className={styles.th}>Title</th>
                 <th className={styles.th}>Model</th>
                 <th className={styles.th}>Provider</th>
-                <th className={styles.th}>Mode</th>
                 <th className={styles.th}>Status</th>
                 <th className={styles.th}>
                   <button
@@ -245,7 +244,6 @@ export const ThreadsTab: React.FC<Props> = ({ dateRange }) => {
                   </td>
                   <td className={styles.td}>{getModelName(c.model)}</td>
                   <td className={styles.td}>{getProvider(c.model)}</td>
-                  <td className={styles.td}>{c.mode}</td>
                   <td className={styles.td}>
                     {c.session_state ? (
                       <Badge tone={getStatusTone(c.session_state)}>

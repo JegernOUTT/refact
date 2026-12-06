@@ -1,6 +1,10 @@
 pub mod competitor_import;
 pub mod config_dirs;
 pub mod extensions_marketplace;
+pub mod skill_catalogs;
+pub(crate) mod skill_sources;
+pub(crate) mod skill_review;
+pub(crate) mod skill_update;
 pub mod hooks;
 #[cfg(test)]
 mod hooks_cache_key_tests;
@@ -10,6 +14,10 @@ pub mod operator_service;
 pub mod plugins;
 pub mod skills;
 pub mod skills_context;
+pub(crate) mod skill_activation;
+pub(crate) mod skill_invocation;
+pub(crate) mod skill_load_diagnostics;
+pub(crate) mod temporary_skills;
 pub mod skills_matcher;
 pub mod slash_commands;
 pub mod slash_expand;

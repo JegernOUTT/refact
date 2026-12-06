@@ -629,6 +629,7 @@ fn goal_verifier_prepare_inputs_from_parts(
         code_mode_engine_restricted: false,
         code_mode: false,
         code_mode_execution_tools: None,
+        optional_skill_catalog: None,
     };
     GoalVerifierPrepareInputs {
         thread,

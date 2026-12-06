@@ -7,7 +7,7 @@ use crate::chat::handlers::instant_settings::{published_caps, verify_session_loc
 use crate::chat::{browser_decisions, delivery, session, trajectories, types};
 use crate::ext::hooks::HookEvent;
 use crate::ext::hooks_runner::{ControlVerdict, HookPayload, PromptHookCaptureError, PromptHookCheck, PromptHookView, run_pinned_prompt_hooks};
-use crate::ext::skills_context::{expand_skill_includes, SKILLS_CONTEXT_MARKER};
+use crate::ext::skill_activation::Activation;
 use crate::ext::slash_expand::expand_slash_command;
 use refact_buddy_core::user_action::UserAction;
 
@@ -59,6 +59,7 @@ pub(super) async fn prepare_user_message_for_test(
 ) -> PreparedUserMessage {
     prepare_user_message(context, content, vec![], vec![], false, None, vec![])
         .await
+        .unwrap()
         .0
 }
 
@@ -669,6 +670,20 @@ pub(super) async fn handle_selected_command(
         ChatCommand::PatchMessages {
             patch,
         } => Box::pin(handle_patch_messages(&context, patch)).await,
+        ChatCommand::StartCompressionContinuation {} => {
+            // If an explicit turn got ahead of this command, never answer it again.
+            if !fresh_compression_child(&*context.session_arc.lock().await) {
+                return QueueCommandOutcome::Continue;
+            }
+            let enrichment = prepare_session_preamble_and_knowledge(
+                context.app.clone(), context.session_arc.clone(),
+            ).await;
+            if aborted_before_start_generation(&context.session_arc).await {
+                return QueueCommandOutcome::Continue;
+            }
+            start_generation_with_enrichment(context.app, context.session_arc, enrichment).await;
+            QueueCommandOutcome::Finished
+        }
         ChatCommand::Regenerate {} => Box::pin(handle_regenerate(&context, goal_wake)).await,
         ChatCommand::RestoreMessages {
             messages,
@@ -2237,6 +2252,17 @@ async fn handle_browser_context_decision(
             return QueueCommandOutcome::Continue;
         }
     };
+    let resolved_skill = if let Some(pin) = &pending.skill_activation {
+        match crate::ext::skill_activation::resolve_chat_pin(&app, &session_arc, pin).await {
+            Ok(skill) => Some(skill),
+            Err(error) => {
+                reject_unappended_send(&mut *session_arc.lock().await, request_id, error);
+                return QueueCommandOutcome::Continue;
+            }
+        }
+    } else {
+        None
+    };
 
     let browser_chat_id = {
         let session = session_arc.lock().await;
@@ -2323,9 +2349,6 @@ async fn handle_browser_context_decision(
                 input.push(screenshot);
             }
         }
-        if let Some(skill_msg) = pending.skill_context_msg.clone() {
-            input.push(skill_msg);
-        }
         if let Some(files) = manual_context_files_message(&pending.context_files) {
             input.push(files);
         }
@@ -2347,8 +2370,10 @@ async fn handle_browser_context_decision(
         session.live_diagnostics.accept(std::time::Instant::now());
         note_user_turn_resets_goal_pursuit(&mut session);
 
-        if let Some(ref skill_name) = pending.skill_activation_name {
-            session.set_active_skill(skill_name.clone());
+        if let Some(activation) = resolved_skill {
+            if let Err(error) = session.admit_skill_invocation(activation) {
+                session.append_error_message_deduped(&error);
+            }
         }
         session.set_runtime_state(SessionState::Idle, None);
         crate::buddy::decision_receipts::transition(&mut session, &request_id, "applied", None);
@@ -2438,8 +2463,8 @@ pub(super) struct PreparedUserMessage {
     suppress_auto_enrichment: bool,
     client_message_id: Option<String>,
     app_context_ids: Vec<String>,
-    skill_activation_name: Option<String>,
-    skill_context_msg: Option<ChatMessage>,
+    skill_activation: Option<Activation>,
+    skill_error: Option<String>,
     browser_chat_id: String,
     browser_ctx_result: Option<(browser_context::BrowserContextMessages, bool)>,
 }
@@ -2632,8 +2657,8 @@ async fn handle_user_message(
                 suppress_auto_enrichment,
                 client_message_id,
                 app_context_ids,
-                skill_activation_name: None,
-                skill_context_msg: None,
+                skill_activation: None,
+                skill_error: None,
                 browser_chat_id: chat_id.clone(),
                 browser_ctx_result: None,
             },
@@ -2650,7 +2675,7 @@ async fn handle_user_message(
         };
         drop(_owner);
         drop(session);
-        Box::pin(prepare_user_message(
+        match Box::pin(prepare_user_message(
             context,
             content,
             attachments,
@@ -2658,9 +2683,18 @@ async fn handle_user_message(
             suppress_auto_enrichment,
             client_message_id,
             app_context_ids,
-        ))
-        .await
+        )).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                reject_unappended_send(&mut *context.session_arc.lock().await, &context.request_id, error);
+                return QueueCommandOutcome::Continue;
+            }
+        }
     };
+    if let Some(error) = &prepared.skill_error {
+        reject_unappended_send(&mut *context.session_arc.lock().await, &context.request_id, error.clone());
+        return QueueCommandOutcome::Continue;
+    }
     if appended.is_none()
         && !prepared.app_context_ids.is_empty()
         && prepared
@@ -2939,64 +2973,53 @@ async fn prepare_user_message(
     suppress_auto_enrichment: bool,
     client_message_id: Option<String>,
     app_context_ids: Vec<String>,
-) -> (PreparedUserMessage, Option<BrowserPreparation>) {
+) -> Result<(PreparedUserMessage, Option<BrowserPreparation>), String> {
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
     let mut skill_activation_info = None;
+    let mut skill_error = None;
     if let Some(text) = content.as_str() {
-        match expand_slash_command(app.clone(), text).await {
+        let (scope, chat_id) = {
+            let session = session_arc.lock().await;
+            (crate::worktrees::scope::ExecutionScope::from_thread(&session.thread), session.chat_id.clone())
+        };
+        let remote_slash = crate::ext::slash_expand::remote_slash_parts(text).is_some();
+        let expanded = if remote_slash && (context.native_guard.is_some() || context.supervision_guard.is_some()
+            || context.request_id.starts_with(refact_chat_history::history_gates::ENGINE_REQUEST_PREFIX)) {
+            Err("MCP skills require direct user invocation".into())
+        } else {
+            expand_slash_command(app.clone(), text, scope.as_ref(), &chat_id).await
+        };
+        match expanded {
             Ok(Some(expanded)) => {
                 skill_activation_info = expanded.skill_to_activate;
                 content = serde_json::Value::String(expanded.expanded_text);
                 let mut session = session_arc.lock().await;
-                session.active_command = ActiveCommandContext {
-                    name: expanded.source_command,
-                    allowed_tools: expanded.allowed_tools,
-                    model_override: expanded.model_override,
-                    context_fork: expanded.context_fork,
+                session.active_command = if skill_activation_info.is_some() {
+                    ActiveCommandContext::default()
+                } else {
+                    ActiveCommandContext {
+                        name: expanded.source_command,
+                        allowed_tools: expanded.allowed_tools,
+                        model_override: expanded.model_override,
+                        context_fork: expanded.context_fork,
+                    }
                 };
             }
             Ok(None) => {
                 let mut session = session_arc.lock().await;
-                if session.thread.active_skill.is_none() {
-                    session.active_command = ActiveCommandContext::default();
-                }
+                session.active_command = ActiveCommandContext::default();
             }
             Err(e) => {
-                warn!("slash command expansion error: {}", e);
                 let mut session = session_arc.lock().await;
-                if session.thread.active_skill.is_none() {
-                    session.active_command = ActiveCommandContext::default();
+                session.active_command = ActiveCommandContext::default();
+                if remote_slash {
+                    return Err(e);
                 }
+                skill_error = Some(e);
             }
         }
     }
-
-    let skill_activation_name: Option<String> =
-        skill_activation_info.as_ref().map(|i| i.name.clone());
-    let skill_context_msg = if let Some(info) = skill_activation_info {
-        let body = expand_skill_includes(&info.body, &info.skill_dir).await;
-        let line_count = body.lines().count().max(1);
-        Some(ChatMessage {
-            message_id: Uuid::new_v4().to_string(),
-            role: "context_file".to_string(),
-            content: ChatContent::ContextFiles(vec![ContextFile {
-                file_name: format!("skill://{}", info.name),
-                file_content: body,
-                line1: 1,
-                line2: line_count,
-                file_rev: None,
-                symbols: vec![],
-                gradient_type: 0,
-                usefulness: 95.0,
-                skip_pp: true,
-            }]),
-            tool_call_id: SKILLS_CONTEXT_MARKER.to_string(),
-            ..Default::default()
-        })
-    } else {
-        None
-    };
 
     let (has_browser_meta, attach_screenshot_on_send, browser_preparation) = {
         let mut session = session_arc.lock().await;
@@ -3039,12 +3062,12 @@ async fn prepare_user_message(
         suppress_auto_enrichment,
         client_message_id,
         app_context_ids,
-        skill_activation_name,
-        skill_context_msg,
+        skill_activation: skill_activation_info,
+        skill_error,
         browser_chat_id,
         browser_ctx_result,
     };
-    (prepared, browser_preparation)
+    Ok((prepared, browser_preparation))
 }
 
 #[cfg(test)]
@@ -3109,8 +3132,7 @@ async fn handle_oversized_browser_context(
     let context_files = &prepared.context_files;
     let suppress_auto_enrichment = prepared.suppress_auto_enrichment;
     let client_message_id = &prepared.client_message_id;
-    let skill_activation_name = &prepared.skill_activation_name;
-    let skill_context_msg = &prepared.skill_context_msg;
+    let skill_activation = &prepared.skill_activation;
     let browser_chat_id = &prepared.browser_chat_id;
     let browser_ctx_result = &prepared.browser_ctx_result;
     let is_oversize = browser_ctx_result
@@ -3141,8 +3163,7 @@ async fn handle_oversized_browser_context(
                     client_message_id: client_message_id.clone(),
                     context_files: context_files.clone(),
                     suppress_auto_enrichment,
-                    skill_activation_name: skill_activation_name.clone(),
-                    skill_context_msg: skill_context_msg.clone(),
+                    skill_activation: skill_activation.as_ref().map(|activation| activation.pin.clone()),
                 };
                 let event = ChatEvent::BrowserContextOversize {
                     total_bytes: action_bytes + console_bytes + network_bytes + mutation_bytes,
@@ -3378,8 +3399,8 @@ async fn finish_user_message(
         suppress_auto_enrichment,
         client_message_id,
         app_context_ids,
-        skill_activation_name,
-        skill_context_msg,
+        skill_activation,
+        skill_error: _,
         browser_chat_id: _,
         browser_ctx_result,
     } = prepared;
@@ -3437,9 +3458,7 @@ async fn finish_user_message(
                 );
                 return false;
             }
-            if session.thread.active_skill.is_none() {
-                session.active_command = ActiveCommandContext::default();
-            }
+            session.active_command = ActiveCommandContext::default();
         }
         let mut pin = session
             .settings
@@ -3462,9 +3481,6 @@ async fn finish_user_message(
             if let Some(screenshot) = ctx_messages.screenshot {
                 input.push(screenshot);
             }
-        }
-        if let Some(skill_msg) = skill_context_msg {
-            input.push(skill_msg);
         }
         if appended.is_none() {
             input.extend(user_context_batch(
@@ -3543,8 +3559,10 @@ async fn finish_user_message(
             session.suppress_auto_enrichment_for_next_turn = true;
         }
 
-        if let Some(ref skill_name) = skill_activation_name {
-            session.set_active_skill(skill_name.clone());
+        if let Some(activation) = skill_activation {
+            if let Err(error) = session.admit_skill_invocation(activation) {
+                session.append_error_message_deduped(&error);
+            }
         }
     }
 
@@ -3626,8 +3644,8 @@ mod legacy_planner_use_tests {
             suppress_auto_enrichment: true,
             client_message_id: None,
             app_context_ids: vec![],
-            skill_activation_name: None,
-            skill_context_msg: None,
+            skill_activation: None,
+            skill_error: None,
             browser_chat_id: context.session_arc.lock().await.chat_id.clone(),
             browser_ctx_result: None,
         };
@@ -3923,8 +3941,7 @@ mod queued_browser_tests {
             client_message_id: Some(format!("{content}-client")),
             context_files: vec![],
             suppress_auto_enrichment: false,
-            skill_activation_name: None,
-            skill_context_msg: None,
+            skill_activation: None,
         }
     }
 
@@ -4042,8 +4059,8 @@ mod queued_browser_tests {
             suppress_auto_enrichment: false,
             client_message_id: None,
             app_context_ids: Vec::new(),
-            skill_activation_name: None,
-            skill_context_msg: None,
+            skill_activation: None,
+            skill_error: None,
             browser_chat_id: "browser-context-order".into(),
             browser_ctx_result: Some((
                 browser_context::BrowserContextMessages {
@@ -4463,8 +4480,8 @@ mod recovery_acceptance_regressions {
             suppress_auto_enrichment: true,
             client_message_id: None,
             app_context_ids: vec![],
-            skill_activation_name: None,
-            skill_context_msg: None,
+            skill_activation: None,
+            skill_error: None,
             browser_chat_id: "test".into(),
             browser_ctx_result: None,
         }
@@ -4639,8 +4656,7 @@ mod recovery_acceptance_regressions {
             client_message_id: None,
             context_files: vec![],
             suppress_auto_enrichment: true,
-            skill_activation_name: None,
-            skill_context_msg: None,
+            skill_activation: None,
         });
         let workspace = tempfile::tempdir().unwrap();
         *context
@@ -4790,7 +4806,7 @@ mod recovery_acceptance_regressions {
             None,
             vec![],
         )
-        .await;
+        .await.unwrap();
         assert!(add_user_messages(&context, prepared).await);
         let session = context.session_arc.lock().await;
         assert!(session.runtime.recovery.is_none());

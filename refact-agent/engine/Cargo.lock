@@ -5447,6 +5447,8 @@ dependencies = [
  "dunce",
  "hex",
  "refact-core",
+ "refact-ext-common",
+ "refact-skills",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5456,6 +5458,15 @@ dependencies = [
  "tracing",
  "uuid",
  "walkdir",
+]
+
+[[package]]
+name = "refact-ext-common"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_yaml",
+ "tracing",
 ]
 
 [[package]]
@@ -5650,6 +5661,7 @@ dependencies = [
  "refact-scope-utils",
  "refact-scratchpads",
  "refact-self-update",
+ "refact-skills",
  "refact-stats",
  "refact-tasks",
  "refact-tool-api",
@@ -5909,6 +5921,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "refact-skills"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "futures",
+ "httpdate",
+ "refact-ext-common",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "refact-stats"
 version = "0.1.0"
 dependencies = [
@@ -5998,6 +6029,7 @@ dependencies = [
  "md5",
  "refact-core",
  "refact-files",
+ "refact-skills",
  "rust-embed",
  "serde",
  "serde_json",

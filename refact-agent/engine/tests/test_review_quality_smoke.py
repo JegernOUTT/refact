@@ -28,7 +28,8 @@ import re
 import unittest
 
 ENGINE = Path(__file__).resolve().parents[1]
-MODE = ENGINE / "crates/refact-yaml-configs/src/defaults/modes/review.yaml"
+REVIEW_PROMPT = (ENGINE / "crates/refact-skills/builtin/workflows"
+                 / "refact-workflow-review/references/prompt.md")
 ARGUMENT_FIELDS = ("delta", "trigger", "impact", "counterevidence", "remedy", "evidence_status")
 
 
@@ -129,8 +130,7 @@ for index, fixture in enumerate(CASES, start=1):
 
 
 def shipping_prompt():
-    text = MODE.read_text()
-    return text.split("prompt: |\n", 1)[1].split("\ntools:\n", 1)[0]
+    return REVIEW_PROMPT.read_text(encoding="utf-8")
 
 
 def blinded_tasks(phase="discovery"):

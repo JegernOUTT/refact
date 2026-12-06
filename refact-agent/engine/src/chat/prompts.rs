@@ -15,10 +15,7 @@ use super::system_context::{
     self, create_instruction_files_message_with, create_memories_message, generate_git_info_prompt,
     gather_git_info, PROJECT_CONTEXT_MARKER,
 };
-use crate::ext::skills_context::{
-    build_skills_context_messages_tracked, build_skills_prompt_text, SkillsTrackingInfo,
-    SKILLS_CONTEXT_MARKER,
-};
+use crate::ext::skills_context::SkillsTrackingInfo;
 use crate::tools::tool_task_memory::{MemoryKind, MemoryNamespace, MemoryStatus, TaskMemoryFrontmatter};
 use crate::yaml_configs::project_information::load_project_information_config;
 use crate::call_validation::{ChatMessage, ChatContent, ContextFile, canonical_mode_id};
@@ -766,15 +763,7 @@ pub(crate) async fn system_prompt_add_extra_instructions_for(
         system_prompt = system_prompt.replace("%PROJECT_SUMMARY%", "");
     }
 
-    if system_prompt.contains("%SKILLS_INSTRUCTIONS%") {
-        let has_activate = tool_names.contains("activate_skill");
-        if has_activate {
-            let skills_text = build_skills_prompt_text(app.clone(), has_activate).await;
-            system_prompt = system_prompt.replace("%SKILLS_INSTRUCTIONS%", &skills_text);
-        } else {
-            system_prompt = system_prompt.replace("%SKILLS_INSTRUCTIONS%", "");
-        }
-    }
+    system_prompt = system_prompt.replace("%SKILLS_INSTRUCTIONS%", "");
 
     if system_prompt.contains("%EXPLORE_FILE_EDIT_INSTRUCTIONS%") {
         let replacement =
@@ -1934,7 +1923,7 @@ pub(super) async fn prepend_with_workspace_discovery(
 
     if !have_system {
         let canonical_mode =
-            canonical_mode_id(&chat_meta.chat_mode).unwrap_or_else(|_| "agent".to_string());
+            canonical_mode_id(&chat_meta.chat_mode).unwrap_or_else(|_| chat_meta.chat_mode.clone());
         let base_prompt = match pinned.and_then(|pinned| pinned.template) {
             Some(template) => template.to_owned(),
             None => resolve_mode_system_prompt(app.clone(), scope, mode_id, Some(model_id)).await?,
@@ -1948,6 +1937,10 @@ pub(super) async fn prepend_with_workspace_discovery(
                 ).await;
             }
             _ => {
+                let startup = crate::ext::skill_activation::StartupWorkflow::for_prompt(
+                    &canonical_mode,
+                    &base_prompt,
+                );
                 let system_message_content = system_prompt_add_extra_instructions_for(
                     app.clone(),
                     base_prompt,
@@ -1958,18 +1951,21 @@ pub(super) async fn prepend_with_workspace_discovery(
                     pinned,
                 )
                 .await;
-                let msg = ChatMessage {
+                let mut msg = ChatMessage {
                     role: "system".to_string(),
                     content: ChatContent::SimpleText(system_message_content),
                     ..Default::default()
                 };
+                if let Some(startup) = startup {
+                    startup.mark_preamble(&mut msg);
+                }
                 stream_back_to_user.push_in_json(serde_json::json!(msg));
                 messages.insert(0, msg);
             }
         }
     }
 
-    let mut skills_tracking = SkillsTrackingInfo::default();
+    let skills_tracking = SkillsTrackingInfo::default();
     let mut memories_deferred = false;
     if chat_meta.include_project_info && !have_project_context {
         let roots = match scope {
@@ -1988,8 +1984,7 @@ pub(super) async fn prepend_with_workspace_discovery(
         )
         .await
         {
-            Ok((info, deferred)) => {
-                skills_tracking = info;
+            Ok(deferred) => {
                 memories_deferred = deferred;
             }
             Err(e) => {
@@ -2001,7 +1996,7 @@ pub(super) async fn prepend_with_workspace_discovery(
     }
 
     let canonical_chat_mode =
-        canonical_mode_id(&chat_meta.chat_mode).unwrap_or_else(|_| "agent".to_string());
+        canonical_mode_id(&chat_meta.chat_mode).unwrap_or_else(|_| chat_meta.chat_mode.clone());
     if matches!(canonical_chat_mode.as_str(), "task_planner" | "task_agent") {
         let task_id_opt = task_meta
             .as_ref()
@@ -2807,7 +2802,7 @@ async fn gather_and_inject_system_context(
     stream_back_to_user: &mut HasRagResults,
     roots: &[PathBuf],
     discovery: Option<&system_context::WorkspaceInstructionDiscovery>,
-) -> Result<(SkillsTrackingInfo, bool), String> {
+) -> Result<bool, String> {
     let (instruction_files, memories) =
         system_context::gather_preamble_context(app.gcx.clone(), roots, discovery).await;
     let memories_deferred = memories.is_none();
@@ -2896,39 +2891,8 @@ async fn gather_and_inject_system_context(
         }
     }
 
-    let have_skills_context = messages
-        .iter()
-        .any(|m| m.role == "context_file" && m.tool_call_id == SKILLS_CONTEXT_MARKER);
-    let skills_tracking = if !have_skills_context {
-        let last_user_text = messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "user" || m.role == crate::chat::internal_roles::EVENT_ROLE)
-            .and_then(|m| match &m.content {
-                crate::call_validation::ChatContent::SimpleText(t) => Some(t.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let (skills_msgs, tracking) =
-            build_skills_context_messages_tracked(app.clone(), &last_user_text, None).await;
-        for skills_msg in skills_msgs {
-            let insert_pos = messages
-                .iter()
-                .position(|m| {
-                    m.role == "user"
-                        || m.role == "assistant"
-                        || m.role == crate::chat::internal_roles::EVENT_ROLE
-                })
-                .unwrap_or(messages.len());
-            stream_back_to_user.push_in_json(serde_json::json!(skills_msg));
-            messages.insert(insert_pos, skills_msg);
-        }
-        tracking
-    } else {
-        SkillsTrackingInfo::default()
-    };
-
-    Ok((skills_tracking, memories_deferred))
+    // Skill activation is refreshed at dispatch, not inserted into the preamble.
+    Ok(memories_deferred)
 }
 
 pub async fn inject_task_memories(

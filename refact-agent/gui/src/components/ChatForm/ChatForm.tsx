@@ -50,7 +50,7 @@ import { ChatPersistenceWarning } from "./ChatPersistenceWarning";
 import { PendingSubmissionList } from "../../features/Chat/PendingSubmission";
 import { useSendProgress } from "./useSendProgress";
 import { useOnPressedEnter } from "../../hooks/useOnPressedEnter";
-import { useIsOnline } from "../../hooks/useIsOnline";
+import { selectEngineNetworkAvailable } from "../../features/Connection";
 import { useConfig } from "../../hooks/useConfig";
 import { useCapsForToolUse } from "../../hooks/useCapsForToolUse";
 import { useAutoFocusOnce } from "../../hooks/useAutoFocusOnce";
@@ -60,7 +60,6 @@ import { Callout } from "../Callout";
 import { ComboBox } from "../ComboBox";
 import { UnifiedAttachmentsTray } from "./UnifiedAttachmentsTray";
 import { ChatSettingsDropdown } from "./ChatSettingsDropdown";
-import { ModeSelect } from "./ModeSelect";
 import { WorktreeControl } from "../../features/Worktrees";
 import { addCheckboxValuesToInput } from "./utils";
 import { stripUnfilledPlaceholders } from "../ComboBox/argumentPlaceholders";
@@ -98,13 +97,10 @@ import {
   selectRecoveryById,
   selectRuntimeById,
   selectIsWaitingById,
-  selectThreadModeById,
   selectTurnProgressById,
   selectManualPreviewItemsById,
   removeManualPreviewItem,
   resetThreadImages,
-  setThreadMode,
-  DEFAULT_MODE,
   selectIsBuddyChat,
   selectIsCompanionChat,
   useThreadId,
@@ -122,7 +118,6 @@ import classNames from "classnames";
 import { useComposerActivity } from "./useComposerActivity";
 import { ComposerToolbar } from "./ComposerToolbar";
 import { ComposerSkillsControl } from "./ComposerSkillsControl";
-import { useSkillsStatus } from "../../hooks/useSkillsStatus";
 import { AppContextTray } from "./AppContextTray";
 import {
   inFlightAppContextKeys,
@@ -304,13 +299,10 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     setComposerRoot(node);
   }, []);
   const editorRef = React.useRef<HTMLDivElement>(null);
-  const isOnline = useIsOnline();
+  const isOnline = useAppSelector(selectEngineNetworkAvailable);
   const { isContextFull, isWarning } = useContextPressure();
   const hasMessages = useAppSelector((state) =>
     selectHasMessagesById(state, chatId),
-  );
-  const threadMode = useAppSelector((state) =>
-    selectThreadModeById(state, chatId),
   );
   const manualPreviewItems = useAppSelector((state) =>
     selectManualPreviewItemsById(state, chatId),
@@ -324,7 +316,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     () => planAppContexts(stagedAppContexts).included.length > 0,
     [stagedAppContexts],
   );
-  const { activeSkill } = useSkillsStatus(chatId);
   const autoFocusOnce = useAutoFocusOnce();
   const autoFocus =
     autoFocusOnce &&
@@ -334,19 +325,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   const { abort, regenerate } = useChatActions(chatId);
   useFirstSendAutoFlip();
 
-  const onSetMode = useCallback(
-    (
-      modeId: string,
-      threadDefaults?: Parameters<typeof setThreadMode>[0]["threadDefaults"],
-    ) => {
-      if (chatId) {
-        dispatch(setThreadMode({ chatId, mode: modeId, threadDefaults }));
-      }
-    },
-    [dispatch, chatId],
-  );
-
-  const isModeDisabled = useMemo(() => isStreaming, [isStreaming]);
   const attachedFiles = useAttachedFiles();
   const microphoneRef = React.useRef<MicrophoneButtonRef>(null);
 
@@ -1014,7 +992,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       )}
       {!isOnline && (
         <Callout type="info">
-          Oops, seems that connection was lost... Check your internet connection
+          Connection lost. Check your connection to the Refact engine.
         </Callout>
       )}
       {composerPaused && (
@@ -1309,19 +1287,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     ),
                   },
                   {
-                    id: "mode",
-                    row: "bottom",
-                    hidden: isBuddyChat,
-                    content: (
-                      <ModeSelect
-                        selectedMode={threadMode ?? DEFAULT_MODE}
-                        onModeChange={onSetMode}
-                        disabled={isBuddyChat || isModeDisabled}
-                        onOpenChange={handleComposerMenuOpenChange}
-                      />
-                    ),
-                  },
-                  {
                     id: "worktree",
                     row: "bottom",
                     hidden: isBuddyChat,
@@ -1336,13 +1301,10 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     id: "skills",
                     row: "bottom",
                     side: "right",
-                    pinned: activeSkill !== null,
                     hidden:
-                      isCompanionChat ||
-                      (!isComposerExpanded && activeSkill === null),
-                    content: (
+                      isCompanionChat || editingHistory || !isComposerExpanded,
+                    content: !editingHistory && (
                       <ComposerSkillsControl
-                        chatId={chatId}
                         disabled={isBuddyChat}
                         onOpenChange={handleComposerMenuOpenChange}
                       />

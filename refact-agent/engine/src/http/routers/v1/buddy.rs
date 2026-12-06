@@ -707,6 +707,7 @@ pub async fn handle_v1_buddy_conversations_create(
         sent_provider_history: None,
         codex_developer_instructions: true,
         active_skill: None,
+        active_skills: None,
         auto_enrichment_enabled: Some(true),
         code_mode_enabled: Some(true),
         buddy_meta: Some(crate::buddy::types::BuddyThreadMeta {
@@ -799,7 +800,7 @@ pub async fn handle_v1_buddy_conversations_create_setup(
     State(app): State<AppState>,
     axum::Json(req): axum::Json<CreateSetupRequest>,
 ) -> Result<axum::Json<serde_json::Value>, ScratchError> {
-    let project_root = crate::files_correction::get_project_dirs(app.gcx.clone())
+    crate::files_correction::get_project_dirs(app.gcx.clone())
         .await
         .into_iter()
         .next()
@@ -810,20 +811,12 @@ pub async fn handle_v1_buddy_conversations_create_setup(
             )
         })?;
 
-    let valid_flows = [
-        "setup",
-        "setup_mcp",
-        "setup_skills",
-        "setup_commands",
-        "setup_agents_md",
-        "setup_subagents",
-    ];
-    if !valid_flows.contains(&req.flow.as_str()) {
+    let Some(badge) = crate::buddy::conversation_ledger::setup_flow_badge(&req.flow) else {
         return Err(ScratchError::new(
             StatusCode::BAD_REQUEST,
             format!("unknown flow: {}", req.flow),
         ));
-    }
+    };
 
     let chat_id = uuid::Uuid::new_v4().to_string();
     let created_at = chrono::Utc::now().to_rfc3339();
@@ -835,14 +828,6 @@ pub async fn handle_v1_buddy_conversations_create_setup(
         "setup_subagents" => "Subagents Setup".to_string(),
         _ => "Project Setup".to_string(),
     });
-    let badge = match req.flow.as_str() {
-        "setup_mcp" => "MCP Setup",
-        "setup_skills" => "Skills",
-        "setup_commands" => "Commands",
-        "setup_agents_md" => "AGENTS.md",
-        "setup_subagents" => "Subagents",
-        _ => "Setup",
-    };
     let snapshot = TrajectorySnapshot {
         generation_baseline: None,
         persistence: None,
@@ -886,6 +871,7 @@ pub async fn handle_v1_buddy_conversations_create_setup(
         sent_provider_history: None,
         codex_developer_instructions: true,
         active_skill: None,
+        active_skills: None,
         auto_enrichment_enabled: None,
         code_mode_enabled: Some(true),
         buddy_meta: Some(crate::buddy::types::BuddyThreadMeta {
@@ -912,24 +898,6 @@ pub async fn handle_v1_buddy_conversations_create_setup(
         .await
         .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let conv = serde_json::json!({
-        "chat_id": chat_id,
-        "title": title,
-        "kind": "setup",
-        "flow": req.flow,
-        "badge": badge,
-        "created_at": created_at,
-        "last_message_at": null,
-        "messages": []
-    });
-
-    let path = project_root.join(format!(
-        ".refact/buddy/chats/conversations/{}.json",
-        chat_id
-    ));
-    crate::buddy::storage::atomic_write_json(&path, &conv)
-        .await
-        .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let _ = app.buddy.buddy_events_tx.send(BuddyEvent::ConversationsChanged);
 
     Ok(axum::Json(serde_json::json!({

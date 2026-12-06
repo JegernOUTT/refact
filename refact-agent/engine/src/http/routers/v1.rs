@@ -93,7 +93,7 @@ use crate::http::routers::v1::tasks::{
 use crate::http::routers::v1::trajectory_ops::{
     handle_transform_preview, handle_transform_apply, handle_mode_transition_apply,
     handle_planner_from_transition, handle_llm_compress_preview, handle_llm_compress_apply,
-    handle_refresh_tools,
+    handle_refresh_tools, handle_continue_chat,
 };
 use crate::http::routers::v1::project_configs::{
     handle_v1_project_configs_rescan, handle_v1_project_configs_bootstrap,
@@ -150,6 +150,7 @@ pub mod engine_observation;
 pub(crate) mod event_bus;
 pub mod exec;
 pub mod ext_management;
+mod skill_author;
 mod ext_marketplace_sources;
 mod file_edit_tools;
 pub(crate) mod files;
@@ -228,7 +229,9 @@ use crate::http::routers::v1::ext_marketplace_sources::{
     handle_v1_ext_marketplace_sources_refresh,
 };
 use crate::http::routers::v1::skills_marketplace::{
-    handle_v1_skills_marketplace_get, handle_v1_skills_marketplace_install,
+    handle_v1_skill_catalogs_get, handle_v1_skill_source_inspect, handle_v1_skills_marketplace_get,
+    handle_v1_skills_marketplace_install, handle_v1_skills_marketplace_stage,
+    skill_update_stage, skill_update_decide,
 };
 use crate::http::routers::v1::commands_marketplace::{
     handle_v1_commands_marketplace_get, handle_v1_commands_marketplace_install,
@@ -748,6 +751,8 @@ fn trajectories_routes() -> Router<AppState> {
 fn chats_routes() -> Router<AppState> {
     Router::new()
         .route("/chats", post(crate::chat::handle_v1_create_chat))
+        .route("/review-chats", post(crate::chat::handle_v1_create_review_chat))
+        .route("/setup-chats/:target", post(crate::chat::handle_v1_create_setup_chat))
         .route("/chats/:chat_id/commands", post(handle_v1_chat_command_http))
         .route("/chats/:chat_id/history", get(crate::chat::ui_history::get_history))
         .route("/chats/:chat_id/history/message", get(crate::chat::ui_history::get_history_message))
@@ -784,6 +789,10 @@ fn chats_routes() -> Router<AppState> {
         .route(
             "/chats/:chat_id/trajectory/mode-transition/apply",
             post(handle_mode_transition_apply),
+        )
+        .route(
+            "/chats/:chat_id/trajectory/continue",
+            post(handle_continue_chat),
         )
 }
 
@@ -879,6 +888,7 @@ fn tasks_routes() -> Router<AppState> {
             "/tasks/:task_id/planner-chats",
             post(handle_create_planner_chat),
         )
+        .route("/tasks/:task_id/linked-chats", post(tasks::handle_create_linked_chat))
         .route(
             "/tasks/:task_id/planner-chats/:chat_id",
             delete(handle_delete_planner_chat),
@@ -989,7 +999,13 @@ fn stats_routes() -> Router<AppState> {
 fn extensions_routes() -> Router<AppState> {
     Router::new()
         .route("/ext/registry", get(handle_v1_ext_registry))
+        .route("/chats/:chat_id/skill-diagnostics", get(crate::ext::skill_load_diagnostics::handle))
         .route("/ext/skills", post(handle_v1_ext_skill_post))
+        .route(
+            "/ext/skills/:name/evaluate",
+            post(skill_author::evaluate_skill)
+                .layer(axum::extract::DefaultBodyLimit::max(skill_author::MAX_REQUEST_BYTES)),
+        )
         .route(
             "/ext/skills/:name",
             get(handle_v1_ext_skill_get)
@@ -1097,6 +1113,17 @@ fn marketplace_sources_routes() -> Router<AppState> {
 fn marketplace_skills_routes() -> Router<AppState> {
     Router::new()
         .route("/skills/marketplace", get(handle_v1_skills_marketplace_get))
+        .route("/skills/marketplace/catalogs", get(handle_v1_skill_catalogs_get))
+        .route("/skills/marketplace/inspect", post(handle_v1_skill_source_inspect))
+        .route("/skills/marketplace/stage", post(handle_v1_skills_marketplace_stage))
+        .route("/skills/update/stage", post(skill_update_stage))
+        .route("/skills/update/decide", post(skill_update_decide))
+        .route("/skills/temporary/:chat_id", get(skills_marketplace::temporary_list))
+        .route("/skills/temporary/:chat_id/stage", post(skills_marketplace::temporary_stage))
+        .route("/skills/temporary/:chat_id/enable", post(skills_marketplace::temporary_enable))
+        .route("/skills/temporary/:chat_id/stage-save", post(skills_marketplace::temporary_stage_save))
+        .route("/skills/temporary/:chat_id/save", post(skills_marketplace::temporary_save))
+        .route("/skills/temporary/:chat_id/tools", post(skills_marketplace::temporary_tools))
         .route(
             "/skills/marketplace/install",
             post(handle_v1_skills_marketplace_install),
@@ -1703,6 +1730,7 @@ mod router_tests {
             ("GET", "/ext/registry"),
             ("GET", "/skills_marketplace"),
             ("GET", "/skills/marketplace"),
+            ("GET", "/skills/marketplace/catalogs?provider=openai-plugins"),
             ("GET", "/commands/marketplace"),
             ("GET", "/subagents/marketplace"),
             ("GET", "/plugins/installed"),

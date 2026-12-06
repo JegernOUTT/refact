@@ -125,15 +125,11 @@ async fn detect_mode_overlap(gcx: AppState, now: DateTime<Utc>, facts: &mut Vec<
 }
 
 async fn detect_skill_trigger_weak(gcx: AppState, now: DateTime<Utc>, facts: &mut Vec<BuddyFact>) {
-    let ext_dirs = crate::ext::config_dirs::get_ext_dirs(gcx.clone()).await;
-    let indices = crate::ext::skills::load_skill_indices(&ext_dirs).await;
-    for idx in indices {
-        let skill_id = idx.name.clone();
-        let full = crate::ext::skills::load_skill_full(&ext_dirs, &skill_id).await;
-        let (desc_len, has_context) = match &full {
-            Some(f) => (f.index.description.len() as u32, f.context.is_some()),
-            None => (idx.description.len() as u32, false),
-        };
+    let roots = crate::ext::config_dirs::get_skill_roots(gcx.clone(), None).await;
+    let resolution = crate::ext::skills::resolve_skills(&roots).await;
+    for (skill_id, skill) in resolution.winners {
+        let desc_len = skill.full.index.description.len() as u32;
+        let has_context = skill.full.context.is_some();
         if desc_len < 80 || !has_context {
             tracing::debug!(
                 "customization_drift: skill_trigger_weak {} desc_len={} has_context={}",

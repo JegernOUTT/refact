@@ -139,11 +139,11 @@ describe("SettingsHub — section routing by page name", () => {
   });
 
   it("shows Customization section with kind and configId forwarded", () => {
-    renderHub({ name: "customization", kind: "modes", configId: "my_mode" });
+    renderHub({ name: "customization", kind: "subagents", configId: "my_agent" });
     const el = screen.getByTestId("customization-section");
     expect(el).toBeInTheDocument();
-    expect(el).toHaveAttribute("data-kind", "modes");
-    expect(el).toHaveAttribute("data-config-id", "my_mode");
+    expect(el).toHaveAttribute("data-kind", "subagents");
+    expect(el).toHaveAttribute("data-config-id", "my_agent");
   });
 
   it("shows Integrations section for integrations page", () => {
@@ -159,6 +159,10 @@ describe("SettingsHub — section routing by page name", () => {
   it("shows General section for general settings page", () => {
     renderHub({ name: "general settings" });
     expect(screen.getByTestId("general-section")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /\b(?:modes?|handoff)\b/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Models" })).toBeInTheDocument();
   });
 
   it("shows Indexing section for indexing settings page", () => {

@@ -469,11 +469,30 @@ impl Tool for ToolPython {
             crate::python_tool::catalog_binding::BindOptions::for_run(app.gcx.clone(), &settings)
                 .await;
         options.engine &= !restricted_child;
-        let catalog = Arc::new(crate::python_tool::catalog_binding::catalog_with_options(
+        let skill_tools = crate::python_tool::skill_tools::RunSkillTools::bind(
+            crate::python_tool::skill_tools::Authority {
+                app: &app,
+                ccx: &ccx,
+                chat: &chat,
+                catalog: Some(&tool_catalog),
+                allowed_tools: &allowed_tools,
+                project: &root,
+                run_model: &model,
+            },
+        )
+        .await;
+        let mut catalog = crate::python_tool::catalog_binding::catalog_with_options(
             &tool_catalog.index.tools,
             tool_catalog.index.mcp_lazy_mode,
             options,
-        ));
+        );
+        if skill_tools.discovery_bound() {
+            catalog.bind_skill_source_helpers();
+        }
+        if skill_tools.is_bound() {
+            catalog.bind_skill_tool_helpers();
+        }
+        let catalog = Arc::new(catalog);
         let engine_state = options
             .engine
             .then(|| Arc::new(crate::python_tool::engine_fns::EngineRunState::new()));
@@ -581,6 +600,7 @@ impl Tool for ToolPython {
             sink: progress.clone(),
             llm: llm_budget.clone(),
             engine: engine_state.clone(),
+            skill_tools,
             project_root: root.clone(),
             workspace_folders,
             deny_read: deny_read.clone(),
@@ -942,6 +962,9 @@ impl Tool for ToolPython {
                             let _completed = Completed(nested_done, call_id);
                             if engine {
                                 return d.dispatch_engine(n, kwargs, too_large, (line, col)).await;
+                            }
+                            if crate::python_tool::skill_tools::is_skill_helper(&function) {
+                                return d.dispatch_skill_tool(n, &function, kwargs, too_large, (line, col)).await;
                             }
                             let _call = d.enter_call().await;
                             if llm {

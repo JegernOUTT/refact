@@ -24,7 +24,10 @@ pub mod diagnostics;
 mod generation;
 mod instant_enrichment;
 mod instant_progress;
-pub(crate) use generation::{effective_generation_model, tool_catalog_intent_for_thread, ProviderGovernance};
+pub(crate) use generation::{
+    compute_code_mode_status, effective_generation_model, tool_catalog_intent_for_thread,
+    ProviderGovernance,
+};
 pub mod live_diagnostics;
 pub(crate) use generation::{
     length_stop_continue_instruction, normalize_stop_reason, LengthStopKind, NormalizedStopReason,
@@ -160,7 +163,7 @@ pub use trajectories::{
 pub(crate) use handlers::handle_v1_chat_command_http;
 pub use handlers::{
     handle_v1_chats_subscribe_many, handle_v1_chat_subscribe, handle_v1_chat_command,
-    handle_v1_create_chat, handle_v1_chat_cancel_queued, handle_v1_chat_reprioritize_queued,
+    handle_v1_create_chat, handle_v1_create_review_chat, handle_v1_create_setup_chat, handle_v1_chat_cancel_queued, handle_v1_chat_reprioritize_queued,
     handle_v1_chat_app_workspace,
 };
 pub use app_workspace::{get_app_workspace, set_app_workspace};

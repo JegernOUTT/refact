@@ -159,6 +159,7 @@ pub(crate) const DEFAULT_IMPORTS: &[(&str, &str)] = &[
 ];
 const PRELUDE: &str = "import asyncio\nimport os\nimport re\nimport json\nfrom pathlib import Path";
 pub struct Kernel {
+    strict_completion: bool,
     repl: Option<MontyRepl>,
     os: Box<dyn OsBackend>,
     globals: HashSet<String>,
@@ -169,7 +170,12 @@ pub struct Kernel {
 }
 impl Kernel {
     pub fn new(os: Box<dyn OsBackend>) -> Self {
+        Self::with_strict_completion(os, false)
+    }
+
+    pub(crate) fn with_strict_completion(os: Box<dyn OsBackend>, strict_completion: bool) -> Self {
         Self {
+            strict_completion,
             repl: None,
             os,
             globals: HashSet::new(),
@@ -432,7 +438,11 @@ impl Kernel {
             values.push(g.name, value);
         }
         let script = repl.next_script_name();
-        let mut output = Output::default();
+        let mut output = Output::new(if self.strict_completion {
+            0
+        } else {
+            MAX_STDOUT_BYTES
+        });
         let mut progress = repl.feed_start(code, values, PrintWriter::Callback(&mut output));
         loop {
             if !output.text.is_empty() {
@@ -444,9 +454,15 @@ impl Kernel {
             let p = match progress {
                 Ok(p) => p,
                 Err(e) => {
-                    let message = e.error.message().unwrap_or_default().to_owned();
+                    let (message, traceback) = if self.strict_completion {
+                        (String::new(), String::new())
+                    } else {
+                        (
+                            e.error.message().unwrap_or_default().to_owned(),
+                            e.error.to_string(),
+                        )
+                    };
                     let exc_type = e.error.exc_type().to_string();
-                    let traceback = e.error.to_string();
                     let line = e
                         .error
                         .traceback()
@@ -494,9 +510,41 @@ impl Kernel {
                     value,
                 } => {
                     self.repl = Some(repl);
-                    let mut budget = Budget::new(limits.max_value_nodes, limits.max_value_bytes);
-                    let value_json = budget.convert(value.as_ref());
-                    let (repr, _) = bounded_repr(value.as_ref(), MAX_REPR_BYTES);
+                    if self.strict_completion && output.exceeded {
+                        self.os.run_finished();
+                        return io.emit(KernelEvent::LimitExceeded {
+                            run_id: run_id.into(),
+                            kind: LimitKind::Output,
+                            message: "stdout is disabled for skill tools".into(),
+                        });
+                    }
+                    let mut budget = Budget::with_mode(
+                        limits.max_value_nodes,
+                        limits.max_value_bytes,
+                        if self.strict_completion {
+                            Mode::Strict
+                        } else {
+                            Mode::Display
+                        },
+                    );
+                    let (value_json, repr) = if self.strict_completion {
+                        match budget.argument("result", value.as_ref()) {
+                            Ok(json) => (json, String::new()),
+                            Err(_) => {
+                                self.os.run_finished();
+                                return io.emit(KernelEvent::Raised {
+                                    run_id: run_id.into(),
+                                    exc_type: "InvalidJsonResult".into(),
+                                    message: "skill tool result is not a JSON value".into(),
+                                    traceback: String::new(),
+                                    line: None,
+                                });
+                            }
+                        }
+                    } else {
+                        let (repr, _) = bounded_repr(value.as_ref(), MAX_REPR_BYTES);
+                        (budget.convert(value.as_ref()), repr)
+                    };
                     self.os.run_finished();
                     io.emit(KernelEvent::Completed {
                         run_id: run_id.into(),
@@ -1131,15 +1179,25 @@ fn recv_active(io: &mut dyn KernelIo, active: &str) -> io::Result<KernelCommand>
         }
     }
 }
-#[derive(Default)]
 struct Output {
+    max_bytes: usize,
     text: String,
     bytes: usize,
     exceeded: bool,
 }
+impl Output {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            text: String::new(),
+            bytes: 0,
+            exceeded: false,
+        }
+    }
+}
 impl monty_types::PrintWriterCallback for Output {
     fn stdout_write(&mut self, text: std::borrow::Cow<'_, str>) -> Result<(), MontyException> {
-        let remaining = crate::protocol::MAX_STDOUT_BYTES.saturating_sub(self.bytes);
+        let remaining = self.max_bytes.saturating_sub(self.bytes);
         if text.len() > remaining {
             let mut end = remaining;
             while !text.is_char_boundary(end) {

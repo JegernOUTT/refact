@@ -5,6 +5,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const PYTHON_TOOL_NAME: &str = "python";
+pub const SKILL_SEARCH: &str = "skill_search";
+pub const SKILL_INSTALL: &str = "skill_install";
+pub const SKILL_DIAGNOSE: &str = "skill_diagnose";
+pub const SKILL_UPDATE: &str = "skill_update";
+pub const SKILL_INSPECT: &str = "skill_inspect";
+pub const SKILL_ENABLE: &str = "skill_enable";
+pub const SKILL_TOOL_SEARCH: &str = "skill_tool_search";
+pub const SKILL_TOOL_CALL: &str = "skill_tool_call";
 pub const NATIVE_ONLY_TOOLS: &[&str] = &[
     "python",
     "ask_questions",
@@ -17,6 +25,9 @@ pub const NATIVE_ONLY_TOOLS: &[&str] = &[
     "worktree_create",
     "worktree_merge",
     "review_open",
+    // Keep MCP skill resource provenance on the native tool result. A script
+    // could copy the text into stdout, dropping the outbound privacy marker.
+    "activate_skill",
     "mcp_tool_search",
     "mcp_call",
     "agent_finish",
@@ -38,6 +49,14 @@ const HELPERS: &[&str] = &[
     "virtual_path",
     "mcp_search",
     "mcp_call",
+    SKILL_SEARCH,
+    SKILL_INSPECT,
+    SKILL_INSTALL,
+    SKILL_DIAGNOSE,
+    SKILL_UPDATE,
+    SKILL_ENABLE,
+    SKILL_TOOL_SEARCH,
+    SKILL_TOOL_CALL,
     "llm",
     "show",
     "engine",
@@ -100,6 +119,51 @@ pub struct PythonCatalog {
 }
 
 impl PythonCatalog {
+    /// Model discovery is lazy and distinct from the active callable inventory.
+    pub fn bind_skill_source_helpers(&mut self) {
+        let page = json!({"type":"integer","minimum":0,"maximum":255});
+        let limit = json!({"type":"integer","minimum":1,"maximum":16});
+        for (name, description, properties, required) in [
+            (SKILL_SEARCH, "Find installed skills and unverified marketplace leads. To inspect a workspace hit, use its inspect_source when present, not candidate_key. For a catalog lead use its catalog_id. Offline unless an exact public provider is selected and approved; only the explicit query is sent. Use web_search separately for unverified URL leads.",
+             json!({"query":{"type":"string"},"provider":{"type":"string"},"offset":page,"limit":limit}), json!(["query"])),
+            (SKILL_INSPECT, "Inspect metadata without activating: this chat's inspect_source from skill_search, an exact catalog ID, a workspace-relative directory, an HTTPS Git repository with optional git_ref/path, or an HTTPS ZIP. Pass inspect_source unchanged as source, without git_ref or path. Remote access requires approval. No instruction body is returned.",
+             json!({"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"offset":page,"limit":limit}), json!(["source"])),
+            (SKILL_INSTALL, "Install one exact candidate returned by skill_inspect to local (.refact) or global scope. Always requires a separate person approval of the staged pack and destination. Set replace=true only for intentional replacement. Does not activate the skill or grant runtime permissions.",
+             json!({"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"candidate_id":{"type":"string"},"scope":{"type":"string","enum":["local","global"]},"replace":{"type":"boolean"}}), json!(["source","candidate_id","scope"])),
+            (SKILL_DIAGNOSE, "Explain a skill ID in this chat and checkout. Read-only and offline; reports resolution, eligibility, and the last observed provider reply, not model reasoning.",
+             json!({"name":{"type":"string","maxLength":256}}), json!(["name"])),
+            (SKILL_UPDATE, "Check the installed skill's tracked source and offer a whole-pack update. Requires person approval of the staged revision and destination. Local edits and paths absent upstream are removed. Does not activate or grant permissions.",
+             json!({"skill_id":{"type":"string"},"scope":{"type":"string","enum":["local","global"]}}), json!(["skill_id","scope"])),
+            (SKILL_ENABLE, "Enable an exact catalog ID, a candidate ID returned by skill_inspect, or a supported direct source (including a pack URL found via web_search), in this chat only. Inspect a workspace search hit first. Requires person approval of the staged revision and capabilities. Does not install or authorize tools.",
+             json!({"source_or_candidate_id":{"type":"string"},"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"candidate_id":{"type":"string"},"arguments":{"type":"string"}}), json!([])),
+        ] {
+            self.helpers.push(CatalogFunction {
+                py_name: name.into(), tool_name: name.into(), description: description.into(), summary: description.into(),
+                input_schema: json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}), output_schema: None, is_async: true,
+            });
+        }
+    }
+
+    /// Only the run host can bind these. Do not use this for provider tool descriptions.
+    pub fn bind_skill_tool_helpers(&mut self) {
+        for (name, description, schema) in [
+            (SKILL_TOOL_SEARCH, "Search the active skills' tool inventory by qualified ID or description. Use an empty query to list tools. Discovery does not authorize a call.",
+                json!({"type":"object","additionalProperties":false,"properties":{"query":{"type":"string"}},"required":["query"]})),
+            (SKILL_TOOL_CALL, "Call a skill tool by its exact qualified versioned ID. Each call needs approval from a person.",
+                json!({"type":"object","additionalProperties":false,"properties":{"tool_name":{"type":"string"},"args":{"type":"object","additionalProperties":{}}},"required":["tool_name","args"]})),
+        ] {
+            self.helpers.push(CatalogFunction {
+                py_name: name.into(),
+                tool_name: name.into(),
+                description: description.into(),
+                summary: description.into(),
+                input_schema: schema,
+                output_schema: None,
+                is_async: true,
+            });
+        }
+    }
+
     pub fn resolve(&self, py_name: &str) -> Option<&CatalogFunction> {
         self.functions
             .iter()

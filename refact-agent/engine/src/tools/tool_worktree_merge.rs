@@ -40,6 +40,9 @@ fn strategy_arg(args: &HashMap<String, Value>) -> Result<WorktreeMergeStrategy, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::yaml_configs::customization_registry::tests::commit_project_registry;
+    use crate::yaml_configs::mode_scope::{chat_mode_scope, committed_mode_config, ModeScope};
+    use refact_runtime_api::ToolCatalogIntent;
 
     async fn fixture() -> (
         tempfile::TempDir,
@@ -68,6 +71,7 @@ mod tests {
         .await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
         let app = crate::app_state::AppState::from_gcx(gcx).await;
+        commit_project_registry(&app.gcx, &source).await;
         let service = WorktreeService::new(cache, source.clone()).unwrap();
         let worktree = service
             .create_chat_worktree("merge-root")
@@ -108,12 +112,32 @@ mod tests {
         name: &str,
         args: Value,
     ) -> Result<refact_runtime_api::ToolExecutionResult, String> {
-        let registry = context.lock().await.app.tool_registry.clone();
+        let (app, chat_id, worktree) = {
+            let context = context.lock().await;
+            (
+                context.app.clone(),
+                context.chat_id.clone(),
+                context.execution_scope_worktree(),
+            )
+        };
+        let session = app.chat.sessions.committed_session(&chat_id).unwrap();
+        let thread = session.lock().await.thread.clone();
+        let scope = chat_mode_scope(&app.gcx, &thread).expect("fixture chat mode scope");
+        let catalog_scope = scope.to_catalog();
+        let execution_scope = worktree.map(|worktree| worktree.root.to_string_lossy().into_owned());
+        let registry = &app.tool_registry;
         let catalog = registry
-            .acquire_tool_catalog("agent", Some("test/model"), None)
+            .acquire_tool_catalog_in_scope(
+                "agent",
+                Some("test/model"),
+                execution_scope.as_deref(),
+                ToolCatalogIntent::Policy,
+                Some(&catalog_scope),
+            )
             .await;
+        assert_eq!(catalog.mode_scope.as_ref(), Some(&catalog_scope));
         let pool = registry
-            .acquire_turn_tool_pool("agent", Some("test/model"), None, &catalog)
+            .acquire_turn_tool_pool("agent", Some("test/model"), execution_scope.as_deref(), &catalog)
             .await;
         let pool = pool.expect("shipping pooled execution must be available");
         registry
@@ -432,6 +456,20 @@ mod tests {
             registered.references[0].chat_id.as_deref(),
             Some("original-root")
         );
+        let scope = ModeScope::Project(service.source_workspace_root().to_path_buf());
+        assert_eq!(chat_mode_scope(&app.gcx, &before), Some(scope.clone()));
+        assert_eq!(context.lock().await.execution_scope_worktree().as_ref(), Some(worktree));
+        assert_eq!(
+            ModeScope::for_catalog(&app.gcx, Some(worktree.root.to_str().unwrap())),
+            scope,
+            "the registered checkout resolves to its source project, not the checkout root"
+        );
+        assert!(
+            committed_mode_config(&app.gcx, &scope, "agent", Some("test/model"))
+                .await
+                .is_some(),
+            "fixture Agent mode is not committed for {scope:?}"
+        );
         std::fs::write(worktree.root.join("landed"), "continuation change\n").unwrap();
         let landed = execute(&context, "worktree_merge", merge_args())
             .await
@@ -446,6 +484,7 @@ mod tests {
         assert!(context.lock().await.execution_scope.is_none());
         let thread = session.lock().await.thread.clone();
         assert!(thread.worktree.is_none());
+        assert_eq!(chat_mode_scope(&app.gcx, &thread), Some(scope));
         assert_eq!(thread.root_chat_id, before.root_chat_id);
         assert_eq!(thread.parent_id, before.parent_id);
         assert_eq!(thread.link_type, before.link_type);

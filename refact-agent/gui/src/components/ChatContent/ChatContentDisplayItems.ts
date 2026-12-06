@@ -454,6 +454,7 @@ type DisplayItemSkillActivated = {
   body: string;
   allowedTools: string[];
   modelOverride: string | null;
+  origin?: "slash" | "model";
 };
 
 type DisplayItemSkillReport = {
@@ -975,6 +976,31 @@ function buildDisplayItemsFromIndex(
     if (isEventMessage(head)) {
       if (foldedEvents.has(i)) continue;
       const event = normalizeEventMessageMetadata(head);
+      if (
+        event.source === "skill.activation" &&
+        event.subkind === "system_notice"
+      ) {
+        const payload = record(event.payload);
+        const id = payload?.id;
+        const origin = payload?.origin;
+        if (
+          typeof id === "string" &&
+          id &&
+          (origin === "slash" || origin === "model")
+        ) {
+          items.push({
+            type: "skill_activated",
+            key: getMessageKey(head, i),
+            messageIndex: i,
+            name: id,
+            origin,
+            body: "",
+            allowedTools: [],
+            modelOverride: null,
+          });
+        }
+        continue;
+      }
       if (isEmptyEvent(event)) continue;
       items.push({
         type: "event",

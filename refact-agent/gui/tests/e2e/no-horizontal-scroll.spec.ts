@@ -144,22 +144,22 @@ test.describe("overlay keyboard regressions", () => {
     await page.locator("[data-element='app-root']").waitFor();
 
     const trajectoryTrigger = page.getByLabel("Compress or rebuild context");
-    const compressionTab = page.getByRole("tab", {
-      name: "LLM summary",
+    const compressionSelector = page.getByRole("combobox", {
+      name: "Compression action",
       exact: true,
     });
     const trajectoryPopover = page.getByRole("dialog").filter({
-      has: compressionTab,
+      has: compressionSelector,
     });
     await trajectoryTrigger.click();
     await trajectoryPopover.waitFor();
 
-    await compressionTab.click();
-    await expect(compressionTab).toHaveAttribute("aria-selected", "true");
+    await compressionSelector.selectOption({ label: "LLM summary" });
+    await expect(compressionSelector).toHaveValue("llm-compress");
 
-    await compressionTab.focus();
-    await expect(compressionTab).toBeFocused();
-    await compressionTab.press("Escape");
+    await compressionSelector.focus();
+    await expect(compressionSelector).toBeFocused();
+    await compressionSelector.press("Escape");
     await expect(trajectoryPopover).toHaveCount(0);
     await expect(trajectoryTrigger).toHaveAttribute("aria-expanded", "false");
     await expect(trajectoryTrigger).toBeFocused();

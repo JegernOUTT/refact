@@ -42,7 +42,6 @@ import type { Config } from "../Config/configSlice";
 import {
   CodeLensForm,
   ToolboxCommandForm,
-  ModeForm,
   SubagentForm,
 } from "./components";
 import {
@@ -58,32 +57,31 @@ import { BuddyDraftPreview } from "../Buddy/BuddyDraftPreview";
 
 import styles from "./Customization.module.css";
 
+type EditableKind = Exclude<ConfigKind, "modes">;
+
 export type CustomizationProps = {
   backFromCustomization: () => void;
   host: Config["host"];
   tabbed: Config["tabbed"];
-  initialKind?: ConfigKind;
+  initialKind?: EditableKind;
   initialConfigId?: string;
   draftId?: string;
   embedded?: boolean;
 };
 
-const KIND_LABELS: Record<ConfigKind, string> = {
-  modes: "Modes",
+const KIND_LABELS: Record<EditableKind, string> = {
   subagents: "Subagents",
   toolbox_commands: "Toolbox",
   code_lens: "Code Lens",
 };
 
-const KIND_SINGULAR_LABELS: Record<ConfigKind, string> = {
-  modes: "Mode",
+const KIND_SINGULAR_LABELS: Record<EditableKind, string> = {
   subagents: "Subagent",
   toolbox_commands: "Toolbox Command",
   code_lens: "Code Lens",
 };
 
-const KIND_ORDER: ConfigKind[] = [
-  "modes",
+const KIND_ORDER: EditableKind[] = [
   "subagents",
   "toolbox_commands",
   "code_lens",
@@ -173,7 +171,7 @@ function revisionAt(item: ConfigItem, scope: "global" | "local") {
 }
 
 export const ConfigEditor: React.FC<{
-  kind: ConfigKind;
+  kind: EditableKind;
   configId: string;
   configItem: ConfigItem;
   onSaved: () => void;
@@ -533,7 +531,7 @@ export const ConfigEditor: React.FC<{
 };
 
 const FormEditor: React.FC<{
-  kind: ConfigKind;
+  kind: EditableKind;
   config: Record<string, unknown>;
   onPatch: (patch: ConfigPatch) => void;
 }> = ({ kind, config, onPatch }) => {
@@ -542,15 +540,13 @@ const FormEditor: React.FC<{
       return <CodeLensForm config={config} onPatch={onPatch} />;
     case "toolbox_commands":
       return <ToolboxCommandForm config={config} onPatch={onPatch} />;
-    case "modes":
-      return <ModeForm config={config} onPatch={onPatch} />;
     case "subagents":
       return <SubagentForm config={config} onPatch={onPatch} />;
   }
 };
 
 const CreateConfigDialog: React.FC<{
-  kind: ConfigKind;
+  kind: EditableKind;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   projectRevision: string | null;
@@ -658,20 +654,10 @@ const CreateConfigDialog: React.FC<{
 };
 
 function getDefaultConfig(
-  kind: ConfigKind,
+  kind: EditableKind,
   id: string,
 ): Record<string, unknown> {
   switch (kind) {
-    case "modes":
-      return {
-        schema_version: 1,
-        id,
-        title: id,
-        description: "",
-        specific: false,
-        prompt: "",
-        tools: [],
-      };
     case "subagents":
       return {
         schema_version: 1,
@@ -707,15 +693,15 @@ export const Customization: React.FC<CustomizationProps> = ({
   backFromCustomization,
   host,
   tabbed,
-  initialKind = "modes",
+  initialKind = "subagents",
   initialConfigId,
   draftId,
   embedded,
 }) => {
   const dispatch = useAppDispatch();
-  const [activeKind, setActiveKind] = useState<ConfigKind>(initialKind);
+  const [activeKind, setActiveKind] = useState<EditableKind>(KIND_ORDER.includes(initialKind) ? initialKind : "subagents");
   const [selectedConfigId, setSelectedConfigId] = useState<string | null>(
-    initialConfigId ?? null,
+    KIND_ORDER.includes(initialKind) ? initialConfigId ?? null : null,
   );
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ConfigItem | null>(null);
@@ -747,11 +733,9 @@ export const Customization: React.FC<CustomizationProps> = ({
     setSelectedConfigId(null);
   }
 
-  const getItemsForKind = (kind: ConfigKind): ConfigItem[] => {
+  const getItemsForKind = (kind: EditableKind): ConfigItem[] => {
     if (!registry) return [];
     switch (kind) {
-      case "modes":
-        return registry.modes;
       case "subagents":
         return registry.subagents;
       case "toolbox_commands":
@@ -790,7 +774,9 @@ export const Customization: React.FC<CustomizationProps> = ({
   };
 
   const handleTabChange = useCallback((value: string) => {
-    setActiveKind(value as ConfigKind);
+    const kind = KIND_ORDER.find((kind) => kind === value);
+    if (!kind) return;
+    setActiveKind(kind);
     setSelectedConfigId(null);
   }, []);
 
@@ -895,7 +881,7 @@ export const Customization: React.FC<CustomizationProps> = ({
       <Tabs value={activeKind} onValueChange={handleTabChange}>
         <SettingsSection
           title="Customization"
-          description="Tune modes, subagents, toolbox commands, and code lens actions."
+          description="Manage subagents, toolbox commands, and code lens actions."
           actions={actions}
           subNav={subNav}
           width={showEditor ? "wide" : "default"}

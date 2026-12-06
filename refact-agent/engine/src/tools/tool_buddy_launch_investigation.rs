@@ -186,6 +186,7 @@ impl Tool for ToolBuddyLaunchInvestigation {
             sent_provider_history: None,
             codex_developer_instructions: true,
             active_skill: None,
+            active_skills: None,
             auto_enrichment_enabled: Some(true),
             code_mode_enabled: Some(true),
             buddy_meta: Some(BuddyThreadMeta {

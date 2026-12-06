@@ -10,9 +10,9 @@ use std::sync::Arc;
 use crate::app_state::AppState;
 use crate::global_context::GlobalContext;
 use crate::custom_error::ScratchError;
-use crate::ext::config_dirs::{CommandSource, ExtDirs, get_ext_dirs};
+use crate::ext::config_dirs::{CommandSource, ExtDirs, get_ext_dirs, get_skill_roots};
 use crate::ext::hooks::{HookConfig, HookEvent, load_hooks};
-use crate::ext::skills::{load_skill_full, load_skill_indices};
+use crate::ext::skills::{resolve_skill, resolve_skills, validate_available_skill_id};
 use crate::ext::slash_commands::{load_slash_commands, parse_frontmatter_and_body};
 use crate::files_correction::get_project_dirs;
 use crate::http::routers::v1::at_commands::invalidate_slash_cache;
@@ -224,7 +224,7 @@ fn draft_error_response(err: DraftValidationError) -> Result<Response<Body>, Scr
     }
 }
 
-async fn validate_draft_for_target(
+pub(super) async fn validate_draft_for_target(
     gcx: Arc<GlobalContext>,
     draft_id: &str,
     expected_kind: DraftKind,
@@ -259,83 +259,55 @@ async fn consume_draft_for_target(
 
 fn source_str(source: &CommandSource) -> String {
     match source {
+        CommandSource::BuiltinRefact => "builtin_refact".into(),
         CommandSource::GlobalClaude => "global_claude".to_string(),
         CommandSource::GlobalRefact => "global_refact".to_string(),
         CommandSource::ProjectClaude(_) => "project_claude".to_string(),
         CommandSource::ProjectRefact(_) => "project_refact".to_string(),
         CommandSource::InstalledPlugin(name) => format!("plugin:{}", name),
+        CommandSource::GlobalAgents => "global_agents".into(),
+        CommandSource::ProjectAgents(_) => "project_agents".into(),
+        CommandSource::AdditionalSkills { .. } => "additional_skills".into(),
     }
 }
 
 fn source_label_str(source: &CommandSource) -> String {
     match source {
+        CommandSource::BuiltinRefact => "Shipped with Refact".into(),
         CommandSource::GlobalClaude => "Global (.claude)".to_string(),
         CommandSource::GlobalRefact => "Global".to_string(),
         CommandSource::ProjectClaude(_) => "Project (.claude)".to_string(),
         CommandSource::ProjectRefact(_) => "Project (.refact)".to_string(),
         CommandSource::InstalledPlugin(name) => format!("Plugin ({})", name),
+        CommandSource::GlobalAgents => "Global (.agents)".into(),
+        CommandSource::ProjectAgents(_) => "Project (.agents)".into(),
+        CommandSource::AdditionalSkills { path, .. } => format!("Additional skills ({})", path.display()),
     }
 }
 
 fn scope_str(source: &CommandSource) -> String {
     match source {
-        CommandSource::GlobalClaude | CommandSource::GlobalRefact => "global".to_string(),
-        CommandSource::ProjectClaude(_) | CommandSource::ProjectRefact(_) => "local".to_string(),
+        CommandSource::GlobalClaude | CommandSource::GlobalRefact | CommandSource::GlobalAgents => "global".to_string(),
+        CommandSource::ProjectClaude(_) | CommandSource::ProjectRefact(_) | CommandSource::ProjectAgents(_) => "local".to_string(),
+        CommandSource::BuiltinRefact => "builtin".into(),
         CommandSource::InstalledPlugin(_) => "plugin".to_string(),
+        CommandSource::AdditionalSkills { project, .. } => {
+            if project.is_some() { "local" } else { "global" }.into()
+        }
     }
 }
 
 fn is_read_only(source: &CommandSource) -> bool {
     matches!(
         source,
-        CommandSource::GlobalClaude
+        CommandSource::BuiltinRefact
+            | CommandSource::GlobalClaude
             | CommandSource::ProjectClaude(_)
             | CommandSource::InstalledPlugin(_)
+            | CommandSource::GlobalAgents
+            | CommandSource::ProjectAgents(_)
+            | CommandSource::AdditionalSkills { .. }
     )
-}
-
-fn skill_file_path(source: &CommandSource, config_dir: &std::path::Path, name: &str) -> String {
-    match source {
-        CommandSource::GlobalRefact => config_dir
-            .join("skills")
-            .join(name)
-            .join("SKILL.md")
-            .display()
-            .to_string(),
-        CommandSource::GlobalClaude => home::home_dir()
-            .map(|h| {
-                h.join(".claude")
-                    .join("skills")
-                    .join(name)
-                    .join("SKILL.md")
-                    .display()
-                    .to_string()
-            })
-            .unwrap_or_default(),
-        CommandSource::ProjectRefact(root) => root
-            .join(".refact")
-            .join("skills")
-            .join(name)
-            .join("SKILL.md")
-            .display()
-            .to_string(),
-        CommandSource::ProjectClaude(root) => root
-            .join(".claude")
-            .join("skills")
-            .join(name)
-            .join("SKILL.md")
-            .display()
-            .to_string(),
-        CommandSource::InstalledPlugin(plugin_name) => config_dir
-            .join("plugins")
-            .join("installed")
-            .join(plugin_name)
-            .join("skills")
-            .join(name)
-            .join("SKILL.md")
-            .display()
-            .to_string(),
-    }
 }
 
 fn validate_name(name: &str) -> std::result::Result<(), String> {
@@ -658,20 +630,6 @@ fn serialize_md_content(fm: &serde_yaml::Value, body: &str) -> std::result::Resu
     Ok(format!("---\n{}---\n{}", fm_str, body))
 }
 
-fn validate_raw_skill_name(name: &str, raw: &str) -> std::result::Result<(), String> {
-    let (frontmatter, _) = parse_frontmatter_and_body(raw);
-    let Some(raw_name) = frontmatter.get("name").and_then(|v| v.as_str()) else {
-        return Err("raw skill content must include frontmatter name".to_string());
-    };
-    if raw_name != name {
-        return Err(format!(
-            "raw skill content name '{}' does not match route '{}'",
-            raw_name, name
-        ));
-    }
-    Ok(())
-}
-
 fn validate_raw_hooks(raw: &str) -> std::result::Result<(), String> {
     serde_yaml::from_str::<serde_yaml::Value>(raw)
         .map(|_| ())
@@ -687,6 +645,9 @@ pub struct RegistrySkillEntry {
     pub scope: String,
     pub read_only: bool,
     pub file_path: String,
+    pub kind: &'static str,
+    pub user_invocable: bool,
+    pub model_invocable: bool,
 }
 
 #[derive(Serialize)]
@@ -726,32 +687,38 @@ pub async fn handle_v1_ext_registry(
     json_response(StatusCode::OK, &ext_registry(app).await)
 }
 
-/// Skills, slash commands and hooks of every scope, Claude-sourced skills and commands left out.
+/// Resolved skills and extension commands/hooks from the current workspace.
 pub(crate) async fn ext_registry(app: AppState) -> ExtRegistryResponse {
-    let config_dir = app.paths.config_dir.clone();
     let ext_dirs = get_ext_dirs(app.clone()).await;
 
-    let skill_indices = load_skill_indices(&ext_dirs).await;
+    let roots = get_skill_roots(app.clone(), None).await;
+    let resolution = resolve_skills(&roots).await;
     let commands = load_slash_commands(&ext_dirs).await;
     let hooks = load_hooks(&ext_dirs).await;
     let has_project_root = !get_project_dirs(app.gcx.clone()).await.is_empty();
 
-    let skills: Vec<RegistrySkillEntry> = skill_indices
-        .iter()
-        .filter(|s| {
-            !matches!(
-                s.source,
-                CommandSource::GlobalClaude | CommandSource::ProjectClaude(_)
-            )
-        })
+    let skills = resolution
+        .available_indices()
+        .into_iter()
         .map(|s| RegistrySkillEntry {
-            name: s.name.clone(),
-            description: s.description.clone(),
+            file_path: resolution.winners.get(&s.name)
+                .map_or_else(String::new, |skill| skill.path.display().to_string()),
+            kind: match &s.source {
+                CommandSource::BuiltinRefact => match refact_skills::builtin::get(&s.name).map(|entry| entry.kind) {
+                    Some(refact_skills::builtin::BuiltinSkillKind::Workflow { .. }) => "workflow",
+                    _ => "capability",
+                },
+                CommandSource::ProjectRefact(_) | CommandSource::GlobalRefact => "installed",
+                _ => "compatibility",
+            },
+            user_invocable: s.user_invocable,
+            model_invocable: !s.disable_model_invocation,
+            name: s.name,
+            description: s.description,
             source: source_str(&s.source),
             source_label: source_label_str(&s.source),
             scope: scope_str(&s.source),
             read_only: is_read_only(&s.source),
-            file_path: skill_file_path(&s.source, &config_dir, &s.name),
         })
         .collect();
 
@@ -818,6 +785,10 @@ pub struct SkillDetailResponse {
     pub raw_content: String,
     pub source: String,
     pub file_path: String,
+    pub read_only: bool,
+    pub source_label: String,
+    pub scope: String,
+    pub installation: Option<refact_skills::provenance::InstalledSkill>,
 }
 
 pub async fn handle_v1_ext_skill_get(
@@ -826,7 +797,7 @@ pub async fn handle_v1_ext_skill_get(
     Query(query): Query<ScopeQuery>,
 ) -> Result<Response<Body>, ScratchError> {
     let gcx = app.gcx.clone();
-    if let Err(e) = validate_name(&name) {
+    if let Err(e) = validate_available_skill_id(&name) {
         return json_error(StatusCode::BAD_REQUEST, &e);
     }
 
@@ -883,25 +854,33 @@ pub async fn handle_v1_ext_skill_get(
         };
     }
 
-    let config_dir = app.paths.config_dir.clone();
-    let ext_dirs = match query.scope.as_deref() {
+    let roots = match query.scope.as_deref() {
         Some(s @ "global") | Some(s @ "local") => {
             match resolve_scope_dir(gcx.clone(), Some(s), true).await {
-                Ok((dir, scope)) => make_scope_ext_dirs(dir, &scope),
+                Ok((dir, scope)) => (&make_scope_ext_dirs(dir, &scope)).into(),
                 Err(e) => return json_error(StatusCode::BAD_REQUEST, &e),
             }
         }
-        _ => get_ext_dirs(app.clone()).await,
+        _ => get_skill_roots(app.clone(), None).await,
     };
 
-    let skill = load_skill_full(&ext_dirs, &name).await;
+    let skill = resolve_skill(&roots, &name).await;
     match skill {
         None => json_error(StatusCode::NOT_FOUND, "skill not found"),
-        Some(full) => {
-            let file_path = full.skill_dir.join("SKILL.md");
-            let raw_content = tokio::fs::read_to_string(&file_path)
-                .await
-                .unwrap_or_default();
+        Some(skill) => {
+            let full = skill.full;
+            let installation = if matches!(&full.index.source, CommandSource::ProjectRefact(_) | CommandSource::GlobalRefact) {
+                if let Some(base) = skill.path.parent().and_then(|pack| pack.parent()) {
+                    refact_skills::pack_source::installed_receipt_bytes(base, &full.index.name).await
+                        .ok().flatten()
+                        .and_then(|bytes| serde_json::from_slice::<refact_skills::provenance::InstalledSkill>(&bytes).ok())
+                        .filter(|receipt| receipt.id().name() == full.index.name)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             json_response(
                 StatusCode::OK,
                 &SkillDetailResponse {
@@ -914,9 +893,13 @@ pub async fn handle_v1_ext_skill_get(
                     agent: full.agent.clone(),
                     argument_hint: full.argument_hint.clone(),
                     body: full.body.clone(),
-                    raw_content,
+                    raw_content: skill.raw_content,
                     source: source_str(&full.index.source),
-                    file_path: skill_file_path(&full.index.source, &config_dir, &full.index.name),
+                    source_label: source_label_str(&full.index.source),
+                    scope: scope_str(&full.index.source),
+                    read_only: is_read_only(&full.index.source),
+                    installation,
+                    file_path: skill.path.display().to_string(),
                 },
             )
         }
@@ -947,6 +930,46 @@ pub struct SaveSkillRequest {
     pub scope: Option<String>,
     #[serde(default)]
     pub draft_id: Option<String>,
+    #[serde(default)]
+    pub validate_only: bool,
+}
+
+pub(super) fn render_skill_form(existing_content: &str, name: &str, req: &SaveSkillRequest) -> std::result::Result<String, String> {
+    let (existing_fm, existing_body) = parse_frontmatter_and_body(existing_content);
+    let body = req.body.as_deref().unwrap_or(&existing_body);
+    let model_opt = req.model.as_ref().map(|v| {
+        if v.is_null() {
+            None
+        } else {
+            v.as_str().map(|s| s)
+        }
+    });
+    let context_opt = req.context.as_ref().map(|v| {
+        if v.is_null() {
+            None
+        } else {
+            v.as_str().map(|s| s)
+        }
+    });
+    let agent_opt = req.agent.as_ref().map(|v| {
+        if v.is_null() {
+            None
+        } else {
+            v.as_str().map(|s| s)
+        }
+    });
+    let fm = build_skill_frontmatter(
+        existing_fm,
+        name,
+        req.description.as_deref(),
+        req.user_invocable,
+        req.argument_hint.as_deref(),
+        req.allowed_tools.as_deref(),
+        model_opt,
+        context_opt,
+        agent_opt,
+    );
+    serialize_md_content(&fm, body)
 }
 
 pub async fn handle_v1_ext_skill_put(
@@ -955,7 +978,7 @@ pub async fn handle_v1_ext_skill_put(
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
     let gcx = app.gcx.clone();
-    if let Err(e) = validate_name(&name) {
+    if let Err(e) = refact_skills::validate_skill_id(&name) {
         return json_error(StatusCode::BAD_REQUEST, &e);
     }
     let req: SaveSkillRequest = match serde_json::from_slice(&body_bytes) {
@@ -986,74 +1009,47 @@ pub async fn handle_v1_ext_skill_put(
         }
     }
 
-    if let Some(raw) = &req.raw_content {
-        if let Err(e) = validate_raw_skill_name(&name, raw) {
-            return json_error(StatusCode::BAD_REQUEST, &e);
-        }
-        if let Err(e) = write_file_atomic(&file_path, raw).await {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("write error: {}", e),
-            );
-        }
+    let content = if let Some(raw) = req.raw_content.as_ref() {
+        raw.clone()
     } else {
         let existing_content = tokio::fs::read_to_string(&file_path)
             .await
             .unwrap_or_default();
-        let (existing_fm, existing_body) = parse_frontmatter_and_body(&existing_content);
-        let body = req.body.as_deref().unwrap_or(&existing_body);
-        let model_opt = req.model.as_ref().map(|v| {
-            if v.is_null() {
-                None
-            } else {
-                v.as_str().map(|s| s)
-            }
-        });
-        let context_opt = req.context.as_ref().map(|v| {
-            if v.is_null() {
-                None
-            } else {
-                v.as_str().map(|s| s)
-            }
-        });
-        let agent_opt = req.agent.as_ref().map(|v| {
-            if v.is_null() {
-                None
-            } else {
-                v.as_str().map(|s| s)
-            }
-        });
-        let fm = build_skill_frontmatter(
-            existing_fm,
-            &name,
-            req.description.as_deref(),
-            req.user_invocable,
-            req.argument_hint.as_deref(),
-            req.allowed_tools.as_deref(),
-            model_opt,
-            context_opt,
-            agent_opt,
-        );
-        let content = match serialize_md_content(&fm, body) {
-            Ok(c) => c,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
-        };
-        if let Some(parent) = file_path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
+        match render_skill_form(&existing_content, &name, &req) {
+            Ok(content) => content,
+            Err(err) => return json_error(StatusCode::BAD_REQUEST, &err),
         }
-        if let Err(e) = write_file_atomic(&file_path, &content).await {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("write error: {}", e),
-            );
+    };
+    let source = if scope_name == "global" {
+        CommandSource::GlobalRefact
+    } else {
+        CommandSource::ProjectRefact(base_dir.parent().unwrap_or(&base_dir).to_path_buf())
+    };
+    let parsed = match refact_skills::metadata::parse_skill_snapshot(&content, &name, &source) {
+        Ok(skill) => skill,
+        Err(err) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, &err.message),
+    };
+    if req.validate_only {
+        let mut warnings = Vec::new();
+        if !parsed.index.user_invocable {
+            warnings.push("This skill is hidden from the manual picker.");
         }
+        if parsed.index.disable_model_invocation {
+            warnings.push("This skill cannot be activated by the model.");
+        }
+        if parsed.frontmatter.get("hooks").is_some() {
+            warnings.push("Skill-scoped hooks are not executed automatically.");
+        }
+        return json_response(StatusCode::OK, &serde_json::json!({"warnings": warnings}));
+    }
+    if let Err(e) = tokio::fs::create_dir_all(&skill_dir).await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("mkdir error: {e}"));
+    }
+    if let Err(e) = write_file_atomic(&file_path, &content).await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {e}"));
     }
 
     invalidate_slash_cache().await;
-    let ext_dirs = make_scope_ext_dirs(base_dir.clone(), &scope_name);
-    if load_skill_full(&ext_dirs, &name).await.is_none() {
-        return json_error(StatusCode::UNPROCESSABLE_ENTITY, "skill_validation_failed");
-    }
     let consumed = if let Some(ref draft_id) = req.draft_id {
         match consume_draft_for_target(
             gcx.clone(),
@@ -1107,7 +1103,7 @@ pub async fn handle_v1_ext_skill_post(
         Ok(r) => r,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
-    if let Err(e) = validate_name(&req.name) {
+    if let Err(e) = refact_skills::validate_skill_id(&req.name) {
         return json_error(StatusCode::BAD_REQUEST, &e);
     }
     if req.description.is_empty() {
@@ -1170,7 +1166,7 @@ pub async fn handle_v1_ext_skill_delete(
     Query(query): Query<ScopeQuery>,
 ) -> Result<Response<Body>, ScratchError> {
     let gcx = app.gcx.clone();
-    if let Err(e) = validate_name(&name) {
+    if let Err(e) = refact_skills::validate_skill_id(&name) {
         return json_error(StatusCode::BAD_REQUEST, &e);
     }
     let scope_str_val = match query.scope.as_deref() {

@@ -971,6 +971,37 @@ pub async fn handle_v1_create_chat(
     State(app): State<AppState>,
     body_bytes: Bytes,
 ) -> Response<Body> {
+    create_chat(app, body_bytes, None).await
+}
+
+pub async fn handle_v1_create_review_chat(
+    State(app): State<AppState>,
+    body_bytes: Bytes,
+) -> Response<Body> {
+    create_chat(app, body_bytes, Some("review")).await
+}
+
+pub async fn handle_v1_create_setup_chat(
+    State(app): State<AppState>,
+    Path(target): Path<String>,
+    body_bytes: Bytes,
+) -> Response<Body> {
+    // Retain the legacy policy for each setup task without accepting arbitrary profiles.
+    let profile = match target.as_str() {
+        "project" => "setup",
+        "skills" => "setup_skills",
+        "instructions" => "setup_agents_md",
+        "mcp" => "setup_mcp",
+        "commands" => "setup_commands",
+        "subagents" => "setup_subagents",
+        "hooks" => "setup_hooks",
+        "knowledge" => "setup_knowledge",
+        _ => return command_error_response(StatusCode::NOT_FOUND, "unknown_setup_target", "Unknown project setup target.".into()),
+    };
+    create_chat(app, body_bytes, Some(profile)).await
+}
+
+async fn create_chat(app: AppState, body_bytes: Bytes, workflow: Option<&str>) -> Response<Body> {
     use refact_chat_api::{CreateChatRequest, CreateChatResponse, CreateChatStatus};
     use super::session_runtime::create_fresh_ordinary_chat;
     use super::versioned_settings::OrdinaryPatch;
@@ -1002,7 +1033,7 @@ pub async fn handle_v1_create_chat(
             "Invalid chat title".into(),
         );
     }
-    let seed = match request
+    let mut seed = match request
         .seed
         .as_ref()
         .map(OrdinaryPatch::normalize)
@@ -1014,7 +1045,22 @@ pub async fn handle_v1_create_chat(
             return command_error_response(status, code, message);
         }
     };
-    match create_fresh_ordinary_chat(&app, seed.as_ref(), request.title).await {
+    if let Some(profile) = workflow {
+        if request.seed.is_some() {
+            return command_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_command",
+                "This action does not accept chat settings overrides.".into(),
+            );
+        }
+        let mut fields = serde_json::json!({"mode": profile});
+        if profile.starts_with("setup") {
+            fields["auto_enrichment_enabled"] = serde_json::json!(false);
+        }
+        seed = Some(OrdinaryPatch::normalize(&fields).expect("valid internal workflow settings"));
+    }
+    let new_review = seed.as_ref().and_then(OrdinaryPatch::mode) == Some("review");
+    match create_fresh_ordinary_chat(&app, seed.as_ref(), request.title, new_review).await {
         Ok((chat_id, settings_revision)) => json_command_response(
             StatusCode::OK,
             serde_json::json!(CreateChatResponse {
@@ -1039,6 +1085,9 @@ fn fresh_chat_error_response(error: super::session_runtime::FreshChatError) -> R
         FreshChatError::StorageUnavailable(reason) => command_error_response(
             StatusCode::CONFLICT, "chat_storage_unavailable",
             format!("Chat history cannot be stored ({reason}). Make sure the trajectories folder is a real directory, then try again."),
+        ),
+        FreshChatError::ReviewProjectRequired => command_error_response(
+            StatusCode::CONFLICT, "review_project_required", "Open a project before starting a review.".into(),
         ),
         FreshChatError::Closing => command_error_response(
             StatusCode::SERVICE_UNAVAILABLE,

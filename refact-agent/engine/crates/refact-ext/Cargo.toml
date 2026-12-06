@@ -5,6 +5,8 @@ edition = "2021"
 
 [dependencies]
 refact-core = { path = "../refact-core" }
+refact-ext-common = { path = "../refact-ext-common" }
+refact-skills = { path = "../refact-skills" }
 serde.workspace = true
 serde_yaml.workspace = true
 serde_json.workspace = true

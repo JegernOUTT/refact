@@ -704,6 +704,25 @@ pub(crate) async fn reconstruct_context_with_failure(
     request: ReconstructionRequest<'_>,
     enforce_symbol_budget: bool,
 ) -> Result<ReconstructionOutcome, ReconstructionFailure> {
+    reconstruct_context_inner(gcx, request, enforce_symbol_budget, &[]).await
+}
+
+pub(crate) async fn reconstruct_context_with_carried_skills(
+    gcx: Arc<GlobalContext>,
+    request: ReconstructionRequest<'_>,
+    carried_skills: &[ChatMessage],
+) -> Result<ReconstructionOutcome, String> {
+    reconstruct_context_inner(gcx, request, true, carried_skills)
+        .await
+        .map_err(|error| error.message)
+}
+
+async fn reconstruct_context_inner(
+    gcx: Arc<GlobalContext>,
+    request: ReconstructionRequest<'_>,
+    enforce_symbol_budget: bool,
+    carried_skills: &[ChatMessage],
+) -> Result<ReconstructionOutcome, ReconstructionFailure> {
     check_cancelled(&request)?;
     let live_before = match request.live_agents_scope {
         Some(scope) => {
@@ -810,6 +829,7 @@ pub(crate) async fn reconstruct_context_with_failure(
         }
         *paths = safe;
     }
+    let mandatory: Vec<_> = live_agents.into_iter().chain(carried_skills.iter().cloned()).collect();
     let mut messages = refact_agentic::mode_transition::assemble_reconstruction_with_mandatory(
         request.messages,
         &decisions,
@@ -818,7 +838,7 @@ pub(crate) async fn reconstruct_context_with_failure(
         budget,
         request.preserve_goal_messages,
         &preloaded,
-        live_agents.as_slice(),
+        &mandatory,
         enforce_symbol_budget,
     )
     .await?;

@@ -213,6 +213,10 @@ pub(crate) enum ForcedAsk {
     BoardReviewPolicy,
     BoardOwnership,
     PythonRecovery,
+    SkillToolExecution,
+    SkillSourceAccess,
+    SkillSourceActivation,
+    SkillInstallation,
 }
 
 impl ForcedAsk {
@@ -222,6 +226,10 @@ impl ForcedAsk {
         ForcedAsk::BoardReviewPolicy,
         ForcedAsk::BoardOwnership,
         ForcedAsk::PythonRecovery,
+        ForcedAsk::SkillToolExecution,
+        ForcedAsk::SkillSourceAccess,
+        ForcedAsk::SkillSourceActivation,
+        ForcedAsk::SkillInstallation,
     ];
 
     pub(crate) fn rule(self) -> &'static str {
@@ -235,6 +243,10 @@ impl ForcedAsk {
             }
             ForcedAsk::BoardOwnership => "Changing board ownership requires your approval",
             ForcedAsk::PythonRecovery => "Restarting or recovering Python requires your approval",
+            ForcedAsk::SkillToolExecution => "Running a skill tool requires your approval",
+            ForcedAsk::SkillSourceAccess => "Contacting an external skill source requires your approval",
+            ForcedAsk::SkillInstallation => "Installing a reviewed skill pack requires your approval",
+            ForcedAsk::SkillSourceActivation => "Activating an inspected skill pack requires your approval",
         }
     }
 
@@ -459,6 +471,10 @@ pub fn resolve_tool_call_aliases_with_catalog(
     let resolved = tool_calls
         .into_iter()
         .map(|mut tc| {
+            // A forged host-only name must not acquire authority through provider aliases.
+            if crate::python_tool::skill_tools::is_skill_only_name(&tc.function.name) {
+                return tc;
+            }
             if matches!(tc.function.name.as_str(), "Grep" | "Glob") {
                 rewrite_cc_native_stub_tool_call(&mut tc);
                 return tc;
@@ -5185,8 +5201,20 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
         None,
     );
 
+    let chat_id = ccx.lock().await.chat_id.clone();
     let mut project_git = None;
     for tool_call in tool_calls {
+        if let Err(rule) = crate::agents::tool_authority::ensure_skill_tool(&app, &chat_id, &tool_call.function.name).await {
+            denials.push(PauseReason {
+                reason_type: "denial".into(),
+                tool_call_id: tool_call.id.clone(),
+                tool_name: tool_call.function.name.clone(),
+                command: String::new(),
+                rule,
+                integr_config_path: None,
+            });
+            continue;
+        }
         if super::stream_core::truncated_tool_arguments(tool_call) {
             denials.push(PauseReason {
                 reason_type: "invalid_arguments".into(),

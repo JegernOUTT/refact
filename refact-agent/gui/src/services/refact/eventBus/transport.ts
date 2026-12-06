@@ -13,6 +13,7 @@ import {
 } from "./protocol";
 
 export type BusTransport = {
+  readonly connectWhileBrowserOffline?: boolean;
   watchAttachment?(changed: (retainPendingOpen: boolean) => void): () => void;
   open(signal: AbortSignal, onFrame: (frame: BusFrame) => void): Promise<void>;
   control(
@@ -128,6 +129,7 @@ export async function readBusSse(
 export function fetchBusTransport(
   url: string,
   apiKey?: string | null,
+  connectWhileBrowserOffline = false,
 ): BusTransport {
   const auth = apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined;
   const init = {
@@ -136,6 +138,7 @@ export function fetchBusTransport(
     redirect: "error",
   } as const;
   return {
+    connectWhileBrowserOffline,
     async open(signal, onFrame) {
       const response = await fetch(url, {
         ...init,

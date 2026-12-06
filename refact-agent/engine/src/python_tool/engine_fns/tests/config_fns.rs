@@ -9,12 +9,9 @@ async fn modes_list_reports_scope_and_broken_files() {
     let (dir, app, _) = fixture().await;
     let modes = project(&dir).join(".refact/modes");
     std::fs::create_dir_all(&modes).unwrap();
-    let agent = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/crates/refact-yaml-configs/src/defaults/modes/agent.yaml"
-    ))
-    .unwrap()
-    .replace("title: Agent", "title: Zone Agent");
+    let agent = crate::yaml_configs::project_configs_bootstrap::embedded_default("modes", "agent.yaml")
+        .unwrap()
+        .replace("title: Agent", "title: Zone Agent");
     std::fs::write(modes.join("agent.yaml"), agent).unwrap();
     std::fs::write(modes.join("zone_broken.yaml"), "id: [unclosed").unwrap();
     let out = result(&run(&app, "(await engine('modes.list'))['data']").await);
@@ -79,7 +76,10 @@ async fn modes_skills_lists_skills_and_the_trigger_setting() {
         "---\nname: zone-skill\ndescription: Zone skill\n---\nBody\n",
     )
     .unwrap();
-    let out = result(&run(&app, "(await engine('modes.skills'))['data']").await);
+    commit_agent_policy(&app, &project(&dir)).await;
+    let listed = run(&app, "(await engine('modes.skills'))['data']").await;
+    assert_ne!(listed.tool_failed, Some(true), "{:?}", listed.extra);
+    let out = result(&listed);
     assert!(
         out["skills"]
             .as_array()

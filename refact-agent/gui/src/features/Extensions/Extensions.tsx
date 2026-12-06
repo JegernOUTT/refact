@@ -25,6 +25,14 @@ import {
   CreateItemDialog,
 } from "./components";
 import styles from "./Extensions.module.css";
+import { SkillLoadDiagnosticsLookup } from "./components/SkillLoadDiagnosticsLookup";
+import { PublicSkillCatalogs } from "../SkillsMarketplace/PublicSkillCatalogs";
+import { useAppDispatch } from "../../hooks/useAppDispatch";
+import { push } from "../Pages/pagesSlice";
+import { useAppSelector } from "../../hooks/useAppSelector";
+import { selectChatId } from "../Chat";
+import { SkillUpdateDialog } from "./components/SkillUpdateDialog";
+import type { SkillUpdateRequest } from "../../services/refact/extensionsMarketplace";
 import { SettingsSection } from "../Settings/SettingsSection";
 
 export type ExtensionsTab = "skills" | "commands" | "hooks";
@@ -61,6 +69,11 @@ export const Extensions: React.FC<ExtensionsProps> = ({
   draftId,
   embedded = false,
 }) => {
+  const chatId = useAppSelector(selectChatId);
+  const dispatch = useAppDispatch();
+  const [updateTarget, setUpdateTarget] = useState<SkillUpdateRequest | null>(
+    null,
+  );
   const [activeTab, setActiveTab] = useState<ExtensionsTab>(initialTab);
   const [selectedSkill, setSelectedSkill] = useState<string | null>(
     initialTab === "skills" ? initialItemId ?? null : null,
@@ -230,22 +243,42 @@ export const Extensions: React.FC<ExtensionsProps> = ({
         >
           {deleteError ? <FieldError>{deleteError}</FieldError> : null}
 
+          {activeTab === "skills" && (
+            <SkillLoadDiagnosticsLookup
+              key={`${chatId}:${selectedSkill ?? ""}`}
+              chatId={chatId}
+              initialName={selectedSkill ?? ""}
+            />
+          )}
           <div className={styles.panelContainer}>
             {activeTab === "skills" &&
               (selectedSkill ? (
                 <SkillEditor
+                  key={`${selectedSkill}:${draftId ?? ""}`}
                   name={selectedSkill}
                   onBack={() => setSelectedSkill(null)}
                   draftId={draftId}
                 />
               ) : (
                 <div className={styles.itemListContainer}>
+                  <Button
+                    variant="soft"
+                    onClick={() =>
+                      dispatch(push({ name: "skills marketplace" }))
+                    }
+                  >
+                    Open Skills Marketplace
+                  </Button>
+                  <PublicSkillCatalogs />
                   <ExtItemList
                     items={registry?.skills ?? []}
                     selectedId={selectedSkill}
                     onSelect={setSelectedSkill}
                     onCreate={() => openCreateDialog("skill")}
                     onDelete={handleDeleteSkill}
+                    onUpdate={(skill_id, scope) =>
+                      setUpdateTarget({ skill_id, scope })
+                    }
                   />
                 </div>
               ))}
@@ -286,6 +319,12 @@ export const Extensions: React.FC<ExtensionsProps> = ({
         hasProjectRoot={hasProjectRoot}
       />
 
+      {updateTarget && (
+        <SkillUpdateDialog
+          target={updateTarget}
+          onClose={() => setUpdateTarget(null)}
+        />
+      )}
       <Dialog
         open={deleteTarget !== null}
         onOpenChange={(open) => {

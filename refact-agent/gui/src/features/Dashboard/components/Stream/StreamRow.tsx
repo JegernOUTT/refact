@@ -199,7 +199,6 @@ export const StreamRow: React.FC<StreamRowProps> = ({
       <span className={classNames(styles.slot, styles.slot1)}>
         {isChat ? (
           <>
-            {item.mode && <span className={styles.chip}>{item.mode}</span>}
             {item.diff && (
               <span className={classNames(styles.chip, styles.chipMono)}>
                 <span className={styles.chipAdds}>+{item.diff.adds}</span>

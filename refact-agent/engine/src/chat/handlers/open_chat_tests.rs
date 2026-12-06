@@ -197,8 +197,12 @@ async fn seed_model(app: &AppState) -> &'static str {
 }
 
 async fn create(app: &AppState, body: Value) -> (StatusCode, Value) {
+    create_at(app, "/v1/chats", body).await
+}
+
+async fn create_at(app: &AppState, uri: &str, body: Value) -> (StatusCode, Value) {
     use tower::ServiceExt;
-    let request = axum::http::Request::post("/v1/chats")
+    let request = axum::http::Request::post(uri)
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
@@ -209,6 +213,24 @@ async fn create(app: &AppState, body: Value) -> (StatusCode, Value) {
     let status = response.status();
     let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
     (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn skill_activation_new_review_is_pinned_before_create_returns() {
+    let (_workspace, app) = app_with_workspace().await;
+    seed_model(&app).await;
+    let endpoint = "/v1/review-chats";
+    let (status, _) = create_at(&app, endpoint, json!({
+        "client_request_id": "forged-review-policy", "seed": {"mode": "task_planner"}
+    })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = create_at(&app, endpoint, json!({"client_request_id": "new-review"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["chat_id"].as_str().unwrap();
+    let live = app.chat.sessions.read().await[id].clone();
+    let live = live.lock().await;
+    assert_eq!(live.thread.primary_skill(), Some("builtin:workflow:refact-workflow-review"));
+    assert!(live.thread.task_meta.is_none());
 }
 
 #[tokio::test]
@@ -322,6 +344,132 @@ async fn create_chat_reports_async_conflict_without_overwriting_destination() {
     assert_eq!(std::fs::read(&path).unwrap(), external_snapshot);
     assert_eq!(session.lock().await.settings_revision(), created.settings_revision);
     assert!(session.lock().await.trajectory_dirty);
+}
+
+#[tokio::test]
+async fn buddy_ledger_projection_preserves_live_writer_pin_and_rejects_competing_write() {
+    use crate::chat::trajectories;
+
+    let (workspace, app) = app_with_workspace().await;
+    seed_model(&app).await;
+    let (status, body) = create_at(
+        &app,
+        "/v1/buddy/conversations",
+        json!({"title": "Buddy persistence regression"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let chat_id = body["chat_id"].as_str().unwrap();
+    let path = workspace
+        .path()
+        .join(".refact/buddy/chats/conversations")
+        .join(format!("{chat_id}.json"));
+    let initial = tokio::fs::read(&path).await.unwrap();
+    assert_eq!(open(&app, chat_id, "buddy-open").await.unwrap().0, StatusCode::OK);
+    let session = app.chat.sessions.read().await[chat_id].clone();
+    assert!(session.lock().await.persistence_source.is_some());
+
+    // Exercise the full projection used by Buddy's ConversationsChanged event
+    // after Open has pinned the file, independent of event scheduling.
+    let rows = crate::buddy::conversation_ledger::list_all_buddy_conversations(workspace.path(), None).await;
+    assert!(rows.iter().any(|row| row.id == chat_id));
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), initial);
+
+    let expected = [("user", "a Buddy question"), ("assistant", "a Buddy reply")];
+    {
+        let mut live = session.lock().await;
+        for (role, text) in expected {
+            live.add_message(ChatMessage::new(role.into(), text.into()));
+        }
+    }
+    trajectories::wait_live_writer_for_test(&app, &session).await;
+    let loaded = trajectories::load_trajectory_for_chat(app.gcx.clone(), chat_id)
+        .await
+        .unwrap();
+    assert_eq!(loaded.source_path, path);
+    let rows: Vec<_> = loaded
+        .messages
+        .iter()
+        .map(|row| (row.role.as_str(), row.content.content_text_only()))
+        .collect();
+    assert_eq!(rows, expected.map(|(role, text)| (role, text.to_owned())));
+
+    // An independent writer now replaces the same valid Buddy source under
+    // its lock. The still-live owner must reject the unrecognized bytes.
+    let mut external: Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    external["title"] = json!("Independent writer's title");
+    let external = serde_json::to_vec(&external).unwrap();
+    let tmp = path.with_extension("competitor.tmp");
+    tokio::fs::write(&tmp, &external).await.unwrap();
+    trajectories::atomic_write_file(&tmp, &path).await.unwrap();
+    session.lock().await.add_message(ChatMessage::new(
+        "assistant".into(),
+        "must not overwrite the competing source".into(),
+    ));
+    trajectories::wait_live_writer_conflict_for_test(&session).await;
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), external);
+}
+
+#[tokio::test]
+async fn buddy_setup_create_projects_and_reopens_its_canonical_trajectory() {
+    use crate::buddy::conversation_ledger;
+    use crate::chat::trajectories;
+
+    let (workspace, app) = app_with_workspace().await;
+    let (status, body) = create_at(
+        &app,
+        "/v1/buddy/conversations/setup",
+        json!({"flow": "setup_mcp", "title": "Setup persistence regression"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let chat_id = body["chat_id"].as_str().unwrap();
+    assert_eq!(body["kind"], "setup");
+    assert_eq!(body["flow"], "setup_mcp");
+    assert_eq!(body["badge"], "MCP Setup");
+    assert_eq!(body["title"], "Setup persistence regression");
+    let path = workspace
+        .path()
+        .join(".refact/buddy/chats/conversations")
+        .join(format!("{chat_id}.json"));
+    let bytes = tokio::fs::read(&path).await.unwrap();
+    let disk: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(disk["id"], chat_id);
+    assert!(disk.get("chat_id").is_none());
+    assert_eq!(disk["mode"], "setup_mcp");
+    assert_eq!(disk["buddy_meta"]["is_buddy_chat"], true);
+    assert_eq!(disk["buddy_meta"]["buddy_chat_kind"], "setup");
+    assert!(disk["buddy_meta"]["workflow_id"].is_null());
+
+    for entries in [
+        conversation_ledger::list_all_buddy_conversations(workspace.path(), None).await,
+        conversation_ledger::list_recent_buddy_conversations(workspace.path(), 1).await,
+    ] {
+        let row = entries.iter().find(|row| row.id == chat_id).unwrap();
+        assert_eq!(row.kind, "setup");
+        assert_eq!(row.flow.as_deref(), Some("setup_mcp"));
+        assert_eq!(row.badge.as_deref(), Some("MCP Setup"));
+        assert_eq!(row.title, "Setup persistence regression");
+    }
+    assert_eq!(open(&app, chat_id, "setup-first-open").await.unwrap().0, StatusCode::OK);
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+    app.gcx.shutdown.cancel();
+    trajectories::flush_all_trajectories(app.clone()).await.unwrap();
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+
+    let (_, restarted_app) = app_with_workspace().await;
+    *restarted_app.workspace.documents_state.workspace_folders.lock().unwrap() =
+        vec![workspace.path().to_owned()];
+    assert_eq!(open(&restarted_app, chat_id, "setup-cold-open").await.unwrap().0, StatusCode::OK);
+    let reopened = restarted_app.chat.sessions.read().await[chat_id].clone();
+    let live = reopened.lock().await;
+    assert_eq!(live.thread.mode, "setup_mcp");
+    let meta = live.thread.buddy_meta.as_ref().unwrap();
+    assert!(meta.is_buddy_chat);
+    assert_eq!(meta.buddy_chat_kind, "setup");
+    assert!(meta.workflow_id.is_none());
+    assert!(live.messages.is_empty());
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
 }
 
 #[tokio::test]

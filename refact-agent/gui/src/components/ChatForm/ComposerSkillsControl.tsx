@@ -1,5 +1,4 @@
 import React, { useCallback, useState } from "react";
-import classNames from "classnames";
 import { BookOpen } from "lucide-react";
 
 import { Popover } from "../ui";
@@ -14,24 +13,25 @@ import {
   kit,
 } from "../ComposerKit";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
-import { useSkillsStatus } from "../../hooks/useSkillsStatus";
 import { push } from "../../features/Pages/pagesSlice";
-import styles from "./ComposerSkillsControl.module.css";
+import { extensionsApi } from "../../services/refact/extensions";
 
-export type ComposerSkillsControlProps = {
-  chatId: string;
+type ComposerSkillsControlProps = {
   disabled?: boolean;
   onOpenChange?: (open: boolean) => void;
 };
 
 export const ComposerSkillsControl: React.FC<ComposerSkillsControlProps> = ({
-  chatId,
   disabled = false,
   onOpenChange,
 }) => {
   const dispatch = useAppDispatch();
-  const { skillsAvailable, activeSkill } = useSkillsStatus(chatId);
   const [open, setOpen] = useState(false);
+  // This is project registry information, not chat eligibility or activation.
+  // Slash completion remains the source for skills invocable in this chat.
+  const registry = extensionsApi.useGetExtRegistryQuery(undefined, {
+    skip: disabled || !open,
+  });
 
   const handleOpenChange = useCallback(
     (next: boolean) => {
@@ -41,28 +41,26 @@ export const ComposerSkillsControl: React.FC<ComposerSkillsControlProps> = ({
     [onOpenChange],
   );
 
-  const noun = skillsAvailable === 1 ? "skill" : "skills";
-  const available =
-    skillsAvailable > 0
-      ? `${skillsAvailable} ${noun} available`
-      : "No skills installed";
-  const summary =
-    activeSkill !== null
-      ? `${activeSkill} is active · ${available}`
-      : available;
+  const count = registry.data?.skills.length;
+  const availability = registry.isError
+    ? "Skill registry unavailable"
+    : count === undefined
+      ? "Loading skill registry…"
+      : count === 0
+        ? "No skills in registry"
+        : `${count} ${count === 1 ? "skill" : "skills"} in registry`;
 
   return (
     <Popover responsive={false} open={open} onOpenChange={handleOpenChange}>
       <Popover.Trigger asChild>
         <ComposerTrigger
           icon={BookOpen}
-          className={classNames(activeSkill !== null && styles.active)}
-          aria-label={`Skills: ${summary}`}
+          aria-label="Skills"
           disabled={disabled}
           data-testid="composer-skills-control"
         >
           <span className={kit.label} data-shrink-at="1">
-            {activeSkill ?? "Skills"}
+            Skills
           </span>
         </ComposerTrigger>
       </Popover.Trigger>
@@ -73,25 +71,11 @@ export const ComposerSkillsControl: React.FC<ComposerSkillsControlProps> = ({
         side="top"
       >
         <KitPanel>
-          <KitHeader title="Skills" meta={`${skillsAvailable} available`} />
-          {activeSkill !== null ? (
-            <KitStaticRow
-              icon={<BookOpen aria-hidden="true" />}
-              label={activeSkill}
-              meta="active"
-              strong
-            />
-          ) : (
-            <KitStaticRow
-              tone="muted"
-              label={
-                skillsAvailable > 0 ? "No active skill" : "No skills installed"
-              }
-            />
-          )}
+          <KitHeader title="Skills" meta={availability} />
+          <KitStaticRow tone="muted" label="Type / to find invocable skills" />
           <KitDivider />
           <KitRow
-            label="Manage skills"
+            label="Manage Skills"
             trailing={<KitChevron />}
             onClick={() => {
               handleOpenChange(false);

@@ -23,6 +23,10 @@ import { useSaveExtensionMarketplaceSourceMutation } from "../../services/refact
 import { change, type Page } from "../Pages/pagesSlice";
 import { MarketplaceItemCard } from "./MarketplaceItemCard";
 import { MarketplaceInstallDialog } from "./MarketplaceInstallDialog";
+import type {
+  StageMarketplaceSkillResponse,
+  SkillReviewApproval,
+} from "../../services/refact/extensionsMarketplace";
 import { MarketplaceSourceSelector } from "./MarketplaceSourceSelector";
 import { MarketplaceSourceSettings } from "./MarketplaceSourceSettings";
 import styles from "./ExtensionsMarketplace.module.css";
@@ -41,14 +45,22 @@ type ExtensionsMarketplaceProps = {
   isLoading: boolean;
   error: unknown;
   isInstalling: boolean;
+  onStage?: (
+    item: ExtensionMarketplaceItem,
+    scope: "local" | "global",
+    params: Record<string, string>,
+    overwrite: boolean,
+  ) => Promise<StageMarketplaceSkillResponse>;
   onInstall: (
     item: ExtensionMarketplaceItem,
     scope: "local" | "global",
     params?: Record<string, string>,
     overwrite?: boolean,
+    approval?: SkillReviewApproval,
   ) => Promise<void>;
   onInstalled?: (item: ExtensionMarketplaceItem) => Page;
   hasProjectRoot: boolean;
+  additionalDiscovery?: React.ReactNode;
 };
 
 export const ExtensionsMarketplace: React.FC<ExtensionsMarketplaceProps> = ({
@@ -63,8 +75,10 @@ export const ExtensionsMarketplace: React.FC<ExtensionsMarketplaceProps> = ({
   error,
   isInstalling,
   onInstall,
+  onStage,
   onInstalled,
   hasProjectRoot,
+  additionalDiscovery,
 }) => {
   const dispatch = useAppDispatch();
   const [search, setSearch] = useState("");
@@ -151,12 +165,13 @@ export const ExtensionsMarketplace: React.FC<ExtensionsMarketplaceProps> = ({
     scope: "local" | "global",
     params: Record<string, string>,
     overwrite: boolean,
+    approval?: SkillReviewApproval,
   ) => {
     if (!installingItem) return;
     setInstallError(null);
     setIsConflict(false);
     try {
-      await onInstall(installingItem, scope, params, overwrite);
+      await onInstall(installingItem, scope, params, overwrite, approval);
       dispatch(
         change(
           onInstalled
@@ -214,6 +229,8 @@ export const ExtensionsMarketplace: React.FC<ExtensionsMarketplaceProps> = ({
           onOpenSettings={() => setSettingsOpen(true)}
         />
       </div>
+
+      {additionalDiscovery}
 
       {allTags.length > 0 && (
         <div className={styles.tagFilterSection}>
@@ -349,8 +366,14 @@ export const ExtensionsMarketplace: React.FC<ExtensionsMarketplaceProps> = ({
             setIsConflict(false);
           }
         }}
-        onInstall={(scope, params, overwrite) =>
-          void handleInstall(scope, params, overwrite)
+        onStage={
+          onStage && installingItem
+            ? (scope, params, overwrite) =>
+                onStage(installingItem, scope, params, overwrite)
+            : undefined
+        }
+        onInstall={(scope, params, overwrite, approval) =>
+          void handleInstall(scope, params, overwrite, approval)
         }
       />
     </>

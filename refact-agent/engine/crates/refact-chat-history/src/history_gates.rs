@@ -55,6 +55,8 @@ pub struct TurnOrigin {
     pub at_ms: u64,
 }
 
+pub const COMPRESSION_CONTINUATION_ORIGIN: &str = "a Compression continuation from reconstructed context";
+
 /// The origin a queued command latches, or `None` when the chat keeps its latched origin: the
 /// command starts no new turn (a recovery retry or a tool decision continues the current one), or
 /// it is a regenerate from outside the engine of a turn whose origin is latched. A person is only
@@ -97,6 +99,9 @@ pub fn turn_origin_of(
                 Some(source) => format!("a delivery from {source}"),
                 None => "a delivery".to_string(),
             })
+        }
+        ChatCommand::StartCompressionContinuation {} => {
+            Some(COMPRESSION_CONTINUATION_ORIGIN.to_string())
         }
         ChatCommand::Regenerate {} if current.is_some() => return None,
         ChatCommand::Regenerate {} => {

@@ -9,6 +9,7 @@ pub mod llm;
 #[cfg(test)]
 mod llm_tests;
 pub mod registry;
+pub(crate) mod skill_tools;
 pub mod workspace;
 #[cfg(test)]
 mod workspace_tests;

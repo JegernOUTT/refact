@@ -1420,11 +1420,20 @@ impl ChatSession {
             delivery_wake_sources: Default::default(),
             landed_goal_wake: None,
             active_command: ActiveCommandContext::default(),
+            temporary_skills: Default::default(),
+            active_skill_instances: Vec::new(),
+            pending_skill_invocation: None,
+            skill_invocation: None,
+            background_skill_fork: None,
+            scheduled_skill_job: None,
             review_readiness_pending: None,
             review_readiness_resume_nonce: None,
             verifier_readiness_pending: None,
             verifier_readiness_resume_nonce: None,
             skills_available_count: 0,
+            skill_model_index: String::new(),
+            skill_load_diagnostics: Default::default(),
+            mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),
             post_turn_task_handles: Vec::new(),
             openai_codex_websocket: Default::default(),
@@ -1454,7 +1463,8 @@ impl ChatSession {
         waiting_for_card_ids: Vec<String>,
         goal: Option<GoalSnapshot>,
     ) -> Self {
-        thread.active_skill = None;
+        // A legacy name is UI/history metadata, not an instruction or grant to restore.
+        thread.active_skill = thread.active_skills.as_ref().and_then(|skills| skills.first()).map(|skill| skill.id.clone());
         let goal = goal_snapshot_from_messages(&messages, goal.as_ref()).or(goal);
         let (goal_active, goal_status, goal_turns_used, goal_tokens_used, goal_no_progress_turns) =
             goal_runtime_projection(goal.as_ref());
@@ -1618,11 +1628,20 @@ impl ChatSession {
             delivery_wake_sources: Default::default(),
             landed_goal_wake: None,
             active_command: ActiveCommandContext::default(),
+            temporary_skills: Default::default(),
+            active_skill_instances: Vec::new(),
+            pending_skill_invocation: None,
+            skill_invocation: None,
+            background_skill_fork: None,
+            scheduled_skill_job: None,
             review_readiness_pending: None,
             review_readiness_resume_nonce: None,
             verifier_readiness_pending: None,
             verifier_readiness_resume_nonce: None,
             skills_available_count: 0,
+            skill_model_index: String::new(),
+            skill_load_diagnostics: Default::default(),
+            mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),
             post_turn_task_handles: Vec::new(),
             openai_codex_websocket: Default::default(),
@@ -2624,9 +2643,114 @@ impl ChatSession {
         self.touch();
     }
 
-    pub fn set_active_skill(&mut self, name: String) {
-        self.thread.active_skill = Some(name);
+    pub(crate) fn record_skill_rejection(&mut self, id: &str, origin: refact_chat_api::SkillActivationOrigin, reason: crate::ext::skill_load_diagnostics::Rejection) {
+        let binding = crate::ext::skill_load_diagnostics::Binding::of(&self.effective_thread());
+        self.skill_load_diagnostics.bind(binding);
+        self.skill_load_diagnostics.rejected(id, origin, reason);
+    }
+
+    pub(crate) fn apply_skill_activation(&mut self, activation: crate::ext::skill_activation::Activation) -> Result<bool, String> {
+        let binding = crate::ext::skill_load_diagnostics::Binding::of(&self.effective_thread());
+        self.skill_load_diagnostics.bind(binding);
+        let mut pins = self.thread.active_skills.clone().unwrap_or_default();
+        if let Some(index) = pins.iter().position(|pin| pin.id == activation.pin.id) {
+            if pins[index] == activation.pin
+                && self.active_skill_instances.iter().any(|active| active.same_binding(&activation))
+            {
+                return Ok(false);
+            }
+            pins[index] = activation.pin.clone();
+        } else {
+            let ordinary_pins = pins.iter().filter(|pin| {
+                pin.origin != refact_chat_api::SkillActivationOrigin::BuiltinStartup
+            }).count();
+            if ordinary_pins >= crate::ext::skill_activation::MAX_ACTIVE_SKILLS {
+                self.skill_load_diagnostics.rejected(&activation.pin.id, activation.pin.origin,
+                    crate::ext::skill_load_diagnostics::Rejection::LIMIT);
+                return Err("This chat has reached the active skill limit".into());
+            }
+            pins.push(activation.pin.clone());
+        }
+        self.active_skill_instances.retain(|active| active.pin.id != activation.pin.id);
+        self.skill_load_diagnostics.activated(&activation.pin.id);
+        self.active_skill_instances.push(activation);
+        self.install_skill_pins(pins);
+        Ok(true)
+    }
+
+    pub(crate) fn admit_skill_invocation(&mut self, activation: crate::ext::skill_activation::Activation) -> Result<bool, String> {
+        if activation.requires_invocation() && self.pending_skill_invocation.is_some() {
+            return Err("This reply already has a pending extended skill invocation".into());
+        }
+        let user_id = if activation.requires_invocation() {
+            Some(self.messages.iter().rfind(|m| m.role == "user")
+                .ok_or("Extended skill invocation requires an admitted user message")?.message_id.clone())
+        } else {
+            None
+        };
+        // A restored pin may need its runtime binding rebuilt. That is not a new
+        // activation for the transcript if the durable pin is unchanged.
+        let already_pinned = self.thread.active_skills.as_ref()
+            .is_some_and(|pins| pins.contains(&activation.pin));
+        let changed = self.apply_skill_activation(activation.clone())?;
+        if let Some(user_id) = user_id {
+            self.pending_skill_invocation = Some((activation, user_id));
+        } else if changed
+            && !already_pinned
+            && activation.companion_dir.is_some()
+            && activation.temporary_snapshot.is_none()
+            && activation.remote.is_none()
+        {
+            // Embedded capabilities have no on-disk companion directory and are
+            // outside this local inline transcript receipt contract.
+            self.record_inline_skill_activation(&activation.pin);
+        }
+        Ok(changed)
+    }
+
+    fn record_inline_skill_activation(&mut self, pin: &refact_chat_api::ActiveSkill) {
+        use refact_chat_api::{internal_roles, SkillActivationOrigin};
+        if !matches!(pin.origin, SkillActivationOrigin::Slash | SkillActivationOrigin::Model) {
+            return;
+        }
+        // This is a transcript receipt, not a prompt snapshot or a grant. Never copy
+        // rendered instructions, arguments, paths, or tool policy to this event.
+        let mut receipt = internal_roles::event(
+            internal_roles::EventSubkind::SystemNotice,
+            "skill.activation",
+            serde_json::json!({ "id": pin.id, "origin": pin.origin }),
+            "",
+        );
+        receipt.extra.insert("_ui_only".into(), true.into());
+        if pin.origin == SkillActivationOrigin::Model {
+            self.queue_post_tool_side_effect(receipt);
+        } else {
+            self.add_message(receipt);
+        }
+    }
+
+    pub(crate) fn install_skill_pins(&mut self, pins: Vec<refact_chat_api::ActiveSkill>) {
+        self.active_skill_instances.sort_by_key(|active| pins.iter().position(|pin| pin.id == active.pin.id));
+        self.thread.set_active_skills(pins);
         self.increment_version();
+        self.emit_skill_projection();
+    }
+
+    pub(crate) fn emit_skill_projection(&mut self) {
+        self.emit(ChatEvent::ThreadUpdated { params: serde_json::json!({
+            "active_skill": self.thread.primary_skill(),
+            "active_skills": self.thread.active_skills,
+            "skills_status": self.thread.skills_status,
+        }) });
+    }
+
+    pub(crate) fn skill_allows_tool(&self, name: &str) -> bool {
+        // Restored pins have no authority before the first scoped revalidation.
+        self.thread.active_skills.as_ref().is_none_or(|pins| {
+            pins.len() == self.active_skill_instances.len()
+                && pins.iter().zip(&self.active_skill_instances).all(|(pin, skill)| pin == &skill.pin)
+        })
+            && self.active_skill_instances.iter().filter(|skill| skill.fork_agent.is_none()).all(|skill| skill.settings.allows(name))
     }
 
     pub fn touch(&mut self) {
@@ -2931,6 +3055,9 @@ impl ChatSession {
     }
 
     pub fn close_event_channel(&mut self) {
+        if let Some(job) = self.background_skill_fork.take() {
+            job.abort();
+        }
         self.settings.get_mut().unwrap().cancel_prompt_hooks();
         self.invalidate_instant_enrichment();
         self.cancel_execution();
@@ -2947,6 +3074,7 @@ impl ChatSession {
         self.clear_stream_and_confirmation_timestamps();
         self.release_turn_only_state();
         self.invalidate_review_readiness();
+        self.temporary_skills.clear();
         self.closed = true;
         self.state_changed.notify_waiters();
         self.delivery_capacity.notify_waiters();
@@ -2969,6 +3097,8 @@ impl ChatSession {
     }
 
     pub(crate) fn release_turn_only_state(&mut self) {
+        self.pending_skill_invocation = None;
+        self.skill_invocation = None;
         self.last_prompt_messages = Vec::new();
         self.tool_catalog = None;
         self.turn_tool_pool = None;
@@ -4001,7 +4131,21 @@ impl ChatSession {
                 ));
             }
         }
-        for message in super::delivery::delivery_tail(delivery) {
+        let tail = super::delivery::delivery_tail(delivery);
+        if delivery.wake {
+            self.scheduled_skill_job = None;
+            if delivery.source == "scheduler.cron" {
+                let event = tail.iter().find_map(|m| m.extra.get("event").filter(|event| {
+                    m.role == "event" && event["subkind"] == "cron_fire" && event["source"] == "scheduler.cron"
+                }));
+                if let Some((job, user)) = event.and_then(|event| event["payload"]["task_id"].as_str())
+                    .zip(tail.iter().rfind(|m| m.role == "user"))
+                {
+                    self.scheduled_skill_job = Some((job.to_owned(), user.message_id.clone()));
+                }
+            }
+        }
+        for message in tail {
             self.add_message_at_boundary(message);
         }
         self.delivered_delivery_ids.insert(delivery.id.clone());
@@ -6150,6 +6294,12 @@ impl ChatSession {
     }
 
     fn signal_stream_abort(&mut self) {
+        self.scheduled_skill_job = None;
+        if let Some(job) = self.background_skill_fork.take() {
+            job.abort();
+        }
+        self.pending_skill_invocation = None;
+        self.skill_invocation = None;
         self.sent_history_confirmation = None;
         self.settings.get_mut().unwrap().cancel_preparing_hook();
         self.drop_turn_settings();
@@ -11907,15 +12057,6 @@ mod tests {
             envelope.seq,
             snapshot_seq
         );
-    }
-
-    #[test]
-    fn test_set_active_skill() {
-        let mut session = make_session();
-        assert!(session.thread.active_skill.is_none());
-        session.set_active_skill("test-skill".to_string());
-        assert_eq!(session.thread.active_skill, Some("test-skill".to_string()));
-        assert!(session.trajectory_dirty);
     }
 
     #[test]

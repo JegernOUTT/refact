@@ -152,7 +152,10 @@ export function useCommandCompletionAndPreviewFiles(
       Object.assign(
         (query: string, cursor: number) => {
           if (owner.boundary.canRequest && query === owner.draft) {
-            debounceCommand({ owner, args: { query, cursor } });
+            debounceCommand({
+              owner,
+              args: { query, cursor, chat_id: owner.boundary.chatId },
+            });
           }
         },
         {

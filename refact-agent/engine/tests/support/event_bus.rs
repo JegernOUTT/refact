@@ -122,7 +122,8 @@ impl TestBus {
         .await?
     }
 
-    pub async fn next_snapshot(&mut self) -> BusResult<(Topic, Value)> {
+    /// Observe the next project event without treating deltas as snapshots.
+    pub async fn next_data(&mut self) -> BusResult<refact_runtime_api::event_bus::DataEnvelope> {
         loop {
             match next_record(&mut self.events).await? {
                 WireRecord::Control(control) => match control.record {
@@ -133,22 +134,30 @@ impl TestBus {
                 WireRecord::Data(data) => {
                     let key = TopicKey {
                         topic: data.topic,
-                        scope: data.scope,
+                        scope: data.scope.clone(),
                     };
                     if data.subscription_revision != self.revision || !self.keys.contains(&key) {
                         return Err(format!("unexpected event bus key or revision: {key:?}").into());
                     }
-                    match data.data_type {
-                        DataType::Snapshot => return Ok((data.topic, data.payload)),
-                        // A worker disappears during lifecycle tests; new snapshots follow.
-                        DataType::Gap | DataType::Unavailable => {}
-                        other => {
-                            return Err(format!(
-                                "expected small snapshot for {key:?}, got {other:?}"
-                            )
-                            .into())
-                        }
-                    }
+                    return Ok(data);
+                }
+            }
+        }
+    }
+
+    pub async fn next_snapshot(&mut self) -> BusResult<(Topic, Value)> {
+        loop {
+            let data = self.next_data().await?;
+            match data.data_type {
+                DataType::Snapshot => return Ok((data.topic, data.payload)),
+                // A worker disappears during lifecycle tests; new snapshots follow.
+                DataType::Gap | DataType::Unavailable => {}
+                other => {
+                    return Err(format!(
+                        "expected small snapshot for {:?}, got {other:?}",
+                        data.topic
+                    )
+                    .into())
                 }
             }
         }

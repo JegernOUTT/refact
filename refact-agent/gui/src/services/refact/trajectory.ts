@@ -1,11 +1,12 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import { RootState } from "../../app/store";
+import type { TaskMeta } from "../../features/Chat/Thread/actions";
 import {
   TRAJECTORY_TRANSFORM_PREVIEW_URL,
   TRAJECTORY_TRANSFORM_APPLY_URL,
   TRAJECTORY_LLM_COMPRESS_PREVIEW_URL,
   TRAJECTORY_LLM_COMPRESS_APPLY_URL,
-  TRAJECTORY_MODE_TRANSITION_APPLY_URL,
+  TRAJECTORY_CONTINUE_URL,
 } from "./consts";
 import { buildApiUrlFromState, getEngineEndpointIdentity } from "./apiUrl";
 
@@ -67,13 +68,18 @@ export type LlmCompressApplyResponse = {
   reason?: string;
 };
 
-export type ModeTransitionApplyResponse = {
+export type ContinueChatResponse = {
   new_chat_id: string;
   messages_count: number;
   root_chat_id?: string | null;
   initial_plan_document?: string | null;
   initial_plan_error?: string | null;
   python_workspace_warning?: string;
+  mode: string;
+  keep_source_open: boolean;
+  first_reply_error?: string;
+  recovered?: boolean;
+  task_meta?: TaskMeta;
 };
 
 function buildPath(template: string, chatId: string): string {
@@ -209,37 +215,25 @@ export const trajectoryApi = createApi({
       },
     }),
 
-    applyModeTransition: builder.mutation<
-      ModeTransitionApplyResponse,
-      {
-        chatId: string;
-        targetMode: string;
-        targetModeDescription?: string;
-      }
+    continueChat: builder.mutation<
+      ContinueChatResponse,
+      { chatId: string; operationId: string }
     >({
-      async queryFn(
-        { chatId, targetMode, targetModeDescription },
-        api,
-        _opts,
-        baseQuery,
-      ) {
+      async queryFn({ chatId, operationId }, api, _opts, baseQuery) {
         const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(
-          state,
-          buildPath(TRAJECTORY_MODE_TRANSITION_APPLY_URL, chatId),
-        );
         const result = await baseQuery({
-          url,
+          url: buildApiUrlFromState(
+            state,
+            buildPath(TRAJECTORY_CONTINUE_URL, chatId),
+          ),
           method: "POST",
-          body: {
-            target_mode: targetMode,
-            target_mode_description: targetModeDescription ?? "",
-          },
+          body: { operation_id: operationId },
         });
         if (result.error) return { error: result.error };
-        return { data: result.data as ModeTransitionApplyResponse };
+        return { data: result.data as ContinueChatResponse };
       },
     }),
+
   }),
 });
 
@@ -249,5 +243,5 @@ export const {
   useApplyTransformMutation,
   usePreviewLlmCompressMutation,
   useApplyLlmCompressMutation,
-  useApplyModeTransitionMutation,
+  useContinueChatMutation,
 } = trajectoryApi;

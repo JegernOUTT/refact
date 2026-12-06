@@ -861,33 +861,43 @@ pub async fn get_subagent_config(
     resolve_subagent_for_model(&registry, subagent_id, model_id)
 }
 
-pub fn map_legacy_mode_to_id(mode_str: &str) -> &str {
-    match mode_str.to_uppercase().as_str() {
-        "NO_TOOLS" => "explore",
-        "EXPLORE" => "explore",
-        "AGENT" => "agent",
-        "CONFIGURE" => "configurator",
-        "TASK_PLANNER" => "task_planner",
-        "TASK_AGENT" => "task_agent",
-        "BRAINSTORM" => "brainstorming",
-        "BRAINSTORMING" => "brainstorming",
-        _ => {
-            if mode_str
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
-            {
-                mode_str
-            } else {
-                "agent"
-            }
-        }
+/// Decode historical aliases without converting an unresolved ID into Agent.
+/// Unknown IDs stay on the compatibility path; a missing catalog entry grants no tools.
+pub fn map_legacy_mode_to_id(mode: &str) -> &str {
+    let mode = mode.trim();
+    match mode.to_ascii_lowercase().as_str() {
+        "no_tools" | "explore" => "explore",
+        "agent" => "agent",
+        "configure" | "configurator" => "configurator",
+        "task_planner" => "task_planner",
+        "task_agent" => "task_agent",
+        "brainstorm" | "brainstorming" => "brainstorming",
+        "ask" => "ask",
+        "plan" => "plan",
+        "solo" => "solo",
+        "review" => "review",
+        "buddy" => "buddy",
+        _ => mode,
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::yaml_configs::mode_scope::{committed_registry, ModeScope};
     use std::collections::HashMap;
+
+    /// Publish fixture policy before exercising paths that never wait for a cold registry.
+    pub(crate) async fn commit_project_registry(gcx: &Arc<GlobalContext>, root: &Path) {
+        get_project_registry_for_root(gcx.clone(), Some(root.to_path_buf()), false)
+            .await
+            .expect("load fixture project registry");
+        let scope = ModeScope::Project(root.to_path_buf());
+        assert!(
+            committed_registry(gcx, &scope).await.is_some(),
+            "fixture registry was not committed for {scope:?}"
+        );
+    }
 
     type PublicationHook = Box<dyn FnOnce(&GlobalContext, &Path)>;
     thread_local! {
@@ -1021,16 +1031,8 @@ pub(crate) mod tests {
     }
 
     fn read_default_mode_file(filename: &str) -> String {
-        std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("crates")
-                .join("refact-yaml-configs")
-                .join("src")
-                .join("defaults")
-                .join("modes")
-                .join(filename),
-        )
-        .unwrap_or_default()
+        crate::yaml_configs::project_configs_bootstrap::embedded_default("modes", filename)
+            .unwrap_or_default()
     }
 
     fn write_file(path: &Path, content: &str) {

@@ -1,5 +1,5 @@
 import { createSlice, PayloadAction } from "@reduxjs/toolkit";
-import { RootState } from "../../app/store";
+import type { RootState } from "../../app/store";
 
 export type BackendStatus = "unknown" | "online" | "offline";
 export type SseStatus = "disconnected" | "connecting" | "connected";
@@ -157,6 +157,14 @@ export const {
 export const selectBrowserOnline = (state: RootState) =>
   state.connection.browserOnline;
 
+// navigator.onLine describes general connectivity, not the authenticated
+// daemon serving this document. Keep it unchanged for all other bindings.
+export const selectEngineNetworkAvailable = (state: RootState) =>
+  state.eventBus.localDaemon
+    ? state.eventBus.status === "connected" &&
+      state.connection.backendStatus === "online"
+    : selectBrowserOnline(state);
+
 export const selectBackendStatus = (state: RootState) =>
   state.connection.backendStatus;
 
@@ -202,7 +210,7 @@ export const selectGlobalSseStatus = (state: RootState): SseStatus => {
 };
 
 export const selectIsFullyConnected = (state: RootState): boolean => {
-  if (!state.connection.browserOnline) return false;
+  if (!selectEngineNetworkAvailable(state)) return false;
   if (state.connection.backendStatus !== "online") return false;
   const sseStatus = selectCurrentChatSseStatus(state);
   if (sseStatus === null) return true;
@@ -210,13 +218,16 @@ export const selectIsFullyConnected = (state: RootState): boolean => {
 };
 
 export const selectConnectionProblem = (state: RootState): string | null => {
-  if (!state.connection.browserOnline) {
+  if (!state.eventBus.localDaemon && !selectBrowserOnline(state)) {
     return "Browser is offline";
   }
   if (state.connection.backendStatus === "offline") {
     return "Backend server unreachable";
   }
-  if (state.connection.backendStatus === "unknown") {
+  if (
+    state.connection.backendStatus === "unknown" ||
+    !selectEngineNetworkAvailable(state)
+  ) {
     return "Connecting to backend...";
   }
   const currentSseStatus = selectCurrentChatSseStatus(state);

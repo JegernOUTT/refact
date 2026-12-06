@@ -4204,6 +4204,8 @@ pub(crate) mod tests {
                     receipt: receipt.clone(),
                     command: locked.active_command.clone(),
                     goal_wake: None,
+                    recovery: None,
+                    turn_settings: None,
                     trajectory_version: locked.trajectory_version,
                     thread_fingerprint: serde_json::to_value(&locked.thread).unwrap(),
                     cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),

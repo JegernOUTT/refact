@@ -375,6 +375,11 @@ export async function executeBuddyAction(
 
     case "open_setup_mode": {
       const param = ctrl.action_param ?? "";
+      if (param === "setup_modes") {
+        dispatch(push({ name: "extensions", tab: "skills" }));
+        dispatch(clearActiveSpeech());
+        break;
+      }
       const mode = isValidSetupMode(param) ? param : "setup";
       void dispatch(openChatInModeAndStart({ mode }));
       dispatch(clearActiveSpeech());
@@ -520,13 +525,8 @@ export function routeDraftByKind(
       );
       break;
     case "mode":
-      dispatch(
-        push({
-          name: "customization",
-          kind: "modes",
-          draftId: result.draft_id,
-        }),
-      );
+      // Historical drafts stay on disk. The retired writer is not available.
+      dispatch(push({ name: "extensions", tab: "skills" }));
       break;
     case "agents_md":
       dispatch(push({ name: "buddy", draftId: result.draft_id }));
@@ -624,7 +624,9 @@ export function executeBuddyNavigation(
       break;
 
     case "setup_mode":
-      if (isValidSetupMode(page.mode)) {
+      if (page.mode === "setup_modes") {
+        dispatch(push({ name: "extensions", tab: "skills" }));
+      } else if (isValidSetupMode(page.mode)) {
         void dispatch(openChatInModeAndStart({ mode: page.mode }));
       }
       break;

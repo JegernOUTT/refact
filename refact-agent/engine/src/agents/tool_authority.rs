@@ -119,7 +119,7 @@ pub(crate) async fn current_ceiling(
     child_mode: &str,
 ) -> Result<ToolsPolicy, String> {
     let parent = app.chat.sessions.read().await.get(parent_id).cloned();
-    let (mode, parent_model, command_tools) = if let Some(parent) = parent {
+    let (mode, parent_model, command_tools) = if let Some(parent) = &parent {
         let parent = parent.lock().await;
         if parent.closed {
             return Err("parent tool authority is unavailable".into());
@@ -132,11 +132,15 @@ pub(crate) async fn current_ceiling(
     } else {
         (child_mode.to_string(), model.to_string(), Vec::new())
     };
-    let names: BTreeSet<String> = get_tools_for_mode(app.gcx.clone(), &mode, Some(model))
+    let mut names: BTreeSet<String> = get_tools_for_mode(app.gcx.clone(), &mode, Some(model))
         .await
         .into_iter()
         .map(|tool| tool.tool_description().name)
         .collect();
+    if let Some(parent) = &parent {
+        let parent = parent.lock().await;
+        names.retain(|name| parent.skill_allows_tool(name));
+    }
     let mut ceiling = ToolsPolicy::from_option(Some(names.into_iter().collect()));
     if !parent_model.is_empty() && parent_model != model {
         let parent_names = get_tools_for_mode(app.gcx.clone(), &mode, Some(&parent_model))
@@ -227,20 +231,31 @@ pub(crate) fn allows_dispatch(policy: &ToolsPolicy, tool_name: &str) -> bool {
         && matches!(policy, ToolsPolicy::Only(names) if names.iter().any(|name| name.starts_with("mcp_") && !matches!(name.as_str(), "mcp_call" | "mcp_tool_search")))
 }
 
+pub(crate) async fn ensure_skill_tool(app: &AppState, chat_id: &str, name: &str) -> Result<(), String> {
+    if let Some(session) = app.chat.sessions.committed_session(chat_id) {
+        if !session.lock().await.skill_allows_tool(name) {
+            return Err(format!("Tool '{name}' is outside active skill restrictions"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn ensure_context_tool(
     context: &std::sync::Arc<
         tokio::sync::Mutex<crate::at_commands::at_commands::AtCommandsContext>,
     >,
     registered_name: &str,
 ) -> Result<(), String> {
-    let (app, agent_id, mut ceiling) = {
+    let (app, chat_id, agent_id, mut ceiling) = {
         let context = context.lock().await;
         (
             context.app.clone(),
+            context.chat_id.clone(),
             context.background_agent_id.clone(),
             context.child_tool_ceiling.clone(),
         )
     };
+    ensure_skill_tool(&app, &chat_id, registered_name).await?;
     if let Some(agent_id) = agent_id {
         let config = app
             .agent_executions

@@ -18,6 +18,9 @@ pub trait IntegrationTrait: Send + Sync {
     ) -> Result<(), serde_json::Error>;
     fn integr_settings_as_json(&self) -> serde_json::Value;
     fn integr_common(&self) -> IntegrationCommon;
+    fn mcp_config_path(&self) -> Option<&str> {
+        None
+    }
     async fn integr_tools(
         &self,
         integr_name: &str,

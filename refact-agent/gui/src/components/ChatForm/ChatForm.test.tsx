@@ -18,6 +18,7 @@ import { createDefaultChatState } from "../../utils/test-utils";
 import {
   applyChatEvent,
   clearThreadPauseReasons,
+  newOrdinaryChat,
 } from "../../features/Chat/Thread";
 import type {
   ChatMessage,
@@ -26,6 +27,10 @@ import type {
 } from "../../services/refact/types";
 import type { QueuedItem } from "../../features/Chat";
 import type { ChatEventEnvelope } from "../../services/refact/chatSubscription";
+import type { CommandCompletionResponse } from "../../services/refact/commands";
+import type { ExtRegistryResponse } from "../../services/refact/extensions";
+import { selectCurrentPage } from "../../features/Pages/pagesSlice";
+import { busProjectionReceived } from "../../services/refact/eventBus/store";
 
 import {
   server,
@@ -542,7 +547,7 @@ describe("ChatForm", () => {
     }
   });
 
-  test("Buddy chats hide model and mode pickers instead of disabling them", async () => {
+  test("retains the Model control outside Buddy without a workflow picker", async () => {
     const width = vi
       .spyOn(HTMLElement.prototype, "clientWidth", "get")
       .mockImplementation(() => 4000);
@@ -565,7 +570,7 @@ describe("ChatForm", () => {
       await waitFor(() =>
         expect(hidden(regular.container, "model")).toBe("false"),
       );
-      expect(hidden(regular.container, "mode")).toBe("false");
+      expect(hidden(regular.container, "mode")).toBeUndefined();
       regular.unmount();
 
       const buddy = render(<App />, {
@@ -580,7 +585,7 @@ describe("ChatForm", () => {
       await waitFor(() =>
         expect(hidden(buddy.container, "model")).toBe("true"),
       );
-      expect(hidden(buddy.container, "mode")).toBe("true");
+      expect(hidden(buddy.container, "mode")).toBeUndefined();
     } finally {
       width.mockRestore();
       rect.mockRestore();
@@ -783,6 +788,149 @@ describe("ChatForm", () => {
     const markdown = "```python\nprint(1)\n```\n";
     const expected = `${markdown}\n@file foo.txt:3\nfoo\n`;
     expect(fakeOnSubmit).toHaveBeenCalledWith(expected, "after_flow");
+  });
+
+  test("leaves Skills unpinned with an active skill and Automatic Off, and keeps normal Send", async () => {
+    const onSubmit = vi.fn();
+    const { store, user } = render(<App onSubmit={onSubmit} />, {
+      preloadedState: engineConfigState,
+    });
+    const { byKey } = store.getState().eventBus;
+    const skillProjection = Object.entries(byKey).find(
+      ([, projection]) => projection?.frame?.topic === "chat.skills",
+    );
+    if (!skillProjection?.[1]?.frame) throw new Error("Missing Skills fixture");
+    const [id, { frame }] = skillProjection;
+    act(() => {
+      store.dispatch(
+        busProjectionReceived({
+          id,
+          projection: {
+            ready: true,
+            frame: {
+              ...frame,
+              type: "snapshot",
+              payload: {
+                skills_available: 0,
+                skills_enabled: false,
+                skills_included: ["temporary:old-review"],
+                active_skill: "temporary:old-review",
+                active_skills: [
+                  {
+                    id: "temporary:old-review",
+                    revision: "r1",
+                    origin: "slash",
+                  },
+                ],
+                automatic_context_off: true,
+              },
+            },
+          },
+        }),
+      );
+    });
+
+    const textarea = screen.getByTestId("chat-form-textarea");
+    const skills = await screen.findByTestId("composer-skills-control");
+    expect(skills.closest('[data-composer-control="skills"]')).toHaveAttribute(
+      "data-hidden",
+      "true",
+    );
+    expect(skills).toHaveAccessibleName("Skills");
+    await user.type(textarea, "Hello");
+    expect(skills).toBeVisible();
+    expect(
+      screen.queryByText(
+        /add skills to this chat|automatic (skill )?context:? off|old-review/i,
+      ),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(onSubmit).toHaveBeenCalledWith("Hello\n", "after_flow");
+  });
+
+  test("discovers project Skills in a new draft without activation or sending", async () => {
+    const registry: ExtRegistryResponse = {
+      skills: [
+        {
+          name: "review",
+          description: "Review code for issues",
+          source: "project_agents",
+          source_label: "Project .agents",
+          scope: "local",
+          kind: "compatibility",
+          user_invocable: true,
+          model_invocable: false,
+          read_only: true,
+          file_path: "/worktree/.agents/skills/review/SKILL.md",
+        },
+      ],
+      slash_commands: [],
+      hooks: [],
+      has_project_root: true,
+    };
+    const completion: CommandCompletionResponse = {
+      completions: ["/optimize", "/review"],
+      completion_details: {
+        "/review": {
+          description: registry.skills[0].description,
+          argument_hint: "[path]",
+          source: "project_agents",
+          kind: "skill",
+        },
+      },
+      replace: [0, 1],
+      is_cmd_executable: false,
+    };
+    server.use(
+      http.get("*/v1/ext/registry", () => HttpResponse.json(registry)),
+      http.post("*/v1/at-command-completion", () =>
+        HttpResponse.json(completion),
+      ),
+    );
+    const onSubmit = vi.fn();
+    const { store, user } = render(<App onSubmit={onSubmit} />, {
+      preloadedState: engineConfigState,
+    });
+    act(() => {
+      store.dispatch(newOrdinaryChat());
+    });
+
+    const textarea = screen.getByTestId("chat-form-textarea");
+    await user.type(textarea, "/");
+    expect(await screen.findByText("/review")).toBeVisible();
+    await user.keyboard("{ArrowDown}");
+    expect(textarea).toHaveValue("/");
+    expect(onSubmit).not.toHaveBeenCalled();
+    await user.keyboard("{Enter}");
+    expect(textarea).toHaveValue("/review [path]");
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    const skills = await screen.findByRole("button", { name: "Skills" });
+    await user.click(skills);
+    expect(await screen.findByText("1 skill in registry")).toBeVisible();
+    expect(skills).toHaveAccessibleName("Skills");
+    expect(textarea).toHaveValue("/review [path]");
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(
+      screen.queryByText(/add skills to this chat|no active skill/i),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Manage Skills" }));
+    expect(selectCurrentPage(store.getState())).toEqual({
+      name: "extensions",
+      tab: "skills",
+    });
+  });
+
+  test("submits a directly typed Skill without opening a discovery control", async () => {
+    const onSubmit = vi.fn();
+    const { user } = render(<App onSubmit={onSubmit} />, {
+      preloadedState: engineConfigState,
+    });
+    await user.type(screen.getByTestId("chat-form-textarea"), "/review src");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(onSubmit).toHaveBeenCalledWith("/review src\n", "after_flow");
   });
 
   test("accepting a slash command pastes it without submitting, then Enter sends it", async () => {
@@ -2174,7 +2322,9 @@ describe("ChatForm", () => {
     expect(textarea).toHaveValue("keep this draft");
 
     await user.click(rebuildButton);
-    await screen.findByText(/Rebuilds the active conversation context/);
+    expect(
+      await screen.findByRole("combobox", { name: "Compression action" }),
+    ).toHaveValue("llm-compress");
     const previewButton = screen.getByRole("button", { name: "Preview" });
     await waitFor(() => expect(previewButton).toBeEnabled());
     await user.click(previewButton);

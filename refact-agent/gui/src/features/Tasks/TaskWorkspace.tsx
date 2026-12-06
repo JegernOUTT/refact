@@ -49,8 +49,6 @@ import {
 } from "../../services/refact/tasks";
 import { getEngineEndpointIdentity } from "../../services/refact/apiUrl";
 import { Markdown } from "../../components/Markdown";
-import { ModeMenuItem } from "../../components/ChatForm/ModeSelect";
-import modeSelectStyles from "../../components/ChatForm/ModeSelect.module.css";
 import styles from "./Tasks.module.css";
 import cardManagementStyles from "./CardManagement.module.css";
 import { Chat } from "../Chat";
@@ -79,7 +77,6 @@ import {
   selectThreadById,
 } from "../Chat/Thread";
 import { getStatusFromSessionState } from "../../utils/sessionStatus";
-import { useGetChatModesQuery } from "../../services/refact/chatModes";
 import { InternalLinkProvider } from "../../contexts/InternalLinkContext";
 import type { InternalLinkOrigin } from "../../contexts/InternalLinkContext";
 import { parseRefactLink } from "../../contexts/internalLinkUtils";
@@ -266,7 +263,6 @@ export const PlannerItem: React.FC<PlannerItemProps> = ({
   const statusDot = getStatusFromSessionState(sessionState);
   const mode = planner.mode ?? thread?.mode;
   const isLinked = isLinkedTaskChat(mode, thread?.task_meta?.role);
-  const showModeBadge = Boolean(mode) && (isLinked || isLinkedTaskChat(mode));
   const isWaiting = sessionState === "waiting_user_input";
   const waitingCards = planner.waitingForCardIds ?? [];
   const showWaitingChips = isWaiting && waitingCards.length > 0;
@@ -307,11 +303,6 @@ export const PlannerItem: React.FC<PlannerItemProps> = ({
               title="Chat linked to this task; it is not the task planner"
             >
               Linked chat
-            </Badge>
-          )}
-          {showModeBadge && (
-            <Badge tone="muted" className={styles.agentItemBadge}>
-              {mode}
             </Badge>
           )}
           <Text size="1" className={styles.panelItemTitle}>
@@ -776,80 +767,6 @@ const ChatSwitcher: React.FC<ChatSwitcherProps> = ({
               ))}
             </Flex>
           </>
-        )}
-      </Popover.Content>
-    </Popover>
-  );
-};
-
-interface NewChatModeButtonProps {
-  disabled?: boolean;
-  onCreate: (mode: string) => void;
-}
-
-const EXCLUDED_NEW_CHAT_MODES = new Set(["task_planner", "task_agent"]);
-
-const NewChatModeButton: React.FC<NewChatModeButtonProps> = ({
-  disabled,
-  onCreate,
-}) => {
-  const [open, setOpen] = useState(false);
-  const { data } = useGetChatModesQuery(undefined);
-  const modes = useMemo(
-    () =>
-      (data?.modes ?? []).filter(
-        (mode) => !EXCLUDED_NEW_CHAT_MODES.has(mode.id),
-      ),
-    [data],
-  );
-
-  return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <Popover.Trigger asChild>
-        <button
-          type="button"
-          className={styles.headerActionButton}
-          disabled={disabled}
-          aria-label="New chat"
-          title="Create a linked chat without changing the board owner"
-        >
-          <Plus size={15} />
-          <Text size="1">Chat</Text>
-          <ChevronDown size={15} className={styles.chatSwitcherChevron} />
-        </button>
-      </Popover.Trigger>
-      <Popover.Content
-        align="end"
-        sideOffset={6}
-        maxWidth="320px"
-        className={styles.chatSwitcherContent}
-      >
-        <Text
-          size="1"
-          weight="bold"
-          color="gray"
-          className={styles.sectionHeaderLabel}
-        >
-          New linked chat
-        </Text>
-        {modes.length === 0 ? (
-          <Text size="1" color="gray">
-            No modes available
-          </Text>
-        ) : (
-          <div className={modeSelectStyles.modeList}>
-            {modes.map((mode) => (
-              <ModeMenuItem
-                key={mode.id}
-                mode={mode}
-                isSelected={false}
-                onSelect={() => {
-                  setOpen(false);
-                  onCreate(mode.id);
-                }}
-              />
-            ))}
-          </div>
         )}
       </Popover.Content>
     </Popover>
@@ -1776,17 +1693,17 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
   }, [board, linkedCardId, openLinkedCard, showNotification, taskId]);
 
   const createTaskChat = useCallback(
-    (mode: string) => {
+    (kind: "planner" | "linked") => {
       if (createPlannerInFlight.current) return;
       createPlannerInFlight.current = true;
       setPlannerCreateError(null);
       const originatingChat = activeChatRef.current;
-      createPlannerChat({ taskId, mode })
+      createPlannerChat({ taskId, kind })
         .unwrap()
         .then((result) => {
           if (!mounted.current) return;
           const newChatId = result.chat_id;
-          const resolvedMode = result.mode ?? mode;
+          const resolvedMode = result.mode ?? (kind === "planner" ? "task_planner" : "agent");
           const linked = isLinkedTaskChat(resolvedMode, result.task_role);
           const now = new Date().toISOString();
           dispatch(
@@ -1839,7 +1756,7 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
   );
 
   const handleNewPlanner = useCallback(() => {
-    createTaskChat("task_planner");
+    createTaskChat("planner");
   }, [createTaskChat]);
 
   const handleRemovePlanner = useCallback(
@@ -2289,10 +2206,17 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
               <Plus size={15} />
               <Text size="1">Planner</Text>
             </button>
-            <NewChatModeButton
+            <button
+              type="button"
+              className={styles.headerActionButton}
               disabled={isCreatingPlanner}
-              onCreate={createTaskChat}
-            />
+              onClick={() => createTaskChat("linked")}
+              aria-label="New linked chat"
+              title="Create a linked chat without changing the board owner"
+            >
+              <Plus size={15} />
+              <Text size="1">Chat</Text>
+            </button>
             <ChatSwitcher
               label={chatLabel}
               plannerChats={plannerChats}

@@ -1,3 +1,27 @@
+.actionSelector {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: var(--rf-control-h);
+  margin-bottom: var(--rf-space-2);
+  padding: 0 var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-ctl);
+  background: var(--rf-surface-2);
+  color: var(--rf-color-fg);
+  font: var(--rf-weight-regular) var(--rf-text-2) / var(--rf-line-2)
+    var(--rf-font-ui);
+}
+
+.actionSelector:focus-visible {
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: calc(-1 * var(--rf-focus-ring-w));
+}
+
+.actionSelector:disabled {
+  color: var(--rf-color-muted);
+}
+
 .modelPicker {
   padding: 0 var(--rf-space-1) var(--rf-space-1);
 }

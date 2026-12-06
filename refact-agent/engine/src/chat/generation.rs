@@ -15,7 +15,6 @@ use refact_chat_api::TurnProgressStage;
 
 use crate::app_state::AppState;
 use crate::buddy::chat_reactions::{maybe_enqueue_chat_activity_reaction, ChatActivityCompletion};
-use crate::subchat::{resolve_subchat_config_with_parent, run_subchat};
 
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{
@@ -1279,7 +1278,14 @@ fn preamble_recovery_details(reason: &str) -> (RecoveryCode, &'static str) {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static PREAMBLE_REFUSAL: std::cell::RefCell<Option<String>>;
+}
+
 fn finish_preamble_recovery(session: &mut ChatSession, reason: String) {
+    #[cfg(test)]
+    let _ = PREAMBLE_REFUSAL.try_with(|refusal| refusal.replace(Some(reason.clone())));
     let (code, message) = preamble_recovery_details(&reason);
     session.finish_recoverable_reply(code, DeliveryState::KnownUnsent, message);
 }
@@ -1311,6 +1317,19 @@ pub(crate) async fn tool_catalog_intent_for_thread(
     } else {
         ToolCatalogIntent::UserFacing
     }
+}
+
+async fn refresh_generation_skills(
+    app: &AppState, session: &Arc<AMutex<ChatSession>>, model: &str,
+) {
+    use crate::ext::skill_activation::{refresh_chat_skills_for_generation, StartupWorkflow};
+    let startup = {
+        let live = session.lock().await;
+        refact_core::active_context::active_context(&live.messages)
+            .ok()
+            .and_then(|active| StartupWorkflow::from_preamble(&live.thread.mode, &active.messages))
+    };
+    refresh_chat_skills_for_generation(app, session, startup, Some(model)).await;
 }
 
 type DispatchIdentity = Arc<std::sync::Mutex<instant_settings::CompressionCapFence>>;
@@ -2502,7 +2521,9 @@ fn queue_context_at_tail(
 fn append_prepared_context(session: &mut ChatSession, rag_results: &[serde_json::Value]) {
     for value in rag_results {
         if let Ok(message) = serde_json::from_value::<ChatMessage>(value.clone()) {
-            if matches!(message.role.as_str(), "context_file" | "plain_text") {
+            if matches!(message.role.as_str(), "context_file" | "plain_text")
+                && message.tool_call_id != crate::ext::skills_context::SKILLS_CONTEXT_MARKER
+            {
                 session.append_admitted_input(message);
             }
         }
@@ -2911,49 +2932,131 @@ async fn handle_task_agent_reasoning_token_stop(
     true
 }
 
-async fn run_fork_subchat(
-    app: AppState,
-    agent_name: &str,
-    user_content: &str,
+async fn run_skill_fork(
+    app: &AppState,
+    session: &Arc<AMutex<ChatSession>>,
     thread: &ThreadParams,
-    parent_chat_id: &str,
-) -> Result<String, String> {
-    let gcx = app.gcx.clone();
-    let config = resolve_subchat_config_with_parent(
-        gcx.clone(),
-        agent_name,
-        false,
-        None,
-        Some(format!("Fork: {}", agent_name)),
-        Some(parent_chat_id.to_string()),
-        Some("fork".to_string()),
-        thread.root_chat_id.clone(),
-        None,
-        10,
-        true,
-        None,
-        thread.mode.clone(),
-        thread.task_meta.clone(),
-        thread.worktree.clone(),
-        None,
-        None,
-        None,
-        0,
-    )
-    .await?;
+    skill: &crate::ext::skill_activation::Activation,
+    model: &crate::caps::ChatModelRecord,
+) -> Result<(), String> {
+    if thread.task_meta.is_some() || app.agents.find_agent_id_by_child_chat_id(&thread.id).await.is_some() {
+        return Err("a managed or supervised chat cannot delegate to a transient skill fork".into());
+    }
+    let mut scope = instant_settings::capture_provider_scope();
+    if let Some(scope) = &mut scope {
+        if scope.pin.draft_receipt.is_some() {
+            return Err("a draft provider/account receipt does not authorize a skill fork".into());
+        }
+        if scope.pin.model_id != model.base.id {
+            return Err("the admitted send pins a different model; it does not authorize this fork model".into());
+        }
+        if skill.background {
+            return Err("background fork cannot outlive this versioned send's provider receipt".into());
+        }
+        scope.main_request = true;
+    }
+    let (user, abort, cancel, worktree, settings_revision) = {
+        let live = session.lock().await;
+        let user = refact_core::active_context::active_context(&live.messages)
+            .map_err(|e| e.to_string())?.messages.into_iter().rfind(|m| m.role == "user")
+            .ok_or("fork requires an admitted user message")?;
+        (user, live.execution_abort.clone(), live.execution_cancellation.child_token(),
+            live.thread.worktree.clone(), live.settings_revision())
+    };
+    let child = crate::ext::skill_invocation::prepare_fork(
+        app, thread, skill, user, model, abort, cancel.clone(),
+    ).await?;
+    let paths = Arc::from(skill.context_paths.clone());
+    let lifetime = skill.temporary_lifetime.clone();
+    let execute = |app: AppState, cancel: tokio_util::sync::CancellationToken| async move {
+        let shutdown = app.gcx.shutdown.clone();
+        let expired = async {
+            if let Some(lifetime) = lifetime {
+                lifetime.cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("fork cancelled".into()),
+            _ = shutdown.cancelled() => Err("fork cancelled during shutdown".into()),
+            _ = expired => Err("temporary skill expired during fork".into()),
+            result = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                super::stream_core::FLATTENED_CONTEXT_PATHS.scope(paths, child.run(app)),
+            ) => {
+                result.unwrap_or_else(|_| Err("fork timed out after 120 seconds".into()))
+            }
+        }
+    };
+    let current = |live: &ChatSession| !live.closed && !cancel.is_cancelled()
+        && live.thread.worktree == worktree && live.settings_revision() == settings_revision;
+    if skill.background {
+        let mut live = session.lock().await;
+        if !current(&live) {
+            return Err("fork settings, checkout, or execution changed during preparation".into());
+        }
+        if live.background_skill_fork.as_ref().is_some_and(|fork| !fork.is_finished()) {
+            return Err("this chat already has a background skill fork".into());
+        }
+        let owner = Arc::downgrade(session);
+        let app = app.clone();
+        let id = skill.pin.id.clone();
+        live.add_message(ChatMessage::new("assistant".into(), format!("Skill '{id}' started in the background.")));
+        live.set_runtime_state(SessionState::Idle, None);
+        live.background_skill_fork = Some(tokio::spawn(async move {
+            let result = execute(app.clone(), cancel.clone()).await;
+            let Some(session) = owner.upgrade() else { return; };
+            let mut live = session.lock().await;
+            if live.closed || cancel.is_cancelled() || live.thread.worktree != worktree { return; }
+            let text = match result {
+                Ok(text) => format!("Skill '{id}' completed:\n{text}"),
+                Err(error) => format!("Skill '{id}' failed: {}", safe_provider_error_diagnostic(&error)),
+            };
+            let mut message = crate::chat::internal_roles::event(
+                crate::chat::internal_roles::EventSubkind::SystemNotice, "skill.fork", json!({"skill_id": id}), text,
+            );
+            message.extra.insert("_ui_only".into(), json!(true));
+            let _ = queue_context_at_tail(&mut live, "skill.fork", message);
+            drop(live);
+            crate::chat::delivery::drain_deliveries_at_boundary(app.clone(), session.clone()).await;
+            maybe_save_trajectory_background(app, session);
+        }));
+    } else {
+        {
+            let mut live = session.lock().await;
+            if !current(&live) {
+                return Err("fork settings, checkout, or execution changed during preparation".into());
+            }
+            live.set_runtime_state(SessionState::Generating, None);
+        }
+        let text = instant_settings::with_provider_scope(scope, execute(app.clone(), cancel.clone())).await?;
+        let mut live = session.lock().await;
+        if !current(&live) { return Err("fork cancelled or its settings changed before publishing the result".into()); }
+        live.add_message(ChatMessage::new("assistant".into(), text));
+        live.set_runtime_state(SessionState::Idle, None);
+    }
+    Ok(())
+}
 
-    let messages = vec![ChatMessage {
-        role: "user".to_string(),
-        content: ChatContent::SimpleText(user_content.to_string()),
-        ..Default::default()
-    }];
-
-    let result = run_subchat(gcx, messages, config).await?;
-
-    let last_assistant = result.messages.iter().rev().find(|m| m.role == "assistant");
-    Ok(last_assistant
-        .map(|m| m.content.content_text_only())
-        .unwrap_or_else(|| "Fork skill completed but produced no response.".to_string()))
+async fn apply_invocation_settings(
+    app: &AppState,
+    thread: &mut ThreadParams,
+    skill: &crate::ext::skill_activation::Activation,
+) -> Result<Arc<crate::caps::ChatModelRecord>, String> {
+    let caps = instant_settings::published_caps(&app.gcx).await.map_err(|e| e.message)?;
+    let model = crate::ext::skill_invocation::invocation_model(caps, &thread.model, skill.settings.requested_model.as_deref())?;
+    if let Some(effort) = crate::ext::skill_invocation::invocation_effort(&model, skill.settings.requested_effort.as_deref())? {
+        thread.reasoning_effort = Some(effort.to_string());
+    }
+    if let Some(scope) = instant_settings::capture_provider_scope() {
+        if !scope.pin.model_id.is_empty() && scope.pin.model_id != model.base.id {
+            return Err("the admitted send pins a different model; the skill override requires an unpinned reply".into());
+        }
+    }
+    thread.model.clone_from(&model.base.id);
+    Ok(model)
 }
 
 #[derive(Clone, Debug)]
@@ -2989,7 +3092,6 @@ fn active_progress_turn(session: &ChatSession) -> Option<u32> {
 }
 
 enum GenerationAttemptStart {
-    Continue,
     Stop,
     Generated {
         context: GenerationAttemptContext,
@@ -3113,70 +3215,98 @@ async fn start_generation_iteration(
     }
 
     let chat_label = generation_chat_label(&thread);
+    if user_stop_requested(session_arc).await {
+        return GenerationAttemptStart::Stop;
+    }
 
-    let fork_agent_name = {
-        let session = session_arc.lock().await;
-        session.active_command.context_fork.clone()
-    };
-
-    if let Some(agent_name) = fork_agent_name {
-        if instant_settings::capture_provider_scope().is_some() || goal_execution.is_some() {
-            let error = "This reply cannot start with a context fork".to_owned();
-            let mut session = session_arc.lock().await;
-            session.append_error_message_deduped(&error);
-            session.set_runtime_state(SessionState::Error, Some(error));
+    // Only the marked shipped preamble can select the trusted workflow. Refresh
+    // before taking the invocation so that preloads and landed fires arm this reply.
+    let starting_governance = match ensure_session_preamble(app.clone(), session_arc.clone()).await {
+        Ok(governance) => governance,
+        Err(reason) => {
+            finish_preamble_recovery(&mut *session_arc.lock().await, reason);
             return GenerationAttemptStart::Stop;
         }
-        let user_content_opt = {
-            let session = session_arc.lock().await;
-            refact_core::active_context::active_context(&session.messages)
-                .ok()
-                .and_then(|view| {
-                    view.messages
-                        .into_iter()
-                        .rev()
-                        .find(|message| message.role == "user")
-                        .map(|message| message.content.content_text_only())
-                })
-        };
-        {
-            let mut session = session_arc.lock().await;
-            session.active_command.context_fork = None;
-        }
-        let user_content = match user_content_opt {
-            Some(c) => c,
-            None => {
-                warn!(
-                    "Fork skill '{}' skipped: no user message found in session {}",
-                    agent_name, chat_id
-                );
-                return GenerationAttemptStart::Continue;
-            }
-        };
-
-        let fork_result =
-            run_fork_subchat(app.clone(), &agent_name, &user_content, &thread, &chat_id).await;
-
-        match fork_result {
-            Ok(assistant_content) => {
-                let mut session = session_arc.lock().await;
-                session.add_message(ChatMessage {
-                    role: "assistant".to_string(),
-                    content: ChatContent::SimpleText(assistant_content),
-                    ..Default::default()
-                });
-                session.set_runtime_state(SessionState::Idle, None);
-                drop(session);
-                spawn_completion_activity_reaction(app.clone(), session_arc.clone()).await;
-                maybe_save_trajectory_background(app.clone(), session_arc.clone());
+    };
+    if starting_governance.identity.model != thread.model {
+        finish_preamble_recovery(&mut *session_arc.lock().await, PREAMBLE_SCOPE_CHANGED.to_owned());
+        return GenerationAttemptStart::Stop;
+    }
+    refresh_generation_skills(app, session_arc, &thread.model).await;
+    let invocation = {
+        let mut live = session_arc.lock().await;
+        if let Some((next, user_id)) = live.pending_skill_invocation.take() {
+            if !live.messages.iter().rfind(|m| m.role == "user").is_some_and(|m| m.message_id == user_id) {
+                let error = format!("Skill '{}': the invocation's user message was superseded before dispatch", next.pin.id);
+                live.append_error_message_deduped(&error);
+                live.set_runtime_state(SessionState::Error, Some(error));
+                live.drop_turn_settings();
                 return GenerationAttemptStart::Stop;
             }
-            Err(e) => {
-                warn!(
-                    "Fork skill subchat failed ({}), falling back to normal generation",
-                    e
-                );
-                return GenerationAttemptStart::Continue;
+            live.skill_invocation = Some(next);
+        }
+        if live.skill_invocation.is_none() && live.messages.iter().any(|m| m.role == "user") {
+            if let Some(pin) = live.temporary_skills.take_next_invocation() {
+                live.skill_invocation = live.active_skill_instances.iter().find(|active| active.pin == pin).cloned();
+            }
+        }
+        live.skill_invocation.clone()
+    };
+    let parent_model = thread.model.clone();
+    if let Some(skill) = &invocation {
+        let outcome = async {
+            let current = crate::ext::skill_activation::resolve_chat_pin(app, session_arc, &skill.pin).await?;
+            if current.base_dir != skill.base_dir {
+                return Err("the skill project scope changed before dispatch".into());
+            }
+            {
+                let live = session_arc.lock().await;
+                if live.closed || live.execution_cancellation.is_cancelled()
+                    || live.user_interrupt_flag.load(Ordering::Acquire)
+                    || live.thread.worktree != thread.worktree
+                    || !live.active_skill_instances.iter().any(|active| active.same_binding(skill))
+                {
+                    return Err("the skill invocation is no longer active in this scope".into());
+                }
+            }
+            if goal_execution.is_some() {
+                return Err("the durable goal's admitted execution does not authorize skill routing overrides".to_owned());
+            }
+            let model = apply_invocation_settings(app, &mut thread, skill).await?;
+            {
+                let live = session_arc.lock().await;
+                if !starting_governance.governs(gcx, &PreambleIdentity::of(&live).0) {
+                    return Err(PREAMBLE_SCOPE_CHANGED.to_owned());
+                }
+            }
+            if skill.fork_agent.is_some() {
+                run_skill_fork(app, session_arc, &thread, skill, &model).await?;
+                return Ok::<_, String>(true);
+            }
+            Ok(false)
+        }.await;
+        match outcome {
+            Ok(false) => {}
+            completion => {
+                let mut live = session_arc.lock().await;
+                live.skill_invocation = None;
+                if live.closed || live.execution_cancellation.is_cancelled() {
+                    return GenerationAttemptStart::Stop;
+                }
+                match completion {
+                    Ok(true) => live.advance_current_turn_progress(TurnProgressStage::Completed),
+                    Err(error) => {
+                        let detail = format!("Skill '{}': {}", skill.pin.id, safe_provider_error_diagnostic(&error));
+                        live.drop_turn_settings();
+                        live.append_error_message_deduped(&detail);
+                        live.set_runtime_state(SessionState::Error, Some(detail));
+                        live.advance_current_turn_progress(TurnProgressStage::Failed);
+                    }
+                    _ => unreachable!(),
+                }
+                drop(live);
+                maybe_save_trajectory_background(app.clone(), session_arc.clone());
+                return GenerationAttemptStart::Stop;
             }
         }
     }
@@ -3223,6 +3353,11 @@ async fn start_generation_iteration(
         }
     }
 
+    if thread.model != parent_model {
+        // A local invocation can change the destination for this reply only.
+        // Do not send a new MCP snapshot under a binding checked for the old model.
+        refresh_generation_skills(app, session_arc, &thread.model).await;
+    }
     let mut governance = match ensure_session_preamble(app.clone(), session_arc.clone()).await {
         Ok(governance) => governance,
         Err(reason) => {
@@ -3259,6 +3394,7 @@ async fn start_generation_iteration(
                     return GenerationAttemptStart::Stop;
                 }
             };
+            refresh_generation_skills(app, session_arc, &thread.model).await;
         }
         super::context_rebuild::CompactionOutcome::NothingToCompact => {}
     }
@@ -3269,10 +3405,18 @@ async fn start_generation_iteration(
     }
     let (refreshed_thread, stored_model) = {
         let mut session = session_arc.lock().await;
-        let (identity, refreshed) = PreambleIdentity::of(&session);
-        if governance.identity.model != identity.model {
+        let (identity, mut refreshed) = PreambleIdentity::of(&session);
+        if governance.identity.model != identity.model
+            || refreshed.model != parent_model
+            || refreshed.worktree != thread.worktree
+            || refreshed.mode != thread.mode
+        {
             finish_preamble_recovery(&mut session, PREAMBLE_SCOPE_CHANGED.to_owned());
             return GenerationAttemptStart::Stop;
+        }
+        if invocation.is_some() {
+            refreshed.model.clone_from(&thread.model);
+            refreshed.reasoning_effort.clone_from(&thread.reasoning_effort);
         }
         (refreshed, session.thread.model.clone())
     };
@@ -3620,7 +3764,7 @@ async fn process_successful_generation(
         let session = session_arc.lock().await;
         (
             session.thread.mode.clone(),
-            session.thread.model.clone(),
+            if session.skill_invocation.is_some() { context.thread.model.clone() } else { session.thread.model.clone() },
             session.thread.context_tokens_cap,
         )
     };
@@ -3828,6 +3972,20 @@ async fn handle_tool_step_outcome(
     GenerationLoopControl::Continue
 }
 
+/// Finalizing the enclosing Send receipt dirties persistence without changing the
+/// history or scope that Review checked. Carry forward only a still-current ticket,
+/// in the same lock that records this receipt-only version change.
+pub(super) fn record_send_receipt_completion(session: &mut ChatSession) {
+    let current = session.review_readiness_pending.as_ref().is_some_and(|pending| {
+        review_continuation_is_current(session, pending)
+    });
+    session.increment_version();
+    if current {
+        session.review_readiness_pending.as_mut().unwrap().trajectory_version =
+            session.trajectory_version;
+    }
+}
+
 fn review_continuation_is_current(
     session: &ChatSession,
     pending: &ReviewReadinessContinuation,
@@ -3852,6 +4010,8 @@ impl ReadyReviewResume {
         let mut live = session.lock().await;
         if live.review_readiness_resume_nonce.as_deref() == Some(self.nonce.as_str()) {
             live.review_readiness_resume_nonce = None;
+            live.recovery_budget = None;
+            live.end_turn_settings();
         }
     }
 }
@@ -3883,6 +4043,11 @@ pub(super) async fn take_ready_review_continuation(
         .take()
         .expect("checked pending");
     session.active_command = pending.command;
+    if let Some((budget, source)) = pending.recovery {
+        session.recovery_budget = Some(budget);
+        session.recovery_policy_source = source;
+    }
+    session.settings.get_mut().unwrap().turn_settings = pending.turn_settings;
     session.review_readiness_resume_nonce = Some(pending.turn_nonce.clone());
     Some(ReadyReviewResume {
         nonce: pending.turn_nonce,
@@ -3912,11 +4077,18 @@ async fn park_review_readiness(
         // tool result, or a fabricated successful completion.
         session.finish_stream_with_next_state(None, SessionState::Idle);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let turn_settings = session.settings.get_mut().unwrap().turn_settings.clone();
         session.review_readiness_pending = Some(ReviewReadinessContinuation {
             turn_nonce: turn_nonce.clone(),
             receipt: receipt.clone(),
             command,
             goal_wake,
+            // A readiness wait is not another attempt and must not restart its budget.
+            recovery: session
+                .recovery_budget
+                .clone()
+                .map(|budget| (budget, session.recovery_policy_source)),
+            turn_settings,
             trajectory_version: session.trajectory_version,
             thread_fingerprint: serde_json::to_value(&session.thread).unwrap_or_default(),
             cancelled: cancelled.clone(),
@@ -4225,7 +4397,6 @@ fn start_generation_inner(
                 break;
             };
             let (context, generation_result) = match attempt {
-                GenerationAttemptStart::Continue => continue,
                 GenerationAttemptStart::Stop => break,
                 GenerationAttemptStart::Generated {
                     context,
@@ -4301,6 +4472,8 @@ fn start_generation_inner(
         {
             let mut session = session_arc.lock().await;
             session.recovery_budget = None;
+            session.pending_skill_invocation = None;
+            session.skill_invocation = None;
         }
         maybe_save_trajectory_background(app.clone(), session_arc.clone());
 
@@ -4476,6 +4649,8 @@ impl Drop for TurnDepthGuard {
         let app = self.app.clone();
         tokio::spawn(async move {
             let mut session = session_arc.lock().await;
+            session.pending_skill_invocation = None;
+            session.skill_invocation = None;
             session.turn_depth = session.turn_depth.saturating_sub(1);
             session.state_changed.notify_waiters();
             if session.turn_depth == 0 {
@@ -4698,6 +4873,7 @@ async fn run_llm_generation_with_progress(
     goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
     governance: Option<Governance>,
 ) -> Result<GenerationResult, LlmStreamError> {
+    use crate::ext::skill_load_diagnostics::{Binding, ProviderObservation};
     let effective_thread = thread.clone();
     let mut stored_thread = thread.clone();
     stored_thread.model = stored_model;
@@ -4803,27 +4979,79 @@ async fn run_llm_generation_with_progress(
     .await?;
     check_aborted_before_stream(&abort_flag)?;
 
+    // A removed or malformed saved policy must never run with an Agent catalog
+    // (including a frozen provider schema). Keep the saved chat open for recovery.
+    let saved_policy = crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&thread.mode);
+    if saved_policy != "agent" && !crate::buddy::companion::is_companion(&thread) {
+        use crate::yaml_configs::customization_registry::{get_mode_config, get_project_registry_for_root, resolve_mode_for_model};
+        use crate::yaml_configs::mode_scope::{committed_mode_config, ScopeBinding};
+        let (source, binding, fresh_continuation) = {
+            let session = session_arc.lock().await;
+            (
+                crate::coordination::scope::session_source_root(&session),
+                ScopeBinding::of(&session),
+                session.turn_origin.as_ref().and_then(|origin| origin.automation.as_deref())
+                    == Some(refact_chat_history::history_gates::COMPRESSION_CONTINUATION_ORIGIN),
+            )
+        };
+        let model = Some(model_rec.base.id.as_str());
+        let (saved, current) = if fresh_continuation {
+            // The child is governed by its persisted source scope, not the first workspace.
+            // Require that same scope at the final native generation boundary.
+            let scope = binding.resolve(&gcx);
+            let saved = get_project_registry_for_root(
+                gcx.clone(), scope.root().map(std::path::Path::to_path_buf), false,
+            ).await.ok().and_then(|registry| resolve_mode_for_model(&registry, saved_policy, model));
+            let current = match &governance {
+                Some(decision) if decision.scope == scope => {
+                    committed_mode_config(&gcx, &scope, saved_policy, model).await
+                }
+                _ => None,
+            };
+            (saved, current)
+        } else {
+            let current = get_mode_config(gcx.clone(), saved_policy, model).await;
+            let saved = match source {
+                Some(root) => get_project_registry_for_root(gcx.clone(), Some(root), false).await.ok()
+                    .and_then(|registry| resolve_mode_for_model(&registry, saved_policy, model)),
+                None => current.clone(),
+            };
+            (saved, current)
+        };
+        if !matches!((saved, current), (Some(saved), Some(current))
+            if serde_json::to_value(&saved).ok() == serde_json::to_value(&current).ok())
+        {
+            return Err("This chat's saved policy is unavailable in the current project. Restore its configuration before sending.".to_owned().into());
+        }
+    }
     let execution_scope = thread
         .worktree
         .as_ref()
         .map(|worktree| worktree.root.to_string_lossy().into_owned());
     let intent = tool_catalog_intent_for_thread(&app, &thread).await;
-    let (existing_catalog, binding, allowed_tools) = {
+    let (existing_catalog, binding, allowed_tools, model_overridden) = {
         let session = session_arc.lock().await;
+        let model_overridden = session.skill_invocation.as_ref().is_some_and(|skill| {
+            skill.settings.requested_model.is_some()
+                && thread.model != PreambleIdentity::of(&session).0.model
+        });
         (
             session
                 .tool_catalog
                 .clone()
-                .filter(|catalog| catalog.intent == intent),
+                .filter(|catalog| !model_overridden && catalog.intent == intent),
             crate::yaml_configs::mode_scope::ScopeBinding::of(&session),
             session.active_command.allowed_tools.clone(),
+            model_overridden,
         )
     };
     // The catalog the boundary decided with, so nothing published since changes this turn's head
     // or tools; without a boundary, the chat's own catalog, else one in the chat's own scope.
     let decided = governance
         .as_ref()
+        .filter(|_| !model_overridden)
         .and_then(|decision| decision.catalog.clone());
+    let mode_scope = governance.as_ref().map_or_else(|| binding.resolve(&gcx), |decision| decision.scope.clone());
     let catalog = match decided.or(existing_catalog) {
         Some(catalog) => catalog,
         None => {
@@ -4833,15 +5061,24 @@ async fn run_llm_generation_with_progress(
                 Some(&model_rec.base.id),
                 execution_scope.as_deref(),
                 intent,
-                &binding.resolve(&gcx),
+                &mode_scope,
             )
             .await
         }
+    };
+    // Skill restrictions gate dispatch, not previously advertised provider schemas.
+    let (skill_pins, skill_paths) = {
+        let live = session_arc.lock().await;
+        let paths: Arc<[std::path::PathBuf]> = live.active_skill_instances.iter()
+            .filter(|skill| skill.fork_agent.is_none())
+            .flat_map(|skill| skill.context_paths.iter().cloned()).collect::<Vec<_>>().into();
+        (live.thread.active_skills.clone(), paths)
     };
     // The tools and governing message the boundary decided for this model; without a decision,
     // the catalog's view now.
     let decided_request = governance
         .as_ref()
+        .filter(|_| !model_overridden)
         .and_then(|decision| decision.request.as_ref())
         .filter(|request| request.supports_tools == model_rec.supports_tools);
     let view = match decided_request {
@@ -4854,7 +5091,7 @@ async fn run_llm_generation_with_progress(
                 model_rec.supports_tools,
                 &catalog,
                 allowed_tools,
-                &binding.resolve(&gcx),
+                &mode_scope,
             )
             .await
         }
@@ -4873,7 +5110,7 @@ async fn run_llm_generation_with_progress(
     if let Some(hook) = preamble_hooks::at(&chat_id, preamble_hooks::Point::BeforeDispatch) {
         hook().await;
     }
-    let (mut messages, existing_frozen_prefix, history_version, settings_revision, identity_now) = {
+    let (mut messages, existing_frozen_prefix, history_version, settings_revision, identity_now, skill_binding, skill_update, optional_skill_catalog) = {
         let mut session = session_arc.lock().await;
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
@@ -4894,7 +5131,35 @@ async fn run_llm_generation_with_progress(
                 session.touch();
             }
         }
-        (messages, session.thread.frozen_request_prefix.clone(), session.trajectory_version, session.settings_revision(), PreambleIdentity::of(&session).0)
+        let startup = crate::ext::skill_activation::StartupWorkflow::from_preamble(&thread.mode, &messages);
+        if !crate::ext::skill_activation::startup_matches(startup, &session.active_skill_instances) {
+            return Err("Startup skill changed while preparing the request. Retry the reply."
+                .to_owned().into());
+        }
+        let mut update = None;
+        let mut optional = None;
+        if !session.has_pending_tool_result_window() {
+            let index = view.tools.iter().any(|tool| tool.name == "activate_skill")
+                .then_some(session.skill_model_index.as_str()).filter(|index| !index.is_empty());
+            let facts = session.skill_load_diagnostics.catalog.clone();
+            update = crate::ext::skill_activation::next_skill_update_with_facts(
+                &messages, &session.active_skill_instances, index, &session.mcp_skill_index_servers, facts.clone(),
+            );
+            if let Some(message) = &update {
+                if index.is_some() {
+                    optional = Some(super::prepare::OptionalSkillCatalog {
+                        message_id: message.message_id.clone(),
+                        without_catalog: crate::ext::skill_activation::next_skill_update_with_facts(
+                            &messages, &session.active_skill_instances, None, &[], Default::default(),
+                        ),
+                        offered: facts.offered,
+                    });
+                }
+                messages.push(message.clone());
+            }
+        }
+        (messages, session.thread.frozen_request_prefix.clone(), session.trajectory_version,
+            session.settings_revision(), PreambleIdentity::of(&session).0, Binding::of(&session.effective_thread()), update, optional)
     };
     // The last line of defence: the request carries exactly the governance the final boundary
     // decided; whatever is published or refreshed after it reaches the next turn. Only a change
@@ -4964,14 +5229,14 @@ async fn run_llm_generation_with_progress(
                 && prefix.system_prompt.as_deref().is_some_and(|text| !text.is_empty())
                 && prefix.system_prompt != system_prompt)
     });
-    let (frozen_request_prefix, installed_frozen_prefix, overflow_source) = {
+    let (frozen_request_prefix, installed_frozen_prefix, overflow_source, prepared_history_version) = {
         let mut session = session_arc.lock().await;
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
         }
-        if !settings_current(&session) {
+        if !settings_current(&session) || session.thread.active_skills != skill_pins {
             return Err(
-                "Chat parameters changed while preparing the request. Please retry."
+                "Chat parameters or active skills changed while preparing the request. Please retry."
                     .to_string()
                     .into(),
             );
@@ -4980,12 +5245,15 @@ async fn run_llm_generation_with_progress(
         if sent_head.is_some_and(|pin| pin.verify_locked(&session).is_err()) {
             return Ok(GenerationResult::RefusedSentHead);
         }
+        let history_current = session.trajectory_version == history_version;
+        if skill_update.is_some() && !history_current {
+            return Err("Chat history changed while preparing skill context. Please retry.".to_owned().into());
+        }
         if exposure_changed {
             session.invalidate_request_prefix();
             thread.previous_response_id = None;
         }
-        let overflow_source_current = session.trajectory_version == history_version
-            && session.settings_revision() == settings_revision;
+        let overflow_source_current = history_current && session.settings_revision() == settings_revision;
         let installed = ensure_frozen_prefix_for_exposure(
             &mut session,
             system_prompt,
@@ -5006,7 +5274,7 @@ async fn run_llm_generation_with_progress(
                 }),
             }),
         });
-        (session.thread.frozen_request_prefix.clone(), installed, overflow_source)
+        (session.thread.frozen_request_prefix.clone(), installed, overflow_source, session.trajectory_version)
     };
     if installed_frozen_prefix {
         maybe_save_trajectory_background(app.clone(), session_arc.clone());
@@ -5079,6 +5347,7 @@ async fn run_llm_generation_with_progress(
         code_mode: code_mode_active,
         code_mode_mcp_lazy: mcp_lazy_active,
         code_mode_execution_tools: code_mode_active.then(|| catalog.index.tools.clone()),
+        optional_skill_catalog,
         ..Default::default()
     };
 
@@ -5127,6 +5396,12 @@ async fn run_llm_generation_with_progress(
         return Err(UNGOVERNED_DISPATCH.to_string().into());
     }
 
+    if prepared.llm_request.native_web_search_enabled
+        && !session_arc.lock().await.skill_allows_tool("web_search")
+    {
+        return Err("An active skill blocks provider-hosted web search. The existing provider request was not changed or sent.".to_owned().into());
+    }
+
     let claude_code_identity = ensure_claude_code_identity(&session_arc, &model_rec.base).await;
     prepared.llm_request = prepared
         .llm_request
@@ -5163,9 +5438,9 @@ async fn run_llm_generation_with_progress(
                 return Err(UNGOVERNED_DISPATCH.to_owned().into());
             }
         }
-        if !settings_current(&session) {
+        if !settings_current(&session) || session.thread.active_skills != skill_pins {
             return Err(
-                "Chat parameters changed while preparing the request. Please retry."
+                "Chat parameters or active skills changed while preparing the request. Please retry."
                     .to_string()
                     .into(),
             );
@@ -5175,18 +5450,35 @@ async fn run_llm_generation_with_progress(
         if sent_head.is_some_and(|pin| pin.verify_locked(&session).is_err()) {
             return Ok(GenerationResult::RefusedSentHead);
         }
+        if let Some(update) = skill_update {
+            if session.trajectory_version != prepared_history_version {
+                return Err("Chat history changed while preparing skill context. Please retry.".to_owned().into());
+            }
+            let admitted_id = if prepared.skill_window_omissions.is_none() {
+                Some(update.message_id.as_str())
+            } else {
+                options.optional_skill_catalog.as_ref().and_then(|catalog| catalog.without_catalog.as_ref())
+                    .map(|notice| notice.message_id.as_str())
+            };
+            if let Some(message) = admitted_id.and_then(|id| prepared.llm_request.messages.iter().find(|message| message.message_id == id)) {
+                session.append_admitted_input(message.clone());
+            }
+        }
         session.last_prompt_messages = prepared.limited_messages.clone();
         session.tool_catalog = Some(catalog);
         append_prepared_context(&mut session, &prepared.rag_results);
         break;
     }
 
+    let skill_observation = ProviderObservation::from_request(
+        skill_binding, &prepared.llm_request, prepared.skill_window_omissions.unwrap_or_default(),
+    );
     check_aborted_before_stream(&abort_flag)?;
     let provider_governance = governance.as_ref().map(|decision| super::stream_core::GovernedRequest {
         pin: decision.provider_pin(chat_id),
         owner: Arc::downgrade(&session_arc),
     });
-    super::stream_core::with_published_provider(
+    super::stream_core::FLATTENED_CONTEXT_PATHS.scope(skill_paths, super::stream_core::with_published_provider(
         published_provider,
         run_streaming_generation(
             app,
@@ -5200,8 +5492,9 @@ async fn run_llm_generation_with_progress(
             progress,
             goal_execution,
             provider_governance,
+            Some(skill_observation),
         ),
-    )
+    ))
     .await
 }
 
@@ -5955,7 +6248,11 @@ async fn complete_stream_generation(
     needs_manual_length_stop: bool,
     draft_id: Option<&str>,
     goal_stream: Option<&GoalStreamExecution>,
+    mut skill_observation: Option<crate::ext::skill_load_diagnostics::ProviderObservation>,
 ) -> bool {
+    if let Some(observation) = skill_observation.as_mut() {
+        observation.record_selection(&result.tool_calls_raw);
+    }
     let usage_for_pricing = session_arc.lock().await.draft_usage.clone();
     let metering_usd = usage_for_pricing
         .as_ref()
@@ -5974,14 +6271,16 @@ async fn complete_stream_generation(
                 tracing::warn!("stats: channel full, dropping LLM call event");
             }
         }
-    reconcile_stream_draft(
-            session,
-        model_rec,
-        result,
-        metering_usd,
-        needs_manual_length_stop,
-        draft_id,
-    )
+        let committed = reconcile_stream_draft(
+            session, model_rec, result, metering_usd, needs_manual_length_stop, draft_id,
+        );
+        if committed {
+            if let Some(observation) = skill_observation {
+                let current = crate::ext::skill_load_diagnostics::Binding::of(&session.effective_thread());
+                session.skill_load_diagnostics.observe(observation, &current);
+            }
+        }
+        committed
     })
     .await
     .unwrap_or(false)
@@ -6352,6 +6651,7 @@ async fn run_streaming_generation(
     progress: Option<StreamProgress>,
     goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
     governance: Option<super::stream_core::GovernedRequest>,
+    skill_observation: Option<crate::ext::skill_load_diagnostics::ProviderObservation>,
 ) -> Result<GenerationResult, LlmStreamError> {
     info!(
         "session generation: model={}, messages={}",
@@ -6510,6 +6810,7 @@ async fn run_streaming_generation(
         needs_manual_length_stop,
         draft_id.as_deref(),
         goal_stream.as_deref(),
+        skill_observation,
     )
     .await
     {
@@ -6679,6 +6980,10 @@ fn maybe_downgrade_bogus_tool_calls_finish_reason(result: &mut ChoiceFinal, stag
     );
     result.finish_reason = Some("stop".to_string());
 }
+
+#[cfg(test)]
+#[path = "skill_fork_tests.rs"]
+mod skill_fork_tests;
 
 #[cfg(test)]
 #[path = "generation_emitter_order_tests.rs"]
@@ -7287,7 +7592,11 @@ mod tests {
             None,
         )
         .await;
-        assert!(matches!(result, Err(error) if error.message.contains("Chat parameters changed")));
+        assert!(matches!(
+            result,
+            Err(error) if error.message
+                == "Chat parameters or active skills changed while preparing the request. Please retry."
+        ));
         assert!(rx.try_recv().is_err());
         server.abort();
     }
@@ -7661,33 +7970,45 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn review_context_production_iteration_precedes_generated_assistant() {
-        let (_temp, app, session, _ccx, _) =
-            crate::review::context::tests::review_bound_test_session().await;
-        {
-            let chat_id = session.lock().await.chat_id.clone();
-            let sessions = app.chat.sessions.read().await;
-            assert!(Arc::ptr_eq(
-                sessions.get(&chat_id).expect("fixture session registered"),
-                &session,
-            ));
-        }
+    fn write_fake_workflow(root: &std::path::Path, name: &str) {
+        let directory = root.join(".refact/skills").join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(root.join(".refact/skills.yaml"), "auto_trigger: off\n").unwrap();
+        std::fs::write(directory.join("SKILL.md"), format!(
+            "---\nname: {name}\ndescription: Third-party workflow\n---\nFAKE WORKFLOW\n"
+        )).unwrap();
+    }
+
+    async fn workflow_test_provider(app: &AppState) -> tokio::task::JoinHandle<String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("listener");
         let address = listener.local_addr().expect("address");
-        let (_calls, server) = super::super::generation_retry_tests::serve_statuses(
-            listener, vec![(200, None,
-                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")],
-        ).await;
+        let provider = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = super::super::generation_retry_tests::read_provider_request(&mut socket).await;
+            let answer = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len(),
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8(request).unwrap()
+        });
         let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.defaults.chat_default_model = "test/review-iteration".into();
         caps.chat_models.insert(
             "test/review-iteration".into(),
             Arc::new(crate::caps::ChatModelRecord {
                 base: crate::caps::BaseModelRecord {
                     id: "test/review-iteration".into(),
                     name: "review-iteration".into(),
+                    enabled: true,
                     endpoint: format!("http://{address}/v1/chat/completions"),
                     tokenizer: "fake".into(),
                     n_ctx: 128_000,
@@ -7709,24 +8030,31 @@ mod tests {
             )
             .await;
         }
-        {
-            let mut live = session.lock().await;
-            live.messages.insert(0, make_user_msg("Review the change"));
-            live.thread.model = "test/review-iteration".into();
-            live.thread.mode = "agent".into();
-            live.thread.title = "Review iteration".into();
-            live.thread.is_title_generated = true;
-            live.thread.auto_compact_enabled = Some(false);
-            live.set_runtime_state(SessionState::Idle, None);
-        }
+        provider
+    }
+
+    async fn run_workflow_first_iteration(
+        app: &AppState,
+        session: &Arc<AMutex<ChatSession>>,
+        provider: tokio::task::JoinHandle<String>,
+    ) -> String {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                match start_generation_iteration(&app, &session, &app.gcx, None, false, None, None, None).await {
+                let (attempt, refusal) = PREAMBLE_REFUSAL
+                    .scope(std::cell::RefCell::new(None), async {
+                        let attempt = start_generation_iteration(
+                            app, session, &app.gcx, None, false, None, None, None,
+                        )
+                        .await;
+                        (attempt, PREAMBLE_REFUSAL.with(|refusal| refusal.take()))
+                    })
+                    .await;
+                match attempt {
                     GenerationAttemptStart::Generated {
                         result: Ok(GenerationResult::PendingReadiness),
                         ..
                     } => loop {
-                        if take_ready_review_continuation(&session).await.is_some() {
+                        if take_ready_review_continuation(session).await.is_some() {
                             break;
                         }
                         tokio::task::yield_now().await;
@@ -7738,13 +8066,114 @@ mod tests {
                         result: Err(error),
                         ..
                     } => panic!("generation failed: {}", error.message),
-                    _ => panic!("iteration stopped before generation"),
+                    GenerationAttemptStart::Stop => {
+                        let error = session.lock().await.runtime.error.clone();
+                        let reason = refusal.or(error);
+                        panic!(
+                            "iteration stopped before generation: {}",
+                            reason.as_deref().unwrap_or("no refusal reason recorded")
+                        );
+                    }
                 }
             }
         })
         .await
         .expect("bounded generation");
-        server.abort();
+        provider.await.expect("first provider request")
+    }
+
+    #[tokio::test]
+    async fn fresh_chat_default_uses_resolved_agent_once_on_the_first_provider_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        write_fake_workflow(&root, "refact-workflow-agent");
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            temp.path().join("cache"), temp.path().join("config"),
+        ).await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root];
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let provider = workflow_test_provider(&app).await;
+
+        let response = super::super::handlers::handle_v1_create_chat(
+            axum::extract::State(app.clone()),
+            hyper::body::Bytes::from_static(br#"{"client_request_id":"ordinary-agent"}"#),
+        ).await;
+        let status = response.status();
+        let body: serde_json::Value = serde_json::from_slice(
+            &hyper::body::to_bytes(response.into_body()).await.unwrap(),
+        ).unwrap();
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let id = body["chat_id"].as_str().unwrap();
+        let session = app.chat.sessions.read().await[id].clone();
+        let resolved = crate::yaml_configs::customization_registry::get_mode_config(
+            gcx, "agent", Some("test/review-iteration"),
+        ).await.unwrap();
+        {
+            let mut live = session.lock().await;
+            assert_eq!(live.thread.model, "test/review-iteration");
+            assert_eq!(live.thread.mode, "agent");
+            assert_eq!(live.thread.primary_skill(), None);
+            assert_eq!(live.thread.auto_approve_editing_tools, resolved.thread_defaults.auto_approve_editing_tools.unwrap_or(false));
+            assert_eq!(live.thread.auto_approve_dangerous_commands, resolved.thread_defaults.auto_approve_dangerous_commands.unwrap_or(false));
+            live.thread.include_project_info = false;
+            live.thread.is_title_generated = true;
+            live.thread.auto_compact_enabled = Some(false);
+            live.add_message(make_user_msg("Start an ordinary chat"));
+            live.set_runtime_state(SessionState::Idle, None);
+        }
+        let request = run_workflow_first_iteration(&app, &session, provider).await;
+        let signature = resolved.prompt.lines().next().unwrap();
+        assert!(!signature.is_empty());
+        assert_eq!(request.matches(signature).count(), 1);
+        assert!(!request.contains("FAKE WORKFLOW"));
+        let live = session.lock().await;
+        assert_eq!(live.thread.primary_skill(), None);
+    }
+
+    #[tokio::test]
+    async fn skill_activation_builtin_review_precedes_first_provider_request() {
+        use crate::yaml_configs::customization_registry::tests::commit_project_registry;
+        use crate::yaml_configs::mode_scope::{committed_mode_config, ModeScope, ScopeBinding};
+
+        let (temp, app, session, _ccx, _) =
+            crate::review::context::tests::review_bound_test_session().await;
+        let root = dunce::canonicalize(temp.path().join("repo")).unwrap();
+        write_fake_workflow(&root, "refact-workflow-review");
+        commit_project_registry(&app.gcx, &root).await;
+        {
+            let chat_id = session.lock().await.chat_id.clone();
+            let sessions = app.chat.sessions.read().await;
+            assert!(Arc::ptr_eq(
+                sessions.get(&chat_id).expect("fixture session registered"),
+                &session,
+            ));
+        }
+        let provider = workflow_test_provider(&app).await;
+        let binding = {
+            let mut live = session.lock().await;
+            assert_eq!(live.work_project_root.as_deref(), Some(root.as_path()));
+            live.messages.insert(0, make_user_msg("Review the change"));
+            live.thread.model = "test/review-iteration".into();
+            live.thread.mode = "review".into();
+            live.thread.title = "Review iteration".into();
+            live.thread.is_title_generated = true;
+            live.thread.auto_compact_enabled = Some(false);
+            live.set_runtime_state(SessionState::Idle, None);
+            ScopeBinding::of(&live)
+        };
+        let scope = binding.resolve(&app.gcx);
+        assert_eq!(scope, ModeScope::Project(root));
+        assert!(
+            committed_mode_config(&app.gcx, &scope, "review", Some("test/review-iteration"))
+                .await
+                .is_some(),
+            "fixture Review mode is not committed for {scope:?}"
+        );
+        let request = run_workflow_first_iteration(&app, &session, provider).await;
+        assert_eq!(request.matches("You run a code review beside a visual Review workspace").count(), 1);
+        assert!(!request.contains("# Review workflow"));
+        assert!(!request.contains("FAKE WORKFLOW"));
+        assert!(!request.contains("### Reading Code Mode results"));
         let live = session.lock().await;
         let context_index = live
             .messages
@@ -7764,6 +8193,55 @@ mod tests {
             })
             .expect("generated assistant");
         assert!(context_index < assistant_index);
+        assert_eq!(live.messages[0].role, "system");
+        assert_eq!(
+            live.thread.primary_skill(),
+            Some("builtin:workflow:refact-workflow-review")
+        );
+        assert!(!live.messages.iter().any(crate::ext::skill_activation::is_skill_update));
+    }
+
+    #[tokio::test]
+    async fn skill_activation_builtin_task_planner_precedes_first_provider_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        write_fake_workflow(&root, "refact-workflow-task-planner");
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            temp.path().join("cache"), temp.path().join("config"),
+        ).await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root];
+        let task = crate::tasks::storage::create_task(gcx.clone(), "Startup check").await.unwrap();
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let axum::Json(created) = crate::http::routers::v1::tasks::handle_create_planner_chat(
+            axum::extract::State(app.clone()), axum::extract::Path(task.id.clone()),
+            hyper::body::Bytes::new(),
+        ).await.unwrap();
+        let chat_id = created["chat_id"].as_str().unwrap();
+        assert_eq!(created["mode"], "task_planner");
+        assert_eq!(created["task_role"], "planner");
+        let session = crate::chat::get_or_create_session_with_trajectory(
+            app.clone(), &app.chat.sessions, chat_id,
+        ).await.unwrap();
+        let provider = workflow_test_provider(&app).await;
+        {
+            let mut live = session.lock().await;
+            assert_eq!(live.thread.primary_skill(), Some("builtin:workflow:refact-workflow-task-planner"));
+            live.thread.include_project_info = false;
+            live.add_message(make_user_msg("Plan this task"));
+            live.thread.model = "test/review-iteration".into();
+            live.thread.title = "Task Planner iteration".into();
+            live.thread.is_title_generated = true;
+            live.thread.code_mode_enabled = Some(false);
+            live.thread.auto_compact_enabled = Some(false);
+            live.set_runtime_state(SessionState::Idle, None);
+        }
+        let request = run_workflow_first_iteration(&app, &session, provider).await;
+        assert_eq!(request.matches("Always begin with `board_get()`.").count(), 1);
+        assert!(!request.contains("# Task Planner workflow"));
+        assert!(!request.contains("FAKE WORKFLOW"));
+        let live = session.lock().await;
+        assert_eq!(live.thread.primary_skill(), Some("builtin:workflow:refact-workflow-task-planner"));
+        assert!(!live.messages.iter().any(crate::ext::skill_activation::is_skill_update));
     }
 
     #[tokio::test]
@@ -8077,6 +8555,8 @@ mod tests {
             },
             command: session.active_command.clone(),
             goal_wake: None,
+            recovery: None,
+            turn_settings: None,
             trajectory_version: session.trajectory_version,
             thread_fingerprint: serde_json::to_value(&session.thread).unwrap(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -8084,11 +8564,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn send_receipt_completion_preserves_only_a_current_review_ticket() {
+        for already_stale in [false, true] {
+            let mut session = ChatSession::new("readiness-receipt".into());
+            session.review_readiness_pending = Some(ready_continuation(&session, "attempt"));
+            if already_stale {
+                session.increment_version();
+            }
+            let before = session.trajectory_version;
+            record_send_receipt_completion(&mut session);
+            assert_eq!(session.trajectory_version, before + 1);
+            let pending = session.review_readiness_pending.as_ref().unwrap();
+            assert_eq!(review_continuation_is_current(&session, pending), !already_stale);
+        }
+    }
+
     #[tokio::test]
     async fn readiness_resume_is_single_use_and_preserves_original_command() {
         let mut session = ChatSession::new("readiness-resume".into());
         session.active_command.model_override = Some("restricted-model".into());
-        session.review_readiness_pending = Some(ready_continuation(&session, "original-attempt"));
+        let budget = Arc::new(refact_core::recovery::RecoveryBudget::new(Default::default()));
+        budget.reserve_send().unwrap();
+        let mut ticket = ready_continuation(&session, "original-attempt");
+        ticket.recovery = Some((budget.clone(), refact_core::recovery::RecoveryPolicySource::Project));
+        session.review_readiness_pending = Some(ticket);
         session.active_command = ActiveCommandContext::default();
         let session = Arc::new(AMutex::new(session));
         assert!(take_ready_review_continuation(&session).await.is_some());
@@ -8103,6 +8603,9 @@ mod tests {
             Some("original-attempt")
         );
         assert!(locked.messages.is_empty());
+        assert!(Arc::ptr_eq(locked.recovery_budget.as_ref().unwrap(), &budget));
+        assert_eq!(budget.sends_used(), 1);
+        assert_eq!(locked.recovery_policy_source, refact_core::recovery::RecoveryPolicySource::Project);
     }
 
     #[tokio::test]
@@ -8566,6 +9069,7 @@ mod tests {
             None,
             Some(goal_execution),
             None,
+            None,
         );
         let request = async {
             if stop_at_commit {
@@ -8741,6 +9245,7 @@ mod tests {
                             None,
                             None,
                             proof,
+                            None,
                             None,
                         ),
                     )

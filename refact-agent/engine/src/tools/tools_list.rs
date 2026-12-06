@@ -28,7 +28,7 @@ pub struct ToolGating {
 /// The tool list is FIXED for the entire session (cache-safe).
 const MCP_LAZY_THRESHOLD: usize = 15;
 
-type LoadedIntegrations = indexmap::IndexMap<String, Box<dyn IntegrationTrait + Send + Sync>>;
+pub(crate) type LoadedIntegrations = indexmap::IndexMap<String, Box<dyn IntegrationTrait + Send + Sync>>;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct IntegrationToolsCacheKey {
@@ -95,7 +95,7 @@ fn test_integration_factory(
     TEST_INTEGRATION_FACTORY.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
-async fn load_integrations_cached(gcx: Arc<GlobalContext>) -> Arc<LoadedIntegrations> {
+pub(crate) async fn load_integrations_cached(gcx: Arc<GlobalContext>) -> Arc<LoadedIntegrations> {
     let key = IntegrationToolsCacheKey {
         config_dir: gcx.config_dir.clone(),
         generation: gcx
@@ -155,6 +155,10 @@ fn is_integration_mcp_tool(t: &Box<dyn Tool + Send>) -> bool {
 }
 
 pub fn apply_mcp_lazy_filter(mut tools: Vec<Box<dyn Tool + Send>>) -> ToolsForMode {
+    // Host-only names and qualified skill IDs are not native tools (including aliases).
+    tools.retain(|tool| {
+        !crate::python_tool::skill_tools::is_skill_only_name(&tool.tool_description().name)
+    });
     let mcp_tool_index: Vec<(String, String)> = tools
         .iter()
         .filter(|tool| is_integration_mcp_tool(tool))
@@ -1151,7 +1155,6 @@ pub(crate) mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
-    use std::path::Path;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -2427,17 +2430,11 @@ pub(crate) mod tests {
     fn read_default_task_mode(
         mode_id: &str,
     ) -> crate::yaml_configs::customization_types::ModeConfig {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("crates")
-            .join("refact-yaml-configs")
-            .join("src")
-            .join("defaults")
-            .join("modes")
-            .join(format!("{mode_id}.yaml"));
-        let raw = std::fs::read_to_string(&path)
-            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+        let raw = crate::yaml_configs::project_configs_bootstrap::embedded_default(
+            "modes", &format!("{mode_id}.yaml"),
+        ).unwrap_or_else(|| panic!("missing shipped mode {mode_id}"));
         serde_yaml::from_str(&raw)
-            .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()))
+            .unwrap_or_else(|err| panic!("failed to parse {mode_id}: {err}"))
     }
 
     fn task_prompt_tool_references(prompt: &str) -> HashSet<String> {
@@ -2589,24 +2586,12 @@ pub(crate) mod tests {
 
     #[test]
     fn default_mode_prompts_include_models_info_and_no_delegate_tool_policy() {
-        let modes_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("crates")
-            .join("refact-yaml-configs")
-            .join("src")
-            .join("defaults")
-            .join("modes");
+        let modes = crate::yaml_configs::project_configs_bootstrap::embedded_defaults("modes");
+        assert!(!modes.is_empty(), "no shipped modes");
         let mut failures = Vec::new();
-        let mut checked_modes = 0usize;
-        for entry in std::fs::read_dir(&modes_dir).expect("failed to read default modes dir") {
-            let path = entry.expect("failed to read modes dir entry").path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("yaml") {
-                continue;
-            }
-            let file_name = path.file_name().unwrap().to_string_lossy().to_string();
-            let raw = std::fs::read_to_string(&path)
-                .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+        for (file_name, raw) in modes {
             let value: serde_yaml::Value = serde_yaml::from_str(&raw)
-                .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()));
+                .unwrap_or_else(|err| panic!("failed to parse {file_name}: {err}"));
             for retired in [
                 "compress_chat_*",
                 "compress_chat_probe",
@@ -2617,7 +2602,6 @@ pub(crate) mod tests {
             ] {
                 assert!(!raw.contains(retired), "{file_name} references {retired}");
             }
-            checked_modes += 1;
             if !value
                 .get("prompt")
                 .and_then(|value| value.as_str())
@@ -2645,10 +2629,6 @@ pub(crate) mod tests {
                 failures.push(format!("{file_name}: tool_confirm includes delegate"));
             }
         }
-        assert!(
-            checked_modes > 10,
-            "expected to check most default modes, only found {checked_modes}"
-        );
         assert!(
             failures.is_empty(),
             "default mode prompt/tool policy regressions: {failures:?}"

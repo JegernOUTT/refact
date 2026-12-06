@@ -1,18 +1,18 @@
-export interface SetupMode {
+export interface SetupAction {
   label: string;
   mode: string;
+  target: string;
 }
 
-export const SETUP_MODES: SetupMode[] = [
-  { label: "Run Setup", mode: "setup" },
-  { label: "Create Skills", mode: "setup_skills" },
-  { label: "Setup AGENTS.md", mode: "setup_agents_md" },
-  { label: "Find MCPs", mode: "setup_mcp" },
-  { label: "Create Commands", mode: "setup_commands" },
-  { label: "Create Subagents", mode: "setup_subagents" },
-  { label: "Create Modes", mode: "setup_modes" },
-  { label: "Create Hooks", mode: "setup_hooks" },
-  { label: "Seed Knowledge", mode: "setup_knowledge" },
+export const SETUP_MODES: SetupAction[] = [
+  { label: "Run Setup", mode: "setup", target: "project" },
+  { label: "Create Skills", mode: "setup_skills", target: "skills" },
+  { label: "Setup AGENTS.md", mode: "setup_agents_md", target: "instructions" },
+  { label: "Find MCPs", mode: "setup_mcp", target: "mcp" },
+  { label: "Create Commands", mode: "setup_commands", target: "commands" },
+  { label: "Create Subagents", mode: "setup_subagents", target: "subagents" },
+  { label: "Create Hooks", mode: "setup_hooks", target: "hooks" },
+  { label: "Seed Knowledge", mode: "setup_knowledge", target: "knowledge" },
 ];
 
 export const SETUP_MODE_IDS = new Set(SETUP_MODES.map((m) => m.mode));

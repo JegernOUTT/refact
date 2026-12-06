@@ -116,6 +116,14 @@ describe("historical chat messages with workspace checkpoint metadata", () => {
     expect(
       within(composer).getByText("Editing a previous message"),
     ).toBeVisible();
+    expect(
+      screen.queryByText(
+        /add skills to this chat|automatic (skill )?context:? off|no active skill/i,
+      ),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /^Skills/ }),
+    ).not.toBeInTheDocument();
     await user.clear(input);
     await user.type(input, "Abandoned edit");
     await user.keyboard("{Escape}");

@@ -1005,7 +1005,7 @@ startListening({
             error:
               error instanceof Error
                 ? error.message
-                : "Could not set the initial chat mode.",
+                : "Could not apply the requested chat settings.",
           }),
         );
       },
@@ -1760,7 +1760,8 @@ startListening({
     !sameSettingsConnection(before, now) ||
     before.config.backendReady !== now.config.backendReady ||
     before.config.connectionStatus !== now.config.connectionStatus ||
-    before.connection.browserOnline !== now.connection.browserOnline ||
+    (!now.eventBus.localDaemon &&
+      before.connection.browserOnline !== now.connection.browserOnline) ||
     (before.connection.backendStatus !== now.connection.backendStatus &&
       now.connection.backendStatus === "offline") ||
     (before.eventBus.status !== now.eventBus.status &&

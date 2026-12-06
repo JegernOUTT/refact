@@ -204,6 +204,7 @@ pub fn parse_run_args(args: &[OsString]) -> Result<RunOptions, String> {
                     .ok_or_else(|| "--project requires a path".to_string())?;
                 project = Some(PathBuf::from(os_to_string(value)?));
             }
+            "--read-only" => mode = RunMode::Explore,
             "--mode" => {
                 i += 1;
                 let value = args
@@ -373,10 +374,9 @@ async fn run_with_daemon_info(
         open_project(&daemon, &root),
     )
     .await?;
-    let chat_id = uuid::Uuid::new_v4().to_string();
     let client =
         ProxyChatClient::from_daemon_info(&daemon, project.project_id).map_err(map_client_error)?;
-    drive_chat(&client, &options, chat_id, deadline, io).await
+    drive_chat(&client, &options, deadline, io).await
 }
 
 fn finish_result(
@@ -454,27 +454,13 @@ where
 async fn drive_chat(
     client: &ProxyChatClient,
     options: &RunOptions,
-    chat_id: String,
     deadline: tokio::time::Instant,
     io: &mut dyn RunIo,
 ) -> Result<RunJsonSummary, RunFailure> {
-    let settings_revision =
-        with_setup_deadline(deadline, options.timeout_secs, "open chat", async {
-            client.open_chat(&chat_id).await.map_err(map_client_error)
-        })
-        .await?;
-    with_setup_deadline(deadline, options.timeout_secs, "set chat settings", async {
-        client
-            .set_params_versioned(
-                &chat_id,
-                request_id("set-params"),
-                settings_revision,
-                settings_patch(options),
-            )
-            .await
-            .map_err(map_client_error)
-    })
-    .await?;
+    let chat_id = with_setup_deadline(deadline, options.timeout_secs, "create chat", async {
+        client.create_fresh_chat(&request_id("create-chat"), settings_patch(options))
+            .await.map_err(map_client_error)
+    }).await?;
     let mut stream = with_setup_deadline(deadline, options.timeout_secs, "subscribe", async {
         client.subscribe(&chat_id).await.map_err(map_client_error)
     })
@@ -866,8 +852,11 @@ fn resolve_project_root(options: &RunOptions) -> Result<PathBuf, RunFailure> {
 
 fn settings_patch(options: &RunOptions) -> Value {
     let mut patch = serde_json::Map::new();
-    patch.insert("mode".to_string(), json!(options.mode.as_str()));
-    patch.insert("tool_use".to_string(), json!(options.mode.as_str()));
+    // Preserve the restriction for old automation instead of silently broadening it.
+    if options.mode == RunMode::Explore {
+        patch.insert("mode".to_string(), json!(options.mode.as_str()));
+        patch.insert("tool_use".to_string(), json!(options.mode.as_str()));
+    }
     if let Some(model) = &options.model {
         patch.insert("model".to_string(), json!(model));
     }
@@ -1180,6 +1169,15 @@ mod tests {
         assert_eq!(opts.approve, ApprovalPolicy::Deny);
         assert_eq!(opts.timeout_secs, DEFAULT_TIMEOUT_SECS);
         assert_eq!(opts.prompt, "hello");
+    }
+
+    #[test]
+    fn read_only_and_legacy_explore_do_not_select_agent() {
+        for args in [&["--read-only", "hello"][..], &["--mode", "explore", "hello"][..]] {
+            let args: Vec<_> = args.iter().copied().map(OsString::from).collect();
+            assert_eq!(settings_patch(&parse_run_args(&args).unwrap())["mode"], "explore");
+        }
+        assert_eq!(settings_patch(&parse_run_args(&["hello".into()]).unwrap()), json!({}));
     }
 
     #[test]

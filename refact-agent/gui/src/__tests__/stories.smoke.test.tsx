@@ -22,12 +22,9 @@ import * as toolRunGroupsStories from "../components/ChatContent/ToolRunGroups.s
 import * as chatFormStories from "../components/ChatForm/ChatForm.stories";
 import * as taskProgressWidgetStories from "../components/TaskProgressWidget/TaskProgressWidget.stories";
 import * as planBannerStories from "../components/ChatContent/PlanBanner/PlanBanner.stories";
-import * as modeSelectStories from "../components/ChatForm/ModeSelect.stories";
 import * as chatSettingsDropdownStories from "../components/ChatForm/ChatSettingsDropdown.stories";
 import * as deletePopoverStories from "../components/DeletePopover/DeletePopover.stories";
 import * as createWorktreeModalStories from "../features/Worktrees/CreateWorktreeModal.stories";
-import * as modeTransitionDialogStories from "../components/ChatForm/ModeTransitionDialog.stories";
-import * as taskPlannerDialogStories from "../components/ChatForm/TaskPlannerDialog.stories";
 import * as mcpImportDialogStories from "../components/IntegrationsView/MCPImportDialog.stories";
 import * as trajectoryStories from "../components/Trajectory/Trajectory.stories";
 import * as threadInfoButtonStories from "../components/Buttons/ThreadInfoButton.stories";
@@ -52,9 +49,6 @@ const COVERED_STORY_FILES = [
   "../components/ChatContent/TranscriptElements.stories.tsx",
   "../components/ChatForm/ChatForm.stories.tsx",
   "../components/ChatForm/ChatSettingsDropdown.stories.tsx",
-  "../components/ChatForm/ModeSelect.stories.tsx",
-  "../components/ChatForm/ModeTransitionDialog.stories.tsx",
-  "../components/ChatForm/TaskPlannerDialog.stories.tsx",
   "../components/ChatForm/ToolConfirmation.stories.tsx",
   "../components/DeletePopover/DeletePopover.stories.tsx",
   "../components/DialogImage/DialogImage.stories.tsx",
@@ -216,7 +210,6 @@ const smokeCases: SmokeCase[] = [
   ...casesFrom("ChatForm", composeStories(chatFormStories)),
   ...casesFrom("TaskProgressWidget", composeStories(taskProgressWidgetStories)),
   ...casesFrom("PlanBanner", composeStories(planBannerStories)),
-  ...casesFrom("ModeSelect", composeStories(modeSelectStories)),
   ...casesFrom(
     "ChatSettingsDropdown",
     composeStories(chatSettingsDropdownStories),
@@ -227,16 +220,6 @@ const smokeCases: SmokeCase[] = [
   ...casesFrom(
     "CreateWorktreeModal",
     composeStories(createWorktreeModalStories),
-    "no-crash",
-  ),
-  ...casesFrom(
-    "ModeTransitionDialog",
-    composeStories(modeTransitionDialogStories),
-    "no-crash",
-  ),
-  ...casesFrom(
-    "TaskPlannerDialog",
-    composeStories(taskPlannerDialogStories),
     "no-crash",
   ),
   ...casesFrom(

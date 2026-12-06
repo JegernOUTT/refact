@@ -27,6 +27,7 @@ import { PlainText } from "./PlainText";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { useDiffFileReload } from "../../hooks/useDiffFileReload";
+import { useSkillsStatus } from "../../hooks/useSkillsStatus";
 import {
   selectIntegrationById,
   selectIsStreamingById,
@@ -36,6 +37,7 @@ import {
   selectSnapshotReceivedById,
   selectSubscriptionFailureById,
   selectThreadModeById,
+  selectThreadById,
   selectThreadPauseById,
   selectThreadTitleById,
   selectThreadWorktreeById,
@@ -55,6 +57,7 @@ import { popBackTo } from "../../features/Pages/pagesSlice";
 import { ChatLinks, UncommittedChangesWarning } from "../ChatLinks";
 import { PlaceHolderText } from "./PlaceHolderText";
 import { SkillActivatedCard } from "./SkillActivatedCard";
+import { SkillPreloadedCard } from "./SkillPreloadedCard";
 import { SkillReportCard } from "./SkillReportCard";
 import {
   buildDisplayItems,
@@ -201,6 +204,14 @@ function compressionProgressText(
   return "Compacting older context…";
 }
 
+const startupSkills = {
+  review: { id: "builtin:workflow:refact-workflow-review", name: "Review" },
+  task_planner: {
+    id: "builtin:workflow:refact-workflow-task-planner",
+    name: "Task Planner",
+  },
+};
+
 export type ChatContentProps = {
   onEditMessage?: (messageId: string) => void;
   editingMessageId?: string;
@@ -295,6 +306,24 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   const threadMode = useAppSelector((s) =>
     selectThreadModeById(s, renderChatId),
   );
+  const linkType = useAppSelector(
+    (s) => selectThreadById(s, renderChatId)?.link_type,
+  );
+  // Admission already persists the startup pin. Read its server metadata, not
+  // a message or preamble that can be copied into a branch or continuation.
+  const startupSkill =
+    !linkType && (threadMode === "review" || threadMode === "task_planner")
+      ? startupSkills[threadMode]
+      : undefined;
+  const { activeSkills } = useSkillsStatus(startupSkill ? renderChatId : "");
+  const preload =
+    startupSkill &&
+    activeSkills.some(
+      (skill) =>
+        skill.origin === "builtin_startup" && skill.id === startupSkill.id,
+    ) ? (
+      <SkillPreloadedCard name={startupSkill.name} />
+    ) : null;
   const isCompanionChat = useAppSelector((s) =>
     selectIsCompanionChat(s, renderChatId),
   );
@@ -859,6 +888,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               body={item.body}
               allowedTools={item.allowedTools}
               modelOverride={item.modelOverride}
+              origin={item.origin}
             />
           );
 
@@ -1008,6 +1038,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
         p="2"
         gap="1"
       >
+        {preload}
         <Container height="100%">
           <PlaceHolderText />
         </Container>
@@ -1024,6 +1055,12 @@ export const ChatContent: React.FC<ChatContentProps> = ({
           className={styles.chatRoot}
           data-element="ChatContent"
         >
+          {/* Keep the startup row visible even when only the history tail is mounted. */}
+          {preload && (
+            <Box px="2" pt="2" pb="1" flexShrink="0">
+              {preload}
+            </Box>
+          )}
           <Box className={styles.transcriptScrollRegion}>
             <VirtualizedChatList
               key={renderChatId}

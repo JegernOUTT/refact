@@ -1,5 +1,5 @@
 import React from "react";
-import { Plus, Trash2 } from "lucide-react";
+import { Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
   Badge,
   Button,
@@ -20,6 +20,7 @@ type ExtItemListProps = {
   selectedId: string | null;
   onSelect: (name: string) => void;
   onCreate: () => void;
+  onUpdate?: (name: string, scope: "local" | "global") => void;
   onDelete: (name: string, scope: "global" | "local" | "plugin") => void;
 };
 
@@ -27,12 +28,14 @@ const SCOPE_LABELS = {
   global: "Global",
   local: "Local",
   plugin: "Plugin",
+  builtin: "Shipped with Refact",
 } as const;
 
 const SCOPE_TONES = {
   global: "accent",
   local: "success",
   plugin: "muted",
+  builtin: "muted",
 } as const;
 
 const ITEM_ROW_GAP = 4;
@@ -43,6 +46,7 @@ export const ExtItemList: React.FC<ExtItemListProps> = ({
   onSelect,
   onCreate,
   onDelete,
+  onUpdate,
 }) => {
   return (
     <div className={`${styles.list} rf-stagger`}>
@@ -89,6 +93,24 @@ export const ExtItemList: React.FC<ExtItemListProps> = ({
                 <span className={styles.rowDescription}>
                   {item.description}
                 </span>
+                {"kind" in item && (
+                  <span className={styles.rowDescription}>
+                    {item.kind === "capability"
+                      ? "First-party capability guide"
+                      : item.kind === "workflow"
+                        ? "First-party workflow"
+                        : item.kind === "compatibility"
+                          ? "Compatibility source"
+                          : "Installed pack"}
+                    {` · ${item.source_label}`}
+                    {item.user_invocable !== undefined &&
+                      (item.user_invocable
+                        ? " · Manual"
+                        : " · Not in manual picker")}
+                    {item.model_invocable === false &&
+                      " · Model activation disabled"}
+                  </span>
+                )}
               </div>
               <Badge
                 className={styles.scopeBadge}
@@ -96,7 +118,24 @@ export const ExtItemList: React.FC<ExtItemListProps> = ({
               >
                 {SCOPE_LABELS[item.scope]}
               </Badge>
-              {item.read_only ? (
+              {onUpdate &&
+                !item.read_only &&
+                (item.scope === "local" || item.scope === "global") && (
+                  <IconButton
+                    variant="ghost"
+                    size="sm"
+                    icon={RefreshCw}
+                    aria-label={`Update ${item.name} from upstream`}
+                    title="Update from upstream"
+                    onKeyDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (item.scope === "local" || item.scope === "global")
+                        onUpdate(item.name, item.scope);
+                    }}
+                  />
+                )}
+              {item.read_only || item.scope === "builtin" ? (
                 <span aria-hidden="true" className={styles.deletePlaceholder} />
               ) : (
                 <IconButton
@@ -107,7 +146,8 @@ export const ExtItemList: React.FC<ExtItemListProps> = ({
                   aria-label={`Delete ${item.name}`}
                   onClick={(e) => {
                     e.stopPropagation();
-                    onDelete(item.name, item.scope);
+                    if (item.scope !== "builtin")
+                      onDelete(item.name, item.scope);
                   }}
                 />
               )}

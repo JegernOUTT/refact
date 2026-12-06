@@ -1,13 +1,27 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import type { RootState } from "../../app/store";
+import type {
+  SkillAuthorComparisonInput,
+  SkillAuthorFixtureReport,
+} from "../../features/Extensions/components/skillAuthorFixtureTypes";
 import { lspQueryFn } from "./queryHelpers";
+import type { SkillLoadDiagnostic } from "../../features/Extensions/components/SkillLoadDiagnosticsPanel";
+
+type SkillLoadDiagnosticQuery = { chatId: string; name: string };
+type SkillLoadDiagnosticReport = {
+  diagnostics: readonly SkillLoadDiagnostic[];
+  truncated: boolean;
+};
 
 export interface SkillRegistryItem {
   name: string;
   description: string;
   source: string;
   source_label: string;
-  scope: "global" | "local" | "plugin";
+  scope: "global" | "local" | "plugin" | "builtin";
+  kind?: "capability" | "workflow" | "installed" | "compatibility";
+  user_invocable?: boolean;
+  model_invocable?: boolean;
   read_only: boolean;
   file_path: string;
 }
@@ -38,6 +52,30 @@ export interface ExtRegistryResponse {
   has_project_root: boolean;
 }
 
+export type InstalledSkillReceipt = {
+  requested: {
+    kind: string;
+    repository?: string;
+    url?: string;
+    owner?: string;
+    repo?: string;
+    source_id?: string;
+    item_id?: string;
+    canonical_reference?: string;
+    path?: string;
+    slug?: string;
+  };
+  resolved: {
+    commit?: string;
+    version?: string;
+    source_digest?: string;
+    bundle_digest?: string;
+  };
+  tree_digest: string;
+  installed_at_ms: number;
+  updated_at_ms: number;
+};
+
 export interface SkillDetail {
   name: string;
   description: string;
@@ -51,6 +89,10 @@ export interface SkillDetail {
   raw_content: string;
   source: string;
   file_path: string;
+  read_only?: boolean;
+  source_label?: string;
+  scope?: "local" | "global" | "plugin" | "builtin";
+  installation?: InstalledSkillReceipt | null;
 }
 
 export interface CommandDetail {
@@ -78,6 +120,21 @@ export interface HookEntry {
   timeout?: number;
 }
 
+export type SkillAuthorDraft =
+  | { kind: "raw"; content: string }
+  | { kind: "form"; base_content: string; fields: Record<string, unknown> }
+  | { kind: "shipped" };
+
+export type SkillAuthorRunRequest = SkillAuthorComparisonInput & {
+  draft: SkillAuthorDraft;
+  draft_id?: string;
+  live?: { model: string; max_output_tokens: number };
+};
+
+type SkillAuthorRunResponse =
+  | { report: SkillAuthorFixtureReport }
+  | { detail: string };
+
 export const extensionsApi = createApi({
   reducerPath: "extensionsApi",
   tagTypes: ["ExtRegistry", "Skill", "Command", "Hooks"],
@@ -100,6 +157,18 @@ export const extensionsApi = createApi({
       providesTags: ["ExtRegistry"],
     }),
 
+    getSkillLoadDiagnostics: builder.query<
+      SkillLoadDiagnosticReport,
+      SkillLoadDiagnosticQuery
+    >({
+      queryFn: lspQueryFn<SkillLoadDiagnosticQuery, SkillLoadDiagnosticReport>(
+        ({ chatId, name }) =>
+          `/v1/chats/${encodeURIComponent(
+            chatId,
+          )}/skill-diagnostics?${new URLSearchParams({ name }).toString()}`,
+      ),
+    }),
+
     getSkill: builder.query<SkillDetail, { name: string; scope?: string }>({
       queryFn: lspQueryFn<{ name: string; scope?: string }, SkillDetail>(
         ({ name, scope }) =>
@@ -108,6 +177,43 @@ export const extensionsApi = createApi({
       providesTags: (_result, _error, { name }) => [
         { type: "Skill", id: name },
       ],
+    }),
+
+    evaluateSkill: builder.mutation<
+      SkillAuthorRunResponse,
+      { name: string; body: SkillAuthorRunRequest }
+    >({
+      queryFn: lspQueryFn<
+        { name: string; body: SkillAuthorRunRequest },
+        SkillAuthorRunResponse
+      >(({ name, body }) => ({
+        url: `/v1/ext/skills/${encodeURIComponent(name)}/evaluate`,
+        method: "POST",
+        body,
+        responseHandler: async (response) => {
+          if (
+            !response.headers.get("content-type")?.includes("application/json")
+          ) {
+            return response.text();
+          }
+          const payload = (await response.json()) as SkillAuthorRunResponse;
+          return !response.ok && "detail" in payload ? payload.detail : payload;
+        },
+      })),
+    }),
+
+    validateSkill: builder.mutation<
+      { warnings: string[] },
+      { name: string; body: Record<string, unknown> }
+    >({
+      queryFn: lspQueryFn<
+        { name: string; body: Record<string, unknown> },
+        { warnings: string[] }
+      >(({ name, body }) => ({
+        url: `/v1/ext/skills/${encodeURIComponent(name)}`,
+        method: "PUT",
+        body: { ...body, validate_only: true },
+      })),
     }),
 
     saveSkill: builder.mutation<
@@ -135,11 +241,9 @@ export const extensionsApi = createApi({
       queryFn: lspQueryFn<
         { name: string; scope: string; description: string; body: string },
         undefined
-      >((body) => ({
-        url: "/v1/ext/skills",
-        method: "POST",
-        body,
-      })),
+      >((body) => ({ url: "/v1/ext/skills", method: "POST", body }), {
+        preserveError: true,
+      }),
       invalidatesTags: ["ExtRegistry"],
     }),
 
@@ -182,11 +286,10 @@ export const extensionsApi = createApi({
     }),
 
     createCommand: builder.mutation<undefined, Record<string, unknown>>({
-      queryFn: lspQueryFn<Record<string, unknown>, undefined>((body) => ({
-        url: "/v1/ext/commands",
-        method: "POST",
-        body,
-      })),
+      queryFn: lspQueryFn<Record<string, unknown>, undefined>(
+        (body) => ({ url: "/v1/ext/commands", method: "POST", body }),
+        { preserveError: true },
+      ),
       invalidatesTags: ["ExtRegistry"],
     }),
 
@@ -230,7 +333,10 @@ export const extensionsApi = createApi({
 export const {
   useGetExtRegistryQuery,
   useGetSkillQuery,
+  useEvaluateSkillMutation,
+  useGetSkillLoadDiagnosticsQuery,
   useSaveSkillMutation,
+  useValidateSkillMutation,
   useCreateSkillMutation,
   useDeleteSkillMutation,
   useGetCommandQuery,

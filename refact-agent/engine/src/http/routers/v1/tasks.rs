@@ -888,7 +888,6 @@ pub async fn handle_create_planner_chat(
     Path(task_id): Path<String>,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let gcx = app.gcx.clone();
     let req: CreatePlannerChatRequest = if body_bytes.is_empty() {
         CreatePlannerChatRequest::default()
     } else {
@@ -900,23 +899,30 @@ pub async fn handle_create_planner_chat(
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| "task_planner".to_string());
-    let canonical_mode = crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&mode);
+    let canonical_mode = crate::call_validation::canonical_mode_id(&mode)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
     if canonical_mode == "task_agent" {
         return Err((
             StatusCode::BAD_REQUEST,
             "task_agent chats cannot be created here".to_string(),
         ));
     }
-    storage::load_task_meta(gcx.clone(), &task_id)
+    create_task_chat(&app, &task_id, &canonical_mode).await
+}
+
+pub async fn handle_create_linked_chat(
+    State(app): State<AppState>,
+    Path(task_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    create_task_chat(&app, &task_id, "agent").await
+}
+
+async fn create_task_chat(app: &AppState, task_id: &str, mode: &str) -> Result<Json<Value>, (StatusCode, String)> {
+    let gcx = app.gcx.clone();
+    storage::load_task_meta(gcx.clone(), task_id)
         .await
         .map_err(|e| (StatusCode::NOT_FOUND, e))?;
-
-    let mode = if canonical_mode == "task_planner" {
-        canonical_mode
-    } else {
-        &mode
-    };
-    let (chat_id, meta) = storage::create_task_chat(gcx, &task_id, mode)
+    let (chat_id, meta) = storage::create_task_chat(gcx, task_id, mode)
         .await
         .map_err(|error| match error {
             storage::TaskChatCreateError::Board(error) => (StatusCode::CONFLICT, error),
@@ -1928,6 +1934,7 @@ mod tests {
             sent_provider_history: None,
             codex_developer_instructions: true,
             active_skill: None,
+            active_skills: None,
             auto_enrichment_enabled: None,
             code_mode_enabled: None,
             buddy_meta: None,

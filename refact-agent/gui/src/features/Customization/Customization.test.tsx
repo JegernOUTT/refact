@@ -60,7 +60,7 @@ function configItem(
 
 const registry = {
   modes: [
-    configItem("modes", "agent_mode_with_a_long_identifier", "Agent Mode"),
+    configItem("modes", "legacy_mode", "Agent Mode"),
   ],
   subagents: [
     configItem("subagents", "review_subagent_with_a_long_identifier", "Review"),
@@ -100,7 +100,7 @@ function setupHandlers() {
   const rawRead = vi.fn();
   server.use(
     ...bus.handlers,
-    http.get("*/v1/customization/modes/:id", ({ params }) => {
+    http.get("*/v1/customization/subagents/:id", ({ params }) => {
       rawRead();
       return HttpResponse.json(modeDetail(String(params.id), revision));
     }),
@@ -109,13 +109,13 @@ function setupHandlers() {
     rawRead,
     changeMode: (changedRevision: string) => {
       revision = changedRevision;
-      const modes = registry.modes.map((mode) => ({
+      const subagents = registry.subagents.map((mode) => ({
         ...mode,
         global_revision: revision,
       }));
       bus.push({
         topic: "catalog.customization",
-        payload: { registry: { ...registry, modes } },
+        payload: { registry: { ...registry, subagents } },
       });
     },
   };
@@ -124,7 +124,7 @@ function setupHandlers() {
 function setupSaveHandler(onSave: (body: unknown) => void) {
   const { rawRead } = setupHandlers();
   server.use(
-    http.put("*/v1/customization/modes/:id", async ({ request }) => {
+    http.put("*/v1/customization/subagents/:id", async ({ request }) => {
       onSave(await request.json());
       return HttpResponse.json({
         ok: true,
@@ -140,7 +140,7 @@ function setupSaveHandler(onSave: (body: unknown) => void) {
 function setupDeleteHandler(onDelete: () => void) {
   setupHandlers();
   server.use(
-    http.delete("*/v1/customization/modes/:id", () => {
+    http.delete("*/v1/customization/subagents/:id", () => {
       onDelete();
       return HttpResponse.json({ ok: true, scope: "global", errors: [] });
     }),
@@ -163,7 +163,7 @@ describe("Customization", () => {
 
     await screen.findByRole("heading", { name: "Customization" });
 
-    expect(screen.getByRole("tab", { name: /Modes\s*1/i })).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /Modes/i })).not.toBeInTheDocument();
     expect(
       screen.getByRole("tab", { name: /Subagents\s*2/i }),
     ).toBeInTheDocument();
@@ -184,15 +184,15 @@ describe("Customization", () => {
         embedded
         host="web"
         tabbed={false}
-        initialKind="modes"
-        initialConfigId="agent_mode_with_a_long_identifier"
+        initialKind="subagents"
+        initialConfigId="review_subagent_with_a_long_identifier"
         backFromCustomization={vi.fn()}
       />,
       { preloadedState: CONFIG_STATE },
     );
 
     expect(
-      await screen.findByText("agent_mode_with_a_long_identifier"),
+      await screen.findByText("review_subagent_with_a_long_identifier"),
     ).toBeInTheDocument();
     expect(
       await screen.findByRole("radiogroup", { name: "Editor view" }),
@@ -221,15 +221,15 @@ describe("Customization", () => {
         embedded
         host="web"
         tabbed={false}
-        initialKind="modes"
-        initialConfigId="agent_mode_with_a_long_identifier"
+        initialKind="subagents"
+        initialConfigId="review_subagent_with_a_long_identifier"
         backFromCustomization={vi.fn()}
       />,
       { preloadedState: CONFIG_STATE },
     );
 
     expect(
-      await screen.findByText("agent_mode_with_a_long_identifier"),
+      await screen.findByText("review_subagent_with_a_long_identifier"),
     ).toBeInTheDocument();
     await user.click(screen.getByRole("radio", { name: "YAML editor" }));
     const textarea = container.querySelector("textarea");
@@ -239,7 +239,7 @@ describe("Customization", () => {
     fireEvent.change(textarea, {
       target: {
         value:
-          "id: agent_mode_with_a_long_identifier\ntitle: Agent Mode\nprompt: Updated Prompt\n",
+          "id: review_subagent_with_a_long_identifier\ntitle: Agent Mode\nprompt: Updated Prompt\n",
       },
     });
     await user.click(screen.getByRole("button", { name: "Save" }));
@@ -260,7 +260,7 @@ describe("Customization", () => {
         embedded
         host="web"
         tabbed={false}
-        initialConfigId="agent_mode_with_a_long_identifier"
+        initialConfigId="review_subagent_with_a_long_identifier"
         backFromCustomization={vi.fn()}
       />,
       { preloadedState: CONFIG_STATE },
@@ -284,7 +284,7 @@ describe("Customization", () => {
     const remove = vi.fn();
     server.use(
       ...bus.handlers,
-      http.delete("*/v1/customization/modes/:id", () => {
+      http.delete("*/v1/customization/subagents/:id", () => {
         remove();
         return HttpResponse.json({ ok: true, scope: "global", errors: [] });
       }),
@@ -299,10 +299,10 @@ describe("Customization", () => {
       { preloadedState: CONFIG_STATE },
     );
     await user.click(
-      await screen.findByLabelText("Delete agent_mode_with_a_long_identifier"),
+      await screen.findByLabelText("Delete review_subagent_with_a_long_identifier"),
     );
     expect(
-      await screen.findByText(/Delete agent_mode_with_a_long_identifier from/),
+      await screen.findByText(/Delete review_subagent_with_a_long_identifier from/),
     ).toBeInTheDocument();
     bus.push({
       topic: "catalog.customization",
@@ -334,7 +334,7 @@ describe("Customization", () => {
 
     await screen.findByRole("heading", { name: "Customization" });
     await user.click(
-      screen.getByLabelText("Delete agent_mode_with_a_long_identifier"),
+      screen.getByLabelText("Delete review_subagent_with_a_long_identifier"),
     );
 
     expect(confirmSpy).not.toHaveBeenCalled();
