@@ -23,7 +23,7 @@ use crate::tools::tools_list::{load_integrations_cached, provider_of_model};
 use crate::worktrees::scope::ExecutionScope;
 
 pub(crate) const PREFIX: &str = "mcp:";
-pub(crate) const PROVENANCE_KEY: &str = "mcp_skill_servers";
+pub(crate) use refact_chat_api::skill_notice::MCP_PROVENANCE as PROVENANCE_KEY;
 pub(crate) fn is_id(id: &str) -> bool {
     id.strip_prefix(PREFIX)
         .is_some_and(|rest| rest.contains(':'))

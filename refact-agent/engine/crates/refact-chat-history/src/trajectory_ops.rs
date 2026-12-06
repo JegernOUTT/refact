@@ -8,6 +8,7 @@ use refact_core::string_utils::redact_sensitive;
 
 use refact_chat_api::diagnostics::is_never_model_visible;
 use refact_chat_api::internal_roles::ERROR_ROLE;
+use refact_chat_api::skill_notice;
 
 use crate::compression_exemption::{exemption_for, CompressionExemption};
 
@@ -233,7 +234,20 @@ fn sanitize_model_switch_with_ids(
             sanitize_model_switch_with_ids(nested, id_mapping)
         });
         msg.usage = None;
-        msg.extra = preserve_hidden_role_extra(msg);
+        let mut extra = preserve_hidden_role_extra(msg);
+        if skill_notice::is_skill_update(msg) {
+            // The body stays in provider history. Keep its snapshot identity so it
+            // isn't sent again, and retain its diagnostics and privacy provenance.
+            for key in [
+                skill_notice::SNAPSHOT,
+                skill_notice::NOTICE_FACTS,
+                skill_notice::PRIVATE_SNAPSHOT,
+                skill_notice::MCP_PROVENANCE,
+            ] {
+                extra.extend(preserve_extra_key(&msg.extra, key));
+            }
+        }
+        msg.extra = extra;
         msg.finish_reason = None;
         msg.reasoning_content = None;
 
@@ -2085,6 +2099,39 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert_only_hidden_plan_extra(&messages[0]);
         assert_only_hidden_event_extra(&messages[1], "plan_delta");
+    }
+
+    #[test]
+    fn model_switch_keeps_only_skill_notice_metadata_on_the_original_message() {
+        let mut notice = ChatMessage::new("cd_instruction".into(), "Admitted skill body".into());
+        notice.message_id = "skill-notice".into();
+        notice.tool_call_id = skill_notice::MARKER.into();
+        notice.extra = serde_json::from_value(serde_json::json!({
+            "skill_snapshot": "snapshot-identity",
+            "skill_notice_facts": {"active": ["fixture"]},
+            "refact_temporary_skill_context": true,
+            "mcp_skill_servers": ["fixture-mcp"],
+            "provider_private_extra": "discard me"
+        }))
+        .unwrap();
+        let mut other_instruction = notice.clone();
+        other_instruction.message_id = "other-instruction".into();
+        other_instruction.tool_call_id = "unrelated_instruction".into();
+        let mut user = notice.clone();
+        user.message_id = "ordinary-user".into();
+        user.role = "user".into();
+        let mut history = vec![other_instruction, notice.clone(), user];
+
+        sanitize_messages_for_model_switch(&mut history);
+
+        assert_eq!(history.len(), 3);
+        notice.extra.remove("provider_private_extra");
+        assert_eq!(
+            serde_json::to_value(&history[1]).unwrap(),
+            serde_json::to_value(&notice).unwrap()
+        );
+        assert!(history[0].extra.is_empty());
+        assert!(history[2].extra.is_empty());
     }
 
     #[test]

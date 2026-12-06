@@ -4,7 +4,8 @@ use std::{
     sync::OnceLock,
 };
 
-use refact_chat_api::{ActiveSkill, SkillActivationOrigin as Origin};
+pub(crate) use refact_chat_api::skill_notice::is_skill_update;
+use refact_chat_api::{skill_notice, ActiveSkill, SkillActivationOrigin as Origin};
 use sha2::{Digest, Sha256};
 
 use crate::call_validation::ChatMessage;
@@ -1080,15 +1081,8 @@ pub(crate) fn startup_matches(startup: Option<StartupWorkflow>, active: &[Activa
         .eq(startup.map(StartupWorkflow::id))
 }
 
-const SKILL_UPDATE_MARKER: &str = "skill_activation_update";
-const PRIVATE_SNAPSHOT_MARKER: &str = "refact_temporary_skill_context";
-
 pub(crate) fn is_private_snapshot_update(message: &ChatMessage) -> bool {
-    is_skill_update(message) && message.extra.contains_key(PRIVATE_SNAPSHOT_MARKER)
-}
-
-pub(crate) fn is_skill_update(message: &ChatMessage) -> bool {
-    message.role == "cd_instruction" && message.tool_call_id == SKILL_UPDATE_MARKER
+    is_skill_update(message) && message.extra.contains_key(skill_notice::PRIVATE_SNAPSHOT)
 }
 
 /// Return a new message only when the effective snapshot differs from the last
@@ -1178,7 +1172,7 @@ pub(crate) fn next_skill_update_with_facts(
     if !remote_servers.is_empty() { digest.update(provenance.to_string().as_bytes()); }
     let fingerprint = format!("{:x}", digest.finalize());
     if previous
-        .and_then(|m| m.extra.get("skill_snapshot"))
+        .and_then(|m| m.extra.get(skill_notice::SNAPSHOT))
         .and_then(serde_json::Value::as_str)
         == Some(&fingerprint)
     {
@@ -1186,16 +1180,16 @@ pub(crate) fn next_skill_update_with_facts(
     }
     let mut message = ChatMessage::new("cd_instruction".into(), text);
     message.message_id = uuid::Uuid::new_v4().to_string();
-    message.tool_call_id = SKILL_UPDATE_MARKER.into();
+    message.tool_call_id = skill_notice::MARKER.into();
     message
         .extra
-        .insert("skill_snapshot".into(), serde_json::json!(fingerprint));
+        .insert(skill_notice::SNAPSHOT.into(), serde_json::json!(fingerprint));
     message.extra.insert(diagnostics::NOTICE_FACTS.into(), serde_json::json!(facts));
     if !remote_servers.is_empty() {
         message.extra.insert(mcp_skills::PROVENANCE_KEY.into(), provenance);
     }
     if includes_temporary {
-        message.extra.insert(PRIVATE_SNAPSHOT_MARKER.into(), serde_json::Value::Bool(true));
+        message.extra.insert(skill_notice::PRIVATE_SNAPSHOT.into(), serde_json::Value::Bool(true));
     }
     Some(message)
 }
@@ -1274,6 +1268,50 @@ mod tests {
             assert_eq!(wire["content"], "");
             assert!(!wire.to_string().contains("PRIVATE-"));
         }
+    }
+
+    #[tokio::test]
+    async fn model_switch_reuses_only_an_admitted_matching_skill_snapshot() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let root = tempfile::tempdir().unwrap();
+        write_pack(root.path(), "switch-skill", "", "INLINE BODY $ARGUMENTS");
+        let scope = ExecutionScope::from_worktree(&worktree(root.path()));
+        let roots = get_skill_roots(app.clone(), Some(&scope)).await;
+        let session = insert_chat(&app, "skill-switch", root.path()).await;
+        let active = activate(
+            &roots, "switch-skill", Origin::Model, "original", "skill-switch", Some(root.path()),
+        ).await.unwrap();
+        let mut live = session.lock().await;
+        live.add_message(ChatMessage::new("user".into(), "Use switch-skill".into()));
+        assert!(live.admit_skill_invocation(active.clone()).unwrap());
+        live.drain_post_tool_side_effects();
+        let pins = live.thread.active_skills.clone();
+        let materialized = next_skill_update(&live.messages, &live.active_skill_instances, None).unwrap();
+        assert!(materialized.content.content_text_only().contains("INLINE BODY original"));
+
+        // A pin and a prepared-but-unadmitted notice aren't evidence it was sent.
+        let sanitize = crate::chat::trajectory_ops::sanitize_messages_for_model_switch;
+        let mut unsent = live.messages.clone();
+        sanitize(&mut unsent);
+        assert!(next_skill_update(&unsent, &live.active_skill_instances, None).is_some());
+
+        live.append_admitted_input(materialized.clone());
+        let mut reopened: Vec<ChatMessage> =
+            serde_json::from_value(serde_json::to_value(&live.messages).unwrap()).unwrap();
+        sanitize(&mut reopened);
+        let same = next_skill_update(&reopened, &live.active_skill_instances, None);
+        assert!(same.is_none(), "a model switch must not append the same admitted snapshot");
+        assert_eq!(live.thread.active_skills, pins);
+        assert_eq!(
+            serde_json::to_value(reopened.last().unwrap()).unwrap(),
+            serde_json::to_value(materialized).unwrap()
+        );
+
+        let mut changed = active;
+        changed.pin.revision = "new-revision".into();
+        changed.instructions = "INLINE BODY changed".into();
+        let update = next_skill_update(&reopened, &[changed], None).unwrap();
+        assert!(update.content.content_text_only().contains("INLINE BODY changed"));
     }
 
     #[tokio::test]

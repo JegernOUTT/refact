@@ -31,7 +31,7 @@ pub(crate) const MAX_ID_BYTES: usize = 256;
 const MAX_CANDIDATES: usize = 8;
 const MAX_ATTEMPTS: usize = 16;
 pub(super) const MAX_CATALOG_OMISSIONS: usize = 128;
-pub(crate) const NOTICE_FACTS: &str = "skill_notice_facts";
+pub(crate) use refact_chat_api::skill_notice::NOTICE_FACTS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
