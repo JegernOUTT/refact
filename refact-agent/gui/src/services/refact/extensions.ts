@@ -241,11 +241,9 @@ export const extensionsApi = createApi({
       queryFn: lspQueryFn<
         { name: string; scope: string; description: string; body: string },
         undefined
-      >((body) => ({
-        url: "/v1/ext/skills",
-        method: "POST",
-        body,
-      })),
+      >((body) => ({ url: "/v1/ext/skills", method: "POST", body }), {
+        preserveError: true,
+      }),
       invalidatesTags: ["ExtRegistry"],
     }),
 
@@ -288,11 +286,10 @@ export const extensionsApi = createApi({
     }),
 
     createCommand: builder.mutation<undefined, Record<string, unknown>>({
-      queryFn: lspQueryFn<Record<string, unknown>, undefined>((body) => ({
-        url: "/v1/ext/commands",
-        method: "POST",
-        body,
-      })),
+      queryFn: lspQueryFn<Record<string, unknown>, undefined>(
+        (body) => ({ url: "/v1/ext/commands", method: "POST", body }),
+        { preserveError: true },
+      ),
       invalidatesTags: ["ExtRegistry"],
     }),
 
