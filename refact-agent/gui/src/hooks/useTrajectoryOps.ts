@@ -16,17 +16,13 @@ import { selectIsStreamingById } from "../features/Chat/Thread/selectors";
 
 export type TrajectoryTab = "compress" | "llm-compress";
 
-export function useTrajectoryOps(
-  initialTab: TrajectoryTab = "compress",
-  targetChatId?: string,
-) {
+export function useTrajectoryOps(targetChatId?: string) {
   const dispatch = useAppDispatch();
   const currentChatId = useAppSelector(selectChatId);
   const chatId = targetChatId ?? currentChatId;
   const isStreaming = useAppSelector((state) =>
     selectIsStreamingById(state, chatId),
   );
-  const [activeTab, setActiveTab] = useState<TrajectoryTab>(initialTab);
   const [transformOptions, setTransformOptions] = useState<TransformOptions>({
     dedup_and_compress_context: true,
     drop_all_context: false,
@@ -175,8 +171,6 @@ export function useTrajectoryOps(
   return {
     chatId,
     isStreaming,
-    activeTab,
-    setActiveTab,
     transformOptions,
     llmCompressOptions,
     transformPreview,

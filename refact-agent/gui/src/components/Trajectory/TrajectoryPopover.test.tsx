@@ -10,6 +10,7 @@ import {
 } from "../../utils/test-utils";
 import { getInformationMessage } from "../../features/Errors/informationSlice";
 import { applyChatEvent } from "../../features/Chat/Thread/actions";
+import type { ChatThread } from "../../features/Chat/Thread/types";
 import { updateConfig } from "../../features/Config/configSlice";
 import {
   server,
@@ -137,38 +138,148 @@ describe("TrajectoryPopover LLM compression preview", () => {
   });
 });
 
-describe("Continue in a new chat", () => {
-  async function openChoice() {
+describe("Compression action selector", () => {
+  async function openSelector(metadata: Partial<ChatThread> = {}) {
     const chat = createDefaultChatState();
     const chatId = chat.current_thread_id;
-    chat.threads[chatId].thread.mode = "agent";
-    chat.threads[chatId].thread.messages = [
-      { role: "user", content: "Preserve the discussion", message_id: "msg-1" },
-    ];
+    Object.assign(chat.threads[chatId].thread, {
+      mode: "agent",
+      messages: [
+        {
+          role: "user",
+          content: "Preserve the discussion",
+          message_id: "msg-1",
+        },
+      ],
+      ...metadata,
+    } satisfies Partial<ChatThread>);
     server.use(goodCaps, goodChatModes, goodPing, goodUser);
     const view = renderWithCatalog(<TrajectoryButton chatId={chatId} />, {
       preloadedState: { ...engineConfigState, chat },
     });
     await view.user.click(screen.getByTestId("trajectory-button"));
     const panel = within(screen.getByRole("dialog"));
-    expect(
-      panel.getByRole("tab", { name: "Compress in place" }),
-    ).toHaveAttribute("aria-selected", "true");
-    await view.user.click(
-      panel.getByRole("tab", { name: "Continue in a new chat" }),
+    const selector = panel.getByRole("combobox", {
+      name: "Compression action",
+    });
+    return { ...view, chatId, panel, selector };
+  }
+
+  it("offers three actions in one selector and preserves the last preview across a continuation detour", async () => {
+    const { user, selector, panel, chatId } = await openSelector();
+    const trimPreview = vi.fn();
+    let finishPreview!: () => void;
+    const pendingPreview = new Promise<void>((resolve) => {
+      finishPreview = resolve;
+    });
+    server.use(
+      http.post(
+        `*/v1/chats/${chatId}/trajectory/transform/preview`,
+        async () => {
+          trimPreview();
+          await pendingPreview;
+          return HttpResponse.json({
+            stats: { before_approx_tokens: 100, after_approx_tokens: 50 },
+            actions: ["Truncated tool results"],
+          });
+        },
+      ),
     );
+    expect(panel.getAllByRole("combobox")).toEqual([selector]);
+    expect(panel.queryByRole("tablist")).not.toBeInTheDocument();
+    expect(
+      within(selector)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["Trim context", "LLM summary", "Continue in a new chat"]);
+    expect(selector).toHaveValue("compress");
+    expect(
+      panel.getByRole("checkbox", { name: "Drop all context files" }),
+    ).toBeVisible();
+    await user.click(panel.getByRole("button", { name: "Preview" }));
+    expect(selector).toBeDisabled();
+    finishPreview();
+    expect(await panel.findByText("Truncated tool results")).toBeVisible();
+    await user.selectOptions(selector, "new-chat");
+    expect(
+      panel.queryByRole("button", { name: "Preview" }),
+    ).not.toBeInTheDocument();
+    expect(
+      panel.getByRole("button", { name: "Continue in a new chat" }),
+    ).toBeEnabled();
+    await user.selectOptions(selector, "compress");
+    expect(panel.getByRole("button", { name: "Apply" })).toBeEnabled();
+    await user.selectOptions(selector, "llm-compress");
+    expect(
+      panel.queryByRole("checkbox", { name: "Drop all context files" }),
+    ).not.toBeInTheDocument();
+    expect(
+      panel.getByRole("button", { name: "Rebuild context" }),
+    ).toBeDisabled();
+    await user.selectOptions(selector, "compress");
+    expect(panel.getByRole("button", { name: "Apply" })).toBeDisabled();
+    expect(trimPreview).toHaveBeenCalledTimes(1);
+  });
+
+  const managedThreads: [string, Partial<ChatThread>][] = [
+    ["Planner", { mode: "TASK_PLANNER" }],
+    ["task worker", { mode: "task_agent" }],
+    ...["planner", "agent", "agents", "subchats"].map(
+      (role): [string, Partial<ChatThread>] => [
+        `task role ${role}`,
+        { task_meta: { task_id: "task", role } },
+      ],
+    ),
+    [
+      "Buddy",
+      {
+        buddy_meta: {
+          is_buddy_chat: true,
+          buddy_chat_kind: "chat",
+          workflow_id: null,
+        },
+      },
+    ],
+    ["subagent", { link_type: "subagent" }],
+    ["delegate", { link_type: "delegate" }],
+    ["internal trace", { link_type: "internal:memo_extraction" }],
+  ];
+
+  it.each(managedThreads)(
+    "only offers in-place compression for %s",
+    async (_label, metadata) => {
+      const { user, panel, selector } = await openSelector(metadata);
+      expect(
+        within(selector)
+          .getAllByRole("option")
+          .map((option) => option.textContent),
+      ).toEqual(["Trim context", "LLM summary"]);
+      await user.selectOptions(selector, "llm-compress");
+      expect(
+        panel.getByRole("button", { name: "Rebuild context" }),
+      ).toBeVisible();
+      expect(
+        panel.queryByRole("button", { name: "Continue in a new chat" }),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  async function openChoice() {
+    const view = await openSelector();
+    await view.user.selectOptions(view.selector, "new-chat");
     return {
       ...view,
-      chatId,
-      panel,
-      action: panel.getByRole("button", { name: "Continue in a new chat" }),
+      action: view.panel.getByRole("button", {
+        name: "Continue in a new chat",
+      }),
     };
   }
 
   it.each([false, true])(
     "opens and starts the persisted child, with source retention=%s",
     async (keepSource) => {
-      const { user, store, action, panel, chatId } = await openChoice();
+      const { user, store, action, panel, chatId, selector } =
+        await openChoice();
       let requestText: string | undefined;
       let release!: () => void;
       const ready = new Promise<void>((resolve) => {
@@ -204,12 +315,17 @@ describe("Continue in a new chat", () => {
       expect(requestText).toBeUndefined();
       await user.click(action);
       await waitFor(() => expect(requestText).toBeDefined());
-      expect(JSON.parse(requestText ?? "{}")).toEqual({
-        operation_id: expect.stringMatching(/^[a-f0-9-]{36}$/),
-      });
+      const request = JSON.parse(requestText ?? "{}") as {
+        operation_id: string;
+      };
+      expect(Object.keys(request)).toEqual(["operation_id"]);
+      expect(request.operation_id).toMatch(/^[a-f0-9-]{36}$/);
       expect(panel.getByRole("status")).toHaveTextContent(
         "Analyzing conversation",
       );
+      expect(selector).toBeDisabled();
+      await user.keyboard("{Escape}");
+      expect(panel.getByRole("status")).toBeVisible();
       await user.click(screen.getByTestId("trajectory-button"));
       expect(panel.getByRole("status")).toHaveTextContent(
         "Analyzing conversation",
@@ -242,24 +358,28 @@ describe("Continue in a new chat", () => {
   it.each(["lost response", "engine reconnect"])(
     "recovers the same operation after %s without a chat command",
     async (failure) => {
-      const { user, store, action, panel, chatId } = await openChoice();
+      const { user, store, action, panel, chatId, selector } =
+        await openChoice();
       const requests: unknown[] = [];
       const command = vi.fn();
       server.use(
-        http.post(`*/v1/chats/${chatId}/trajectory/continue`, async ({ request }) => {
-          requests.push(await request.json());
-          if (requests.length === 1) {
-            if (failure === "lost response") return HttpResponse.error();
-            store.dispatch(updateConfig({ lspPort: 8002 }));
-          }
-          return HttpResponse.json({
-            new_chat_id: "recovered-child",
-            messages_count: 1,
-            mode: "explore",
-            keep_source_open: false,
-            recovered: true,
-          });
-        }),
+        http.post(
+          `*/v1/chats/${chatId}/trajectory/continue`,
+          async ({ request }) => {
+            requests.push(await request.json());
+            if (requests.length === 1) {
+              if (failure === "lost response") return HttpResponse.error();
+              store.dispatch(updateConfig({ lspPort: 8002 }));
+            }
+            return HttpResponse.json({
+              new_chat_id: "recovered-child",
+              messages_count: 1,
+              mode: "explore",
+              keep_source_open: false,
+              recovered: true,
+            });
+          },
+        ),
         http.post("*/v1/chats/:id/commands", () => {
           command();
           return HttpResponse.json({ status: "queued" });
@@ -273,12 +393,19 @@ describe("Continue in a new chat", () => {
       }
       expect(store.getState().chat.current_thread_id).toBe(chatId);
       expect(requests).toHaveLength(1);
-      await user.click(action);
+      await user.selectOptions(selector, "compress");
+      await user.selectOptions(selector, "new-chat");
+      expect(panel.queryByRole("alert")).not.toBeInTheDocument();
+      await user.click(
+        panel.getByRole("button", { name: "Continue in a new chat" }),
+      );
       await waitFor(() =>
         expect(store.getState().chat.current_thread_id).toBe("recovered-child"),
       );
       expect(requests).toEqual([requests[0], requests[0]]);
-      expect(store.getState().chat.threads["recovered-child"]?.thread.mode).toBe("explore");
+      expect(
+        store.getState().chat.threads["recovered-child"]?.thread.mode,
+      ).toBe("explore");
       expect(command).not.toHaveBeenCalled();
     },
   );
@@ -287,25 +414,32 @@ describe("Continue in a new chat", () => {
     const { user, store, action, chatId } = await openChoice();
     const command = vi.fn();
     server.use(
-      http.post(`*/v1/chats/${chatId}/trajectory/continue`, () => HttpResponse.json({
-        new_chat_id: "saved-child",
-        messages_count: 1,
-        mode: "agent",
-        keep_source_open: true,
-        first_reply_error: "The saved continuation changed",
-      })),
+      http.post(`*/v1/chats/${chatId}/trajectory/continue`, () =>
+        HttpResponse.json({
+          new_chat_id: "saved-child",
+          messages_count: 1,
+          mode: "agent",
+          keep_source_open: true,
+          first_reply_error: "The saved continuation changed",
+        }),
+      ),
       http.post("*/v1/chats/:id/commands", () => {
         command();
         return HttpResponse.json({ status: "queued" });
       }),
     );
     await user.click(action);
-    await waitFor(() => expect(store.getState().chat.threads["saved-child"]).toMatchObject({
-      session_state: "error",
-      error: "Failed to start assistant in the new chat: The saved continuation changed",
-    }));
+    await waitFor(() =>
+      expect(store.getState().chat.threads["saved-child"]).toMatchObject({
+        session_state: "error",
+        error:
+          "Failed to start assistant in the new chat: The saved continuation changed",
+      }),
+    );
     expect(store.getState().chat.open_thread_ids).toContain(chatId);
-    expect(store.getState().chat.threads[chatId]?.session_state).not.toBe("error");
+    expect(store.getState().chat.threads[chatId]?.session_state).not.toBe(
+      "error",
+    );
     expect(command).not.toHaveBeenCalled();
   });
 
