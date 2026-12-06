@@ -8,6 +8,7 @@ interface SkillActivatedCardProps {
   body: string;
   allowedTools: string[];
   modelOverride: string | null;
+  origin?: "slash" | "model";
 }
 
 export const SkillActivatedCard: React.FC<SkillActivatedCardProps> = ({
@@ -15,8 +16,17 @@ export const SkillActivatedCard: React.FC<SkillActivatedCardProps> = ({
   body,
   allowedTools,
   modelOverride,
+  origin,
 }) => {
   const summary = [
+    ...(origin
+      ? [
+          {
+            label: "Source",
+            value: origin === "slash" ? "Slash command" : "Model tool",
+          },
+        ]
+      : []),
     ...(modelOverride ? [{ label: "Model", value: modelOverride }] : []),
     ...(allowedTools.length > 0
       ? [{ label: "Tools", value: allowedTools.join(", ") }]

@@ -859,6 +859,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               body={item.body}
               allowedTools={item.allowedTools}
               modelOverride={item.modelOverride}
+              origin={item.origin}
             />
           );
 

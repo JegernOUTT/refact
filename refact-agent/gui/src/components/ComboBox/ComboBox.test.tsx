@@ -1,6 +1,6 @@
 import React from "react";
 import { describe, test, vi, expect, afterEach } from "vitest";
-import { render, cleanup, waitFor } from "../../utils/test-utils";
+import { render, cleanup, fireEvent, waitFor } from "../../utils/test-utils";
 import { ComboBox, type ComboBoxProps } from "./ComboBox";
 import { TextArea, type TextAreaProps } from "../TextArea";
 import { useDebounceCallback } from "usehooks-ts";
@@ -8,8 +8,11 @@ import { useDebounceCallback } from "usehooks-ts";
 const defaultCommands = ["@file ", "@workspace "];
 const defaultArgs = ["/foo ", "/bar "];
 
-const SlashApp = (props: Partial<ComboBoxProps>) => {
-  const [value, setValue] = React.useState<string>(props.value ?? "");
+const SlashApp = ({
+  value: initialValue,
+  ...props
+}: Partial<ComboBoxProps>) => {
+  const [value, setValue] = React.useState<string>(initialValue ?? "");
   const [commands, setCommands] = React.useState<ComboBoxProps["commands"]>({
     completions: [],
     replace: [0, 0],
@@ -20,7 +23,7 @@ const SlashApp = (props: Partial<ComboBoxProps>) => {
   const fakeRequestCommands = React.useCallback(
     useDebounceCallback(
       (query: string, cursor: number) => {
-        if (query === "/" && cursor === 1) {
+        if (query.startsWith("/") && cursor === 1) {
           setCommands({
             completions: ["/optimize", "/review", "/move"],
             completion_details: {
@@ -122,6 +125,33 @@ describe("ComboBox", () => {
     await waitFor(() => expect(textarea.textContent).toEqual("/review "));
     expect(onSubmitSpy).not.toHaveBeenCalled();
   });
+
+  test.each([
+    ["{ArrowDown}{Tab}", "/review"],
+    ["{Enter}", "/optimize"],
+  ])(
+    "%s preserves the existing separator and quoted draft",
+    async (keys, name) => {
+      const onSubmit = vi.fn();
+      const tail = ' "two words"\nrest of draft';
+      const { user, ...app } = render(
+        <SlashApp value={tail} onSubmit={onSubmit} />,
+      );
+      const textarea = app.getByRole("combobox") as HTMLTextAreaElement;
+      await user.click(textarea);
+      fireEvent.change(textarea, {
+        target: { value: `/${tail}`, selectionStart: 1, selectionEnd: 1 },
+      });
+      await app.findByText(name);
+      await user.keyboard(keys);
+      await waitFor(() => {
+        expect(textarea).toHaveValue(name + tail);
+        expect(textarea.selectionStart).toBe(name.length + 1);
+        expect(textarea.selectionEnd).toBe(name.length + 1);
+      });
+      expect(onSubmit).not.toHaveBeenCalled();
+    },
+  );
 
   test("Enter on a command with arguments inserts the hint and selects the placeholder", async () => {
     const { user, ...app } = render(<SlashApp />);

@@ -1246,6 +1246,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inline_activation_receipts_are_metadata_only_and_idempotent() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let root = tempfile::tempdir().unwrap();
+        write_pack(root.path(), "receipt-skill", "", "PRIVATE-INSTRUCTIONS $ARGUMENTS");
+        let scope = ExecutionScope::from_worktree(&worktree(root.path()));
+        let roots = get_skill_roots(app.clone(), Some(&scope)).await;
+        for (chat_id, origin) in [("receipt-slash", Origin::Slash), ("receipt-model", Origin::Model)] {
+            let session = insert_chat(&app, chat_id, root.path()).await;
+            let activation = activate(&roots, "receipt-skill", origin, "PRIVATE-ARGUMENT", chat_id, Some(root.path()))
+                .await.unwrap();
+            let mut live = session.lock().await;
+            live.add_message(ChatMessage::new("user".into(), "Use receipt-skill".into()));
+            assert!(live.admit_skill_invocation(activation.clone()).unwrap());
+            assert!(!live.admit_skill_invocation(activation.clone()).unwrap());
+            live.active_skill_instances.clear();
+            assert!(live.admit_skill_invocation(activation).unwrap());
+            assert_eq!(live.messages.len(), if origin == Origin::Slash { 2 } else { 1 });
+            live.drain_post_tool_side_effects();
+            live.drain_post_tool_side_effects();
+            assert_eq!(live.messages.len(), 2);
+            let receipt = &live.messages[1];
+            assert!(refact_core::chat_types::is_never_model_visible(receipt));
+            let wire = serde_json::to_value(receipt).unwrap();
+            assert_eq!(wire["event"]["source"], "skill.activation");
+            assert_eq!(wire["event"]["payload"], serde_json::json!({"id": "receipt-skill", "origin": origin}));
+            assert_eq!(wire["content"], "");
+            assert!(!wire.to_string().contains("PRIVATE-"));
+        }
+    }
+
+    #[tokio::test]
     async fn skill_activation_slash_and_model_stay_ordered_and_isolated() {
         use crate::ext::slash_expand::expand_slash_command;
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
