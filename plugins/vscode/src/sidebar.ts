@@ -15,6 +15,8 @@ import {
     type ChatMessages,
     isOpenExternalUrl,
     updateConfig,
+    type Config,
+    type ConfigUpdate,
     type FileInfo,
     setFileInfo,
     type Snippet,
@@ -64,10 +66,6 @@ import { emptyRuntimeVersions, type RuntimeVersions } from "./runtimeVersions";
 import { BUS_CANCEL_OPEN_MESSAGE, BUS_CONTROL_MESSAGE, BUS_DISPOSE_MESSAGE, BUS_FRAME_MESSAGE, BUS_OPENED_MESSAGE, BUS_ATTACHMENT_MESSAGE, BUS_READY_MESSAGE, isBusRequest, type ViewRelay } from "./eventBus/relay";
 
 const OPEN_CHAT_IN_BROWSER_EVENT = "ide/openChatInBrowser";
-
-type FeatureConfig = NonNullable<Parameters<typeof updateConfig>[0]["features"]> & { codegraph?: boolean };
-type ConfigUpdatePayload = Omit<Parameters<typeof updateConfig>[0], "features"> & { features?: FeatureConfig } & RefactBackendConfig & { lspUrl?: string; daemonPort?: number; runtimeVersions?: RuntimeVersions };
-type InitialConfig = Omit<InitialState["config"], "features"> & { features?: FeatureConfig; runtimeVersions?: RuntimeVersions };
 
 type QueuedWebviewMessage = {
     generation: number;
@@ -428,7 +426,7 @@ export class PanelWebview implements vscode.WebviewViewProvider {
         const currentActiveWorkspaceName = this.getActiveWorkspace();
 
         const backendConfig = this.backendConfig();
-        const config: ConfigUpdatePayload = {
+        const config: ConfigUpdate = {
             runtimeVersions: this.runtimeVersionsConfig(),
             daemonPort: global.rust_binary_blob?.daemon_control_port?.(),
             lspPort: port,
@@ -1162,7 +1160,7 @@ export class PanelWebview implements vscode.WebviewViewProvider {
         const currentProject = this.getCurrentProjectInfo();
 
         const backendConfig = this.backendConfig();
-        const config: InitialConfig & RefactBackendConfig & { daemonPort?: number } = {
+        const config: Config = {
             runtimeVersions: this.runtimeVersionsConfig(),
             daemonPort: global.rust_binary_blob?.daemon_control_port?.(),
             host: "vscode",

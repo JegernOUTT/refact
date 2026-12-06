@@ -19,7 +19,11 @@ import type { TipOfTheDayState } from "../features/TipOfTheDay";
 import type { PageSliceState } from "../features/Pages/pagesSlice";
 import { CurrentProjectInfo } from "../features/Chat/currentProject";
 
-export { updateConfig, type Config } from "../features/Config/configSlice";
+export {
+  updateConfig,
+  type Config,
+  type ConfigUpdate,
+} from "../features/Config/configSlice";
 export { type FileInfo, setFileInfo } from "../features/Chat/activeFile";
 export {
   type Snippet,
