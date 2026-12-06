@@ -18,6 +18,7 @@ import { createDefaultChatState } from "../../utils/test-utils";
 import {
   applyChatEvent,
   clearThreadPauseReasons,
+  newOrdinaryChat,
 } from "../../features/Chat/Thread";
 import type {
   ChatMessage,
@@ -26,6 +27,9 @@ import type {
 } from "../../services/refact/types";
 import type { QueuedItem } from "../../features/Chat";
 import type { ChatEventEnvelope } from "../../services/refact/chatSubscription";
+import type { CommandCompletionResponse } from "../../services/refact/commands";
+import type { ExtRegistryResponse } from "../../services/refact/extensions";
+import { selectCurrentPage } from "../../features/Pages/pagesSlice";
 
 import {
   server,
@@ -783,6 +787,73 @@ describe("ChatForm", () => {
     const markdown = "```python\nprint(1)\n```\n";
     const expected = `${markdown}\n@file foo.txt:3\nfoo\n`;
     expect(fakeOnSubmit).toHaveBeenCalledWith(expected, "after_flow");
+  });
+
+  test("shows registry skills in a new draft without treating slash completion as activation", async () => {
+    const registry: ExtRegistryResponse = {
+      skills: [
+        {
+          name: "review",
+          description: "Review code for issues",
+          source: "project_agents",
+          source_label: "Project .agents",
+          scope: "local",
+          kind: "compatibility",
+          user_invocable: true,
+          model_invocable: false,
+          read_only: true,
+          file_path: "/worktree/.agents/skills/review/SKILL.md",
+        },
+      ],
+      slash_commands: [],
+      hooks: [],
+      has_project_root: true,
+    };
+    const completion: CommandCompletionResponse = {
+      completions: ["/review"],
+      completion_details: {
+        "/review": {
+          description: registry.skills[0].description,
+          kind: "skill",
+        },
+      },
+      replace: [0, 1],
+      is_cmd_executable: false,
+    };
+    server.use(
+      http.get("*/v1/ext/registry", () => HttpResponse.json(registry)),
+      http.post("*/v1/at-command-completion", () =>
+        HttpResponse.json(completion),
+      ),
+    );
+    const onSubmit = vi.fn();
+    const { store, user } = render(<App onSubmit={onSubmit} />, {
+      preloadedState: engineConfigState,
+    });
+    act(() => {
+      store.dispatch(newOrdinaryChat());
+    });
+
+    const textarea = screen.getByTestId("chat-form-textarea");
+    await user.type(textarea, "/");
+    expect(await screen.findByText("/review")).toBeVisible();
+    await user.keyboard("{Enter}");
+    expect(textarea).toHaveValue("/review ");
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    const skills = await screen.findByTestId("composer-skills-control");
+    expect(skills).toHaveTextContent(/^Skills$/);
+    expect(skills).toHaveAccessibleName("Skills: No active skill");
+    await user.click(skills);
+    expect(await screen.findByText("1 skill in registry")).toBeVisible();
+    expect(skills).toHaveAccessibleName("Skills: 1 skill in registry");
+    expect(screen.getByText("No active skill")).toBeVisible();
+    expect(screen.queryByText("No skills installed")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Manage skills" }));
+    expect(selectCurrentPage(store.getState())).toEqual({
+      name: "extensions",
+      tab: "skills",
+    });
   });
 
   test("accepting a slash command pastes it without submitting, then Enter sends it", async () => {
