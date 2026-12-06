@@ -404,6 +404,8 @@ async fn skill_tools_non_code_child_and_forged_native_are_closed() {
 
 #[tokio::test]
 async fn skill_source_discovery_without_active_skill_tools() {
+    use crate::ext::extensions_marketplace as market;
+
     let (dir, app, _) = fixture().await;
     let app = with_tools(app);
     let session = app.chat.sessions.committed_session(CHAT).unwrap();
@@ -415,6 +417,55 @@ async fn skill_source_discovery_without_active_skill_tools() {
         fs::write(dir.join("SKILL.md"), "---\nname: notes\ndescription: Format meeting notes\ndisallowed-tools: [shell]\n---\nPRIVATE_BODY ${REFACT_SKILL_DIR}\n@include fixture.txt").unwrap();
         fs::write(dir.join("fixture.txt"), "reviewed companion").unwrap();
     }
+    // A search selector addresses the root pack, not every pack in its tree.
+    let nested = root.join(".refact/skills/notes/nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(
+        nested.join("SKILL.md"),
+        "---\nname: nested\ndescription: Inert nested fixture\n---\nNESTED_BODY",
+    )
+    .unwrap();
+    // A local configured marketplace supplies a same-name lead without egress.
+    let catalog = dir.path().join("owned-catalog");
+    fs::create_dir_all(catalog.join("duplicate")).unwrap();
+    fs::write(
+        catalog.join("duplicate/SKILL.md"),
+        "---\nname: notes\ndescription: Format meeting notes\n---\nCATALOG_BODY",
+    )
+    .unwrap();
+    fs::write(
+        catalog.join("marketplace.json"),
+        json!({
+            "name": "Owned fixture",
+            "skills": [{"id": "duplicate", "name": "notes", "description": "Format meeting notes", "path": "duplicate"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut sources = market::load_all_sources(&app.paths.config_dir).await.unwrap();
+    for source in &mut sources {
+        source.enabled = false;
+    }
+    sources.push(market::ExtensionsMarketplaceSource {
+        id: "search-handoff".into(),
+        label: "Owned fixture".into(),
+        description: String::new(),
+        enabled: true,
+        builtin: false,
+        removable: true,
+        source_kind: market::MarketplaceSourceKind::UserGithub,
+        repo_url: Some(catalog.to_str().unwrap().into()),
+        supported_kinds: vec![market::MarketplaceKind::Skill],
+        parser_mode: market::MarketplaceParserMode::Manifest,
+        last_sync_at: None,
+        error: None,
+    });
+    market::save_sources_db(
+        &app.paths.config_dir,
+        &market::ExtensionsMarketplaceSourcesDb { sources },
+    )
+    .await
+    .unwrap();
     let script = r#"
 assert 'skill_inspect' in tools() and 'skill_tool_search' not in tools()
 assert 'skill_diagnose' in tools() and 'skill_install' in tools()
@@ -422,11 +473,36 @@ d = await skill_diagnose(name='notes')
 assert any(row['code'] == 'winner' for row in d['data']['diagnostics'])
 assert 'PRIVATE_BODY' not in str(d)
 s = await skill_search(query='meeting notes')
-assert any(x['name'] == 'notes' and x['installed'] for x in s['data']['results'])
-i = await skill_inspect(source='sibling/notes')
-assert i['data']['results'][0]['name'] == 'notes'
-assert i['data']['verification'] == 'pack_validated_not_trusted'
-assert 'PRIVATE_BODY' not in str(i) and 'PRIVATE_BODY' not in str(s)
+hits = [x for x in s['data']['results'] if x['name'] == 'notes']
+assert len(hits) == 2, hits
+local = [x for x in hits if x['scope'] == 'project'][0]
+lead = [x for x in hits if x['scope'] == 'catalog'][0]
+assert local['installed'] and 'catalog_id' not in local and 'inspect_source' not in lead
+selector = local['inspect_source']
+assert selector != local['candidate_key'] and selector != lead['catalog_id']
+again = (await skill_search(query='notes'))['data']['results']
+assert [x['inspect_source'] for x in again if x['name'] == 'notes' and x['scope'] == 'project'] == [selector]
+i = await skill_inspect(source=selector)
+c = await skill_inspect(source=lead['catalog_id'])
+j = await skill_inspect(source='sibling/notes')
+assert i['data']['source'] == {'kind':'local', 'path':'.refact/skills/notes'}
+assert i['data']['catalog_id'] is None and i['data']['verification'] == 'pack_validated_not_trusted'
+assert c['data']['source'] == {'kind':'marketplace', 'id':'search-handoff', 'item':'duplicate'}
+assert len(i['data']['results']) == 1 and i['data']['results'][0]['name'] == 'notes'
+assert c['data']['results'][0]['name'] == 'notes' and j['data']['results'][0]['name'] == 'notes'
+assert i['data']['results'][0]['candidate_id'] != c['data']['results'][0]['candidate_id']
+assert i['data']['results'][0]['candidate_id'] != j['data']['results'][0]['candidate_id']
+assert all(body not in str([s, i, c, j]) for body in ['PRIVATE_BODY', 'CATALOG_BODY', 'NESTED_BODY'])
+try:
+    await skill_inspect(source=local['candidate_key'])
+    assert False, 'metadata key is not an inspect source'
+except RuntimeError as error:
+    assert 'catalog source is not cached' in str(error)
+try:
+    await skill_enable(source_or_candidate_id=selector)
+    assert False, 'search selector must not activate or stage approval directly'
+except TypeError:
+    pass
 'discovery-ok'
 "#;
     payload(
@@ -435,12 +511,22 @@ assert 'PRIVATE_BODY' not in str(i) and 'PRIVATE_BODY' not in str(s)
     );
     assert!(session.lock().await.active_skill_instances.is_empty());
     let script = r#"
-i = await skill_inspect(source='sibling/notes')
-a = await skill_enable(source_or_candidate_id=i['data']['results'][0]['candidate_id'])
+s = await skill_search(query='meeting notes')
+local = [x for x in s['data']['results'] if x['name'] == 'notes' and x['scope'] == 'project'][0]
+i = await skill_inspect(source=local['inspect_source'])
+candidate = i['data']['results'][0]
+a = await skill_enable(source_or_candidate_id=candidate['candidate_id'])
 assert a['data']['scope'] == 'chat' and not a['data']['installed']
+assert a['data']['revision'] == candidate['revision']
+assert not a['data']['tools_authorized'] and 'skill_tool_call' not in tools()
 'activation-ok'
 "#;
-    let handle = launch(&app, "activate-source", script.into());
+    let mut handle = launch(&app, "activate-source", script.into());
+    tokio::select! {
+        result = &mut handle => panic!("Enable completed without review: {:?}", result.unwrap()),
+        _ = await_ask(&app, "skill_enable") => (),
+    }
+    assert!(session.lock().await.active_skill_instances.is_empty());
     decision(&app, "skill_enable", Decision::AllowOnce).await;
     payload(&handle.await.unwrap(), "activation-ok");
     skill_activation::refresh_chat_skills(&app, &session).await;

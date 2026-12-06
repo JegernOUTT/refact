@@ -7,7 +7,11 @@ use refact_skills::{
 };
 use serde_json::{json, Value};
 
-use super::{bridge::Live, SkillToolError as Error};
+use super::{
+    bridge::Live,
+    workspace_search::{self, WorkspaceSearch},
+    SkillToolError as Error,
+};
 use crate::{
     ext::{
         config_dirs::get_skill_roots,
@@ -140,7 +144,18 @@ impl NestedDispatcher {
             );
             let (marketplace, marketplace_states) =
                 skill_sources::cached_marketplace_leads(&c.app, query).await;
-            self.live_skill_authority().await?;
+            let latest = self.live_skill_authority().await?;
+            if !std::sync::Arc::ptr_eq(&latest.0, &live.0) || latest.2 != live.2 {
+                return Err(Error::Stale);
+            }
+            let workspace = WorkspaceSearch::current(&*latest.0.lock().await, scope.as_ref());
+            let installed_by_key: std::collections::BTreeMap<_, _> = workspace
+                .iter()
+                .flat_map(|_| installed.winners.values())
+                .filter_map(|skill| {
+                    Some((search::SearchCandidate::installed(skill)?.candidate_key(), skill))
+                })
+                .collect();
             let locators: std::collections::BTreeMap<_, _> = catalog
                 .iter()
                 .flat_map(search::catalog_candidates)
@@ -151,14 +166,21 @@ impl NestedDispatcher {
             let mut results = Vec::new();
             for hit in hits {
                 let scopes = installed_scopes(&installed, &hit.name);
-                let installed = !scopes.is_empty();
+                let is_installed = !scopes.is_empty();
                 let mut value = serde_json::to_value(&hit).map_err(|_| Error::Worker)?;
                 if let Some(item) = locators.get(&hit.primary.candidate_key) {
                     value["catalog_id"] = json!(hit.primary.candidate_key);
                     value["source_url"] = json!(item.catalog_url);
                     value["locator"] = json!(item.resolution);
+                } else if hit.primary.kind == search::SearchKind::Installed {
+                    if let Some(selector) = workspace.as_ref().and_then(|workspace| {
+                        let skill = installed_by_key.get(&hit.primary.candidate_key)?;
+                        workspace.selector(&hit.primary.candidate_key, skill)
+                    }) {
+                        value["inspect_source"] = json!(selector);
+                    }
                 }
-                value["installed"] = json!(installed);
+                value["installed"] = json!(is_installed);
                 value["installed_scopes"] = json!(scopes);
                 value["verification"] =
                     json!(if hit.primary.kind == search::SearchKind::Installed {
@@ -230,6 +252,25 @@ impl NestedDispatcher {
         {
             return Err(Error::InputSchema);
         }
+        let workspace = if source.source.starts_with(workspace_search::PREFIX) {
+            if function != SKILL_INSPECT {
+                return Err(Error::InputSchema);
+            }
+            let binding = WorkspaceSearch::current(&*live.0.lock().await, scope.as_ref())
+                .filter(|binding| binding.project() == project)
+                .ok_or_else(|| source_error(pack::SourceError::StaleCandidate))?;
+            let installed = self.installed_for_discovery(scope.as_ref(), &live.1.model).await?;
+            Some((binding, installed))
+        } else {
+            None
+        };
+        let (source, exact_workspace_skill) = match &workspace {
+            Some((binding, installed)) => {
+                let (request, skill) = binding.lookup(&source, installed).map_err(source_error)?;
+                (request, Some(skill))
+            }
+            None => (source, None),
+        };
         let input = skill_sources::parse(&c.app, source.clone())
             .await
             .map_err(source_error)?;
@@ -249,7 +290,7 @@ impl NestedDispatcher {
         } else {
             false
         };
-        let resolved = SourceContext {
+        let mut resolved = SourceContext {
             app: &c.app,
             project,
             network,
@@ -258,6 +299,18 @@ impl NestedDispatcher {
         .resolve(input)
         .await
         .map_err(source_error)?;
+        if let Some(skill) = exact_workspace_skill {
+            // A workspace directory can contain nested packs. This selector refers
+            // only to its root record, and must not return a replacement SKILL.md.
+            resolved.packs.retain(|pack| {
+                pack.metadata.path.is_empty()
+                    && pack.metadata.name == skill.full.index.name
+                    && pack.skill.raw_content == skill.raw_content
+            });
+            if resolved.packs.is_empty() {
+                return Err(source_error(pack::SourceError::StaleCandidate));
+            }
+        }
         if function == SKILL_INSTALL {
             let selected =
                 pack::select(resolved.packs, candidate.as_deref()).map_err(source_error)?;
@@ -348,15 +401,25 @@ impl NestedDispatcher {
             return Ok(value);
         }
         debug_assert_eq!(function, SKILL_INSPECT);
-        let installed = self
-            .installed_for_discovery(scope.as_ref(), &live.1.model)
-            .await?;
+        let (binding, installed) = match workspace {
+            Some((binding, installed)) => (Some(binding), installed),
+            None => (
+                None,
+                self.installed_for_discovery(scope.as_ref(), &live.1.model)
+                    .await?,
+            ),
+        };
         let latest = self.live_skill_authority().await?;
         if !std::sync::Arc::ptr_eq(&latest.0, &live.0) || latest.2 != live.2 {
             return Err(Error::Stale);
         }
         {
             let mut session = latest.0.lock().await;
+            if let Some(binding) = binding {
+                if WorkspaceSearch::current(&session, scope.as_ref()).as_ref() != Some(&binding) {
+                    return Err(source_error(pack::SourceError::StaleCandidate));
+                }
+            }
             for pack in resolved.packs.iter().skip(offset).take(limit) {
                 session.temporary_skills.remember_candidate(
                     project,

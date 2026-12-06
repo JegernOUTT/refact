@@ -23,6 +23,7 @@ mod role_checkpoint_tests;
 pub mod role_projection;
 pub mod seal;
 pub mod send;
+pub mod skill_notice;
 pub mod sub_goal;
 pub mod tool_enrichment;
 pub mod versioned_settings;

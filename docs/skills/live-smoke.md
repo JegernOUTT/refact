@@ -153,6 +153,13 @@ Separately inspect candidate `refact run --help`, `refact cron add --help` (no l
 
 ## 4. Live chat probes (SK-41 only)
 
+For workspace search → inspect, pass the hit's `inspect_source` unchanged to
+`skill_inspect(source=...)` in the same chat and checkout, without `git_ref` or
+`path`. `candidate_key` is search metadata, not an inspect source or a pack
+revision. Catalog leads use `catalog_id`; explicit workspace-directory
+inspection remains available. Use the `candidate_id` returned by inspection
+for a separate enable review.
+
 Start with one authorized model that advertises the necessary mechanisms (repeat for each provider/transport in gate scope using synthetic data only). On each row use a fresh chat unless state is part of the probe. Keep auto-approve off, no inherited exemptions, modest output budget, no unattended loops. Use the literal prompts below; an assistant's answer is **not** evidence of tool dispatch. Check call records and activation/approval/runtime events, exact request account/model/access policy and before/after state. Skip approval if the call differs from the listed target/args. If the model paraphrases or invents a call, record it as unobserved; at most one exact correction within budget. A UI/API witness can establish a UI/backend outcome, not mark the live-model row passed. Use only the names/signatures registered by the final candidate; missing required advertised functionality is a gap, not permission to invent an API. Discover final additions in the delta review and extend the table with literal prompts before starting.
 
 | ID | User message (or slash send) | Evidence and stop condition |

@@ -1,8 +1,9 @@
-//! Portable skill activation and a transient fork through ordinary daemon HTTP Send.
+//! Inline skill activation and a transient fork through ordinary daemon HTTP Send.
 use super::{assert_project_worker_ready, open_project, DaemonProcess, E2eDirs};
 use crate::e2e_helpers::e2e_enabled;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::post, Json, Router};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{fs, net::TcpListener, path::Path, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::task::AbortOnDropHandle;
@@ -143,6 +144,160 @@ fn pin(snapshot: &Value, id: &str, origin: &str, args: Option<&str>) {
     assert!(pin["revision"].as_str().is_some_and(|rev| !rev.is_empty()));
 }
 
+async fn start_fixture(
+    dirs: &E2eDirs,
+    root: &Path,
+) -> (
+    DaemonProcess,
+    AbortOnDropHandle<Result<(), hyper::Error>>,
+    mpsc::UnboundedReceiver<Wire>,
+    String,
+) {
+    let config = dirs.home_dir.join(".config");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let router = Router::new()
+        .route("/v1/chat/completions", post(provider))
+        .with_state(tx);
+    let provider_task = AbortOnDropHandle::new(tokio::spawn(
+        axum::Server::from_tcp(listener)
+            .unwrap()
+            .serve(router.into_make_service()),
+    ));
+    // Leave room for the native agent tool schemas and the chat prompt.
+    write(
+        &config.join("refact/providers.d/localstub.yaml"),
+        &format!(
+            concat!(
+                "base_provider: custom\ndisplay_name: Local stub\nenabled: true\napi_key: local-only\n",
+                "chat_endpoint: http://{}/v1/chat/completions\nwire_format: openai_chat_completions\n",
+                "enabled_models: [fixture]\ncustom_models:\n  fixture:\n    n_ctx: 131072\n",
+                "    supports_tools: true\n    tokenizer: fake\n    max_output_tokens: 2048\n",
+            ),
+            address
+        ),
+    );
+    write(
+        &config.join("refact/providers.d/defaults.yaml"),
+        "chat:\n  model: localstub/fixture\n",
+    );
+    let daemon = DaemonProcess::start_with_extra_env(
+        dirs,
+        &[
+            ("REFACT_DISABLE_SCHEDULER", "1"),
+            ("REFACT_DAEMON_NO_UPGRADE", "1"),
+            ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+            ("NO_PROXY", "127.0.0.1,localhost"),
+            ("no_proxy", "127.0.0.1,localhost"),
+        ],
+    )
+    .await;
+    let project_info = open_project(&daemon, root).await;
+    let project_id = project_info["project_id"].as_str().unwrap();
+    assert_project_worker_ready(&daemon, project_id).await;
+    (daemon, provider_task, rx, format!("/p/{project_id}/v1"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned Linux daemon E2E and a loopback provider"]
+async fn daemon_inline_skill_update_omits_host_directory() {
+    const ID: &str = "relative-inline";
+    const ARGUMENTS: &str = "'two words' '雪の café'";
+    const BODY: &str = "INLINE-BODY: <$ARGUMENTS[0]> <$ARGUMENTS[1]>";
+    const COMPANION: &str = "INLINE-COMPANION: synthetic notes\n\n  indentation and Unicode: 雪\nend";
+    const FOLLOW_UP: &str = "Continue with those notes.";
+
+    assert!(e2e_enabled());
+    let dirs = E2eDirs::new();
+    dirs.write_daemon_config(1800);
+    let project = crate::e2e_helpers::make_project("relative-inline-fixture");
+    let root = project.path().canonicalize().unwrap();
+    let skill_dir = root.join(".refact/skills").join(ID);
+    let manifest = skill_dir.join("SKILL.md");
+    let raw = format!(
+        "---\nname: {ID}\ndescription: Owned relative-only fixture\n---\n{BODY}\n@include references/notes.txt\n"
+    );
+    write(&manifest, &raw);
+    write(&skill_dir.join("references/notes.txt"), COMPANION);
+    write(&root.join(".refact/skills.yaml"), "auto_trigger: off\n");
+
+    // Check against the original revision contract: checkout identity, raw manifest,
+    // and include-expanded body before argument substitution, all length-prefixed.
+    let expanded = format!("{BODY}\n{COMPANION}");
+    let mut digest = Sha256::new();
+    for bytes in [manifest.as_os_str().as_encoded_bytes(), raw.as_bytes(), expanded.as_bytes()] {
+        digest.update(bytes.len().to_le_bytes());
+        digest.update(bytes);
+    }
+    let revision = format!("{:x}", digest.finalize());
+
+    let (daemon, _provider, mut rx, api) = start_fixture(&dirs, &root).await;
+    let chat = post_json(&daemon, &format!("{api}/chats"), json!({
+        "client_request_id": "owned-inline-path-metadata", "title": "Owned relative-only skill",
+        "seed": {"mode": "agent", "model": "localstub/fixture", "tool_use": "none",
+                 "code_mode_enabled": false, "auto_compact_enabled": false,
+                 "auto_enrichment_enabled": false, "include_project_info": false}
+    })).await;
+    let id = chat["chat_id"].as_str().unwrap();
+    let commands = format!("{api}/chats/{id}/commands");
+    let trajectory = root.join(format!(".refact/trajectories/{id}/{id}.json"));
+    let expected_section = format!("{ID}\n\nINLINE-BODY: <two words> <雪の café>\n{COMPANION}");
+    let expected_pins =
+        json!([{"id": ID, "origin": "slash", "arguments": ARGUMENTS, "revision": revision}]);
+
+    let capture = |wire: &Wire, user_turn: &str| {
+        let text = wire.content();
+        assert!(text.contains(user_turn), "wrong provider turn: {}", wire.request);
+        assert_eq!(text.matches("INLINE-BODY:").count(), 1);
+        assert_eq!(text.matches("INLINE-COMPANION:").count(), 1);
+        let updates: Vec<_> = wire
+            .messages()
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .filter(|text| text.starts_with("Skill update:"))
+            .collect();
+        assert_eq!(
+            updates.len(),
+            1,
+            "expected one inline skill notice: {}",
+            wire.request
+        );
+        let update = updates[0];
+        // This assertion is on the generated notice, not unrelated system preambles.
+        assert!(
+            !update.contains(root.to_str().unwrap()),
+            "host path in skill notice: {update}"
+        );
+        assert!(
+            !update.contains("Skill directory:"),
+            "directory metadata in skill notice: {update}"
+        );
+        assert_eq!(
+            update.split_once("\n## Active skill: ").unwrap().1,
+            expected_section
+        );
+        update.to_owned()
+    };
+
+    send(&daemon, &commands, &format!("/{ID} {ARGUMENTS}")).await;
+    let first = next(&mut rx, "relative-only slash activation").await;
+    let first_update = capture(&first, ARGUMENTS);
+    first.answer("Owned inline activation reply.");
+    let first_saved = saved(&trajectory, "Owned inline activation reply.").await;
+    assert_eq!(first_saved["active_skills"], expected_pins);
+
+    send(&daemon, &commands, FOLLOW_UP).await;
+    let later = next(&mut rx, "relative-only follow-up").await;
+    assert_eq!(capture(&later, FOLLOW_UP), first_update);
+    later.answer("Owned inline follow-up reply.");
+    let later_saved = saved(&trajectory, "Owned inline follow-up reply.").await;
+    assert_eq!(later_saved["active_skills"], expected_pins);
+
+    daemon.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned Linux daemon E2E and a loopback provider"]
 async fn daemon_skill_portable_activation_and_fork() {
@@ -151,7 +306,6 @@ async fn daemon_skill_portable_activation_and_fork() {
     dirs.write_daemon_config(1800);
     let project = crate::e2e_helpers::make_project("portable-activation-fixture");
     let root = project.path().canonicalize().unwrap();
-    let config = dirs.home_dir.join(".config");
     let marker = root.join("companion-ran");
     let companion = format!("!`touch '{}'`", marker.display());
     pack(
@@ -183,50 +337,7 @@ async fn daemon_skill_portable_activation_and_fork() {
     );
     write(&root.join("docs/owned/check.md"), "Owned automatic path.\n");
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let address = listener.local_addr().unwrap();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let router = Router::new()
-        .route("/v1/chat/completions", post(provider))
-        .with_state(tx);
-    let _provider = AbortOnDropHandle::new(tokio::spawn(
-        axum::Server::from_tcp(listener)
-            .unwrap()
-            .serve(router.into_make_service()),
-    ));
-    // Leave room for the native agent tool schemas and the chat prompt.
-    write(
-        &config.join("refact/providers.d/localstub.yaml"),
-        &format!(
-            concat!(
-        "base_provider: custom\ndisplay_name: Local stub\nenabled: true\napi_key: local-only\n",
-        "chat_endpoint: http://{}/v1/chat/completions\nwire_format: openai_chat_completions\n",
-        "enabled_models: [fixture]\ncustom_models:\n  fixture:\n    n_ctx: 131072\n",
-        "    supports_tools: true\n    max_output_tokens: 2048\n",
-    ),
-            address
-        ),
-    );
-    write(
-        &config.join("refact/providers.d/defaults.yaml"),
-        "chat:\n  model: localstub/fixture\n",
-    );
-    let daemon = DaemonProcess::start_with_extra_env(
-        &dirs,
-        &[
-            ("REFACT_DISABLE_SCHEDULER", "1"),
-            ("REFACT_DAEMON_NO_UPGRADE", "1"),
-            ("XDG_CONFIG_HOME", config.to_str().unwrap()),
-            ("NO_PROXY", "127.0.0.1,localhost"),
-            ("no_proxy", "127.0.0.1,localhost"),
-        ],
-    )
-    .await;
-    let project_info = open_project(&daemon, &root).await;
-    let project_id = project_info["project_id"].as_str().unwrap();
-    assert_project_worker_ready(&daemon, project_id).await;
-    let api = format!("/p/{project_id}/v1");
+    let (daemon, _provider, mut rx, api) = start_fixture(&dirs, &root).await;
     let chat = post_json(&daemon, &format!("{api}/chats"), json!({
         "client_request_id":"owned-portable-activation", "title":"Owned portable skills",
         "seed":{"model":"localstub/fixture", "code_mode_enabled":false, "auto_compact_enabled":false}

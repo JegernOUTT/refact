@@ -28,9 +28,14 @@ pub(crate) struct SessionCache {
     next_invocation: Option<ActiveSkill>,
     save_review: Option<(Uuid, Uuid, Instant, skill_review::StagedInstall)>,
     candidates: std::collections::VecDeque<(Instant, PathBuf, String, SourceRequest)>,
+    workspace_search_nonce: std::sync::OnceLock<Uuid>,
 }
 
 impl SessionCache {
+    pub(crate) fn workspace_search_nonce(&self) -> Uuid {
+        *self.workspace_search_nonce.get_or_init(Uuid::new_v4)
+    }
+
     pub(crate) fn remember_candidate(&mut self, project: &Path, id: &str, request: &SourceRequest) {
         self.candidates
             .retain(|(at, _, key, _)| at.elapsed() < REVIEW_LIFETIME && key != id);
@@ -64,6 +69,7 @@ impl SessionCache {
         self.save_review = None;
         self.active.clear();
         self.candidates.clear();
+        self.workspace_search_nonce.take();
     }
 }
 

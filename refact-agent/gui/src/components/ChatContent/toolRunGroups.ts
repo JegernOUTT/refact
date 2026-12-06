@@ -762,8 +762,10 @@ function isWorkCard(item: DisplayItem): boolean {
     case "context_files":
     case "diff_group":
     case "summarization":
-    case "skill_activated":
       return true;
+    case "skill_activated":
+      // A user-issued slash activation is a receipt, not background work.
+      return item.origin !== "slash";
     default:
       return false;
   }

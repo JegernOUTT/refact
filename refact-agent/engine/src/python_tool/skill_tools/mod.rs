@@ -5,6 +5,7 @@ mod error;
 mod grants;
 mod inventory;
 mod runner;
+mod workspace_search;
 #[cfg(all(test, unix))]
 mod tests;
 
