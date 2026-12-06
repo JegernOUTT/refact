@@ -33,7 +33,7 @@ async function main() {
       const asset = new URL(response.url());
       const prefix = "/dist/chat/";
       if (asset.origin !== target.origin || !asset.pathname.startsWith(prefix) ||
-          !/\.(?:m?js|css)$/.test(asset.pathname)) return;
+          !/\.(?:[cm]?js|css)$/.test(asset.pathname)) return;
       const relative = decodeURIComponent(asset.pathname.slice(prefix.length));
       checks.push((async () => {
         try {
@@ -51,7 +51,7 @@ async function main() {
       throw new Error("Project navigation failed or did not strip authentication query");
     }
     const loaded = await Promise.all(checks);
-    if (!loaded.some((entry) => /\.m?js$/.test(entry.path)) || loaded.some((entry) => !entry.matched)) {
+    if (!loaded.some((entry) => /\.[cm]?js$/.test(entry.path)) || loaded.some((entry) => !entry.matched)) {
       throw new Error("Browser-loaded bootstrap JS/CSS missing or different from the candidate manifest");
     }
     fs.writeFileSync(path.join(runDir, "evidence", "assets.json"), JSON.stringify(loaded, null, 2) + "\n", { mode: 0o600 });
