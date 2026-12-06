@@ -2688,11 +2688,45 @@ impl ChatSession {
         } else {
             None
         };
+        // A restored pin may need its runtime binding rebuilt. That is not a new
+        // activation for the transcript if the durable pin is unchanged.
+        let already_pinned = self.thread.active_skills.as_ref()
+            .is_some_and(|pins| pins.contains(&activation.pin));
         let changed = self.apply_skill_activation(activation.clone())?;
         if let Some(user_id) = user_id {
             self.pending_skill_invocation = Some((activation, user_id));
+        } else if changed
+            && !already_pinned
+            && activation.companion_dir.is_some()
+            && activation.temporary_snapshot.is_none()
+            && activation.remote.is_none()
+        {
+            // Embedded capabilities have no on-disk companion directory and are
+            // outside this local inline transcript receipt contract.
+            self.record_inline_skill_activation(&activation.pin);
         }
         Ok(changed)
+    }
+
+    fn record_inline_skill_activation(&mut self, pin: &refact_chat_api::ActiveSkill) {
+        use refact_chat_api::{internal_roles, SkillActivationOrigin};
+        if !matches!(pin.origin, SkillActivationOrigin::Slash | SkillActivationOrigin::Model) {
+            return;
+        }
+        // This is a transcript receipt, not a prompt snapshot or a grant. Never copy
+        // rendered instructions, arguments, paths, or tool policy to this event.
+        let mut receipt = internal_roles::event(
+            internal_roles::EventSubkind::SystemNotice,
+            "skill.activation",
+            serde_json::json!({ "id": pin.id, "origin": pin.origin }),
+            "",
+        );
+        receipt.extra.insert("_ui_only".into(), true.into());
+        if pin.origin == SkillActivationOrigin::Model {
+            self.queue_post_tool_side_effect(receipt);
+        } else {
+            self.add_message(receipt);
+        }
     }
 
     pub(crate) fn install_skill_pins(&mut self, pins: Vec<refact_chat_api::ActiveSkill>) {

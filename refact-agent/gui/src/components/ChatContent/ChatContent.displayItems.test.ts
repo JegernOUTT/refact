@@ -1144,6 +1144,47 @@ describe("ChatContent display items", () => {
     expect(matchingErrors).toHaveLength(1);
   });
 
+  it.each(["slash", "model"])(
+    "renders a metadata-only %s skill receipt",
+    (origin) => {
+      const receipt = eventMessage({
+        source: "skill.activation",
+        content: "private instructions must not be displayed",
+        extra: {
+          event: {
+            source: "skill.activation",
+            subkind: "system_notice",
+            payload: {
+              id: "pebble-notes",
+              origin,
+              arguments: "private argument",
+            },
+          },
+        },
+      });
+      const before: ChatMessages = [assistantMessage()];
+      const messages = [...before, receipt];
+      const items = buildDisplayItems(messages, false);
+      const incremental = tryIncrementalDisplayItemsUpdate(
+        before,
+        messages,
+        buildDisplayItems(before, false),
+        false,
+      );
+      expect(incremental).toEqual(items);
+      expect(items.filter((item) => item.type === "skill_activated")).toEqual([
+        expect.objectContaining({
+          name: "pebble-notes",
+          origin,
+          body: "",
+          allowedTools: [],
+          modelOverride: null,
+        }),
+      ]);
+      expect(JSON.stringify(items)).not.toContain("private");
+    },
+  );
+
   it("still renders skill activation cd_instruction messages", () => {
     const header = JSON.stringify({
       name: "frog-skill",

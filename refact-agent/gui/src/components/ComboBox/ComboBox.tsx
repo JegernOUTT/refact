@@ -215,7 +215,16 @@ export const ComboBox: React.FC<ComboBoxProps> = ({
       const hint =
         commands.completion_details?.[command]?.argument_hint?.trim();
 
-      if (hint) {
+      const completed = replaceRange(
+        ref.current.value,
+        commands.replace,
+        command,
+      );
+      const commandEnd = replaceStart + command.length;
+      const separator = completed.charAt(commandEnd);
+      const hasSeparator = /\s/.test(separator);
+
+      if (hint && !hasSeparator) {
         const inserted = `${command} ${hint}`;
         const nextValue = replaceWith(inserted);
         if (nextValue === null) return;
@@ -230,13 +239,13 @@ export const ComboBox: React.FC<ComboBoxProps> = ({
         return;
       }
 
-      const inserted = `${command} `;
-      const nextValue = replaceWith(inserted);
+      // Don't insert another separator (or a hint) ahead of an existing draft tail.
+      const nextValue = replaceWith(hasSeparator ? command : `${command} `);
       if (nextValue === null) return;
       insertedPlaceholdersRef.current = [];
       argModeActiveRef.current = false;
       suppressOpenValueRef.current = nextValue;
-      const caret = replaceStart + inserted.length;
+      const caret = commandEnd + (separator === "\n" ? 0 : 1);
       setPendingSelection({ start: caret, end: caret });
       reportPlaceholders(nextValue);
     },
