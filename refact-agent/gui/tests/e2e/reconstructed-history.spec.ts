@@ -55,12 +55,11 @@ test("rebuilt disclosures, archive, legacy gate, cap reset and navigation", asyn
   await legacyGate
     .getByRole("button", { name: "Rebuild context", exact: true })
     .click();
-  await expect(page.getByRole("tab", { name: "LLM summary" })).toHaveAttribute(
-    "aria-selected",
-    "true",
-  );
-  await expect(page.getByRole("tab", { name: "Handoff" })).toHaveCount(0);
-  await page.getByRole("tab", { name: "In place" }).click();
+  const compression = page.getByRole("combobox", {
+    name: "Compression action",
+  });
+  await expect(compression).toHaveValue("llm-compress");
+  await compression.selectOption({ label: "Trim context" });
   await expect(
     page.getByText("Drop all context files", { exact: true }),
   ).toBeVisible();

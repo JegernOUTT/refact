@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from "react";
 import { LoaderCircle } from "lucide-react";
-import { useChatContinuation, TRANSITION_PHASES } from "../../hooks/useChatContinuation";
+import {
+  useChatContinuation,
+  TRANSITION_PHASES,
+} from "../../hooks/useChatContinuation";
 import { useContinueChatMutation } from "../../services/refact/trajectory";
 import { Popover } from "../LongTailPrimitives";
 import {
@@ -14,7 +17,6 @@ import {
   KitPanel,
   KitSection,
   KitStaticRow,
-  KitTabs,
   kit,
 } from "../ComposerKit";
 import {
@@ -23,6 +25,7 @@ import {
 } from "../../hooks/useTrajectoryOps";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { selectThreadById } from "../../features/Chat/Thread/selectors";
+import { isInternalTraceChatLike } from "../../features/History/historySlice";
 import { useCapsForToolUse } from "../../hooks/useCapsForToolUse";
 import { ModelSelector } from "../Chat/ModelSelector";
 import { formatContextWindow } from "../../features/Providers/ProviderForm/ProviderModelsList/utils/groupModelsWithPricing";
@@ -42,8 +45,6 @@ export const TrajectoryPopoverContent: React.FC<
   const {
     chatId: sourceChatId,
     isStreaming,
-    activeTab,
-    setActiveTab,
     transformOptions,
     llmCompressOptions,
     transformPreview,
@@ -60,9 +61,13 @@ export const TrajectoryPopoverContent: React.FC<
     clearPreviews,
     updateTransformOption,
     updateLlmCompressModel,
-  } = useTrajectoryOps(initialTab, chatId);
+  } = useTrajectoryOps(chatId);
   const caps = useCapsForToolUse();
-  const [choice, setChoice] = useState("in-place");
+  // A detour to continuation should keep the last in-place preview intact.
+  const [inPlaceAction, setInPlaceAction] = useState<TrajectoryTab>(
+    initialTab ?? "compress",
+  );
+  const [wantsContinuation, setWantsContinuation] = useState(false);
   const [continueChat] = useContinueChatMutation();
   const continuation = useChatContinuation(
     sourceChatId,
@@ -74,20 +79,41 @@ export const TrajectoryPopoverContent: React.FC<
     isPreviewingLlmCompress ||
     isApplyingLlmCompress;
   const continuing = continuation.phase !== null;
-  const inPlaceOnly = useAppSelector((state) => {
+  const busy = continuing || compressing;
+  const canContinue = useAppSelector((state) => {
     const thread = selectThreadById(state, sourceChatId);
-    return thread?.mode === "task_planner" || thread?.mode === "task_agent" ||
-      ["planner", "agent", "agents", "subchats"].includes(thread?.task_meta?.role ?? "") ||
-      ["subagent", "delegate"].includes(thread?.link_type ?? "");
+    if (!thread) return false;
+    const mode = thread.mode?.trim().toLowerCase();
+    // Match the managed-chat exclusions for linked continuation in the engine.
+    return (
+      mode !== "task_planner" &&
+      mode !== "task_agent" &&
+      !["planner", "agent", "agents", "subchats"].includes(
+        thread.task_meta?.role ?? "",
+      ) &&
+      !thread.buddy_meta &&
+      !["subagent", "delegate"].includes(thread.link_type ?? "") &&
+      !isInternalTraceChatLike(thread)
+    );
   });
+  const action = canContinue && wantsContinuation ? "new-chat" : inPlaceAction;
   useEffect(() => {
     onContinuationBusyChange(continuing);
     return () => onContinuationBusyChange(false);
   }, [continuing, onContinuationBusyChange]);
 
-  const handleTabChange = (value: string) => {
-    setActiveTab(value as "compress" | "llm-compress");
-    clearPreviews();
+  const handleActionChange = (value: string) => {
+    if (busy || value === action) return;
+    if (value === "new-chat" && canContinue) {
+      setWantsContinuation(true);
+    } else if (value === "compress" || value === "llm-compress") {
+      setWantsContinuation(false);
+      if (value !== inPlaceAction) {
+        setInPlaceAction(value);
+        clearPreviews();
+      }
+    }
+    continuation.setError(null);
   };
 
   const handleApplyTransformClick = async () => {
@@ -114,8 +140,11 @@ export const TrajectoryPopoverContent: React.FC<
         )
       : 0;
 
-  const inPlace = (
+  const trimContext = (
     <>
+      <KitNote>
+        Trims the context in this chat without creating a new chat.
+      </KitNote>
       <KitCheckRow
         label="Drop all context files"
         checked={transformOptions.drop_all_context === true}
@@ -198,7 +227,7 @@ export const TrajectoryPopoverContent: React.FC<
   const llmSummary = (
     <>
       <KitNote>
-        Rebuilds the active conversation context with an LLM. Original chat
+        Rebuilds this chat’s active context in place with an LLM. Original chat
         messages remain visible in the transcript. The selected provider
         receives only content allowed by your privacy policy.
       </KitNote>
@@ -292,18 +321,6 @@ export const TrajectoryPopoverContent: React.FC<
     </>
   );
 
-  const inPlaceMethods = (
-    <KitTabs
-      value={activeTab}
-      onValueChange={handleTabChange}
-      label="In-place compression method"
-      tabs={[
-        { value: "compress", label: "Trim context", content: inPlace },
-        { value: "llm-compress", label: "LLM summary", content: llmSummary },
-      ]}
-    />
-  );
-
   const continueInNewChat = (
     <>
       <KitNote>
@@ -329,10 +346,11 @@ export const TrajectoryPopoverContent: React.FC<
       <KitFooter>
         <KitButton
           variant="primary"
-          disabled={!sourceChatId || isStreaming || continuing || compressing}
+          disabled={!sourceChatId || isStreaming || busy}
           onClick={() =>
             void continuation.run(
-              (operationId) => continueChat({ chatId: sourceChatId, operationId }).unwrap(),
+              (operationId) =>
+                continueChat({ chatId: sourceChatId, operationId }).unwrap(),
               onClose,
             )
           }
@@ -360,32 +378,26 @@ export const TrajectoryPopoverContent: React.FC<
     >
       <KitPanel>
         <KitHeader title="Compression" />
-        <KitTabs
-          value={inPlaceOnly ? "in-place" : choice}
-          onValueChange={(value) => {
-            if (continuing || compressing) return;
-            setChoice(value);
-            continuation.setError(null);
-          }}
-          label="Compression action"
-          tabs={[
-            {
-              value: "in-place",
-              label: "Compress in place",
-              content: inPlaceMethods,
-            },
-            ...(inPlaceOnly ? [] : [{
-              value: "new-chat",
-              label: "Continue in a new chat",
-              content: continueInNewChat,
-            }]),
-          ]}
-        />
+        <select
+          aria-label="Compression action"
+          className={styles.actionSelector}
+          value={action}
+          disabled={busy}
+          onChange={(event) => handleActionChange(event.target.value)}
+        >
+          <option value="compress">Trim context</option>
+          <option value="llm-compress">LLM summary</option>
+          {canContinue && (
+            <option value="new-chat">Continue in a new chat</option>
+          )}
+        </select>
+        {action === "compress"
+          ? trimContext
+          : action === "llm-compress"
+            ? llmSummary
+            : continueInNewChat}
         <KitDivider />
-        <RefreshTools
-          chatId={chatId}
-          busy={isStreaming || continuing || compressing}
-        />
+        <RefreshTools chatId={chatId} busy={isStreaming || busy} />
       </KitPanel>
     </Popover.Content>
   );
