@@ -72,10 +72,15 @@ async fn provider(
     }
 }
 
-async fn next(rx: &mut mpsc::UnboundedReceiver<Wire>, prompt: &str, user: &str) -> Wire {
+async fn next(
+    rx: &mut mpsc::UnboundedReceiver<Wire>,
+    phase: &str,
+    prompt: &str,
+    user: &str,
+) -> Wire {
     let wire = tokio::time::timeout(LIMIT, rx.recv())
         .await
-        .unwrap_or_else(|_| panic!("no provider request for {user}"))
+        .unwrap_or_else(|_| panic!("no provider request for {phase}: {user}"))
         .unwrap();
     let messages = wire.request["messages"].as_array().unwrap();
     let content = |m: &Value| m["content"].to_string();
@@ -354,7 +359,7 @@ async fn daemon_skill_typed_workflows() {
     *observed_path.lock().unwrap() = review_path.clone();
     let review_first = "Inspect the owned README comparison.";
     send(&daemon, &review_commands, review_first).await;
-    let first = next(&mut rx, REVIEW, review_first).await;
+    let first = next(&mut rx, "Review first send", REVIEW, review_first).await;
     let review_pin = startup_pin(
         first
             .at_arrival
@@ -362,30 +367,23 @@ async fn daemon_skill_typed_workflows() {
             .expect("Review pin at first dispatch"),
         "review",
     );
-    first.reply.send(None).unwrap();
-    let retry = next(&mut rx, REVIEW, review_first).await;
-    assert_eq!(
-        startup_pin(retry.at_arrival.as_ref().unwrap(), "review"),
-        review_pin
-    );
-    // review_open is the ordinary workflow operation, not a pre-bound test session.
+    // Bind through the normal Review tool on the first request. Exercise the 503
+    // on a separate, already-bound turn: the recovery budget counts actual sends,
+    // including a post-tool request, not just HTTP reattempts.
     let args = json!({"base":base.to_string(), "head":head.to_string(), "title":"Owned README comparison"});
-    assert!(
-        retry.request["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["function"]["name"] == "review_open"),
-        "Review did not expose review_open on the retry"
-    );
-    retry
+    assert!(first.request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["function"]["name"] == "review_open"));
+    first
         .reply
         .send(Some(json!({"choices":[{"index":0,"delta":{"tool_calls":[{
         "index":0,"id":"owned-review-open","type":"function",
         "function":{"name":"review_open","arguments":args.to_string()}
     }]},"finish_reason":"tool_calls"}]})))
         .unwrap();
-    let bound_request = next(&mut rx, REVIEW, review_first).await;
+    let bound_request = next(&mut rx, "Review post-tool", REVIEW, review_first).await;
     assert!(
         bound_request.request["messages"]
             .as_array()
@@ -401,15 +399,36 @@ async fn daemon_skill_typed_workflows() {
     );
     let binding = review_binding(&root, review_id);
     done(bound_request, "Owned Review first reply.");
-    let review_saved = saved(&review_path, "Owned Review first reply.", true).await;
-    assert_eq!(review_saved["recovery"]["retries_used"], 1);
-    let context = event(&review_saved, "review.context");
+    let review_opened = saved(&review_path, "Owned Review first reply.", false).await;
+    let context = event(&review_opened, "review.context");
     assert_eq!(context["event"]["payload"]["id"], binding.0);
     assert_eq!(
         context["event"]["payload"]["current_candidate_id"],
         binding.2
     );
-    assert!(review_saved["worktree"].is_object());
+    assert!(review_opened["worktree"].is_object());
+    let review_repeat = "Continue the already-bound Review before restart.";
+    send(&daemon, &review_commands, review_repeat).await;
+    let first = next(&mut rx, "Review already-bound send", REVIEW, review_repeat).await;
+    assert_eq!(
+        startup_pin(first.at_arrival.as_ref().unwrap(), "review"),
+        review_pin
+    );
+    first.reply.send(None).unwrap();
+    let retry = next(&mut rx, "Review retry", REVIEW, review_repeat).await;
+    assert_eq!(
+        startup_pin(retry.at_arrival.as_ref().unwrap(), "review"),
+        review_pin
+    );
+    done(retry, "Owned Review recovered reply.");
+    let review_saved = saved(&review_path, "Owned Review recovered reply.", true).await;
+    assert_eq!(review_saved["recovery"]["retries_used"], 1);
+    assert_eq!(
+        event(&review_saved, "review.context")["message_id"],
+        context["message_id"]
+    );
+    assert_eq!(review_saved["worktree"], review_opened["worktree"]);
+    assert_eq!(review_binding(&root, review_id), binding);
 
     let task = http(
         daemon
@@ -448,7 +467,7 @@ async fn daemon_skill_typed_workflows() {
     *observed_path.lock().unwrap() = planner_path.clone();
     let planner_first = "Plan the owned README change.";
     send(&daemon, &planner_commands, planner_first).await;
-    let first = next(&mut rx, PLANNER, planner_first).await;
+    let first = next(&mut rx, "Planner first send", PLANNER, planner_first).await;
     assert_eq!(
         startup_pin(
             first
@@ -461,7 +480,7 @@ async fn daemon_skill_typed_workflows() {
     );
     assert_eq!(board(&board_path), initial_board);
     first.reply.send(None).unwrap();
-    let retry = next(&mut rx, PLANNER, planner_first).await;
+    let retry = next(&mut rx, "Planner retry", PLANNER, planner_first).await;
     assert_eq!(
         startup_pin(retry.at_arrival.as_ref().unwrap(), "task-planner"),
         planner_pin
@@ -498,7 +517,7 @@ async fn daemon_skill_typed_workflows() {
     *observed_path.lock().unwrap() = review_path.clone();
     let user = "Continue the same owned Review.";
     send(&daemon, &review_commands, user).await;
-    let followup = next(&mut rx, REVIEW, user).await;
+    let followup = next(&mut rx, "Review reopened send", REVIEW, user).await;
     assert_eq!(
         startup_pin(followup.at_arrival.as_ref().unwrap(), "review"),
         review_pin
@@ -518,7 +537,7 @@ async fn daemon_skill_typed_workflows() {
     *observed_path.lock().unwrap() = planner_path.clone();
     let user = "Continue the same owned Planner.";
     send(&daemon, &planner_commands, user).await;
-    let followup = next(&mut rx, PLANNER, user).await;
+    let followup = next(&mut rx, "Planner reopened send", PLANNER, user).await;
     assert_eq!(
         startup_pin(followup.at_arrival.as_ref().unwrap(), "task-planner"),
         planner_pin
