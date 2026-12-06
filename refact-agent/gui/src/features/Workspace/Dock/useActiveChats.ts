@@ -9,7 +9,7 @@ import type {
 } from "../../../services/refact/trajectories";
 import {
   selectBackendStatus,
-  selectBrowserOnline,
+  selectEngineNetworkAvailable,
 } from "../../Connection/connectionSlice";
 import {
   ACTIVE_CHAT_ATTENTION_MAX_AGE_MS,
@@ -54,7 +54,7 @@ function isActivity(value: unknown): value is ChatActivity {
 }
 
 export function useActiveChats(enabled = true): ActiveChatsState {
-  const browserOnline = useAppSelector(selectBrowserOnline);
+  const engineNetworkAvailable = useAppSelector(selectEngineNetworkAvailable);
   const backendStatus = useAppSelector(selectBackendStatus);
   const endpointAvailable = useAppSelector((state) =>
     hasUsableEngineEndpoint(state.config),
@@ -100,7 +100,7 @@ export function useActiveChats(enabled = true): ActiveChatsState {
       document.removeEventListener("visibilitychange", refresh);
     };
   }, [nextExpiry]);
-  const paused = !browserOnline || backendStatus === "offline";
+  const paused = !engineNetworkAvailable || backendStatus === "offline";
   const hasData = chats !== undefined;
   const isOfflineWithoutData = !hasData && paused;
   const isError =
