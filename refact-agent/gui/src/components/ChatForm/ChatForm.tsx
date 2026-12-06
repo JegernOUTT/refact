@@ -50,7 +50,7 @@ import { ChatPersistenceWarning } from "./ChatPersistenceWarning";
 import { PendingSubmissionList } from "../../features/Chat/PendingSubmission";
 import { useSendProgress } from "./useSendProgress";
 import { useOnPressedEnter } from "../../hooks/useOnPressedEnter";
-import { useIsOnline } from "../../hooks/useIsOnline";
+import { selectEngineNetworkAvailable } from "../../features/Connection";
 import { useConfig } from "../../hooks/useConfig";
 import { useCapsForToolUse } from "../../hooks/useCapsForToolUse";
 import { useAutoFocusOnce } from "../../hooks/useAutoFocusOnce";
@@ -301,7 +301,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     setComposerRoot(node);
   }, []);
   const editorRef = React.useRef<HTMLDivElement>(null);
-  const isOnline = useIsOnline();
+  const isOnline = useAppSelector(selectEngineNetworkAvailable);
   const { isContextFull, isWarning } = useContextPressure();
   const hasMessages = useAppSelector((state) =>
     selectHasMessagesById(state, chatId),
@@ -1003,7 +1003,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       )}
       {!isOnline && (
         <Callout type="info">
-          Oops, seems that connection was lost... Check your internet connection
+          Connection lost. Check your connection to the Refact engine.
         </Callout>
       )}
       {composerPaused && (

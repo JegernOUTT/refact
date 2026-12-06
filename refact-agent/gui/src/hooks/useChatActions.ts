@@ -29,7 +29,7 @@ import {
 } from "../features/Chat/Thread/selectors";
 import {
   selectBackendStatus,
-  selectBrowserOnline,
+  selectEngineNetworkAvailable,
 } from "../features/Connection/connectionSlice";
 import { useThreadId } from "../features/Chat/Thread";
 import {
@@ -105,7 +105,10 @@ function convertUserMessageContent(
 const useAppStore = useStore.withTypes<AppStore>();
 
 export function selectHistoryEditBlockReason(state: RootState, chatId: string) {
-  if (!selectBrowserOnline(state) || selectBackendStatus(state) === "offline")
+  if (
+    !selectEngineNetworkAvailable(state) ||
+    selectBackendStatus(state) === "offline"
+  )
     return "Reconnect before submitting the edit.";
   if (selectContextRebuildRequiredById(state, chatId))
     return "Rebuild context before retrying.";

@@ -166,12 +166,15 @@ export class EventBusClient {
 
   private isOffline() {
     return (
-      typeof navigator !== "undefined" && Object.is(navigator.onLine, false)
+      !this.transport.connectWhileBrowserOffline &&
+      typeof navigator !== "undefined" &&
+      Object.is(navigator.onLine, false)
     );
   }
 
   private readonly onOnline = () => {
     if (
+      this.transport.connectWhileBrowserOffline === true ||
       this.onlineRetryUsed ||
       !this.running ||
       this.attempt !== undefined ||

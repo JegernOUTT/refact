@@ -1,6 +1,7 @@
 import { createAction } from "@reduxjs/toolkit";
 import type { AppDispatch, RootState } from "../../../app/store";
 import { hasUsableEngineEndpoint } from "../../../services/refact/apiUrl";
+import { selectEngineNetworkAvailable } from "../../Connection/connectionSlice";
 import {
   ChatCommandHttpError,
   type OrdinarySettingsPatch,
@@ -72,7 +73,7 @@ export function draftSettingsError(error: unknown) {
 export function draftConnectionUsable(state: RootState) {
   return (
     hasUsableEngineEndpoint(state.config) &&
-    state.connection.browserOnline &&
+    selectEngineNetworkAvailable(state) &&
     state.connection.backendStatus !== "offline" &&
     state.eventBus.status !== "reconnecting" &&
     state.eventBus.status !== "failed"

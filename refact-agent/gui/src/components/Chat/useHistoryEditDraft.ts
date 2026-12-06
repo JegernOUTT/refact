@@ -10,7 +10,7 @@ import {
   useHistoryEdit,
 } from "../../hooks/useChatActions";
 import { useCapsForToolUse } from "../../hooks/useCapsForToolUse";
-import { useIsOnline } from "../../hooks/useIsOnline";
+import { selectEngineNetworkAvailable } from "../../features/Connection";
 import type { UserMessage } from "../../services/refact";
 import { buildImageDataUrl } from "../../utils/imageDataUrl";
 import type { ComposerHistoryEdit } from "../ChatForm/ChatForm";
@@ -85,7 +85,7 @@ export function useHistoryEditDraft(chatId: string) {
   const { retryFromIndex, pending, uncertain, error, phase, checkStatus } =
     useHistoryEdit(chatId);
   const { isMultimodalitySupportedForCurrentModel } = useCapsForToolUse();
-  const online = useIsOnline();
+  const online = useAppSelector(selectEngineNetworkAvailable);
   const companion = useAppSelector((state) =>
     selectIsCompanionChat(state, chatId),
   );

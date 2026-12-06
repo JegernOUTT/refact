@@ -11,6 +11,7 @@ export {
   unregisterVisibleChatMount,
   setConnectionSuspended,
   selectBrowserOnline,
+  selectEngineNetworkAvailable,
   selectBackendStatus,
   selectBackendLastOkAt,
   selectSseConnections,

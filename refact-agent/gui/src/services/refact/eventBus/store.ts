@@ -54,6 +54,7 @@ type Projection = {
 };
 type BusState = {
   status: BusStatus;
+  localDaemon?: boolean;
   identity?: Identity;
   error?: BusError;
   byKey: Record<string, Projection | undefined>;
@@ -74,9 +75,15 @@ export const eventBusSlice = createSlice({
   reducers: {
     statusChanged(
       state,
-      action: PayloadAction<{ status: BusStatus; error?: BusError }>,
+      action: PayloadAction<{
+        status: BusStatus;
+        error?: BusError;
+        localDaemon?: boolean;
+      }>,
     ) {
       state.status = action.payload.status;
+      if (action.payload.localDaemon) state.localDaemon = true;
+      else delete state.localDaemon;
       if (action.payload.status !== "reconnecting" || action.payload.error) {
         state.error = action.payload.error;
       }
@@ -102,6 +109,7 @@ export const eventBusSlice = createSlice({
       state.identity = undefined;
       state.error = undefined;
       state.status = "idle";
+      delete state.localDaemon;
     },
   },
 });
@@ -194,11 +202,58 @@ function readWorkspaceRoots(payload: unknown) {
   };
 }
 
+function isLoopbackDaemonRoute(config: RootState["config"], endpoint?: string) {
+  if (
+    config.engineServed !== true ||
+    config.dev === true ||
+    typeof window === "undefined"
+  )
+    return false;
+  const { protocol, hostname, origin, pathname, search } = window.location;
+  if (
+    (protocol !== "http:" && protocol !== "https:") ||
+    (hostname !== "localhost" &&
+      hostname !== "[::1]" &&
+      !/^127(?:\.\d{1,3}){3}$/.test(hostname)) ||
+    new URL(document.baseURI).origin !== origin ||
+    window.top !== window ||
+    typeof window.acquireVsCodeApi === "function" ||
+    typeof window.postIntellijMessage === "function" ||
+    typeof window.refactIntellijBusBootstrapV1 === "function" ||
+    new URLSearchParams(search).get("refact_ide_bus") === "1"
+  )
+    return false;
+
+  if (config.surface === "dashboard") {
+    const bootstrap: unknown = Reflect.get(
+      window,
+      "__REFACT_BOOTSTRAP_CONFIG__",
+    );
+    return (
+      pathname === "/" &&
+      endpoint === "/daemon/v1/event-bus" &&
+      isRecord(bootstrap) &&
+      bootstrap.surface === "dashboard"
+    );
+  }
+
+  // This exact relative endpoint is scoped by the daemon's injected fetch shim.
+  const projectId = /^\/p\/([A-Za-z0-9_-]+)\/$/.exec(pathname)?.[1];
+  return (
+    config.surface === "workspace" &&
+    endpoint === "/v1/event-bus" &&
+    projectId !== undefined &&
+    `/p/${projectId}` ===
+      Reflect.get(window, "__REFACT_DAEMON_PROJECT_API_PREFIX__")
+  );
+}
+
 class BusCoordinator {
   private client?: EventBusClient;
   private endpoint?: string;
   private configuredKey?: string | null;
   private configuredMode?: "web" | "ide";
+  private localDaemon = false;
   private rootSource?: { identity: Identity; root: string; epoch?: number };
   private directWorkspace = false;
   private ownsRosterRoots = false;
@@ -272,21 +327,24 @@ class BusCoordinator {
           : hasUsableEngineEndpoint(config)
             ? buildApiUrl(config, "/v1/event-bus")
             : undefined;
-    return { mode, apiKey, endpoint };
+    const localDaemon =
+      mode === "web" && isLoopbackDaemonRoute(config, endpoint);
+    return { mode, apiKey, endpoint, localDaemon };
   }
   rebinds(config: RootState["config"]) {
     if (!this.enabled) return false;
-    const { mode, apiKey, endpoint } = this.binding(config);
+    const { mode, apiKey, endpoint, localDaemon } = this.binding(config);
     return (
       mode !== this.configuredMode ||
       endpoint !== this.endpoint ||
-      apiKey !== this.configuredKey
+      apiKey !== this.configuredKey ||
+      localDaemon !== this.localDaemon
     );
   }
   configure(change?: { root: string; from: "redux" | "snapshot" }) {
     if (!this.enabled) return;
     const { config } = this.getState();
-    const { mode, apiKey, endpoint } = this.binding(config);
+    const { mode, apiKey, endpoint, localDaemon } = this.binding(config);
     const hostBackendReady = mode === "ide" && hostReportsBackendReady(config);
     const hostBecameReady = hostBackendReady && !this.hostBackendReady;
     this.hostBackendReady = hostBackendReady;
@@ -307,7 +365,8 @@ class BusCoordinator {
     if (
       mode === this.configuredMode &&
       endpoint === this.endpoint &&
-      apiKey === this.configuredKey
+      apiKey === this.configuredKey &&
+      localDaemon === this.localDaemon
     ) {
       if (!directWorkspace || !this.rootSource || !change) {
         if (hostBecameReady) this.client?.notifyReady();
@@ -329,12 +388,13 @@ class BusCoordinator {
     this.configuredMode = mode;
     this.endpoint = endpoint;
     this.configuredKey = apiKey;
+    this.localDaemon = localDaemon;
     const epoch = this.disconnect();
     if (epoch !== this.epoch) return;
     const transport =
       mode === "ide"
         ? ideBusTransport()
-        : endpoint && fetchBusTransport(endpoint, apiKey);
+        : endpoint && fetchBusTransport(endpoint, apiKey, localDaemon);
     if (!transport) {
       this.dispatch(statusChanged({ status: "idle" }));
       return;
@@ -349,7 +409,7 @@ class BusCoordinator {
         )
           this.dispatch(agentRosterAuthorityLost("reconnect"));
         if (epoch === this.epoch)
-          this.dispatch(statusChanged({ status, error }));
+          this.dispatch(statusChanged({ status, error, localDaemon }));
       },
       hello: (identity) => {
         if (epoch !== this.epoch) return;
