@@ -44,12 +44,20 @@ import {
   formatTokenCount,
 } from "../../StatsDashboard/utils/formatters";
 import { isReadyWorker } from "../Projects/projectRagStatus";
+import { useQuotaExpiryClock } from "../../../services/refact/providerUsage";
 import {
   formatLimitWindowSeconds,
   formatQuotaMeta,
   formatResetAfterSeconds,
   formatResetAt,
   formatUsagePercent,
+  formatQuotaWindowValue,
+  reportedQuotaFacts,
+  reportedQuotaWindows,
+  quotaObservedIsStale,
+  quotaUnavailableText,
+  quotaWindowBlocked,
+  quotaWindowInactive,
 } from "../../../utils/providerQuota";
 import {
   aggregateUsage,
@@ -191,8 +199,9 @@ function quotaWarning(
   quota: ProviderQuotaSnapshot,
   window: ProviderQuotaWindow,
 ): TokenPlanWarning | null {
+  if (quotaWindowInactive(window)) return null;
   const identity = `${quota.provider_name} on ${project.slug}`;
-  const status = window.status?.toLocaleLowerCase() ?? "";
+  const blocked = quotaWindowBlocked(window);
   const exhausted =
     window.remaining !== undefined &&
     window.remaining !== null &&
@@ -200,12 +209,13 @@ function quotaWarning(
   if (
     exhausted ||
     (window.used_percent !== null && window.used_percent >= 100) ||
-    status.includes("limit") ||
-    status.includes("exhaust")
+    blocked
   ) {
     return {
       key: `${project.projectId}:${quota.provider_name}:${window.id}`,
-      message: `${identity}: ${window.label} quota exhausted`,
+      message: `${identity}: ${window.label} — ${
+        blocked ? window.status : "quota exhausted"
+      }`,
     };
   }
   const lowByPercent =
@@ -220,7 +230,9 @@ function quotaWarning(
   if (lowByPercent || lowByRemaining) {
     const remaining =
       window.remaining !== undefined && window.remaining !== null
-        ? ` (${formatNumber(window.remaining)} remaining)`
+        ? ` (${formatNumber(window.remaining)}${
+            window.unit ? ` ${window.unit}` : ""
+          } remaining)`
         : "";
     return {
       key: `${project.projectId}:${quota.provider_name}:${window.id}`,
@@ -230,9 +242,13 @@ function quotaWarning(
   return null;
 }
 
-function quotaWarnings(projects: ProjectQuotaResult[]): TokenPlanWarning[] {
+function quotaWarnings(
+  projects: ProjectQuotaResult[],
+  now: number,
+): TokenPlanWarning[] {
   return projects.flatMap((project) =>
     project.quotas.flatMap((quota) => {
+      if (!quota.available || quotaObservedIsStale(quota, now)) return [];
       const windowWarnings = quota.windows
         .map((window) => quotaWarning(project, quota, window))
         .filter((warning): warning is TokenPlanWarning => warning !== null);
@@ -244,12 +260,8 @@ function quotaWarnings(projects: ProjectQuotaResult[]): TokenPlanWarning[] {
           )
           .map((fact) => [fact.id.toLocaleLowerCase(), fact.value]),
       );
-      const remaining = [...numericFacts].find(([id]) =>
-        id.includes("remaining"),
-      )?.[1];
-      const limit = [...numericFacts].find(
-        ([id]) => id.includes("limit") || id.includes("max_budget"),
-      )?.[1];
+      const remaining = numericFacts.get("remaining");
+      const limit = numericFacts.get("max_budget");
       const exhaustedFact = quota.facts.some((fact) => {
         const id = fact.id.toLocaleLowerCase();
         return (
@@ -285,22 +297,6 @@ function quotaWarnings(projects: ProjectQuotaResult[]): TokenPlanWarning[] {
 
 function quotaNumber(value: number): string {
   return value.toLocaleString(undefined, { maximumFractionDigits: 2 });
-}
-
-function windowValue(window: ProviderQuotaWindow): string {
-  if (window.remaining != null && window.limit != null) {
-    return `${quotaNumber(window.remaining)} / ${quotaNumber(
-      window.limit,
-    )} remaining`;
-  }
-  if (window.used != null && window.limit != null) {
-    return `${quotaNumber(window.used)} / ${quotaNumber(window.limit)}`;
-  }
-  if (window.used_percent != null)
-    return formatUsagePercent(window.used_percent);
-  if (window.remaining != null)
-    return `${quotaNumber(window.remaining)} remaining`;
-  return "Usage reported";
 }
 
 function factValue(fact: ProviderQuotaFact): string {
@@ -378,28 +374,27 @@ function QuotaSection({ quotaState }: { quotaState: QuotaFetchState }) {
             }
             return project.quotas.flatMap((quota) => {
               const identity = `${project.slug} · ${quota.provider_name}`;
-              const badge = quota.stale
+              const windows = reportedQuotaWindows(quota.windows);
+              const facts = reportedQuotaFacts(quota.facts);
+              const badge = quotaObservedIsStale(quota)
                 ? "Stale"
                 : quota.available
                   ? `${quota.base_provider} · Available`
                   : "Unavailable";
-              if (
-                !quota.available ||
-                quota.windows.length + quota.facts.length === 0
-              ) {
+              if (!quota.available || windows.length + facts.length === 0) {
                 return [
                   <ProviderQuota
                     badge={badge}
                     key={`${project.projectId}:${quota.provider_name}`}
                     label={identity}
-                    meta={quota.error ?? "Quota information is unavailable"}
+                    meta={quota.error ?? quotaUnavailableText(quota)}
                     tone={quotaTone(quota)}
                     value={quota.error ? "Error" : "Unavailable"}
                   />,
                 ];
               }
               return [
-                ...quota.windows.map((window) => (
+                ...windows.map((window) => (
                   <ProviderQuota
                     badge={badge}
                     key={`${project.projectId}:${quota.provider_name}:window:${window.id}`}
@@ -407,10 +402,10 @@ function QuotaSection({ quotaState }: { quotaState: QuotaFetchState }) {
                     meta={quotaMeta(window)}
                     tone={quotaTone(quota, window.used_percent ?? undefined)}
                     usedPercent={window.used_percent ?? undefined}
-                    value={windowValue(window)}
+                    value={formatQuotaWindowValue(window)}
                   />
                 )),
-                ...quota.facts.map((fact) => (
+                ...facts.map((fact) => (
                   <ProviderQuota
                     badge={badge}
                     key={`${project.projectId}:${quota.provider_name}:fact:${fact.id}`}
@@ -684,11 +679,13 @@ export function UsagePage() {
       }),
     };
   }, [quotas, readyWorkers]);
-  const warnings = useMemo(
-    () =>
-      quotaState.state === "ready" ? quotaWarnings(quotaState.projects) : [],
-    [quotaState],
+  const now = useQuotaExpiryClock(
+    quotaState.state === "ready"
+      ? quotaState.projects.flatMap((project) => project.quotas)
+      : [],
   );
+  const warnings =
+    quotaState.state === "ready" ? quotaWarnings(quotaState.projects, now) : [];
 
   const notCountedWorkers = useMemo(() => {
     if (usage.state !== "ready") return [];

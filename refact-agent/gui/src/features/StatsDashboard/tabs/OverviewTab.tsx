@@ -46,6 +46,11 @@ import { dateRangeToApiArgs } from "../utils/dateRange";
 import {
   formatLimitWindowSeconds,
   formatQuotaMeta,
+  formatQuotaWindowValue,
+  reportedQuotaFacts,
+  reportedQuotaWindows,
+  quotaUnavailableText,
+  quotaWindowBlocked,
   formatResetAfterSeconds,
   formatResetAt,
 } from "../../../utils/providerQuota";
@@ -56,36 +61,20 @@ const formatQuotaNumber = (value: number): string =>
   value.toLocaleString(undefined, { maximumFractionDigits: 2 });
 
 const formatFactValue = (fact: ProviderQuotaFact): string => {
+  if (fact.value == null) return "Not reported";
   const value =
-    fact.value == null
-      ? "Not reported"
-      : typeof fact.value === "boolean"
-        ? fact.value
-          ? "Yes"
-          : "No"
-        : typeof fact.value === "number"
-          ? formatQuotaNumber(fact.value)
-          : fact.value;
+    typeof fact.value === "boolean"
+      ? fact.value
+        ? "Yes"
+        : "No"
+      : typeof fact.value === "number"
+        ? formatQuotaNumber(fact.value)
+        : fact.value;
   return fact.unit ? `${value} ${fact.unit}` : value;
 };
 
-const formatWindowValue = (window: ProviderQuotaWindow): string => {
-  if (window.used != null && window.limit != null) {
-    return `${formatQuotaNumber(window.used)} / ${formatQuotaNumber(
-      window.limit,
-    )}`;
-  }
-  if (window.remaining != null) {
-    return `${formatQuotaNumber(window.remaining)} remaining`;
-  }
-  if (window.used_percent != null) {
-    return `${formatQuotaNumber(window.used_percent)}% used`;
-  }
-  return window.status ?? "Not reported";
-};
-
 const windowTone = (window: ProviderQuotaWindow): ProviderQuotaTone => {
-  if (window.status?.toLowerCase().includes("limit")) return "danger";
+  if (quotaWindowBlocked(window)) return "danger";
   if (window.used_percent == null) return "muted";
   if (window.used_percent >= 90) return "danger";
   if (window.used_percent >= 70) return "warning";
@@ -111,15 +100,20 @@ const ProviderQuotaCard: React.FC<{ snapshot: ProviderQuotaSnapshot }> = ({
   snapshot,
 }) => {
   const plan = getPlan(snapshot);
+  const windows = reportedQuotaWindows(snapshot.windows);
+  const facts = reportedQuotaFacts(snapshot.facts);
   const fetchedAt = formatFetchedAt(
     snapshot.observed_at ?? snapshot.fetched_at,
   );
   const stale = useQuotaSnapshotStale(snapshot);
-  const stateTone: ProviderQuotaTone = !snapshot.available
-    ? "danger"
-    : stale
-      ? "warning"
-      : "success";
+  const unsupported = snapshot.reason === "unsupported";
+  const stateTone: ProviderQuotaTone = unsupported
+    ? "muted"
+    : !snapshot.available
+      ? "danger"
+      : stale
+        ? "warning"
+        : "success";
 
   return (
     <Card animated="rise" className={styles.quotaCard}>
@@ -127,7 +121,11 @@ const ProviderQuotaCard: React.FC<{ snapshot: ProviderQuotaSnapshot }> = ({
         <div className={styles.quotaLabel}>
           <span className={styles.quotaName}>{snapshot.provider_name}</span>
           {plan && <Badge tone="accent">{plan}</Badge>}
-          {!snapshot.available && <Badge tone="danger">Unavailable</Badge>}
+          {!snapshot.available && (
+            <Badge tone={unsupported ? "muted" : "danger"}>
+              {unsupported ? "Not tracked" : "Unavailable"}
+            </Badge>
+          )}
           {stale && <Badge tone="warning">Stale</Badge>}
         </div>
         <span className={styles.quotaProvider}>{snapshot.base_provider}</span>
@@ -149,13 +147,13 @@ const ProviderQuotaCard: React.FC<{ snapshot: ProviderQuotaSnapshot }> = ({
       {!snapshot.error && !snapshot.available && (
         <ProviderQuota
           label="Provider status"
-          value="Unavailable"
-          meta="Quota data is not available for this provider."
+          value={unsupported ? "Not tracked" : "Unavailable"}
+          meta={quotaUnavailableText(snapshot)}
           tone={stateTone}
         />
       )}
 
-      {snapshot.windows.map((window) => {
+      {windows.map((window) => {
         const windowLength = formatLimitWindowSeconds(window.window_seconds);
         const meta = formatQuotaMeta([
           windowLength ? `Window ${windowLength}` : null,
@@ -167,7 +165,7 @@ const ProviderQuotaCard: React.FC<{ snapshot: ProviderQuotaSnapshot }> = ({
           <ProviderQuota
             key={window.id}
             label={window.label}
-            value={formatWindowValue(window)}
+            value={formatQuotaWindowValue(window)}
             meta={meta || undefined}
             usedPercent={window.used_percent ?? undefined}
             tone={stale ? "warning" : windowTone(window)}
@@ -175,7 +173,7 @@ const ProviderQuotaCard: React.FC<{ snapshot: ProviderQuotaSnapshot }> = ({
         );
       })}
 
-      {snapshot.facts.map((fact) => (
+      {facts.map((fact) => (
         <ProviderQuota
           key={fact.id}
           label={fact.label}
@@ -186,8 +184,8 @@ const ProviderQuotaCard: React.FC<{ snapshot: ProviderQuotaSnapshot }> = ({
 
       {snapshot.available &&
         !snapshot.error &&
-        snapshot.windows.length === 0 &&
-        snapshot.facts.length === 0 && (
+        windows.length === 0 &&
+        facts.length === 0 && (
           <ProviderQuota
             label="Quota"
             value="No limits reported"

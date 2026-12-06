@@ -40,7 +40,7 @@ impl LiteLLMUsageScope {
 pub struct LiteLLMUsageQuery {
     start: NaiveDate,
     end: NaiveDate,
-    scope: LiteLLMUsageScope,
+    scope: Option<LiteLLMUsageScope>,
     page: u32,
     page_size: u32,
 }
@@ -49,7 +49,7 @@ impl LiteLLMUsageQuery {
     pub fn new(
         start: NaiveDate,
         end: NaiveDate,
-        scope: LiteLLMUsageScope,
+        scope: impl Into<Option<LiteLLMUsageScope>>,
         page: u32,
         page_size: u32,
     ) -> Result<Self, LiteLLMFailure> {
@@ -67,14 +67,10 @@ impl LiteLLMUsageQuery {
         Ok(Self {
             start,
             end,
-            scope,
+            scope: scope.into(),
             page,
             page_size,
         })
-    }
-
-    pub fn scope(&self) -> LiteLLMUsageScope {
-        self.scope
     }
 }
 
@@ -169,7 +165,7 @@ impl LiteLLMUsageReport {
             state: failure.state,
             message: Some(failure.message),
             fetched_at: now_rfc3339(),
-            scope: query.scope,
+            scope: query.scope.unwrap_or(LiteLLMUsageScope::Key),
             start: query.start.to_string(),
             end: query.end.to_string(),
             page: query.page,
@@ -416,21 +412,39 @@ pub(crate) async fn fetch_usage(
     session: &mut NativeSession,
     query: &LiteLLMUsageQuery,
 ) -> LiteLLMUsageReport {
-    let identity = match fetch_key_info(session).await {
-        Ok((identity, _)) => identity,
-        Err(_) if query.scope != LiteLLMUsageScope::Key && permits_self_user(session) => {
-            match fetch_self_user(session).await {
-                Ok((identity, _)) => identity,
-                Err(failure) => return LiteLLMUsageReport::failed(query, failure),
-            }
-        }
-        Err(failure) => return LiteLLMUsageReport::failed(query, failure),
+    let self_user = session.uses_self_user();
+    let scope = query.scope.unwrap_or(if self_user {
+        LiteLLMUsageScope::User
+    } else {
+        LiteLLMUsageScope::Key
+    });
+    let effective_query = LiteLLMUsageQuery {
+        scope: Some(scope),
+        ..query.clone()
     };
+    let query = &effective_query;
     let not_associated = |what| {
         LiteLLMUsageReport::failed(
             query,
             LiteLLMFailure::new(LiteLLMFeatureState::NotConfigured, what),
         )
+    };
+    let identity = if self_user {
+        if scope == LiteLLMUsageScope::Key {
+            return not_associated("Key usage requires a LiteLLM virtual key");
+        }
+        fetch_self_user(session).await
+    } else {
+        match fetch_key_info(session).await {
+            Err(_) if scope != LiteLLMUsageScope::Key && permits_self_user(session) => {
+                fetch_self_user(session).await
+            }
+            result => result,
+        }
+    };
+    let identity = match identity {
+        Ok((identity, _)) => identity,
+        Err(failure) => return LiteLLMUsageReport::failed(query, failure),
     };
     let mut params = vec![
         ("start_date", query.start.to_string()),
@@ -438,7 +452,7 @@ pub(crate) async fn fetch_usage(
         ("page", query.page.to_string()),
         ("page_size", query.page_size.to_string()),
     ];
-    let path = match query.scope {
+    let path = match scope {
         LiteLLMUsageScope::Key => {
             let Some(hash) = identity.token_hash.clone() else {
                 return not_associated("Key identity is unavailable");
@@ -451,14 +465,18 @@ pub(crate) async fn fetch_usage(
         }
         LiteLLMUsageScope::User => {
             let Some(user_id) = identity.user_id.clone() else {
-                return not_associated("Key is not associated with a user");
+                return not_associated(
+                    "No user is associated with the configured LiteLLM credential",
+                );
             };
             params.push(("user_id", user_id));
             "/user/daily/activity"
         }
         LiteLLMUsageScope::Team => {
             let Some(team_id) = identity.team_id.clone() else {
-                return not_associated("Key is not associated with a team");
+                return not_associated(
+                    "No team is associated with the configured LiteLLM credential",
+                );
             };
             params.push(("team_ids", team_id));
             "/team/daily/activity"
@@ -504,6 +522,96 @@ mod tests {
             "teams": []})
             .to_string(),
         )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_token_defaults_to_user_and_never_substitutes_for_explicit_key_or_team() {
+        use crate::litellm_account::test_server::{bearer, command_provider, serve_with_key_reply};
+        let (base, server) = serve_with_key_reply(
+            vec![
+                self_user(Value::Null),
+                json("200 OK", activity().to_string()),
+                self_user(Value::Null),
+            ],
+            Some(|| json("500 Internal Server Error", "{}")),
+        )
+        .await;
+        let p = command_provider(base, "printf %s eyJ0.e30.fixture");
+        let instance = "direct-command-token-usage";
+        let key = p
+            .fetch_usage(instance, &query(LiteLLMUsageScope::Key))
+            .await;
+        assert_eq!(key.state, LiteLLMFeatureState::NotConfigured);
+        assert_eq!(key.scope, LiteLLMUsageScope::Key);
+        let automatic = LiteLLMUsageQuery {
+            scope: None,
+            ..query(LiteLLMUsageScope::Key)
+        };
+        let user = p.fetch_usage(instance, &automatic).await;
+        assert_eq!(user.scope, LiteLLMUsageScope::User);
+        assert_eq!(user.state, LiteLLMFeatureState::Ok);
+        let team = p
+            .fetch_usage(instance, &query(LiteLLMUsageScope::Team))
+            .await;
+        assert_eq!(team.state, LiteLLMFeatureState::NotConfigured);
+        assert_eq!(team.scope, LiteLLMUsageScope::Team);
+        let requests = server.await.unwrap();
+        assert_eq!(requests.iter().map(|r| request_line(r)).collect::<Vec<_>>(), [
+            "GET /user/info HTTP/1.1",
+            "GET /user/daily/activity?start_date=2026-01-01&end_date=2026-01-31&page=1&page_size=50&user_id=self-user HTTP/1.1",
+            "GET /user/info HTTP/1.1",
+        ]);
+        assert!(requests
+            .iter()
+            .all(|r| bearer(r).as_deref() == Some("eyJ0.e30.fixture")));
+        assert!(!serde_json::to_string(&user).unwrap().contains("self-user"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn automatic_usage_keeps_key_scope_for_static_and_command_virtual_keys() {
+        use crate::litellm_account::test_server::{bearer, command_provider};
+        for command in [false, true] {
+            let (base, server) = serve(vec![
+                json(
+                    "200 OK",
+                    j!({"info": {"token": "own-hash", "user_id": "fixture-user"}}).to_string(),
+                ),
+                json("200 OK", activity().to_string()),
+            ])
+            .await;
+            let (p, instance) = if command {
+                (
+                    command_provider(base, "printf %s sk-command"),
+                    "automatic-command-key",
+                )
+            } else {
+                (
+                    LiteLLMProvider {
+                        endpoint: base,
+                        api_key: "sk-static".into(),
+                        ..Default::default()
+                    },
+                    "automatic-static-key",
+                )
+            };
+            let automatic = LiteLLMUsageQuery {
+                scope: None,
+                ..query(LiteLLMUsageScope::Key)
+            };
+            let report = p.fetch_usage(instance, &automatic).await;
+            assert_eq!(report.state, LiteLLMFeatureState::Ok);
+            assert_eq!(report.scope, LiteLLMUsageScope::Key);
+            let requests = server.await.unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(request_line(&requests[0]), "GET /key/info HTTP/1.1");
+            assert_eq!(request_line(&requests[1]), "GET /user/daily/activity?start_date=2026-01-01&end_date=2026-01-31&page=1&page_size=50&api_key=own-hash&user_id=fixture-user HTTP/1.1");
+            let expected = if command { "sk-command" } else { "sk-static" };
+            assert!(requests
+                .iter()
+                .all(|r| bearer(r).as_deref() == Some(expected)));
+        }
     }
 
     #[tokio::test]

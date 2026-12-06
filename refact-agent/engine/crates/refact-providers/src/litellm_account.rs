@@ -149,6 +149,25 @@ impl NativeSession {
         }
     }
 
+    // The command may return a virtual key instead of a login token. Only a compact
+    // JWT-shaped bearer selects the self-user route; no claims are used or trusted.
+    pub(crate) fn uses_self_user(&self) -> bool {
+        let mut segments = self.bearer.expose().split('.');
+        self.credential.is_some()
+            && self.bearer.expose().starts_with("eyJ")
+            && (&mut segments)
+                .take(3)
+                .filter(|segment| {
+                    !segment.is_empty()
+                        && segment
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+                .count()
+                == 3
+            && segments.next().is_none()
+    }
+
     async fn send(
         &self,
         path: &str,
@@ -165,7 +184,9 @@ impl NativeSession {
             .get(url)
             .header(reqwest::header::ACCEPT, "application/json");
         for (name, value) in &self.extra_headers {
-            if is_auth_header(name) {
+            if is_auth_header(name)
+                || (self.credential.is_some() && is_gateway_identity_header(name))
+            {
                 continue;
             }
             request = request.header(name.as_str(), value.as_str());
@@ -206,8 +227,15 @@ impl NativeSession {
                         "Credential command refresh failed",
                     )
                 })?;
+                let was_self_user = self.uses_self_user();
                 self.secrets.push(refreshed.clone());
                 self.bearer = LiteLLMBearer::new(refreshed);
+                if was_self_user != self.uses_self_user() {
+                    return Err(LiteLLMFailure::new(
+                        LiteLLMFeatureState::AuthRequired,
+                        "LiteLLM credential type changed; retry the request",
+                    ));
+                }
                 response = self.send(path, query).await?;
             }
         }
@@ -263,7 +291,7 @@ pub(crate) fn status_failure(status: u16) -> LiteLLMFailure {
     use LiteLLMFeatureState::*;
     match status {
         300..=399 => LiteLLMFailure::new(Unavailable, "LiteLLM redirect refused"),
-        401 => LiteLLMFailure::new(AuthRequired, "LiteLLM rejected the API key"),
+        401 => LiteLLMFailure::new(AuthRequired, "LiteLLM rejected the configured credential"),
         403 => LiteLLMFailure::new(PermissionDenied, "Key is not permitted to read this data"),
         404 | 405 | 501 => LiteLLMFailure::new(Unsupported, "LiteLLM endpoint not supported"),
         408 | 429 | 500..=599 => {
@@ -298,6 +326,25 @@ async fn read_bounded(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+pub fn conflicts_with_command_bearer(name: &str) -> bool {
+    is_auth_header(name) || is_gateway_identity_header(name)
+}
+
+fn is_gateway_identity_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "forwarded"
+            | "x-forwarded-host"
+            | "x-original-host"
+            | "x-forwarded-user"
+            | "x-remote-user"
+            | "x-auth-request-user"
+            | "x-auth-request-email"
+            | "x-forwarded-access-token"
+    )
 }
 
 fn is_auth_header(name: &str) -> bool {
@@ -747,6 +794,23 @@ pub(crate) async fn fetch_key_info(
 }
 
 pub(crate) async fn fetch_account(session: &mut NativeSession) -> LiteLLMAccountSnapshot {
+    if session.uses_self_user() {
+        return match fetch_self_user(session).await {
+            Ok((_, user)) => LiteLLMAccountSnapshot {
+                state: LiteLLMFeatureState::Ok,
+                message: None,
+                fetched_at: now_rfc3339(),
+                stale: false,
+                subjects: vec![subject_from(
+                    LiteLLMSubjectScope::User,
+                    None,
+                    "Your user".into(),
+                    &user,
+                )],
+            },
+            Err(failure) => LiteLLMAccountSnapshot::failed(failure),
+        };
+    }
     let (identity, info) = match fetch_key_info(session).await {
         Ok(result) => result,
         Err(_) if permits_self_user(session) => return fetch_self_account(session).await,
@@ -835,7 +899,6 @@ pub(crate) async fn fetch_account(session: &mut NativeSession) -> LiteLLMAccount
 pub(crate) async fn fetch_self_user(
     session: &mut NativeSession,
 ) -> Result<(KeyIdentity, Value), LiteLLMFailure> {
-    session.pin_identity();
     let value = session
         .get_json("/user/info", &[], MAX_ACCOUNT_BODY_BYTES)
         .await?;
@@ -856,6 +919,7 @@ pub(crate) async fn fetch_self_user(
     {
         return Err(invalid());
     }
+    session.pin_identity();
     Ok((
         KeyIdentity {
             token_hash: None,
@@ -1294,6 +1358,13 @@ pub(crate) mod test_server {
     pub(crate) async fn serve(
         replies: Vec<Reply>,
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        serve_with_key_reply(replies, None).await
+    }
+
+    pub(crate) async fn serve_with_key_reply(
+        replies: Vec<Reply>,
+        key_reply: Option<fn() -> Reply>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -1309,7 +1380,11 @@ pub(crate) mod test_server {
                         break;
                     }
                 }
-                requests.push(String::from_utf8_lossy(&buffer[..size]).to_string());
+                let request = String::from_utf8_lossy(&buffer[..size]).to_string();
+                let reply = key_reply
+                    .filter(|_| request_line(&request) == "GET /key/info HTTP/1.1")
+                    .map_or(reply, |fallback| fallback());
+                requests.push(request);
                 let response = format!(
                     "HTTP/1.1 {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                     reply.status,
@@ -1322,6 +1397,23 @@ pub(crate) mod test_server {
             requests
         });
         (format!("http://{address}"), handle)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn command_provider(base: String, script: &str) -> crate::litellm::LiteLLMProvider {
+        crate::litellm::LiteLLMProvider {
+            endpoint: base,
+            api_key: "unused-static-key".into(),
+            credential: Some(refact_core::provider_types::CredentialSpec::Command {
+                command: "sh".into(),
+                args: vec!["-c".into(), script.into()],
+                timeout_ms: 5_000,
+                refresh_interval_ms: 300_000,
+                cwd: None,
+                env_passthrough: Vec::new(),
+            }),
+            ..Default::default()
+        }
     }
 
     pub(crate) fn request_line(request: &str) -> &str {
@@ -1360,6 +1452,83 @@ mod tests {
             "message": "Key not found in database", "code": "404"}})
             .to_string(),
         )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_token_account_does_not_require_key_info() {
+        use super::test_server::{command_provider, serve_with_key_reply};
+        let (base, server) = serve_with_key_reply(
+            vec![json(
+                "200 OK",
+                j!({
+                    "user_id": "fixture-account",
+                    "user_info": {"user_id": "fixture-account", "spend": 3, "max_budget": 12},
+                    "keys": [{"token": "unrelated-key"}]
+                })
+                .to_string(),
+            )],
+            Some(|| json("500 Internal Server Error", "{}")),
+        )
+        .await;
+        let mut p = command_provider(base, "printf %s eyJ0.e30.fixture");
+        p.extra_headers
+            .insert("aUtHoRiZaTiOn".into(), "Bearer ignored".into());
+        p.extra_headers
+            .insert("X-LiteLLM-API-Key".into(), "ignored-alt".into());
+        p.extra_headers
+            .insert("X-Tenant".into(), "fixture-tenant".into());
+        let snapshot = p.fetch_account("direct-command-token-account").await;
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(request_line(&requests[0]), "GET /user/info HTTP/1.1");
+        assert_eq!(bearer(&requests[0]).as_deref(), Some("eyJ0.e30.fixture"));
+        assert!(requests[0].contains("x-tenant: fixture-tenant"));
+        assert!(!requests[0].contains("ignored"));
+        assert_eq!(snapshot.state, LiteLLMFeatureState::Ok);
+        assert_eq!(snapshot.subjects.len(), 1);
+        assert_eq!(snapshot.subjects[0].scope, LiteLLMSubjectScope::User);
+        assert_eq!(snapshot.subjects[0].remaining.value, Some(9.0));
+        let output = serde_json::to_string(&snapshot).unwrap();
+        for private in ["fixture-account", "unrelated-key", "eyJ0.e30.fixture"] {
+            assert!(!output.contains(private));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_token_account_binds_result_to_the_bearer_that_succeeded() {
+        use super::test_server::command_provider;
+        let (base, server) = serve(vec![
+            json("401 Unauthorized", "{}"),
+            json(
+                "200 OK",
+                j!({"user_id": "fixture-user", "user_info": {
+                    "user_id": "fixture-user", "spend": 4
+                }})
+                .to_string(),
+            ),
+        ])
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("issued");
+        let p = command_provider(base, &format!(
+            "if test -e '{0}'; then printf %s eyJ0.e30.new; else touch '{0}'; printf %s eyJ0.e30.old; fi",
+            marker.display()
+        ));
+        let instance = "direct-command-token-rotation";
+        let before = p.identity_fingerprint(instance).await.unwrap();
+        let (snapshot, used) = p.fetch_account_with_identity(instance).await;
+        assert_eq!(snapshot.state, LiteLLMFeatureState::Ok);
+        assert_eq!(snapshot.subjects[0].spend.value, Some(4.0));
+        assert_ne!(used.as_deref(), Some(before.as_str()));
+        assert_eq!(used, Some(p.identity_fingerprint(instance).await.unwrap()));
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for (request, expected) in requests.iter().zip(["eyJ0.e30.old", "eyJ0.e30.new"]) {
+            assert_eq!(request_line(request), "GET /user/info HTTP/1.1");
+            assert_eq!(bearer(request).as_deref(), Some(expected));
+        }
     }
 
     #[tokio::test]

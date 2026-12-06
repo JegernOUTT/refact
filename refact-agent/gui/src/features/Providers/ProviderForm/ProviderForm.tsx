@@ -42,6 +42,11 @@ import {
 } from "../../../services/refact";
 import {
   formatClaudeLimitName,
+  formatQuotaWindowValue,
+  reportedQuotaFacts,
+  reportedQuotaWindows,
+  quotaUnavailableText,
+  quotaWindowBlocked,
   formatLimitWindowSeconds,
   formatQuotaMeta,
   formatQuotaMoment,
@@ -52,6 +57,7 @@ import {
 import {
   useOpenRouterAccount,
   useProviderUsage,
+  useQuotaSnapshotStale,
 } from "../../../services/refact/providerUsage";
 
 export type ProviderFormProps = {
@@ -92,7 +98,7 @@ const formatNumber = (value: number): string =>
   value.toLocaleString(undefined, { maximumFractionDigits: 2 });
 
 const formatFactValue = (fact: ProviderQuotaFact): string => {
-  if (fact.value === null) return "Unavailable";
+  if (fact.value === null) return "Not reported";
   const value =
     typeof fact.value === "boolean"
       ? fact.value
@@ -102,23 +108,6 @@ const formatFactValue = (fact: ProviderQuotaFact): string => {
         ? formatNumber(fact.value)
         : fact.value;
   return fact.unit ? `${value} ${fact.unit}` : String(value);
-};
-
-const formatWindowValue = (window: ProviderQuotaWindow): string => {
-  if (typeof window.used === "number" && typeof window.limit === "number") {
-    return `${formatNumber(window.used)} / ${formatNumber(window.limit)}`;
-  }
-  if (
-    typeof window.remaining === "number" &&
-    typeof window.limit === "number"
-  ) {
-    return `${formatNumber(window.remaining)} / ${formatNumber(
-      window.limit,
-    )} remaining`;
-  }
-  return typeof window.used_percent === "number"
-    ? formatUsagePercent(window.used_percent)
-    : "Usage unavailable";
 };
 
 const formatWindowMeta = (window: ProviderQuotaWindow): string | undefined => {
@@ -141,7 +130,7 @@ const quotaTone = (
   window: ProviderQuotaWindow,
 ): "accent" | "warning" | "danger" => {
   const status = window.status?.toLocaleLowerCase() ?? "";
-  if (status.includes("limit") || status.includes("error")) return "danger";
+  if (quotaWindowBlocked(window)) return "danger";
   if (status.includes("warning") || (window.used_percent ?? 0) >= 80) {
     return "warning";
   }
@@ -461,6 +450,9 @@ export const ProviderQuotaPanel: React.FC<ProviderQuotaPanelProps> = ({
   snapshot,
   onRefresh,
 }) => {
+  const stale = useQuotaSnapshotStale(snapshot);
+  const windows = reportedQuotaWindows(snapshot?.windows ?? []);
+  const facts = reportedQuotaFacts(snapshot?.facts ?? []);
   const fetchedAt = snapshot?.fetched_at
     ? new Date(snapshot.fetched_at).toLocaleString()
     : null;
@@ -473,7 +465,7 @@ export const ProviderQuotaPanel: React.FC<ProviderQuotaPanelProps> = ({
           {snapshot ? (
             <div className={styles.usageMeta}>
               {formatQuotaMeta([
-                `Source: ${snapshot.source}`,
+                snapshot.plan ? `${snapshot.plan} plan` : null,
                 fetchedAt && fetchedAt !== "Invalid Date"
                   ? `Updated ${fetchedAt}`
                   : null,
@@ -485,18 +477,25 @@ export const ProviderQuotaPanel: React.FC<ProviderQuotaPanelProps> = ({
           {fetching && !loading ? (
             <Badge tone="accent">Refreshing</Badge>
           ) : null}
-          {snapshot?.stale ? <Badge tone="warning">Stale</Badge> : null}
+          {stale ? <Badge tone="warning">Stale</Badge> : null}
           {snapshot && !snapshot.available ? (
-            <Badge tone="muted">Unavailable</Badge>
+            <Badge tone="muted">
+              {snapshot.reason === "unsupported"
+                ? "Not tracked"
+                : "Unavailable"}
+            </Badge>
           ) : null}
-          <Button
-            size="1"
-            variant="ghost"
-            disabled={fetching || !onRefresh}
-            onClick={onRefresh}
-          >
-            Refresh quota
-          </Button>
+          {snapshot?.reason !== "unsupported" &&
+            snapshot?.base_provider !== "xai_oauth" && (
+              <Button
+                size="1"
+                variant="ghost"
+                disabled={fetching || !onRefresh}
+                onClick={onRefresh}
+              >
+                Refresh quota
+              </Button>
+            )}
         </div>
       </div>
 
@@ -511,19 +510,19 @@ export const ProviderQuotaPanel: React.FC<ProviderQuotaPanelProps> = ({
           {snapshot.error}
         </div>
       ) : null}
-      {snapshot && !snapshot.available && !snapshot.error ? (
-        <div className={styles.usageMeta}>
-          Quota information is unavailable.
-        </div>
+      {snapshot &&
+      (!snapshot.available || snapshot.reason === "refresh_failed") &&
+      !snapshot.error ? (
+        <div className={styles.usageMeta}>{quotaUnavailableText(snapshot)}</div>
       ) : null}
 
       {snapshot?.available ? (
         <div className={styles.usageRows}>
-          {snapshot.windows.map((window) => (
+          {windows.map((window) => (
             <ProviderQuota
               key={window.id}
               label={window.label}
-              value={formatWindowValue(window)}
+              value={formatQuotaWindowValue(window)}
               meta={formatWindowMeta(window)}
               usedPercent={window.used_percent ?? undefined}
               tone={quotaTone(window)}
@@ -538,7 +537,7 @@ export const ProviderQuotaPanel: React.FC<ProviderQuotaPanelProps> = ({
               }
             />
           ))}
-          {snapshot.facts.map((fact) => (
+          {facts.map((fact) => (
             <ProviderQuota
               key={fact.id}
               label={fact.label}
@@ -546,7 +545,7 @@ export const ProviderQuotaPanel: React.FC<ProviderQuotaPanelProps> = ({
               tone="muted"
             />
           ))}
-          {snapshot.windows.length === 0 && snapshot.facts.length === 0 ? (
+          {windows.length === 0 && facts.length === 0 ? (
             <div className={styles.usageMeta}>
               No quota windows or account facts were reported.
             </div>

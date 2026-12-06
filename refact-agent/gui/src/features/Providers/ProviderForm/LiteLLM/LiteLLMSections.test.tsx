@@ -278,7 +278,7 @@ describe("LiteLLM sections navigation and quotas", () => {
     expect(within(key).getAllByText(/0\.00001234/).length).toBeGreaterThan(0);
     expect(within(key).getAllByText("Unlimited").length).toBeGreaterThan(0);
     expect(within(key).getByText("No limit")).toBeInTheDocument();
-    expect(within(key).getAllByText("Not reported").length).toBeGreaterThan(0);
+    expect(within(key).queryByText("Not reported")).not.toBeInTheDocument();
 
     const team = screen.getByTestId("litellm-subject-team");
     expect(within(team).getByText("Permission denied")).toBeInTheDocument();
@@ -376,16 +376,13 @@ describe("LiteLLM sections navigation and quotas", () => {
       within(dt("Configured TPM limit")).getByText("No limit"),
     ).toBeInTheDocument();
     expect(
-      within(dt("Max parallel requests")).getByText("Not reported"),
-    ).toBeInTheDocument();
-    const absentRow = within(key).getByText("absent-model").closest("tr");
-    expect(absentRow).not.toBeNull();
-    expect(
-      within(absentRow as HTMLElement).queryByText("No limit"),
+      within(key).queryByText("Max parallel requests"),
     ).not.toBeInTheDocument();
+    expect(within(key).queryByText("absent-model")).not.toBeInTheDocument();
     expect(
-      within(absentRow as HTMLElement).getAllByText("Not reported"),
-    ).toHaveLength(3);
+      within(key).queryByRole("columnheader", { name: /^Budget$/ }),
+    ).not.toBeInTheDocument();
+    expect(within(key).queryByText("Not reported")).not.toBeInTheDocument();
     const zeroRow = within(key).getByText("zero-model").closest("tr");
     expect(within(zeroRow as HTMLElement).getByText("100")).toBeInTheDocument();
   });
@@ -428,6 +425,7 @@ describe("LiteLLM sections navigation and quotas", () => {
             model: "gpt-x",
             requests_remaining: 41,
             requests_limit: 60,
+            key_spend: 0.125,
           },
         }),
       ),
@@ -439,6 +437,13 @@ describe("LiteLLM sections navigation and quotas", () => {
     await user.click(screen.getByRole("radio", { name: "Quotas & Usage" }));
     const headroom = await screen.findByTestId("litellm-observed-headroom");
     expect(within(headroom).getByText("41")).toBeInTheDocument();
+    expect(
+      within(headroom).getByText("Key spend reported by gateway"),
+    ).toBeInTheDocument();
+    expect(within(headroom).getByText("$0.125")).toBeInTheDocument();
+    expect(
+      within(headroom).queryByText("Tokens remaining"),
+    ).not.toBeInTheDocument();
     expect(
       within(headroom).getByText(/not an account balance for the key/),
     ).toBeInTheDocument();
@@ -617,6 +622,39 @@ describe("LiteLLM usage", () => {
     ],
   };
 
+  it("distinguishes an unreported usage-table spend from zero", async () => {
+    server.use(
+      http.get("*/v1/providers/litellm_a/litellm/account", () =>
+        HttpResponse.json({ state: "unsupported", subjects: [] }),
+      ),
+      http.get("*/v1/providers/litellm_a/litellm/usage", () =>
+        HttpResponse.json({
+          ...usage,
+          totals: { requests: 0 },
+          daily: [
+            { date: "2026-01-01", spend: null, requests: 1, total_tokens: 10 },
+            { date: "2026-01-02", spend: 0, requests: 1, total_tokens: 10 },
+          ],
+        }),
+      ),
+    );
+    const { user } = renderSections();
+    await user.click(screen.getByRole("radio", { name: "Quotas & Usage" }));
+    expect(
+      within(await screen.findByRole("row", { name: /2026-01-01/ })).getByText(
+        "—",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("row", { name: /2026-01-02/ })).getByText(
+        "$0.00",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByLabelText("Usage totals")).queryByText("Spend"),
+    ).not.toBeInTheDocument();
+  });
+
   it("sends scope/date/page params, shows truncation, and paginates", async () => {
     const seen: URLSearchParams[] = [];
     server.use(
@@ -640,7 +678,10 @@ describe("LiteLLM usage", () => {
     expect(screen.getByText("By model (this page)")).toBeInTheDocument();
     expect(screen.getAllByText(/0\.0042/).length).toBeGreaterThan(0);
     expect(screen.getByText("ci (current credential)")).toBeInTheDocument();
-    expect(seen[0].get("scope")).toBe("key");
+    expect(seen[0].has("scope")).toBe(false);
+    expect(
+      screen.getByText(/Aggregate activity for the Key scope/),
+    ).toBeVisible();
     expect(seen[0].get("page")).toBe("1");
     expect(seen[0].get("page_size")).toBe("25");
     expect(seen[0].has("scope_id")).toBe(false);
@@ -658,7 +699,7 @@ describe("LiteLLM usage", () => {
     );
   });
 
-  it("keeps Key scope unavailable by default and loads User only on explicit selection", async () => {
+  it("automatically shows User activity for keyless login and refuses an explicit Key request", async () => {
     const scopes: string[] = [];
     server.use(
       http.get("*/v1/providers/litellm_a/litellm/account", () =>
@@ -667,7 +708,7 @@ describe("LiteLLM usage", () => {
       http.get("*/v1/providers/litellm_a/litellm/usage", ({ request }) => {
         const scope = new URL(request.url).searchParams.get("scope") ?? "";
         scopes.push(scope);
-        if (scope === "user") {
+        if (scope === "" || scope === "user") {
           return HttpResponse.json({
             ...usage,
             scope: "user",
@@ -690,28 +731,28 @@ describe("LiteLLM usage", () => {
     const { user } = renderSections();
     await user.click(screen.getByRole("radio", { name: "Quotas & Usage" }));
 
+    expect(screen.getByRole("radio", { name: "Automatic" })).toBeChecked();
+    expect(await screen.findByText("Daily activity")).toBeVisible();
+    expect(scopes).toEqual([""]);
+    expect(
+      screen.getByText(/Aggregate activity for the User scope/),
+    ).toBeVisible();
+    expect(
+      within(screen.getByLabelText("Usage totals")).getByText(/7\.25/),
+    ).toBeVisible();
+
+    await user.click(screen.getByRole("radio", { name: "Key" }));
     expect(
       await screen.findByText(/Key unavailable: this login has no virtual key/),
     ).toBeVisible();
     expect(screen.getByRole("radio", { name: "Key" })).toBeChecked();
     expect(screen.queryByText("Daily activity")).not.toBeInTheDocument();
-    expect(screen.queryByRole("table")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Usage totals")).not.toBeInTheDocument();
-    // No silent broadening: only the key scope was requested.
-    expect(scopes).toEqual(["key"]);
+    expect(scopes).toEqual(["", "key"]);
 
     await user.click(screen.getByRole("radio", { name: "User" }));
-    await waitFor(() => expect(scopes).toContain("user"));
     expect(await screen.findByText("Daily activity")).toBeVisible();
-    expect(
-      within(screen.getByLabelText("Usage totals")).getByText(/7\.25/),
-    ).toBeVisible();
-    expect(
-      screen.getByText(/Aggregate activity for the User scope/),
-    ).toBeVisible();
-    expect(
-      screen.queryByText(/Key unavailable: this login has no virtual key/),
-    ).not.toBeInTheDocument();
+    expect(scopes).toEqual(["", "key", "user"]);
   });
 
   it("shows usage permission denial as such, not as zero", async () => {

@@ -129,6 +129,31 @@ describe("ProviderUsageIndicator", () => {
     expect(resolveSelectedProvider("unknown/model-x", providers)).toBeNull();
   });
 
+  it("omits unreported facts and meters but keeps zero and false", () => {
+    render(
+      <SnapshotRows
+        snapshot={snapshot({
+          windows: [
+            { id: "empty", label: "Empty meter", used_percent: null },
+            { id: "zero", label: "Unused meter", used_percent: 0 },
+          ],
+          facts: [
+            { id: "unknown", label: "Missing spend", value: null },
+            { id: "spend", label: "Reported spend", value: 0, unit: "USD" },
+            { id: "enabled", label: "Extra usage enabled", value: false },
+          ],
+        })}
+      />,
+    );
+    expect(screen.queryByText("Missing spend")).not.toBeInTheDocument();
+    expect(screen.queryByText("Empty meter")).not.toBeInTheDocument();
+    expect(screen.getByText("0 USD")).toBeInTheDocument();
+    expect(screen.getByText("No")).toBeInTheDocument();
+    expect(
+      screen.getByRole("progressbar", { name: "Unused meter" }),
+    ).toHaveAttribute("aria-valuenow", "0");
+  });
+
   it("renders normalized windows, facts, source, and plan data", () => {
     render(
       <SnapshotRows
@@ -155,7 +180,7 @@ describe("ProviderUsageIndicator", () => {
     expect(
       screen.getByRole("progressbar", { name: "Weekly messages" }),
     ).toHaveAttribute("aria-valuenow", "75");
-    expect(screen.getByText("750 / 1,000")).toBeInTheDocument();
+    expect(screen.getByText("750 of 1,000 used")).toBeInTheDocument();
     expect(screen.getByText("Pro")).toBeInTheDocument();
     expect(screen.getByText("12 USD")).toBeInTheDocument();
     expect(screen.getByText("provider-api")).toBeInTheDocument();

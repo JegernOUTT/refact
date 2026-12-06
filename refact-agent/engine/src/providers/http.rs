@@ -69,6 +69,7 @@ use crate::providers::google_antigravity::{
     GoogleAntigravityProvider, GoogleAntigravityQuotaRequestError,
 };
 use crate::providers::xai_oauth::XAIOAuthProvider;
+use crate::providers::zhipu::ZhipuProvider;
 
 const PROVIDER_AVAILABLE_MODELS_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -1632,11 +1633,18 @@ pub(crate) async fn provider_available_models(
                         catalog.unavailable.join(", ")
                     ));
                 }
-                (catalog.models, (!warnings.is_empty()).then(|| warnings.join(" ")))
+                (
+                    catalog.models,
+                    (!warnings.is_empty()).then(|| warnings.join(" ")),
+                )
             }
             Err(error) => (Vec::new(), Some(error)),
         };
-        return Ok(AvailableModelsResponse { models, source: "api".into(), error });
+        return Ok(AvailableModelsResponse {
+            models,
+            source: "api".into(),
+            error,
+        });
     }
     let source = provider.model_source();
     let (model_caps, caps_error) = match get_model_caps(gcx.clone(), false).await {
@@ -1981,12 +1989,14 @@ pub(crate) async fn set_provider_model_enabled(
     let (config_dir, previous_enabled_models, previous_disabled_models) = {
         let mut registry = gcx.providers.write().await;
 
-        let mut provider = registry.get_mut_for_model_selection(provider_name).ok_or_else(|| {
-            ScratchError::new(
-                StatusCode::NOT_FOUND,
-                format!("Provider '{}' not found or not configured", provider_name),
-            )
-        })?;
+        let mut provider = registry
+            .get_mut_for_model_selection(provider_name)
+            .ok_or_else(|| {
+                ScratchError::new(
+                    StatusCode::NOT_FOUND,
+                    format!("Provider '{}' not found or not configured", provider_name),
+                )
+            })?;
 
         if provider.is_readonly() {
             return Err(ScratchError::new(
@@ -3692,7 +3702,7 @@ async fn claude_code_usage_value(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
 ) -> Result<Value, ScratchError> {
-    let result = fetch_claude_code_usage_with_refresh(gcx, provider_name, None).await;
+    let result = fetch_claude_code_usage_with_refresh(gcx, provider_name, None, None).await;
 
     match result {
         Ok(usage) => Ok(json!({"data": usage})),
@@ -3704,6 +3714,7 @@ async fn fetch_claude_code_usage_with_refresh(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
     captured: Option<Box<dyn ProviderTrait>>,
+    expected_epoch: Option<u64>,
 ) -> Result<crate::providers::claude_code::ClaudeCodeUsage, String> {
     use crate::providers::claude_code::ClaudeCodeUsageRequestError;
 
@@ -3729,13 +3740,14 @@ async fn fetch_claude_code_usage_with_refresh(
         Err(_) if !request_provider.oauth_tokens.refresh_token.is_empty() => {
             refresh_attempted = true;
             let rejected_access_token = request_provider.oauth_tokens.access_token.clone();
-            request_provider = crate::providers::oauth_refresh::force_refresh_claude_code_for_retry(
+            request_provider = crate::providers::oauth_refresh::force_refresh_claude_code_for_retry_checked(
                 &gcx,
                 &http_client,
                 provider_name,
                 &rejected_access_token,
                 Some(request_provider.oauth_tokens.expires_at),
                 None,
+                expected_epoch,
             )
             .await?
             .ok_or_else(|| {
@@ -3759,13 +3771,14 @@ async fn fetch_claude_code_usage_with_refresh(
                 refresh_attempted,
             ) =>
         {
-            let retry_provider = crate::providers::oauth_refresh::force_refresh_claude_code_for_retry(
+            let retry_provider = crate::providers::oauth_refresh::force_refresh_claude_code_for_retry_checked(
                 &gcx,
                 &http_client,
                 provider_name,
                 &access_token,
                 Some(request_provider.oauth_tokens.expires_at),
                 Some(status),
+                expected_epoch,
             )
             .await?
             .ok_or_else(|| {
@@ -3945,7 +3958,7 @@ async fn google_antigravity_usage_value(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
 ) -> Result<Value, ScratchError> {
-    let result = fetch_google_antigravity_usage_with_refresh(gcx, provider_name, None).await;
+    let result = fetch_google_antigravity_usage_with_refresh(gcx, provider_name, None, None).await;
     match result {
         Ok(usage) => Ok(json!({"data": usage})),
         Err(error) => Ok(json!({"error": error})),
@@ -3956,6 +3969,7 @@ async fn fetch_google_antigravity_usage_with_refresh(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
     captured: Option<Box<dyn ProviderTrait>>,
+    expected_epoch: Option<u64>,
 ) -> Result<crate::providers::google_antigravity::GoogleAntigravityQuotaSummary, String> {
     let (provider, http_client) = match captured {
         Some(provider) => (provider, gcx.http_client.clone()),
@@ -3978,49 +3992,14 @@ async fn fetch_google_antigravity_usage_with_refresh(
                 reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
             ) && request_provider.oauth_tokens.has_refresh_token() =>
         {
-            let _guard = GoogleAntigravityProvider::lock_refresh_guard().await?;
-            let (current_provider, _) =
-                resolve_provider_for_base(&gcx, provider_name, "google_antigravity")
-                    .await
-                    .map_err(|error| error.message)?;
-            let current_provider = downcast_provider::<GoogleAntigravityProvider>(
-                current_provider.as_ref(),
-                "Google Antigravity",
-            )
-            .map_err(|error| error.message)?
-            .clone();
-            if current_provider.oauth_tokens.access_token
-                != request_provider.oauth_tokens.access_token
-            {
-                return current_provider
-                    .fetch_quota_summary(&http_client)
-                    .await
-                    .map_err(GoogleAntigravityProvider::quota_request_error_to_string);
-            }
-            if !current_provider.oauth_tokens.has_refresh_token() {
-                return Err("Google Antigravity OAuth refresh token is missing".to_string());
-            }
-            let mut refreshed = crate::providers::google_antigravity_oauth::refresh_access_token(
-                &http_client,
-                &current_provider.oauth_tokens.refresh_token,
+            let refreshed = crate::providers::oauth_refresh::refresh_antigravity_quota_tokens(
+                &gcx,
+                provider_name,
+                expected_epoch,
+                &request_provider.oauth_tokens,
             )
             .await?;
-            if refreshed.project_id.is_empty() {
-                refreshed.project_id = current_provider.oauth_tokens.project_id.clone();
-            }
-            let config_dir = gcx.config_dir.clone();
-            let tokens_value = serde_yaml::to_value(&refreshed)
-                .map_err(|error| format!("Failed to serialize refreshed OAuth tokens: {error}"))?;
-            save_provider_oauth_tokens(
-                &gcx,
-                &config_dir,
-                provider_name,
-                "google_antigravity",
-                &tokens_value,
-            )
-            .await
-            .map_err(|error| error.message)?;
-            let mut retry_provider = current_provider;
+            let mut retry_provider = request_provider;
             retry_provider.oauth_tokens = refreshed;
             retry_provider
                 .fetch_quota_summary(&http_client)
@@ -4085,6 +4064,7 @@ fn quota_window_from_value(name: &str, value: &Value) -> ProviderQuotaWindow {
             .iter()
             .find_map(|key| value.get(*key).and_then(Value::as_u64)),
         status: string(&["status"]),
+        unit: string(&["unit"]),
     }
 }
 
@@ -4112,6 +4092,34 @@ fn quota_currency_fact(name: &str, value: Option<&Value>) -> Option<ProviderQuot
         value: ProviderQuotaFactValue::Number(serde_json::Number::from_f64(number)?),
         unit: Some("USD".to_string()),
     })
+}
+
+fn append_codex_quota_windows(windows: &mut Vec<ProviderQuotaWindow>, prefix: &str, limit: &Value) {
+    let status = if limit.get("limit_reached").and_then(Value::as_bool) == Some(true) {
+        Some("Limit reached")
+    } else if limit.get("allowed").and_then(Value::as_bool) == Some(false) {
+        Some("Blocked")
+    } else if limit.get("allowed").and_then(Value::as_bool) == Some(true) {
+        Some("Available")
+    } else {
+        None
+    };
+    let before = windows.len();
+    for (suffix, key) in [
+        ("primary", "primary_window"),
+        ("secondary", "secondary_window"),
+    ] {
+        if let Some(value) = limit.get(key).filter(|value| value.is_object()) {
+            let mut meter = quota_window_from_value(&format!("{prefix}_{suffix}"), value);
+            meter.status = status.map(str::to_owned);
+            windows.push(meter);
+        }
+    }
+    if let Some(status) = status.filter(|_| windows.len() == before) {
+        let mut meter = quota_window_from_value(&format!("{prefix}_state"), &Value::Null);
+        meter.status = Some(status.into());
+        windows.push(meter);
+    }
 }
 
 fn quota_snapshot_from_details(
@@ -4146,7 +4154,9 @@ fn quota_snapshot_from_details(
                 "seven_day_omelette",
             ] {
                 if let Some(value) = details.get(key).filter(|value| value.is_object()) {
-                    windows.push(quota_window_from_value(key, value));
+                    let mut window = quota_window_from_value(key, value);
+                    window.window_seconds = Some(if key == "five_hour" { 18_000 } else { 604_800 });
+                    windows.push(window);
                 }
             }
             if let Some(scoped) = details.get("scoped_windows").and_then(Value::as_array) {
@@ -4156,15 +4166,85 @@ fn quota_snapshot_from_details(
                             .get("label")
                             .and_then(Value::as_str)
                             .unwrap_or("scoped");
-                        windows.push(quota_window_from_value(name, window));
+                        let identity = item.get("model_id").and_then(Value::as_str).unwrap_or(name);
+                        let mut meter =
+                            quota_window_from_value(&format!("scoped_{identity}"), window);
+                        meter.label = format!("{name} {identity}");
+                        meter.window_seconds = Some(604_800);
+                        if item.get("is_active").and_then(Value::as_bool) == Some(false) {
+                            meter.status = Some("Inactive".into());
+                        }
+                        windows.push(meter);
                     }
                 }
             }
-            if let Some(extra) = details.get("extra_usage") {
+            if let Some(rows) = details
+                .pointer("/raw_extra/seven_day_breakdown/rows")
+                .and_then(Value::as_array)
+            {
+                for (key, id, label) in [
+                    (
+                        "claude_code",
+                        "claude_weekly_code",
+                        "Weekly limit used by Claude Code",
+                    ),
+                    ("chat", "claude_weekly_chat", "Weekly limit used by chats"),
+                    (
+                        "cowork",
+                        "claude_weekly_cowork",
+                        "Weekly limit used by Cowork",
+                    ),
+                    (
+                        "other",
+                        "claude_weekly_other",
+                        "Weekly limit used by other surfaces",
+                    ),
+                ] {
+                    let percent = rows
+                        .iter()
+                        .find(|row| row["key"].as_str() == Some(key))
+                        .and_then(|row| row["percent_of_limit"].as_f64())
+                        .filter(|value| (0.0..=100.0).contains(value));
+                    if let Some(mut fact) =
+                        percent.and_then(|value| quota_fact(id, Some(&json!(value))))
+                    {
+                        fact.label = label.into();
+                        fact.unit = Some("%".into());
+                        facts.push(fact);
+                    }
+                }
+            }
+            if let Some(extra) = details.get("extra_usage").filter(|value| value.is_object()) {
+                let currency = extra
+                    .get("currency")
+                    .and_then(Value::as_str)
+                    .and_then(super::quota::quota_unit);
+                for id in ["used_credits", "monthly_limit"] {
+                    if let Some(mut fact) = quota_fact(id, extra.get(id)) {
+                        fact.unit = currency.clone();
+                        facts.push(fact);
+                    }
+                }
                 facts.extend(
                     [
-                        quota_fact("used_credits", extra.get("used_credits")),
-                        quota_fact("monthly_limit", extra.get("monthly_limit")),
+                        quota_fact("extra_usage_enabled", extra.get("is_enabled")),
+                        quota_fact("extra_usage_utilization", extra.get("utilization")).map(
+                            |mut fact| {
+                                fact.unit = Some("%".into());
+                                fact
+                            },
+                        ),
+                        extra
+                            .get("disabled_reason")
+                            .and_then(Value::as_str)
+                            .and_then(|reason| {
+                                let label = match reason {
+                                    "admin_disabled" => "Disabled by an administrator",
+                                    "not_enabled" => "Not enabled",
+                                    _ => "Provider reported a restriction",
+                                };
+                                quota_fact("extra_usage_disabled_reason", Some(&json!(label)))
+                            }),
                         quota_fact("currency", extra.get("currency")),
                     ]
                     .into_iter()
@@ -4177,18 +4257,8 @@ fn quota_snapshot_from_details(
                 ("rate_limit", details.get("rate_limit")),
                 ("code_review", details.get("code_review_rate_limit")),
             ] {
-                if let Some(rate_limit) = rate_limit {
-                    for (suffix, window) in [
-                        ("primary", rate_limit.get("primary_window")),
-                        ("secondary", rate_limit.get("secondary_window")),
-                    ] {
-                        if let Some(window) = window.filter(|value| value.is_object()) {
-                            windows.push(quota_window_from_value(
-                                &format!("{prefix}_{suffix}"),
-                                window,
-                            ));
-                        }
-                    }
+                if let Some(rate_limit) = rate_limit.filter(|value| value.is_object()) {
+                    append_codex_quota_windows(&mut windows, prefix, rate_limit);
                 }
             }
             if let Some(additional) = details
@@ -4196,31 +4266,56 @@ fn quota_snapshot_from_details(
                 .and_then(Value::as_array)
             {
                 for (index, item) in additional.iter().enumerate() {
-                    let name = item
-                        .get("limit_name")
-                        .or_else(|| item.get("metered_feature"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("additional");
-                    if let Some(rate_limit) = item.get("rate_limit") {
-                        for (suffix, window) in [
-                            ("primary", rate_limit.get("primary_window")),
-                            ("secondary", rate_limit.get("secondary_window")),
-                        ] {
-                            if let Some(window) = window.filter(|value| value.is_object()) {
-                                windows.push(quota_window_from_value(
-                                    &format!("additional_{index}_{name}_{suffix}"),
-                                    window,
-                                ));
-                            }
-                        }
+                    let name = ["metered_feature", "limit_name"]
+                        .into_iter()
+                        .find_map(|key| item.get(key).and_then(Value::as_str));
+                    if let Some(rate_limit) =
+                        item.get("rate_limit").filter(|value| value.is_object())
+                    {
+                        let prefix = name.map_or_else(
+                            || format!("additional_{index}"),
+                            |name| format!("additional_{name}"),
+                        );
+                        append_codex_quota_windows(&mut windows, &prefix, rate_limit);
                     }
                 }
+            }
+            if let Some(kind) = details
+                .get("rate_limit_reached_type")
+                .and_then(Value::as_str)
+            {
+                let reason = match kind {
+                    "weekly" => "Weekly allowance",
+                    "primary" | "five_hour" => "Primary allowance",
+                    "secondary" => "Secondary allowance",
+                    "credits" => "Credit allowance",
+                    _ => "Provider-reported restriction",
+                };
+                facts.extend(quota_fact("rate_limit_reason", Some(&json!(reason))));
             }
             if let Some(credits) = details.get("credits") {
                 facts.extend(
                     [
                         quota_fact("credit_balance", credits.get("balance")),
                         quota_fact("credits_unlimited", credits.get("unlimited")),
+                        quota_fact("has_credits", credits.get("has_credits")),
+                        quota_fact("credits_granted", credits.get("granted")),
+                        quota_fact("credits_used", credits.get("used")),
+                        quota_fact("credits_reset_at", credits.get("reset_at")),
+                        quota_fact(
+                            "overage_limit_reached",
+                            credits.get("overage_limit_reached"),
+                        ),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                );
+            }
+            if let Some(control) = details.get("spend_control") {
+                facts.extend(
+                    [
+                        quota_fact("spend_control_limit", control.get("individual_limit")),
+                        quota_fact("spend_control_reached", control.get("reached")),
                     ]
                     .into_iter()
                     .flatten(),
@@ -4244,11 +4339,60 @@ fn quota_snapshot_from_details(
                     "limit": details.get("limit"),
                     "used": details.get("usage"),
                     "remaining": details.get("limit_remaining"),
+                    "unit": "USD",
                 }),
             );
             if window.limit.is_some() || window.used.is_some() || window.remaining.is_some() {
                 windows.push(window);
             }
+            for (id, unit) in [
+                ("free_model_daily_requests", "requests"),
+                ("effective_budget", "USD"),
+            ] {
+                if let Some(value) = details.get(id).filter(|value| value.is_object()) {
+                    let mut window = quota_window_from_value(id, value);
+                    window.unit = Some(unit.into());
+                    if window.limit.is_some() || window.used.is_some() || window.remaining.is_some()
+                    {
+                        windows.push(window);
+                    }
+                }
+            }
+            for id in [
+                "usage_daily",
+                "usage_weekly",
+                "usage_monthly",
+                "byok_usage",
+                "byok_usage_daily",
+                "byok_usage_weekly",
+                "byok_usage_monthly",
+            ] {
+                facts.extend(quota_currency_fact(id, details.get(id)));
+            }
+            for id in ["limit_reset", "is_free_tier", "include_byok_in_limit"] {
+                facts.extend(quota_fact(
+                    id,
+                    details.get(id).filter(|value| !value.is_null()),
+                ));
+            }
+            facts.extend(quota_fact(
+                "effective_budget_scope",
+                details
+                    .pointer("/effective_budget/scope")
+                    .filter(|value| !value.is_null()),
+            ));
+            facts.extend(quota_fact(
+                "effective_budget_reset",
+                details
+                    .pointer("/effective_budget/reset_interval")
+                    .filter(|value| !value.is_null()),
+            ));
+            facts.extend(quota_fact(
+                "effective_budget_includes_byok",
+                details
+                    .pointer("/effective_budget/include_byok")
+                    .filter(|value| !value.is_null()),
+            ));
         }
         ProviderQuotaSource::Opencode => {
             for key in ["rolling", "weekly", "monthly"] {
@@ -4264,13 +4408,13 @@ fn quota_snapshot_from_details(
         }
         ProviderQuotaSource::GoogleAntigravity => {
             if let Some(groups) = details.get("groups").and_then(Value::as_array) {
-                for group in groups {
+                for (group_index, group) in groups.iter().enumerate() {
                     let group_name = group
                         .get("display_name")
                         .and_then(Value::as_str)
                         .unwrap_or("quota");
                     if let Some(buckets) = group.get("buckets").and_then(Value::as_array) {
-                        for bucket in buckets {
+                        for (bucket_index, bucket) in buckets.iter().enumerate() {
                             let name = bucket
                                 .get("display_name")
                                 .and_then(Value::as_str)
@@ -4279,7 +4423,23 @@ fn quota_snapshot_from_details(
                                 .get("remaining_fraction")
                                 .and_then(Value::as_f64)
                                 .filter(|value| value.is_finite());
-                            let mut window = quota_window_from_value(name, bucket);
+                            let bucket_id = bucket
+                                .get("bucket_id")
+                                .and_then(Value::as_str)
+                                .filter(|value| !value.is_empty());
+                            let (id, period) = match bucket_id {
+                                Some("3p-weekly") if group_name == "Claude and GPT models" => {
+                                    ("antigravity_third_party_weekly".into(), Some(604_800))
+                                }
+                                Some("3p-5h") if group_name == "Claude and GPT models" => {
+                                    ("antigravity_third_party_five_hour".into(), Some(18_000))
+                                }
+                                Some(id) => (format!("bucket_{group_name}_{id}"), None),
+                                None => (format!("bucket_{group_index}_{bucket_index}"), None),
+                            };
+                            let mut window = quota_window_from_value(&id, bucket);
+                            window.window_seconds = period;
+                            window.label = format!("{name} {group_name}");
                             window.used_percent = remaining_fraction
                                 .map(|value| 100.0 * (1.0 - value.clamp(0.0, 1.0)));
                             windows.push(window);
@@ -4296,7 +4456,17 @@ fn quota_snapshot_from_details(
                         .and_then(Value::as_str)
                         .map(str::to_string)
                         .unwrap_or_else(|| format!("window_{index}"));
-                    windows.push(quota_window_from_value(&name, value));
+                    let mut window = quota_window_from_value(&name, value);
+                    window.unit = super::quota::quota_unit(&name);
+                    if let Some(duration) = window
+                        .reset_at
+                        .as_deref()
+                        .and_then(|value| humantime::parse_duration(value).ok())
+                    {
+                        window.reset_at = None;
+                        window.reset_after_seconds = Some(duration.as_secs());
+                    }
+                    windows.push(window);
                 }
             }
         }
@@ -4311,13 +4481,30 @@ fn quota_snapshot_from_details(
                 .flatten(),
             );
         }
+        ProviderQuotaSource::Zhipu => {
+            if let Some(meters) = details.as_array() {
+                for meter in meters {
+                    if let Some(id) = meter.get("id").and_then(Value::as_str) {
+                        let mut window = quota_window_from_value(id, meter);
+                        if id == "zhipu_monthly_mcp" {
+                            window.unit = Some("requests".into());
+                        }
+                        windows.push(window);
+                    }
+                }
+            }
+        }
         ProviderQuotaSource::Unavailable => {}
     }
     ProviderQuotaSnapshot {
         provider_name: provider.to_string(),
         base_provider: base_provider.to_string(),
         source,
-        available,
+        available: available
+            && (!windows.is_empty()
+                || facts
+                    .iter()
+                    .any(|fact| fact.value != ProviderQuotaFactValue::Null)),
         error: None,
         plan,
         windows,
@@ -4368,6 +4555,12 @@ fn quota_auth_revision(provider: &dyn ProviderTrait) -> Option<Vec<u8>> {
         serde_json::to_vec(&(
             resolve_env_var(&provider.api_key, "", "opencode api_key"),
             provider.effective_usage_endpoint(),
+        ))
+        .ok()
+    } else if let Some(provider) = provider.downcast_ref::<ZhipuProvider>() {
+        serde_json::to_vec(&(
+            provider.quota_endpoint(),
+            resolve_env_var(&provider.api_key, "", "zhipu api_key"),
         ))
         .ok()
     } else if let Some(provider) = provider.downcast_ref::<LiteLLMProvider>() {
@@ -4485,6 +4678,7 @@ async fn fetch_provider_quota(
     base_provider: &str,
     provider: Box<dyn ProviderTrait>,
     refresh: bool,
+    epoch: Option<u64>,
 ) -> ProviderQuotaSnapshot {
     if base_provider == "litellm" {
         return match super::litellm_http::account(&gcx, provider_name, refresh).await {
@@ -4501,25 +4695,28 @@ async fn fetch_provider_quota(
     let (source, result) = match base_provider {
         "claude_code" => (
             ProviderQuotaSource::ClaudeCode,
-            match downcast_provider::<ClaudeCodeProvider>(provider.as_ref(), "Claude Code") {
-                Ok(provider) => match provider.resolve_auth() {
-                    Ok(access) => provider
-                        .fetch_usage_once(client, &access)
-                        .await
-                        .map_err(|_| "Quota probe failed".to_owned())
-                        .and_then(quota_details_json),
-                    Err(error) => Err(error),
-                },
-                Err(error) => Err(error.message),
-            },
+            fetch_claude_code_usage_with_refresh(gcx.clone(), provider_name, Some(provider), epoch)
+                .await
+                .and_then(quota_details_json),
         ),
         "openai_codex" => (
             ProviderQuotaSource::OpenaiCodex,
             match downcast_provider::<OpenAICodexProvider>(provider.as_ref(), "OpenAI Codex") {
-                Ok(provider) => provider
-                    .fetch_usage(client)
+                Ok(provider) => match epoch {
+                    Some(epoch) => fetch_openai_codex_usage_for_account(
+                        gcx.clone(),
+                        provider_name,
+                        provider.clone(),
+                        client.clone(),
+                        epoch,
+                    )
                     .await
                     .and_then(quota_details_json),
+                    None => provider
+                        .fetch_usage(client)
+                        .await
+                        .and_then(quota_details_json),
+                },
                 Err(error) => Err(error.message),
             },
         ),
@@ -4535,17 +4732,14 @@ async fn fetch_provider_quota(
         ),
         "google_antigravity" => (
             ProviderQuotaSource::GoogleAntigravity,
-            match downcast_provider::<GoogleAntigravityProvider>(
-                provider.as_ref(),
-                "Google Antigravity",
-            ) {
-                Ok(provider) => provider
-                    .fetch_quota_summary_once(client, &provider.oauth_tokens.access_token)
-                    .await
-                    .map_err(|_| "Quota probe failed".to_owned())
-                    .and_then(quota_details_json),
-                Err(error) => Err(error.message),
-            },
+            fetch_google_antigravity_usage_with_refresh(
+                gcx.clone(),
+                provider_name,
+                Some(provider),
+                epoch,
+            )
+            .await
+            .and_then(quota_details_json),
         ),
         "opencode" => (
             ProviderQuotaSource::Opencode,
@@ -4560,10 +4754,30 @@ async fn fetch_provider_quota(
                 Err(error) => Err(error.message),
             },
         ),
-        "xai_oauth" => (
-            ProviderQuotaSource::XaiOauth,
-            match downcast_provider::<XAIOAuthProvider>(provider.as_ref(), "xAI OAuth") {
-                Ok(provider) => provider.fetch_usage().await.and_then(quota_details_json),
+        "xai_oauth" => {
+            let mut snapshot = ProviderQuotaSnapshot::unavailable(provider_name, base_provider);
+            snapshot.source = ProviderQuotaSource::XaiOauth;
+            if let Ok(provider) =
+                downcast_provider::<XAIOAuthProvider>(provider.as_ref(), "xAI OAuth")
+            {
+                if let Some((observed_at, usage)) = provider.captured_quota() {
+                    if let Some(observed) = project_xai_quota(provider_name, observed_at, usage) {
+                        return observed;
+                    }
+                }
+            }
+            return snapshot;
+        }
+        "zhipu" => (
+            ProviderQuotaSource::Zhipu,
+            match downcast_provider::<ZhipuProvider>(provider.as_ref(), "Zhipu") {
+                Ok(provider) if provider.quota_endpoint().is_none() => {
+                    return ProviderQuotaSnapshot::unavailable(provider_name, base_provider)
+                }
+                Ok(provider) => provider
+                    .fetch_quota(client)
+                    .await
+                    .and_then(quota_details_json),
                 Err(error) => Err(error.message),
             },
         ),
@@ -4585,10 +4799,45 @@ pub(crate) async fn provider_quota_cached(
     base_provider: &str,
     refresh: bool,
 ) -> ProviderQuotaSnapshot {
-    provider_quota_with_fetch(&gcx, provider_name, base_provider, refresh, |provider| {
-        fetch_provider_quota(gcx.clone(), provider_name, base_provider, provider, refresh)
-    })
-    .await
+    let observe = || async {
+        let registry = gcx.providers.read().await;
+        (
+            registry.auth_epoch(provider_name),
+            registry.get(provider_name).and_then(quota_auth_revision),
+        )
+    };
+    let oauth = matches!(
+        base_provider,
+        "claude_code" | "openai_codex" | "google_antigravity"
+    );
+    let before = if oauth { observe().await } else { (None, None) };
+    let probe = |refresh| {
+        let context = &gcx;
+        provider_quota_with_fetch(
+            context,
+            provider_name,
+            base_provider,
+            refresh,
+            move |provider, epoch| {
+                fetch_provider_quota(
+                    context.clone(),
+                    provider_name,
+                    base_provider,
+                    provider,
+                    refresh,
+                    epoch,
+                )
+            },
+        )
+    };
+    let snapshot = probe(refresh).await;
+    if oauth && !snapshot.available && snapshot.error.is_none() && before.0.is_some() {
+        let after = observe().await;
+        if before.0 == after.0 && before.1 != after.1 {
+            return probe(true).await;
+        }
+    }
+    snapshot
 }
 
 async fn provider_quota_with_fetch<F, Fut>(
@@ -4599,7 +4848,7 @@ async fn provider_quota_with_fetch<F, Fut>(
     fetch: F,
 ) -> ProviderQuotaSnapshot
 where
-    F: FnOnce(Box<dyn ProviderTrait>) -> Fut,
+    F: FnOnce(Box<dyn ProviderTrait>, Option<u64>) -> Fut,
     Fut: std::future::Future<Output = ProviderQuotaSnapshot>,
 {
     let unavailable = || ProviderQuotaSnapshot::unavailable(provider_name, base_provider);
@@ -4614,7 +4863,7 @@ where
     else {
         return unavailable();
     };
-    let (identity, provider) = {
+    let (identity, provider, epoch) = {
         let Ok(_file_guard) =
             config_store::lock_provider_config_observation(&gcx.config_dir, provider_name).await
         else {
@@ -4656,7 +4905,7 @@ where
             return unavailable();
         }
         // LiteLLM retains its own resolved credential identity/cache checks.
-        if !refresh && base_provider != "litellm" {
+        if !refresh && !matches!(base_provider, "litellm" | "xai_oauth") {
             if let Some(snapshot) = cache.get_fresh(
                 provider_name,
                 &identity,
@@ -4665,7 +4914,7 @@ where
                 return snapshot;
             }
         }
-        (identity, provider)
+        (identity, provider, registry.auth_epoch(provider_name))
     };
 
     let Some(_flight) = gcx
@@ -4679,7 +4928,8 @@ where
             .get_stale(provider_name, &identity)
             .unwrap_or_else(unavailable);
     };
-    let snapshot = match tokio::time::timeout(Duration::from_secs(20), fetch(provider)).await {
+    let snapshot = match tokio::time::timeout(Duration::from_secs(20), fetch(provider, epoch)).await
+    {
         Ok(snapshot) => snapshot,
         Err(_) => ProviderQuotaSnapshot::error(
             provider_name,
@@ -4707,7 +4957,10 @@ where
         return unavailable();
     }
     let fallback = stale_quota_fallback(&snapshot, cache.get_stale(provider_name, &identity));
-    if fallback.is_none() && (base_provider != "litellm" || snapshot.available) {
+    if fallback.is_none()
+        && base_provider != "xai_oauth"
+        && (base_provider != "litellm" || snapshot.available)
+    {
         cache.insert(provider_name.to_string(), identity, snapshot.clone());
     }
     let snapshot = fallback.unwrap_or(snapshot);
@@ -5012,8 +5265,19 @@ async fn fetch_openai_codex_usage_with_refresh(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
 ) -> Result<crate::providers::openai_codex::OpenAICodexUsage, String> {
-    let (mut request_provider, http_client, epoch) =
+    let (request_provider, http_client, epoch) =
         current_openai_codex_provider(&gcx, provider_name).await?;
+    fetch_openai_codex_usage_for_account(gcx, provider_name, request_provider, http_client, epoch)
+        .await
+}
+
+async fn fetch_openai_codex_usage_for_account(
+    gcx: Arc<GlobalContext>,
+    provider_name: &str,
+    mut request_provider: OpenAICodexProvider,
+    http_client: reqwest::Client,
+    epoch: u64,
+) -> Result<crate::providers::openai_codex::OpenAICodexUsage, String> {
     if !request_provider.oauth_tokens.has_refresh_token() {
         return request_provider.fetch_usage(&http_client).await;
     }
@@ -5425,6 +5689,81 @@ mod tests {
     }
 
     #[test]
+    fn quota_normalization_preserves_blocks_without_a_percentage_and_relative_xai_reset() {
+        let blocked = quota_snapshot_from_details(
+            "codex",
+            "openai_codex",
+            ProviderQuotaSource::OpenaiCodex,
+            json!({"rate_limit": {"allowed": false, "limit_reached": true}, "rate_limit_reached_type": "weekly"}),
+        );
+        assert!(blocked.available);
+        assert_eq!(blocked.windows[0].status.as_deref(), Some("Limit reached"));
+        assert!(blocked.windows[0].used_percent.is_none());
+        assert!(blocked
+            .facts
+            .iter()
+            .any(|fact| fact.id == "rate_limit_reason"));
+        let xai = quota_snapshot_from_details(
+            "xai",
+            "xai_oauth",
+            ProviderQuotaSource::XaiOauth,
+            json!({"available":true, "windows":[{"name":"requests","limit":60,"remaining":25,"reset_at":"6m0s"}]}),
+        );
+        assert_eq!(xai.windows[0].reset_after_seconds, Some(360));
+        assert!(xai.windows[0].reset_at.is_none());
+    }
+
+    #[test]
+    fn subscription_quota_maps_reported_periods_and_surface_usage() {
+        let claude = quota_snapshot_from_details(
+            "claude",
+            "claude_code",
+            ProviderQuotaSource::ClaudeCode,
+            json!({
+                "seven_day":{"percent_used":100},
+                "scoped_windows":[{"label":"Fable","is_active":false,"window":{"percent_used":10.3}}],
+                "raw_extra":{"seven_day_breakdown":{"rows":[
+                    {"key":"claude_code","percent":100,"percent_of_limit":24},
+                    {"key":"chat","percent_of_limit":0},
+                    {"key":"unknown","percent_of_limit":50}
+                ]}}
+            }),
+        );
+        assert_eq!(claude.windows[1].status.as_deref(), Some("Inactive"));
+        assert_eq!(claude.windows[1].used_percent, Some(10.3));
+        assert_eq!(claude.windows[1].window_seconds, Some(604_800));
+        assert_eq!(claude.facts.len(), 2);
+        assert_eq!(
+            serde_json::to_value(&claude.facts[0].value).unwrap(),
+            json!(24.0)
+        );
+        assert_eq!(
+            serde_json::to_value(&claude.facts[1].value).unwrap(),
+            json!(0.0)
+        );
+        let google = quota_snapshot_from_details(
+            "google",
+            "google_antigravity",
+            ProviderQuotaSource::GoogleAntigravity,
+            json!({
+                "groups":[{"display_name":"Claude and GPT models","buckets":[
+                    {"bucket_id":"3p-5h","remaining_fraction":1.0},
+                    {"bucket_id":"3p-weekly","remaining_fraction":0.25,"reset":"2026-12-07T23:00:00Z"}
+                ]}]
+            }),
+        );
+        assert_eq!(google.windows[0].window_seconds, Some(18_000));
+        assert_eq!(google.windows[0].used_percent, Some(0.0));
+        assert_eq!(google.windows[0].reset_at, None);
+        assert_eq!(google.windows[1].id, "antigravity_third_party_weekly");
+        assert_eq!(google.windows[1].used_percent, Some(75.0));
+        assert_eq!(
+            google.windows[1].reset_at.as_deref(),
+            Some("2026-12-07T23:00:00Z")
+        );
+    }
+
+    #[test]
     fn opencode_go_usage_projects_all_three_quota_windows() {
         let usage = OpenCodeProvider::parse_usage_payload(&json!({"usage": {
             "rolling": {"percent": 31, "status": "ok", "resetsAt": "2026-12-04T20:00:00Z"},
@@ -5432,14 +5771,29 @@ mod tests {
             "monthly": {"percent": 52, "status": "ok", "resetsAt": "2027-01-01T00:00:00Z"}
         }}));
         let snapshot = quota_snapshot_from_details(
-            "opencode-work", "opencode", ProviderQuotaSource::Opencode,
+            "opencode-work",
+            "opencode",
+            ProviderQuotaSource::Opencode,
             quota_details_json(usage).unwrap(),
         );
         assert!(snapshot.available);
-        assert_eq!(snapshot.windows.iter().map(|window| (window.id.as_str(), window.used_percent)).collect::<Vec<_>>(),
-            [("rolling", Some(31.0)), ("weekly", Some(100.0)), ("monthly", Some(52.0))]);
+        assert_eq!(
+            snapshot
+                .windows
+                .iter()
+                .map(|window| (window.id.as_str(), window.used_percent))
+                .collect::<Vec<_>>(),
+            [
+                ("rolling", Some(31.0)),
+                ("weekly", Some(100.0)),
+                ("monthly", Some(52.0))
+            ]
+        );
         assert_eq!(snapshot.windows[1].status.as_deref(), Some("rate-limited"));
-        assert_eq!(snapshot.windows[1].reset_at.as_deref(), Some("2026-12-07T00:00:00Z"));
+        assert_eq!(
+            snapshot.windows[1].reset_at.as_deref(),
+            Some("2026-12-07T00:00:00Z")
+        );
     }
 
     #[test]
@@ -5527,7 +5881,7 @@ mod tests {
             "openai_codex",
             "openai_codex",
             ProviderQuotaSource::OpenaiCodex,
-            json!({"plan_type": plan}),
+            json!({"plan_type": plan, "rate_limit": {"primary_window": {"used_percent": 25.0}}}),
         )
     }
 
@@ -5542,7 +5896,7 @@ mod tests {
         let prior = test_codex_quota("Observed");
         seed_provider_quota(&gcx, prior.clone()).await;
 
-        let snapshot = provider_quota_with_fetch(&gcx, name, name, true, |_| async {
+        let snapshot = provider_quota_with_fetch(&gcx, name, name, true, |_, _| async {
             ProviderQuotaSnapshot::error(
                 name,
                 name,
@@ -5557,7 +5911,7 @@ mod tests {
         assert_eq!(snapshot.fetched_at, prior.fetched_at);
         assert_eq!(snapshot.error.as_deref(), Some("temporary failure"));
 
-        let cached = provider_quota_with_fetch(&gcx, name, name, false, |_| async {
+        let cached = provider_quota_with_fetch(&gcx, name, name, false, |_, _| async {
             panic!("a same-identity failed refresh must not replace the existing entry");
         })
         .await;
@@ -5582,7 +5936,7 @@ mod tests {
                     "openai_codex",
                     "openai_codex",
                     true,
-                    |provider| async move {
+                    |provider, _| async move {
                         let provider = provider
                             .as_any()
                             .downcast_ref::<OpenAICodexProvider>()
@@ -5613,7 +5967,7 @@ mod tests {
             "openai_codex",
             "openai_codex",
             false,
-            |provider| async move {
+            |provider, _| async move {
                 let provider = provider
                     .as_any()
                     .downcast_ref::<OpenAICodexProvider>()
@@ -5632,7 +5986,7 @@ mod tests {
         assert!(failed.plan.is_none());
         assert!(!failed.stale);
         let current =
-            provider_quota_with_fetch(&gcx, "openai_codex", "openai_codex", true, |_| async {
+            provider_quota_with_fetch(&gcx, "openai_codex", "openai_codex", true, |_, _| async {
                 test_codex_quota("New response")
             })
             .await;
@@ -5644,7 +5998,7 @@ mod tests {
         assert!(displaced.plan.is_none());
         assert!(displaced.error.is_none());
         let cached =
-            provider_quota_with_fetch(&gcx, "openai_codex", "openai_codex", false, |_| async {
+            provider_quota_with_fetch(&gcx, "openai_codex", "openai_codex", false, |_, _| async {
                 panic!("current cache entry should survive the displaced completion");
             })
             .await;
@@ -5667,7 +6021,7 @@ mod tests {
                     "openai_codex",
                     "openai_codex",
                     true,
-                    |_| async move {
+                    |_, _| async move {
                         sent.send(()).unwrap();
                         held.await.unwrap();
                         ProviderQuotaSnapshot::error(
@@ -5684,7 +6038,7 @@ mod tests {
         received.await.unwrap();
         let deleting = gcx.quota_cache.lock().await.begin_delete("openai_codex");
         let blocked =
-            provider_quota_with_fetch(&gcx, "openai_codex", "openai_codex", true, |_| async {
+            provider_quota_with_fetch(&gcx, "openai_codex", "openai_codex", true, |_, _| async {
                 panic!("a deleting provider must not use the former credential");
             })
             .await;
@@ -5723,7 +6077,7 @@ mod tests {
         config_store::write_provider_config(&gcx.config_dir, name, settings("new-auth-fixture"))
             .await
             .unwrap();
-        let result = provider_quota_with_fetch(&gcx, name, name, false, |_| async {
+        let result = provider_quota_with_fetch(&gcx, name, name, false, |_, _| async {
             panic!("must not fetch with the live credential displaced on disk");
         })
         .await;
@@ -5733,7 +6087,7 @@ mod tests {
         reload_provider_from_disk(gcx.clone(), name, &gcx.config_dir)
             .await
             .unwrap();
-        let result = provider_quota_with_fetch(&gcx, name, name, false, |provider| async move {
+        let result = provider_quota_with_fetch(&gcx, name, name, false, |provider, _| async move {
             let codex = provider
                 .as_any()
                 .downcast_ref::<OpenAICodexProvider>()

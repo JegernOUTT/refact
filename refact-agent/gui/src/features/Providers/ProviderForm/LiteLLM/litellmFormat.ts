@@ -29,9 +29,11 @@ export function formatUsd(value: number, currency?: string | null): string {
   }
 }
 
-export function formatCount(value: number | null | undefined): string {
+export function formatCount(
+  value: number | null | undefined,
+): string | undefined {
   if (value === null || value === undefined || !Number.isFinite(value)) {
-    return "Not reported";
+    return undefined;
   }
   return value.toLocaleString(undefined, { maximumFractionDigits: 0 });
 }
@@ -47,8 +49,8 @@ export function formatLimit(
   holder: object,
   key: string,
   value: number | null | undefined,
-): string {
-  if (!(key in holder) || value === undefined) return "Not reported";
+): string | undefined {
+  if (!(key in holder) || value === undefined) return undefined;
   if (value === null) return "No limit";
   return formatCount(value);
 }

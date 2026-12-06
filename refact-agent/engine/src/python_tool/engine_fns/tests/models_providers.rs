@@ -158,7 +158,8 @@ async fn providers_available_models_falls_back_without_network() {
 
 #[tokio::test]
 async fn providers_status_uses_a_fresh_cached_quota_and_redacts_blobs() {
-    let (_dir, app, _) = fixture().await;
+    let (dir, app, _) = fixture().await;
+    commit_agent_policy(&app, &dir.path().join("project")).await;
     create_provider(
         &app,
         "openai_2",
@@ -171,13 +172,12 @@ async fn providers_status_uses_a_fresh_cached_quota_and_redacts_blobs() {
     snapshot.plan = Some("zone plan".into());
     snapshot.litellm = Some(json!({"api_key":"zonesecretblob","spend":3}));
     crate::providers::http::seed_provider_quota(&app.gcx, snapshot).await;
-    let out = result(
-        &run(
-            &app,
-            "(await engine('providers.status', provider='openai_2'))['data']",
-        )
-        .await,
-    );
+    let message = run(
+        &app,
+        "(await engine('providers.status', provider='openai_2'))['data']",
+    ).await;
+    assert_ne!(message.tool_failed, Some(true), "{:?}", message.extra);
+    let out = result(&message);
     assert_eq!(out["quotas"][0]["plan"], "zone plan", "{out}");
     assert_eq!(out["quotas"][0]["litellm"]["spend"], 3);
     assert!(!out.to_string().contains("zonesecret"), "{out}");

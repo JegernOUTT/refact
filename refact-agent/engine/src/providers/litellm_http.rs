@@ -91,16 +91,21 @@ async fn identity_is_current(
     gcx: &Arc<GlobalContext>,
     instance: &str,
     revision: &str,
-    fingerprint: &str,
+    fingerprint: Option<&str>,
 ) -> bool {
     let Ok(current) = resolve_provider(gcx, instance).await else {
         return false;
     };
-    configuration(&current).is_ok_and(|value| value == revision)
-        && current
-            .identity_fingerprint(instance)
-            .await
-            .is_ok_and(|value| value == fingerprint)
+    if !configuration(&current).is_ok_and(|value| value == revision)
+        || current.identity_fingerprint(instance).await.ok().as_deref() != fingerprint
+    {
+        return false;
+    }
+    // Resolving a command-backed bearer can await while the provider is edited.
+    resolve_provider(gcx, instance)
+        .await
+        .and_then(|provider| configuration(&provider))
+        .is_ok_and(|value| value == revision)
 }
 
 pub(super) fn invalidate(gcx: &Arc<GlobalContext>, instance: &str) {
@@ -143,7 +148,7 @@ pub(super) async fn account(
         {
             let mut value = entry.value.clone();
             attach_observed(&provider, instance, gcx, &mut value).await;
-            if !identity_is_current(gcx, instance, &revision, &fingerprint).await {
+            if !identity_is_current(gcx, instance, &revision, Some(&fingerprint)).await {
                 return Ok(unavailable(
                     "unavailable",
                     "LiteLLM identity changed while loading account data; refresh to retry",
@@ -152,12 +157,14 @@ pub(super) async fn account(
             return Ok(value);
         }
     }
-    let snapshot = provider.fetch_account(instance).await;
-    let current = resolve_provider(gcx, instance).await?;
-    if configuration(&current)? != revision
-        || current.identity_fingerprint(instance).await.ok().as_deref()
-            != Some(fingerprint.as_str())
-    {
+    let (snapshot, used_identity) = provider.fetch_account_with_identity(instance).await;
+    let Some(used_identity) = used_identity else {
+        return Ok(unavailable(
+            "unavailable",
+            "LiteLLM identity changed while loading account data; refresh to retry",
+        ));
+    };
+    if !identity_is_current(gcx, instance, &revision, Some(&used_identity)).await {
         return Ok(unavailable(
             "unavailable",
             "LiteLLM identity changed while loading account data; refresh to retry",
@@ -170,9 +177,10 @@ pub(super) async fn account(
         )
     })?;
     if value.get("state").and_then(Value::as_str) == Some("unavailable") {
-        if let Some(entry) =
-            prior.filter(|entry| entry.value.get("state").and_then(Value::as_str) == Some("ok"))
-        {
+        if let Some(entry) = prior.filter(|entry| {
+            entry.identity == used_identity
+                && entry.value.get("state").and_then(Value::as_str) == Some("ok")
+        }) {
             let message = value.get("message").cloned();
             value = entry.value;
             value["stale"] = json!(true);
@@ -193,14 +201,14 @@ pub(super) async fn account(
             key,
             AccountEntry {
                 configuration: revision.clone(),
-                identity: fingerprint.clone(),
+                identity: used_identity.clone(),
                 value: value.clone(),
                 inserted: Instant::now(),
             },
         );
     }
     attach_observed(&provider, instance, gcx, &mut value).await;
-    if !identity_is_current(gcx, instance, &revision, &fingerprint).await {
+    if !identity_is_current(gcx, instance, &revision, Some(&used_identity)).await {
         return Ok(unavailable(
             "unavailable",
             "LiteLLM identity changed while loading account data; refresh to retry",
@@ -260,17 +268,18 @@ pub(super) async fn usage(
 ) -> Result<Value, ScratchError> {
     use refact_providers::litellm_usage::{LiteLLMUsageQuery, LiteLLMUsageScope};
     let today = Utc::now().date_naive();
-    let scope = match query.scope.as_deref().unwrap_or("key") {
-        "key" => LiteLLMUsageScope::Key,
-        "user" => LiteLLMUsageScope::User,
-        "team" => LiteLLMUsageScope::Team,
-        _ => {
-            return Err(ScratchError::new(
-                StatusCode::BAD_REQUEST,
-                "Invalid LiteLLM usage scope".to_string(),
-            ))
-        }
-    };
+    let scope = query
+        .scope
+        .as_deref()
+        .map(|value| {
+            LiteLLMUsageScope::parse(value).ok_or_else(|| {
+                ScratchError::new(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid LiteLLM usage scope".into(),
+                )
+            })
+        })
+        .transpose()?;
     let query = LiteLLMUsageQuery::new(
         query.start.unwrap_or(today - chrono::TimeDelta::days(6)),
         query.end.unwrap_or(today),
@@ -281,12 +290,8 @@ pub(super) async fn usage(
     .map_err(|error| ScratchError::new(StatusCode::BAD_REQUEST, error.message))?;
     let provider = resolve_provider(gcx, instance).await?;
     let revision = configuration(&provider)?;
-    let identity = provider.identity_fingerprint(instance).await.ok();
-    let report = provider.fetch_usage(instance, &query).await;
-    let current = resolve_provider(gcx, instance).await?;
-    if revision != configuration(&current)?
-        || identity != current.identity_fingerprint(instance).await.ok()
-    {
+    let (report, used_identity) = provider.fetch_usage_with_identity(instance, &query).await;
+    if !identity_is_current(gcx, instance, &revision, used_identity.as_deref()).await {
         return Err(ScratchError::new(
             StatusCode::CONFLICT,
             "LiteLLM identity changed while loading usage".to_string(),
@@ -373,6 +378,7 @@ pub(super) fn quota(instance: &str, details: Value) -> ProviderQuotaSnapshot {
             unit: None,
         });
         for name in [
+            "max_parallel_requests",
             "budget_reset_at",
             "expires_at",
             "blocked",
@@ -382,7 +388,14 @@ pub(super) fn quota(instance: &str, details: Value) -> ProviderQuotaSnapshot {
             let Some(value) = subject.get(name) else {
                 continue;
             };
-            if let Ok(value) = serde_json::from_value(value.clone()) {
+            let value = if value.is_null()
+                && matches!(name, "rpm_limit" | "tpm_limit" | "max_parallel_requests")
+            {
+                Ok(ProviderQuotaFactValue::String("Unlimited".into()))
+            } else {
+                serde_json::from_value(value.clone())
+            };
+            if let Ok(value) = value {
                 facts.push(ProviderQuotaFact {
                     id: name.to_string(),
                     label: name.replace('_', " "),
@@ -420,6 +433,7 @@ pub(super) fn quota(instance: &str, details: Value) -> ProviderQuotaSnapshot {
                     .and_then(Value::as_bool)
                     .filter(|overage| *overage)
                     .map(|_| "over_budget".to_string()),
+                unit: Some("USD".into()),
             });
         }
     }

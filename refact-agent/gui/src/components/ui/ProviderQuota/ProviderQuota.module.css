@@ -9,6 +9,7 @@
 .header {
   display: flex;
   min-width: 0;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
   gap: var(--rf-space-3);
@@ -17,6 +18,7 @@
 .labelGroup {
   display: inline-flex;
   min-width: 0;
+  max-width: 100%;
   align-items: center;
   gap: var(--rf-space-2);
 }
@@ -29,15 +31,15 @@
 
 .label {
   min-width: 0;
-  overflow: hidden;
+  overflow-wrap: anywhere;
   color: var(--rf-color-fg);
   font-weight: var(--rf-weight-medium);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .value {
-  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   color: var(--rf-color-fg);
   font-weight: var(--rf-weight-semibold);
 }

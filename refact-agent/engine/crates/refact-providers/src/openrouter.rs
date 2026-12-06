@@ -58,6 +58,32 @@ pub struct OpenRouterQuotaInfo {
     pub limit: Option<f64>,
     pub usage: Option<f64>,
     pub limit_remaining: Option<f64>,
+    pub limit_reset: Option<String>,
+    pub usage_daily: Option<f64>,
+    pub usage_weekly: Option<f64>,
+    pub usage_monthly: Option<f64>,
+    pub byok_usage: Option<f64>,
+    pub byok_usage_daily: Option<f64>,
+    pub byok_usage_weekly: Option<f64>,
+    pub byok_usage_monthly: Option<f64>,
+    pub include_byok_in_limit: Option<bool>,
+    pub is_free_tier: Option<bool>,
+    pub free_model_daily_requests: Option<OpenRouterQuotaMeter>,
+    pub effective_budget: Option<OpenRouterQuotaMeter>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
+pub struct OpenRouterQuotaMeter {
+    #[serde(alias = "limit_usd")]
+    pub limit: Option<f64>,
+    #[serde(alias = "spend_usd")]
+    pub used: Option<f64>,
+    #[serde(alias = "remaining_usd")]
+    pub remaining: Option<f64>,
+    pub resets_at: Option<String>,
+    pub scope: Option<String>,
+    pub reset_interval: Option<String>,
+    pub include_byok: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,17 +96,26 @@ pub struct OpenRouterHealthInfo {
 
 impl OpenRouterProvider {
     fn quota_info_from_key_json(key_json: &serde_json::Value) -> OpenRouterQuotaInfo {
-        let key_data = key_json.get("data");
+        let key_data = &key_json["data"];
+        let number = |key: &str| key_data.get(key).and_then(serde_json::Value::as_f64);
+        let flag = |key: &str| key_data.get(key).and_then(serde_json::Value::as_bool);
+        let meter = |key: &str| serde_json::from_value(key_data[key].clone()).ok();
         OpenRouterQuotaInfo {
-            limit: key_data
-                .and_then(|data| data.get("limit"))
-                .and_then(|value| value.as_f64()),
-            usage: key_data
-                .and_then(|data| data.get("usage"))
-                .and_then(|value| value.as_f64()),
-            limit_remaining: key_data
-                .and_then(|data| data.get("limit_remaining"))
-                .and_then(|value| value.as_f64()),
+            limit: number("limit"),
+            usage: number("usage"),
+            limit_remaining: number("limit_remaining"),
+            limit_reset: key_data["limit_reset"].as_str().map(str::to_owned),
+            usage_daily: number("usage_daily"),
+            usage_weekly: number("usage_weekly"),
+            usage_monthly: number("usage_monthly"),
+            byok_usage: number("byok_usage"),
+            byok_usage_daily: number("byok_usage_daily"),
+            byok_usage_weekly: number("byok_usage_weekly"),
+            byok_usage_monthly: number("byok_usage_monthly"),
+            include_byok_in_limit: flag("include_byok_in_limit"),
+            is_free_tier: flag("is_free_tier"),
+            free_model_daily_requests: meter("free_model_daily_requests"),
+            effective_budget: meter("effective_budget"),
         }
     }
 
@@ -950,6 +985,11 @@ mod tests {
                 "limit": 100.0,
                 "usage": 35.0,
                 "limit_remaining": 65.0,
+                "limit_reset": "monthly",
+                "usage_daily": 5.0,
+                "include_byok_in_limit": false,
+                "effective_budget": {"scope":"member", "limit_usd":15.0,"spend_usd":2.0,"remaining_usd":13.0},
+                "free_model_daily_requests": {"limit":50,"used":10,"remaining":40},
                 "total_credits": 999.0,
                 "total_usage": 998.0
             }
@@ -958,6 +998,14 @@ mod tests {
         assert_eq!(quota.limit, Some(100.0));
         assert_eq!(quota.usage, Some(35.0));
         assert_eq!(quota.limit_remaining, Some(65.0));
+        assert_eq!(quota.limit_reset.as_deref(), Some("monthly"));
+        assert_eq!(quota.usage_daily, Some(5.0));
+        assert_eq!(quota.include_byok_in_limit, Some(false));
+        assert_eq!(quota.effective_budget.unwrap().remaining, Some(13.0));
+        assert_eq!(
+            quota.free_model_daily_requests.unwrap().remaining,
+            Some(40.0)
+        );
     }
 
     #[test]

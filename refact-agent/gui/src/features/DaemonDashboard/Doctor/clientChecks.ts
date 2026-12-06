@@ -171,6 +171,7 @@ export function quotaFinding(
   project: DoctorProject,
   providerName: string,
   info: OpenRouterAccountInfoResponse,
+  meter?: { id: string; label: string },
 ): DoctorFinding | null {
   const { limit, remaining, usage } = info.data;
   const exhausted =
@@ -181,11 +182,16 @@ export function quotaFinding(
       usage >= limit);
   if (!exhausted) return null;
   return {
-    id: `quota_429:${project.projectId}:${providerName}`,
+    id: `quota:${project.projectId}:${providerName}:${
+      meter?.id ?? "account-info"
+    }`,
     severity: "warning",
-    message: `Token plan exhausted for ${providerName} on ${project.projectSlug}`,
-    detail:
-      "The provider account has no remaining credits. Requests will fail with 429 until the plan is upgraded or credits are added.",
+    message: `Quota reached for ${providerName} on ${project.projectSlug}: ${
+      meter?.label ?? "reported budget"
+    }`,
+    detail: meter
+      ? "This meter has no remaining allowance. Other limits and budgets may still have room."
+      : "The provider reported an exhausted budget. Check the provider’s quota details for its scope and reset.",
     fix: {
       kind: "open_project_providers",
       projectId: project.projectId,

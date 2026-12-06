@@ -48,6 +48,28 @@ export function useQuotaSnapshotStale(
   return stale;
 }
 
+export function useQuotaExpiryClock(
+  snapshots: readonly Pick<ProviderQuotaSnapshot, "stale_after" | "stale">[],
+): number {
+  const [tick, setTick] = useState(0);
+  const now = Date.now();
+  const next = snapshots.reduce((deadline, snapshot) => {
+    const expires = Date.parse(snapshot.stale_after ?? "");
+    return !snapshot.stale && expires > now
+      ? Math.min(deadline, expires)
+      : deadline;
+  }, Infinity);
+  useEffect(() => {
+    if (!Number.isFinite(next)) return;
+    const timer = setTimeout(
+      () => setTick((value) => value + 1),
+      Math.max(1, next - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [next, tick]);
+  return now;
+}
+
 export function useProviderQuotas(enabled = true) {
   const query = useBusProjection<ProviderQuotaListResponse>(
     enabled ? quota : undefined,

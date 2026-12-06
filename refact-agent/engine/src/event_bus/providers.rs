@@ -123,16 +123,32 @@ pub(crate) async fn handle_v1_provider_quotas_refresh(
         .into_response()
 }
 
-fn quota_supported(base: &str) -> bool {
+fn quota_supported(provider: &dyn crate::providers::traits::ProviderTrait) -> bool {
+    let base = provider.base_provider_name();
+    match base {
+        "zhipu" => {
+            return provider
+                .as_any()
+                .downcast_ref::<crate::providers::zhipu::ZhipuProvider>()
+                .is_some_and(|p| p.quota_endpoint().is_some())
+        }
+        "opencode" => {
+            return provider
+                .as_any()
+                .downcast_ref::<crate::providers::opencode::OpenCodeProvider>()
+                .is_some_and(|p| p.effective_usage_endpoint().is_some())
+        }
+        "claude_code" => {
+            return provider
+                .as_any()
+                .downcast_ref::<crate::providers::claude_code::ClaudeCodeProvider>()
+                .is_some_and(|p| p.is_subscription())
+        }
+        _ => {}
+    }
     matches!(
         base,
-        "claude_code"
-            | "openai_codex"
-            | "openrouter"
-            | "opencode"
-            | "google_antigravity"
-            | "xai_oauth"
-            | "litellm"
+        "openai_codex" | "openrouter" | "google_antigravity" | "xai_oauth" | "litellm"
     )
 }
 
@@ -173,6 +189,9 @@ pub(crate) fn publish_quota(
         .take(MAX_QUOTA_ROWS)
         .map(|(&name, provider)| {
             let base = provider.base_provider_name();
+            if !quota_supported(*provider) {
+                return QuotaObservation::pending(name, base, QuotaUnavailableReason::Unsupported);
+            }
             cache
                 .observations()
                 .get(name)
@@ -181,15 +200,7 @@ pub(crate) fn publish_quota(
                 })
                 .map(|(_, value)| value.clone())
                 .unwrap_or_else(|| {
-                    QuotaObservation::pending(
-                        name,
-                        base,
-                        if quota_supported(base) {
-                            QuotaUnavailableReason::NotObserved
-                        } else {
-                            QuotaUnavailableReason::Unsupported
-                        },
-                    )
+                    QuotaObservation::pending(name, base, QuotaUnavailableReason::NotObserved)
                 })
         })
         .collect();
@@ -382,7 +393,7 @@ pub(crate) fn start(gcx: &Arc<GlobalContext>) -> [JoinHandle<()>; 2] {
                     if !first
                         && revision.get(id) != previous.get(id)
                         && provider.has_credentials()
-                        && quota_supported(provider.base_provider_name())
+                        && quota_supported(provider)
                         && provider.base_provider_name() != "xai_oauth"
                     {
                         refresh.quota_refresh.enqueue(Some(id.to_owned()), false);
@@ -450,7 +461,7 @@ async fn refresh_batch(gcx: &Arc<GlobalContext>, queue: &RefreshQueue) {
             let base = provider.base_provider_name();
             (!provider.is_hidden_from_list()
                 && provider.has_credentials()
-                && quota_supported(base)
+                && quota_supported(provider)
                 && base != "xai_oauth"
                 && (wanted.all || wanted.named.contains(name)))
             .then(|| (name.to_owned(), base.to_owned()))

@@ -156,7 +156,7 @@ pub struct OpenAICodexResetRedeem {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OpenAICodexCredits {
-    pub balance: f64,
+    pub balance: Option<f64>,
     pub unlimited: bool,
     pub has_credits: bool,
     pub granted: Option<f64>,
@@ -652,7 +652,7 @@ impl OpenAICodexProvider {
     fn parse_credits(c: &Value) -> OpenAICodexCredits {
         let balance = Self::field(c, &["balance", "remaining", "remaining_credits"])
             .and_then(Self::as_f64_loose)
-            .unwrap_or(0.0);
+            .filter(|value| value.is_finite());
         OpenAICodexCredits {
             balance,
             unlimited: Self::field(c, &["unlimited", "is_unlimited"])
@@ -660,7 +660,7 @@ impl OpenAICodexProvider {
                 .unwrap_or(false),
             has_credits: Self::field(c, &["has_credits", "hasCredits"])
                 .and_then(Value::as_bool)
-                .unwrap_or(balance > 0.0),
+                .unwrap_or_else(|| balance.is_some_and(|balance| balance > 0.0)),
             granted: Self::field(c, &["granted", "total_granted", "total"])
                 .and_then(Self::as_f64_loose),
             used: Self::field(c, &["used", "total_used"]).and_then(Self::as_f64_loose),
@@ -2085,7 +2085,7 @@ http_response_header_retry_timeout_seconds: "7"
         );
 
         let credits = usage.credits.unwrap();
-        assert_eq!(credits.balance, 0.0);
+        assert_eq!(credits.balance, Some(0.0));
         assert!(!credits.has_credits);
         assert!(!credits.unlimited);
         assert_eq!(credits.overage_limit_reached, Some(true));

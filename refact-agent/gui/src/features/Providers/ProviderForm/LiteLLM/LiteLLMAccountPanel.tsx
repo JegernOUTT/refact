@@ -26,6 +26,7 @@ import {
 import styles from "./LiteLLM.module.css";
 
 function Fact({ label, value }: { label: string; value: React.ReactNode }) {
+  if (value == null || value === "") return null;
   return (
     <div className={styles.fact}>
       <dt>{label}</dt>
@@ -34,18 +35,18 @@ function Fact({ label, value }: { label: string; value: React.ReactNode }) {
   );
 }
 
-function spendText(subject: LiteLLMAccountSubject): string {
+function spendText(subject: LiteLLMAccountSubject): string | undefined {
   const spend = subject.spend;
   if (!spend || spend.state === "unknown" || spend.state === "absent") {
-    return "Not reported";
+    return undefined;
   }
-  if (spend.value === null || spend.value === undefined) return "Not reported";
+  if (spend.value === null || spend.value === undefined) return undefined;
   return formatUsd(spend.value, subject.currency);
 }
 
-function budgetText(subject: LiteLLMAccountSubject): string {
+function budgetText(subject: LiteLLMAccountSubject): string | undefined {
   const budget = subject.max_budget;
-  if (!budget) return "Not reported";
+  if (!budget) return undefined;
   switch (budget.kind) {
     case "unlimited":
       return "Unlimited";
@@ -54,18 +55,16 @@ function budgetText(subject: LiteLLMAccountSubject): string {
     case "limited":
       return typeof budget.value === "number"
         ? formatUsd(budget.value, subject.currency)
-        : "Not reported";
+        : undefined;
     default:
       return "Unknown";
   }
 }
 
-function remainingText(subject: LiteLLMAccountSubject): string {
+function remainingText(subject: LiteLLMAccountSubject): string | undefined {
   const remaining = subject.remaining;
   if (!remaining || typeof remaining.value !== "number") {
-    return subject.max_budget?.kind === "unlimited"
-      ? "Not applicable"
-      : "Not reported";
+    return undefined;
   }
   const value = formatUsd(remaining.value, subject.currency);
   const notes = [
@@ -108,6 +107,31 @@ const SubjectCard: React.FC<{ subject: LiteLLMAccountSubject }> = ({
   const showFigures = subject.state === "ok";
   const resetAt = formatWhen(subject.budget_reset_at);
   const expiresAt = formatWhen(subject.expires_at);
+  const spend = spendText(subject);
+  const budget = budgetText(subject);
+  const modelRows = (subject.model_limits ?? [])
+    .map((limit) => ({
+      model: limit.model,
+      values: [
+        typeof limit.max_budget === "number"
+          ? formatUsd(limit.max_budget, subject.currency)
+          : undefined,
+        typeof limit.spend === "number"
+          ? formatUsd(limit.spend, subject.currency)
+          : undefined,
+        limit.budget_duration,
+        formatLimit(limit, "rpm_limit", limit.rpm_limit),
+        formatLimit(limit, "tpm_limit", limit.tpm_limit),
+      ],
+    }))
+    .filter((row) => row.values.some((value) => value != null && value !== ""));
+  const columns = ["Budget", "Spend", "Budget duration", "RPM", "TPM"]
+    .map((label, index) => ({ label, index }))
+    .filter(({ index }) =>
+      modelRows.some(
+        (row) => row.values[index] != null && row.values[index] !== "",
+      ),
+    );
   return (
     <section
       className={styles.card}
@@ -130,28 +154,29 @@ const SubjectCard: React.FC<{ subject: LiteLLMAccountSubject }> = ({
       {explanation ? <div className={styles.notice}>{explanation}</div> : null}
       {showFigures ? (
         <>
-          <ProviderQuota
-            label="Spend"
-            value={`${spendText(subject)} of ${budgetText(subject)}`}
-            usedPercent={percent}
-            tone={tone}
-            meta={
-              percent !== undefined && percent > 100
-                ? `${Math.round(percent)}% of budget`
-                : undefined
-            }
-          />
-          <dl className={styles.facts}>
-            <Fact label="Spend" value={spendText(subject)} />
-            <Fact label="Max budget" value={budgetText(subject)} />
-            <Fact label="Remaining" value={remainingText(subject)} />
-            <Fact label="Budget resets" value={resetAt ?? "Not reported"} />
-            <Fact
-              label="Budget duration"
-              value={subject.budget_duration ?? "Not reported"}
+          {spend != null &&
+          budget != null &&
+          subject.max_budget?.kind === "limited" ? (
+            <ProviderQuota
+              label="Spend"
+              value={`${spend} of ${budget}`}
+              usedPercent={percent}
+              tone={tone}
+              meta={
+                percent !== undefined && percent > 100
+                  ? `${Math.round(percent)}% of budget`
+                  : undefined
+              }
             />
+          ) : null}
+          <dl className={styles.facts}>
+            <Fact label="Spend" value={spend} />
+            <Fact label="Max budget" value={budget} />
+            <Fact label="Remaining" value={remainingText(subject)} />
+            <Fact label="Budget resets" value={resetAt} />
+            <Fact label="Budget duration" value={subject.budget_duration} />
             {subject.scope === "key" ? (
-              <Fact label="Key expires" value={expiresAt ?? "Not reported"} />
+              <Fact label="Key expires" value={expiresAt} />
             ) : null}
             <Fact
               label="Configured RPM limit"
@@ -170,39 +195,27 @@ const SubjectCard: React.FC<{ subject: LiteLLMAccountSubject }> = ({
               )}
             />
           </dl>
-          {subject.model_limits && subject.model_limits.length > 0 ? (
+          {modelRows.length > 0 ? (
             <div className={styles.tableWrap}>
               <table className={styles.table}>
                 <caption className={styles.meta}>Per-model limits</caption>
                 <thead>
                   <tr>
                     <th scope="col">Model</th>
-                    <th scope="col" className={styles.numeric}>
-                      Budget
-                    </th>
-                    <th scope="col" className={styles.numeric}>
-                      RPM
-                    </th>
-                    <th scope="col" className={styles.numeric}>
-                      TPM
-                    </th>
+                    {columns.map(({ label }) => (
+                      <th scope="col" key={label}>
+                        {label}
+                      </th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody>
-                  {subject.model_limits.map((limit) => (
-                    <tr key={limit.model}>
-                      <th scope="row">{limit.model}</th>
-                      <td className={styles.numeric}>
-                        {typeof limit.max_budget === "number"
-                          ? formatUsd(limit.max_budget, subject.currency)
-                          : "Not reported"}
-                      </td>
-                      <td className={styles.numeric}>
-                        {formatLimit(limit, "rpm_limit", limit.rpm_limit)}
-                      </td>
-                      <td className={styles.numeric}>
-                        {formatLimit(limit, "tpm_limit", limit.tpm_limit)}
-                      </td>
+                  {modelRows.map((row) => (
+                    <tr key={row.model}>
+                      <th scope="row">{row.model}</th>
+                      {columns.map(({ label, index }) => (
+                        <td key={label}>{row.values[index] ?? "—"}</td>
+                      ))}
                     </tr>
                   ))}
                 </tbody>
@@ -248,17 +261,23 @@ const HeadroomCard: React.FC<{ headroom: LiteLLMObservedHeadroom }> = ({
           label="Requests limit"
           value={formatCount(headroom.requests_limit)}
         />
-        <Fact label="Requests reset" value={requestsReset ?? "Not reported"} />
+        <Fact label="Requests reset" value={requestsReset} />
         <Fact
           label="Tokens remaining"
           value={formatCount(headroom.tokens_remaining)}
         />
         <Fact label="Tokens limit" value={formatCount(headroom.tokens_limit)} />
-        <Fact label="Tokens reset" value={tokensReset ?? "Not reported"} />
+        <Fact label="Tokens reset" value={tokensReset} />
         {typeof headroom.response_cost === "number" ? (
           <Fact
             label="Last response cost"
             value={formatUsd(headroom.response_cost)}
+          />
+        ) : null}
+        {typeof headroom.key_spend === "number" ? (
+          <Fact
+            label="Key spend reported by gateway"
+            value={formatUsd(headroom.key_spend)}
           />
         ) : null}
         {expires ? <Fact label="Observation expires" value={expires} /> : null}

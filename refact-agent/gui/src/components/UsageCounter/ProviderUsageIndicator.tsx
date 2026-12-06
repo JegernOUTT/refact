@@ -28,6 +28,12 @@ import {
   clampPercent,
   formatLimitWindowSeconds,
   formatQuotaMeta,
+  formatQuotaWindowValue,
+  reportedQuotaFacts,
+  reportedQuotaWindows,
+  quotaUnavailableText,
+  quotaWindowBlocked,
+  quotaWindowInactive,
   formatResetAfterSeconds,
   formatResetAt,
   formatUsagePercent,
@@ -99,22 +105,6 @@ function formatAmount(value: number): string {
   );
 }
 
-function windowValue(
-  window: ProviderQuotaWindow,
-  money: (value: number) => string = formatAmount,
-): string {
-  if (window.used != null && window.limit != null) {
-    return `${money(window.used)} / ${money(window.limit)}`;
-  }
-  if (window.remaining != null) {
-    return `${money(window.remaining)} remaining`;
-  }
-  if (window.used_percent != null) {
-    return formatUsagePercent(window.used_percent);
-  }
-  return "Not reported";
-}
-
 function sentenceCase(label: string): string {
   return label.charAt(0).toUpperCase() + label.slice(1);
 }
@@ -148,6 +138,7 @@ function snapshotPercent(
 ): number | undefined {
   if (!snapshot?.available) return undefined;
   const percentages = snapshot.windows
+    .filter((window) => !quotaWindowInactive(window))
     .map((window) => window.used_percent)
     .filter((value): value is number => value != null);
   return percentages.length > 0 ? Math.max(...percentages) : undefined;
@@ -165,6 +156,8 @@ export const SnapshotRows: React.FC<{
   stale?: boolean;
 }> = ({ snapshot, stale = snapshot.stale }) => {
   const observedAt = snapshot.observed_at ?? snapshot.fetched_at;
+  const windows = reportedQuotaWindows(snapshot.windows);
+  const facts = reportedQuotaFacts(snapshot.facts);
   return (
     <>
       {stale ? (
@@ -180,31 +173,29 @@ export const SnapshotRows: React.FC<{
         <>
           <KitKeyValue label="Quota status" value="Unavailable" />
           {snapshot.error ? null : (
-            <KitNote>
-              {snapshot.reason === "not_observed"
-                ? "No quota snapshot yet. Refresh to request one."
-                : snapshot.reason === "unsupported"
-                  ? "This provider does not report quota data."
-                  : snapshot.reason === "refresh_failed"
-                    ? "The last quota refresh failed."
-                    : "This provider did not report quota data"}
-            </KitNote>
+            <KitNote>{quotaUnavailableText(snapshot)}</KitNote>
           )}
         </>
       ) : null}
-      {snapshot.windows.map((window) => {
+      {windows.map((window) => {
         const meta = windowMeta(window);
-        const money = snapshot.source === "litellm" ? formatUsd : formatAmount;
         return (
           <React.Fragment key={`window:${window.id}`}>
             <KitKeyValue
               label={sentenceCase(window.label)}
-              value={windowValue(window, money)}
+              value={formatQuotaWindowValue(
+                window,
+                snapshot.source === "litellm" ? formatUsd : undefined,
+              )}
             />
             {window.used_percent != null ? (
               <KitProgress
                 value={clampPercent(window.used_percent)}
-                tone={quotaTone(window.used_percent)}
+                tone={
+                  quotaWindowBlocked(window)
+                    ? "danger"
+                    : quotaTone(window.used_percent)
+                }
                 label={window.label}
               />
             ) : null}
@@ -212,16 +203,14 @@ export const SnapshotRows: React.FC<{
           </React.Fragment>
         );
       })}
-      {snapshot.facts.map((fact) => (
+      {facts.map((fact) => (
         <KitKeyValue
           key={`fact:${fact.id}`}
           label={sentenceCase(fact.label)}
           value={factValue(fact, snapshot.source === "litellm")}
         />
       ))}
-      {snapshot.available &&
-      snapshot.windows.length === 0 &&
-      snapshot.facts.length === 0 ? (
+      {snapshot.available && windows.length === 0 && facts.length === 0 ? (
         <KitStaticRow tone="muted" label="No quota details reported" />
       ) : null}
       <KitDivider />
@@ -252,20 +241,25 @@ export const ProviderUsageIndicatorContent: React.FC<{
   const snapshot = quotaQuery.data?.quota;
   const percent = snapshotPercent(snapshot);
   const expired = useQuotaSnapshotStale(snapshot);
-  const quotaError = quotaQuery.isError || Boolean(snapshot?.error);
+  const quotaError =
+    quotaQuery.isError ||
+    Boolean(snapshot?.error) ||
+    snapshot?.reason === "refresh_failed";
   const stale = Boolean(
     snapshot?.available && (expired || snapshot.stale || quotaError),
   );
   const usage = percent != null ? formatUsagePercent(percent) : undefined;
   const stateLabel = stale
     ? formatQuotaMeta(["Stale quota", usage])
-    : quotaError
-      ? "Quota error"
-      : snapshot?.available
-        ? usage ?? "Usage unknown"
-        : quotaQuery.isFetching
-          ? "Loading quota"
-          : "Quota unavailable";
+    : snapshot?.reason === "unsupported"
+      ? "Quota not tracked"
+      : quotaError
+        ? "Quota error"
+        : snapshot?.available
+          ? usage ?? "Usage unknown"
+          : quotaQuery.isFetching
+            ? "Loading quota"
+            : "Quota unavailable";
 
   return (
     <Popover

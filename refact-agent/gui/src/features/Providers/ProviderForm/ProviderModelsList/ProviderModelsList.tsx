@@ -184,7 +184,7 @@ export const ProviderModelsList: FC<ProviderModelsListProps> = ({
       {credits && typeof credits.remaining === "number" ? (
         <div className={styles.notice} role="status">
           <Icon icon={Info} size="sm" tone="accent" />
-          OpenRouter balance: {credits.remaining.toFixed(2)}
+          OpenRouter API key budget remaining: {credits.remaining.toFixed(2)}
           {typeof credits.limit === "number"
             ? ` / ${credits.limit.toFixed(2)}`
             : ""}{" "}

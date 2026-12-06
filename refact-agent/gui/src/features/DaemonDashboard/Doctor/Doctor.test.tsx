@@ -220,7 +220,27 @@ describe("Doctor client checks (pure)", () => {
     ).toBeNull();
   });
 
-  it("flags exhausted token plans as warnings", () => {
+  it("names the exhausted meter without claiming the entire account is out of credits", () => {
+    expect(
+      quotaFinding(
+        project,
+        "openrouter",
+        { data: { remaining: 0 } },
+        {
+          id: "free_model_daily_requests",
+          label: "Free-model daily requests",
+        },
+      ),
+    ).toMatchObject({
+      severity: "warning",
+      message:
+        "Quota reached for openrouter on refact: Free-model daily requests",
+      detail:
+        "This meter has no remaining allowance. Other limits and budgets may still have room.",
+    });
+  });
+
+  it("flags exhausted reported budgets as warnings", () => {
     expect(
       quotaFinding(project, "openrouter", { data: { remaining: 0 } }),
     ).toMatchObject({ severity: "warning" });
@@ -360,7 +380,9 @@ describe("Doctor page", () => {
       ],
     });
     expect(
-      await screen.findByText(/Token plan exhausted for openrouter on refact/i),
+      await screen.findByText(
+        /Quota reached for openrouter on refact: reported budget/i,
+      ),
     ).toBeInTheDocument();
     expect(requested).not.toHaveBeenCalled();
   });
@@ -629,7 +651,7 @@ describe("Doctor page", () => {
 
     expect(
       await screen.findByText(
-        "Token plan exhausted for openrouter_work on refact",
+        "Quota reached for openrouter_work on refact: reported budget",
       ),
     ).toBeInTheDocument();
     expect(accountInfo).toHaveBeenCalledTimes(1);
@@ -659,7 +681,7 @@ describe("Doctor page", () => {
 
     expect(await screen.findByText("All checks passed 🩺")).toBeInTheDocument();
     expect(accountInfo).toHaveBeenCalledTimes(1);
-    expect(screen.queryByText(/Token plan exhausted/)).toBeNull();
+    expect(screen.queryByText(/Quota reached/)).toBeNull();
     expect(screen.queryByText(/Check failed/)).toBeNull();
   });
 });

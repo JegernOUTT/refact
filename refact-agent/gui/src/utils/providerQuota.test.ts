@@ -11,11 +11,37 @@ import {
   formatRemainingFractionMeta,
   formatResetAfterSeconds,
   getClaudeUsageWindowRows,
+  formatQuotaWindowValue,
+  quotaWindowBlocked,
   remainingFractionToUsedPercent,
   remainingCountToUsedPercent,
 } from "./providerQuota";
 
 describe("provider quota formatting", () => {
+  it("retains quota units and distinguishes explicit blocks from unavailable counts", () => {
+    const window = { id: "requests", label: "Requests", used_percent: null };
+    expect(
+      formatQuotaWindowValue({
+        ...window,
+        remaining: 0,
+        limit: 20,
+        unit: "requests",
+      }),
+    ).toBe("0 requests of 20 requests remaining");
+    expect(formatQuotaWindowValue({ ...window, status: "Blocked" })).toBe(
+      "Blocked",
+    );
+    expect(quotaWindowBlocked({ ...window, status: "Blocked" })).toBe(true);
+    expect(quotaWindowBlocked({ ...window, status: "Available" })).toBe(false);
+    expect(
+      formatCodexCreditsSummary({
+        balance: null,
+        unlimited: false,
+        has_credits: false,
+      }),
+    ).toBe("Balance not reported");
+  });
+
   it("formats provider window and reset durations", () => {
     expect(formatLimitWindowSeconds(18_000)).toBe("5 hours");
     expect(formatLimitWindowSeconds(604_800)).toBe("7 days");

@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
+use sha2::{Digest, Sha256};
 use refact_runtime_api::event_bus::metadata_payloads::QuotaUnavailableReason;
 
 pub const PROVIDER_QUOTA_CACHE_TTL_SECONDS: u64 = 60;
@@ -19,6 +20,7 @@ pub enum ProviderQuotaSource {
     Opencode,
     GoogleAntigravity,
     XaiOauth,
+    Zhipu,
     Litellm,
     Unavailable,
 }
@@ -42,6 +44,77 @@ pub struct ProviderQuotaWindow {
     pub window_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+}
+
+fn public_status(value: &str) -> Option<String> {
+    Some(
+        match value
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' '], "_")
+            .as_str()
+        {
+            "ok" | "active" | "available" => "Available",
+            "rate_limited" | "limit_reached" | "exhausted" => "Limit reached",
+            "blocked" | "not_allowed" => "Blocked",
+            "over_budget" => "Over budget",
+            "disabled" => "Disabled",
+            "inactive" => "Inactive",
+            _ => return None,
+        }
+        .into(),
+    )
+}
+
+pub(super) fn quota_unit(value: &str) -> Option<String> {
+    matches!(
+        value,
+        "USD" | "EUR" | "GBP" | "JPY" | "requests" | "tokens" | "credits" | "%"
+    )
+    .then(|| value.to_owned())
+}
+
+fn public_plan(value: &str) -> Option<String> {
+    Some(
+        match value.trim().to_ascii_lowercase().as_str() {
+            "free" => "Free",
+            "plus" => "Plus",
+            "pro" => "Pro",
+            "team" => "Team",
+            "business" => "Business",
+            "enterprise" => "Enterprise",
+            "edu" => "Education",
+            "go" => "Go",
+            "max" => "Max",
+            _ => return None,
+        }
+        .into(),
+    )
+}
+
+fn public_model_family(label: &str) -> Option<&'static str> {
+    let label = label.to_ascii_lowercase();
+    let words: Vec<_> = label.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    [
+        (&["gemini", "flash"][..], "Gemini Flash"),
+        (&["gemini", "pro"][..], "Gemini Pro"),
+        (&["gemini"][..], "Gemini"),
+        (&["claude", "opus"][..], "Claude Opus"),
+        (&["claude", "sonnet"][..], "Claude Sonnet"),
+        (&["claude"][..], "Claude"),
+        (&["fable"][..], "Fable"),
+        (&["codex", "spark"][..], "Codex Spark"),
+        (&["gpt", "oss"][..], "GPT-OSS"),
+    ]
+    .into_iter()
+    .find_map(|(parts, name)| {
+        parts
+            .iter()
+            .all(|part| words.contains(part))
+            .then_some(name)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -363,6 +436,8 @@ pub(crate) struct QuotaObservation {
     pub base_provider: String,
     pub source: ProviderQuotaSource,
     pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
     pub windows: Vec<ProviderQuotaWindow>,
     pub facts: Vec<ProviderQuotaFact>,
     pub fetched_at: String,
@@ -380,6 +455,7 @@ impl QuotaObservation {
             base_provider: base.to_owned(),
             source: ProviderQuotaSource::Unavailable,
             available: false,
+            plan: None,
             windows: Vec::new(),
             facts: Vec::new(),
             fetched_at: String::new(),
@@ -425,14 +501,64 @@ impl QuotaObservation {
                     "monthly",
                     "requests",
                     "tokens",
+                    "key_budget",
+                    "user_budget",
+                    "extra_usage",
+                    "key_usage_daily",
+                    "key_usage_weekly",
+                    "key_usage_monthly",
+                    "free_model_daily_requests",
+                    "effective_budget",
+                    "rate_limit_state",
+                    "code_review_state",
+                    "zhipu_five_hour_tokens",
+                    "zhipu_weekly_tokens",
+                    "zhipu_monthly_mcp",
+                    "antigravity_third_party_five_hour",
+                    "antigravity_third_party_weekly",
                 ];
-                let id = if FIXED_WINDOWS.contains(&input.id.as_str()) {
-                    input.id.clone()
+                let (id, label) = if FIXED_WINDOWS.contains(&input.id.as_str()) {
+                    let label = match input.id.as_str() {
+                        "credits" => "API key budget".into(),
+                        "five_hour" => "Current session".into(),
+                        "antigravity_third_party_five_hour" => {
+                            "Claude and GPT models · 5 hours".into()
+                        }
+                        "antigravity_third_party_weekly" => "Claude and GPT models · weekly".into(),
+                        "zhipu_five_hour_tokens" => "Coding Plan tokens · 5 hours".into(),
+                        "zhipu_weekly_tokens" => "Coding Plan tokens · weekly".into(),
+                        "zhipu_monthly_mcp" => "Coding Plan MCP · monthly".into(),
+                        "seven_day" => "Current week — all models".into(),
+                        "rate_limit_primary" => "Primary rate limit".into(),
+                        "rate_limit_secondary" => "Secondary rate limit".into(),
+                        _ => input.id.replace('_', " "),
+                    };
+                    (input.id.clone(), label)
                 } else {
-                    format!("window_{index}")
+                    let digest = Sha256::digest(input.id.as_bytes());
+                    let id = format!("meter_{:x}", digest);
+                    let family = matches!(
+                        snapshot.source,
+                        ProviderQuotaSource::GoogleAntigravity
+                            | ProviderQuotaSource::ClaudeCode
+                            | ProviderQuotaSource::OpenaiCodex
+                    )
+                    .then(|| public_model_family(&input.label))
+                    .flatten();
+                    let label = match family {
+                        Some(family)
+                            if snapshot.source == ProviderQuotaSource::ClaudeCode
+                                && input.id.starts_with("scoped_") =>
+                        {
+                            format!("{family} · weekly")
+                        }
+                        Some(family) => format!("{family} · meter {}", index + 1),
+                        None => format!("Quota meter {}", index + 1),
+                    };
+                    (id, label)
                 };
                 ProviderQuotaWindow {
-                    label: id.replace('_', " "),
+                    label,
                     id,
                     used_percent: input.used_percent.filter(|value| value.is_finite()),
                     limit: input.limit.filter(|value| value.is_finite()),
@@ -441,14 +567,15 @@ impl QuotaObservation {
                     reset_at: input.reset_at.as_deref().and_then(normalize_timestamp),
                     reset_after_seconds: input.reset_after_seconds,
                     window_seconds: input.window_seconds,
-                    status: None,
+                    status: input.status.as_deref().and_then(public_status),
+                    unit: input.unit.as_deref().and_then(quota_unit),
                 }
             })
             .collect();
         let facts = snapshot
             .facts
             .iter()
-            .take(16)
+            .take(48)
             .filter_map(|input| {
                 const FIXED_FACTS: &[&str] = &[
                     "used_credits",
@@ -461,16 +588,111 @@ impl QuotaObservation {
                     "spend",
                     "max_budget",
                     "remaining",
+                    "claude_weekly_code",
+                    "claude_weekly_chat",
+                    "claude_weekly_cowork",
+                    "claude_weekly_other",
+                    "extra_usage_enabled",
+                    "extra_usage_utilization",
+                    "extra_usage_disabled_reason",
+                    "rate_limit_reason",
+                    "has_credits",
+                    "credits_granted",
+                    "credits_used",
+                    "credits_reset_at",
+                    "overage_limit_reached",
+                    "spend_control_limit",
+                    "spend_control_reached",
+                    "include_byok_in_limit",
+                    "is_free_tier",
+                    "limit_reset",
+                    "byok_usage",
+                    "byok_usage_daily",
+                    "byok_usage_weekly",
+                    "byok_usage_monthly",
+                    "budget_reset_at",
+                    "expires_at",
+                    "blocked",
+                    "rpm_limit",
+                    "tpm_limit",
+                    "max_parallel_requests",
+                    "effective_budget_scope",
+                    "effective_budget_reset",
+                    "effective_budget_includes_byok",
+                    "usage_daily",
+                    "usage_weekly",
+                    "usage_monthly",
                 ];
                 if !FIXED_FACTS.contains(&input.id.as_str()) {
                     return None;
                 }
                 let value = match &input.value {
                     ProviderQuotaFactValue::String(value)
-                        if input.id == "currency"
-                            && matches!(value.as_str(), "USD" | "EUR" | "GBP") =>
+                        if snapshot.source == ProviderQuotaSource::Litellm
+                            && value == "Unlimited"
+                            && matches!(
+                                input.id.as_str(),
+                                "max_budget" | "rpm_limit" | "tpm_limit" | "max_parallel_requests"
+                            ) =>
                     {
                         input.value.clone()
+                    }
+                    ProviderQuotaFactValue::String(value) if input.id == "currency" => {
+                        ProviderQuotaFactValue::String(quota_unit(value)?)
+                    }
+                    ProviderQuotaFactValue::String(value)
+                        if input.id == "extra_usage_disabled_reason" =>
+                    {
+                        ProviderQuotaFactValue::String(match value.as_str() {
+                            "Disabled by an administrator"
+                            | "Not enabled"
+                            | "Provider reported a restriction" => value.clone(),
+                            _ => return None,
+                        })
+                    }
+                    ProviderQuotaFactValue::String(value) if input.id == "rate_limit_reason" => {
+                        ProviderQuotaFactValue::String(match value.as_str() {
+                            "Weekly allowance"
+                            | "Primary allowance"
+                            | "Secondary allowance"
+                            | "Credit allowance"
+                            | "Provider-reported restriction" => value.clone(),
+                            _ => return None,
+                        })
+                    }
+                    ProviderQuotaFactValue::String(value) if input.id.ends_with("_at") => {
+                        ProviderQuotaFactValue::String(normalize_timestamp(value)?)
+                    }
+                    ProviderQuotaFactValue::String(value)
+                        if matches!(
+                            input.id.as_str(),
+                            "limit_reset" | "effective_budget_reset"
+                        ) =>
+                    {
+                        ProviderQuotaFactValue::String(
+                            match value.as_str() {
+                                "daily" => "Daily",
+                                "weekly" => "Weekly",
+                                "monthly" => "Monthly",
+                                _ => return None,
+                            }
+                            .into(),
+                        )
+                    }
+                    ProviderQuotaFactValue::String(value)
+                        if input.id == "effective_budget_scope" =>
+                    {
+                        ProviderQuotaFactValue::String(
+                            match value.as_str() {
+                                "key" => "API key",
+                                "member" => "Member",
+                                "workspace" => "Workspace",
+                                "organization" => "Organization",
+                                "account" => "Account",
+                                _ => return None,
+                            }
+                            .into(),
+                        )
                     }
                     ProviderQuotaFactValue::String(value) => {
                         ProviderQuotaFactValue::Number(value.parse::<Number>().ok()?)
@@ -479,13 +701,15 @@ impl QuotaObservation {
                 };
                 Some(ProviderQuotaFact {
                     id: input.id.clone(),
-                    label: input.id.replace('_', " "),
+                    label: match input.id.as_str() {
+                        "claude_weekly_code" => "Weekly limit used by Claude Code".into(),
+                        "claude_weekly_chat" => "Weekly limit used by chats".into(),
+                        "claude_weekly_cowork" => "Weekly limit used by Cowork".into(),
+                        "claude_weekly_other" => "Weekly limit used by other surfaces".into(),
+                        _ => input.id.replace('_', " "),
+                    },
                     value,
-                    unit: input
-                        .unit
-                        .as_deref()
-                        .filter(|&unit| unit == "USD")
-                        .map(str::to_owned),
+                    unit: input.unit.as_deref().and_then(quota_unit),
                 })
             })
             .collect();
@@ -506,6 +730,7 @@ impl QuotaObservation {
             base_provider: snapshot.base_provider.clone(),
             source: snapshot.source,
             available: snapshot.available,
+            plan: snapshot.plan.as_deref().and_then(public_plan),
             windows,
             facts,
             fetched_at: normalize_timestamp(&snapshot.fetched_at).unwrap_or_default(),
@@ -526,6 +751,30 @@ impl QuotaObservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_projection_distinguishes_litellm_unlimited_zero_and_missing_limits() {
+        let snapshot = crate::providers::litellm_http::quota(
+            "proxy",
+            serde_json::json!({
+                "state":"ok", "subjects":[{"scope":"key", "state":"ok", "rpm_limit":null, "tpm_limit":0, "max_budget":{"kind":"unlimited"}}]
+            }),
+        );
+        let observation = QuotaObservation::from_quota(&snapshot);
+        let facts = serde_json::to_value(&observation.facts).unwrap();
+        let value = |id: &str| {
+            facts
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|fact| fact["id"] == id)
+                .map(|fact| &fact["value"])
+        };
+        assert_eq!(value("rpm_limit"), Some(&serde_json::json!("Unlimited")));
+        assert_eq!(value("max_budget"), Some(&serde_json::json!("Unlimited")));
+        assert_eq!(value("tpm_limit"), Some(&serde_json::json!(0)));
+        assert!(value("max_parallel_requests").is_none());
+    }
 
     #[test]
     fn quota_observation_excludes_raw_upstream_fields_and_preserves_last_known_date() {
@@ -551,6 +800,7 @@ mod tests {
             reset_after_seconds: None,
             window_seconds: None,
             status: Some("private-status".into()),
+            unit: None,
         });
         let payload = serde_json::to_value(QuotaObservation::from_quota(&snapshot)).unwrap();
         assert_eq!(payload["reason"], "refresh_failed");
@@ -559,6 +809,49 @@ mod tests {
         assert_eq!(payload["windows"][0]["used_percent"], 25.0);
         assert!(!payload.to_string().contains("private-"));
         assert!(!payload.to_string().contains("raw-provider-error"));
+    }
+
+    #[test]
+    fn quota_projection_keeps_known_meter_states_and_labels_without_raw_provider_text() {
+        let mut snapshot = ProviderQuotaSnapshot::unavailable("google", "google_antigravity");
+        snapshot.source = ProviderQuotaSource::GoogleAntigravity;
+        snapshot.available = true;
+        snapshot.plan = Some("pro".into());
+        snapshot.windows.push(ProviderQuotaWindow {
+            id: "private-bucket-key".into(),
+            label: "Gemini Pro private-description".into(),
+            limit: Some(100.0),
+            remaining: Some(10.0),
+            used: None,
+            used_percent: Some(90.0),
+            reset_at: Some("2026-01-01T00:00:00Z".into()),
+            reset_after_seconds: None,
+            window_seconds: None,
+            status: Some("rate-limited".into()),
+            unit: Some("requests".into()),
+        });
+        let observation = QuotaObservation::from_quota(&snapshot);
+        assert_eq!(observation.plan.as_deref(), Some("Pro"));
+        assert_eq!(
+            observation.windows[0].status.as_deref(),
+            Some("Limit reached")
+        );
+        assert_eq!(observation.windows[0].label, "Gemini Pro · meter 1");
+        assert_eq!(observation.windows[0].unit.as_deref(), Some("requests"));
+        assert!(!serde_json::to_string(&observation)
+            .unwrap()
+            .contains("private-"));
+        snapshot.windows.insert(
+            0,
+            ProviderQuotaWindow {
+                id: "another".into(),
+                ..snapshot.windows[0].clone()
+            },
+        );
+        assert_eq!(
+            QuotaObservation::from_quota(&snapshot).windows[1].id,
+            observation.windows[0].id
+        );
     }
 
     #[test]
@@ -616,7 +909,9 @@ mod tests {
 
         assert!(cache.get_fresh("one", &identity, 11).is_none());
         assert!(cache.get_stale("one", &identity).is_some());
-        assert!(cache.get_stale("one", &ProviderQuotaIdentity([2; 32])).is_none());
+        assert!(cache
+            .get_stale("one", &ProviderQuotaIdentity([2; 32]))
+            .is_none());
         assert!(cache.invalidate("one").is_some());
         assert!(cache.get_stale("one", &identity).is_none());
     }

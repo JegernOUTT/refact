@@ -8,6 +8,8 @@ import type {
 } from "../../../services/refact/providers";
 import { useDaemonWorkerProjections } from "../Scheduler/useDaemonWorkerProjections";
 import { isReadyWorker } from "../Projects/projectRagStatus";
+import { useQuotaExpiryClock } from "../../../services/refact/providerUsage";
+import { quotaObservedIsStale } from "../../../utils/providerQuota";
 import {
   checkFailedFinding,
   collectProviderModels,
@@ -47,6 +49,9 @@ export function useDoctorObservations(workers: DaemonWorker[]) {
     ids,
   );
 
+  const now = useQuotaExpiryClock(
+    [...quota.values()].flatMap((entry) => entry.data?.quotas ?? []),
+  );
   return useMemo(() => {
     const projections = [catalog, readiness, defaults, models, quota];
     const loading = projections.some((entries) =>
@@ -115,22 +120,19 @@ export function useDoctorObservations(workers: DaemonWorker[]) {
             entry.provider_name === provider.name &&
             entry.base_provider === provider.base_provider &&
             entry.available &&
-            !entry.stale &&
-            !(Date.parse(entry.stale_after ?? "") <= Date.now()),
+            !quotaObservedIsStale(entry, now),
         );
-        if (
-          observation?.windows.some(
-            (window) =>
-              typeof window.remaining === "number" && window.remaining <= 0,
-          )
-        ) {
-          const finding = quotaFinding(project, provider.name, {
-            data: { remaining: 0 },
-          });
+        for (const meter of observation?.windows ?? []) {
+          const finding = quotaFinding(
+            project,
+            provider.name,
+            { data: { remaining: meter.remaining ?? undefined } },
+            meter,
+          );
           if (finding) findings.push(finding);
         }
       }
     }
     return { loading, findings, projects };
-  }, [catalog, defaults, models, quota, readiness, readyWorkers]);
+  }, [catalog, defaults, models, now, quota, readiness, readyWorkers]);
 }

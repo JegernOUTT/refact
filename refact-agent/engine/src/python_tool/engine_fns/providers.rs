@@ -205,39 +205,57 @@ fn status<'a>(
             .await?
             .map_err(route_error)?,
         };
-        let mut lines = Vec::new();
-        for quota in &quotas {
-            let windows: Vec<String> = quota
-                .windows
-                .iter()
-                .filter_map(|w| {
-                    let value = to_value(w).ok()?;
-                    let name = value["name"].as_str()?.to_string();
-                    let used = value
-                        .get("used_percent")
-                        .or(value.get("used"))
-                        .filter(|v| !v.is_null())?;
-                    Some(format!("{name} {used}"))
-                })
-                .collect();
-            if quota.available {
-                lines.push(format!(
-                    "{}: {}",
-                    quota.provider_name,
-                    if windows.is_empty() {
-                        "available".into()
-                    } else {
-                        windows.join(", ")
+        let data_quotas = masked(to_value(&quotas)?);
+        let rows = data_quotas
+            .as_array()
+            .ok_or_else(|| EngineError::Failed("Invalid quota list".into()))?;
+        let text = rows
+            .iter()
+            .map(|quota| {
+                let provider = quota["provider_name"].as_str().unwrap_or("Provider");
+                let status = if quota["stale"].as_bool() == Some(true) {
+                    Some("stale")
+                } else if quota["error"].is_string() {
+                    Some("quota check failed")
+                } else if quota["available"].as_bool() != Some(true) {
+                    Some("quota data unavailable")
+                } else {
+                    None
+                };
+                let mut summary: Vec<String> = status.into_iter().map(str::to_owned).collect();
+                if let Some(windows) = quota["windows"].as_array() {
+                    for window in windows {
+                        let Some(label) = window["label"].as_str() else {
+                            continue;
+                        };
+                        let value = if let Some(remaining) = window["remaining"].as_f64() {
+                            format!("{remaining} remaining")
+                        } else if let Some(percent) = window["used_percent"].as_f64() {
+                            format!("{percent:.0}% used")
+                        } else if let Some(used) = window["used"].as_f64() {
+                            format!("{used} used")
+                        } else if let Some(status) = window["status"].as_str() {
+                            status.to_owned()
+                        } else {
+                            continue;
+                        };
+                        let reported = window["status"]
+                            .as_str()
+                            .filter(|status| !status.eq_ignore_ascii_case(&value));
+                        summary.push(match reported {
+                            Some(status) => format!("{label}: {value} ({status})"),
+                            None => format!("{label}: {value}"),
+                        });
                     }
-                ));
-            }
-        }
-        data["quotas"] = masked(to_value(&quotas)?);
-        let text = if lines.is_empty() {
-            format!("{} providers, no quota data", quotas.len())
-        } else {
-            lines.join("; ")
-        };
+                }
+                if summary.is_empty() {
+                    summary.push("quota facts available".to_owned());
+                }
+                format!("{provider}: {}", summary.join(", "))
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        data["quotas"] = data_quotas;
         Ok(EngineOutput::new(data, text))
     })
 }

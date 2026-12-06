@@ -234,6 +234,7 @@ export type ProviderQuotaWindow = {
   reset_after_seconds?: number | null;
   window_seconds?: number | null;
   status?: string | null;
+  unit?: string | null;
 };
 
 export type ProviderQuotaFact = {
@@ -415,7 +416,7 @@ export type LiteLLMUsageArgs = {
   usageScope?: number;
   start: string;
   end: string;
-  scope: LiteLLMScope;
+  scope?: LiteLLMScope;
   page: number;
   pageSize: number;
 };
@@ -542,7 +543,7 @@ export type OpenAICodexResetCredits = {
 };
 
 export type OpenAICodexCredits = {
-  balance: number;
+  balance: number | null;
   unlimited: boolean;
   has_credits: boolean;
   granted?: number | null;
@@ -581,7 +582,7 @@ export type OpenAICodexUsageResponse = {
 };
 
 export type OpenCodeUsageWindow = {
-  used_percent: number;
+  used_percent: number | null;
   reset_at?: string | null;
   reset_after_seconds?: number | null;
   limit_window_seconds?: number | null;
@@ -1431,10 +1432,10 @@ export const providersApi = createApi({
         const query = new URLSearchParams({
           start: args.start,
           end: args.end,
-          scope: args.scope,
           page: String(args.page),
           page_size: String(args.pageSize),
         });
+        if (args.scope !== undefined) query.set("scope", args.scope);
         const result = await litellmFetch(
           args.providerName,
           `usage?${query.toString()}`,
@@ -2350,7 +2351,10 @@ function isProviderQuotaWindow(data: unknown): data is ProviderQuotaWindow {
     return false;
   if (!isOptionalNullableFiniteNumber(data, "window_seconds")) return false;
   if (!isOptionalNullableString(data, "reset_at")) return false;
-  return isOptionalNullableString(data, "status");
+  return (
+    isOptionalNullableString(data, "status") &&
+    isOptionalNullableString(data, "unit")
+  );
 }
 
 function isProviderQuotaFact(data: unknown): data is ProviderQuotaFact {

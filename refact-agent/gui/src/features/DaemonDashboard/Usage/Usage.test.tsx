@@ -1,4 +1,5 @@
 import { http, HttpResponse } from "msw";
+import { act } from "react-dom/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -297,8 +298,37 @@ describe("UsagePage", () => {
     expect(
       screen.getByText("alpha · openrouter · window 0"),
     ).toBeInTheDocument();
-    expect(screen.getByText("5 / 100 remaining")).toBeInTheDocument();
+    expect(screen.getByText("5 of 100 remaining")).toBeInTheDocument();
     expect(screen.getAllByTestId("echarts-mock").length).toBeGreaterThan(0);
+  });
+
+  it("removes an exhausted warning when the observation expires without a new snapshot", async () => {
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(new Date("2026-07-18T12:00:00Z"));
+    const bus = usageBus([worker("alpha", "ready")]);
+    bus.snapshot(summaryKey("alpha"), alphaSummary);
+    const observed = lowQuota.quotas[0];
+    bus.snapshot(projectKey("provider.quota", "alpha"), {
+      quotas: [
+        {
+          ...observed,
+          windows: [
+            { ...observed.windows[0], remaining: 0, used_percent: 100 },
+          ],
+        },
+      ],
+    });
+    renderUsage(bus);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(screen.getByText(/quota exhausted/)).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(screen.queryByText(/quota exhausted/)).not.toBeInTheDocument();
+    expect(screen.getAllByText("Stale").length).toBeGreaterThan(0);
   });
 
   it("renders normalized windows and facts for each ready project, not its stopped neighbors", async () => {

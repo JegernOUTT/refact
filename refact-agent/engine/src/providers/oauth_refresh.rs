@@ -2376,6 +2376,61 @@ async fn save_google_antigravity_refreshed_tokens(
     .await
 }
 
+pub(super) async fn refresh_antigravity_quota_tokens(
+    gcx: &Arc<GlobalContext>,
+    id: &str,
+    expected_epoch: Option<u64>,
+    rejected: &crate::providers::google_antigravity_oauth::OAuthTokens,
+) -> Result<crate::providers::google_antigravity_oauth::OAuthTokens, String> {
+    use crate::providers::google_antigravity::GoogleAntigravityProvider;
+    let stamp = expected_epoch.map(|epoch| RefreshStamp {
+        epoch,
+        structural_revision: None,
+    });
+    let _guard = GoogleAntigravityProvider::lock_refresh_guard().await?;
+    let current = {
+        let registry = gcx.providers.read().await;
+        registry
+            .get(id)
+            .and_then(|entry| entry.as_any().downcast_ref::<GoogleAntigravityProvider>())
+            .filter(|_| stamp.is_none_or(|stamp| stamp.matches(&registry, id)))
+            .map(|provider| provider.oauth_tokens.clone())
+    }
+    .ok_or("Google Antigravity credentials changed; refresh quota again")?;
+    if current != *rejected {
+        if stamp.is_some()
+            && current.project_id == rejected.project_id
+            && current.access_token != rejected.access_token
+            && !current.access_token.is_empty()
+            && current.expires_at > chrono::Utc::now().timestamp_millis()
+        {
+            return Ok(current);
+        }
+        return Err("Google Antigravity credentials changed; refresh quota again".into());
+    }
+    let mut refreshed =
+        refresh_antigravity_access_token(&gcx.http_client, &current.refresh_token).await?;
+    if refreshed.project_id.is_empty() {
+        refreshed.project_id.clone_from(&current.project_id);
+    }
+    if !save_google_antigravity_refreshed_tokens_checked(
+        gcx,
+        &gcx.config_dir,
+        id,
+        &current,
+        &refreshed.access_token,
+        &refreshed.refresh_token,
+        refreshed.expires_at,
+        &refreshed.project_id,
+        stamp,
+    )
+    .await?
+    {
+        return Err("Google Antigravity credentials changed; refresh quota again".into());
+    }
+    Ok(refreshed)
+}
+
 async fn save_google_antigravity_refreshed_tokens_checked(
     gcx: &Arc<GlobalContext>,
     config_dir: &std::path::Path,

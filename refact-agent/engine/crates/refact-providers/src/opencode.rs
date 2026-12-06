@@ -58,7 +58,7 @@ impl Default for OpenCodeProvider {
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct OpenCodeUsageWindow {
-    pub used_percent: f64,
+    pub used_percent: Option<f64>,
     pub reset_at: Option<String>,
     pub reset_after_seconds: Option<u64>,
     pub limit_window_seconds: Option<u64>,
@@ -288,8 +288,12 @@ impl OpenCodeProvider {
         )
         .await?;
         let usage = Self::parse_usage_payload(&payload);
-        if usage.rolling.is_none() && usage.weekly.is_none() && usage.monthly.is_none() {
-            return Err("OpenCode usage response contains no valid quota windows".into());
+        if usage.balance.is_none()
+            && usage.rolling.is_none()
+            && usage.weekly.is_none()
+            && usage.monthly.is_none()
+        {
+            return Err("OpenCode usage response contains no valid quota data".into());
         }
         Ok(usage)
     }
@@ -617,8 +621,8 @@ fn parse_usage_window(value: &Value) -> Option<OpenCodeUsageWindow> {
             "percentUsed",
             "utilization",
         ],
-    )?;
-    Some(OpenCodeUsageWindow {
+    );
+    let window = OpenCodeUsageWindow {
         used_percent,
         reset_at: first_timestamp_or_string_from_object(
             object,
@@ -643,7 +647,12 @@ fn parse_usage_window(value: &Value) -> Option<OpenCodeUsageWindow> {
             ],
         ),
         status: first_string_from_object(object, &["status"]),
-    })
+    };
+    (window.used_percent.is_some()
+        || window.status.is_some()
+        || window.reset_at.is_some()
+        || window.reset_after_seconds.is_some())
+    .then_some(window)
 }
 
 fn first_timestamp_or_string_from_object(
@@ -747,10 +756,12 @@ mod tests {
             ..Default::default()
         };
         let base = provider.inference_base().unwrap();
-        let entries = ["model", "opencode/model"].map(|id| json!({
-            "id": id, "type": "chat", "limit": {"context": 8192},
-            "api": {"chat-completions": {"base_url": format!("{base}/openai/v1")}},
-        }));
+        let entries = ["model", "opencode/model"].map(|id| {
+            json!({
+                "id": id, "type": "chat", "limit": {"context": 8192},
+                "api": {"chat-completions": {"base_url": format!("{base}/openai/v1")}},
+            })
+        });
         let listing = json!({"data": entries});
         let before = crate::SettingsAuthority::new(&provider).unwrap();
         let bare = before.model(&provider, "model");
@@ -890,14 +901,27 @@ mod tests {
         let rolling = usage.rolling.unwrap();
         let weekly = usage.weekly.unwrap();
         let monthly = usage.monthly.unwrap();
-        assert_eq!(rolling.used_percent, 0.0);
-        assert_eq!(weekly.used_percent, 100.0);
+        assert_eq!(rolling.used_percent, Some(0.0));
+        assert_eq!(weekly.used_percent, Some(100.0));
         assert_eq!(weekly.status.as_deref(), Some("rate-limited"));
-        assert_eq!(monthly.used_percent, 50.0);
+        assert_eq!(monthly.used_percent, Some(50.0));
         assert_eq!(
             monthly.reset_at.as_deref(),
             Some("2026-12-01T00:00:00.000Z")
         );
+    }
+
+    #[test]
+    fn opencode_usage_parser_keeps_a_block_without_fabricating_a_percentage() {
+        let usage = OpenCodeProvider::parse_usage_payload(&json!({
+            "balance": 5,
+            "usage": {"weekly": {"status": "rate-limited"}, "monthly": {}}
+        }));
+        let weekly = usage.weekly.unwrap();
+        assert_eq!(weekly.status.as_deref(), Some("rate-limited"));
+        assert_eq!(weekly.used_percent, None);
+        assert!(usage.monthly.is_none());
+        assert_eq!(usage.balance, Some(5.0));
     }
 
     #[test]
@@ -930,7 +954,7 @@ mod tests {
         assert_eq!(usage.workspace_id.as_deref(), Some("wrk_123"));
         assert_eq!(usage.balance, Some(12.5));
         let rolling = usage.rolling.unwrap();
-        assert_eq!(rolling.used_percent, 42.0);
+        assert_eq!(rolling.used_percent, Some(42.0));
         assert_eq!(
             rolling.reset_at.as_deref(),
             Some("2026-06-10T12:56:03+00:00")

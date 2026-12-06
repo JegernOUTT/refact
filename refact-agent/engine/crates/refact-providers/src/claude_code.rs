@@ -288,6 +288,7 @@ pub struct ClaudeCodeUsageWindow {
 pub struct ClaudeCodeScopedUsageWindow {
     pub label: String,
     pub model_id: Option<String>,
+    pub is_active: Option<bool>,
     pub window: ClaudeCodeUsageWindow,
 }
 
@@ -949,14 +950,7 @@ fn parse_claude_scoped_usage_windows(data: &Value) -> Vec<ClaudeCodeScopedUsageW
                 Some("weekly_scoped" | "weekly_model_scoped")
             ) || (kind.as_deref() == Some("model_scoped")
                 && group.as_deref() == Some("weekly"));
-            if !is_weekly_scoped
-                || group.as_deref().is_some_and(|group| group != "weekly")
-                || limit
-                    .get("is_active")
-                    .or_else(|| limit.get("isActive"))
-                    .and_then(Value::as_bool)
-                    == Some(false)
-            {
+            if !is_weekly_scoped || group.as_deref().is_some_and(|group| group != "weekly") {
                 continue;
             }
 
@@ -972,7 +966,15 @@ fn parse_claude_scoped_usage_windows(data: &Value) -> Vec<ClaudeCodeScopedUsageW
             else {
                 continue;
             };
-            let Some(percent_used) = limit.get("percent").and_then(as_f64_loose) else {
+            let Some(percent_used) = ["percent_precise", "percentPrecise", "percent"]
+                .iter()
+                .find_map(|key| {
+                    limit
+                        .get(*key)
+                        .and_then(as_f64_loose)
+                        .filter(|value| value.is_finite())
+                })
+            else {
                 continue;
             };
             if !percent_used.is_finite() {
@@ -987,6 +989,10 @@ fn parse_claude_scoped_usage_windows(data: &Value) -> Vec<ClaudeCodeScopedUsageW
             windows.push(ClaudeCodeScopedUsageWindow {
                 label,
                 model_id,
+                is_active: limit
+                    .get("is_active")
+                    .or_else(|| limit.get("isActive"))
+                    .and_then(Value::as_bool),
                 window: ClaudeCodeUsageWindow {
                     percent_used,
                     resets_at: parse_claude_reset_at_from_object(
@@ -1012,6 +1018,7 @@ fn parse_claude_scoped_usage_windows(data: &Value) -> Vec<ClaudeCodeScopedUsageW
             windows.push(ClaudeCodeScopedUsageWindow {
                 label: "Fable".to_string(),
                 model_id: None,
+                is_active: None,
                 window,
             });
         }
@@ -2090,7 +2097,8 @@ mod tests {
                 { "kind": "weekly_scoped", "percent": "not-a-number" },
                 {
                     "kind": "weekly_scoped",
-                    "percent": 80,
+                    "percent": 11,
+                    "percent_precise": 10.3,
                     "is_active": false,
                     "scope": { "model": { "display_name": "Inactive" } }
                 },
@@ -2125,7 +2133,9 @@ mod tests {
         assert_eq!(usage.seven_day_cowork.unwrap().percent_used, 0.0);
         assert_eq!(usage.seven_day_omelette.unwrap().percent_used, 1.0);
 
-        assert_eq!(usage.scoped_windows.len(), 2);
+        assert_eq!(usage.scoped_windows.len(), 3);
+        assert_eq!(usage.scoped_windows[2].is_active, Some(false));
+        assert_eq!(usage.scoped_windows[2].window.percent_used, 10.3);
         assert_eq!(usage.scoped_windows[0].label, "Fable");
         assert_eq!(
             usage.scoped_windows[0].model_id.as_deref(),

@@ -4768,6 +4768,10 @@ async fn prepare_owned_llm_stream_request(
     adapter_extra_headers.remove(refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER);
     let litellm = is_litellm_model(&params.model_rec);
     if litellm {
+        if params.model_rec.credential.is_some() {
+            adapter_extra_headers
+                .retain(|name, _| !refact_providers::litellm_account::conflicts_with_command_bearer(name));
+        }
         adapter_extra_headers.insert(
             crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.to_string(),
             "litellm".to_string(),

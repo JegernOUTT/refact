@@ -5,6 +5,9 @@ import type {
   ClaudeCodeUsageWindow,
   OpenAICodexCredits,
   OpenAICodexSpendControl,
+  ProviderQuotaSnapshot,
+  ProviderQuotaFact,
+  ProviderQuotaWindow,
 } from "../services/refact/providers";
 
 const CLAUDE_USAGE_WINDOWS = [
@@ -237,6 +240,92 @@ export function formatUsagePercent(value: number): string {
   return `${Math.round(clampPercent(value))}% used`;
 }
 
+export function quotaUnavailableText(snapshot: ProviderQuotaSnapshot): string {
+  if (snapshot.reason === "refresh_failed") {
+    return snapshot.available
+      ? "Refresh failed. Showing the last reported quota."
+      : "Could not refresh quota.";
+  }
+  if (snapshot.reason === "unsupported") {
+    return "Refact does not currently read quotas for this provider.";
+  }
+  if (snapshot.base_provider === "xai_oauth") {
+    return "No recent rate-limit headers. Refact reads them from normal xAI requests when the provider includes them.";
+  }
+  if (snapshot.reason === "not_observed") {
+    return "No quota data yet. Refresh to check the provider.";
+  }
+  return "The provider did not report quota data for this configuration.";
+}
+
+export function quotaWindowInactive(window: ProviderQuotaWindow): boolean {
+  return window.status?.toLowerCase() === "inactive";
+}
+
+export function quotaWindowBlocked(window: ProviderQuotaWindow): boolean {
+  return /^(blocked|limit reached|rate-limited|exhausted|over budget|over_budget)$/i.test(
+    window.status ?? "",
+  );
+}
+
+export function quotaObservedIsStale(
+  snapshot: ProviderQuotaSnapshot,
+  now = Date.now(),
+): boolean {
+  return snapshot.stale || Date.parse(snapshot.stale_after ?? "") <= now;
+}
+
+export function reportedQuotaFacts(facts: ProviderQuotaFact[]) {
+  return facts.filter(
+    (fact) =>
+      fact.value != null &&
+      (typeof fact.value !== "string" || fact.value.trim() !== ""),
+  );
+}
+
+export function reportedQuotaWindows(windows: ProviderQuotaWindow[]) {
+  return windows.filter(
+    (window) =>
+      window.used_percent != null ||
+      window.used != null ||
+      window.remaining != null ||
+      window.limit != null ||
+      Boolean(window.status) ||
+      Boolean(window.reset_at) ||
+      window.reset_after_seconds != null,
+  );
+}
+
+export function formatQuotaWindowValue(
+  window: ProviderQuotaWindow,
+  formatAmountOverride?: (value: number) => string,
+): string {
+  const amount = (number: number): string => {
+    if (formatAmountOverride) return formatAmountOverride(number);
+    const formatted = number.toLocaleString(undefined, {
+      maximumFractionDigits: 2,
+    });
+    return window.unit ? `${formatted} ${window.unit}` : formatted;
+  };
+  if (window.used != null && window.limit != null && formatAmountOverride) {
+    return `${amount(window.used)} / ${amount(window.limit)}`;
+  }
+  if (window.remaining != null) {
+    return window.limit == null
+      ? `${amount(window.remaining)} remaining`
+      : `${amount(window.remaining)} of ${amount(window.limit)} remaining`;
+  }
+  if (window.used != null) {
+    return window.limit == null
+      ? `${amount(window.used)} used`
+      : `${amount(window.used)} of ${amount(window.limit)} used`;
+  }
+  if (window.used_percent != null)
+    return formatUsagePercent(window.used_percent);
+  if (window.limit != null) return `${amount(window.limit)} limit`;
+  return window.status ?? "";
+}
+
 export function formatQuotaMeta(parts: (string | null | undefined)[]): string {
   return parts.filter((part): part is string => Boolean(part)).join(" · ");
 }
@@ -290,7 +379,8 @@ export function formatNumberPair(
 }
 
 export function formatCodexCreditsSummary(credits: OpenAICodexCredits): string {
-  if (credits.unlimited) return "unlimited";
+  if (credits.unlimited) return "Unlimited";
+  if (credits.balance == null) return "Balance not reported";
   if (credits.has_credits) {
     return `${formatCreditAmount(credits.balance)} remaining`;
   }

@@ -37,7 +37,7 @@ function defaultRange(): { start: string; end: string } {
 }
 
 function money(value: number | null | undefined): string {
-  return typeof value === "number" ? formatUsd(value) : "Not reported";
+  return typeof value === "number" ? formatUsd(value) : "—";
 }
 
 const UsageResult: React.FC<{ usage: LiteLLMUsageResponse }> = ({ usage }) => {
@@ -58,34 +58,24 @@ const UsageResult: React.FC<{ usage: LiteLLMUsageResponse }> = ({ usage }) => {
               : "Totals may cover only the data received."}
         </div>
       ) : null}
-      {totals ? (
+      {totals &&
+      Object.values(totals).some((value) => typeof value === "number") ? (
         <dl className={styles.facts} aria-label="Usage totals">
-          <div className={styles.fact}>
-            <dt>Spend</dt>
-            <dd>{money(totals.spend)}</dd>
-          </div>
-          <div className={styles.fact}>
-            <dt>Requests</dt>
-            <dd>{formatCount(totals.requests)}</dd>
-          </div>
-          <div className={styles.fact}>
-            <dt>Prompt tokens</dt>
-            <dd>{formatCount(totals.prompt_tokens)}</dd>
-          </div>
-          <div className={styles.fact}>
-            <dt>Completion tokens</dt>
-            <dd>{formatCount(totals.completion_tokens)}</dd>
-          </div>
-          <div className={styles.fact}>
-            <dt>Total tokens</dt>
-            <dd>{formatCount(totals.total_tokens)}</dd>
-          </div>
-          {totals.failed_requests !== undefined ? (
-            <div className={styles.fact}>
-              <dt>Failed requests</dt>
-              <dd>{formatCount(totals.failed_requests)}</dd>
-            </div>
-          ) : null}
+          {[
+            ["Spend", totals.spend == null ? undefined : money(totals.spend)],
+            ["Requests", formatCount(totals.requests)],
+            ["Prompt tokens", formatCount(totals.prompt_tokens)],
+            ["Completion tokens", formatCount(totals.completion_tokens)],
+            ["Total tokens", formatCount(totals.total_tokens)],
+            ["Failed requests", formatCount(totals.failed_requests)],
+          ].map(([label, value]) =>
+            value == null ? null : (
+              <div key={label} className={styles.fact}>
+                <dt>{label}</dt>
+                <dd>{value}</dd>
+              </div>
+            ),
+          )}
         </dl>
       ) : null}
 
@@ -113,10 +103,10 @@ const UsageResult: React.FC<{ usage: LiteLLMUsageResponse }> = ({ usage }) => {
                   <th scope="row">{day.date}</th>
                   <td className={styles.numeric}>{money(day.spend)}</td>
                   <td className={styles.numeric}>
-                    {formatCount(day.requests)}
+                    {formatCount(day.requests) ?? "—"}
                   </td>
                   <td className={styles.numeric}>
-                    {formatCount(day.total_tokens)}
+                    {formatCount(day.total_tokens) ?? "—"}
                   </td>
                 </tr>
               ))}
@@ -149,10 +139,10 @@ const UsageResult: React.FC<{ usage: LiteLLMUsageResponse }> = ({ usage }) => {
                   <th scope="row">{model.model}</th>
                   <td className={styles.numeric}>{money(model.spend)}</td>
                   <td className={styles.numeric}>
-                    {formatCount(model.requests)}
+                    {formatCount(model.requests) ?? "—"}
                   </td>
                   <td className={styles.numeric}>
-                    {formatCount(model.total_tokens)}
+                    {formatCount(model.total_tokens) ?? "—"}
                   </td>
                 </tr>
               ))}
@@ -188,10 +178,10 @@ const UsageResult: React.FC<{ usage: LiteLLMUsageResponse }> = ({ usage }) => {
                   </th>
                   <td className={styles.numeric}>{money(key.spend)}</td>
                   <td className={styles.numeric}>
-                    {formatCount(key.requests)}
+                    {formatCount(key.requests) ?? "—"}
                   </td>
                   <td className={styles.numeric}>
-                    {formatCount(key.total_tokens)}
+                    {formatCount(key.total_tokens) ?? "—"}
                   </td>
                 </tr>
               ))}
@@ -215,7 +205,7 @@ export const LiteLLMUsagePanel: React.FC<{ providerName: string }> = ({
   providerName,
 }) => {
   const [range, setRange] = React.useState(defaultRange);
-  const [scope, setScope] = React.useState<LiteLLMScope>("key");
+  const [scope, setScope] = React.useState<LiteLLMScope | "auto">("auto");
   const [page, setPage] = React.useState(1);
 
   const rangeError = validateDateRange(range.start, range.end);
@@ -228,7 +218,7 @@ export const LiteLLMUsagePanel: React.FC<{ providerName: string }> = ({
             usageScope: identityScope.revision,
             start: range.start,
             end: range.end,
-            scope,
+            scope: scope === "auto" ? undefined : scope,
             page,
             pageSize: PAGE_SIZE,
           }
@@ -236,6 +226,7 @@ export const LiteLLMUsagePanel: React.FC<{ providerName: string }> = ({
     );
   const fetchedAt = formatWhen(currentData?.fetched_at);
   const state = currentData?.state;
+  const activeScope = scope === "auto" ? currentData?.scope : scope;
   const totalPages = currentData?.total_pages ?? null;
   const hasNext =
     currentData?.has_more === true ||
@@ -247,9 +238,10 @@ export const LiteLLMUsagePanel: React.FC<{ providerName: string }> = ({
         <div>
           <div className={styles.title}>Usage</div>
           <div className={styles.meta}>
-            Aggregate activity for the {SCOPE_LABEL[scope]} scope, read with the
-            configured provider credential or login. Scopes are independent and
-            never combined. No prompts or completions are fetched.
+            {activeScope && (scope !== "auto" || state === "ok")
+              ? `Aggregate activity for the ${SCOPE_LABEL[activeScope]} scope.`
+              : "Automatically selects usage for the configured LiteLLM credential."}{" "}
+            Scopes are not combined. No prompts or completions are fetched.
             {fetchedAt ? ` Updated ${fetchedAt}.` : ""}
           </div>
         </div>
@@ -305,12 +297,19 @@ export const LiteLLMUsagePanel: React.FC<{ providerName: string }> = ({
           size="sm"
           layout="content"
           value={scope}
-          options={(["key", "user", "team"] as const).map((value) => ({
+          options={(["auto", "key", "user", "team"] as const).map((value) => ({
             value,
-            label: SCOPE_LABEL[value],
+            label: value === "auto" ? "Automatic" : SCOPE_LABEL[value],
           }))}
           onValueChange={(value) => {
-            setScope(value as LiteLLMScope);
+            if (
+              value !== "auto" &&
+              value !== "key" &&
+              value !== "user" &&
+              value !== "team"
+            )
+              return;
+            setScope(value);
             setPage(1);
           }}
         />

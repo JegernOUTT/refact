@@ -617,6 +617,9 @@ impl LiteLLMProvider {
             request = request.bearer_auth(bearer);
         }
         for (name, value) in &self.extra_headers {
+            if self.credential.is_some() && litellm_account::conflicts_with_command_bearer(name) {
+                continue;
+            }
             request = request.header(name.as_str(), value.as_str());
         }
         request
@@ -1662,9 +1665,17 @@ impl LiteLLMProvider {
     }
 
     pub async fn identity_fingerprint(&self, instance_id: &str) -> Result<String, LiteLLMFailure> {
+        let bearer = self.resolve_bearer(instance_id).await?;
+        self.fingerprint_for_bearer(instance_id, &bearer)
+    }
+
+    fn fingerprint_for_bearer(
+        &self,
+        instance_id: &str,
+        bearer: &LiteLLMBearer,
+    ) -> Result<String, LiteLLMFailure> {
         use sha2::{Digest, Sha256};
         let base = self.validated_base_url()?;
-        let bearer = self.resolve_bearer(instance_id).await?;
         let mut hasher = Sha256::new();
         for part in [instance_id, base.as_str(), bearer.expose()] {
             hasher.update((part.len() as u64).to_le_bytes());
@@ -1719,9 +1730,20 @@ impl LiteLLMProvider {
     }
 
     pub async fn fetch_account(&self, instance_id: &str) -> LiteLLMAccountSnapshot {
+        self.fetch_account_with_identity(instance_id).await.0
+    }
+
+    pub async fn fetch_account_with_identity(
+        &self,
+        instance_id: &str,
+    ) -> (LiteLLMAccountSnapshot, Option<String>) {
         match self.native_session(instance_id).await {
-            Ok(mut session) => litellm_account::fetch_account(&mut session).await,
-            Err(failure) => LiteLLMAccountSnapshot::failed(failure),
+            Ok(mut session) => {
+                let snapshot = litellm_account::fetch_account(&mut session).await;
+                let identity = self.fingerprint_for_bearer(instance_id, &session.bearer).ok();
+                (snapshot, identity)
+            }
+            Err(failure) => (LiteLLMAccountSnapshot::failed(failure), None),
         }
     }
 
@@ -1730,9 +1752,21 @@ impl LiteLLMProvider {
         instance_id: &str,
         query: &LiteLLMUsageQuery,
     ) -> LiteLLMUsageReport {
+        self.fetch_usage_with_identity(instance_id, query).await.0
+    }
+
+    pub async fn fetch_usage_with_identity(
+        &self,
+        instance_id: &str,
+        query: &LiteLLMUsageQuery,
+    ) -> (LiteLLMUsageReport, Option<String>) {
         match self.native_session(instance_id).await {
-            Ok(mut session) => litellm_usage::fetch_usage(&mut session, query).await,
-            Err(failure) => LiteLLMUsageReport::failed(query, failure),
+            Ok(mut session) => {
+                let report = litellm_usage::fetch_usage(&mut session, query).await;
+                let identity = self.fingerprint_for_bearer(instance_id, &session.bearer).ok();
+                (report, identity)
+            }
+            Err(failure) => (LiteLLMUsageReport::failed(query, failure), None),
         }
     }
 
@@ -3584,6 +3618,32 @@ mod tests {
             cwd: None,
             env_passthrough: Vec::new(),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_sends_only_the_command_bearer_and_non_auth_headers() {
+        use crate::litellm_account::test_server::command_provider;
+        let mut provider = command_provider(
+            "http://127.0.0.1:1".into(),
+            "printf %s eyJ0.e30.discovery",
+        );
+        provider.extra_headers = HashMap::from([
+            ("AUTHORIZATION".into(), "Bearer ignored".into()),
+            ("x-litellm-api-key".into(), "ignored".into()),
+            ("x-forwarded-user".into(), "ignored".into()),
+            ("x-tenant".into(), "test-tenant".into()),
+        ]);
+        let auth = provider.discovery_auth("command-discovery-headers").await.unwrap();
+        let client = reqwest::Client::new();
+        let request = provider.request(&client, "http://127.0.0.1:1/v1/models", &auth.bearer)
+            .build().unwrap();
+        let headers = request.headers();
+        assert_eq!(headers.get_all(reqwest::header::AUTHORIZATION).iter().count(), 1);
+        assert_eq!(headers[reqwest::header::AUTHORIZATION], "Bearer eyJ0.e30.discovery");
+        assert_eq!(headers["x-tenant"], "test-tenant");
+        assert!(!headers.contains_key("x-litellm-api-key"));
+        assert!(!headers.contains_key("x-forwarded-user"));
     }
 
     #[cfg(unix)]
