@@ -270,13 +270,78 @@ async fn packaged_cli_daemon_serves_embedded_skills_without_installing() {
 
 /// The Skills UI's real HTTP path through the daemon and its owned project worker.
 /// The configured registry is a local fake marketplace, not a public catalog or
-/// a network transport substitute. A second project skill exercises independent
-/// search/enable/save, while the first verifies install visibility and update.
+/// a network transport substitute. One pack verifies install visibility and
+/// update; the other is enabled, called with approval in Code Mode, and saved.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned daemon E2E runner and atomic directory exchange"]
 async fn daemon_skill_marketplace_review_install_save_and_update() {
-    use std::{collections::BTreeMap, fs, path::Path};
+    use axum::{
+        body::Bytes,
+        http::{Method, Uri},
+        response::IntoResponse,
+        Router,
+    };
+    use refact_runtime_api::event_bus::DataType;
+    use std::{collections::BTreeMap, fs, net::TcpListener, path::Path};
+    use tokio::sync::{mpsc, oneshot};
+
+    const WAIT: Duration = Duration::from_secs(20);
+    const USER_MESSAGE: &str = "Run the owned Marketplace echo fixture.";
+    const FINAL_REPLY: &str = "Owned Marketplace echo finished.";
+    const TOOL_CALL: &str = "marketplace-echo-call";
+    const LABEL: &str = "owned-marketplace-echo-value";
+    const SNAPSHOT_MARKER: &str = "WORKER-SKILL-worker-snapshot-V1";
+
+    #[derive(Debug)]
+    struct ProviderRequest {
+        method: Method,
+        uri: Uri,
+        body: Bytes,
+        reply: oneshot::Sender<Value>,
+    }
+
+    async fn next_request(
+        rx: &mut mpsc::UnboundedReceiver<ProviderRequest>,
+        phase: &str,
+    ) -> (Value, oneshot::Sender<Value>) {
+        let request = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no provider request {phase}"))
+            .expect("owned provider must remain available");
+        assert_eq!(request.method, Method::POST, "{request:?}");
+        assert_eq!(request.uri.path(), "/v1/chat/completions", "{request:?}");
+        let body = serde_json::from_slice(&request.body)
+            .unwrap_or_else(|err| panic!("invalid provider request {phase}: {err}: {request:?}"));
+        (body, request.reply)
+    }
+
+    async fn provider_silent(rx: &mut mpsc::UnboundedReceiver<ProviderRequest>, phase: &str) {
+        if let Ok(request) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+            panic!("expected provider silence {phase}: {request:?}");
+        }
+    }
+
+    async fn thread_delta(
+        bus: &mut TestBus,
+        kind: &str,
+        predicate: impl Fn(&Value) -> bool,
+    ) -> Value {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let record = bus.next_data().await.expect("chat thread data");
+                assert_ne!(record.data_type, DataType::Gap, "{record:?}");
+                if record.data_type == DataType::Delta
+                    && record.payload["type"] == kind
+                    && predicate(&record.payload)
+                {
+                    return record.payload;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing chat thread delta: {kind}"))
+    }
 
     fn write(path: &Path, content: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -321,7 +386,7 @@ async fn daemon_skill_marketplace_review_install_save_and_update() {
     }
 
     fn manifest(name: &str, version: &str) -> String {
-        format!("---\nname: {name}\ndescription: Fixture for {name}\n---\nWORKER-SKILL-{version}\n")
+        format!("---\nname: {name}\ndescription: Fixture for {name}\n---\nWORKER-SKILL-{name}-{version}\n")
     }
 
     assert!(e2e_enabled());
@@ -374,11 +439,45 @@ async fn daemon_skill_marketplace_review_install_save_and_update() {
     let config = dirs.home_dir.join(".config");
     write(&config.join("refact/extensions_marketplace_sources.json"),
         &json!({"sources": sources}).to_string());
-    let env = [("REFACT_DISABLE_SCHEDULER", "1"), ("REFACT_DAEMON_NO_UPGRADE", "1"),
-        ("XDG_CONFIG_HOME", config.to_str().unwrap())];
-    // Creating a chat needs an available model, but none of these user actions
-    // may contact it. A bound, unserved loopback endpoint witnesses this.
-    let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let env = [
+        ("REFACT_DISABLE_SCHEDULER", "1"),
+        ("REFACT_DAEMON_NO_UPGRADE", "1"),
+        ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("no_proxy", "127.0.0.1,localhost"),
+    ];
+    // One loopback receiver spans the whole test, including both daemon lifetimes.
+    // Only the explicit Send consumes and answers the two expected wire requests.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (provider_tx, mut provider_rx) = mpsc::unbounded_channel();
+    // Observe even an unexpected HTTP method, path, or non-JSON body.
+    let provider = Router::new().fallback(move |method: Method, uri: Uri, body: Bytes| {
+        let provider_tx = provider_tx.clone();
+        async move {
+            let (reply, receive) = oneshot::channel();
+            provider_tx
+                .send(ProviderRequest {
+                    method,
+                    uri,
+                    body,
+                    reply,
+                })
+                .unwrap();
+            let chunk = receive.await.unwrap();
+            (
+                [("content-type", "text/event-stream")],
+                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            )
+                .into_response()
+        }
+    });
+    let server = tokio::spawn(
+        axum::Server::from_tcp(listener)
+            .unwrap()
+            .serve(provider.into_make_service()),
+    );
     write(
         &config.join("refact/providers.d/localstub.yaml"),
         &format!(concat!(
@@ -386,7 +485,7 @@ async fn daemon_skill_marketplace_review_install_save_and_update() {
             "chat_endpoint: http://{}/v1/chat/completions\nwire_format: openai_chat_completions\n",
             "enabled_models: [fixture]\ncustom_models:\n  fixture:\n    n_ctx: 32768\n",
             "    supports_tools: true\n    max_output_tokens: 2048\n"
-        ), provider.local_addr().unwrap()),
+        ), address),
     );
     let daemon = DaemonProcess::start_with_extra_env(&dirs, &env).await;
     let opened = open_project(&daemon, root).await;
@@ -395,9 +494,22 @@ async fn daemon_skill_marketplace_review_install_save_and_update() {
     let api = format!("/p/{project_id}/v1");
     let market = format!("{api}/skills/marketplace");
     let create = |id: &str| json!({"client_request_id": id, "seed": {"model": "localstub/fixture"}});
-    let chat = value(daemon.post_json(&format!("{api}/chats"), create("skills-main")).await).await;
+    // A fixed title prevents a background title-generation request.
+    let chat = value(
+        daemon
+            .post_json(
+                &format!("{api}/chats"),
+                json!({
+                    "client_request_id": "skills-main", "title": "Owned Marketplace fixture",
+                    "seed": {"model": "localstub/fixture", "code_mode_enabled": true}
+                }),
+            )
+            .await,
+    )
+    .await;
     let other = value(daemon.post_json(&format!("{api}/chats"), create("skills-other")).await).await;
-    let temp = format!("{api}/skills/temporary/{}", chat["chat_id"].as_str().unwrap());
+    let chat_id = chat["chat_id"].as_str().unwrap();
+    let temp = format!("{api}/skills/temporary/{chat_id}");
     let other_temp = format!("{api}/skills/temporary/{}", other["chat_id"].as_str().unwrap());
 
     let q = format!("{market}?source=fixture-registry&q=worker-install");
@@ -443,6 +555,129 @@ async fn daemon_skill_marketplace_review_install_save_and_update() {
     assert_eq!(granted["tools_authorized"], true);
     assert_eq!(granted["revision"], enabled["revision"]);
     assert!(!installed.join(names[1]).exists());
+
+    let mut bus = daemon.project_bus(project_id).await;
+    bus.replace(&[(
+        Topic::ChatThread,
+        Scope::Project {
+            project_id: project_id.into(),
+            chat_id: Some(chat_id.into()),
+            resource_id: None,
+            variant: None,
+        },
+    )])
+    .await
+    .unwrap();
+    snapshot_where(&mut bus, Topic::ChatThread, WAIT, |v| {
+        v["type"] == "snapshot"
+    })
+    .await;
+    provider_silent(
+        &mut provider_rx,
+        "through Marketplace review, install, enable and grant",
+    )
+    .await;
+
+    let commands = format!("{api}/chats/{chat_id}/commands");
+    value(
+        daemon
+            .post_json(
+                &commands,
+                json!({
+                    "type":"user_message", "client_request_id":"marketplace-echo-send",
+                    "content": USER_MESSAGE, "suppress_auto_enrichment": true
+                }),
+            )
+            .await,
+    )
+    .await;
+    let (first, reply) = next_request(&mut provider_rx, "after the explicit Code Mode Send").await;
+    assert!(
+        first["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| { m["role"] == "user" && m["content"] == USER_MESSAGE }),
+        "{first}"
+    );
+    assert!(
+        first["messages"].to_string().contains(SNAPSHOT_MARKER),
+        "{first}"
+    );
+    let snapshot_id: uuid::Uuid = enabled["snapshot_id"].as_str().unwrap().parse().unwrap();
+    let tool = format!(
+        "temporary-{}:{}/fixture/echo@v1",
+        snapshot_id.simple(),
+        names[1]
+    );
+    let tools = first["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["function"]["name"] == "python"));
+    assert!(!tools.iter().any(|t| {
+        t["function"]["name"] == tool.as_str() || t["function"]["name"] == "skill_tool_call"
+    }));
+    let code = format!(
+        "echo = await skill_tool_call(tool_name='{tool}', args={{'label':'{LABEL}'}})\necho['data']"
+    );
+    reply
+        .send(json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":TOOL_CALL,"type":"function",
+        "function":{"name":"python","arguments":json!({"code":code}).to_string()}
+    }]},"finish_reason":"tool_calls"}]}))
+        .unwrap();
+
+    let ask = thread_delta(&mut bus, "python_approval_requested", |_| true).await;
+    let ask = &ask["request"];
+    assert_eq!(ask["tool_name"], tool.as_str(), "{ask}");
+    assert_eq!(ask["tool_call_id"], TOOL_CALL, "{ask}");
+    assert_eq!(ask["needs_person"], true, "{ask}");
+    assert!(ask["request_id"].is_string(), "{ask}");
+    let args = json!({"label":LABEL});
+    assert_eq!(
+        serde_json::from_str::<Value>(ask["args_preview"].as_str().unwrap()).unwrap(),
+        args
+    );
+    provider_silent(
+        &mut provider_rx,
+        "while the person-only echo decision is pending",
+    )
+    .await;
+    assert_eq!(value(daemon.post_json(&commands, json!({
+        "type":"python_approval_decision", "client_request_id":"marketplace-echo-approval",
+        "request_id":ask["request_id"], "decision":"allow_once"
+    })).await).await["status"], "ok");
+
+    let (second, reply) = next_request(&mut provider_rx, "with the approved echo result").await;
+    let result = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == TOOL_CALL)
+        .unwrap_or_else(|| panic!("missing echo result: {second}"));
+    let text = result["content"].as_str().unwrap();
+    assert!(!text.starts_with("Error:"), "{text}");
+    let (_, rendered) = text
+        .split_once("Result:\n")
+        .unwrap_or_else(|| panic!("{text}"));
+    let rendered = rendered.split("\n\n").next().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(rendered).unwrap(),
+        args,
+        "{text}"
+    );
+    reply
+        .send(
+            json!({"choices":[{"index":0,"delta":{"content":FINAL_REPLY},
+        "finish_reason":"stop"}]}),
+        )
+        .unwrap();
+    thread_delta(&mut bus, "message_added", |v| {
+        v["message"]["role"] == "assistant" && v["message"]["content"] == FINAL_REPLY
+    })
+    .await;
+    thread_delta(&mut bus, "runtime_updated", |v| v["state"] == "idle").await;
+    drop(bus);
+    assert!(!installed.join(names[1]).exists());
+
     // Mutate upstream before review of Save. The saved bytes must be the activated revision.
     write(&registry.join(names[1]).join("SKILL.md"), &manifest(names[1], "V2"));
     let save = value(daemon.post_json(&format!("{temp}/stage-save"), snapshot).await).await;
@@ -512,8 +747,12 @@ async fn daemon_skill_marketplace_review_install_save_and_update() {
     assert_eq!(value(daemon.get(&fresh_temp).await).await, json!([]));
     assert_eq!(daemon.post_json(&format!("{fresh_temp}/deactivate"), json!({})).await.status(), 404);
     daemon.shutdown().await;
-    assert!(tokio::time::timeout(Duration::from_millis(100), provider.accept()).await.is_err(),
-        "Skill discovery, review, install, enable and save must not contact a provider");
+    provider_silent(
+        &mut provider_rx,
+        "through Marketplace Save, restart and tracked update",
+    )
+    .await;
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
