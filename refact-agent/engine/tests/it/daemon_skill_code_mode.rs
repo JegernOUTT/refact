@@ -7,7 +7,12 @@ use axum::{
     Json, Router,
 };
 use refact_runtime_api::event_bus::DataType;
-use std::{collections::HashMap, fs, net::TcpListener, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    net::TcpListener,
+    path::Path,
+};
 use tokio::sync::mpsc;
 
 const QUERY: &str = "owned synthetic skill lead";
@@ -19,6 +24,22 @@ const RECEIPT: &str = ".refact-skill-install.json";
 fn write(path: &Path, content: impl AsRef<[u8]>) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, content).unwrap();
+}
+
+fn file_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| !entry.file_type().is_dir())
+        .map(|entry| {
+            assert!(entry.file_type().is_file(), "{:?}", entry.path());
+            let relative = entry.path().strip_prefix(root).unwrap();
+            (
+                relative.to_str().unwrap().to_owned(),
+                fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect()
 }
 
 async fn value(response: reqwest::Response) -> Value {
@@ -135,6 +156,9 @@ async fn daemon_skill_search_and_code_mode_tool_lifecycle() {
     let project = make_project("worker-skill-code-mode");
     let root = project.path();
     let config = dirs.home_dir.join(".config");
+    // Keep the installed copy discoverable without automatically activating it
+    // in the new chat; the isolation probe is about the old temporary snapshot.
+    write(&root.join(".refact/skills.yaml"), "auto_trigger: off\n");
     let echo = root.join("packs/worker-echo");
     write(&echo.join("SKILL.md"), MANIFEST);
     write(&echo.join("references/obsolete.md"), "owned companion");
@@ -223,17 +247,14 @@ async fn daemon_skill_search_and_code_mode_tool_lifecycle() {
             address
         ),
     );
-    let daemon = DaemonProcess::start_with_extra_env(
-        &dirs,
-        &[
-            ("REFACT_DISABLE_SCHEDULER", "1"),
-            ("REFACT_DAEMON_NO_UPGRADE", "1"),
-            ("XDG_CONFIG_HOME", config.to_str().unwrap()),
-            ("NO_PROXY", "127.0.0.1,localhost"),
-            ("no_proxy", "127.0.0.1,localhost"),
-        ],
-    )
-    .await;
+    let env = [
+        ("REFACT_DISABLE_SCHEDULER", "1"),
+        ("REFACT_DAEMON_NO_UPGRADE", "1"),
+        ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("no_proxy", "127.0.0.1,localhost"),
+    ];
+    let daemon = DaemonProcess::start_with_extra_env(&dirs, &env).await;
     let opened = open_project(&daemon, root).await;
     let project_id = opened["project_id"].as_str().unwrap();
     assert_project_worker_ready(&daemon, project_id).await;
@@ -444,6 +465,9 @@ except NameError:
 
     send(&daemon, &commands, "post-grant").await;
     let request = take(&mut provider_rx, "post-grant provider request").await;
+    assert!(request["messages"]
+        .to_string()
+        .contains("Echo instructions V1"));
     assert!(!request["tools"].to_string().contains(&qualified_echo));
     assert!(!request["tools"].to_string().contains("skill_tool_call"));
     let code = format!(
@@ -495,12 +519,14 @@ assert a['data'] == {{'label':'owned-echo-value'}}, a
 
     // Saving never rereads the source. Tracked update instead follows the stored
     // workspace selector and reviews a fresh revision; neither is remote HTTPS.
-    let changed = MANIFEST.replace("V1", "V2");
-    write(&echo.join("SKILL.md"), &changed);
+    let snapshot_files = file_tree(&echo);
+    write(&echo.join("SKILL.md"), MANIFEST.replace("V1", "V2"));
     fs::remove_file(echo.join("references/obsolete.md")).unwrap();
+    fs::remove_dir(echo.join("references")).unwrap();
+    let upstream_files = file_tree(&echo);
     let save = value(
         daemon
-            .post_json(&format!("{temp}/stage-save"), snapshot)
+            .post_json(&format!("{temp}/stage-save"), snapshot.clone())
             .await,
     )
     .await;
@@ -512,19 +538,76 @@ assert a['data'] == {{'label':'owned-echo-value'}}, a
             .await,
     )
     .await;
+    assert_eq!(saved["saved"], true);
     assert_eq!(saved["revision"], enabled["revision"]);
+    assert_eq!(saved["tools_authorized"], true);
+    let saved_tree = file_tree(&saved_pack);
+    let mut saved_files = saved_tree.clone();
+    let baseline: Value = serde_json::from_slice(&saved_files.remove(RECEIPT).unwrap()).unwrap();
+    assert_eq!(saved_files, snapshot_files);
     assert_eq!(
-        fs::read_to_string(saved_pack.join("SKILL.md")).unwrap(),
-        MANIFEST
+        baseline["requested"],
+        json!({"kind":"workspace", "root":dunce::canonicalize(root).unwrap(), "path":"packs/worker-echo"})
     );
     assert_eq!(
-        fs::read_to_string(saved_pack.join("references/obsolete.md")).unwrap(),
-        "owned companion"
+        baseline["resolved"],
+        json!({"kind":"snapshot", "source_digest":enabled["revision"]})
     );
-    let baseline: Value =
-        serde_json::from_slice(&fs::read(saved_pack.join(RECEIPT)).unwrap()).unwrap();
+    assert!(baseline["installed_at_ms"].is_u64(), "{baseline}");
+    assert!(baseline["tree_digest"].is_string(), "{baseline}");
+
+    // Restart the actual daemon/worker, retaining the same project, HOME and
+    // provider. The whole installed tree, including receipt bytes, is durable.
+    drop(bus);
+    daemon.shutdown().await;
+    let daemon = DaemonProcess::start_with_extra_env(&dirs, &env).await;
+    let reopened = open_project(&daemon, root).await;
+    assert_eq!(reopened["project_id"], project_id);
+    assert_project_worker_ready(&daemon, project_id).await;
+    assert_eq!(file_tree(&saved_pack), saved_tree);
+
+    let fresh = value(daemon.post_json(&format!("{api}/chats"), json!({
+        "client_request_id":"owned-skills-restarted", "seed":{"model":"localstub/fixture","code_mode_enabled":true}
+    })).await).await;
+    let fresh_id = fresh["chat_id"].as_str().unwrap();
+    assert_ne!(fresh_id, id);
+    let fresh_temp = format!("{api}/skills/temporary/{fresh_id}");
+    assert_eq!(value(daemon.get(&fresh_temp).await).await, json!([]));
+    assert_eq!(
+        daemon
+            .post_json(&format!("{fresh_temp}/tools"), snapshot)
+            .await
+            .status(),
+        reqwest::StatusCode::CONFLICT
+    );
+    let fresh_commands = format!("{api}/chats/{fresh_id}/commands");
+    send(&daemon, &fresh_commands, "post-restart-isolation").await;
+    let request = take(&mut provider_rx, "fresh chat provider request").await;
+    assert!(!request["messages"]
+        .to_string()
+        .contains("Echo instructions V1"));
+    assert!(!request["tools"].to_string().contains(&qualified_echo));
+    // Reuse the pre-grant probe: the old fully qualified name and both helper
+    // functions are absent, and an attempted call fails before any approval.
+    reply_tx
+        .send(tool_response(
+            "post-restart-call",
+            "python",
+            json!({"code":pre_grant}),
+        ))
+        .unwrap();
+    let request = take(
+        &mut provider_rx,
+        "fresh chat isolation result did not return",
+    )
+    .await;
+    assert_python_result(&request, "post-restart-call", "owned-pre-grant-denial");
+    reply_tx.send(json!({"choices":[{"index":0,"delta":{"content":"Fixture restart checks finished."},"finish_reason":"stop"}]})).unwrap();
+
     let update = format!("{api}/skills/update");
+    let mut updated = None;
     for confirmed in [false, true] {
+        // This request names only the installed skill, not a source locator.
         let plan = value(
             daemon
                 .post_json(
@@ -535,12 +618,22 @@ assert a['data'] == {{'label':'owned-echo-value'}}, a
         )
         .await;
         assert_eq!(plan["status"], "update_available", "{plan}");
-        assert!(
-            plan["review"]
-                .to_string()
-                .contains("references/obsolete.md"),
-            "{plan}"
+        let review = &plan["review"];
+        assert_eq!(
+            review["installed_revision"], baseline["resolved"],
+            "{review}"
         );
+        let new_revision = review["provenance"]["revision"].as_str().unwrap();
+        assert_ne!(new_revision, enabled["revision"]);
+        assert_eq!(review["change"]["changedFiles"], json!(["SKILL.md"]));
+        assert!(
+            review["change"]["removedFiles"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("references/obsolete.md")),
+            "{review}"
+        );
+        assert_eq!(file_tree(&saved_pack), saved_tree);
         let mut decision = approval(&plan);
         decision["confirmed"] = json!(confirmed);
         let outcome = value(
@@ -549,34 +642,25 @@ assert a['data'] == {{'label':'owned-echo-value'}}, a
                 .await,
         )
         .await;
-        assert_eq!(
-            outcome["status"],
-            if confirmed { "updated" } else { "cancelled" }
-        );
-        assert_eq!(
-            fs::read_to_string(saved_pack.join("SKILL.md")).unwrap(),
-            if confirmed {
-                changed.as_str()
-            } else {
-                MANIFEST
-            }
-        );
-        assert_eq!(
-            saved_pack.join("references/obsolete.md").exists(),
-            !confirmed
-        );
+        if confirmed {
+            assert_eq!(outcome["status"], "updated", "{outcome}");
+            let mut updated_files = file_tree(&saved_pack);
+            let receipt: Value =
+                serde_json::from_slice(&updated_files.remove(RECEIPT).unwrap()).unwrap();
+            assert_eq!(updated_files, upstream_files);
+            assert_eq!(
+                receipt["resolved"],
+                json!({"kind":"snapshot", "source_digest":new_revision})
+            );
+            updated = Some(receipt);
+        } else {
+            assert_eq!(outcome["status"], "cancelled", "{outcome}");
+            assert_eq!(file_tree(&saved_pack), saved_tree);
+        }
     }
-    let updated: Value =
-        serde_json::from_slice(&fs::read(saved_pack.join(RECEIPT)).unwrap()).unwrap();
+    let updated = updated.unwrap();
     assert_eq!(updated["requested"], baseline["requested"]);
-    assert!(
-        updated["requested"]
-            .to_string()
-            .contains("packs/worker-echo"),
-        "{updated}"
-    );
     assert_eq!(updated["installed_at_ms"], baseline["installed_at_ms"]);
-    assert_ne!(updated["resolved"], baseline["resolved"]);
     assert_ne!(updated["tree_digest"], baseline["tree_digest"]);
     assert!(
         search_rx.try_recv().is_err(),
