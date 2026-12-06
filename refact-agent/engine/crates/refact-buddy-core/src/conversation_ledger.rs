@@ -183,8 +183,24 @@ fn conversation_kind(val: &serde_json::Value) -> String {
         .to_string()
 }
 
-fn conversation_badge(val: &serde_json::Value) -> Option<String> {
+/// Setup modes are interactive chats, not autonomous Buddy workflow IDs.
+pub fn setup_flow_badge(flow: &str) -> Option<&'static str> {
+    Some(match flow {
+        "setup" => "Setup",
+        "setup_mcp" => "MCP Setup",
+        "setup_skills" => "Skills",
+        "setup_commands" => "Commands",
+        "setup_agents_md" => "AGENTS.md",
+        "setup_subagents" => "Subagents",
+        _ => return None,
+    })
+}
+
+fn conversation_badge(val: &serde_json::Value, flow: Option<&str>) -> Option<String> {
     if let Some(meta) = buddy_meta(val) {
+        if let Some(badge) = flow.and_then(setup_flow_badge) {
+            return Some(badge.to_string());
+        }
         return buddy_meta_workflow_id(meta)
             .and_then(|workflow_id| workflow_id_to_mapping(workflow_id).badge)
             .map(ToString::to_string);
@@ -298,43 +314,11 @@ pub async fn list_all_buddy_conversations_with_diagnostics(
                 quarantine_ledger_file(&path, "id-less conversation", &mut diagnostics).await;
                 continue;
             };
-            let kind = conversation_kind(&val);
-            let title = val
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Untitled")
-                .to_string();
-            let created = val
-                .get("created_at")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let updated = val
-                .get("last_message_at")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&created)
-                .to_string();
-            let msgs = val
-                .get("messages")
-                .and_then(|v| v.as_array())
-                .map(|a| a.len() as u32)
-                .unwrap_or(0);
-            if msgs == 0 {
+            let entry = conversation_entry_from_value(&val, id);
+            if entry.message_count == 0 {
                 diagnostics.empty_conversation = diagnostics.empty_conversation.saturating_add(1);
             }
-            let badge = conversation_badge(&val);
-            let icon = conversation_icon(&val, &kind);
-            entries.push(BuddyConversationEntry {
-                id,
-                kind,
-                title,
-                created_at: created,
-                updated_at: updated,
-                status: "active".to_string(),
-                message_count: msgs,
-                icon,
-                badge,
-            });
+            entries.push(entry);
         }
     }
 
@@ -383,6 +367,12 @@ pub async fn list_all_buddy_conversations_with_diagnostics(
 
 fn conversation_entry_from_value(val: &serde_json::Value, id: String) -> BuddyConversationEntry {
     let kind = conversation_kind(val);
+    let flow = if kind == "setup" {
+        let field = if buddy_meta(val).is_some() { "mode" } else { "flow" };
+        val.get(field).and_then(serde_json::Value::as_str)
+    } else {
+        None
+    };
     let title = val
         .get("title")
         .and_then(|v| v.as_str())
@@ -403,11 +393,12 @@ fn conversation_entry_from_value(val: &serde_json::Value, id: String) -> BuddyCo
         .and_then(|v| v.as_array())
         .map(|a| a.len() as u32)
         .unwrap_or(0);
-    let badge = conversation_badge(val);
+    let badge = conversation_badge(val, flow);
     let icon = conversation_icon(val, &kind);
     BuddyConversationEntry {
         id,
         kind,
+        flow: flow.map(ToString::to_string),
         title,
         created_at: created,
         updated_at: updated,
@@ -461,6 +452,7 @@ fn workflow_entry_from_value(stem: String, val: &serde_json::Value) -> BuddyConv
     BuddyConversationEntry {
         id: stem.clone(),
         kind: mapping.kind.to_string(),
+        flow: None,
         title,
         created_at: last_ts.clone(),
         updated_at: last_ts,

@@ -467,6 +467,8 @@ fn default_ttl() -> u64 {
 pub struct BuddyConversationEntry {
     pub id: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<String>,
     pub title: String,
     pub created_at: String,
     pub updated_at: String,
