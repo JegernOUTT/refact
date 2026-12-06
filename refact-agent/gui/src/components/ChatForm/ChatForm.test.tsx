@@ -2322,7 +2322,9 @@ describe("ChatForm", () => {
     expect(textarea).toHaveValue("keep this draft");
 
     await user.click(rebuildButton);
-    await screen.findByText(/Rebuilds the active conversation context/);
+    expect(
+      await screen.findByRole("combobox", { name: "Compression action" }),
+    ).toHaveValue("llm-compress");
     const previewButton = screen.getByRole("button", { name: "Preview" });
     await waitFor(() => expect(previewButton).toBeEnabled());
     await user.click(previewButton);
