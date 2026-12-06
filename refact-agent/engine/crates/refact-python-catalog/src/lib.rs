@@ -124,9 +124,9 @@ impl PythonCatalog {
         let page = json!({"type":"integer","minimum":0,"maximum":255});
         let limit = json!({"type":"integer","minimum":1,"maximum":16});
         for (name, description, properties, required) in [
-            (SKILL_SEARCH, "Find installed skills and unverified marketplace leads. Offline unless an exact public provider is selected and approved; only the explicit query is sent. Use web_search separately for unverified URL leads.",
+            (SKILL_SEARCH, "Find installed skills and unverified marketplace leads. To inspect a workspace hit, use its inspect_source when present, not candidate_key. For a catalog lead use its catalog_id. Offline unless an exact public provider is selected and approved; only the explicit query is sent. Use web_search separately for unverified URL leads.",
              json!({"query":{"type":"string"},"provider":{"type":"string"},"offset":page,"limit":limit}), json!(["query"])),
-            (SKILL_INSPECT, "Inspect metadata without activating: exact catalog ID, workspace-relative directory, HTTPS Git repository with optional git_ref/path, or HTTPS ZIP. Remote access requires approval. No instruction body is returned.",
+            (SKILL_INSPECT, "Inspect metadata without activating: this chat's inspect_source from skill_search, an exact catalog ID, a workspace-relative directory, an HTTPS Git repository with optional git_ref/path, or an HTTPS ZIP. Pass inspect_source unchanged as source, without git_ref or path. Remote access requires approval. No instruction body is returned.",
              json!({"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"offset":page,"limit":limit}), json!(["source"])),
             (SKILL_INSTALL, "Install one exact candidate returned by skill_inspect to local (.refact) or global scope. Always requires a separate person approval of the staged pack and destination. Set replace=true only for intentional replacement. Does not activate the skill or grant runtime permissions.",
              json!({"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"candidate_id":{"type":"string"},"scope":{"type":"string","enum":["local","global"]},"replace":{"type":"boolean"}}), json!(["source","candidate_id","scope"])),
@@ -134,7 +134,7 @@ impl PythonCatalog {
              json!({"name":{"type":"string","maxLength":256}}), json!(["name"])),
             (SKILL_UPDATE, "Check the installed skill's tracked source and offer a whole-pack update. Requires person approval of the staged revision and destination. Local edits and paths absent upstream are removed. Does not activate or grant permissions.",
              json!({"skill_id":{"type":"string"},"scope":{"type":"string","enum":["local","global"]}}), json!(["skill_id","scope"])),
-            (SKILL_ENABLE, "Enable one exact search or inspection result, or a supported direct source (including a pack URL found via web_search), in this chat only. Requires person approval of the staged revision and capabilities. Does not install or authorize tools.",
+            (SKILL_ENABLE, "Enable an exact catalog ID, a candidate ID returned by skill_inspect, or a supported direct source (including a pack URL found via web_search), in this chat only. Inspect a workspace search hit first. Requires person approval of the staged revision and capabilities. Does not install or authorize tools.",
              json!({"source_or_candidate_id":{"type":"string"},"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"candidate_id":{"type":"string"},"arguments":{"type":"string"}}), json!([])),
         ] {
             self.helpers.push(CatalogFunction {
