@@ -347,6 +347,70 @@ async fn create_chat_reports_async_conflict_without_overwriting_destination() {
 }
 
 #[tokio::test]
+async fn buddy_ledger_projection_preserves_live_writer_pin_and_rejects_competing_write() {
+    use crate::chat::trajectories;
+
+    let (workspace, app) = app_with_workspace().await;
+    seed_model(&app).await;
+    let (status, body) = create_at(
+        &app,
+        "/v1/buddy/conversations",
+        json!({"title": "Buddy persistence regression"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let chat_id = body["chat_id"].as_str().unwrap();
+    let path = workspace
+        .path()
+        .join(".refact/buddy/chats/conversations")
+        .join(format!("{chat_id}.json"));
+    let initial = tokio::fs::read(&path).await.unwrap();
+    assert_eq!(open(&app, chat_id, "buddy-open").await.unwrap().0, StatusCode::OK);
+    let session = app.chat.sessions.read().await[chat_id].clone();
+    assert!(session.lock().await.persistence_source.is_some());
+
+    // Exercise the full projection used by Buddy's ConversationsChanged event
+    // after Open has pinned the file, independent of event scheduling.
+    let rows = crate::buddy::conversation_ledger::list_all_buddy_conversations(workspace.path(), None).await;
+    assert!(rows.iter().any(|row| row.id == chat_id));
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), initial);
+
+    let expected = [("user", "a Buddy question"), ("assistant", "a Buddy reply")];
+    {
+        let mut live = session.lock().await;
+        for (role, text) in expected {
+            live.add_message(ChatMessage::new(role.into(), text.into()));
+        }
+    }
+    trajectories::wait_live_writer_for_test(&app, &session).await;
+    let loaded = trajectories::load_trajectory_for_chat(app.gcx.clone(), chat_id)
+        .await
+        .unwrap();
+    assert_eq!(loaded.source_path, path);
+    let rows: Vec<_> = loaded
+        .messages
+        .iter()
+        .map(|row| (row.role.as_str(), row.content.content_text_only()))
+        .collect();
+    assert_eq!(rows, expected.map(|(role, text)| (role, text.to_owned())));
+
+    // An independent writer now replaces the same valid Buddy source under
+    // its lock. The still-live owner must reject the unrecognized bytes.
+    let mut external: Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    external["title"] = json!("Independent writer's title");
+    let external = serde_json::to_vec(&external).unwrap();
+    let tmp = path.with_extension("competitor.tmp");
+    tokio::fs::write(&tmp, &external).await.unwrap();
+    trajectories::atomic_write_file(&tmp, &path).await.unwrap();
+    session.lock().await.add_message(ChatMessage::new(
+        "assistant".into(),
+        "must not overwrite the competing source".into(),
+    ));
+    trajectories::wait_live_writer_conflict_for_test(&session).await;
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), external);
+}
+
+#[tokio::test]
 async fn cold_create_never_loads_project_modes_and_recovers_on_publication() {
     use crate::http::routers::v1::client_state::refresh::{self, MODE_LOAD_COUNT};
     use std::cell::Cell;

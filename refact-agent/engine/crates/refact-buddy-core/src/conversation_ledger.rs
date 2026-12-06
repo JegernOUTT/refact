@@ -27,6 +27,7 @@ fn is_ledger_json_candidate(path: &Path) -> bool {
 pub struct LedgerDiagnostics {
     pub invalid_json: u32,
     pub missing_id: u32,
+    /// Compatibility field in the Buddy state payload; listings no longer repair files.
     pub repaired_id_alias: u32,
     pub empty_conversation: u32,
     pub quarantined: u32,
@@ -254,50 +255,10 @@ fn non_empty_string_field(val: &serde_json::Value, key: &str) -> Option<String> 
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn conversation_id(val: &serde_json::Value) -> Option<(String, bool)> {
-    if let Some(chat_id) = non_empty_string_field(val, "chat_id") {
-        return Some((chat_id, false));
-    }
-    non_empty_string_field(val, "id").map(|id| (id, true))
-}
-
-async fn repair_conversation_id_alias(path: &Path, val: &mut serde_json::Value, id: &str) {
-    let Some(map) = val.as_object_mut() else {
-        return;
-    };
-    let mut changed = false;
-    for key in ["id", "chat_id"] {
-        let needs_repair = map
-            .get(key)
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim() != id)
-            .unwrap_or(true);
-        if needs_repair {
-            map.insert(key.to_string(), serde_json::Value::String(id.to_string()));
-            changed = true;
-        }
-    }
-    if !changed {
-        return;
-    }
-    let Ok(content) = serde_json::to_string_pretty(val) else {
-        return;
-    };
-    let tmp = path.with_extension("json.tmp");
-    if let Err(err) = fs::write(&tmp, content).await {
-        warn!(
-            "buddy: failed to write repaired conversation id alias {:?}: {}",
-            tmp, err
-        );
-        return;
-    }
-    if let Err(err) = fs::rename(&tmp, path).await {
-        let _ = fs::remove_file(&tmp).await;
-        warn!(
-            "buddy: failed to repair conversation id alias {:?}: {}",
-            path, err
-        );
-    }
+fn conversation_id(val: &serde_json::Value) -> Option<String> {
+    // Resolve aliases for the projection only. Rewriting a conversation here
+    // invalidates the live trajectory writer's pin and can replace newer history.
+    non_empty_string_field(val, "id").or_else(|| non_empty_string_field(val, "chat_id"))
 }
 
 pub async fn list_all_buddy_conversations(
@@ -323,7 +284,7 @@ pub async fn list_all_buddy_conversations_with_diagnostics(
             if !is_ledger_json_candidate(&path) {
                 continue;
             }
-            let mut val = match read_buddy_ledger_json(&path, "conversation").await {
+            let val = match read_buddy_ledger_json(&path, "conversation").await {
                 LedgerReadOutcome::Value(val) => val,
                 LedgerReadOutcome::InvalidJson => {
                     diagnostics.invalid_json = diagnostics.invalid_json.saturating_add(1);
@@ -332,15 +293,11 @@ pub async fn list_all_buddy_conversations_with_diagnostics(
                 }
                 LedgerReadOutcome::Skipped => continue,
             };
-            let Some((id, used_alias)) = conversation_id(&val) else {
+            let Some(id) = conversation_id(&val) else {
                 diagnostics.missing_id = diagnostics.missing_id.saturating_add(1);
                 quarantine_ledger_file(&path, "id-less conversation", &mut diagnostics).await;
                 continue;
             };
-            if used_alias {
-                diagnostics.repaired_id_alias = diagnostics.repaired_id_alias.saturating_add(1);
-            }
-            repair_conversation_id_alias(&path, &mut val, &id).await;
             let kind = conversation_kind(&val);
             let title = val
                 .get("title")
@@ -412,10 +369,9 @@ pub async fn list_all_buddy_conversations_with_diagnostics(
 
     if diagnostics != LedgerDiagnostics::default() {
         warn!(
-            "buddy: ledger diagnostics invalid_json={} missing_id={} repaired_id_alias={} empty_conversation={} quarantined={}",
+            "buddy: ledger diagnostics invalid_json={} missing_id={} empty_conversation={} quarantined={}",
             diagnostics.invalid_json,
             diagnostics.missing_id,
-            diagnostics.repaired_id_alias,
             diagnostics.empty_conversation,
             diagnostics.quarantined
         );
@@ -564,7 +520,7 @@ pub async fn list_recent_buddy_conversations(
                 .unwrap_or("")
                 .to_string();
             entries.push(workflow_entry_from_value(stem, &val));
-        } else if let Some((id, _)) = conversation_id(&val) {
+        } else if let Some(id) = conversation_id(&val) {
             entries.push(conversation_entry_from_value(&val, id));
         }
     }
@@ -645,6 +601,43 @@ mod tests {
         let recent = list_recent_buddy_conversations(dir.path(), 10).await;
         assert!(recent.iter().any(|entry| entry.id == "chat-valid"));
         assert!(!recent.iter().any(|entry| entry.id == "index"));
+    }
+
+    #[tokio::test]
+    async fn listing_conversation_ids_leaves_transcript_bytes_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let conversations = dir.path().join(".refact/buddy/chats/conversations");
+        fs::create_dir_all(&conversations).await.unwrap();
+        let cases = [
+            ("canonical", r#"{ "id": "canonical", "messages": [] }"#),
+            ("legacy", r#"{ "chat_id": "legacy", "messages": [] }"#),
+            (
+                "ambiguous",
+                r#"{ "id": "ambiguous", "chat_id": "stale", "messages": [] }"#,
+            ),
+        ];
+        for (id, bytes) in cases {
+            fs::write(conversations.join(format!("{id}.json")), bytes)
+                .await
+                .unwrap();
+        }
+
+        let (entries, diagnostics) =
+            list_all_buddy_conversations_with_diagnostics(dir.path(), None).await;
+        let recent = list_recent_buddy_conversations(dir.path(), cases.len()).await;
+        assert_eq!(entries.len(), cases.len());
+        assert_eq!(recent.len(), cases.len());
+        assert_eq!(diagnostics.repaired_id_alias, 0);
+        for (id, bytes) in cases {
+            assert!(entries.iter().any(|entry| entry.id == id));
+            assert!(recent.iter().any(|entry| entry.id == id));
+            assert_eq!(
+                fs::read(conversations.join(format!("{id}.json")))
+                    .await
+                    .unwrap(),
+                bytes.as_bytes(),
+            );
+        }
     }
 
     #[tokio::test]
