@@ -237,11 +237,37 @@ async fn captured_diff(path: &str, original: Option<&WriteOriginal>) -> Vec<Diff
 mod tests {
     use super::*;
 
+    #[cfg(any(unix, windows))]
     #[tokio::test]
-    async fn run_file_enumeration_rejects_symlinks() {
+    async fn run_file_enumeration_rejects_links() {
         let temp = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink("missing", temp.path().join("capture")).unwrap();
-        assert!(run_data_files(temp.path()).await.is_err());
+        let run_dir = temp.path().join("run");
+        std::fs::create_dir(&run_dir).unwrap();
+        let capture = run_dir.join("capture");
+        assert!(run_data_files(&run_dir).await.unwrap().is_empty());
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("missing", &capture).unwrap();
+        #[cfg(windows)]
+        {
+            let target = temp.path().join("target");
+            std::fs::create_dir(&target).unwrap();
+            let status = std::process::Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(&capture)
+                .arg(&target)
+                .status()
+                .unwrap();
+            assert!(status.success(), "junction setup must succeed");
+        }
+
+        let result = run_data_files(&run_dir).await;
+        #[cfg(windows)]
+        std::fs::remove_dir(&capture).unwrap();
+        assert_eq!(
+            result.unwrap_err(),
+            format!("Linked Python data path refused: {}", capture.display())
+        );
     }
 
     #[tokio::test]

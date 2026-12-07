@@ -283,7 +283,7 @@ test("goal editor dialog opens from the expanded goal row and returns focus", as
   await expect(create).toBeFocused();
 });
 
-test("individual permissions and nested selector retain state without a More menu", async ({
+test("individual permissions retain state while using the model selector", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1600, height: 900 });
@@ -296,11 +296,14 @@ test("individual permissions and nested selector retain state without a More men
   await expect(approve).toHaveAttribute("aria-pressed", "false");
   await approve.click();
   await expect(approve).toHaveAttribute("aria-pressed", "true");
-  const mode = page.locator('[data-composer-control="mode"] button').first();
-  await mode.click();
-  await expect(page.getByText("Discuss code", { exact: true })).toBeVisible();
+  const model = page
+    .locator('[data-composer-control="model"]')
+    .getByRole("button");
+  await model.click();
+  await expect(page.getByRole("listbox", { name: "Models" })).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(mode).toBeFocused();
+  await expect(model).toBeFocused();
+  await expect(page.locator('[data-composer-control="mode"]')).toHaveCount(0);
   await page
     .getByRole("button", { name: "Outside composer", exact: true })
     .click();
@@ -376,7 +379,6 @@ test("real control widths hide rare actions individually and restore their order
     "image",
     "skills",
     "worktree",
-    "mode",
   ];
   const candidates = await row.evaluate(
     (element, priority) =>
@@ -418,9 +420,6 @@ test("real control widths hide rare actions individually and restore their order
       await expect(
         page.locator('[data-composer-control="worktree"]'),
       ).toHaveAttribute("data-level", "1");
-      await expect(
-        page.locator('[data-composer-control="mode"]'),
-      ).toHaveAttribute("data-level", /[12]/);
     }
     await expect(
       page.locator('[data-composer-control="model"]'),

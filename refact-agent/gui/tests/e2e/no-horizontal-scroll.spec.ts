@@ -182,23 +182,9 @@ test.describe("overlay keyboard regressions", () => {
     await expect(modelPopover).toHaveCount(0);
     await expect(modelTrigger).toHaveAttribute("aria-expanded", "false");
     await expect(modelTrigger).toBeFocused();
-    await page.mouse.move(0, 0);
-    const modeTrigger = page.getByRole("button", {
-      name: "Mode: Agent",
-      exact: true,
-    });
-    await modeTrigger.click();
-    const modePopover = page.getByRole("dialog");
-    await expect(modePopover).toBeVisible();
-    const activeMode = modePopover.getByRole("button", {
-      name: "Agent restart Autonomous coding mode editing · tools 12 tools",
-      exact: true,
-    });
-    await expect(activeMode).toBeFocused();
-    await page.keyboard.press("Escape");
-    await expect(modePopover).toHaveCount(0);
-    await expect(modeTrigger).toHaveAttribute("aria-expanded", "false");
-    await expect(modeTrigger).toBeFocused();
+    await expect(page.getByRole("button", { name: "Mode: Agent" })).toHaveCount(
+      0,
+    );
   });
 });
 

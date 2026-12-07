@@ -123,7 +123,12 @@ async fn project_catalog_description_matches_executor_budget() {
     assert_eq!(
         python.description,
         format!(
-            "{INTRO}{}",
+            concat!(
+                "{}\n\nFor configuration recovery, call await engine(\"recovery.status\") and ",
+                "await engine(\"recovery.validate\"). A refresh only schedules work; use ",
+                "recovery.observe in a later call. Never replay ambiguous delivery.\n\n{}",
+            ),
+            INTRO.trim_end(),
             crate::python_tool::catalog_binding::catalog_with_options(
                 &tools.index.tools,
                 tools.index.mcp_lazy_mode,

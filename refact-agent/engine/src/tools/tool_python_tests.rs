@@ -297,6 +297,9 @@ async fn r11_python_without_a_notice_owner_rejects_warm_malformed_settings() {
     let (dir, app, ccx) = fixture().await;
     warm_malformed_workspace(dir.path(), &app).await;
     app.chat.sessions.write().await.remove("python-test");
+    ccx.lock().await.subchat_scope = Some(crate::yaml_configs::mode_scope::ModeScope::Project(
+        dunce::canonicalize(dir.path().join("project")).unwrap(),
+    ));
     let result = ToolPython::default()
         .tool_execute(
             ccx,
@@ -577,6 +580,7 @@ async fn fixture_in(
             .secrets_yaml = path.to_string_lossy().into_owned();
     }
     *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root).await;
     let mut app = AppState::from_gcx(gcx).await;
     app.python_tool = Arc::new(crate::python_tool::PythonToolRuntime {
         registry: crate::python_tool::registry::KernelRegistry::new(
@@ -4109,6 +4113,9 @@ async fn direct_script_create_delete_and_rename_match_native_confirmation() {
     }
     crate::yaml_configs::customization_registry::invalidate_all_registry_caches(app.gcx.clone())
         .await;
+    let root = dunce::canonicalize(&project).unwrap();
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(&app.gcx, &root)
+        .await;
     let session = app.chat.sessions.read().await["python-test"].clone();
     for (mode, auto) in [("fixture_fs_ask", false), ("fixture_fs_auto", true)] {
         let thread = refact_chat_api::ThreadParams {
@@ -5394,6 +5401,9 @@ async fn a_mode_removed_after_authorization_never_yields_a_write_capable_policy(
     )
     .unwrap();
     crate::yaml_configs::customization_registry::invalidate_all_registry_caches(app.gcx.clone())
+        .await;
+    let root = dunce::canonicalize(dir.path().join("project")).unwrap();
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(&app.gcx, &root)
         .await;
     let session = app.chat.sessions.read().await["python-test"].clone();
     let thread = {

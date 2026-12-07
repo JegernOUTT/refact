@@ -795,7 +795,11 @@ export const openChatInModeAndStart = createAsyncThunk<
     if (!action || !hasUsableEngineEndpoint(connection)) return undefined;
     try {
       const { chat_id: chatId } = await createFreshChat(
-        connection, selectApiKey(state) ?? undefined, uuidv4(), {}, { setup: action.target },
+        connection,
+        selectApiKey(state) ?? undefined,
+        uuidv4(),
+        {},
+        { setup: action.target },
       );
       if (!sameSettingsConnection(state, api.getState())) return undefined;
       api.dispatch(createChatWithId({ id: chatId, mode }));
@@ -806,7 +810,13 @@ export const openChatInModeAndStart = createAsyncThunk<
       });
     } catch (error) {
       if (sameSettingsConnection(state, api.getState())) {
-        api.dispatch(setError(error instanceof Error ? error.message : "Could not start project setup."));
+        api.dispatch(
+          setError(
+            error instanceof Error
+              ? error.message
+              : "Could not start project setup.",
+          ),
+        );
       }
     }
   },

@@ -59,9 +59,7 @@ function configItem(
 }
 
 const registry = {
-  modes: [
-    configItem("modes", "legacy_mode", "Agent Mode"),
-  ],
+  modes: [configItem("modes", "legacy_mode", "Agent Mode")],
   subagents: [
     configItem("subagents", "review_subagent_with_a_long_identifier", "Review"),
     configItem("subagents", "planner_subagent", "Planner"),
@@ -163,7 +161,9 @@ describe("Customization", () => {
 
     await screen.findByRole("heading", { name: "Customization" });
 
-    expect(screen.queryByRole("tab", { name: /Modes/i })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("tab", { name: /Modes/i }),
+    ).not.toBeInTheDocument();
     expect(
       screen.getByRole("tab", { name: /Subagents\s*2/i }),
     ).toBeInTheDocument();
@@ -299,10 +299,14 @@ describe("Customization", () => {
       { preloadedState: CONFIG_STATE },
     );
     await user.click(
-      await screen.findByLabelText("Delete review_subagent_with_a_long_identifier"),
+      await screen.findByLabelText(
+        "Delete review_subagent_with_a_long_identifier",
+      ),
     );
     expect(
-      await screen.findByText(/Delete review_subagent_with_a_long_identifier from/),
+      await screen.findByText(
+        /Delete review_subagent_with_a_long_identifier from/,
+      ),
     ).toBeInTheDocument();
     bus.push({
       topic: "catalog.customization",

@@ -96,6 +96,7 @@ async function startInstantChatMock(
   chunks: ChatMessage[][] = [],
   fresh = false,
   older: ChatMessage[] = [],
+  historyReady: Promise<void> = Promise.resolve(),
 ) {
   const assets = new URL(baseURL ?? "").origin;
   const chatId = randomUUID();
@@ -247,14 +248,19 @@ async function startInstantChatMock(
           is_cmd_executable: false,
         });
       case `/v1/chats/${chatId}/history`:
-        return url.searchParams.get("before") === String(older.length) &&
-          url.searchParams.get("revision") === historyRevision
-          ? json(response, {
-              start: 0,
-              revision: historyRevision,
-              messages: older,
-            })
-          : json(response, {}, 409);
+        if (
+          url.searchParams.get("before") !== String(older.length) ||
+          url.searchParams.get("revision") !== historyRevision
+        )
+          return json(response, {}, 409);
+        void historyReady.then(() => {
+          json(response, {
+            start: 0,
+            revision: historyRevision,
+            messages: older,
+          });
+        });
+        return;
       case commandPath: {
         if (request.method !== "POST") break;
         const body: Buffer[] = [];
@@ -350,13 +356,26 @@ test("opens paged history and preserves a live send while loading older messages
     message_id: "recent",
     content: "Latest available message",
   };
+  const { promise: historyReady, resolve: releaseHistory } =
+    Promise.withResolvers<void>();
   const { chatId, subscriptions, commands, open, close, finishSend } =
-    await startInstantChatMock(baseURL, [[recent]], false, [older]);
+    await startInstantChatMock(
+      baseURL,
+      [[recent]],
+      false,
+      [older],
+      historyReady,
+    );
   try {
+    const historyRequest = page.waitForRequest(
+      (request) =>
+        new URL(request.url()).pathname === `/v1/chats/${chatId}/history`,
+    );
     await open(page);
     await expect(
       page.getByText("Latest available message", { exact: true }),
     ).toBeVisible();
+    await historyRequest;
     await expect(page.getByText("Older history", { exact: true })).toHaveCount(
       0,
     );
@@ -385,13 +404,30 @@ test("opens paged history and preserves a live send while loading older messages
     await expect(
       page.getByText("A new message from the browser", { exact: true }),
     ).toBeVisible();
-    await page.getByRole("button", { name: "Load older messages" }).click();
+    releaseHistory();
+    const archived = page.getByText("Older history", { exact: true });
+    const latest = page.getByText("Latest available message", { exact: true });
+    await expect(archived).toBeVisible();
+    const latestNode = await latest.elementHandle();
+    await expect(latest).toBeVisible();
+    expect(
+      await archived.evaluate(
+        (node, next) =>
+          next !== null &&
+          Boolean(
+            node.compareDocumentPosition(next) &
+              Node.DOCUMENT_POSITION_FOLLOWING,
+          ),
+        latestNode,
+      ),
+    ).toBe(true);
     await expect
       .poll(async () =>
         (await readInstantChat(page)).messages.map((m) => m.message_id),
       )
-      .toEqual(["older", "recent", "live"]);
+      .toEqual(["recent", "live"]);
   } finally {
+    releaseHistory();
     await close();
   }
 });

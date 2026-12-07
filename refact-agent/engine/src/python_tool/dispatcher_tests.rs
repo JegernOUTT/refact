@@ -458,6 +458,9 @@ async fn hook_fixture(command: &str) -> (NestedDispatcher, tempfile::TempDir, te
         config.path().into(),
     )
     .await;
+    let root = dunce::canonicalize(run.path()).unwrap();
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root).await;
     d.config.app = AppState::from_gcx(gcx).await;
     std::fs::write(config.path().join("hooks.yaml"),format!("hooks:\n  PreToolUse:\n    - hooks:\n        - type: command\n          command: {command:?}\n")).unwrap();
     crate::ext::hooks_runner::clear_hook_cache_for_tests();
@@ -542,7 +545,7 @@ async fn set_mode_rule_for(d: &mut NestedDispatcher, tool: &str, action: &str) {
 
 #[tokio::test]
 async fn mode_deny_rule_raises_permission_error() {
-    let (mut d, _) = fixture().await;
+    let (mut d, _dir) = fixture().await;
     register_fixture(&mut d, false);
     set_mode_rule(&mut d, "deny").await;
     assert!(exception(
@@ -771,12 +774,16 @@ impl CallSink for Sink {
 async fn fixture() -> (NestedDispatcher, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let gcx = crate::global_context::tests::make_test_gcx().await;
-    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
-    crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, dir.path()).await;
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root).await;
     let app = AppState::from_gcx(gcx).await;
     let thread = ThreadParams {
         id: "nested-test".into(),
         model: "model".into(),
+        admission_scope: Some(refact_chat_api::AdmissionScope::Project {
+            root,
+        }),
         ..Default::default()
     };
     let ccx = Arc::new(AMutex::new(
@@ -851,7 +858,7 @@ fn exception(outcome: NestedOutcome, expected: &str) -> String {
 }
 #[tokio::test]
 async fn agents_overview_uses_compact_private_summary_without_changing_body() {
-    let (mut d, _) = fixture().await;
+    let (mut d, _dir) = fixture().await;
     let function = &mut Arc::get_mut(&mut d.config.catalog).unwrap().functions[0];
     function.py_name = "agents_overview".into();
     function.tool_name = "agents_overview".into();
@@ -868,7 +875,7 @@ async fn agents_overview_uses_compact_private_summary_without_changing_body() {
 
 #[tokio::test]
 async fn nested_call_returns_envelope_with_structured_data() {
-    let (mut d, _) = fixture().await;
+    let (mut d, _dir) = fixture().await;
     register_fixture(&mut d, false);
     match d.dispatch(1, "fixture", json!({"n":1}), None).await.result {
         HostResult::Ok(value) => {
@@ -880,7 +887,7 @@ async fn nested_call_returns_envelope_with_structured_data() {
 }
 #[tokio::test]
 async fn failed_tool_returns_ok_false_not_exception() {
-    let (mut d, _) = fixture().await;
+    let (mut d, _dir) = fixture().await;
     register_fixture(&mut d, true);
     match d.dispatch(1, "fixture", json!({"n":1}), None).await.result {
         HostResult::Ok(value) => assert_eq!(value["ok"], false),

@@ -3,7 +3,7 @@
 //! Run with:
 //! `REFACT_SKIP_GUI_BUILD=1 cargo build --bin refact && REFACT_DAEMON_E2E=1 PYTHON3=python3 REFACT_SKIP_GUI_BUILD=1 cargo test --test it -- daemon_e2e:: --ignored --nocapture --test-threads=1`
 //!
-//! These five tests are ignored by default and require `REFACT_DAEMON_E2E=1` when explicitly run.
+//! These tests are ignored by default and require `REFACT_DAEMON_E2E=1` when explicitly run.
 //! The owned runner needs the compiled daemon and Python 3. Tests set `REFACT_DAEMON_DIR` and `HOME` per process so
 //! daemon state, config, worker logs, and engine user dirs stay inside a temp directory.
 

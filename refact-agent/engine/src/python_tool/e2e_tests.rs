@@ -201,7 +201,7 @@ async fn preempting_an_attached_python_turn_does_not_deliver_or_wake_later() {
             chat.thread.model = MODEL.into();
             chat.work_project_root = project_root.clone();
             chat.thread.include_project_info = false;
-            chat.add_message(ChatMessage::new("system".into(), "system".into()));
+            chat.add_message(crate::chat::prompts::base_system_message());
         }
         target.add_message(ChatMessage::new("user".into(), "start the old run".into()));
         target.subscribe()

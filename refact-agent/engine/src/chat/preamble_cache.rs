@@ -706,8 +706,19 @@ mod tests {
             let crate::call_validation::ChatContent::ContextFiles(files) = &shared.content else {
                 panic!("expected workspace instruction files")
             };
-            (
+            assert_eq!(messages[0].role, "system");
+            assert_eq!(
                 messages[0].content.content_text_only(),
+                super::super::prompts::BASE_SYSTEM_PROMPT
+            );
+            let runtime = messages
+                .iter()
+                .find(|msg| {
+                    msg.tool_call_id == "refact_runtime_context" && msg.role == "cd_instruction"
+                })
+                .expect("separate runtime mode instructions");
+            (
+                runtime.content.content_text_only(),
                 files
                     .iter()
                     .map(|file| file.file_content.as_str())

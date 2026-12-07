@@ -520,7 +520,6 @@ describe("rich pane navigation and motion", () => {
       "A complete chat title",
       "Chat · Task",
       "Waiting for subagents",
-      "Task Planner",
       "Executing tools",
       "12 unread process notifications",
       "Example project",
@@ -529,6 +528,7 @@ describe("rich pane navigation and motion", () => {
       "task-123",
     ])
       expect(tooltip).toHaveTextContent(value);
+    expect(tooltip).not.toHaveTextContent("Task Planner");
     expect(tab).toHaveAttribute("aria-describedby", tooltip.id);
   });
 

@@ -2187,7 +2187,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn first_launch_worker_preference_survives_the_initial_client_patch() {
+    async fn first_worker_launch_ignores_the_retired_code_mode_patch() {
         use axum::extract::{Path, State};
         use refact_chat_api::{ChatCommand, ThreadParams};
         use refact_runtime_api::{ChatSessionFacade, ChatSessionSnapshot, ChatSessionUpdate,
@@ -2337,16 +2337,25 @@ pub(crate) mod tests {
                 }
             }
         }).await.expect("Regenerate reaches stream claim");
+        let before = worker.lock().await.thread.code_mode_enabled;
         assert_eq!(patch_code_mode(&app, id, false).await, hyper::StatusCode::OK);
-        assert_eq!(worker.lock().await.thread.code_mode_enabled, Some(false));
+        assert_eq!(worker.lock().await.thread.code_mode_enabled, before);
         release.notify_one();
         assert!(timeout(deadline, dispatch).await.expect("gated generation completes"));
 
         let error = worker.lock().await.runtime.error.clone();
         let board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
         let column = board.get_card("T-1").unwrap().column.as_str();
-        assert_eq!((error.as_deref(), worker_hit.load(Ordering::SeqCst), column, published),
-            (None, true, "doing", Some(false)), "first launch must reach the provider without a settings refusal");
+        assert_eq!(
+            (
+                error.as_deref(),
+                worker_hit.load(Ordering::SeqCst),
+                column,
+                published
+            ),
+            (None, true, "doing", Some(true)),
+            "first launch must reach the provider without a settings refusal"
+        );
         let request = timeout(deadline, provider).await.unwrap().unwrap();
         assert_eq!(request["model"], "first");
     }

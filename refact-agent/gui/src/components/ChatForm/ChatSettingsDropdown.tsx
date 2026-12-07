@@ -153,7 +153,12 @@ function CapabilityIcons({
         />
       )}
       {capabilities.supportsAgent && (
-        <Icon icon={Rocket} size="sm" tone="muted" aria-label="Agent-capable model" />
+        <Icon
+          icon={Rocket}
+          size="sm"
+          tone="muted"
+          aria-label="Agent-capable model"
+        />
       )}
       {(!!capabilities.reasoningEffortOptions?.length ||
         !!capabilities.supportsThinkingBudget ||

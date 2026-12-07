@@ -1674,8 +1674,11 @@ mod tests {
 
     #[tokio::test]
     async fn code_mode_placeholder_expands_only_when_python_tool_present() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = AppState::from_gcx(gcx).await;
+        let (_temp, app, _) = crate::tools::tool_python::tests::fixture().await;
+        let meta = ChatMeta {
+            chat_id: "python-test".into(),
+            ..Default::default()
+        };
         for present in [false, true] {
             let tools = if present {
                 HashSet::from(["python".to_string()])
@@ -1686,7 +1689,7 @@ mod tests {
                 app.clone(),
                 "%CODE_MODE%".to_string(),
                 tools.clone(),
-                &ChatMeta::default(),
+                &meta,
                 &None,
                 "agent",
             )
@@ -1704,10 +1707,12 @@ mod tests {
 
     #[tokio::test]
     async fn code_mode_only_describes_run_where_shell_is_allowed_and_always_explains_writes() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = AppState::from_gcx(gcx).await;
+        let (_temp, app, _) = crate::tools::tool_python::tests::fixture().await;
         let tools = HashSet::from(["python".to_string(), "shell".to_string()]);
-        let meta = ChatMeta::default();
+        let meta = ChatMeta {
+            chat_id: "python-test".into(),
+            ..Default::default()
+        };
         let task = None;
         let render = |mode: &'static str| {
             system_prompt_add_extra_instructions(

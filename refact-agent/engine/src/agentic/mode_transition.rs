@@ -1369,6 +1369,9 @@ mod tests {
             });
             let gcx = crate::global_context::tests::make_test_gcx().await;
             *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+            crate::yaml_configs::customization_registry::get_project_registry(gcx.clone())
+                .await
+                .expect("load fixture analyzer policy");
             let mut caps = CodeAssistantCaps::default();
             for id in ["x/default", "y/b"] {
                 caps.chat_models.insert(

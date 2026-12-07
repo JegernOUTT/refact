@@ -70,6 +70,8 @@ impl BuddyEventSink for EventSink {
     }
 }
 
+pub(super) const COUNTING_TOOL_NAME: &str = "get_goal";
+
 pub(super) struct CountingTool {
     pub(super) calls: Arc<AtomicUsize>,
     pub(super) needs_confirmation: bool,
@@ -79,7 +81,7 @@ pub(super) struct CountingTool {
 impl Tool for CountingTool {
     fn tool_description(&self) -> ToolDesc {
         ToolDesc {
-            name: "pause_edge_tool".into(),
+            name: COUNTING_TOOL_NAME.into(),
             experimental: false,
             allow_parallel: false,
             description: "Planner pause test tool".into(),
@@ -118,7 +120,7 @@ impl Tool for CountingTool {
             } else {
                 MatchConfirmDenyResult::PASS
             },
-            command: "pause_edge_tool".into(),
+            command: COUNTING_TOOL_NAME.into(),
             rule: "planner pause test approval".into(),
         })
     }
@@ -126,6 +128,17 @@ impl Tool for CountingTool {
 
 async fn parked_fixture(needs_confirmation: bool) -> (Fixture, Arc<AtomicUsize>, Arc<EventSink>) {
     let mut f = fixture(SessionState::Idle).await;
+    let root = f.agent.lock().await.work_project_root.clone().unwrap();
+    let mode = "pause-edge-fixture";
+    let modes = root.join(".refact/modes");
+    std::fs::create_dir_all(&modes).unwrap();
+    std::fs::write(
+        modes.join(format!("{mode}.yaml")),
+        format!("schema_version: 1\nid: {mode}\ntools: [{COUNTING_TOOL_NAME}]\n"),
+    )
+    .unwrap();
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(&f.app.gcx, &root)
+        .await;
     let calls = Arc::new(AtomicUsize::new(0));
     let tool_calls = calls.clone();
     f.app.tool_registry = Arc::new(AppToolRegistry::with_fixture_tool_factory(
@@ -142,14 +155,14 @@ async fn parked_fixture(needs_confirmation: bool) -> (Fixture, Arc<AtomicUsize>,
     {
         let mut session = f.agent.lock().await;
         session.thread.title = "Paused batch".into();
-        session.thread.mode = "agent".into();
+        session.thread.mode = mode.into();
         session.add_message(ChatMessage {
             role: "assistant".into(),
             tool_calls: Some(vec![ChatToolCall {
                 id: "parked-tool".into(),
                 index: None,
                 function: ChatToolFunction {
-                    name: "pause_edge_tool".into(),
+                    name: COUNTING_TOOL_NAME.into(),
                     arguments: "{}".into(),
                 },
                 tool_type: "function".into(),
@@ -162,7 +175,7 @@ async fn parked_fixture(needs_confirmation: bool) -> (Fixture, Arc<AtomicUsize>,
     }
     pause(&f).await;
     assert!(matches!(
-        process_tool_calls_once(f.app.clone(), f.agent.clone(), "agent", None).await,
+        process_tool_calls_once(f.app.clone(), f.agent.clone(), mode, None).await,
         ToolStepOutcome::Stop
     ));
     assert!(f.agent.lock().await.planner_pause_pending_tools);
@@ -291,7 +304,7 @@ async fn resumed_batch_needing_confirmation_emits_waiting_for_approval() {
     assert_eq!(session.runtime.pause_reasons.len(), 1);
     let reason = &session.runtime.pause_reasons[0];
     assert_eq!(reason.tool_call_id, "parked-tool");
-    assert_eq!(reason.tool_name, "pause_edge_tool");
+    assert_eq!(reason.tool_name, COUNTING_TOOL_NAME);
     assert_eq!(reason.reason_type, "confirmation");
     assert_eq!(reason.rule, "planner pause test approval");
     let events = events.events.lock().await;

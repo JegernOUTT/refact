@@ -4,7 +4,10 @@ import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useStore } from "react-redux";
 import type { AppStore } from "../../app/store";
 
-import { createChatWithId, newOrdinaryChat } from "../../features/Chat/Thread/actions";
+import {
+  createChatWithId,
+  newOrdinaryChat,
+} from "../../features/Chat/Thread/actions";
 import {
   clearThreadPauseReasons,
   closeThread,
@@ -206,16 +209,31 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
     if (creatingReview.current) return;
     creatingReview.current = true;
     const state = store.getState();
-    void createFreshChat(state.config, selectApiKey(state) ?? undefined, uuidv4(), {}, "review")
+    void createFreshChat(
+      state.config,
+      selectApiKey(state) ?? undefined,
+      uuidv4(),
+      {},
+      "review",
+    )
       .then(({ chat_id }) => {
-        if (sameSettingsConnection(state, store.getState())) openNewChat(chat_id);
+        if (sameSettingsConnection(state, store.getState()))
+          openNewChat(chat_id);
       })
       .catch((error: unknown) => {
         if (sameSettingsConnection(state, store.getState())) {
-          dispatch(setError(error instanceof Error ? error.message : "Could not create a review."));
+          dispatch(
+            setError(
+              error instanceof Error
+                ? error.message
+                : "Could not create a review.",
+            ),
+          );
         }
       })
-      .finally(() => { creatingReview.current = false; });
+      .finally(() => {
+        creatingReview.current = false;
+      });
   }, [dispatch, openNewChat, store]);
 
   const onCreateNewTask = useCallback(() => {

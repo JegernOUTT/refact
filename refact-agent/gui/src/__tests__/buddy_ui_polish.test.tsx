@@ -28,42 +28,8 @@ function BuddyHomeWithBridge() {
   return <BuddyHome />;
 }
 
-type CapturedThunk = (
-  dispatch: (action: unknown) => unknown,
-  getState: () => unknown,
-  extra: unknown,
-) => unknown;
-
-type TestDispatch = (action: unknown) => unknown;
-
 function readGuiSource(path: string): Promise<string> {
   return readFile(resolve(process.cwd(), "src", path), "utf8");
-}
-
-function isSetupModeCreateAction(action: unknown): boolean {
-  if (typeof action !== "object" || action === null) return false;
-  const candidate = action as { payload?: unknown; type?: unknown };
-  if (candidate.type !== "chatThread/createWithId") return false;
-  if (typeof candidate.payload !== "object" || candidate.payload === null) {
-    return false;
-  }
-  const payload = candidate.payload as { mode?: unknown };
-  return payload.mode === "setup_mcp";
-}
-
-function makeThunkDispatch() {
-  const innerDispatch = vi.fn<TestDispatch>((action) => action);
-  const dispatch = vi.fn<TestDispatch>((action) => {
-    if (typeof action === "function") {
-      return (action as CapturedThunk)(
-        innerDispatch,
-        () => ({ config: { lspPort: 0, apiKey: null } }),
-        undefined,
-      );
-    }
-    return innerDispatch(action);
-  });
-  return { dispatch, innerDispatch };
 }
 
 describe("buddy UI polish", () => {
@@ -126,14 +92,15 @@ describe("buddy UI polish", () => {
     }
   });
 
-  it("shared_navigation_helper_routes_setup_mode", () => {
-    const { dispatch, innerDispatch } = makeThunkDispatch();
+  it("routes legacy mode setup links to the Skills page", () => {
+    const dispatch = vi.fn();
     navigateFromBuddyPage(
-      { type: "setup_mode", mode: "setup_mcp" },
-      dispatch as never,
+      { type: "setup_mode", mode: "setup_modes" },
+      dispatch,
     );
-    const dispatchedActions = innerDispatch.mock.calls.map((call) => call[0]);
-    expect(dispatchedActions.some(isSetupModeCreateAction)).toBe(true);
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith(
+      push({ name: "extensions", tab: "skills" }),
+    );
   });
 
   it("shared_navigation_helper_keeps_worktrees_inside_tasks", () => {

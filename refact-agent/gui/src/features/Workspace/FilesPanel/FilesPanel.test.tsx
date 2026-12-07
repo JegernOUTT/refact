@@ -1724,9 +1724,7 @@ describe("FilesPanel", () => {
         screen.getByRole("button", { name: "Apply cell change" }),
       );
       expect(writes).toEqual([]);
-      await view.user.click(
-        screen.getByRole("button", { name: "Save" }),
-      );
+      await view.user.click(screen.getByRole("button", { name: "Save" }));
       await waitFor(() =>
         expect(writes).toEqual([
           {
@@ -1763,9 +1761,7 @@ describe("FilesPanel", () => {
     await view.user.click(
       screen.getByRole("button", { name: "Apply cell change" }),
     );
-    await view.user.click(
-      screen.getByRole("button", { name: "Save" }),
-    );
+    await view.user.click(screen.getByRole("button", { name: "Save" }));
     expect(
       await screen.findByText("This file changed on disk since it was loaded."),
     ).toBeVisible();

@@ -360,6 +360,11 @@ async fn activity_malformed_cold_recovery_is_unavailable_until_valid_live_overri
         "Chat activity is unavailable because saved recovery metadata is invalid"
     );
     assert!(value.get("chats").is_none());
+    let mut snapshots = connect_activity(&app).await;
+    assert!(matches!(
+        snapshots.borrow_and_update().as_ref(),
+        Some(Err(_))
+    ));
     let mut session = ChatSession::new("malformed".into());
     session.work_project_root = Some(root.path().to_path_buf());
     session.runtime.state = SessionState::Generating;
@@ -368,6 +373,7 @@ async fn activity_malformed_cold_recovery_is_unavailable_until_valid_live_overri
         .write()
         .await
         .insert(session.chat_id.clone(), Arc::new(Mutex::new(session)));
+    next_changed_chats(&mut snapshots).await;
     let (status, value) = request(app).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(value["chats"].as_array().unwrap().len(), 1);

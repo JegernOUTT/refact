@@ -252,6 +252,7 @@ async fn fresh_chat_remains_available_after_unrelated_python_save() {
         config.join("subagents/zone-agent.yaml"),
         "schema_version: 1\nid: zone-agent\ntitle: Original agent\n",
     ).unwrap();
+    crate::yaml_configs::customization_registry::invalidate_customization_caches(&app.gcx, true);
     refresh::publish_current_modes_for_test(&app.gcx).await;
     let subagent_title = || async {
         crate::yaml_configs::customization_registry::get_subagent_config(

@@ -233,7 +233,6 @@ export const trajectoryApi = createApi({
         return { data: result.data as ContinueChatResponse };
       },
     }),
-
   }),
 });
 

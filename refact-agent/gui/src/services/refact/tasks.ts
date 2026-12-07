@@ -910,7 +910,9 @@ export const tasksApi = createApi({
         const result = await baseQuery({
           url: buildApiUrlFromState(
             state,
-            `/v1/tasks/${encodeURIComponent(taskId)}/${kind === "linked" ? "linked-chats" : "planner-chats"}`,
+            `/v1/tasks/${encodeURIComponent(taskId)}/${
+              kind === "linked" ? "linked-chats" : "planner-chats"
+            }`,
           ),
           method: "POST",
         });

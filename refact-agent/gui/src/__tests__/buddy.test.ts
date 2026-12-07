@@ -178,9 +178,12 @@ function mockSetupRequests() {
   return requests;
 }
 
-function expectSetupRequest(requests: ReturnType<typeof mockSetupRequests>, target: string) {
+function expectSetupRequest(
+  requests: ReturnType<typeof mockSetupRequests>,
+  target: string,
+) {
   expect(requests).toHaveBeenCalledWith(target, {
-    client_request_id: expect.any(String),
+    client_request_id: expect.any(String) as unknown,
   });
 }
 
@@ -192,7 +195,13 @@ function makeThunkDispatch(authorityResponse?: unknown) {
     if (typeof action === "function") {
       return (action as CapturedThunk)(
         innerDispatch,
-        () => ({ config: { host: "web", lspUrl: "http://127.0.0.1:8001", apiKey: null } }),
+        () => ({
+          config: {
+            host: "web",
+            lspUrl: "http://127.0.0.1:8001",
+            apiKey: null,
+          },
+        }),
         undefined,
       );
     }

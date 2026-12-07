@@ -2049,9 +2049,14 @@ mod tests {
         // `validate_launch_request`, so a supervised spawn needs a real workspace
         // root the way the edit-scope test above already provides one.
         let workspace = tempfile::tempdir().unwrap();
-        let workspace_root = workspace.path().canonicalize().unwrap();
+        let workspace_root = dunce::canonicalize(workspace.path()).unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace_root.clone()];
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(
+            &gcx,
+            &workspace_root,
+        )
+        .await;
         {
             let mut caps = crate::caps::CodeAssistantCaps::default();
             caps.chat_models.insert(

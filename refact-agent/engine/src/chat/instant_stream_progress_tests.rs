@@ -124,6 +124,7 @@ async fn real_generation_reports_provider_before_visible_output() {
     use TurnProgressStage::*;
 
     let gcx = crate::global_context::tests::make_test_gcx().await;
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
     let app = AppState::from_gcx(gcx.clone()).await;
     *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -185,11 +186,17 @@ async fn real_generation_reports_provider_before_visible_output() {
     session.thread.model = model_id.into();
     session.thread.mode = "ask".into();
     session.thread.include_project_info = false;
-    session.add_message(ChatMessage::new("system".into(), "system".into()));
+    session.add_message(crate::chat::prompts::base_system_message());
     session.add_message(ChatMessage::new("user".into(), "hello".into()));
     let id = begin(&mut session);
     let mut events = session.subscribe();
+    let chat_id = session.chat_id.clone();
     let session = Arc::new(AMutex::new(session));
+    app.chat
+        .sessions
+        .write()
+        .await
+        .insert(chat_id, session.clone());
 
     let generation = AbortOnDropHandle::new(tokio::spawn(start_generation(app, session.clone())));
     assert_eq!(next_progress(&mut events, id).await, Privacy);

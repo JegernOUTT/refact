@@ -1943,6 +1943,12 @@ fn should_persist_subchat_trajectory(config: &SubchatConfig) -> bool {
     config.stateful || !matches!(config.tool_name.as_str(), "mode_transition" | "skill_fork")
 }
 
+fn is_tool_free_skill_fork(config: &SubchatConfig) -> bool {
+    !config.stateful
+        && config.tool_name == "skill_fork"
+        && matches!(config.tools, ToolsPolicy::None)
+}
+
 type SubchatProgressMessages = Arc<SubchatProgressState>;
 
 struct SubchatProgressState {
@@ -3630,6 +3636,7 @@ async fn runner_model_turn_with_phase(
                 live_thread.as_ref(),
                 history,
                 invocation_governance.clone(),
+                is_tool_free_skill_fork(config),
             );
             tokio::pin!(generation);
             if let Some(agent_id) = agent_id.as_deref() {
@@ -4018,6 +4025,9 @@ async fn run_subchat_loop(
 
         if has_final_answer(&messages) {
             break;
+        }
+        if is_tool_free_skill_fork(config) {
+            return Err("Tool-free skill fork did not produce a final text answer".into());
         }
 
         // Tool boundary: the provider outcome above is retained; a pause
@@ -5107,6 +5117,7 @@ pub(crate) async fn subchat_stream(
         live_thread.as_ref(),
         None,
         None,
+        false,
     )
     .await
 }
@@ -5157,6 +5168,7 @@ async fn subchat_stream_for_thread(
     live_thread: Option<&ThreadParams>,
     history: Option<RunnerHistory>,
     invocation_governance: Option<GovernedRequest>,
+    tool_free_skill_fork: bool,
 ) -> Result<Vec<Vec<ChatMessage>>, String> {
     let (
         gcx,
@@ -5263,9 +5275,14 @@ async fn subchat_stream_for_thread(
     if live_thread.is_none() && thread.admission_scope.is_none() {
         thread.admission_scope = Some(prompt_scope.to_admission());
     }
+    let supports_tools = model_rec.supports_tools && !tool_free_skill_fork;
     crate::python_tool::require_provider_runtime_in_scope(
-        &app, &thread, model_rec.supports_tools, execution_scope,
-    ).await?;
+        &app,
+        &thread,
+        supports_tools,
+        execution_scope,
+    )
+    .await?;
     use crate::tools::tools_list::{provider_tool_allowed, provider_tool_ceiling};
     let mut authority = provider_tool_ceiling(&app, &thread.id).await;
     if let Some(turn_ceiling) = turn_child_ceiling {
@@ -5284,20 +5301,25 @@ async fn subchat_stream_for_thread(
             && tools.iter().any(|requested| requested.name == tool.name))
     }).cloned().collect();
     let (mcp_lazy, _) = crate::tools::tools_list::code_mode_python_authority(&catalog.index, &authority);
-    install_auxiliary_base_prompt(&mut messages);
-    messages.retain(|message| message.tool_call_id != crate::chat::prompts::TOOL_AVAILABILITY_MARKER);
-    let tool_names = if model_rec.supports_tools {
+    let mut wire_messages = messages.clone();
+    install_auxiliary_base_prompt(&mut wire_messages);
+    wire_messages
+        .retain(|message| message.tool_call_id != crate::chat::prompts::TOOL_AVAILABILITY_MARKER);
+    let tool_names = if supports_tools {
         crate::chat::prompts::effective_tool_availability_names(
             &app, &thread, &tools, mcp_lazy, &authority, &prompt_scope,
         ).await
     } else {
         Default::default()
     };
-    messages.insert(1, crate::chat::prompts::tool_availability_notice(&tool_names));
+    wire_messages.insert(
+        1,
+        crate::chat::prompts::tool_availability_notice(&tool_names),
+    );
     // Derive the workspace guidance from the registered child on this send,
     // never from its parent's previous prompt or from a persisted path.
     const CHILD_ARTIFACTS_CONTEXT: &str = "refact_child_artifacts_context";
-    messages.retain(|message| message.tool_call_id != CHILD_ARTIFACTS_CONTEXT);
+    wire_messages.retain(|message| message.tool_call_id != CHILD_ARTIFACTS_CONTEXT);
     if live_thread.is_some() && thread.parent_id.is_some() && tool_names.contains("python") {
         let guidance = crate::chat::prompts::expand_artifacts_instructions(
             &app,
@@ -5307,7 +5329,7 @@ async fn subchat_stream_for_thread(
             &thread.mode,
         )
         .await;
-        messages.insert(
+        wire_messages.insert(
             2,
             ChatMessage {
                 role: "cd_instruction".into(),
@@ -5344,14 +5366,15 @@ async fn subchat_stream_for_thread(
         append_only_history: history.is_some(),
         allow_at_commands: false,
         allow_tool_prerun: false,
-        supports_tools: model_rec.supports_tools,
-        tool_choice: (model_rec.supports_tools && terminal_without_tools)
+        supports_tools,
+        tool_choice: (supports_tools && terminal_without_tools)
             .then_some(crate::chat::prepare::ToolChoice::None),
         cache_control,
         ..Default::default()
     };
 
-    let messages_count = messages.len();
+    let retained_messages_count = messages.len();
+    let messages_count = wire_messages.len();
     let tools_count = tools.len();
     let mode_for_stats = canonicalize_mode_for_stats(mode_id);
 
@@ -5403,7 +5426,7 @@ async fn subchat_stream_for_thread(
             gcx.clone(),
             ccx.clone(),
             &t,
-            messages.clone(),
+            wire_messages.clone(),
             &thread,
             model_id,
             mode_id,
@@ -5794,7 +5817,7 @@ async fn subchat_stream_for_thread(
     );
 
     let history = if matches!(output, SubchatOutput::NewMessages) {
-        messages.split_off(messages_count)
+        messages.split_off(retained_messages_count)
     } else {
         messages
     };
@@ -5938,6 +5961,7 @@ async fn subchat_single_internal(
     live_thread: Option<&ThreadParams>,
     history: Option<RunnerHistory>,
     invocation_governance: Option<GovernedRequest>,
+    tool_free_skill_fork: bool,
 ) -> Result<Vec<Vec<ChatMessage>>, String> {
     let gcx = {
         let cgcx = ccx.lock().await;
@@ -5996,6 +6020,7 @@ async fn subchat_single_internal(
         live_thread,
         history,
         invocation_governance,
+        tool_free_skill_fork,
     )
     .await
 }
@@ -6411,6 +6436,7 @@ mod subchat_tests {
                     Some(&thread),
                     None,
                     None,
+                    false,
                 )
                 .await
                 .unwrap();
@@ -7551,6 +7577,7 @@ use crate::chat::trajectories::save_trajectory_as;
 
     async fn verify_unlimited_runner(configured: bool) {
         let ccx = abort_test_ccx().await;
+        let context_window = 32_768;
         let workspace = tempfile::tempdir().unwrap();
         let chat_id = if configured {
             "configured-unlimited-loop"
@@ -7569,7 +7596,7 @@ use crate::chat::trajectories::save_trajectory_as;
                 base: crate::caps::BaseModelRecord {
                     id: "model".into(),
                     tokenizer: "fake".into(),
-                    n_ctx: 4096,
+                    n_ctx: context_window,
                     ..Default::default()
                 },
                 supports_tools: true,
@@ -7590,6 +7617,10 @@ use crate::chat::trajectories::save_trajectory_as;
         }
         let mut config = test_subchat_config();
         config.stateful = true;
+        config.n_ctx = context_window;
+        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(
+            &gcx,
+        ));
         config.unlimited_configured_steps = configured;
         if configured {
             config.tool_name = "configured_regression".into();
@@ -7671,10 +7702,11 @@ use crate::chat::trajectories::save_trajectory_as;
                 base: BaseModelRecord {
                     id: "model".into(),
                     tokenizer: "fake".into(),
-                    n_ctx: 4096,
+                    n_ctx: 32_768,
                     ..Default::default()
                 },
                 supports_tools: true,
+                supports_temperature: true,
                 supports_parallel_tools: true,
                 reasoning_effort_options: Some(vec!["minimal".into(), "high".into()]),
                 ..Default::default()
@@ -7682,6 +7714,9 @@ use crate::chat::trajectories::save_trajectory_as;
         );
         install_caps(gcx.clone(), caps).await;
         let mut config = test_subchat_config();
+        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(
+            &gcx,
+        ));
         config.chat_id = Some(chat_id.into());
         config.background_agent_id = Some("public-live-agent".into());
         config.parent_inherited_launch = Some(ThreadParams {
@@ -7696,6 +7731,7 @@ use crate::chat::trajectories::save_trajectory_as;
         ));
         {
             let mut session = session.lock().await;
+            session.work_project_root = Some(dunce::canonicalize(workspace.path()).unwrap());
             session.thread = stateful_thread_from_config(chat_id, &config);
             session.thread.temperature = Some(0.8);
             session.thread.frequency_penalty = Some(-0.25);
@@ -7775,12 +7811,13 @@ use crate::chat::trajectories::save_trajectory_as;
                     ..Default::default()
                 },
                 supports_tools: true,
+                supports_temperature: true,
                 supports_parallel_tools: true,
                 reasoning_effort_options: Some(vec!["minimal".into(), "high".into()]),
                 ..Default::default()
             }),
         );
-        for (id, n_ctx) in [("new-model", 8192), ("later-model", 16384)] {
+        for (id, n_ctx) in [("new-model", 65_536), ("later-model", 131_072)] {
             let mut model = (*caps.chat_models["model"]).clone();
             model.base.id = id.into();
             model.base.n_ctx = n_ctx;
@@ -7789,6 +7826,9 @@ use crate::chat::trajectories::save_trajectory_as;
         install_caps(gcx.clone(), caps).await;
         let mut config = test_subchat_config();
         config.stateful = true;
+        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(
+            &gcx,
+        ));
         config.runner_lease_token = Some("snapshot-runner".into());
         config.abort_flag = Some(Arc::new(AtomicBool::new(false)));
         config.chat_id = Some(chat_id.into());
@@ -7805,6 +7845,7 @@ use crate::chat::trajectories::save_trajectory_as;
         ));
         {
             let mut session = session.lock().await;
+            session.work_project_root = Some(dunce::canonicalize(workspace.path()).unwrap());
             session.thread = stateful_thread_from_config(chat_id, &config);
             session
                 .claim_runner(
@@ -7813,7 +7854,7 @@ use crate::chat::trajectories::save_trajectory_as;
                 )
                 .unwrap();
             session.thread.model = "new-model".into();
-            session.thread.context_tokens_cap = Some(2048);
+            session.thread.context_tokens_cap = Some(32_768);
             session.thread.temperature = Some(0.8);
             session.thread.frequency_penalty = Some(-0.25);
             session.thread.max_tokens = Some(700);
@@ -7860,7 +7901,7 @@ use crate::chat::trajectories::save_trajectory_as;
                         session.thread.model = "later-model".into();
                         session.thread.temperature = Some(0.2);
                         session.thread.max_tokens = Some(900);
-                        session.thread.context_tokens_cap = Some(1024);
+                        session.thread.context_tokens_cap = Some(16_384);
                         session.thread.parallel_tool_calls = Some(false);
                         session.thread.recovery_policy =
                             Some(refact_core::recovery::RecoveryPolicyOverrides {
@@ -7874,7 +7915,7 @@ use crate::chat::trajectories::save_trajectory_as;
                 },
             )
             .await;
-        assert_eq!(ccx.lock().await.n_ctx, 2048);
+        assert_eq!(ccx.lock().await.n_ctx, 32_768);
         let fixture = super::take_model_fixture(chat_id).unwrap();
         assert_eq!(fixture.requests.len(), 2);
         for request in &fixture.requests {
@@ -8136,6 +8177,9 @@ use crate::chat::trajectories::save_trajectory_as;
         wait_subchat_trace(&progress, false).await;
         assert!(!aborted);
         assert_eq!(messages.last().unwrap().content.content_text_only(), "done");
+        assert!(messages.iter().all(|message| {
+            message.tool_call_id != crate::chat::prompts::TOOL_AVAILABILITY_MARKER
+        }));
         let errors = messages
             .iter()
             .filter(|message| message.role == ERROR_ROLE)
@@ -8424,6 +8468,13 @@ use crate::chat::trajectories::save_trajectory_as;
         let gcx = make_test_gcx().await;
         let config_dir = gcx.config_dir.clone();
         global_configs_try_create_all(&config_dir).await.unwrap();
+        crate::yaml_configs::customization_registry::get_project_registry_for_root(
+            gcx.clone(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         let scope = crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx);
 
         assert_eq!(
@@ -8723,6 +8774,11 @@ use crate::chat::trajectories::save_trajectory_as;
     async fn subchat_reactive_compaction_assigns_ids_to_verbatim_preamble() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let gcx = make_test_gcx().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(workspace.path()).unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root)
+            .await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -8770,7 +8826,7 @@ use crate::chat::trajectories::save_trajectory_as;
         );
         install_caps(gcx.clone(), caps).await;
         let mut config = test_subchat_config();
-        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::Global);
+        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::Project(root));
         config.n_ctx = 200_000;
         let system = ChatMessage::new("system".into(), "  ORIGINAL SYSTEM\n".into());
         assert!(system.message_id.is_empty());
@@ -10127,6 +10183,13 @@ use crate::chat::trajectories::save_trajectory_as;
         let gcx = make_test_gcx().await;
         let config_dir = gcx.config_dir.clone();
         global_configs_try_create_all(&config_dir).await.unwrap();
+        crate::yaml_configs::customization_registry::get_project_registry_for_root(
+            gcx.clone(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
 
         let thinking_model_id = "openai/gpt-5".to_string();
         let mut caps = CodeAssistantCaps::default();

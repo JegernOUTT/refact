@@ -139,7 +139,11 @@ describe("SettingsHub — section routing by page name", () => {
   });
 
   it("shows Customization section with kind and configId forwarded", () => {
-    renderHub({ name: "customization", kind: "subagents", configId: "my_agent" });
+    renderHub({
+      name: "customization",
+      kind: "subagents",
+      configId: "my_agent",
+    });
     const el = screen.getByTestId("customization-section");
     expect(el).toBeInTheDocument();
     expect(el).toHaveAttribute("data-kind", "subagents");

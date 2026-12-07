@@ -82,6 +82,8 @@ jobs:
     name: Browser E2E (Linux x86_64)
     runs-on: ubuntu-latest
     timeout-minutes: 150
+    env:
+      CARGO_BUILD_JOBS: "2"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

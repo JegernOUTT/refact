@@ -1064,6 +1064,7 @@ async fn legacy_queued_code_mode_toggles_are_no_ops_and_ignore_invalid_values() 
     let root = tempfile::tempdir().unwrap();
     let app = crate::chat::handlers::test_app_with_workspace(root.path()).await;
     let mut session = ChatSession::new("queued-code-mode".into());
+    session.thread.code_mode_enabled = Some(true);
     session.thread.codex_developer_instructions = false;
     session.thread.frozen_request_prefix =
         Some(crate::chat::trajectories::new_frozen_request_prefix(
@@ -4210,6 +4211,18 @@ mod recovery_acceptance_regressions {
         use refact_core::recovery::RecoveryState;
 
         let context = context("cold-recovery-override").await;
+        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(
+            &context.app.gcx,
+        )
+        .await;
+        {
+            let mut live = context.session_arc.lock().await;
+            live.thread.mode = "ask".into();
+            live.replace_messages(vec![
+                crate::chat::prompts::base_system_message(),
+                ChatMessage::new("user".into(), "first".into()),
+            ]);
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
         configure_local_test_models(&context.app.gcx, endpoint).await;
@@ -4832,6 +4845,20 @@ mod recovery_acceptance_regressions {
         std::fs::write(&path, "recovery_max_retries: 101\n").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (app, session_arc) = generation_fixture(listener.local_addr().unwrap()).await;
+        let root = dunce::canonicalize(project.path()).unwrap();
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(
+            &app.gcx, &root,
+        )
+        .await;
+        let caps = app
+            .gcx
+            .published_chat_caps
+            .load_full()
+            .unwrap()
+            .caps
+            .clone();
+        crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
         let answer = concat!(
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Answered\"}}]}\n\n",
             "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",

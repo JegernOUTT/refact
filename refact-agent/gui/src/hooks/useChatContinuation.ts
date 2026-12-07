@@ -133,7 +133,13 @@ export function useChatContinuation(chatId: string, startError: string) {
           store.dispatch(
             addPlannerChat({
               taskId: task.task_id,
-              planner: { id, title: "", createdAt: now, updatedAt: now, mode: result.mode },
+              planner: {
+                id,
+                title: "",
+                createdAt: now,
+                updatedAt: now,
+                mode: result.mode,
+              },
             }),
           );
           store.dispatch(
@@ -159,9 +165,11 @@ export function useChatContinuation(chatId: string, startError: string) {
         if (result.python_workspace_warning) {
           store.dispatch(setInformation(result.python_workspace_warning));
         } else if (result.recovered) {
-          store.dispatch(setInformation(
-            "Opened the saved continuation without restarting its first reply. If no reply was started, you can send a new message here.",
-          ));
+          store.dispatch(
+            setInformation(
+              "Opened the saved continuation without restarting its first reply. If no reply was started, you can send a new message here.",
+            ),
+          );
         }
       } catch (err) {
         setError(extractErrorMessage(err));

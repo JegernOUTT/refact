@@ -2060,8 +2060,10 @@ mod tests {
             loaded_ts: u64::MAX / 2,
             ..Default::default()
         });
-        *gcx.documents_state.workspace_folders.lock().unwrap() =
-            vec![workspace.path().canonicalize().unwrap()];
+        let root = dunce::canonicalize(workspace.path()).unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root)
+            .await;
         install_test_caps(gcx.clone()).await;
         let app = AppState::from_gcx(gcx).await;
         let context = Arc::new(AMutex::new(
@@ -2845,13 +2847,14 @@ mod tests {
         .input_schema;
         let hint = schema["properties"]["tools"]["description"]
             .as_str()
-            .unwrap();
+            .unwrap()
+            .to_ascii_lowercase();
         assert!(
             hint.contains("python scripts can also read files outside the project"),
             "{hint}"
         );
         assert!(
-            hint.contains("without file-editing, mv, rm, shell or process_start tools can write files only under its ARTIFACTS_DIR"),
+            hint.contains("without file-editing, mv, rm, shell or process_start tools they can write files only under artifacts_dir"),
             "{hint}"
         );
     }
@@ -2983,6 +2986,10 @@ mod tests {
             }));
         let mut request = args();
         request.insert(
+            "system_prompt".into(),
+            json!("Review only the completed change"),
+        );
+        request.insert(
             "launch_spec".into(),
             json!({"history_mode":"fork_completed_prefix"}),
         );
@@ -3077,11 +3084,24 @@ mod tests {
         assert!(!messages
             .iter()
             .any(|message| message.message_id == "unfinished"));
-        assert_eq!(messages[0].role, "system");
-        assert_eq!(
-            messages[0].content.content_text_only(),
-            "parent policy is not child policy"
-        );
+        assert!(!messages.iter().any(|message| {
+            message.role == "system"
+                || message
+                    .content
+                    .content_text_only()
+                    .contains("parent policy is not child policy")
+        }));
+        let startup = messages
+            .iter()
+            .find(|message| {
+                message.role == "event"
+                    && message.extra["event"]["source"] == crate::agents::push::NOTICE_SPAWN
+            })
+            .expect("the child has its own startup notice");
+        assert!(startup
+            .content
+            .content_text_only()
+            .contains("## Parent-provided child instructions\nReview only the completed change"));
     }
 
     #[tokio::test]

@@ -39,11 +39,7 @@ import type {
 } from "../../services/refact/customization";
 import { useGetDraftQuery } from "../../services/refact/buddy";
 import type { Config } from "../Config/configSlice";
-import {
-  CodeLensForm,
-  ToolboxCommandForm,
-  SubagentForm,
-} from "./components";
+import { CodeLensForm, ToolboxCommandForm, SubagentForm } from "./components";
 import {
   applyPatch,
   isPlainObject,
@@ -699,7 +695,9 @@ export const Customization: React.FC<CustomizationProps> = ({
   embedded,
 }) => {
   const dispatch = useAppDispatch();
-  const [activeKind, setActiveKind] = useState<EditableKind>(KIND_ORDER.includes(initialKind) ? initialKind : "subagents");
+  const [activeKind, setActiveKind] = useState<EditableKind>(
+    KIND_ORDER.includes(initialKind) ? initialKind : "subagents",
+  );
   const [selectedConfigId, setSelectedConfigId] = useState<string | null>(
     KIND_ORDER.includes(initialKind) ? initialConfigId ?? null : null,
   );

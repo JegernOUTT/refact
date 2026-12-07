@@ -120,16 +120,22 @@ DAEMON_E2E_TESTS = (
     'past_due_durable_cron_wakes_dead_worker_without_clients',
     'worker_lsp_tcp_accepts_two_clients_concurrently',
     'idle_stop_then_proxy_rewakes_worker',
+    'packaged_cli_daemon_serves_embedded_skills_without_installing',
+    'daemon_skill_marketplace_review_install_save_and_update',
+    'skill_code_mode::daemon_skill_search_and_code_mode_tool_lifecycle',
+    'skill_portable_activation::daemon_inline_skill_update_omits_host_directory',
+    'skill_portable_activation::daemon_skill_portable_activation_and_fork',
+    'skill_typed_workflows::daemon_skill_typed_workflows',
 )
 
 
 def daemon_e2e_output_valid(output):
-    completed = re.findall(r'^test daemon_e2e::(\w+) \.\.\. ok$', output, re.MULTILINE)
+    results = re.findall(r'^test daemon_e2e::([\w:]+) \.\.\. (.+)$', output, re.MULTILINE)
     summaries = re.findall(r'^test result: .+$', output, re.MULTILINE)
     return (test_output_valid(output)
-            and sorted(completed) == sorted(DAEMON_E2E_TESTS)
+            and sorted(results) == sorted((name, 'ok') for name in DAEMON_E2E_TESTS)
             and len(summaries) == 1
-            and bool(re.fullmatch(r'test result: ok\. 5 passed; 0 failed; 0 ignored; '
+            and bool(re.fullmatch(rf'test result: ok\. {len(DAEMON_E2E_TESTS)} passed; 0 failed; 0 ignored; '
                                  r'0 measured; \d+ filtered out; finished in .+', summaries[0])))
 
 

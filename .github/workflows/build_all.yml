@@ -16,7 +16,7 @@ on:
         type: string
         required: true
       rust_toolchain:
-        description: Exact Rust toolchain (x.y.z or nightly-YYYY-MM-DD); empty resolves stable once
+        description: Exact Rust nightly (nightly-YYYY-MM-DD); empty uses the repository pin
         type: string
         default: ""
       node_version:
@@ -111,9 +111,9 @@ jobs:
           pinned="$(sed -nE 's#.*nodejs\.org/dist/v([0-9]+\.[0-9]+\.[0-9]+)/.*#\1#p' tools/dev/prepare_ci_gui.sh | sort -u)"
           [[ "$NODE_VERSION" == "$pinned" ]] || { echo "node_version $NODE_VERSION != container pin $pinned" >&2; exit 1; }
           if [[ -z "$TOOLCHAIN" ]]; then
-            rustup toolchain install stable --profile minimal --no-self-update
-            TOOLCHAIN="$(rustup run stable rustc --version | cut -d' ' -f2)"
+            TOOLCHAIN="$(sed -nE 's/^channel = "(nightly-[0-9]{4}-[0-9]{2}-[0-9]{2})"$/\1/p' rust-toolchain.toml)"
           fi
+          [[ "$TOOLCHAIN" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "distribution builds require a dated Rust nightly" >&2; exit 1; }
           python3 tools/dev/runtime_manifest.py build-inputs --root . --rust-toolchain "$TOOLCHAIN" \
             --node-version "$NODE_VERSION" --profile "$BUILD_PROFILE" > build-inputs.json
           if [[ "$CHANNEL" == stable ]]; then

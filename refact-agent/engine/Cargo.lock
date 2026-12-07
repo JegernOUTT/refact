@@ -5713,6 +5713,7 @@ dependencies = [
  "walkdir",
  "webpki-roots 0.26.11",
  "which 7.0.3",
+ "windows-sys 0.61.2",
  "winreg 0.55.0",
  "zip 2.4.2",
 ]

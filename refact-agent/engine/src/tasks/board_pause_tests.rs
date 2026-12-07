@@ -315,6 +315,7 @@ async fn deliveries_wait_without_preemption_and_resume_wakes_pending_work_once()
 async fn priority_abort_and_cancel_still_stop_paused_agents_and_leave_them_sealed() {
     let f = fixture(SessionState::Generating).await;
     pause(&f).await;
+    let stopped_origin = f.agent.lock().await.execution_abort.clone();
     f.app
         .chat
         .facade
@@ -323,8 +324,9 @@ async fn priority_abort_and_cancel_still_stop_paused_agents_and_leave_them_seale
         .unwrap();
     {
         let session = f.agent.lock().await;
-        assert!(session.abort_flag.load(Ordering::SeqCst));
-        assert!(session.user_interrupt_flag.load(Ordering::SeqCst));
+        assert!(stopped_origin.load(Ordering::SeqCst));
+        assert!(!session.abort_flag.load(Ordering::SeqCst));
+        assert!(!session.user_interrupt_flag.load(Ordering::SeqCst));
         assert_eq!(session.runtime.state, SessionState::Idle);
         assert!(session.planner_paused());
     }

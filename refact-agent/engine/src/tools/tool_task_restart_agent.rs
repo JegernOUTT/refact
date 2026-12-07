@@ -2528,12 +2528,18 @@ mod tests {
         exercise_retained_restart(false, Some(false)).await;
     }
 
-    async fn exercise_retained_restart(force_parked: bool, goal_wake_code_mode_patch: Option<bool>) {
+    async fn exercise_retained_restart(force_parked: bool, goal_wake_change_mode: Option<bool>) {
         use crate::tools::tool_spawn_ab::tests::{setup_repo_task, RecordingFacade, await_started};
         use crate::app_state::AppState;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let (gcx, _temp, source) = setup_repo_task().await;
-        let old_chat = if force_parked { "old-parked-chat" } else { "old-chat" };
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &source)
+            .await;
+        let old_chat = if force_parked {
+            "old-parked-chat"
+        } else {
+            "old-chat"
+        };
         *gcx.privacy_policy_load.write().unwrap() = Default::default();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -3028,10 +3034,18 @@ mod tests {
             return;
         }
         use crate::chat::task_agent_monitor::tests::run_worker_generation_at_stream_claim;
-        let mutate_at_claim = async |code_mode_enabled| {
+        let mutate_at_claim = async |change_mode| {
             use axum::extract::{Path, State};
 
-            let revision = seeded.lock().await.settings_revision();
+            let (revision, before) = {
+                let live = seeded.lock().await;
+                (live.settings_revision(), live.thread.clone())
+            };
+            let patch = if change_mode {
+                json!({"mode": "ask"})
+            } else {
+                json!({"code_mode_enabled": false})
+            };
             let response = crate::chat::handle_v1_chat_command(
                 State(app.clone()),
                 Path(chat.into()),
@@ -3041,7 +3055,7 @@ mod tests {
                     "mutation": {
                         "expected_revision": revision,
                         "mutation_id": Uuid::new_v4(),
-                        "patch": {"code_mode_enabled": code_mode_enabled},
+                        "patch": patch,
                     },
                 }))
                 .unwrap()
@@ -3050,10 +3064,15 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(response.status(), axum::http::StatusCode::OK);
-            assert_eq!(
-                seeded.lock().await.thread.code_mode_enabled,
-                Some(code_mode_enabled),
-            );
+            let live = seeded.lock().await;
+            assert_eq!(live.thread.code_mode_enabled, before.code_mode_enabled);
+            if change_mode {
+                assert_ne!(live.settings_revision(), revision);
+                assert_eq!(live.thread.mode, "ask");
+            } else {
+                assert_eq!(live.settings_revision(), revision);
+                assert_eq!(live.thread.mode, before.mode);
+            }
         };
         let assert_initial_reply = async || {
             let live = seeded.lock().await;
@@ -3067,7 +3086,7 @@ mod tests {
                 message.role == "assistant" && message.content.content_text_only() == "Replacement reply"
             }));
         };
-        if let Some(code_mode_patch) = goal_wake_code_mode_patch {
+        if let Some(change_mode) = goal_wake_change_mode {
             // RecordingFacade captured the restart's Regenerate without executing it.
             // Run that command and its inline goal continuation through the same real queue.
             seeded
@@ -3091,11 +3110,11 @@ mod tests {
                                 && event["payload"]["trigger"] == "inline_turn_end"
                         })
                     }));
-                    if code_mode_patch {
+                    if change_mode {
                         live.add_message(ChatMessage::new("user".into(), NEXT_TURN.into()));
                     }
                     drop(live);
-                    mutate_at_claim(code_mode_patch).await;
+                    mutate_at_claim(change_mode).await;
                 },
             )
             .await;
@@ -3123,19 +3142,42 @@ mod tests {
             "refused worker input reached the provider",
         );
         let board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
-        if goal_wake_code_mode_patch == Some(false) {
+        if goal_wake_change_mode == Some(false) {
             assert_eq!(hits.load(Ordering::SeqCst), 2);
             assert!(seeded.lock().await.task_agent_error.is_none());
             assert_eq!(board.get_card("T-1").unwrap().column, "doing");
             assert!(!crate::agents::seal::is_sealed(&app, chat).await);
         } else {
             assert_eq!(hits.load(Ordering::SeqCst), 1);
+            let live = seeded.lock().await;
+            let action = live
+                .messages
+                .iter()
+                .rfind(|message| {
+                    message.role == "user" && message.content.content_text_only() == NEXT_TURN
+                })
+                .expect("the undispatched input remains in the worker history");
+            let failures = live
+                .messages
+                .iter()
+                .filter_map(|message| {
+                    let event = message.extra.get("event")?;
+                    let payload = &event["payload"];
+                    (event["source"] == "chat.recovery"
+                        && payload["code"] == "authority_changed"
+                        && payload["delivery_state"] == "known_unsent"
+                        && payload["affected_action"]["user_message_id"] == action.message_id)
+                        .then_some(payload)
+                })
+                .count();
             assert_eq!(
-                seeded.lock().await.task_agent_error.as_deref(),
-                Some("Chat parameters changed while preparing the request. Please retry."),
+                failures, 1,
+                "stale worker turn must report one unsent authority refusal"
             );
-            assert_eq!(board.get_card("T-1").unwrap().column, "failed");
-            assert!(crate::agents::seal::is_sealed(&app, chat).await);
+            assert!(live.task_agent_error.is_none());
+            assert_eq!(board.get_card("T-1").unwrap().column, "doing");
+            drop(live);
+            assert!(!crate::agents::seal::is_sealed(&app, chat).await);
         }
         crate::tasks::admission::end(chat).await;
         app.chat.sessions.write().await.clear();

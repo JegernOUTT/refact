@@ -30,6 +30,8 @@ defaults:
 
 env:
   RUSTUP_TOOLCHAIN: ${{ inputs.rust_toolchain }}
+  # The legacy trait solver hits a rustc dep-graph assertion during release codegen.
+  REFACT_RELEASE_RUSTFLAGS: 'profile.ci-release.package.refact-lsp.rustflags=["-Znext-solver=globally"]'
   REFACT_BUILD_VERSION: ${{ inputs.build_version }}
   REFACT_SOURCE_SHA: ${{ inputs.source_sha }}
   CARGO_INCREMENTAL: 0
@@ -93,12 +95,12 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$NODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$REFACT_BUILD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          [[ "$RUSTUP_TOOLCHAIN" =~ ^(1\.[0-9]+\.[0-9]+|nightly-[0-9]{4}-[0-9]{2}-[0-9]{2})$ ]]
+          [[ "$RUSTUP_TOOLCHAIN" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
           # Linux containers install Node via tools/dev/prepare_ci_gui.sh / Cross.toml; the input must match that pin.
           grep -q "nodejs.org/dist/v${NODE_VERSION}/" ../../tools/dev/prepare_ci_gui.sh
           grep -q "nodejs.org/dist/v${NODE_VERSION}/" Cross.toml
 
-      - name: Disable local development defaults and install stable CI toolchain
+      - name: Disable local development defaults and install the exact CI toolchain
         shell: bash
         run: |
           rm -f ../../.cargo/config.toml
@@ -179,10 +181,11 @@ jobs:
       - name: Build artifact
         if: matrix.cross == null && startsWith(matrix.os, 'windows')
         env:
+          CARGO_BUILD_JOBS: "1"
           REFACT_GUI_DIR: ${{ github.workspace }}\refact-agent\gui
         shell: bash
         run: |
-          GITHUB_SHA="$REFACT_SOURCE_SHA" cargo build --workspace --profile ci-release --target ${{ matrix.target }}
+          GITHUB_SHA="$REFACT_SOURCE_SHA" cargo build -Zprofile-rustflags --config "$REFACT_RELEASE_RUSTFLAGS" --workspace --profile ci-release --target ${{ matrix.target }}
           cp ./target/${{ matrix.target }}/ci-release/refact-lsp${{ matrix.ext }} ../..
           cp ./target/${{ matrix.target }}/ci-release/refact${{ matrix.ext }} ../..
 
@@ -191,7 +194,7 @@ jobs:
         env:
           CARGO_PROFILE_CI_RELEASE_LTO: ${{ endsWith(matrix.target, 'apple-darwin') && 'thin' || 'true' }}
         run: |
-          GITHUB_SHA="$REFACT_SOURCE_SHA" OPENSSL_STATIC=1 cargo build --workspace --profile ci-release --target ${{ matrix.target }}
+          GITHUB_SHA="$REFACT_SOURCE_SHA" OPENSSL_STATIC=1 cargo build -Zprofile-rustflags --config "$REFACT_RELEASE_RUSTFLAGS" --workspace --profile ci-release --target ${{ matrix.target }}
           cp ./target/${{ matrix.target }}/ci-release/refact-lsp${{ matrix.ext }} ../..
           cp ./target/${{ matrix.target }}/ci-release/refact${{ matrix.ext }} ../..
 
@@ -206,13 +209,18 @@ jobs:
             --mount "type=bind,source=${{ github.workspace }}/refact-agent/engine/crates/refact-runtime-api/fixtures/event-bus-v1.json,target=/engine/crates/refact-runtime-api/fixtures/event-bus-v1.json,readonly"
             --env REFACT_BUILD_VERSION --env REFACT_SOURCE_SHA
         run: |
-          GITHUB_SHA="$REFACT_SOURCE_SHA" CROSS_NO_WARNINGS=0 cross +${RUSTUP_TOOLCHAIN} build --workspace --profile ci-release --target ${{ matrix.target }}
+          # Cross 0.2.5 can append the active nightly date again when given +nightly-DATE.
+          # Cross selects the pinned sysroot through the workflow's RUSTUP_TOOLCHAIN instead.
+          sysroot="$(rustc --print sysroot)"
+          test "${sysroot##*/}" = "$RUSTUP_TOOLCHAIN-x86_64-unknown-linux-gnu"
+          GITHUB_SHA="$REFACT_SOURCE_SHA" CROSS_NO_WARNINGS=0 cross build -Zprofile-rustflags --config "$REFACT_RELEASE_RUSTFLAGS" --workspace --profile ci-release --target ${{ matrix.target }}
           cp ./target/${{ matrix.target }}/ci-release/refact-lsp${{ matrix.ext }} ../..
           cp ./target/${{ matrix.target }}/ci-release/refact${{ matrix.ext }} ../..
 
       - name: Build native linux ARM artifact
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         env:
+          CARGO_BUILD_JOBS: "2"
           CARGO_PROFILE_CI_RELEASE_LTO: thin
           OPENSSL_STATIC: "1"
         run: |
@@ -223,9 +231,11 @@ jobs:
             -e CARGO_HOME=/cargo \
             -e RUSTUP_HOME=/rustup \
             -e RUSTUP_TOOLCHAIN \
+            -e REFACT_RELEASE_RUSTFLAGS \
             -e REFACT_BUILD_VERSION \
             -e REFACT_SOURCE_SHA \
             -e GITHUB_SHA="$REFACT_SOURCE_SHA" \
+            -e CARGO_BUILD_JOBS \
             -e CARGO_PROFILE_CI_RELEASE_LTO \
             -e OPENSSL_STATIC \
             -e REFACT_GUI_DIR=/workspace/refact-agent/gui \
@@ -253,7 +263,7 @@ jobs:
               export PATH="$CARGO_HOME/bin:$PATH"
               rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src,rustfmt --target aarch64-unknown-linux-gnu --no-self-update
               git config --global --add safe.directory /workspace
-              cargo build --workspace --profile ci-release --target aarch64-unknown-linux-gnu
+              cargo build -Zprofile-rustflags --config "$REFACT_RELEASE_RUSTFLAGS" --workspace --profile ci-release --target aarch64-unknown-linux-gnu
               cp target/aarch64-unknown-linux-gnu/ci-release/refact-lsp /workspace/refact-lsp
               cp target/aarch64-unknown-linux-gnu/ci-release/refact /workspace/refact
             '

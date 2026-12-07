@@ -129,7 +129,8 @@ async def test_draft_send_dispatches_during_unrelated_model_discovery(tmp_path):
             assert fresh_wire["model"].split("/")[-1] == "foreground-smoke", fresh_wire
             assert fresh_wire.get("max_tokens", fresh_wire.get("max_completion_tokens")) == 1024, fresh_wire
             users = [str(row["content"]) for row in fresh_wire["messages"] if row["role"] == "user"]
-            assert users == [fresh_prompt], fresh_wire
+            assert users.count(fresh_prompt) == 1, fresh_wire
+            assert all(prompt not in content for content in users if content != fresh_prompt), fresh_wire
             assert not discovery.calls
     finally:
         refresh_release.set()

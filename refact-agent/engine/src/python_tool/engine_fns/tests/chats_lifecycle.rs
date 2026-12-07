@@ -260,6 +260,18 @@ fn project_root(dir: &tempfile::TempDir) -> std::path::PathBuf {
     dunce::simplified(&std::fs::canonicalize(dir.path().join("project")).unwrap()).to_path_buf()
 }
 
+async fn admitted_peer(
+    app: &AppState,
+    dir: &tempfile::TempDir,
+    chat_id: &str,
+) -> Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>> {
+    other(app, chat_id, |session| {
+        session.work_project_root = Some(project_root(dir));
+        hold_queue(session);
+    })
+    .await
+}
+
 fn mail_events(s: &crate::chat::types::ChatSession) -> Vec<crate::call_validation::ChatMessage> {
     s.messages
         .iter()
@@ -299,9 +311,9 @@ async fn run_in(app: &AppState, chat: &str, code: &str) -> crate::call_validatio
 
 #[tokio::test]
 async fn mail_lands_as_mail_and_requests_close_through_replies() {
-    let (_dir, app, _) = fixture().await;
+    let (dir, app, _) = fixture().await;
     install(&app).await;
-    let peer = other(&app, "zone-mail", hold_queue).await;
+    let peer = admitted_peer(&app, &dir, "zone-mail").await;
     let note_run = run(
         &app,
         "await engine('chats.mail', chat_id='zone-mail', text='fyi')",
@@ -442,9 +454,9 @@ async fn assignments_to_this_chat_are_accepted_and_finished_with_notes() {
 
 #[tokio::test]
 async fn another_chats_artifacts_are_listed_read_and_imported_by_link() {
-    let (_dir, app, _) = fixture().await;
+    let (dir, app, _) = fixture().await;
     install(&app).await;
-    other(&app, "zone-art", hold_queue).await;
+    admitted_peer(&app, &dir, "zone-art").await;
     let written = run_in(
         &app,
         "zone-art",
@@ -494,9 +506,9 @@ async fn another_chats_artifacts_are_listed_read_and_imported_by_link() {
 
 #[tokio::test]
 async fn another_chats_artifact_listing_omits_names_its_reads_would_refuse() {
-    let (_dir, app, _) = fixture().await;
+    let (dir, app, _) = fixture().await;
     install(&app).await;
-    other(&app, "zone-hidden", hold_queue).await;
+    admitted_peer(&app, &dir, "zone-hidden").await;
     let written = run_in(
         &app,
         "zone-hidden",
@@ -526,9 +538,9 @@ async fn another_chats_artifact_listing_omits_names_its_reads_would_refuse() {
 
 #[tokio::test]
 async fn another_chats_artifact_listing_reports_unavailable_privacy_rules() {
-    let (_dir, app, _) = fixture().await;
+    let (dir, app, _) = fixture().await;
     install(&app).await;
-    other(&app, "zone-unknown", hold_queue).await;
+    admitted_peer(&app, &dir, "zone-unknown").await;
     let written = run_in(
         &app,
         "zone-unknown",
@@ -577,7 +589,7 @@ async fn work_mail_follows_the_chat_that_directs_the_work_now() {
     let work = "goal:zone-parent:base-1";
     let key = refact_work_core::WorkKey::goal("zone-parent:base-1");
     let _worker = other(&app, "zone-worker", hold_queue).await;
-    let _outsider = other(&app, "zone-outsider", hold_queue).await;
+    let _outsider = admitted_peer(&app, &dir, "zone-outsider").await;
     // The departed parent sent an assignment for its work, and the worker asked the work a question.
     let assignment = crate::chat::mail::create(
         &root,
