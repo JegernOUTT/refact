@@ -174,7 +174,21 @@ async fn x1_send_draft_after_republication(selected_provider_changed: bool) {
 struct DraftSendOutcome {
     provider_requests: usize,
     replacement_requests: usize,
+    authority_refused: bool,
     runtime_error: Option<String>,
+}
+
+fn confirmed_draft_refusal(session: &ChatSession) -> Option<&ChatMessage> {
+    let user = session.messages.iter().rfind(|message| message.role == "user")?;
+    session.messages.iter().rev().find_map(|message| {
+        let event = message.extra.get("event")?;
+        let payload = &event["payload"];
+        (event["source"] == "chat.recovery"
+            && payload["code"] == "authority_changed"
+            && payload["delivery_state"] == "known_unsent"
+            && payload["affected_action"]["user_message_id"] == user.message_id)
+            .then_some(message)
+    })
 }
 
 /// Resolves a draft against the local test models, applies `edit` to the committed
@@ -210,7 +224,14 @@ async fn x1_send_draft_after_provider_edit(
     assert_eq!(status, StatusCode::ACCEPTED, "{ack}");
     let session = app.chat.sessions.committed_session(&id).expect("the draft opened its chat");
     let refused = async {
-        while session.lock().await.runtime.error.is_none() {
+        loop {
+            let live = session.lock().await;
+            if confirmed_draft_refusal(&live).is_some() {
+                assert!(live.runtime.error.is_none());
+                break;
+            }
+            assert!(live.runtime.error.is_none(), "unexpected runtime error: {:?}", live.runtime.error);
+            drop(live);
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     };
@@ -223,19 +244,22 @@ async fn x1_send_draft_after_provider_edit(
     })
     .await
     .expect("the confirmed draft must reach a provider or be refused");
-    let runtime_error = session.lock().await.runtime.error.clone();
+    let live = session.lock().await;
+    let authority_refused = confirmed_draft_refusal(&live).is_some();
+    let runtime_error = live.runtime.error.clone();
     DraftSendOutcome {
         provider_requests: provider_requests.load(Ordering::SeqCst),
         replacement_requests: replacement_requests.load(Ordering::SeqCst),
+        authority_refused,
         runtime_error,
     }
 }
 
 fn assert_draft_refused(outcome: DraftSendOutcome, change: &str) {
-    use crate::chat::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED;
     assert_eq!(outcome.replacement_requests, 0, "the confirmed draft was redirected after {change}");
     assert_eq!(outcome.provider_requests, 0, "the confirmed draft was sent after {change}");
-    assert_eq!(outcome.runtime_error.as_deref(), Some(SETTINGS_DISPATCH_REFUSED), "{change}");
+    assert!(outcome.runtime_error.is_none(), "{change}");
+    assert!(outcome.authority_refused, "missing typed refusal after {change}");
 }
 
 #[tokio::test]
@@ -393,7 +417,6 @@ async fn x1_draft_is_refused_when_its_account_switched_after_the_caps_were_publi
 
 #[tokio::test]
 async fn x1_confirmed_oauth_draft_is_refused_after_an_account_switch() {
-    use crate::chat::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (_workspace, app) = x1_oauth_draft_fixture(&listener).await;
     let id = Uuid::new_v4().to_string();
@@ -408,7 +431,14 @@ async fn x1_confirmed_oauth_draft_is_refused_after_an_account_switch() {
     assert_eq!(status, StatusCode::ACCEPTED, "{ack}");
     let session = app.chat.sessions.committed_session(&id).expect("the draft opened its chat");
     let refused = async {
-        while session.lock().await.runtime.error.is_none() {
+        loop {
+            let live = session.lock().await;
+            if confirmed_draft_refusal(&live).is_some() {
+                assert!(live.runtime.error.is_none());
+                break;
+            }
+            assert!(live.runtime.error.is_none(), "unexpected runtime error: {:?}", live.runtime.error);
+            drop(live);
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     };
@@ -420,7 +450,8 @@ async fn x1_confirmed_oauth_draft_is_refused_after_an_account_switch() {
     })
     .await
     .expect("the confirmed draft must be refused");
-    assert_eq!(session.lock().await.runtime.error.as_deref(), Some(SETTINGS_DISPATCH_REFUSED));
+    let live = session.lock().await;
+    assert!(confirmed_draft_refusal(&live).is_some(), "missing typed refusal after the account switch");
 }
 
 #[tokio::test]

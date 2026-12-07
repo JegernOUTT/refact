@@ -3345,17 +3345,18 @@ describe("TaskWorkspace planner CRUD", () => {
         });
       }),
     );
-    const { store, user } = render(
-      <TaskWorkspace taskId={TASK_ID} />,
-      { preloadedState: workspacePreloadedState(PLANNER_ID) },
-    );
+    const { store, user } = render(<TaskWorkspace taskId={TASK_ID} />, {
+      preloadedState: workspacePreloadedState(PLANNER_ID),
+    });
     try {
       await waitFor(() =>
         expect(store.getState().tasksUI.openTasks[0]?.activeChat?.chatId).toBe(
           PLANNER_ID,
         ),
       );
-      await user.click(screen.getByRole("button", { name: "New task planner" }));
+      await user.click(
+        screen.getByRole("button", { name: "New task planner" }),
+      );
       await waitFor(() =>
         expect(store.getState().chat.threads[newId]).toBeDefined(),
       );
@@ -3662,7 +3663,9 @@ describe("TaskWorkspace planner CRUD", () => {
       name: "New task planner",
     });
     expect(createButton).toBeDisabled();
-    expect(screen.getByRole("button", { name: "New linked chat" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "New linked chat" }),
+    ).toBeDisabled();
     await user.click(createButton);
     expect(createCalls).toHaveBeenCalledOnce();
     finishCreate();
@@ -4283,7 +4286,9 @@ describe("TaskWorkspace linked-chat action", () => {
     act(() => {
       store.dispatch(startEventBus());
     });
-    await user.click(await screen.findByRole("button", { name: "New linked chat" }));
+    await user.click(
+      await screen.findByRole("button", { name: "New linked chat" }),
+    );
     await waitFor(() =>
       expect(store.getState().chat.threads["planner-new"]?.thread.mode).toBe(
         "agent",

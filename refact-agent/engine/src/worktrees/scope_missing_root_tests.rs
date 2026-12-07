@@ -80,6 +80,8 @@ fn fixture() -> Fixture {
 async fn ccx(fixture: &Fixture, enforce: bool) -> Arc<AMutex<AtCommandsContext>> {
     let gcx = crate::global_context::tests::make_test_gcx().await;
     *gcx.documents_state.workspace_folders.lock().unwrap() = vec![fixture.source.clone()];
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &fixture.source)
+        .await;
     *gcx.privacy_settings.write().unwrap() = Arc::new(crate::privacy::PrivacySettings {
         privacy_rules: crate::privacy::FilePrivacySettings {
             only_send_to_servers_I_control: Vec::new(),
@@ -113,10 +115,19 @@ async fn execute_tool(
     tool_name: &str,
     args: HashMap<String, Value>,
 ) -> Result<Vec<ContextEnum>, String> {
-    let registry = ccx.lock().await.app.tool_registry.clone();
+    let (registry, project) = {
+        let context = ccx.lock().await;
+        let project = context.execution_scope_worktree().unwrap().source_workspace_root;
+        (context.app.tool_registry.clone(), project)
+    };
+    let scope = crate::yaml_configs::mode_scope::ModeScope::Project(project);
+    let catalog = registry
+        .acquire_tool_catalog_for_mode_scope("agent", Some("test/model"), &scope.to_catalog())
+        .await;
     let result = registry
-        .execute_tool(
+        .execute_tool_with_catalog(
             &ccx,
+            &catalog,
             "agent",
             Some("test/model"),
             tool_call_id,

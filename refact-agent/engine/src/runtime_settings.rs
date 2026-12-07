@@ -1076,6 +1076,7 @@ struct FileRevision {
 }
 
 impl FileRevision {
+    #[cfg(not(windows))]
     fn of(meta: &std::fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
         {
@@ -1090,22 +1091,77 @@ impl FileRevision {
                 ino: meta.ino(),
             })
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            Some(Self {
-                changed_ns: i128::from(meta.change_time()?) * 100,
-                modified_ns: i128::from(meta.last_write_time()) * 100,
-                len: meta.file_size(),
-                dev: u64::from(meta.volume_serial_number()?),
-                ino: meta.file_index()?,
-            })
-        }
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(unix))]
         {
             let _ = meta;
             None // Size and mtime alone do not establish identity.
         }
+    }
+
+    #[cfg(windows)]
+    fn of_handle(file: &std::fs::File) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
+        };
+
+        let handle = file.as_raw_handle();
+        let mut identity = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(handle, &mut identity) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut times = FILE_BASIC_INFO::default();
+        if unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileBasicInfo,
+                (&mut times as *mut FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let combine = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+        Ok(Self {
+            changed_ns: i128::from(times.ChangeTime) * 100,
+            modified_ns: i128::from(times.LastWriteTime) * 100,
+            len: combine(identity.nFileSizeHigh, identity.nFileSizeLow),
+            dev: u64::from(identity.dwVolumeSerialNumber),
+            ino: combine(identity.nFileIndexHigh, identity.nFileIndexLow),
+        })
+    }
+
+    #[cfg(windows)]
+    async fn for_handle(file: &tokio::fs::File) -> std::io::Result<Option<Self>> {
+        let file = file.try_clone().await?.into_std().await;
+        tokio::task::spawn_blocking(move || Self::of_handle(&file).map(Some)).await?
+    }
+
+    #[cfg(not(windows))]
+    async fn for_handle(file: &tokio::fs::File) -> std::io::Result<Option<Self>> {
+        Ok(Self::of(&file.metadata().await?))
+    }
+
+    #[cfg(windows)]
+    async fn at_path(path: &Path) -> std::io::Result<Option<Self>> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .open(path)?;
+            Self::of_handle(&file).map(Some)
+        })
+        .await?
+    }
+
+    #[cfg(not(windows))]
+    async fn at_path(path: &Path) -> std::io::Result<Option<Self>> {
+        Ok(Self::of(&tokio::fs::metadata(path).await?))
     }
 }
 
@@ -1509,7 +1565,7 @@ async fn read_project_coordination_file(
             release.notified().await;
         }
     }
-    let before = FileRevision::of(&file.metadata().await.map_err(unreadable)?);
+    let before = FileRevision::for_handle(&file).await.map_err(unreadable)?;
     #[cfg(test)]
     if let Ok((entered, release)) = COORDINATION_IN_READ_GATE.try_with(Clone::clone) {
         entered.notify_one();
@@ -1519,11 +1575,11 @@ async fn read_project_coordination_file(
     // A failed read needs the same stability check as successful content. E.g. invalid
     // UTF-8 on an unlinked handle says nothing about the file now at this path.
     let read = file.read_to_string(&mut raw).await;
-    let after = FileRevision::of(&file.metadata().await.map_err(unreadable)?);
+    let after = FileRevision::for_handle(&file).await.map_err(unreadable)?;
     // The path must still name the file the read saw, as it saw it: a file replaced during the
     // read is someone else's state.
-    let at_path = match tokio::fs::metadata(path).await {
-        Ok(meta) => FileRevision::of(&meta),
+    let at_path = match FileRevision::at_path(path).await {
+        Ok(revision) => revision,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(unreadable(error)),
     };
@@ -2127,6 +2183,27 @@ mod tests {
             .unwrap();
         tokio::fs::write(&path, yaml).await.unwrap();
         path
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn file_revision_distinguishes_a_same_size_replacement_from_an_open_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coordination.yaml");
+        let saved = dir.path().join("saved.yaml");
+        tokio::fs::write(&path, "same length A").await.unwrap();
+        let held = tokio::fs::File::open(&path).await.unwrap();
+        let first = FileRevision::for_handle(&held).await.unwrap().unwrap();
+        assert_eq!(FileRevision::at_path(&path).await.unwrap(), Some(first));
+
+        tokio::fs::rename(&path, &saved).await.unwrap();
+        tokio::fs::write(&path, "same length B").await.unwrap();
+        let renamed = FileRevision::for_handle(&held).await.unwrap().unwrap();
+        let replacement = FileRevision::at_path(&path).await.unwrap().unwrap();
+
+        assert_eq!((renamed.dev, renamed.ino), (first.dev, first.ino));
+        assert_eq!(renamed.len, replacement.len);
+        assert_ne!((renamed.dev, renamed.ino), (replacement.dev, replacement.ino));
     }
 
     #[tokio::test]

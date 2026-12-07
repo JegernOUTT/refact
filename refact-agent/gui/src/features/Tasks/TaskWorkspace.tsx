@@ -1703,7 +1703,8 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
         .then((result) => {
           if (!mounted.current) return;
           const newChatId = result.chat_id;
-          const resolvedMode = result.mode ?? (kind === "planner" ? "task_planner" : "agent");
+          const resolvedMode =
+            result.mode ?? (kind === "planner" ? "task_planner" : "agent");
           const linked = isLinkedTaskChat(resolvedMode, result.task_role);
           const now = new Date().toISOString();
           dispatch(

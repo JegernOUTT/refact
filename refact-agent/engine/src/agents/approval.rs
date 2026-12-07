@@ -759,9 +759,10 @@ pub(crate) mod tests {
             Arc::new(crate::caps::ChatModelRecord {
                 base: crate::caps::BaseModelRecord {
                     id: "test/model".into(),
-                    n_ctx: 8192,
+                    n_ctx: 65_536,
                     ..Default::default()
                 },
+                supports_tools: true,
                 ..Default::default()
             }),
         );
@@ -1319,7 +1320,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn board_tool_loop_relays_exact_command_and_executes_only_after_parent_decision() {
-        let fixture = board_fixture().await;
+        let mut fixture = board_fixture().await;
+        fixture.app.python_tool = Arc::new(crate::python_tool::PythonToolRuntime {
+            registry: crate::python_tool::registry::KernelRegistry::new(
+                crate::python_tool::registry::WorkerBackend::InThread,
+            ),
+            ..Default::default()
+        });
         let child_id = fixture.ccx.lock().await.chat_id.clone();
         let session = fixture
             .app
@@ -1376,9 +1383,15 @@ pub(crate) mod tests {
         .await;
         assert_eq!(asks.len(), 1);
         assert!(denials.is_empty(), "{denials:?}");
+        let command = call.function.parse_args().unwrap()["command"].clone();
+        let python = crate::tools::tool_python::tests::call(
+            "board-python-approval",
+            &format!("await shell(command={command}, description='Record approval', tty=False, needs_confirmation=True)"),
+            false,
+        );
         session.lock().await.add_message(ChatMessage {
             role: "assistant".into(),
-            tool_calls: Some(vec![call.clone()]),
+            tool_calls: Some(vec![python.clone()]),
             ..Default::default()
         });
         let mut step = Box::pin(crate::chat::tools::process_tool_calls_once(
@@ -1389,8 +1402,10 @@ pub(crate) mod tests {
         ));
         let pending = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                assert!(futures::poll!(step.as_mut()).is_pending());
-                if fixture.execution.state() == super::super::execution::ExecutionState::Parked {
+                if futures::poll!(step.as_mut()).is_ready() {
+                    panic!("child tool step ended before approval: {:?}", session.lock().await.messages);
+                }
+                if session.lock().await.runtime.state == crate::chat::types::SessionState::WaitingUserInput {
                     if let Some(pending) = fixture
                         .app
                         .agent_approvals
@@ -1408,7 +1423,11 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(pending.child_work_id, fixture.agent_id);
         assert_eq!(pending.run_generation, fixture.generation);
-        assert!(pending.execution.is_some());
+        assert_eq!(pending.tool_name, "shell");
+        assert_eq!(pending.args["command"], command);
+        let execution = pending.execution.as_ref().unwrap();
+        assert_eq!(execution.command, command.as_str().unwrap());
+        assert_eq!(execution.cwd, dunce::canonicalize(fixture.dir.path()).unwrap().to_string_lossy());
         assert!(!fixture.dir.path().join("approval.txt").exists());
         fixture
             .app
@@ -1500,9 +1519,18 @@ pub(crate) mod tests {
             .await
             .messages
             .iter()
-            .filter(|message| message.role == "tool" && message.tool_call_id == call.id)
-            .map(|message| (message.tool_failed, message.content.content_text_only()))
+            .filter(|message| message.role == "tool" && message.tool_call_id == python.id)
+            .map(|message| (message.tool_failed, message.extra["python"].clone()))
             .collect::<Vec<_>>();
+        let [(Some(false), result)] = child_tool_results.as_slice() else {
+            panic!("expected one successful Python result: {child_tool_results:?}");
+        };
+        assert_eq!(result["status"], "completed");
+        let [nested] = result["calls"].as_array().unwrap().as_slice() else {
+            panic!("expected one approved tool execution: {result}");
+        };
+        assert_eq!(nested["status"], "ok");
+        assert_eq!(nested["approval"], "allowed");
         assert_eq!(
             std::fs::read_to_string(fixture.dir.path().join("approval.txt"))
                 .unwrap_or_else(|error| {
@@ -1518,10 +1546,12 @@ pub(crate) mod tests {
             fixture
                 .app
                 .agent_approvals
-                .consume(&pending.id, &call.id, &pending.args, now_ms()),
+                .consume(&pending.id, &pending.tool_call_id, &pending.args, now_ms()),
             Err(refact_work_core::ApprovalError::Consumed)
         );
+        assert!(fixture.execution.holds_permit());
         crate::tasks::admission::end(&child_id).await;
+        fixture.app.python_tool.registry.shutdown_all().await;
     }
 
     #[tokio::test]

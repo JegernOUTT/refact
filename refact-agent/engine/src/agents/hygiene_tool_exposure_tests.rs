@@ -12,6 +12,9 @@ async fn fixture() -> AppState {
     crate::yaml_configs::project_configs_bootstrap::global_configs_try_create_all(&gcx.config_dir)
         .await
         .unwrap();
+    crate::yaml_configs::customization_registry::get_project_registry(gcx.clone())
+        .await
+        .expect("load fixture global registry");
     AppState::from_gcx(gcx).await
 }
 

@@ -591,8 +591,8 @@ async fn patch_of_the_system_prompt_syncs_the_frozen_prefix_and_resets_provider_
     );
     assert_eq!(
         prepared.llm_request.tools.clone().map(Value::Array),
-        Some(tools),
-        "and the same tools"
+        Some(Value::Array(crate::tools::tools_list::provider_tool_specs(true))),
+        "the current provider contract does not restore obsolete direct tool declarations"
     );
     drop(s);
     let other_edit = other(&app, "zone-ps2", |s| {

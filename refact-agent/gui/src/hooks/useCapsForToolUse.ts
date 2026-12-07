@@ -1,7 +1,5 @@
 import { useCallback, useMemo } from "react";
-import {
-  selectModelById,
-} from "../features/Chat/Thread/selectors";
+import { selectModelById } from "../features/Chat/Thread/selectors";
 import { useAppSelector, useGetCapsQuery, useAppDispatch } from ".";
 import { useThreadId } from "../features/Chat/Thread";
 

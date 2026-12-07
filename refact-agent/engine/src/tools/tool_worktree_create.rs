@@ -212,6 +212,7 @@ mod tests {
         )
         .await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &source).await;
         let app = crate::app_state::AppState::from_gcx(gcx).await;
         let mut session = ChatSession::new("worktree-create-root".into());
         session.work_project_root = Some(source.clone());

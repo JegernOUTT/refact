@@ -82,11 +82,12 @@ jobs:
           cargo_version="$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' refact-agent/engine/Cargo.toml)"
           [[ "$plugin_version" == "$version" && "$vscode_version" == "$version" && "$cargo_version" == "$version" ]] || {
             echo "version $version != JetBrains $plugin_version / VS Code $vscode_version / Cargo $cargo_version" >&2; exit 1; }
-          rustup toolchain install stable --profile minimal --no-self-update
+          toolchain="$(sed -nE 's/^channel = "(nightly-[0-9]{4}-[0-9]{2}-[0-9]{2})"$/\1/p' rust-toolchain.toml)"
+          [[ "$toolchain" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
           {
             echo "source_sha=$SOURCE_SHA"
             echo "version=$version"
-            echo "rust_toolchain=$(rustup run stable rustc --version | cut -d' ' -f2)"
+            echo "rust_toolchain=$toolchain"
           } >> "$GITHUB_OUTPUT"
 
   tests:

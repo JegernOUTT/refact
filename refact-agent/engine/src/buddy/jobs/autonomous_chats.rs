@@ -5464,7 +5464,14 @@ mod tests {
 
     #[tokio::test]
     async fn unavailable_configured_model_blocks_before_chat_spawn_without_fallback() {
-        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let scope = crate::yaml_configs::mode_scope::ModeScope::Global;
+        crate::yaml_configs::customization_registry::get_project_registry_for_root(gcx.clone(), None, false)
+            .await
+            .unwrap();
+        let registry = crate::yaml_configs::mode_scope::committed_registry(&gcx, &scope).await.unwrap();
+        assert!(registry.subagents.contains_key(MEMORY_GARDENER_WORKFLOW_ID));
+        let app = AppState::from_gcx(gcx).await;
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.defaults.chat_buddy_model = "private/missing".into();
         caps.defaults.chat_light_model = "private/missing".into();

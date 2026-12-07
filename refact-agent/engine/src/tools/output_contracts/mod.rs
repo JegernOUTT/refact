@@ -19,7 +19,10 @@ pub(crate) async fn run_tool_for_contract(
     args_json: serde_json::Value,
 ) -> Vec<ChatMessage> {
     let dir = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
-    *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().to_path_buf()];
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(&app.gcx, &root)
+        .await;
     let call = ChatToolCall {
         id: uuid::Uuid::new_v4().to_string(),
         function: ChatToolFunction {

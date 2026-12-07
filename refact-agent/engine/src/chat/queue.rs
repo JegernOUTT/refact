@@ -3538,11 +3538,12 @@ mod tests {
             let (mut app, session) =
                 generation_fixture_with_tools(listener.local_addr().unwrap(), true).await;
             let project = tempfile::tempdir().unwrap();
-            *app.workspace
-                .documents_state
-                .workspace_folders
-                .lock()
-                .unwrap() = vec![project.path().to_path_buf()];
+            let root = dunce::canonicalize(project.path()).unwrap();
+            *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+            crate::yaml_configs::customization_registry::tests::commit_project_registry(&app.gcx, &root).await;
+            let caps = app.gcx.published_chat_caps.load_full().unwrap().caps.clone();
+            crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
+            session.lock().await.work_project_root = Some(root);
             app.python_tool = Arc::new(crate::python_tool::PythonToolRuntime {
                 registry: crate::python_tool::registry::KernelRegistry::new(
                     crate::python_tool::registry::WorkerBackend::InThread,
@@ -3765,11 +3766,12 @@ mod tests {
 
         const TURN_ID: &str = "confirmed-assistant-uuid";
         const CALL_ID: &str = "confirmed-provider-call";
-        let base = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let base = super::super::tools::tests::warm_global_tool_policy().await;
         let (app, barrier) = super::super::tools::tests::streamed_job_fixture_app(base);
         let runtime = &app.runtime.tool_jobs;
         runtime.set_test_inline_budget(None);
         let mut live = ChatSession::new("deferred-confirmation-resume".into());
+        live.admission_scope = Some(crate::yaml_configs::mode_scope::ModeScope::Global);
         let chat = live.chat_id.clone();
         live.thread.mode = "agent".into();
         let mut prior_assistant = ChatMessage::new("assistant".into(), "prior output".into());
@@ -3835,7 +3837,15 @@ mod tests {
         )
         .await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &source)
+            .await;
         let mut app = AppState::from_gcx(gcx.clone()).await;
+        app.python_tool = Arc::new(crate::python_tool::PythonToolRuntime {
+            registry: crate::python_tool::registry::KernelRegistry::new(
+                crate::python_tool::registry::WorkerBackend::InThread,
+            ),
+            ..Default::default()
+        });
         let task = crate::tasks::storage::create_task(gcx.clone(), "Restore gate")
             .await
             .unwrap();
@@ -3893,7 +3903,7 @@ mod tests {
                     name: "restore-gate".into(),
                     endpoint: format!("http://{address}/v1/chat/completions"),
                     tokenizer: "fake".into(),
-                    n_ctx: 8192,
+                    n_ctx: 128_000,
                     ..Default::default()
                 },
                 supports_temperature: false,
@@ -3944,7 +3954,7 @@ mod tests {
         session.thread.mode = "agent".into();
         session.thread.include_project_info = false;
         session.work_project_root = Some(source);
-        session.add_message(ChatMessage::new("system".into(), "Fixture system".into()));
+        session.add_message(crate::chat::prompts::base_system_message());
         session.add_message(ChatMessage::new("user".into(), "Work".into()));
         session.add_message(ChatMessage {
             role: "assistant".into(),
@@ -3952,7 +3962,7 @@ mod tests {
                 id: "restore-pending".into(),
                 index: Some(0),
                 function: crate::call_validation::ChatToolFunction {
-                    name: "pause_edge_tool".into(),
+                    name: super::super::planner_pause_edge_tests::COUNTING_TOOL_NAME.into(),
                     arguments: "{}".into(),
                 },
                 tool_type: "function".into(),
@@ -4577,8 +4587,8 @@ mod tests {
             session.set_paused_with_reasons_and_auto_approved(
                 vec![PauseReason {
                     reason_type: "confirmation".into(),
-                    tool_name: "pause_edge_tool".into(),
-                    command: "pause_edge_tool".into(),
+                    tool_name: super::super::planner_pause_edge_tests::COUNTING_TOOL_NAME.into(),
+                    command: super::super::planner_pause_edge_tests::COUNTING_TOOL_NAME.into(),
                     rule: "ask".into(),
                     tool_call_id: "restore-pending".into(),
                     integr_config_path: None,
@@ -4746,7 +4756,8 @@ mod tests {
         ordinary.thread.model = model_id.into();
         ordinary.thread.mode = "ask".into();
         ordinary.thread.include_project_info = false;
-        ordinary.add_message(ChatMessage::new("system".into(), "Fixture system".into()));
+        ordinary.work_project_root = session.lock().await.work_project_root.clone();
+        ordinary.add_message(crate::chat::prompts::base_system_message());
         ordinary.add_message(ChatMessage::new("user".into(), "Hello".into()));
         let ordinary = Arc::new(AMutex::new(ordinary));
         let ordinary_id = ordinary.lock().await.chat_id.clone();
@@ -5550,10 +5561,11 @@ mod tests {
                 if browser_pending {
                     session.pending_browser_message = Some(pending_browser_fixture());
                 }
+                assert!(session.start_stream().is_some());
+                let old_origin = session.execution_abort.clone();
                 session.apply_priority_abort();
                 assert!(session.abort_flag.load(Ordering::SeqCst));
                 assert!(session.user_interrupt_flag.load(Ordering::SeqCst));
-                let old_origin = session.execution_abort.clone();
                 session.command_queue.push_back(request);
                 let session = Arc::new(AMutex::new(session));
                 let selected = select_next_command(&session)
@@ -5581,6 +5593,7 @@ mod tests {
     #[tokio::test]
     async fn idle_abort_browser_hold_and_non_generation_preserve_flags() {
         let mut held = ChatSession::new("idle-abort-browser-held".into());
+        assert!(held.start_stream().is_some());
         held.pending_browser_message = Some(pending_browser_fixture());
         held.apply_priority_abort();
         held.command_queue
@@ -5604,6 +5617,7 @@ mod tests {
             for request in requests {
                 let expected = serde_json::to_value(&request.command).unwrap();
                 let mut session = ChatSession::new("idle-abort-non-generation".into());
+                assert!(session.start_stream().is_some());
                 if browser_pending {
                     session.pending_browser_message = Some(pending_browser_fixture());
                 }
@@ -6160,24 +6174,23 @@ mod tests {
             "copied source"
         );
         drop(session);
-        assert!(app
-            .chat
-            .facade
-            .create_session(refact_runtime_api::CreateSessionRequest {
+        let duplicate = super::super::session_runtime::create_fresh_worker_session(
+            app.clone(),
+            refact_runtime_api::CreateSessionRequest {
                 chat_id: "branch-target".into(),
                 thread: ThreadParams {
                     id: "branch-target".into(),
                     ..Default::default()
                 },
                 messages: vec![],
-            })
-            .await
-            .unwrap_err()
-            .contains("already exists"));
-        assert_eq!(
-            target.lock().await.thread.worktree,
-            Some(created.worktree.meta.clone())
-        );
+            },
+        ).await.unwrap_err();
+        assert!(matches!(duplicate,
+            super::super::session_runtime::SessionOpenError::Failed(detail)
+                if detail == "the new chat ID already exists"
+        ));
+        assert!(app.chat.sessions.is_committed_owner("branch-target", &target));
+        assert_eq!(target.lock().await.thread.worktree, Some(created.worktree.meta.clone()));
     }
 
     #[tokio::test]
@@ -6803,6 +6816,7 @@ mod tests {
         });
         tasks.0.push(server.abort_handle());
         let gcx = crate::global_context::tests::make_test_gcx().await;
+        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
         let app = AppState::from_gcx(gcx.clone()).await;
         *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
         let model_id = "test/queued-turn";
@@ -6840,7 +6854,7 @@ mod tests {
         session.thread.model = model_id.into();
         session.thread.mode = "ask".into();
         session.thread.include_project_info = false;
-        session.add_message(ChatMessage::new("system".into(), "system".into()));
+        session.add_message(crate::chat::prompts::base_system_message());
         session.add_message(ChatMessage {
             message_id: "original".into(),
             role: "user".into(),
@@ -6894,7 +6908,12 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|message| message["role"] == "user")
+            .filter(|message| {
+                message["role"] == "user"
+                    && !message["content"].as_str().is_some_and(|text| {
+                        text.starts_with("## Tool availability\n")
+                    })
+            })
             .collect();
         let send_acks: Vec<_> = drain_events(&mut events)
             .into_iter()
@@ -7186,7 +7205,12 @@ mod tests {
         }
         let workspace = dir.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace];
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace.clone()];
+        for root in std::iter::once(&workspace).chain(project.as_ref()) {
+            let root = dunce::canonicalize(root).unwrap();
+            crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root)
+                .await;
+        }
         *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
         let app = AppState::from_gcx(gcx).await;
         let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7237,7 +7261,7 @@ mod tests {
         session.thread.mode = "ask".into();
         session.thread.include_project_info = false;
         session.work_project_root = project;
-        session.add_message(ChatMessage::new("system".into(), "system".into()));
+        session.add_message(crate::chat::prompts::base_system_message());
         let session_arc = Arc::new(AMutex::new(session));
         app.chat
             .sessions
@@ -7357,6 +7381,7 @@ mod tests {
     #[tokio::test]
     async fn sequential_sends_keep_their_client_message_ids_during_caps_publication() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
+        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
         let app = AppState::from_gcx(gcx.clone()).await;
         *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
         let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7409,7 +7434,7 @@ mod tests {
         initial.thread.model = model_id.into();
         initial.thread.mode = "ask".into();
         initial.thread.include_project_info = false;
-        initial.add_message(ChatMessage::new("system".into(), "system".into()));
+        initial.add_message(crate::chat::prompts::base_system_message());
         let session_arc = Arc::new(AMutex::new(initial));
         app.chat
             .sessions

@@ -92,14 +92,26 @@ async fn next(
         1,
         "wrong preamble count for {user}: {messages:?}"
     );
-    assert!(messages.iter().any(
-        |m| matches!(m["role"].as_str(), Some("system" | "developer"))
-            && content(m).contains(prompt)
-    ));
-    assert!(!wire.request.to_string().contains(SHADOW));
-    assert!(!messages
+    assert_eq!(messages[0]["role"], "system");
+    let (context, mode_context) = messages
         .iter()
-        .any(|m| content(m).contains("## Available skills")));
+        .enumerate()
+        .find(|(_, m)| content(m).contains(prompt))
+        .unwrap();
+    assert_eq!(mode_context["role"], "user");
+    assert!(context > 0);
+    assert!(messages[context + 1..]
+        .iter()
+        .any(|m| m["role"] == "user" && m["content"] == user));
+    assert!(!wire.request.to_string().contains(SHADOW));
+    for workflow in ["refact-workflow-review", "refact-workflow-task-planner"] {
+        assert!(!messages.iter().any(|m| {
+            let text = content(m);
+            text.contains(&format!("## Active skill: builtin:workflow:{workflow}"))
+                || text.contains(&format!("- **{workflow}**:"))
+                || text.contains(&format!("- **builtin:workflow:{workflow}**:"))
+        }));
+    }
     assert_eq!(
         messages
             .iter()
@@ -565,11 +577,27 @@ async fn daemon_skill_typed_workflows() {
     );
     assert_eq!(planner_after["task_meta"], planner_saved["task_meta"]);
     assert_eq!(board(&board_path), initial_board);
-    for snapshot in [&review_saved, &review_after, &planner_saved, &planner_after] {
-        assert!(messages(snapshot)
+    let catalog_updates = |snapshot: &Value| {
+        messages(snapshot)
             .iter()
-            .all(|msg| msg["tool_call_id"] != "skill_activation_update"));
+            .filter(|msg| msg["tool_call_id"] == "skill_activation_update")
+            .map(|msg| {
+                let body = msg["content"].as_str().unwrap();
+                assert!(body.contains("## Available skills"), "{body}");
+                assert!(!body.contains("## Active skill:"), "{body}");
+                assert!(msg["message_id"].is_string());
+                msg["message_id"].clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut catalog_count = 0;
+    for (before, after) in [(&review_saved, &review_after), (&planner_saved, &planner_after)] {
+        let updates = catalog_updates(before);
+        assert!(updates.len() <= 1, "duplicate catalog update before restart");
+        catalog_count += updates.len();
+        assert_eq!(catalog_updates(after), updates, "reopen must not replay the catalog update");
     }
+    assert!(catalog_count > 0, "expected a persisted public skill catalog");
     quiet(&mut rx).await;
     daemon.shutdown().await;
     assert_eq!(

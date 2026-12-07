@@ -42,11 +42,10 @@ test("rail icon toggles a non-modal popover with needs-you rows and the companio
   await needs.getByRole("button", { name: "Show all (4)" }).click();
   await expect(needs.getByRole("listitem")).toHaveCount(4);
   await expect(dialog.getByText(/waiting on a shell permission/)).toBeVisible();
-  for (const control of ["model", "mode"]) {
-    const host = dialog.locator(`[data-composer-control="${control}"]`);
-    await expect(host).toHaveAttribute("data-hidden", "true");
-    await expect(host).toBeHidden();
-  }
+  const model = dialog.locator('[data-composer-control="model"]');
+  await expect(model).toHaveAttribute("data-hidden", "true");
+  await expect(model).toBeHidden();
+  await expect(dialog.locator('[data-composer-control="mode"]')).toHaveCount(0);
   await expect(dialog).not.toContainText(/Approve once|Ask Buddy|coverage/);
   await page.screenshot({ path: `${shots}/buddy-1100-open.png` });
 

@@ -639,9 +639,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("not-a-database.sqlite");
         fs::write(&path, b"this is not a sqlite database at all").unwrap();
-        let error = refact_codegraph::CodeGraphService::open(path)
+        let error = refact_codegraph::store::Store::open(&path)
             .err()
-            .expect("invalid database must fail");
+            .expect("the strict store open must report corruption");
         let rendered = definition_lookup_error(error.clone());
         assert!(
             rendered.contains("index/database is unhealthy"),

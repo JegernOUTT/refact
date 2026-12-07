@@ -1640,8 +1640,10 @@ async fn fresh_chat_first_send_with_committed_custom_mode_before_mode_worker_sta
         let wire = server.await.unwrap();
         assert_eq!(wire["model"], "cold-send");
         let messages = wire["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], crate::chat::prompts::BASE_SYSTEM_PROMPT);
         assert!(messages.iter().any(|msg| {
-            msg["role"] == "system" && msg["content"].to_string().contains("Governed by the workspace cold-start mode.")
+            msg["role"] == "user" && msg["content"] == "Governed by the workspace cold-start mode."
         }), "{wire}");
         assert!(messages.iter().any(|msg| {
             msg["role"] == "user" && msg["content"].to_string().contains("cold question")
@@ -1790,7 +1792,8 @@ async fn g_later_send_retains_custom_policy_when_only_foreign_publication_is_cur
         let session = live.lock().await;
         let settings = session.settings.lock().unwrap();
         let queued = settings.queued["retain-a"].committed_modes.as_ref().unwrap();
-        assert!(Arc::ptr_eq(queued, &policy_a));
+        assert_eq!(queued.effective_project_root.as_ref(), Some(&root_a));
+        assert_eq!(queued.storage_root, root_a);
         assert!(!Arc::ptr_eq(queued, &policy_b));
         assert_eq!(queued.registry.modes["g-local"].prompt, "Project A policy");
     }
@@ -1864,8 +1867,10 @@ async fn g_first_send_uses_shipped_policy_while_cold_modes_fail() {
     use tower::ServiceExt;
 
     let (workspace, app) = app_with_workspace().await;
-    let modes_dir = workspace.path().join(".refact/modes");
+    let root = dunce::canonicalize(workspace.path()).unwrap();
+    let modes_dir = root.join(".refact/modes");
     overfill_modes_dir(&modes_dir);
+    let held = crate::yaml_configs::customization_registry::tests::hold_registry_loads(&app.gcx, &root);
     assert!(app.gcx.client_state_refresh.fresh_chat_modes().is_none());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     app.gcx.providers.write().await.add(Box::new(
@@ -1901,7 +1906,6 @@ async fn g_first_send_uses_shipped_policy_while_cold_modes_fail() {
         })
     }));
     entered_rx.recv().await.unwrap();
-    let foreground_reads = app.gcx.client_state_refresh.legacy_modes_load_count();
 
     let (status, body) = create(&app, json!({
         "client_request_id": "g-create",
@@ -1945,20 +1949,25 @@ async fn g_first_send_uses_shipped_policy_while_cold_modes_fail() {
             }
         }
     };
-    let wire = tokio::select! { wire = provider => wire, _ = rejection => unreachable!() };
+    let wire = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::select! { wire = provider => wire, _ = rejection => unreachable!() }
+    }).await.expect("the provider must receive Send while both mode loaders are held");
     assert_eq!(wire["model"], "first-send");
     let messages = wire["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[0]["content"], crate::chat::prompts::BASE_SYSTEM_PROMPT);
     assert!(messages.iter().any(|msg| {
-        msg["role"] == "system" && msg["content"].to_string().contains("Today your job is to answer questions directly and concisely.")
+        msg["role"] == "user" && msg["content"].as_str().is_some_and(|text| {
+            text.contains("Today your job is to answer questions directly and concisely.")
+        })
     }), "{wire}");
     assert!(messages.iter().any(|msg| {
         msg["role"] == "user" && msg["content"].to_string().contains("g first question")
     }), "{wire}");
     assert!(app.gcx.client_state_refresh.fresh_chat_modes().is_none());
-    assert_eq!(app.gcx.client_state_refresh.legacy_modes_load_count(), foreground_reads);
     release.cancel();
     refresh.await.unwrap();
-    let root = dunce::canonicalize(workspace.path()).unwrap();
+    held.close();
     let diagnostic = app.gcx.client_state_refresh.modes_refresh_error(Some(&root)).unwrap();
     assert!(app.gcx.client_state_refresh.fresh_chat_modes().unwrap().is_err());
     assert!(diagnostic.contains(&modes_dir.display().to_string()), "{diagnostic}");
@@ -1966,7 +1975,7 @@ async fn g_first_send_uses_shipped_policy_while_cold_modes_fail() {
 }
 
 #[tokio::test]
-async fn g_first_dispatch_pins_prompt_and_tools_without_leaking_to_the_next_send() {
+async fn g_queued_send_rebinds_policy_without_rewriting_sent_history() {
     use crate::http::routers::v1::client_state::refresh;
     use tokio::io::AsyncWriteExt;
     use tower::ServiceExt;
@@ -2048,15 +2057,25 @@ async fn g_first_dispatch_pins_prompt_and_tools_without_leaking_to_the_next_send
         }
     };
     assert_eq!(send("g-race-first", "first queued question").await.unwrap().status(), StatusCode::ACCEPTED);
-    let (mut first, wire_a) = tokio::select! { wire = provider_request(&listener) => wire, _ = prior_events => unreachable!() };
-    assert!(wire_a["messages"].as_array().unwrap().iter().any(|message| {
-        message["role"] == "system" && message["content"].to_string().contains("Pinned prompt A")
-    }), "{wire_a}");
-    let has_tool = |wire: &Value, name: &str| wire["tools"].as_array().unwrap().iter()
-        .any(|tool| tool["function"]["name"] == name);
-    assert!(has_tool(&wire_a, "set_trajectory_label"), "{wire_a}");
-    assert!(!has_tool(&wire_a, "web_search"), "{wire_a}");
-    let checkpoint = live.lock().await.thread.sent_provider_history.clone().unwrap();
+    let (mut first, first_wire) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! { wire = provider_request(&listener) => wire, _ = prior_events => unreachable!() }
+    }).await.expect("first Send reaches the provider");
+    let first_messages = first_wire["messages"].as_array().unwrap();
+    assert_eq!(first_messages[0]["role"], "system");
+    assert_eq!(first_messages[0]["content"], super::super::prompts::BASE_SYSTEM_PROMPT);
+    assert!(first_messages.iter().any(|message| {
+        message["role"] == "user" && message["content"] == "Current prompt B"
+    }), "{first_wire}");
+    assert!(!first_wire["messages"].to_string().contains("Pinned prompt A"));
+    assert_eq!(first_wire["tools"], json!(crate::tools::tools_list::provider_tool_specs(true)));
+    let checkpoint = {
+        let session = live.lock().await;
+        assert!(Arc::ptr_eq(&session.committed_dispatch_modes().unwrap(), &policy_b));
+        let tools = &session.tool_catalog.as_ref().unwrap().index.tools;
+        assert!(tools.iter().any(|tool| tool.name == "web_search"));
+        assert!(!tools.iter().any(|tool| tool.name == "set_trajectory_label"));
+        session.thread.sent_provider_history.clone().unwrap()
+    };
     let foreground_reads = app.gcx.client_state_refresh.legacy_modes_load_count();
     assert_eq!(send("g-race-next", "second queued question").await.unwrap().status(), StatusCode::ACCEPTED);
     publish("Published prompt C", "get_goal").await;
@@ -2089,43 +2108,33 @@ async fn g_first_dispatch_pins_prompt_and_tools_without_leaking_to_the_next_send
         failure.len(),
     ).as_bytes()).await.unwrap();
     drop(first);
-    let next_boundary = async {
-        let mut saw_refusal = false;
-        loop {
-            let raw = events.recv().await.unwrap();
-            match serde_json::from_str::<EventEnvelope>(&raw).unwrap().event {
-                ChatEvent::MessageAdded { message, .. } if message.role == "error" => {
-                    let content = message.content.content_text_only();
-                    assert!(content.contains("g first request refused"), "{content}");
-                    saw_refusal = true;
-                }
-                ChatEvent::PauseRequired { reasons } => {
-                    assert!(saw_refusal, "the first HTTP request must fail before preparing the next Send");
-                    break reasons;
-                }
-                _ => {}
-            }
-        }
-    };
-    let reasons = tokio::select! {
-        biased;
-        _ = listener.accept() => panic!("changed sent history reached the provider without confirmation"),
-        reasons = next_boundary => reasons,
-    };
-    let [reason] = reasons.as_slice() else { panic!("unexpected pause: {reasons:?}") };
-    assert!(super::super::cache_guard::is_sent_history_pause_id(&reason.tool_call_id));
-    let session = live.lock().await;
-    assert!(session.messages.iter().any(|message| {
-        message.role == "user" && message.content.content_text_only().contains("second queued question")
-    }));
-    assert!(Arc::ptr_eq(&session.committed_dispatch_modes().unwrap(), &policy_b));
-    let tools = &session.tool_catalog.as_ref().unwrap().index.tools;
-    assert!(tools.iter().any(|tool| tool.name == "web_search"));
-    assert!(!tools.iter().any(|tool| tool.name == "set_trajectory_label"));
-    assert!(!tools.iter().any(|tool| tool.name == "get_goal"));
-    assert_eq!(session.thread.sent_provider_history.as_ref(), Some(&checkpoint));
-    drop(session);
+    let (second, second_wire) = tokio::time::timeout(std::time::Duration::from_secs(10),
+        provider_request(&listener),
+    ).await.expect("second Send reaches the provider without rewriting history");
+    let second_messages = second_wire["messages"].as_array().unwrap();
+    assert!(second_messages.starts_with(first_messages), "sent prefix changed: {second_wire}");
+    assert_eq!(second_wire["tools"], first_wire["tools"]);
+    let suffix = &second_messages[first_messages.len()..];
+    assert!(suffix.iter().any(|message| {
+        message["role"] == "user" && message["content"] == "second queued question"
+    }), "{suffix:?}");
+    assert!(!second_wire["messages"].to_string().contains("third queued question"));
+    assert!(!second_wire["messages"].to_string().contains("Published prompt C"));
+    {
+        let session = live.lock().await;
+        assert!(session.runtime.pause_reasons.is_empty());
+        assert_eq!(session.command_queue.front().unwrap().client_request_id, "g-race-third");
+        assert!(Arc::ptr_eq(&session.committed_dispatch_modes().unwrap(), &policy_c));
+        let tools = &session.tool_catalog.as_ref().unwrap().index.tools;
+        assert!(tools.iter().any(|tool| tool.name == "get_goal"));
+        assert!(!tools.iter().any(|tool| tool.name == "web_search"));
+        assert!(!tools.iter().any(|tool| tool.name == "set_trajectory_label"));
+        let next = session.thread.sent_provider_history.as_ref().unwrap();
+        assert!(next.len > checkpoint.len);
+    }
     assert_eq!(app.gcx.client_state_refresh.legacy_modes_load_count(), foreground_reads);
+    app.gcx.shutdown.cancel();
+    drop(second);
     release.cancel();
     held_refresh.await.unwrap();
     app.gcx.tool_jobs.shutdown().await;
@@ -2188,6 +2197,7 @@ async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
             app.gcx.project_registry_cache.write().unwrap().insert(foreign.path().to_owned(), title_registry("Foreign title instructions"));
         }
         overfill_modes_dir(&root.join(".refact/modes"));
+        let held = crate::yaml_configs::customization_registry::tests::hold_registry_loads(&app.gcx, &root);
         let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
         let release = tokio_util::sync::CancellationToken::new();
         let worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
@@ -2198,7 +2208,6 @@ async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
             })
         }));
         entered_rx.recv().await.unwrap();
-        let reads = app.gcx.client_state_refresh.legacy_modes_load_count();
         let response = crate::http::routers::make_refact_http_server(app.clone()).oneshot(
             axum::http::Request::post(format!("/v1/chats/{id}/commands"))
                 .header("content-type", "application/json")
@@ -2243,10 +2252,10 @@ async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
             );
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         }
-        assert_eq!(app.gcx.client_state_refresh.legacy_modes_load_count(), reads);
         assert!(app.gcx.client_state_refresh.modes_refresh_error(Some(&root)).is_none());
         release.cancel();
         worker.await.unwrap();
+        held.close();
         assert!(app.gcx.client_state_refresh.modes_refresh_error(Some(&root)).unwrap().contains("entry limit"));
         app.gcx.tool_jobs.shutdown().await;
     }
@@ -2394,7 +2403,10 @@ async fn seeded_open(app: &AppState, id: &str, request: &str, seed: Value) -> Va
 
 #[tokio::test]
 async fn fresh_seeded_open_applies_model_mode_and_revision() {
-    let (_workspace, app) = app_with_workspace().await;
+    let (workspace, app) = app_with_workspace().await;
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(
+        &app.gcx, workspace.path(),
+    ).await;
     let model = seed_model(&app).await;
     let id = uuid::Uuid::new_v4().to_string();
     let opened = seeded_open(&app, &id, "first", json!({"model": model, "mode": "ask"})).await;
@@ -2414,7 +2426,10 @@ async fn fresh_seeded_open_applies_model_mode_and_revision() {
 
 #[tokio::test]
 async fn second_seeded_open_cannot_change_live_settings() {
-    let (_workspace, app) = app_with_workspace().await;
+    let (workspace, app) = app_with_workspace().await;
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(
+        &app.gcx, workspace.path(),
+    ).await;
     let model = seed_model(&app).await;
     let id = uuid::Uuid::new_v4().to_string();
     let first = seeded_open(&app, &id, "first", json!({"model": model, "mode": "ask"})).await;

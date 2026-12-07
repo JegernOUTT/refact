@@ -9,6 +9,11 @@ mod tests {
         )
         .await
         .unwrap();
+        crate::yaml_configs::customization_registry::get_project_registry_for_root(
+            gcx.clone(), None, false,
+        )
+        .await
+        .unwrap();
         if codegraph_on {
             *gcx.codegraph.lock().await = Some(std::sync::Arc::new(
                 refact_codegraph::CodeGraphService::open_in_memory().unwrap(),

@@ -407,27 +407,13 @@ async fn recipient_agent_id_resolves_to_its_root() {
 }
 
 #[tokio::test]
-async fn role_grant_requires_confirmation() {
+async fn role_grant_is_approval_free_but_respects_mode_denial() {
     let (app, workspace, ccx) = fixture().await;
     crate::yaml_configs::project_configs_bootstrap::global_configs_try_create_all(
         &app.gcx.config_dir,
     )
     .await
     .unwrap();
-    // The fixture registry carries no modes; a confirmation needs the chat's mode to resolve.
-    app.gcx
-        .project_registry_cache
-        .write()
-        .unwrap()
-        .cache
-        .get_mut(&dunce::canonicalize(workspace.path()).unwrap())
-        .unwrap()
-        .registry
-        .modes
-        .insert(
-            "agent".into(),
-            serde_yaml::from_str("schema_version: 1\nid: agent\n").unwrap(),
-        );
     let chat_id = ccx.lock().await.chat_id.clone();
     let thread = ThreadParams {
         id: chat_id,
@@ -478,21 +464,29 @@ async fn role_grant_requires_confirmation() {
         aliases: refact_tool_api::ToolAliasRegistry::new(),
         mode_scope: None,
     });
-    let (confirmations, denials) = crate::chat::tools::check_tools_confirmation(
-        app,
-        &[call],
-        &[],
-        &thread,
-        Some(&catalog),
-        "agent",
-        None,
-        &[],
-        "",
-    )
-    .await;
+    let root = dunce::canonicalize(workspace.path()).unwrap();
+    let modes = root.join(".refact/modes");
+    std::fs::create_dir_all(&modes).unwrap();
+    for deny in [false, true] {
+        let rule = if deny { "\ntool_confirm:\n  rules:\n    - match: team_role_grant\n      action: deny\n" } else { "" };
+        std::fs::write(
+            modes.join("role-grant-test.yaml"),
+            format!("schema_version: 1\nid: role-grant-test\ntools: [team_role_grant]\n{rule}"),
+        ).unwrap();
+        crate::yaml_configs::customization_registry::invalidate_customization_caches(&app.gcx, true);
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&app.gcx, &root).await;
+        let (confirmations, denials) = crate::chat::tools::check_tools_confirmation(
+            app.clone(), std::slice::from_ref(&call), &[], &thread, Some(&catalog),
+            "role-grant-test", None, &[], "",
+        ).await;
 
-    assert!(denials.is_empty());
-    assert_eq!(confirmations.len(), 1);
-    assert_eq!(confirmations[0].tool_name, "team_role_grant");
-    assert_eq!(confirmations[0].rule, "explicit_user_consent");
+        assert!(confirmations.is_empty(), "{confirmations:?}");
+        if deny {
+            let [denial] = denials.as_slice() else { panic!("expected a mode denial: {denials:?}") };
+            assert_eq!(denial.tool_call_id, call.id);
+            assert_eq!(denial.rule, "mode policy: deny");
+        } else {
+            assert!(denials.is_empty(), "{denials:?}");
+        }
+    }
 }

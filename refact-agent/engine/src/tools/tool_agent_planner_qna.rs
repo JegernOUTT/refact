@@ -2486,7 +2486,6 @@ mod tests {
                         storage::update_board_atomic(gcx.clone(), "task-1", |board| {
                             let card = board.get_card_mut("T-1").unwrap();
                             assert_eq!(card.agent_chat_id.as_deref(), Some(chat_id));
-                            card.assignee = Some("replacement-agent".into());
                             card.started_at = Some("2026-10-29T00:00:00Z".into());
                             Ok(())
                         })
@@ -2517,8 +2516,7 @@ mod tests {
                 }
                 let mut changed = original.clone();
                 let card = changed.get_card_mut("T-1").unwrap();
-                card.assignee = Some("replacement-agent".into());
-                card.started_at = Some("2026-10-29T00:00:00Z".into());
+                card.started_at = Some("2026-10-30T00:00:00Z".into());
                 storage::save_board(gcx.clone(), "task-1", &changed)
                     .await
                     .unwrap();

@@ -187,17 +187,27 @@ mod tests {
         let (gcx, _dir) = context(true).await;
         let router = crate::http::routers::make_refact_http_server(AppState::from_gcx(gcx).await);
 
-        for path in [
-            "/v1/at-command-execute",
-            "/v1/tools-execute",
-            "/v1/prepend-system-prompt-and-maybe-more-initial-messages",
+        let prompt = crate::http::routers::v1::system_prompt::PrependSystemPromptPost {
+            messages: vec![],
+            chat_meta: crate::call_validation::ChatMeta {
+                chat_mode: "agent".into(),
+                ..Default::default()
+            },
+        };
+        for (path, body) in [
+            ("/v1/at-command-execute", Body::empty()),
+            ("/v1/tools-execute", Body::empty()),
+            (
+                "/v1/prepend-system-prompt-and-maybe-more-initial-messages",
+                Body::from(serde_json::to_vec(&prompt).unwrap()),
+            ),
         ] {
-            let request = Request::post(path).body(Body::empty()).unwrap();
+            let request = Request::post(path).body(body).unwrap();
             let response = tokio::time::timeout(TEST_TIMEOUT, router.clone().oneshot(request))
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
             let body = response.into_body().data().await.unwrap().unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["detail"], "CodeGraph is not running");

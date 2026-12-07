@@ -2144,13 +2144,14 @@ pub(crate) mod tests {
         let loser = variant_info(&prepared.b);
         let loser_root = prepared.b.prepared.worktree_path();
         let session_arc = Arc::new(AMutex::new(ChatSession::new(loser.chat_id.clone())));
-        {
+        let stopped_origin = {
             let mut session = session_arc.lock().await;
-            session.runtime.state = SessionState::Generating;
+            assert!(session.start_stream().is_some());
             session
                 .queue_processor_running
                 .store(true, Ordering::SeqCst);
-        }
+            session.execution_abort.clone()
+        };
         gcx.chat_sessions
             .write()
             .await
@@ -2168,7 +2169,7 @@ pub(crate) mod tests {
         assert!(loser_root.exists());
         {
             let session = session_arc.lock().await;
-            assert!(session.abort_flag.load(Ordering::SeqCst));
+            assert!(stopped_origin.load(Ordering::SeqCst));
             assert_eq!(session.runtime.state, SessionState::Idle);
             session
                 .queue_processor_running

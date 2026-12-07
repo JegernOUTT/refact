@@ -8,11 +8,7 @@ import { topicKeyId } from "../../services/refact/eventBus/protocol";
 import { useAppSelector } from "../../hooks";
 
 const topic = { topic: "catalog.customization" as const };
-const configKinds = [
-  "subagents",
-  "toolbox_commands",
-  "code_lens",
-] as const;
+const configKinds = ["subagents", "toolbox_commands", "code_lens"] as const;
 
 const object = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);

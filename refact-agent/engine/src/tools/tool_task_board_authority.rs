@@ -716,6 +716,7 @@ mod tests {
         )
         .await
         .unwrap();
+        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
         let app = crate::app_state::AppState::from_gcx(gcx).await;
         let thread = ThreadParams {
             id: "review-policy-test".into(),

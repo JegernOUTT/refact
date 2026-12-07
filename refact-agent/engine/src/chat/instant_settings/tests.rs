@@ -55,6 +55,8 @@ async fn app() -> (tempfile::TempDir, AppState) {
         .workspace_folders
         .lock()
         .unwrap() = vec![workspace.path().to_path_buf()];
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx)
+        .await;
     (workspace, app)
 }
 
@@ -563,7 +565,7 @@ async fn invalid_claude_transport_fails_the_reply_after_appending_the_send() {
         initial.thread.mode = "ask".into();
         initial.thread.model = model_id.into();
         initial.thread.include_project_info = false;
-        initial.add_message(ChatMessage::new("system".into(), "Local fixture".into()));
+        initial.add_message(crate::chat::prompts::base_system_message());
         let session = insert(&app, initial).await;
         let mut rx = session.lock().await.subscribe();
 
@@ -680,7 +682,7 @@ async fn plain_send_reaches_provider_and_keeps_follow_up_queued_until_reply_fini
     initial.thread.mode = "ask".into();
     initial.thread.include_project_info = false;
     initial.thread.auto_compression_cap_pending = true;
-    initial.add_message(ChatMessage::new("system".into(), "Local fixture".into()));
+    initial.add_message(crate::chat::prompts::base_system_message());
     let session = insert(&app, initial).await;
     let (blocked, path) = crate::chat::trajectories::hold_live_writer_for_test(&app, chat_id).await;
     let mut rx = session.lock().await.subscribe();
@@ -785,7 +787,7 @@ async fn queued_send_uses_current_settings_when_preparation_starts() {
     initial.thread.mode = "ask".into();
     initial.thread.include_project_info = false;
     initial.thread.temperature = Some(0.25);
-    initial.add_message(ChatMessage::new("system".into(), "Local fixture".into()));
+    initial.add_message(crate::chat::prompts::base_system_message());
     let session = insert(&app, initial).await;
     let processor_running = {
         let session = session.lock().await;
@@ -1234,7 +1236,7 @@ async fn next_normal_send_uses_applied_temperature_before_write_can_commit() {
     session.thread.model = model_id.into();
     session.thread.mode = "ask".into();
     session.thread.include_project_info = false;
-    session.add_message(ChatMessage::new("system".into(), "Local fixture".into()));
+    session.add_message(crate::chat::prompts::base_system_message());
     let session = insert(&app, session).await;
     let (writer_block, path) = crate::chat::trajectories::hold_live_writer_for_test(&app, chat_id).await;
     let mut rx = session.lock().await.event_tx.subscribe();
@@ -1291,6 +1293,8 @@ async fn crash_test_app(root: &std::path::Path, provider: String) -> AppState {
     ).await).await;
     *app.workspace.documents_state.workspace_folders.lock().unwrap() = vec![root.to_path_buf()];
     *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx)
+        .await;
     install_fixture_caps(&app, provider).await;
     app
 }
@@ -1301,8 +1305,13 @@ async fn chat_persistence_crash_child() {
     let Some(root) = std::env::var_os(CRASH_ROOT) else { return };
     let root = std::path::PathBuf::from(root);
     let app = crash_test_app(&root, std::env::var(CRASH_PROVIDER).unwrap()).await;
+    let session = crate::chat::session_runtime::get_or_create_session_with_trajectory(
+        app.clone(), &app.chat.sessions, CRASH_CHAT,
+    ).await.unwrap();
+    let (_storage_lock, _) = crate::chat::trajectories::hold_live_writer_for_test(&app, CRASH_CHAT).await;
     let response = send(&app, CRASH_CHAT, "before-crash", json!("first provider effect")).await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(!session.lock().await.closed);
     std::future::pending::<()>().await;
 }
 
@@ -1316,10 +1325,15 @@ async fn chat_persistence_crash_does_not_replay_and_explicit_resend_dispatches_o
     seed.thread.mode = "ask".into();
     seed.thread.model = "test/instant-settings".into();
     seed.thread.include_project_info = false;
-    seed.add_message(ChatMessage::new("system".into(), "Local crash fixture".into()));
+    seed.thread.frozen_request_prefix = Some(crate::chat::trajectories::new_frozen_request_prefix(
+        Some(crate::chat::prompts::BASE_SYSTEM_PROMPT.to_owned()),
+        json!([]),
+    ));
+    seed.add_message(crate::chat::prompts::base_system_message());
     crate::chat::trajectories::save_trajectory_snapshot(app.gcx.clone(), crate::chat::trajectories::trajectory_snapshot_from_session(&seed)).await.unwrap();
     let (storage_lock, path) = crate::chat::trajectories::hold_live_writer_for_test(&app, CRASH_CHAT).await;
     let before = tokio::fs::read(&path).await.unwrap();
+    drop(storage_lock);
     drop(app);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -1336,9 +1350,8 @@ async fn chat_persistence_crash_does_not_replay_and_explicit_resend_dispatches_o
         body = timeout(DEADLINE, seen.recv()) => body.unwrap().unwrap(),
     };
     assert!(body["messages"].to_string().contains("first provider effect"));
-    assert_eq!(tokio::fs::read(&path).await.unwrap(), before, "a different process holds the backing lock");
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), before, "the child holds the backing lock after Open");
     child.kill().await.unwrap();
-    drop(storage_lock);
 
     let app = crash_test_app(root.path(), endpoint).await;
     let owner = crate::chat::session_runtime::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, CRASH_CHAT).await.unwrap();

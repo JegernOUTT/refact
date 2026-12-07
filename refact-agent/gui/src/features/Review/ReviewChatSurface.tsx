@@ -183,9 +183,9 @@ export function ReviewChatSurface({
         >
           {!hasWorkspace && mode === "review" && (
             <p className={styles.orientation}>
-              Describe what to review (a branch, commit range or
-              your current changes) and the review canvas opens here once a
-              candidate is captured.
+              Describe what to review (a branch, commit range or your current
+              changes) and the review canvas opens here once a candidate is
+              captured.
             </p>
           )}
           {children}

@@ -255,7 +255,7 @@ mod tests {
         };
         assert_eq!(
             result_json(result),
-            json!({"title":"title","url":"https://example.org","snippet":"ü字","source":"exa","sources":["exa","parallel"],"published_date":"2026-01-01","citation_span":2})
+            json!({"title":"title","url":"https://example.org","snippet":"ü字","source":"exa","sources":["exa","parallel"],"published_date":"2026-01-01","citation_span":2,"verification":"unverified"})
         );
         assert!(result_json(SearchResult::default())
             .get("published_date")

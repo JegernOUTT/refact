@@ -510,10 +510,11 @@ assert a['data'] == {{'label':'owned-echo-value'}}, a
         reply_tx.send(tool_response(call, name, args)).unwrap();
         let request = take(&mut provider_rx, "native denial did not return").await;
         let denial = tool_result(&request, call)["content"].as_str().unwrap();
-        assert!(
-            denial.contains("not found") && !denial.contains("must-not-run-natively"),
-            "{denial}"
-        );
+        let notice: Value = serde_json::from_str(denial.lines().last().unwrap()).unwrap();
+        assert_eq!(notice["code"], "tool_does_not_exist");
+        assert_eq!(notice["affected_action"]["tool"], name);
+        assert_eq!(notice["affected_action"]["tool_call_id"], call);
+        assert!(!denial.contains("must-not-run-natively"), "{denial}");
     }
     reply_tx.send(json!({"choices":[{"index":0,"delta":{"content":"Fixture tool checks finished."},"finish_reason":"stop"}]})).unwrap();
 

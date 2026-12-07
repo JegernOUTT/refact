@@ -134,11 +134,11 @@ class InventoryTests(unittest.TestCase):
         self.assertFalse(ci.test_output_valid('skipped: set REFACT_BROWSER_E2E=1\ntest result: ok. 12 passed'))
         self.assertFalse(ci.test_output_valid('compilation finished'))
 
-    def test_daemon_e2e_requires_exact_five_named_passes(self):
+    def test_daemon_e2e_requires_exact_named_passes(self):
         lines = ['test daemon_e2e::' + name + ' ... ok' for name in ci.DAEMON_E2E_TESTS]
-        summary = 'test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 321 filtered out; finished in 123.45s'
-        complete = '\n'.join(['running 5 tests', *lines, '', summary, ''])
-        self.assertEqual(len(set(ci.DAEMON_E2E_TESTS)), 5)
+        summary = 'test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 321 filtered out; finished in 123.45s'
+        complete = '\n'.join(['running 11 tests', *lines, '', summary, ''])
+        self.assertEqual(len(set(ci.DAEMON_E2E_TESTS)), 11)
         self.assertTrue(ci.daemon_e2e_output_valid(complete))
         for line in lines:
             for output in [complete.replace(line, ''), complete + line + '\n',
@@ -148,29 +148,34 @@ class InventoryTests(unittest.TestCase):
                     self.assertFalse(ci.daemon_e2e_output_valid(output))
         for output in ['', 'compilation finished', complete + summary + '\n',
                        complete + 'skipped: set REFACT_DAEMON_E2E=1\n',
-                       complete + 'test daemon_e2e::unexpected ... ok\n']:
+                       complete + 'test daemon_e2e::unexpected::extra ... ok\n',
+                       complete + 'test daemon_e2e::unexpected::extra ... ignored\n']:
             with self.subTest(output=output):
                 self.assertFalse(ci.daemon_e2e_output_valid(output))
-        for before, after in [('5 passed', '0 passed'), ('5 passed', '4 passed'),
-                              ('5 passed', '6 passed'), ('0 failed', '1 failed'),
+        for before, after in [('11 passed', '0 passed'), ('11 passed', '10 passed'),
+                              ('11 passed', '12 passed'), ('0 failed', '1 failed'),
                               ('0 ignored', '1 ignored')]:
             with self.subTest(after=after):
                 self.assertFalse(ci.daemon_e2e_output_valid(complete.replace(before, after)))
 
     def test_daemon_e2e_registration_requires_owned_runner(self):
         import re
-        source = (ci.ROOT / 'refact-agent/engine/tests/it/daemon_e2e.rs').read_text()
-        registered = re.findall(r'#\[tokio::test\([^\n]+\)\]\n'
-                                r'#\[ignore = "requires owned daemon E2E runner"\]\n'
-                                r'async fn (\w+)\(\) \{\n'
-                                r'    assert!\(\n        e2e_enabled\(\),\n'
-                                r'        "set REFACT_DAEMON_E2E=1[^"\n]+"\n    \);', source)
-        self.assertEqual(sorted(registered), sorted(ci.DAEMON_E2E_TESTS))
-        self.assertEqual(source.count('#[tokio::test('), 5)
-        self.assertEqual(source.count('#[ignore = "requires owned daemon E2E runner"]'), 5)
-        self.assertNotIn('print_skip', source)
-        self.assertNotIn('if !e2e_enabled()', source)
-        self.assertNotIn('#[cfg(unix)]', source)
+        directory = ci.ROOT / 'refact-agent/engine/tests/it'
+        source = (directory / 'daemon_e2e.rs').read_text()
+        modules = re.findall(r'^#\[path = "([^"\n]+)"\]\nmod (\w+);', source, re.MULTILINE)
+        sources = [('', source)] + [(name + '::', (directory / path).read_text()) for path, name in modules]
+        registered = []
+        for prefix, text in sources:
+            for case in re.split(r'^#\[tokio::test\([^\n]+\)\]\n', text, flags=re.MULTILINE)[1:]:
+                match = re.match(r'#\[ignore = "requires owned [^"\n]+"\]\n'
+                                 r'async fn (\w+)\(\) \{\n', case)
+                self.assertIsNotNone(match, prefix + case.splitlines()[0])
+                self.assertRegex(case.split('\n}', 1)[0], r'assert!\(\s*e2e_enabled\(\)\s*[,)]')
+                registered.append(prefix + match.group(1))
+            self.assertNotIn('print_skip', text)
+            self.assertNotIn('if !e2e_enabled()', text)
+            self.assertNotIn('#[cfg(unix)]', text)
+        self.assertCountEqual(registered, ci.DAEMON_E2E_TESTS)
         self.assertIn('daemon_e2e:: --ignored --nocapture --test-threads=1', source)
         self.assertRegex(source, r'fake_worker_cmd\(\)\s*\.expect\(\s*"install Python 3 and set PYTHON3')
 
@@ -415,13 +420,52 @@ class InventoryTests(unittest.TestCase):
         workflow = (ci.ROOT / '.github/workflows/agent_engine_build.yml').read_text()
         self.assertIn('RUSTUP_TOOLCHAIN: ${{ inputs.rust_toolchain }}', workflow)
         self.assertIn('ref: ${{ inputs.source_sha }}', workflow)
-        host = workflow.split('- name: Disable local development defaults and install stable CI toolchain', 1)[1].split('\n      - name:', 1)[0]
+        host = workflow.split('- name: Disable local development defaults and install the exact CI toolchain', 1)[1].split('\n      - name:', 1)[0]
         arm = workflow.split('- name: Build native linux ARM artifact', 1)[1].split('\n      - name:', 1)[0]
         self.assertIn('rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src,rustfmt --target ${{ matrix.target }} --no-self-update', host)
         self.assertIn('-e RUSTUP_TOOLCHAIN', arm)
         self.assertIn('rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src,rustfmt --target aarch64-unknown-linux-gnu --no-self-update', arm)
         self.assertIn('cross +${RUSTUP_TOOLCHAIN} build', workflow)
         self.assertIn("if: matrix.target == 'aarch64-unknown-linux-gnu'", arm)
+
+    def test_manual_distribution_verification_uses_the_dispatched_revision_without_publish(self):
+        import yaml
+        workflow = yaml.safe_load((ci.ROOT / '.github/workflows/tests.yml').read_text())
+        inputs = workflow[True]['workflow_dispatch']['inputs']
+        self.assertIs(inputs['verify_distribution']['default'], False)
+        self.assertEqual(inputs['rust_toolchain']['default'], 'stable')
+        self.assertEqual(workflow['permissions'], {'contents': 'read'})
+        job = workflow['jobs']['distribution']
+        self.assertEqual(job, {
+            'if': "github.event_name == 'workflow_dispatch' && inputs.verify_distribution",
+            'needs': 'resolve',
+            'uses': './.github/workflows/agent_engine_build.yml',
+            'with': {
+                'source_sha': '${{ needs.resolve.outputs.source_sha }}',
+                'rust_toolchain': '${{ needs.resolve.outputs.rust_toolchain }}',
+                'node_version': '${{ needs.resolve.outputs.node_version }}',
+                'build_version': '${{ needs.resolve.outputs.distribution_version }}',
+            },
+        })
+        identity = next(step for step in workflow['jobs']['resolve']['steps'] if step.get('id') == 'identity')
+        self.assertIn('test "$SOURCE_SHA" = "$GITHUB_SHA"', identity['run'])
+        self.assertIn('"$resolved" == "$pinned"', identity['run'])
+
+    def test_distribution_solver_is_scoped_to_all_release_builds(self):
+        import yaml
+        workflow = yaml.safe_load((ci.ROOT / '.github/workflows/agent_engine_build.yml').read_text())
+        steps = workflow['jobs']['dist']['steps']
+        self.assertEqual(workflow['env']['REFACT_RELEASE_RUSTFLAGS'],
+                         'profile.ci-release.package.refact-lsp.rustflags=["-Znext-solver=globally"]')
+        commands = [line for step in steps for line in step.get('run', '').splitlines()
+                    if '--profile ci-release' in line]
+        self.assertEqual(len(commands), 4)
+        for command in commands:
+            self.assertIn('-Zprofile-rustflags --config "$REFACT_RELEASE_RUSTFLAGS"', command)
+        arm = next(step for step in steps if step.get('name') == 'Build native linux ARM artifact')
+        self.assertIn('-e REFACT_RELEASE_RUSTFLAGS', arm['run'])
+        config = (ci.ROOT / 'refact-agent/engine/.cargo/config.toml').read_text()
+        self.assertNotIn('profile-rustflags', config)
 
     def test_cross_build_mounts_checked_out_compile_time_inputs_read_only(self):
         import re
@@ -477,7 +521,10 @@ class InventoryTests(unittest.TestCase):
         for lane in ci.load_inventory()['required_jobs']:
             self.assertIn(f'  {lane}:', workflow)
         self.assertIn('needs: [resolve, engine, browser, windows-browser, performance, gui, vscode, jetbrains, tooling, build-freshness]', workflow)
-        self.assertEqual(workflow.count('source_sha: ${{ needs.resolve.outputs.source_sha }}'), 4)
+        import yaml
+        jobs = yaml.safe_load(workflow)['jobs']
+        for lane in ['engine', 'browser', 'windows-browser', 'performance', 'distribution']:
+            self.assertEqual(jobs[lane]['with']['source_sha'], '${{ needs.resolve.outputs.source_sha }}')
         self.assertIn('if: always()', workflow)
         self.assertIn('run: cargo fetch --locked', workflow)
         self.assertIn('  pull_request:', workflow)

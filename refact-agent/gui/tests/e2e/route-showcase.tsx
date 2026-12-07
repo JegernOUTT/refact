@@ -49,7 +49,6 @@ import {
   setGitDiffViewerPrefs,
 } from "../../src/features/Workspace/GitPanel/gitPanelSlice";
 import { TrajectoryButton } from "../../src/components/Trajectory";
-import { ModeSelect } from "../../src/components/ChatForm/ModeSelect";
 import {
   ModelSelector,
   type ModelOption,
@@ -4018,7 +4017,6 @@ if (!root) {
 
 const OverlayRegressionSurface = () => {
   const [model, setModel] = React.useState("openai_codex_personal/gpt-5.5");
-  const [mode, setMode] = React.useState("agent");
 
   return (
     <div
@@ -4037,7 +4035,6 @@ const OverlayRegressionSurface = () => {
         value={model}
         onSelect={setModel}
       />
-      <ModeSelect selectedMode={mode} onModeChange={setMode} />
     </div>
   );
 };

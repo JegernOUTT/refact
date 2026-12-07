@@ -11,7 +11,7 @@ import yaml
 
 from owned_chat_sessions import Chat
 from owned_engine import MODEL, until, verified_copy, write_fixture
-from test_planner_board_ownership import PlannerProvider, open_bound_chat, running_engine
+from test_planner_board_ownership import PlannerProvider, open_bound_chat, planner_call, running_engine
 
 
 class LifecycleProvider(PlannerProvider):
@@ -32,23 +32,7 @@ class LifecycleProvider(PlannerProvider):
 
 
 async def call(chat, provider, label, tool, *, accept=None, terminal="idle", **args):
-    tool_id = f"call-{label}"
-    prompt = f"Planner lifecycle fixture: {label}"
-    provider.turn = (tool_id, prompt, tool, args)
-    async with chat.subscribe():
-        await chat.next("snapshot")
-        await chat.command("user_message", content=prompt)
-        if accept is not None:
-            await chat.next("pause_required", lambda e: any(
-                r["tool_call_id"] == tool_id for r in e["reasons"]
-            ))
-            await chat.command("tool_decision", tool_call_id=tool_id, accepted=accept)
-        event = await chat.next("message_added", lambda e: (
-            e["message"]["role"] in {"tool", "diff"} and e["message"].get("tool_call_id") == tool_id
-        ))
-        await chat.next("runtime_updated", lambda e: e["state"] == terminal)
-    assert provider.calls[-1:] == [tool_id]
-    return event["message"]
+    return await planner_call(chat, provider, label, tool, accept=accept, args=args, terminal=terminal)
 
 
 @pytest.mark.asyncio
@@ -230,7 +214,6 @@ async def test_owned_planner_lifecycle(tmp_path):
                 assert checkout.is_relative_to(tmp_path) and checkout != ws
                 if card_id == "T-2":
                     assert (checkout / "alpha.txt").read_text() == "fixture alpha\n"
-                await agent.command("set_params_versioned", expected=200, patch={"code_mode_enabled": False})
                 await ok(f"write-{name}", "create_textdoc", chat=agent,
                          path=str(checkout / f"{name}.txt"), content=f"fixture {name}\n")
                 assert (checkout / f"{name}.txt").read_text() == f"fixture {name}\n"

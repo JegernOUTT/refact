@@ -1217,6 +1217,15 @@ pub(super) mod tests {
         }
     }
 
+    pub(crate) async fn warm_global_tool_policy() -> AppState {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        crate::yaml_configs::customization_registry::get_project_registry(gcx.clone())
+            .await
+            .expect("load fixture global tool policy");
+        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
+        AppState::from_gcx(gcx).await
+    }
+
     async fn serial_pause_execute_fixture() -> (
         AppState,
         ThreadParams,
@@ -1224,8 +1233,7 @@ pub(super) mod tests {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let base_app = AppState::from_gcx(gcx).await;
+        let base_app = warm_global_tool_policy().await;
         let (first_started, first_started_rx) = tokio::sync::oneshot::channel();
         let (release_first, release_first_rx) = tokio::sync::oneshot::channel();
         let control = Arc::new(SerialPauseToolControl {
@@ -1296,6 +1304,7 @@ pub(super) mod tests {
         tokio::time::timeout(timeout, first_started).await.unwrap().unwrap();
 
         let mut live = ChatSession::new(thread.id.clone());
+        live.admission_scope = Some(ModeScope::Global);
         live.thread.model = thread.model.clone();
         live.add_message(ChatMessage::new("user".into(), "Run the tool".into()));
         if followup {
@@ -1411,6 +1420,7 @@ pub(super) mod tests {
             intent.acknowledged(now_ms()).await.unwrap();
 
             let mut live = ChatSession::new(chat_id.clone());
+            live.admission_scope = Some(ModeScope::Global);
             live.thread.model = thread.model;
             let mut call = ChatMessage::new("assistant".into(), String::new());
             call.tool_calls = Some(vec![deterministic_tool_call("probe", "activate_skill")]);
@@ -1516,8 +1526,20 @@ pub(super) mod tests {
                 Some(ControlVerdict::Deny("fixture hook denial".into()))),
             (DurableToolBoundary::PostHook, MatchConfirmDenyResult::PASS, None),
         ] {
-            let gcx = crate::global_context::tests::make_test_gcx().await;
-            let base_app = AppState::from_gcx(gcx).await;
+            let base_app = warm_global_tool_policy().await;
+            let mode = if confirmation == MatchConfirmDenyResult::CONFIRMATION {
+                let modes = base_app.gcx.config_dir.join("modes");
+                std::fs::create_dir_all(&modes).unwrap();
+                std::fs::write(
+                    modes.join("durable-test.yaml"),
+                    "schema_version: 1\nid: durable-test\ntools: [get_goal]\n",
+                ).unwrap();
+                base_app.gcx.client_state_refresh.modes_changed();
+                crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&base_app.gcx).await;
+                "durable-test"
+            } else {
+                "agent"
+            };
             let registry = DeterministicToolRegistry {
                 confirmation_result: confirmation,
                 runtime_failure: false,
@@ -1532,6 +1554,8 @@ pub(super) mod tests {
             };
             let chat_id = format!("native-boundary-{boundary:?}");
             let mut live = ChatSession::new(chat_id.clone());
+            live.admission_scope = Some(ModeScope::Global);
+            live.thread.mode = mode.into();
             live.thread.model = "model".into();
             live.set_runtime_state(SessionState::Generating, None);
             let mut call = ChatMessage::new("assistant".into(), String::new());
@@ -1576,7 +1600,7 @@ pub(super) mod tests {
                     TEST_POST_TOOL_HOOK_RUNS.scope(
                         post_hook_runs.clone(),
                         process_tool_calls_once_with_goal_execution(
-                            app.clone(), session.clone(), "agent", None, Some(pin),
+                            app.clone(), session.clone(), mode, None, Some(pin),
                         ),
                     ),
                 ),
@@ -1837,8 +1861,7 @@ pub(super) mod tests {
     ) {
         let _lock = perf_diagnostics::PERF_RECORDER_TEST_LOCK.lock().unwrap();
         let (_guard, sink) = install_perf_recorder();
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let base_app = AppState::from_gcx(gcx).await;
+        let base_app = warm_global_tool_policy().await;
         let test_tools = registry.clone();
         let app = AppState {
             tool_registry: Arc::new(
@@ -2694,8 +2717,7 @@ pub(super) mod tests {
             started: started.clone(),
             barrier: barrier.clone(),
         };
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let base_app = AppState::from_gcx(gcx).await;
+        let base_app = warm_global_tool_policy().await;
         let fixture = registry.clone();
         let app = AppState {
             tool_registry: Arc::new(
@@ -2711,6 +2733,7 @@ pub(super) mod tests {
         )));
         {
             let mut locked = session.lock().await;
+            locked.admission_scope = Some(ModeScope::Global);
             locked.thread.model = "model".to_string();
             let mut assistant = ChatMessage::new("assistant".to_string(), String::new());
             assistant.tool_calls = Some(
@@ -3494,6 +3517,7 @@ pub(super) mod tests {
         let (_guard, sink) = install_perf_recorder();
 
         let gcx = crate::global_context::tests::make_test_gcx().await;
+        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
         let app = AppState::from_gcx(gcx).await;
         let calls = vec![
             ChatToolCall {
@@ -3678,8 +3702,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn confirmation_protected_config_overrides_agent_auto_policy() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = AppState::from_gcx(gcx).await;
+        let app = warm_global_tool_policy().await;
         let thread = ThreadParams {
             id: "protected-edit".into(),
             auto_approve_editing_tools: true,
@@ -3731,6 +3754,9 @@ pub(super) mod tests {
             dir.path().join("cache"), dir.path().join("config"),
         ).await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.clone()];
+        let root = dunce::canonicalize(&project).unwrap();
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root)
+            .await;
         let app = AppState::from_gcx(gcx).await;
         let thread = ThreadParams { id: "git-edit".into(), mode: "agent".into(), ..Default::default() };
         let calls = [
@@ -3795,6 +3821,9 @@ pub(super) mod tests {
         std::fs::create_dir_all(root.join(".refact")).unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+        let scope_root = dunce::canonicalize(&root).unwrap();
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &scope_root)
+            .await;
         let config_parent = gcx
             .config_dir
             .parent()

@@ -2464,6 +2464,11 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
+        crate::yaml_configs::customization_registry::get_project_registry_for_root(
+            gcx.clone(), None, false,
+        )
+        .await
+        .unwrap();
         *gcx.codegraph.lock().await = Some(Arc::new(
             refact_codegraph::CodeGraphService::open_in_memory().unwrap(),
         ));
@@ -3265,6 +3270,11 @@ mod code_mode_tests {
     #[tokio::test]
     async fn code_mode_python_probe_matches_catalog_with_ignored_builtin_entry() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
+        crate::yaml_configs::customization_registry::get_project_registry_for_root(
+            gcx.clone(), None, false,
+        )
+        .await
+        .unwrap();
         let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
         let path = gcx.config_dir.join("builtin_tools.yaml");
         for enabled in [true, false] {
@@ -3368,13 +3378,16 @@ mod code_mode_tests {
         use crate::python_tool::catalog_binding::{catalog_with_options, BindOptions};
 
         let root = tempfile::tempdir().unwrap();
+        let project = dunce::canonicalize(root.path()).unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
         *app.workspace
             .documents_state
             .workspace_folders
             .lock()
-            .unwrap() = vec![root.path().to_path_buf()];
+            .unwrap() = vec![project.clone()];
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &project)
+            .await;
         for (mode, native_tools) in [
             ("task_planner", &["wait"][..]),
             ("agent", &["worktree_create", "worktree_merge"][..]),
@@ -3383,6 +3396,9 @@ mod code_mode_tests {
             let thread = refact_chat_api::ThreadParams {
                 mode: mode.into(),
                 code_mode_enabled: Some(true),
+                admission_scope: Some(refact_chat_api::AdmissionScope::Project {
+                    root: project.clone(),
+                }),
                 ..Default::default()
             };
             let catalog = app
@@ -3683,12 +3699,14 @@ pub(crate) async fn get_tools_for_mode_in_scope(
         described_tools.retain(|(_, desc, _)| !is_builtin_app_tool(desc));
     }
 
+    // Mandatory Python does not grant optional tool groups to an empty Policy mode.
+    let allow_optional_groups = intent != ToolCatalogIntent::Policy || !mode_config.tools.is_empty();
     select_and_order_mode_tools(
         described_tools,
         &effective_tools,
-        mode_config.allow_integrations,
-        mode_config.allow_mcp,
-        mode_config.allow_subagents,
+        allow_optional_groups && mode_config.allow_integrations,
+        allow_optional_groups && mode_config.allow_mcp,
+        allow_optional_groups && mode_config.allow_subagents,
         false,
         mcp_access
             .as_ref()

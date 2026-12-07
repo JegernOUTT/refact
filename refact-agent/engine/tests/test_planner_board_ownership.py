@@ -17,13 +17,30 @@ import aiohttp
 from aiohttp import web
 import pytest
 
-from event_bus_test_client import worker_bus
+from event_bus_test_client import post_chat_command, worker_bus
 from owned_chat_sessions import Chat
 from owned_engine import Engine, HTTP, MODEL, StubProvider, verified_copy, write_fixture
 
 
 class PlannerProvider(StubProvider):
-    """Emit one requested native tool call; the worker decides whether it succeeds."""
+    """Emit one requested call through the provider's native or Python surface."""
+
+    native_tools = {"set_goal", "get_goal", "update_goal", "validate_goal", "agent_finish"}
+
+    @classmethod
+    def tool_request(cls, name, args):
+        if name in cls.native_tools:
+            return name, args
+        assert name.isidentifier(), name
+        return "python", {"code": (
+            "import json\n"
+            "try:\n"
+            f"    result = await {name}(**json.loads({json.dumps(args)!r}))\n"
+            "    reply = {'content': result['text'], 'tool_failed': not result['ok']}\n"
+            "except PermissionError as error:\n"
+            "    reply = {'content': str(error), 'tool_failed': True}\n"
+            "reply"
+        )}
 
     def __init__(self, workspace: Path):
         super().__init__(workspace / "release", workspace / "invoked", tool_call=False)
@@ -33,16 +50,18 @@ class PlannerProvider(StubProvider):
         payload = await request.json()
         call_id, prompt, name, args = self.turn or (None, "", None, None)
         requested = prompt and any(
-            prompt in str(message["content"]) for message in payload["messages"]
+            prompt == message["content"] for message in payload["messages"]
             if message["role"] == "user"
         )
         advertised = {tool["function"]["name"] for tool in payload.get("tools", [])}
-        if requested and name in advertised:
+        if requested:
+            wire_name, wire_args = self.tool_request(name, args)
+            assert wire_name in advertised, (name, advertised)
             self.turn = None
             self.calls.append(call_id)
             message = {"role": "assistant", "content": None, "tool_calls": [{
                 "id": call_id, "type": "function",
-                "function": {"name": name, "arguments": json.dumps(args)},
+                "function": {"name": wire_name, "arguments": json.dumps(wire_args)},
             }]}
             finish = "tool_calls"
         else:
@@ -106,32 +125,58 @@ async def open_bound_chat(engine, http, chat_id, task_id, mode, role, *, chat_ty
     assert thread["mode"] == mode, thread
     task_meta = thread["task_meta"]
     assert (task_meta["task_id"], task_meta["role"]) == (task_id, role), task_meta
-    if role == "planner":
-        patch = {"code_mode_enabled": False}
-        if thread["model"] != MODEL:
-            patch["model"] = MODEL
-        await chat.command("set_params_versioned", expected=200, patch=patch)
+    if role == "planner" and thread["model"] != MODEL:
+        await chat.command("set_params_versioned", expected=200, patch={"model": MODEL})
     return chat
 
 
 async def native_call(chat, provider, label, name, *, accept=None, **args):
+    return await planner_call(chat, provider, label, name, accept=accept, args=args)
+
+
+async def planner_call(chat, provider, label, name, *, accept, args, terminal="idle"):
     call_id = f"call-{label}"
     prompt = f"Ownership regression: {label}"
     provider.turn = (call_id, prompt, name, args)
+    wrapped = name not in provider.native_tools
     async with chat.subscribe():
         await chat.next("snapshot")
         await chat.command("user_message", content=prompt)
-        if accept is not None:
+        if accept is not None and wrapped:
+            ask = (await chat.next("python_approval_requested", lambda e: (
+                e["request"]["tool_call_id"] == call_id
+            )))["request"]
+            assert ask["tool_name"] == name and ask["needs_person"], ask
+            status, reply = await post_chat_command(chat.session, chat.engine.base_url, chat.id, {
+                "type": "python_approval_decision", "client_request_id": f"approve-{call_id}",
+                "request_id": ask["request_id"], "decision": "allow_once" if accept else "deny",
+            })
+            assert status == 200 and reply["status"] == "ok", (status, reply)
+        elif accept is not None:
             await chat.next("pause_required", lambda e: any(
                 reason["tool_call_id"] == call_id for reason in e["reasons"]
             ))
             await chat.command("tool_decision", tool_call_id=call_id, accepted=accept)
         event = await chat.next("message_added", lambda e: (
-            e["message"]["role"] == "tool" and e["message"].get("tool_call_id") == call_id
+            e["message"]["role"] in {"tool", "diff"} and e["message"].get("tool_call_id") == call_id
         ))
-        await chat.next("runtime_updated", lambda e: e["state"] == "idle")
+        await chat.next("runtime_updated", lambda e: e["state"] == terminal)
     assert provider.calls[-1:] == [call_id], provider.calls
-    return event["message"]
+    result = event["message"]
+    if not wrapped:
+        return result
+    assert result["role"] == "tool" and result.get("tool_failed") is False, result
+    python = result["python"]
+    assert python["status"] == "completed" and not python.get("result_truncated"), python
+    (call,) = python["calls"]
+    assert call["tool"] == name, call
+    raw_result = python["result_preview"]
+    assert len(raw_result.encode()) == python["result_bytes"], python
+    nested = json.loads(raw_result)
+    assert nested["tool_failed"] == (call["status"] != "ok"), (nested, call)
+    if accept is False:
+        assert call["approval"] == "denied", call
+    return nested
 
 
 def assert_owner(board, chat_id, epoch):

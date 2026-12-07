@@ -154,15 +154,10 @@ class Scenario:
         await until(f"{cid} trajectory persisted", persisted, seconds=24)
         chat = Chat(self.engine, self.http.session, cid)
         snap = await chat.snapshot()
-        if replacement:
-            assert snap["thread"]["code_mode_enabled"] is False
         path = Path(snap["thread"]["worktree"]["root"])
         assert path.is_relative_to(self.tmp)
-        if first_launch:
-            assert snap["thread"]["code_mode_enabled"] is False, snap["thread"]
-        await chat.command(
-            "set_params_versioned", expected=200, patch={"code_mode_enabled": False}
-        )
+        if first_launch or replacement:
+            assert snap["thread"]["code_mode_enabled"] is True, snap["thread"]
         return chat, path
 
     async def write(self, chat, path, file, body):

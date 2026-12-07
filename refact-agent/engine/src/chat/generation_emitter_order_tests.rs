@@ -273,7 +273,18 @@ async fn provider_fixture(
     if let Some(root) = workspace {
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.into()];
     }
-    let app = AppState::from_gcx(gcx.clone()).await;
+    crate::yaml_configs::customization_registry::get_project_registry(gcx.clone())
+        .await
+        .expect("load fixture mode and tool policy");
+    let mut app = AppState::from_gcx(gcx.clone()).await;
+    if workspace.is_some() {
+        app.python_tool = Arc::new(crate::python_tool::PythonToolRuntime {
+            registry: crate::python_tool::registry::KernelRegistry::new(
+                crate::python_tool::registry::WorkerBackend::InThread,
+            ),
+            ..Default::default()
+        });
+    }
     *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
     let base = BaseModelRecord {
         id: "ordered-test/model".into(),
@@ -282,7 +293,7 @@ async fn provider_fixture(
         api_key: "loopback-test-key".into(),
         wire_format: crate::llm::WireFormat::OpenaiChatCompletions,
         tokenizer: "fake".into(),
-        n_ctx: 8192,
+        n_ctx: if workspace.is_some() { 128_000 } else { 8192 },
         ..Default::default()
     };
     let mut caps = crate::caps::CodeAssistantCaps::default();
@@ -321,7 +332,7 @@ async fn provider_fixture(
         delay_ms: Some(0),
         total_timeout_ms: Some(60_000),
     });
-    session.add_message(ChatMessage::new("system".into(), "system".into()));
+    session.add_message(crate::chat::prompts::base_system_message());
     session.add_message(ChatMessage::new("user".into(), "hello".into()));
     (app, base, session)
 }

@@ -385,6 +385,20 @@ pub(crate) mod tests {
         Arc<tokio::sync::Mutex<super::super::types::ChatSession>>,
         JobReceipt,
     ) {
+        policy_fixture_with_binding(chat_id, include_path, scoped, true).await
+    }
+
+    async fn policy_fixture_with_binding(
+        chat_id: &str,
+        include_path: bool,
+        scoped: Option<bool>,
+        pin_authorization: bool,
+    ) -> (
+        tempfile::TempDir,
+        AppState,
+        Arc<tokio::sync::Mutex<super::super::types::ChatSession>>,
+        JobReceipt,
+    ) {
         let temp = tempfile::tempdir().unwrap();
         let app = app_in(&temp).await;
         let root = temp.path().join("workspace");
@@ -422,18 +436,26 @@ pub(crate) mod tests {
             .write()
             .await
             .insert(chat_id.into(), session.clone());
-        let scope = {
-            let live = session.lock().await;
-            crate::yaml_configs::mode_scope::ScopeBinding::of(&live).resolve(&app.gcx)
+        let scoped_authorization = if pin_authorization {
+            let binding = {
+                let live = session.lock().await;
+                crate::yaml_configs::mode_scope::ScopeBinding::of(&live)
+            };
+            let scope = binding.resolve(&app.gcx);
+            let catalog = app
+                .tool_registry
+                .acquire_tool_catalog_for_mode_scope("agent", Some("model"), &scope.to_catalog())
+                .await;
+            Some(capture_scoped_job_authorization(&app, chat_id, "agent", &catalog).await.unwrap())
+        } else {
+            None
         };
-        let catalog = app.tool_registry.acquire_tool_catalog_for_mode_scope("agent", Some("model"), &scope.to_catalog()).await;
-        let scoped_authorization = capture_scoped_job_authorization(&app, chat_id, "agent", &catalog).await.unwrap();
         let receipt = app
             .runtime
             .tool_jobs
             .submit_background(
                 crate::tool_jobs::JobBinding {
-                    scoped_authorization: Some(scoped_authorization),
+                    scoped_authorization,
                     scope_keys,
                     chat_id: chat_id.into(),
                     tool_call_id: "call".into(),
@@ -752,6 +774,7 @@ pub(crate) mod tests {
         let mut live = super::super::types::ChatSession::new(chat.into());
         live.thread.mode = "agent".into();
         live.thread.model = "explicit/model".into();
+        live.work_project_root = Some(temp.path().join("workspace"));
         let session = Arc::new(tokio::sync::Mutex::new(live));
         app.chat.sessions.write().await.insert(chat.into(), session.clone());
         let receipt = app.runtime.tool_jobs.submit_background(
@@ -793,7 +816,7 @@ pub(crate) mod tests {
         let gcx = app.gcx.clone();
         let _reset = HookReset;
         BEFORE_INSPECTION_COMMIT.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || publish_agent_tools(&gcx, &[])));
+            *hook.borrow_mut() = Some(Box::new(move || publish_agent_tools_at_boundary(&gcx, &[])));
         });
         assert!(checked_snapshot(&app, chat, &receipt.job_id).await.unwrap().result.is_some(),
             "user-facing execution still offers MCP with empty tools and allow_mcp");
@@ -817,7 +840,7 @@ pub(crate) mod tests {
         app.runtime.tool_jobs.shutdown().await;
     }
 
-    fn publish_agent_tools(gcx: &crate::global_context::GlobalContext, tools: &[&str]) {
+    async fn publish_agent_tools(gcx: &Arc<crate::global_context::GlobalContext>, tools: &[&str]) {
         let file = gcx.config_dir.join("modes/agent.yaml");
         let mut mode: serde_yaml::Value =
             serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -825,6 +848,31 @@ pub(crate) mod tests {
         mode["allow_mcp"] = serde_yaml::Value::Bool(true);
         std::fs::write(file, serde_yaml::to_string(&mode).unwrap()).unwrap();
         crate::yaml_configs::customization_registry::invalidate_customization_caches(gcx, true);
+        use crate::yaml_configs::mode_scope::{governing_fresh_modes, ModeScope};
+        let scope = ModeScope::for_new_chat(gcx);
+        let root = scope.root().expect("the fixture is project-scoped");
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(gcx, root).await;
+        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(gcx).await;
+        assert_eq!(
+            governing_fresh_modes(gcx, &scope).unwrap().registry.modes["agent"].tools,
+            tools,
+        );
+    }
+
+    fn publish_agent_tools_at_boundary(
+        gcx: &Arc<crate::global_context::GlobalContext>,
+        tools: &'static [&'static str],
+    ) {
+        let gcx = gcx.clone();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(publish_agent_tools(&gcx, tools));
+        })
+        .join()
+        .unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -836,7 +884,7 @@ pub(crate) mod tests {
         LANDING_HOOK.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move |stage, _| {
                 if stage == "before_guard" && std::mem::take(&mut publish) {
-                    publish_agent_tools(&gcx, &["tree"]);
+                    publish_agent_tools_at_boundary(&gcx, &["tree"]);
                 }
             }));
         });
@@ -863,7 +911,7 @@ pub(crate) mod tests {
         let gcx = app.gcx.clone();
         let _reset = HookReset;
         BEFORE_INSPECTION_COMMIT.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || publish_agent_tools(&gcx, &["tree"])));
+            *hook.borrow_mut() = Some(Box::new(move || publish_agent_tools_at_boundary(&gcx, &["tree"])));
         });
         let observation = checked_snapshot(&app, chat, &receipt.job_id).await;
         assert!(observation.is_err(), "a real saved revocation must deny inspection");
@@ -1027,6 +1075,7 @@ pub(crate) mod tests {
         let mut live = super::super::types::ChatSession::new(chat.into());
         live.thread.mode = "agent".into();
         live.thread.model = "model".into();
+        live.work_project_root = Some(temp.path().join("workspace"));
         let receipt = app.runtime.tool_jobs.submit_background(crate::tool_jobs::JobBinding {
             scoped_authorization: None,
             scope_keys: vec![], chat_id: chat.into(), tool_call_id: "call".into(),
@@ -1277,7 +1326,7 @@ pub(crate) mod tests {
             live.pending_deliveries.clear();
             let [call, accepted] = call_and_receipt(receipt);
             live.replace_messages(vec![
-                ChatMessage::new("system".into(), "fixture instructions".into()),
+                crate::chat::prompts::base_system_message(),
                 ChatMessage::new("user".into(), "fixture question".into()),
                 call,
                 accepted,
@@ -1479,7 +1528,7 @@ pub(crate) mod tests {
         let listener = install_loopback_model(&app).await;
         install_continuation_history(&session, &receipt).await;
         // Removing proxy exposure must not strand a notice with no native data.
-        publish_agent_tools(&app.gcx, &["tree"]);
+        publish_agent_tools(&app.gcx, &["tree"]).await;
         let _reset = HookReset;
         ensure_bridge(&app);
         let request = read_loopback_continuation(listener).await;
@@ -2359,7 +2408,8 @@ pub(crate) mod tests {
         Arc<tokio::sync::Mutex<super::super::types::ChatSession>>,
         JobReceipt,
     ) {
-        let (temp, app, session, receipt) = policy_fixture_with_path(chat, true).await;
+        // Legacy jobs have no model pin, so the current destination’s filename policy decides.
+        let (temp, app, session, receipt) = policy_fixture_with_binding(chat, true, None, false).await;
         let mut caps = (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
         for id in ["a/model", "b/model"] {
             let mut model = (*caps.chat_models["model"]).clone();
@@ -4114,6 +4164,11 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let mut fixture = super::super::types::ChatSession::new(chat.into());
+        fixture.work_project_root = Some(
+            crate::coordination::scope::restored_source_root(&fresh, &loaded.source_path)
+                .await
+                .expect("the trajectory is stored in the fixture workspace"),
+        );
         fixture.thread = loaded.thread;
         fixture.messages = loaded.messages;
         fixture.pending_deliveries = loaded.pending_deliveries.into();
@@ -4630,7 +4685,6 @@ pub(crate) mod tests {
 
         let (_temp, app, session, receipt) =
             policy_race_fixture("customization-before-guard").await;
-        let saved = app.gcx.project_registry_cache.read().unwrap().cache.clone();
         let gcx = app.gcx.clone();
         let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saw_guard = reached.clone();
@@ -4638,17 +4692,7 @@ pub(crate) mod tests {
         LANDING_HOOK.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |stage, _| {
                 assert_eq!(stage, "before_guard");
-                let mut cache = gcx.project_registry_cache.write().unwrap();
-                for cached in cache.cache.values_mut() {
-                    cached
-                        .registry
-                        .modes
-                        .get_mut("agent")
-                        .unwrap()
-                        .tools
-                        .retain(|name| name != "cat");
-                }
-                gcx.tool_catalog_generations.advance_customization();
+                publish_agent_tools_at_boundary(&gcx, &["tree"]);
                 saw_guard.store(true, std::sync::atomic::Ordering::SeqCst);
             }));
         });
@@ -4677,11 +4721,7 @@ pub(crate) mod tests {
                 .content_text_only(),
             "native race result"
         );
-        {
-            let mut cache = app.gcx.project_registry_cache.write().unwrap();
-            cache.cache = saved;
-            app.gcx.tool_catalog_generations.advance_customization();
-        }
+        publish_agent_tools(&app.gcx, &["cat"]).await;
         land_deferred_jobs(&app, &session).await;
         land_deferred_jobs(&app, &session).await;
         assert_eq!(session.lock().await.messages.len(), 3);

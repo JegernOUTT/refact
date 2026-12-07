@@ -1215,8 +1215,9 @@ pub(super) mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        *gcx.documents_state.workspace_folders.lock().unwrap() =
-            vec![dir.path().canonicalize().unwrap()];
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root).await;
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(
             "test/model".into(),

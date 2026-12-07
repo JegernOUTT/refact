@@ -7388,20 +7388,16 @@ mod tests {
                     Some("resp_initial")
                 );
                 assert!(body.get("previous_response_id").is_none());
-                let instructions = body["instructions"].as_str().unwrap();
-                assert!(instructions.contains("The only direct tools are `python`"));
-                assert!(instructions
-                    .contains("Tools called from a script follow their own approval rules."));
-                let python = body["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|tool| tool["name"] == "python")
-                    .unwrap();
-                assert!(python["description"]
-                    .as_str()
-                    .unwrap()
-                    .contains("update_textdoc"));
+                assert_eq!(body["instructions"], super::super::prompts::BASE_SYSTEM_PROMPT);
+                let tools = body["tools"].as_array().unwrap();
+                let canonical = crate::tools::tools_list::provider_tool_specs(true);
+                assert_eq!(tools.len(), canonical.len());
+                for (actual, expected) in tools.iter().zip(canonical) {
+                    let expected = &expected["function"];
+                    for field in ["name", "description", "parameters"] {
+                        assert_eq!(actual[field], expected[field], "field: {field}");
+                    }
+                }
                 initial = Some((body, prefix.clone()));
             }
         }
@@ -10151,6 +10147,8 @@ mod tests {
     async fn automatic_enrichment_fixture(warm: bool) -> (AppState, Arc<AMutex<ChatSession>>) {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
         crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
+        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx)
+            .await;
         let mut live = ChatSession::new(Uuid::new_v4().to_string());
         live.thread.mode = "agent".into();
         live.thread.model = instant_settings::install_test_send_caps(&app).await;
