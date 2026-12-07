@@ -882,6 +882,19 @@ impl MCPOAuthSessionManager {
         Ok((session_id, auth_url))
     }
 
+    pub(crate) async fn parse_pending_callback(
+        session_id: &str,
+        callback_url: &str,
+    ) -> Result<refact_providers::oauth_callback::CallbackResponse, String> {
+        let sessions = pending_sessions().lock().await;
+        let flow = sessions.get(session_id).ok_or("No pending OAuth session")?;
+        refact_providers::oauth_callback::parse_callback_url(
+            callback_url,
+            &flow.redirect_uri,
+            &flow.state_param,
+        )
+    }
+
     pub(crate) async fn exchange_code(
         session_id: &str,
         code: &str,
@@ -1394,6 +1407,36 @@ mod tests {
         assert!(
             !double_cancel,
             "cancel of already-removed session should return false"
+        );
+    }
+
+    #[tokio::test]
+    async fn pasted_callback_uses_native_session_state_and_preserves_issuer() {
+        let session_id = Uuid::new_v4().to_string();
+        let state = Uuid::new_v4().to_string();
+        pending_sessions().lock().await.insert(
+            session_id.clone(),
+            pending_fixture(state.clone(), SystemTime::now()),
+        );
+        let redirect = "http://127.0.0.1:8000/v1/mcp/oauth/callback";
+        let wrong = format!("{redirect}?code=fixture&state=wrong");
+        assert!(
+            MCPOAuthSessionManager::parse_pending_callback(&session_id, &wrong)
+                .await
+                .is_err()
+        );
+        let correct =
+            format!("{redirect}?code=fixture&state={state}&iss=https%3A%2F%2Fidp.example.com");
+        let parsed = MCPOAuthSessionManager::parse_pending_callback(&session_id, &correct)
+            .await
+            .unwrap();
+        assert_eq!(parsed.code, "fixture");
+        assert_eq!(parsed.issuer.as_deref(), Some("https://idp.example.com"));
+        assert!(MCPOAuthSessionManager::cancel_oauth_flow(&session_id).await);
+        assert!(
+            MCPOAuthSessionManager::parse_pending_callback(&session_id, &correct)
+                .await
+                .is_err()
         );
     }
 

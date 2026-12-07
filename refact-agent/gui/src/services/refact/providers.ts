@@ -10,6 +10,10 @@ import {
   PROJECT_MODEL_DEFAULTS_URL,
 } from "./consts";
 import { buildApiUrlFromState } from "./apiUrl";
+import {
+  canSubmitOAuthCallback,
+  OAUTH_SECURE_TRANSPORT_MESSAGE,
+} from "./oauthTransport";
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import type {
   FetchArgs,
@@ -839,7 +843,7 @@ export type ProjectModelDefaultsResponse = {
 
 export type OAuthStartMode = "callback" | "manual_code" | "device" | "native";
 
-export type OAuthStartRequestMode = "max" | "console";
+export type OAuthStartRequestMode = "max" | "console" | "device";
 
 export type OAuthStartResponse = {
   session_id: string;
@@ -1832,7 +1836,11 @@ export const providersApi = createApi({
 
     oauthStart: builder.mutation<
       OAuthStartResponse,
-      { providerName: string; mode?: OAuthStartRequestMode }
+      {
+        providerName: string;
+        mode?: OAuthStartRequestMode;
+        replace_callback?: string;
+      }
     >({
       queryFn: async (args, api, extraOptions, baseQuery) => {
         const state = api.getState() as RootState;
@@ -1845,7 +1853,10 @@ export const providersApi = createApi({
           ...extraOptions,
           method: "POST",
           url,
-          body: { mode: args.mode ?? "max" },
+          body: {
+            mode: args.mode ?? "max",
+            replace_callback: args.replace_callback,
+          },
           credentials: "same-origin",
           redirect: "follow",
         });
@@ -1868,7 +1879,10 @@ export const providersApi = createApi({
 
     oauthExchange: builder.mutation<
       OAuthExchangeResponse,
-      { providerName: string; session_id: string; code: string }
+      { providerName: string; session_id: string } & (
+        | { code: string; callback_url?: never }
+        | { callback_url: string; code?: never }
+      )
     >({
       queryFn: async (args, api, extraOptions, baseQuery) => {
         const getState = api.getState as () => RootState;
@@ -1878,14 +1892,26 @@ export const providersApi = createApi({
           state,
           `${PROVIDERS_URL}/${args.providerName}/oauth/exchange`,
         );
+        if (args.callback_url !== undefined && !canSubmitOAuthCallback(url)) {
+          return {
+            error: {
+              status: "CUSTOM_ERROR",
+              error: OAUTH_SECURE_TRANSPORT_MESSAGE,
+            },
+          };
+        }
 
         const result = await baseQuery({
           ...extraOptions,
           method: "POST",
           url,
-          body: { session_id: args.session_id, code: args.code },
+          body: {
+            session_id: args.session_id,
+            code: args.code,
+            callback_url: args.callback_url,
+          },
           credentials: "same-origin",
-          redirect: "follow",
+          redirect: args.callback_url === undefined ? "follow" : "error",
         });
         if (result.error) {
           return { error: result.error };

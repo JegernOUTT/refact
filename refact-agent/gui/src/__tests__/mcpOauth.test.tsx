@@ -307,43 +307,58 @@ describe("MCPOAuth", () => {
     });
   });
 
-  test("manual code entry shows Submit Code button in waiting state", async () => {
-    server.use(
-      http.post("*/v1/mcp/oauth/start", () => {
-        return HttpResponse.json({
+  test.each([
+    ["test-auth-code", { code: "test-auth-code" }],
+    [
+      "http://127.0.0.1:8001/v1/mcp/oauth/callback?code=fixture&state=state&iss=https%3A%2F%2Fauth.example.com",
+      {
+        callback_url:
+          "http://127.0.0.1:8001/v1/mcp/oauth/callback?code=fixture&state=state&iss=https%3A%2F%2Fauth.example.com",
+      },
+    ],
+  ])(
+    "submits MCP sign-in input without dropping callback fields: %s",
+    async (input, body) => {
+      const exchange = vi.fn(async ({ request }: { request: Request }) => {
+        expect(await request.json()).toEqual({
           session_id: "test-session-456",
-          authorize_url: "https://auth.example.com/authorize",
+          ...body,
         });
-      }),
-    );
-
-    const { user } = renderStatus({
-      auth_type: "oauth2_pkce",
-      authenticated: false,
-    });
-
-    await waitFor(() => {
+        return HttpResponse.json({ success: true });
+      });
+      server.use(
+        http.post("*/v1/mcp/oauth/start", () =>
+          HttpResponse.json({
+            session_id: "test-session-456",
+            authorize_url: "https://auth.example.com/authorize",
+          }),
+        ),
+        http.post("*/v1/mcp/oauth/exchange", exchange),
+      );
+      const { user } = renderStatus({
+        auth_type: "oauth2_pkce",
+        authenticated: false,
+      });
+      await user.click(
+        await screen.findByRole("button", { name: /Login with OAuth/i }),
+      );
+      const recovery = await screen.findByText("Sign-in didn't finish?");
+      expect(recovery.closest("details")).not.toHaveAttribute("open");
+      expect(exchange).not.toHaveBeenCalled();
+      await user.click(recovery);
+      const inputField = screen.getByLabelText(
+        "OAuth callback URL or authorization code",
+      );
+      fireEvent.change(inputField, { target: { value: input } });
+      await user.click(
+        screen.getByRole("button", { name: "Complete sign-in" }),
+      );
+      await waitFor(() => expect(exchange).toHaveBeenCalledTimes(1));
       expect(
-        screen.getByRole("button", { name: /Login with OAuth/i }),
-      ).toBeInTheDocument();
-    });
-
-    await user.click(screen.getByRole("button", { name: /Login with OAuth/i }));
-
-    await waitFor(() => {
-      expect(screen.getByLabelText("Authorization code")).toBeInTheDocument();
-    });
-
-    const codeInput = screen.getByLabelText("Authorization code");
-    fireEvent.change(codeInput, { target: { value: "test-auth-code" } });
-
-    expect(
-      screen.getByRole("button", { name: /Submit Code/i }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: /Submit Code/i }),
-    ).not.toBeDisabled();
-  });
+        await screen.findByRole("button", { name: /Login with OAuth/i }),
+      ).toBeEnabled();
+    },
+  );
 
   test("logout calls logout endpoint", async () => {
     let logoutCalled = false;

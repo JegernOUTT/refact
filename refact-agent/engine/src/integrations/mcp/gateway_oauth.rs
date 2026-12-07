@@ -710,6 +710,7 @@ struct PendingGatewayFlow {
     token_endpoint: String,
     issuer: String,
     response_issuer_required: bool,
+    state: String,
     redirect_uri: String,
     verifier: String,
     scopes: Vec<String>,
@@ -796,6 +797,7 @@ pub(crate) async fn start_flow_with(
             token_endpoint: metadata.token_endpoint,
             issuer,
             response_issuer_required: metadata.authorization_response_iss_parameter_supported,
+            state: state.clone(),
             redirect_uri: redirect_uri.to_string(),
             verifier,
             scopes: effective_scopes,
@@ -826,6 +828,25 @@ pub async fn cancel_for_config(config_path: &str) {
     let live: std::collections::HashSet<String> = sessions.keys().cloned().collect();
     drop(sessions);
     by_state().lock().await.retain(|_, id| live.contains(id));
+}
+
+pub(crate) async fn parse_pending_callback(
+    session_id: &str,
+    callback_url: &str,
+) -> Result<refact_providers::oauth_callback::CallbackResponse, String> {
+    let sessions = pending().lock().await;
+    let flow = sessions.get(session_id).ok_or("No pending OAuth session")?;
+    let response = refact_providers::oauth_callback::parse_callback_url(
+        callback_url,
+        &flow.redirect_uri,
+        &flow.state,
+    )?;
+    super::validate_callback_issuer(
+        response.issuer.as_deref(),
+        &flow.issuer,
+        flow.response_issuer_required,
+    )?;
+    Ok(response)
 }
 
 pub async fn complete_flow(
@@ -1385,12 +1406,41 @@ mod tests {
             assert!(find_session_by_state(&state).await.is_none());
         }
         assert!(!gw.seen.lock().unwrap().iter().any(|(path, _)| path == "/srv/token"));
-        let (id, _) = start_flow_with(
+        let redirect = "http://127.0.0.1:1/callback";
+        let (id, auth_url) = start_flow_with(
             "/tmp/managed-required-issuer.yaml", "identity", &resource, &[],
-            "http://127.0.0.1:1/callback", resolver_for("gw-secret"),
+            redirect, resolver_for("gw-secret"),
         ).await.unwrap();
-        let (tokens, _) = complete_flow_with(&id, "code", Some(&gw.base), Some(resolver_for("gw-secret")))
-            .await.unwrap();
+        let state = url::Url::parse(&auth_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let mut callback = url::Url::parse(redirect).unwrap();
+        callback
+            .query_pairs_mut()
+            .append_pair("code", "code")
+            .append_pair("state", &state);
+        assert!(parse_pending_callback(&id, callback.as_str())
+            .await
+            .is_err());
+        callback.query_pairs_mut().append_pair("iss", &gw.base);
+        let parsed = parse_pending_callback(&id, callback.as_str())
+            .await
+            .unwrap();
+        let (tokens, _) = complete_flow_with(
+            &id,
+            &parsed.code,
+            parsed.issuer.as_deref(),
+            Some(resolver_for("gw-secret")),
+        )
+        .await
+        .unwrap();
+        assert!(parse_pending_callback(&id, callback.as_str())
+            .await
+            .is_err());
         assert_eq!(tokens.bound_issuer.as_deref(), Some(gw.base.as_str()));
         assert_eq!(gw.seen.lock().unwrap().iter().filter(|(path, _)| path == "/srv/token").count(), 1);
     }

@@ -66,14 +66,17 @@ const PRELOADED_STATE = {
   },
 };
 
-function renderProviderOAuth(providerName: string) {
+function renderProviderOAuth(
+  providerName: string,
+  lspUrl = PRELOADED_STATE.config.lspUrl,
+) {
   return render(
     <ProviderOAuth
       providerName={providerName}
       oauthConnected={false}
       authStatus="No credentials found"
     />,
-    { preloadedState: PRELOADED_STATE },
+    { preloadedState: { config: { ...PRELOADED_STATE.config, lspUrl } } },
   );
 }
 
@@ -151,6 +154,125 @@ describe("ProviderOAuth", () => {
     expect(screen.getByRole("button", { name: "Try again" })).toBeEnabled();
     expect(exchange).not.toHaveBeenCalled();
     expect(bus.opens).toHaveLength(1);
+  });
+
+  test.each(["claude_code", "openai_codex", "xai_oauth", "google_antigravity"])(
+    "completes the same %s attempt with the full callback URL",
+    async (provider) => {
+      const callback =
+        "http://localhost:1455/callback?code=fixture&state=session";
+      const exchange = vi.fn(async ({ request }: { request: Request }) => {
+        expect(await request.json()).toEqual({
+          session_id: "session",
+          callback_url: callback,
+        });
+        return HttpResponse.json({ success: true, auth_status: "connected" });
+      });
+      server.use(
+        http.post(`*/v1/providers/${provider}/oauth/exchange`, exchange),
+      );
+      mockProviderOauthStart(provider, {
+        session_id: "session",
+        authorize_url: "https://auth.example.com/authorize",
+      });
+      const { user } = renderProviderOAuth(provider);
+      await user.click(screen.getByRole("button", { name: "Login" }));
+      const recovery = await screen.findByText("Sign-in didn't finish?");
+      expect(recovery.closest("details")).not.toHaveAttribute("open");
+      expect(exchange).not.toHaveBeenCalled();
+      await user.click(recovery);
+      await user.click(screen.getByLabelText("OAuth callback URL"));
+      await user.paste(callback);
+      await user.click(
+        screen.getByRole("button", { name: "Complete sign-in" }),
+      );
+      await waitFor(() => expect(exchange).toHaveBeenCalledTimes(1));
+      expect(
+        await screen.findByRole("button", { name: "Login" }),
+      ).toBeEnabled();
+    },
+  );
+
+  test.each(["openai_codex", "xai_oauth"])(
+    "%s starts with browser sign-in and requests device sign-in only on demand",
+    async (provider) => {
+      const calls: unknown[] = [];
+      server.use(
+        http.post(
+          `*/v1/providers/${provider}/oauth/start`,
+          async ({ request }) => {
+            const body = await request.json();
+            calls.push(body);
+            if (calls.length === 1) {
+              return HttpResponse.json({
+                session_id: "browser",
+                authorize_url: "https://auth.example.com/authorize",
+              });
+            }
+            return HttpResponse.json({
+              session_id: "device",
+              attempt_id: ATTEMPT_ID,
+              mode: "device",
+              user_code: "TEST-CODE",
+              authorize_url: "https://auth.example.com/device",
+            });
+          },
+        ),
+      );
+      const { user } = renderProviderOAuth(provider);
+      await user.click(screen.getByRole("button", { name: "Login" }));
+      await user.click(await screen.findByText("Sign-in didn't finish?"));
+      expect(calls).toEqual([{ mode: "max" }]);
+      await user.click(
+        screen.getByRole("button", { name: "Use a device code" }),
+      );
+      expect(await screen.findByText("TEST-CODE")).toBeVisible();
+      expect(calls).toEqual([
+        { mode: "max" },
+        { mode: "device", replace_callback: "browser" },
+      ]);
+    },
+  );
+
+  test("keeps browser recovery available when device sign-in fails to start", async () => {
+    let starts = 0;
+    server.use(
+      http.post("*/v1/providers/openai_codex/oauth/start", () => {
+        if (++starts > 1)
+          return HttpResponse.json({ detail: "Unavailable" }, { status: 502 });
+        return HttpResponse.json({
+          session_id: "browser",
+          authorize_url: "https://auth.example.com/authorize",
+        });
+      }),
+    );
+    const { user } = renderProviderOAuth("openai_codex");
+    await user.click(screen.getByRole("button", { name: "Login" }));
+    await user.click(await screen.findByText("Sign-in didn't finish?"));
+    await user.click(screen.getByRole("button", { name: "Use a device code" }));
+    expect(
+      await screen.findByText(/Could not start device sign-in/),
+    ).toBeVisible();
+    expect(screen.getByLabelText("OAuth callback URL")).toBeEnabled();
+  });
+
+  test("does not offer to submit OAuth callback data to a LAN HTTP endpoint", async () => {
+    mockProviderOauthStart("openai_codex", {
+      session_id: "session",
+      authorize_url: "https://auth.example.com/authorize",
+    });
+    const { user } = renderProviderOAuth(
+      "openai_codex",
+      "http://refact.local:8488",
+    );
+    await user.click(screen.getByRole("button", { name: "Login" }));
+    await user.click(await screen.findByText("Sign-in didn't finish?"));
+    expect(
+      screen.getByText(/HTTPS or through a local SSH tunnel/),
+    ).toBeVisible();
+    expect(
+      screen.queryByLabelText("OAuth callback URL"),
+    ).not.toBeInTheDocument();
   });
 
   test("renders Claude Code auto-callback flow after OAuth start", async () => {

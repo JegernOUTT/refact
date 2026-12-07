@@ -16,6 +16,7 @@ use tracing::{error, info};
 use crate::global_context::GlobalContext;
 use crate::http::routers::make_refact_http_server;
 
+pub(crate) mod oauth_transport;
 pub mod routers;
 mod utils;
 

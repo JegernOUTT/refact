@@ -11,6 +11,12 @@ import type {
 } from "../../../services/refact";
 import { useBusProjection } from "../../../services/refact/eventBus/store";
 import { useOpenUrl } from "../../../hooks/useOpenUrl";
+import { useAppSelector } from "../../../hooks/useAppSelector";
+import { buildApiUrl } from "../../../services/refact/apiUrl";
+import {
+  canSubmitOAuthCallback,
+  OAUTH_SECURE_TRANSPORT_MESSAGE,
+} from "../../../services/refact/oauthTransport";
 import { Button, FieldText, Surface } from "../../../components/ui";
 import type { ClaudeLoginKind } from "./schemaConditions";
 
@@ -114,6 +120,10 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
   readonly = false,
 }) => {
   const openUrl = useOpenUrl();
+  const config = useAppSelector((state) => state.config);
+  const canPasteCallback = canSubmitOAuthCallback(
+    buildApiUrl(config, `/v1/providers/${providerName}/oauth/exchange`),
+  );
   const [oauthStart] = useOauthStartMutation();
   const [oauthExchange] = useOauthExchangeMutation();
   const [oauthLogout] = useOauthLogoutMutation();
@@ -140,6 +150,8 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [waitingForCallback, setWaitingForCallback] = useState(false);
   const activeSessionRef = useRef<ActiveSession | null>(null);
+  const supportsDeviceFallback =
+    baseProvider === "openai_codex" || baseProvider === "xai_oauth";
 
   const loginLabel = loginLabelFor(baseProvider, loginKind, backend);
   const serviceName = loginLabel.replace("Login with ", "");
@@ -193,7 +205,7 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
     };
   }, [identity, oauthLogout, resetOAuthState]);
 
-  const handleStartOAuth = async () => {
+  const handleStartOAuth = async (device = false) => {
     if (readonly) return;
     setError(null);
     setCompletionMessage(null);
@@ -202,7 +214,11 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
     try {
       const result = await oauthStart({
         providerName,
-        mode: loginKind === "console" ? "console" : "max",
+        mode: device ? "device" : loginKind === "console" ? "console" : "max",
+        replace_callback:
+          device && oauthMode === "callback"
+            ? sessionId ?? undefined
+            : undefined,
       }).unwrap();
       if (startIdentity !== identityRef.current || !mountedRef.current) {
         if (result.attempt_id) {
@@ -211,6 +227,17 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
         return;
       }
       const mode = inferOAuthMode(baseProvider, result);
+      if (
+        device &&
+        (mode !== "device" || !result.attempt_id || !result.user_code)
+      ) {
+        if (result.attempt_id)
+          void oauthLogout({ providerName, session_id: result.session_id });
+        setError(
+          "Device sign-in is unavailable. You can still finish browser sign-in.",
+        );
+        return;
+      }
       activeSessionRef.current = {
         providerName,
         sessionId: result.session_id,
@@ -232,7 +259,11 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
       }
     } catch (e) {
       if (startIdentity === identityRef.current) {
-        setError(getErrorMessage(e, "Failed to start OAuth"));
+        setError(
+          device
+            ? "Could not start device sign-in. Try again or use browser sign-in."
+            : getErrorMessage(e, "Failed to start OAuth"),
+        );
       }
     } finally {
       if (startIdentity === identityRef.current) setIsLoading(false);
@@ -307,20 +338,29 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
     setError(null);
     setIsLoading(true);
     try {
+      const pasted = oauthMode === "callback";
       const result = await oauthExchange({
         providerName,
         session_id: sessionId,
-        code: code.trim(),
+        ...(pasted ? { callback_url: code.trim() } : { code: code.trim() }),
       }).unwrap();
+      if (!isCurrentSession(sessionId)) return;
       if (!result.success) {
         setError(result.auth_status || "OAuth authorization is not complete");
         return;
       }
+      setIsLoading(false);
       resetOAuthState();
     } catch (e) {
-      setError(getErrorMessage(e, "Failed to exchange code"));
+      if (isCurrentSession(sessionId)) {
+        setError(
+          oauthMode === "callback"
+            ? "Could not complete sign-in. Check the callback URL or start again."
+            : getErrorMessage(e, "Failed to exchange code"),
+        );
+      }
     } finally {
-      setIsLoading(false);
+      if (isCurrentSession(sessionId)) setIsLoading(false);
     }
   };
 
@@ -484,11 +524,20 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
               <Button
                 variant="soft"
                 disabled={isLoading}
-                onClick={() => void handleStartOAuth()}
+                onClick={() => void handleStartOAuth(supportsDeviceFallback)}
               >
                 Try again
               </Button>
             )}
+            {supportsDeviceFallback && !waitingForAttempt ? (
+              <Button
+                variant="soft"
+                disabled={isLoading}
+                onClick={() => void handleStartOAuth()}
+              >
+                Restart browser sign-in
+              </Button>
+            ) : null}
             <Button
               variant="ghost"
               size="sm"
@@ -514,6 +563,48 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
             Complete the login in the browser window that opened. This page will
             update automatically.
           </div>
+          <details>
+            <summary>Sign-in didn&apos;t finish?</summary>
+            {supportsDeviceFallback ? (
+              <Button
+                variant="soft"
+                disabled={isLoading}
+                onClick={() => void handleStartOAuth(true)}
+              >
+                Use a device code
+              </Button>
+            ) : null}
+            {canPasteCallback ? (
+              <>
+                <div className={styles.copy}>
+                  If the browser cannot reach localhost, copy the full URL from
+                  its address bar and paste it here.
+                </div>
+                <div className={styles.actionRow}>
+                  <FieldText
+                    aria-label="OAuth callback URL"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className={styles.fullWidthInput}
+                    placeholder="Paste callback URL"
+                    value={code}
+                    onChange={setCode}
+                  />
+                  <Button
+                    variant="primary"
+                    disabled={isLoading || !code.trim()}
+                    onClick={() => void handleExchangeCode()}
+                  >
+                    Complete sign-in
+                  </Button>
+                </div>
+              </>
+            ) : (
+              <div className={styles.copy}>
+                {OAUTH_SECURE_TRANSPORT_MESSAGE}
+              </div>
+            )}
+          </details>
           <div className={`${styles.actionRow} rf-enter-rise`}>
             <span className={styles.copy}>
               Browser didn&apos;t open?{" "}
@@ -613,7 +704,18 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
         </div>
       ) : null}
       {error ? (
-        <div className={`${styles.errorText} rf-enter-rise`}>{error}</div>
+        <div className={`${styles.errorText} rf-enter-rise`} role="alert">
+          {error}
+        </div>
+      ) : null}
+      {error && supportsDeviceFallback ? (
+        <Button
+          variant="soft"
+          disabled={isLoading || readonly}
+          onClick={() => void handleStartOAuth(true)}
+        >
+          Use a device code
+        </Button>
       ) : null}
     </Surface>
   );

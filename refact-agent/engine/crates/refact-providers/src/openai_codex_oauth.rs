@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AMutex;
 
-const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub(super) const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
 const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const SCOPE: &str = "openid profile email offline_access";
@@ -70,6 +70,7 @@ pub struct PkceSession {
     pub redirect_uri: String,
     pub created_at: i64,
     pub provider_instance_id: String,
+    callback_listener: Option<tokio::task::AbortHandle>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -239,6 +240,7 @@ async fn register_session(provider_instance_id: String, callback_port: u16) -> (
         redirect_uri,
         created_at: chrono::Utc::now().timestamp(),
         provider_instance_id,
+        callback_listener: None,
     };
 
     let mut sessions = PENDING_SESSIONS.lock().await;
@@ -333,6 +335,51 @@ pub async fn clear_pending_sessions_for_test() {
     sessions.clear();
 }
 
+pub async fn cancel_pending_callback(session_id: &str, provider: &str) {
+    let mut sessions = PENDING_SESSIONS.lock().await;
+    if sessions.get(session_id).is_some_and(|session| session.provider_instance_id == provider) {
+        if let Some(listener) = sessions.remove(session_id).and_then(|session| session.callback_listener) {
+            listener.abort();
+        }
+    }
+}
+
+pub async fn attach_callback_listener(session_id: &str, listener: tokio::task::AbortHandle) {
+    if let Some(session) = PENDING_SESSIONS.lock().await.get_mut(session_id) {
+        session.callback_listener = Some(listener);
+    }
+}
+
+pub async fn exchange_callback_url(
+    http_client: &reqwest::Client,
+    session_id: &str,
+    callback_url: &str,
+    expected_provider: &str,
+) -> Result<(OAuthTokens, String), String> {
+    let (session, code) = {
+        let mut sessions = PENDING_SESSIONS.lock().await;
+        prune_expired_sessions(&mut sessions).await;
+        let session = sessions
+            .get(session_id)
+            .filter(|session| session.provider_instance_id == expected_provider)
+            .ok_or_else(|| "Invalid or expired OAuth session".to_string())?;
+        let code = crate::oauth_callback::parse_callback_url(
+            callback_url,
+            &session.redirect_uri,
+            session_id,
+        )?
+        .code;
+        let session = sessions
+            .remove(session_id)
+            .expect("pending session checked under lock");
+        (session, code)
+    };
+    if let Some(listener) = &session.callback_listener {
+        listener.abort();
+    }
+    exchange_code_with_session(http_client, session, &code).await
+}
+
 pub async fn exchange_code_for_session(
     http_client: &reqwest::Client,
     session_id: &str,
@@ -344,14 +391,30 @@ pub async fn exchange_code_for_session(
             .remove(session_id)
             .ok_or_else(|| "Invalid or expired OAuth session".to_string())?
     };
-    let provider_instance_id = session.provider_instance_id.clone();
+    exchange_code_with_session(http_client, session, code).await
+}
 
+async fn exchange_code_with_session(
+    http_client: &reqwest::Client,
+    session: PkceSession,
+    code: &str,
+) -> Result<(OAuthTokens, String), String> {
+    let tokens = exchange_authorization_code(http_client, code, &session.redirect_uri, &session.verifier).await?;
+    Ok((tokens, session.provider_instance_id))
+}
+
+pub(super) async fn exchange_authorization_code(
+    http_client: &reqwest::Client,
+    code: &str,
+    redirect_uri: &str,
+    verifier: &str,
+) -> Result<OAuthTokens, String> {
     let params = [
         ("grant_type", "authorization_code"),
         ("code", code),
-        ("redirect_uri", session.redirect_uri.as_str()),
+        ("redirect_uri", redirect_uri),
         ("client_id", CLIENT_ID),
-        ("code_verifier", session.verifier.as_str()),
+        ("code_verifier", verifier),
     ];
 
     let response = http_client
@@ -382,17 +445,12 @@ pub async fn exchange_code_for_session(
     let chatgpt_account_id = extract_chatgpt_account_id_from_jwt(&token_resp.id_token)
         .or_else(|| extract_chatgpt_account_id_from_jwt(&token_resp.access_token))
         .unwrap_or_default();
-    let _ = http_client; // subscription-only flow no longer exchanges for an API key.
-
-    Ok((
-        OAuthTokens {
-            access_token: token_resp.access_token,
-            refresh_token: token_resp.refresh_token,
-            expires_at,
-            chatgpt_account_id,
-        },
-        provider_instance_id,
-    ))
+    Ok(OAuthTokens {
+        access_token: token_resp.access_token,
+        refresh_token: token_resp.refresh_token,
+        expires_at,
+        chatgpt_account_id,
+    })
 }
 
 pub async fn refresh_access_token(
@@ -654,6 +712,27 @@ fn callback_html(success: bool, message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn pasted_callback_rejects_wrong_provider_or_state_without_consuming_session() {
+        let _guard = PENDING_SESSIONS_TEST_GUARD.lock().await;
+        let (id, _) = register_session("expected".into(), 1455).await;
+        let client = reqwest::Client::new();
+        let redirect = "http://localhost:1455/auth/callback";
+        let callback = format!("{redirect}?code=fixture&state={id}");
+        assert!(exchange_callback_url(&client, &id, &callback, "other")
+            .await
+            .is_err());
+        let wrong = format!("{redirect}?code=fixture&state=other");
+        assert!(exchange_callback_url(&client, &id, &wrong, "expected")
+            .await
+            .is_err());
+        assert_eq!(
+            pending_session_provider_instance_id(&id).await.as_deref(),
+            Some("expected")
+        );
+        PENDING_SESSIONS.lock().await.remove(&id);
+    }
+
     use super::*;
 
     // Serializes tests that touch the process-global PENDING_SESSIONS map;

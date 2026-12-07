@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AMutex;
 
-const CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
+pub(super) const CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 const AUTHORIZE_URL: &str = "https://auth.x.ai/oauth2/authorize";
 const TOKEN_URL: &str = "https://auth.x.ai/oauth2/token";
-const SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";
+pub(super) const SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";
 const XAI_CALLBACK_PORT: u16 = 56121;
 const REDIRECT_PATH: &str = "/callback";
 const SESSION_TTL_SECS: i64 = 600;
@@ -63,6 +63,7 @@ pub struct PkceSession {
     pub redirect_uri: String,
     pub created_at: i64,
     pub provider_instance_id: String,
+    callback_listener: Option<tokio::task::AbortHandle>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -94,12 +95,12 @@ impl OAuthTokens {
 }
 
 #[derive(Debug, Deserialize)]
-struct TokenResponse {
-    access_token: String,
+pub(super) struct TokenResponse {
+    pub access_token: String,
     #[serde(default)]
-    refresh_token: String,
+    pub refresh_token: String,
     #[serde(default)]
-    expires_in: i64,
+    pub expires_in: i64,
 }
 
 lazy_static::lazy_static! {
@@ -191,6 +192,7 @@ async fn register_session(provider_instance_id: String) -> (String, String) {
         redirect_uri,
         created_at: chrono::Utc::now().timestamp(),
         provider_instance_id,
+        callback_listener: None,
     };
     let mut sessions = PENDING_SESSIONS.lock().await;
     prune_expired_sessions(&mut sessions).await;
@@ -226,11 +228,56 @@ pub async fn pending_session_provider_instance_id(session_id: &str) -> Option<St
         .map(|session| session.provider_instance_id.clone())
 }
 
-fn token_expiry(access_token: &str, expires_in: i64) -> i64 {
+pub(super) fn token_expiry(access_token: &str, expires_in: i64) -> i64 {
     extract_expiry_from_jwt(access_token).unwrap_or_else(|| {
         let seconds = if expires_in > 0 { expires_in } else { 3600 };
         chrono::Utc::now().timestamp_millis() + seconds * 1000
     })
+}
+
+pub async fn cancel_pending_callback(session_id: &str, provider: &str) {
+    let mut sessions = PENDING_SESSIONS.lock().await;
+    if sessions.get(session_id).is_some_and(|session| session.provider_instance_id == provider) {
+        if let Some(listener) = sessions.remove(session_id).and_then(|session| session.callback_listener) {
+            listener.abort();
+        }
+    }
+}
+
+pub async fn attach_callback_listener(session_id: &str, listener: tokio::task::AbortHandle) {
+    if let Some(session) = PENDING_SESSIONS.lock().await.get_mut(session_id) {
+        session.callback_listener = Some(listener);
+    }
+}
+
+pub async fn exchange_callback_url(
+    http_client: &reqwest::Client,
+    session_id: &str,
+    callback_url: &str,
+    expected_provider: &str,
+) -> Result<(OAuthTokens, String), String> {
+    let (session, code) = {
+        let mut sessions = PENDING_SESSIONS.lock().await;
+        prune_expired_sessions(&mut sessions).await;
+        let session = sessions
+            .get(session_id)
+            .filter(|session| session.provider_instance_id == expected_provider)
+            .ok_or_else(|| "Invalid or expired OAuth session".to_string())?;
+        let code = crate::oauth_callback::parse_callback_url(
+            callback_url,
+            &session.redirect_uri,
+            session_id,
+        )?
+        .code;
+        let session = sessions
+            .remove(session_id)
+            .expect("pending session checked under lock");
+        (session, code)
+    };
+    if let Some(listener) = &session.callback_listener {
+        listener.abort();
+    }
+    exchange_code_with_session(http_client, session, &code).await
 }
 
 pub async fn exchange_code_for_session(
@@ -244,6 +291,14 @@ pub async fn exchange_code_for_session(
             .remove(session_id)
             .ok_or_else(|| "Invalid or expired OAuth session".to_string())?
     };
+    exchange_code_with_session(http_client, session, code).await
+}
+
+async fn exchange_code_with_session(
+    http_client: &reqwest::Client,
+    session: PkceSession,
+    code: &str,
+) -> Result<(OAuthTokens, String), String> {
     let provider_instance_id = session.provider_instance_id.clone();
     let params = [
         ("grant_type", "authorization_code"),

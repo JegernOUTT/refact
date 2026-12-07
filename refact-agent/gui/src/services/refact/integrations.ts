@@ -9,6 +9,10 @@ import {
 } from "./consts";
 import { isDetailMessage } from "./commands";
 import {
+  canSubmitOAuthCallback,
+  OAUTH_SECURE_TRANSPORT_MESSAGE,
+} from "./oauthTransport";
+import {
   buildApiUrlFromState,
   getEngineEndpointIdentity,
   hasUsableEngineEndpoint,
@@ -292,16 +296,28 @@ export const integrationsApi = createApi({
 
     mcpOauthExchange: builder.mutation<
       { success: boolean },
-      { session_id: string; code: string }
+      { session_id: string } & (
+        | { code: string; callback_url?: never }
+        | { callback_url: string; code?: never }
+      )
     >({
       async queryFn(arg, api, extraOptions, baseQuery) {
         const state = api.getState() as RootState;
         const url = buildApiUrlFromState(state, "/v1/mcp/oauth/exchange");
+        if (!canSubmitOAuthCallback(url)) {
+          return {
+            error: {
+              status: "CUSTOM_ERROR",
+              error: OAUTH_SECURE_TRANSPORT_MESSAGE,
+            },
+          };
+        }
         const response = await baseQuery({
           ...extraOptions,
           url,
           method: "POST",
           body: arg,
+          redirect: "error",
         });
         if (response.error) return { error: response.error };
         return { data: response.data as { success: boolean } };

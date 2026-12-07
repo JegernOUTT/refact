@@ -4,6 +4,11 @@ import { useMcpOauthStatus } from "../../../services/refact/mcpServerInfo";
 import { useIntegrationScope } from "../../../hooks/useGetIntegrationDataByPathQuery";
 import { useAppSelector } from "../../../hooks/useAppSelector";
 import { useOpenUrl } from "../../../hooks/useOpenUrl";
+import { buildApiUrl } from "../../../services/refact/apiUrl";
+import {
+  canSubmitOAuthCallback,
+  OAUTH_SECURE_TRANSPORT_MESSAGE,
+} from "../../../services/refact/oauthTransport";
 import { Badge, Button, FieldTextarea, Flex, Spinner, Text } from "../../ui";
 import styles from "./MCPOAuth.module.css";
 
@@ -34,6 +39,10 @@ const MCPOAuthControls: React.FC<MCPOAuthProps> = ({
   authStatus,
 }) => {
   const openUrl = useOpenUrl();
+  const config = useAppSelector((state) => state.config);
+  const canPasteCallback = canSubmitOAuthCallback(
+    buildApiUrl(config, "/v1/mcp/oauth/exchange"),
+  );
   const { data: status, isError } = useMcpOauthStatus(configPath);
   const [oauthStart] = integrationsApi.useMcpOauthStartMutation();
   const [oauthExchange] = integrationsApi.useMcpOauthExchangeMutation();
@@ -82,22 +91,30 @@ const MCPOAuthControls: React.FC<MCPOAuthProps> = ({
   };
 
   const handleExchangeCode = async () => {
-    if (!sessionId || !code.trim()) return;
+    if (!canPasteCallback || !sessionId || !code.trim()) return;
+    const value = code.trim();
     setError(null);
     setIsWorking(true);
     try {
       await oauthExchange({
         session_id: sessionId,
-        code: code.trim(),
+        ...(/^https?:/i.test(value)
+          ? { callback_url: value }
+          : { code: value }),
       }).unwrap();
+      if (!active.current) return;
       setSessionId(null);
       setAuthorizeUrl(null);
       setCode("");
       setWaitingForCallback(false);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to exchange code");
+    } catch {
+      if (active.current) {
+        setError(
+          "Could not complete sign-in. Check the callback URL or code, or start again.",
+        );
+      }
     } finally {
-      setIsWorking(false);
+      if (active.current) setIsWorking(false);
     }
   };
 
@@ -190,27 +207,40 @@ const MCPOAuthControls: React.FC<MCPOAuthProps> = ({
             </Text>
           </Flex>
           <Text as="p" size="1" color="gray">
-            Complete the login in the browser window that opened.
+            Complete the login in the browser window that opened. Refact will
+            update automatically.
           </Text>
-          <Text size="2" weight="medium">
-            Or enter the authorization code manually:
-          </Text>
-          <FieldTextarea
-            placeholder="Paste authorization code here..."
-            value={code}
-            onChange={setCode}
-            rows={2}
-            aria-label="Authorization code"
-          />
+          <details>
+            <summary>Sign-in didn&apos;t finish?</summary>
+            {canPasteCallback ? (
+              <Flex direction="column" gap="2">
+                <Text size="2">
+                  Paste the full callback URL from the browser address bar, or
+                  enter the authorization code if one was displayed.
+                </Text>
+                <FieldTextarea
+                  placeholder="Paste callback URL or authorization code"
+                  value={code}
+                  onChange={setCode}
+                  rows={2}
+                  aria-label="OAuth callback URL or authorization code"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                <Button
+                  size="md"
+                  variant="primary"
+                  disabled={isWorking || !code.trim()}
+                  onClick={() => void handleExchangeCode()}
+                >
+                  Complete sign-in
+                </Button>
+              </Flex>
+            ) : (
+              <Text size="1">{OAUTH_SECURE_TRANSPORT_MESSAGE}</Text>
+            )}
+          </details>
           <Flex gap="2" wrap="wrap">
-            <Button
-              size="md"
-              variant="primary"
-              disabled={isWorking || !code.trim()}
-              onClick={() => void handleExchangeCode()}
-            >
-              {isWorking ? "Submitting..." : "Submit Code"}
-            </Button>
             <Button
               size="md"
               variant="ghost"

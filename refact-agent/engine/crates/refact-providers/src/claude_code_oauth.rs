@@ -38,6 +38,7 @@ pub struct PkceSession {
     #[allow(dead_code)]
     pub mode: OAuthMode,
     pub provider_instance_id: String,
+    callback_listener: Option<tokio::task::AbortHandle>,
     pub created_at: i64,
 }
 
@@ -261,6 +262,7 @@ pub async fn start_oauth_session(
         mode,
         provider_instance_id: provider_instance_id.into(),
         created_at: chrono::Utc::now().timestamp(),
+        callback_listener: None,
     };
 
     let mut sessions = PENDING_SESSIONS.lock().await;
@@ -361,6 +363,53 @@ fn parse_code_and_state_input(input: &str) -> Result<(String, String), String> {
     }
 
     Err("Authorization input must include both code and state".to_string())
+}
+
+pub async fn attach_callback_listener(session_id: &str, listener: tokio::task::AbortHandle) {
+    if let Some(session) = PENDING_SESSIONS.lock().await.get_mut(session_id) {
+        session.callback_listener = Some(listener);
+    }
+}
+
+pub async fn exchange_callback_url(
+    http_client: &reqwest::Client,
+    session_id: &str,
+    callback_url: &str,
+    expected_provider: &str,
+    expected_mode: &OAuthMode,
+) -> Result<(OAuthTokens, String), String> {
+    let (session, code) = {
+        let mut sessions = PENDING_SESSIONS.lock().await;
+        prune_expired_sessions(&mut sessions);
+        let session = sessions
+            .get(session_id)
+            .filter(|session| {
+                session.provider_instance_id == expected_provider && &session.mode == expected_mode
+            })
+            .ok_or_else(|| "Invalid or expired OAuth session".to_string())?;
+        let response = crate::oauth_callback::parse_callback_url(
+            callback_url,
+            &session.redirect_uri,
+            &session.state,
+        )?;
+        let session = sessions
+            .remove(session_id)
+            .ok_or_else(|| "Invalid or expired OAuth session".to_string())?;
+        (session, response.code)
+    };
+    if let Some(listener) = &session.callback_listener {
+        listener.abort();
+    }
+    let state = session.state.clone();
+    exchange_code_with_session(
+        http_client,
+        session,
+        &code,
+        &state,
+        Some(expected_provider),
+        Some(expected_mode),
+    )
+    .await
 }
 
 pub async fn exchange_code(

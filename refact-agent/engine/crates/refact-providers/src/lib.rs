@@ -10,6 +10,8 @@ pub mod identity;
 pub mod instance;
 pub mod llm_http_retry;
 pub mod models_dev_provider;
+pub mod oauth_callback;
+pub mod oauth_device;
 pub mod oauth_refresh;
 mod registry;
 pub mod traits;

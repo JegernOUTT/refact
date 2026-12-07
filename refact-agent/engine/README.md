@@ -80,6 +80,12 @@ http://127.0.0.1:<http-port>/
 
 The embedded page uses `window.location.origin` for `/v1` API and SSE calls, so browser clients and LAN clients use the same engine origin that served the page. The engine also advertises a DNS-SD service named `_refact-lsp._tcp.local.` and logs the `http://<hostname>.local:<port>/` URL when mDNS starts successfully.
 
+### OAuth from another machine
+
+Some providers (Claude Code, OpenAI Codex, Google Antigravity, and xAI) redirect the browser to a loopback address after sign-in. Ordinary and LiteLLM-managed MCP integrations can also do this. If the browser cannot reach that address, copy the full URL from its address bar, open **Sign-in didn’t finish?** in Refact, and paste it there. Do not share the callback URL: it contains a one-time authorization code. OpenAI Codex and xAI offer device sign-in in the same recovery section. GitHub Copilot uses a device code from the start.
+
+Use a trusted HTTPS connection to Refact, or open the UI through an SSH local forward. For example, from the browser machine, forward the default daemon UI port with `ssh -N -L 127.0.0.1:8488:127.0.0.1:8488 user@server.local`, then open `http://127.0.0.1:8488/`, select your project, and start sign-in there. Substitute your actual UI port if it differs. Only forward the UI port for this workflow; paste the callback URL back into Refact. The form is intentionally unavailable on plain LAN HTTP.
+
 ## Refact daemon
 
 The `refact daemon` control plane exposes `/daemon/v1/*` endpoints for IDEs, the browser GUI, and CLI frontends that attach to daemon-managed workers. If daemon auth is enabled, mutating control routes and project proxy routes require the `Bearer` token from `daemon.json`. `GET /daemon/v1/status` is intentionally public and read-only: clients may use it for liveness and version discovery before they have loaded local credentials, while authenticated clients still send Bearer when they have one.

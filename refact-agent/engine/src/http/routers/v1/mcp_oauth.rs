@@ -342,7 +342,9 @@ fn native_callback_url(value: Option<&std::ffi::OsStr>, http_port: u16) -> Resul
 #[derive(Deserialize)]
 pub struct McpOAuthExchangeRequest {
     pub session_id: String,
+    #[serde(default)]
     pub code: String,
+    pub callback_url: Option<String>,
     #[serde(default)]
     pub iss: Option<String>,
 }
@@ -365,20 +367,54 @@ pub async fn handle_v1_mcp_oauth_exchange(
         ScratchError::new(StatusCode::NOT_FOUND, "No pending OAuth session".into())
     })?;
     validate_mcp_config_path(&gcx, &path).await?;
-    if gateway_oauth::has_session(&req.session_id).await {
+    let managed = gateway_oauth::has_session(&req.session_id).await;
+    let pasted = if let Some(callback_url) = &req.callback_url {
+        crate::http::oauth_transport::require_secure_exchange(&headers)?;
+        if !req.code.is_empty() || req.iss.is_some() {
+            return Err(ScratchError::new(
+                StatusCode::BAD_REQUEST,
+                "Supply a callback URL or a code and issuer, not both".into(),
+            ));
+        }
+        Some(
+            if managed {
+                gateway_oauth::parse_pending_callback(&req.session_id, callback_url).await
+            } else {
+                MCPOAuthSessionManager::parse_pending_callback(&req.session_id, callback_url).await
+            }
+            .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?,
+        )
+    } else {
+        None
+    };
+    let (code, issuer) = match &pasted {
+        Some(callback) => (callback.code.as_str(), callback.issuer.as_deref()),
+        None => (req.code.as_str(), req.iss.as_deref()),
+    };
+    let exchange_error = |error: String| {
+        ScratchError::new(
+            StatusCode::BAD_REQUEST,
+            if pasted.is_some() {
+                "Could not complete this OAuth callback. Start sign-in again.".into()
+            } else {
+                error
+            },
+        )
+    };
+    if managed {
         event_state::forget_oauth_flow(&gcx, &req.session_id);
-        let (tokens, config_path) =
-            gateway_oauth::complete_flow(&req.session_id, &req.code, req.iss.as_deref())
-                .await
-                .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
+        let (tokens, config_path) = gateway_oauth::complete_flow(&req.session_id, code, issuer)
+            .await
+            .map_err(exchange_error)?;
         event_state::oauth_token_changed(&gcx, &config_path, Some(&tokens));
         reload_mcp_integration(gcx, &config_path).await;
         return json_response(StatusCode::OK, &serde_json::json!({"success": true}));
     }
 
-    let (tokens, config_path) = MCPOAuthSessionManager::exchange_code(&req.session_id, &req.code, req.iss.as_deref())
-        .await
-        .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
+    let (tokens, config_path) =
+        MCPOAuthSessionManager::exchange_code(&req.session_id, code, issuer)
+            .await
+            .map_err(exchange_error)?;
 
     persist_native_tokens(&gcx, &config_path, &req.session_id, &tokens)
         .await
