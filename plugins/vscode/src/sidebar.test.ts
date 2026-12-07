@@ -8,9 +8,9 @@ import {
     resolveFilePathWithinWorkspace,
 } from "./sidebarPaths";
 import { webviewEndpointConfig } from "./sidebarConfig";
-import { backendConfigForStatus, effectiveLspPortForStatus } from "./backendStatus";
+import { backendConfigForStatus, effectiveLspPortForStatus, type RefactBackendConnectionStatus } from "./backendStatus";
 import { HostDecisionNotifications } from "./hostDecisions";
-import { HOST_DECISION_PARITY_CASES, decisionQuestionsDigest, sanitizeEngineBaseUrl } from "refact-chat-js/dist/events";
+import { HOST_DECISION_PARITY_CASES, decisionQuestionsDigest, ideIsChatReady, sanitizeEngineBaseUrl, updateConfig } from "refact-chat-js/dist/events";
 
 export function runSidebarPathBoundaryTests() {
     const workspaceRoot = path.resolve("/workspace/repo");
@@ -250,9 +250,14 @@ async function runBusPageGenerationTests() {
         loader._load = function(request: string, parent: { filename?: string }, isMain: boolean) {
             if (parent?.filename === modulePath) {
                 if (request === "vscode") {
-                    return { commands: { registerCommand: () => undefined }, Uri: { joinPath: (...parts: string[]) => parts.join("/") } };
+                    return {
+                        commands: { registerCommand: () => undefined },
+                        Uri: { joinPath: (...parts: string[]) => parts.join("/") },
+                        workspace: { getConfiguration: () => ({ get: () => undefined }) },
+                        extensions: { getExtension: () => undefined },
+                    };
                 }
-                if (request.startsWith("./") && request !== "./eventBus/relay") { return {}; }
+                if (request.startsWith("./") && !["./eventBus/relay", "./backendStatus", "./sidebarConfig", "./runtimeVersions"].includes(request)) { return {}; }
             }
             return originalLoad.call(this, request, parent, isMain);
         };
@@ -261,10 +266,20 @@ async function runBusPageGenerationTests() {
         const panel = Object.assign(Object.create(PanelWebview.prototype), {
             chatReadyGeneration: 0, queuedWebviewMessages: [], context: { extensionUri: "/extension" },
             bindDecisionScope: () => undefined, decisionNotifications: { reconnect: () => undefined },
-            handleEvents: () => assert.fail("bus messages must not fall through to the general handler"),
+            getActiveWorkspace: () => "repo",
+            sendCurrentProjectInfo: () => undefined, postActiveFileInfo: () => undefined, sendSnippetToChat: () => undefined,
+            handleEvents: (message: unknown) => {
+                assert.ok(ideIsChatReady.match(message), "bus messages must not fall through to the general handler");
+                return PanelWebview.prototype.handleEvents.call(panel, message);
+            },
         });
+        let backendStatus: RefactBackendConnectionStatus = "starting";
         const relays: Array<{ post: (message: unknown) => void; received: unknown[]; stopped: boolean }> = [];
         global.rust_binary_blob = {
+            backend_status: () => backendStatus,
+            get_port: () => 8488, daemon_control_port: () => 8488,
+            rust_url: () => "http://127.0.0.1:8488/p/sidebar-test/",
+            browser_url: () => "",
             open_bus_view: (post: (message: unknown) => void) => {
                 const relay = { post, received: [] as unknown[], stopped: false };
                 relays.push(relay);
@@ -276,7 +291,8 @@ async function runBusPageGenerationTests() {
         const posted: unknown[] = [];
         const view = {
             webview: {
-                html: "", asWebviewUri: (uri: string) => uri, postMessage: (message: unknown) => { posted.push(message); },
+                html: "", asWebviewUri: (uri: string) => uri,
+                postMessage: async (message: unknown) => { posted.push(message); return true; },
                 onDidReceiveMessage: (callback: typeof receive) => { receive = callback; },
             },
             onDidDispose: (callback: typeof dispose) => { dispose = callback; },
@@ -334,6 +350,19 @@ async function runBusPageGenerationTests() {
         relays[1].post(frame);
         assert.ok(newPage.accepts(posted[1]));
         assert.strictEqual((posted[1] as typeof frame).payload, frame.payload, "page fencing does not change the GUI wire payload");
+        const configUpdates = () => posted.filter(updateConfig.match).map(({ payload }) => ({
+            backendReady: payload.backendReady, connectionStatus: payload.connectionStatus,
+            lspPort: payload.lspPort, lspUrl: payload.lspUrl,
+        }));
+        panel.handleSettingsChange();
+        assert.deepStrictEqual(configUpdates(), [], "no config is posted before the current page signals chat ready");
+        backendStatus = "ready";
+        await newPage.send(ideIsChatReady.type, true);
+        assert.deepStrictEqual(configUpdates().slice(-1), [
+            { backendReady: true, connectionStatus: "ready", lspPort: 8488, lspUrl: "http://127.0.0.1:8488/p/sidebar-test/" },
+        ], "chat readiness publishes the latest host snapshot, even if an older update was queued");
+        assert.deepStrictEqual(relays[1].received, [], "chat readiness must not open the renderer relay");
+
         await newPage.send("eventBus/ready");
         assert.strictEqual(relays[1].received.length, 1);
         dispose();
@@ -347,4 +376,4 @@ async function runBusPageGenerationTests() {
     }
 }
 
-void test("bus relay is fenced by the active webview page", runBusPageGenerationTests);
+void test("sidebar page fences the relay and publishes ready config without opening it", runBusPageGenerationTests);
