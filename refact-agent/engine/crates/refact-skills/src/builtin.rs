@@ -239,6 +239,7 @@ inventory! {
     capabilities {
         "refact-agents",
         "refact-apps",
+        "refact-artifacts",
         "refact-browser-visual-qa",
         "refact-buddy",
         "refact-code-navigation",
@@ -249,11 +250,13 @@ inventory! {
         "refact-integrations-models",
         "refact-knowledge-history",
         "refact-python-code-mode",
+        "refact-review",
         "refact-shell-processes",
         "refact-skill-authoring",
         "refact-task-board",
         "refact-web-search",
         "refact-workspace-files",
+        "refact-worktrees",
     }
     workflows {
         "agent" => ("refact-workflow-agent", false, "plan-template.md"),

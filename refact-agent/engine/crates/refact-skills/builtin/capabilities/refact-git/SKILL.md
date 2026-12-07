@@ -16,3 +16,11 @@ if "git" in tools():
     r = await git("status")
     print(r["data"]["branch"] if r["ok"] else r["error"])
 ```
+
+## Establish an intent-specific comparison
+
+- Read `git("status")` first: name the checkout and head, distinguish staged, unstaged, untracked, conflicted, and withheld results, and keep unrelated changes separate. Use `git("diff", staged=True)` for the index and `git("diff", rev=...)` for an intended revision comparison; inspect the actual base/meaning of that comparison rather than calling every diff “the PR”.
+- Use `git("log", n=..., path=...)` for bounded file history and `git("show", rev, path)` for a precise committed preimage. Prefer literal checkout-relative paths and commit IDs when evidence must remain reproducible. Respect output/scope filtering; a limited result is not a clean tree or absent history.
+- The Python Git helper is read-only. Use the registered lifecycle for Refact worktree landing and authorized shell Git only when changes, staging or conflict resolution are required. Before any mutation, inspect the target, specify the intended files, and avoid reset, deletion, force-push or publishing merely to get a clean state.
+- Local branch and CI status are distinct. CI status/log inspection is read-only evidence of a particular run, ref and job, not authority to dispatch or publish. Report actual check runs, and never present a local commit or merge as a push or a green remote check.
+- `git("diff")` compares index to working tree; `staged=True` compares HEAD to index. `rev="A..B"` compares the two trees; `rev="A...B"` compares their merge base to B. `git("show", rev)` shows the first-parent patch; supply a path to read the historical file and inspect `exists`, `binary`, and truncation. `withheld_count` covers file admission, not redaction of commit messages or ref names.

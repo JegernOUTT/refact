@@ -4,6 +4,12 @@ Format references (consulted 2026-12-05): [Agent Skills specification](https://a
 
 The engine also supports [MCP-provided skills](../../../../docs/skills/mcp-skills.md) as a separate, remote-only source; they are not local packs.
 
+## Built-in capability discovery
+
+The shared Agent prompt tells the model to load relevant guides with native `activate_skill`. When automatic skill context is enabled and the request exposes that tool, the model-facing **Skill update** includes compact built-in capability headers (`builtin:capability:…`) and eligible workspace/installed headers. The catalog is bounded and can be omitted to fit the model’s context window. It is dynamic request context, not part of the frozen system-prompt preview. The model can explicitly list bundled guides with `activate_skill(name="builtin:catalog:capabilities")`.
+
+Only explicit activation loads a capability body. The listing does not offer engine-owned `builtin:workflow:…` packs; neither listing nor activation grants tools or changes approvals. `auto_trigger: off` disables the automatic listing and selection; explicitly authorized activation remains separate. MCP skill activation stays user-initiated through its slash command.
+
 ## Resolution
 
 - A root directly contains `<pack>/SKILL.md`; no recursive root search or arbitrary `.md` discovery. The filename is case-sensitive, including on case-insensitive filesystems. Hidden pack directories are ignored.

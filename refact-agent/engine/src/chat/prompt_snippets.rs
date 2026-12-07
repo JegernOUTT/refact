@@ -1,7 +1,7 @@
 pub use refact_chat_history::prompt_snippets::*;
 
 pub const PYTHON_TOOL_INSTRUCTIONS: &str = r#"## Python tool (Code Mode)
-`python` runs Python 3 in this chat's persistent session, with every other tool available as an async function. The runtime is Monty, a restricted Python: no third-party packages, no subprocess, no network, and only part of the standard library (the python tool description lists what is available). `os`, `re`, `json`, `Path` and `asyncio` are already imported.
+`python` runs Python 3 in this chat's persistent session, with the available tools bound as async functions. The runtime is Monty, a restricted Python: no third-party packages, no subprocess, no network, and only part of the standard library (the python tool description lists what is available). `os`, `re`, `json`, `Path` and `asyncio` are already imported.
 Use it when the work is mechanical: counting, filtering, parsing or aggregating data, loops over many files, bulk edits, and independent tool calls that can run together. For such work prefer one python call over many separate tool calls or a subagent. For one quick action, call the tool directly.
 - Call tools with keyword arguments and await them: %PYTHON_SINGLE_EXAMPLE%. Leave out optional arguments you do not need. %PYTHON_PARALLEL_EXAMPLE%.
 - Files: `read(path, start, end)` returns numbered lines (`read(p, -40)` is the tail), `grep(pattern, path, context=2)` searches a file or a folder, `replace(path, old, new)` swaps text that occurs exactly once and returns the diff. These three are plain calls, no `await`.
@@ -19,7 +19,9 @@ Use it when the work is mechanical: counting, filtering, parsing or aggregating 
 
 pub const PYTHON_LLM_BULLET: &str = "- More than about ten items to read and judge (files, log chunks, search hits)? Ask a model per item: `r = await llm(\"question\", schema={...})`, fanned out with `asyncio.gather`, and keep only the compact answers. No tools, no chat history, the cheap model by default; calls and tokens are budgeted per run.\n";
 
-pub const PYTHON_ENGINE_BULLET: &str = "- `await engine(\"settings.get\")` reads and changes the engine itself: settings, this chat, models, tools, indexes, agents, usage and more. `help(\"engine\")` lists the areas and functions. Reads run freely; every change asks the user first.\n";
+const LEGACY_PYTHON_ENGINE_BULLET: &str = "- `await engine(\"settings.get\")` reads and changes the engine itself: settings, this chat, models, tools, indexes, agents, usage and more. `help(\"engine\")` lists the areas and functions. Reads run freely; every change asks the user first.\n";
+
+pub const PYTHON_ENGINE_BULLET: &str = "- `await engine(\"settings.get\")` inspects settings when bound. `help(\"engine\")` lists the available areas and functions. Reads and mutations still follow their operation-specific scope and approval rules.\n";
 
 pub const PYTHON_RUN_BULLET: &str = "- Builds and tests: `r = await run(\"cargo test -p x\")` waits for the command and returns `exit_code`, `tail`, `problems` and the path of the full `log`. Use it instead of starting a process and polling it.\n";
 
@@ -50,7 +52,6 @@ pub(crate) fn code_mode_tool_instructions(
         String::new()
     };
     python_tool_instructions(names, llm, engine)
-        .replace("with every other tool available as an async function", "with the available tools bound as async functions")
         .replace("For such work prefer one python call over many separate tool calls or a subagent. For one quick action, call the tool directly.", &format!("{CODE_MODE_CALLS}{mcp} The only direct tools are {direct}."))
 }
 
@@ -90,6 +91,22 @@ pub(crate) fn python_instructions_range(text: &str) -> Option<std::ops::Range<us
                 std::borrow::Cow::Owned(format!(
                     "{before}{PYTHON_WRITE_GUIDANCE}- The python tool description lists{after}"
                 ))
+            } else {
+                section
+            };
+            let section =
+                if section.contains("with every other tool available as an async function") {
+                    std::borrow::Cow::Owned(section.replace(
+                        "with every other tool available as an async function",
+                        "with the available tools bound as async functions",
+                    ))
+                } else {
+                    section
+                };
+            let section = if section.contains(LEGACY_PYTHON_ENGINE_BULLET) {
+                std::borrow::Cow::Owned(
+                    section.replace(LEGACY_PYTHON_ENGINE_BULLET, PYTHON_ENGINE_BULLET),
+                )
             } else {
                 section
             };
@@ -229,7 +246,13 @@ mod python_examples_tests {
         let off = python_tool_instructions(&names, false, false);
         let on = code_mode_tool_instructions(&names, false, false, &["ask_questions".into()], true);
         let non_lazy = code_mode_tool_instructions(&names, false, false, &[], false);
-        for rendered in [&off, &on, &non_lazy] {
+        let historical_off = off.replace(
+            "with the available tools bound as async functions",
+            "with every other tool available as an async function",
+        );
+        let historical_engine = python_tool_instructions(&names, false, true)
+            .replace(PYTHON_ENGINE_BULLET, LEGACY_PYTHON_ENGINE_BULLET);
+        for rendered in [&off, &historical_off, &historical_engine, &on, &non_lazy] {
             for write_guidance in [
                 PYTHON_WRITE_GUIDANCE,
                 "- Direct file writes outside ARTIFACTS_DIR require auto-approval under this chat's write policy. If a direct write is blocked, call an editing tool for project changes. Tools called from a script follow their own approval rules.\n",
@@ -308,7 +331,7 @@ mod python_examples_tests {
     fn engine_bullet_is_present_only_when_reads_are_enabled() {
         for llm in [false, true] {
             let on = python_tool_instructions(&Default::default(), llm, true);
-            assert!(on.contains("- `await engine(\"settings.get\")` reads and changes the engine itself: settings, this chat, models, tools, indexes, agents, usage and more. `help(\"engine\")` lists the areas and functions. Reads run freely; every change asks the user first.\n- A list, a comparison"), "{on}");
+            assert!(on.contains(PYTHON_ENGINE_BULLET), "{on}");
             let off = python_tool_instructions(&Default::default(), llm, false);
             assert_eq!(on.replace(PYTHON_ENGINE_BULLET, ""), off);
             assert!(!off.contains("engine("));

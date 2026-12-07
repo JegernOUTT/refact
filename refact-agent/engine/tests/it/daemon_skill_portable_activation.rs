@@ -373,7 +373,12 @@ async fn daemon_skill_portable_activation_and_fork() {
     )
     .await;
     let model = next(&mut rx, "model tool offer").await;
-    assert!(!model.content().contains("PORTABLE-MODEL-BODY"));
+    let text = model.content();
+    assert!(!text.contains("PORTABLE-MODEL-BODY"));
+    assert!(text.contains("builtin:capability:refact-python-code-mode"));
+    assert!(text.contains("builtin:capability:refact-review"));
+    assert!(!text.contains("### Reading Code Mode results"));
+    assert!(!text.contains("builtin:workflow:refact-workflow-task-planner"));
     assert!(model.request["tools"]
         .as_array()
         .unwrap()

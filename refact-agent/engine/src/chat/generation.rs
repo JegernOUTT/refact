@@ -5139,8 +5139,10 @@ async fn run_llm_generation_with_progress(
         let mut update = None;
         let mut optional = None;
         if !session.has_pending_tool_result_window() {
-            let index = view.tools.iter().any(|tool| tool.name == "activate_skill")
-                .then_some(session.skill_model_index.as_str()).filter(|index| !index.is_empty());
+            let index = (model_rec.supports_tools
+                && view.tools.iter().any(|tool| tool.name == "activate_skill"))
+                .then_some(session.skill_model_index.as_str())
+                .filter(|index| !index.is_empty());
             let facts = session.skill_load_diagnostics.catalog.clone();
             update = crate::ext::skill_activation::next_skill_update_with_facts(
                 &messages, &session.active_skill_instances, index, &session.mcp_skill_index_servers, facts.clone(),
@@ -7979,7 +7981,7 @@ mod tests {
         )).unwrap();
     }
 
-    async fn workflow_test_provider(app: &AppState) -> tokio::task::JoinHandle<String> {
+    async fn workflow_test_provider(app: &AppState, supports_tools: bool) -> tokio::task::JoinHandle<String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("listener");
@@ -8014,7 +8016,7 @@ mod tests {
                     n_ctx: 128_000,
                     ..Default::default()
                 },
-                supports_tools: true,
+                supports_tools,
                 supports_agent: true,
                 ..Default::default()
             }),
@@ -8083,16 +8085,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fresh_chat_default_uses_resolved_agent_once_on_the_first_provider_request() {
+    async fn skill_catalog_on_first_agent_request_requires_provider_tools() {
+        check_first_agent_request(true, true).await;
+        check_first_agent_request(false, true).await;
+        check_first_agent_request(true, false).await;
+    }
+
+    async fn check_first_agent_request(supports_tools: bool, automatic_catalog: bool) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
         write_fake_workflow(&root, "refact-workflow-agent");
+        if automatic_catalog {
+            std::fs::write(root.join(".refact/skills.yaml"), "auto_trigger: index_only\n")
+                .unwrap();
+        }
         let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             temp.path().join("cache"), temp.path().join("config"),
         ).await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root];
         let app = AppState::from_gcx(gcx.clone()).await;
-        let provider = workflow_test_provider(&app).await;
+        let provider = workflow_test_provider(&app, supports_tools).await;
 
         let response = super::super::handlers::handle_v1_create_chat(
             axum::extract::State(app.clone()),
@@ -8126,6 +8138,10 @@ mod tests {
         assert!(!signature.is_empty());
         assert_eq!(request.matches(signature).count(), 1);
         assert!(!request.contains("FAKE WORKFLOW"));
+        let expect_catalog = supports_tools && automatic_catalog;
+        assert_eq!(request.contains("builtin:capability:refact-python-code-mode"), expect_catalog);
+        assert_eq!(request.contains("builtin:capability:refact-review"), expect_catalog);
+        assert!(!request.contains("### Reading Code Mode results"));
         let live = session.lock().await;
         assert_eq!(live.thread.primary_skill(), None);
     }
@@ -8148,7 +8164,7 @@ mod tests {
                 &session,
             ));
         }
-        let provider = workflow_test_provider(&app).await;
+        let provider = workflow_test_provider(&app, true).await;
         let binding = {
             let mut live = session.lock().await;
             assert_eq!(live.work_project_root.as_deref(), Some(root.as_path()));
@@ -8173,7 +8189,10 @@ mod tests {
         assert_eq!(request.matches("You run a code review beside a visual Review workspace").count(), 1);
         assert!(!request.contains("# Review workflow"));
         assert!(!request.contains("FAKE WORKFLOW"));
+        assert!(request.contains("builtin:capability:refact-python-code-mode"));
+        assert!(request.contains("builtin:capability:refact-review"));
         assert!(!request.contains("### Reading Code Mode results"));
+        assert!(!request.contains("## Active skill:"));
         let live = session.lock().await;
         let context_index = live
             .messages
@@ -8198,7 +8217,16 @@ mod tests {
             live.thread.primary_skill(),
             Some("builtin:workflow:refact-workflow-review")
         );
-        assert!(!live.messages.iter().any(crate::ext::skill_activation::is_skill_update));
+        let notices: Vec<_> = live
+            .messages
+            .iter()
+            .filter(|message| crate::ext::skill_activation::is_skill_update(message))
+            .collect();
+        assert_eq!(notices.len(), 1);
+        let notice = notices[0].content.content_text_only();
+        assert!(notice.contains("## Available skills"));
+        assert!(!notice.contains("builtin:workflow:refact-workflow-review"));
+        assert!(!notice.contains("## Active skill:"));
     }
 
     #[tokio::test]
@@ -8222,7 +8250,7 @@ mod tests {
         let session = crate::chat::get_or_create_session_with_trajectory(
             app.clone(), &app.chat.sessions, chat_id,
         ).await.unwrap();
-        let provider = workflow_test_provider(&app).await;
+        let provider = workflow_test_provider(&app, true).await;
         {
             let mut live = session.lock().await;
             assert_eq!(live.thread.primary_skill(), Some("builtin:workflow:refact-workflow-task-planner"));

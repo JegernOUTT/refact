@@ -14,7 +14,12 @@
         "refact-git",
         "refact-agents",
         "refact-codegraph-review",
-        "refact-apps"
+        "refact-review",
+        "refact-apps",
+        "refact-worktrees",
+        "refact-python-code-mode",
+        "refact-artifacts",
+        "refact-skill-authoring"
       ],
       "workflow_coverage": [
         "scoped execution",

@@ -81,18 +81,12 @@ Save an artifact when the user needs a file to open later. Write it under ARTIFA
 
 pub const ARTIFACTS_INSTRUCTIONS_FULL: &str = r#"## Artifacts for the user
 
-Artifacts are files you create only for the user to view, read or download: reports, HTML pages, charts and images, CSV or JSON exports, rendered diagrams, generated documents. Save every artifact in this chat's artifacts folder, never in the project tree:
+Save user-facing deliverables, not project files, under this chat’s artifacts directory:
 `{ARTIFACTS_DIR}`
 
-- Write artifacts with your file tools using absolute paths inside this folder, or with Python, where `ARTIFACTS_DIR` is the same folder. File tools create missing folders automatically; in Python, create missing parent folders with `Path(...).mkdir(parents=True, exist_ok=True)`.
-- Source code, tests, configs, repository documentation, AGENTS.md, skills, knowledge and task documents are project files, not artifacts: keep them in their usual project locations. Copy an artifact into the project only when the user asks.
-- Create an artifact only when a file serves the user better than an inline answer: large or downloadable results, standalone reports, data exports, images. Show small visuals inline with mermaid, svg or html fenced blocks instead. Do not create summary documents nobody asked for.
-- Use short descriptive kebab-case names with the correct extension and only letters, digits, `-`, `_`, `.` and `/` (for example `q3-sales-report.html`, `charts/latency-p95.png`). Group multi-file results in a subfolder.
-- When the user asks for changes, update the existing artifact in place. Write a new versioned file such as `q3-sales-report-v2.html` only when the user wants to keep the previous version.
-- Make HTML artifacts self-contained: inline all CSS and JavaScript and embed images as data URIs. The preview blocks network requests and does not load neighbouring files.
-- Delete temporary or intermediate files you created in this folder. Keep artifacts the user has already seen unless they ask you to remove them. The folder is deleted together with this chat.
-- Link every artifact you create or update in your reply: `[Short title](refact://artifact/{CHAT_ID}/<path inside the artifacts folder>)`, for example `[Q3 sales report](refact://artifact/{CHAT_ID}/q3-sales-report.html)`. A link on its own line shows a preview card, a link inside a sentence shows a compact file chip, and the user opens the file by clicking it. Never link artifacts by absolute path or `file://` URL.
-- When a subagent or tool reports artifact links, keep them unchanged in your reply so the user can open them.
+- Use inline content unless a downloadable or previewable file is useful. Use a permitted file tool or Python with `ARTIFACTS_DIR`; keep filenames short and HTML self-contained. The preview does not load neighboring or network assets.
+- Verify each deliverable. Link every artifact as `[Short title](refact://artifact/{CHAT_ID}/<path inside the artifacts folder>)`. A standalone link opens as a preview card; an inline link is a compact chip. Do not use host paths or `file://` links. Preserve the original links from subagents and tools.
+- Update an existing deliverable in place unless the user wants versions. Keep files the user has seen, remove only your intermediates, and remember that chat deletion removes its artifacts.
 "#;
 
 pub const ARTIFACTS_INSTRUCTIONS_READ_ONLY: &str = r#"## Artifacts for the user

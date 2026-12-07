@@ -16,3 +16,10 @@ if "codegraph_overview" in tools():
     r = await codegraph_overview()
     print(r["data"].get("index_state") if r["ok"] and r["data"] else r["error"])
 ```
+
+## Use graph results as leads, not proof
+
+- Start with `codegraph_overview` for index state and coverage, then choose `pr_blast` for changed-file neighborhoods, `code_health` for file-level structure, `code_map` for architecture, or `git_risk` for history-backed hotspots. Check each result for partial/stale state and truncation. Heuristic risk scores are prioritization, not findings or attribution.
+- Use `dead_code` and `code_duplication` to generate candidates. Check exports and external callers, generated code, test/feature gates, dynamic registration, and why similar code changes independently before proposing a removal or deduplication. No graph callers is insufficient evidence on its own.
+- Pin the review diff and compare returned paths/line ranges with source in the actual checkout. Open the changed hunk, immediate callers, cases that should remain rejected, and appropriate tests before reporting. If graph support is incomplete, use direct Git and text/symbol search and mark unverified coverage.
+- For adversarial review, Canvas evidence, and the full write-up, activate `builtin:capability:refact-review`. A source-backed graph lead and an executed reproduction are different evidence.

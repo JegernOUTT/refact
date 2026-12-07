@@ -3475,11 +3475,18 @@ async fn runner_model_turn_with_phase(
         });
         if let Some(owner) = workflow_owner {
             crate::ext::skill_activation::refresh_chat_skills(&app, owner).await;
+            let supports_tools = crate::tools::tools_list::provider_model_supports_tools(
+                &app, &config.model,
+            ).await;
             let live = owner.lock().await;
             let active_history = refact_core::active_context::active_context(messages)
                 .map_err(|error| error.to_string())?.messages;
-            let index = tools_subset.as_ref().is_some_and(|names| names.iter().any(|name| name == "activate_skill"))
-                .then_some(live.skill_model_index.as_str());
+            let index = (supports_tools
+                && !terminal_without_tools
+                && tools_subset.as_ref().is_some_and(|names| {
+                    names.iter().any(|name| name == "activate_skill")
+                }))
+            .then_some(live.skill_model_index.as_str());
             let update = crate::ext::skill_activation::next_skill_update(&active_history, &live.active_skill_instances, index);
             drop(live);
             if let Some(update) = update {

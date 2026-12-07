@@ -604,7 +604,11 @@ pub(crate) async fn resolve_chat_pin(
     Ok(active)
 }
 
-pub(super) async fn skill_projects(app: &AppState, thread: &refact_chat_api::ThreadParams, scope: Option<&ExecutionScope>) -> Vec<PathBuf> {
+pub(crate) async fn skill_projects(
+    app: &AppState,
+    thread: &refact_chat_api::ThreadParams,
+    scope: Option<&ExecutionScope>,
+) -> Vec<PathBuf> {
     if scope.is_some_and(ExecutionScope::is_enforced) {
         skill_project_dirs(app, scope).await
     } else if let Some(project) = thread
@@ -1010,18 +1014,32 @@ pub(crate) async fn refresh_chat_skills_for_generation(
 }
 
 /// Share local catalog accounting between ordinary refresh and installer discovery-only refresh.
-pub(crate) fn local_catalog(resolution: &refact_skills::SkillResolution) -> (String, Vec<String>, Vec<String>) {
-    let eligible: Vec<_> = resolution.indices().into_iter().filter(|index| {
-        !index.disable_model_invocation && resolution.winners.get(&index.name)
-            .is_some_and(|pack| diagnostics::requirements(&pack.full).is_ok()
-                && invocation_route(&pack.full).is_ok())
-    }).collect();
+pub(crate) fn local_catalog(
+    resolution: &refact_skills::SkillResolution,
+) -> (String, Vec<String>, Vec<String>) {
+    let mut eligible: Vec<_> = resolution
+        .available_indices()
+        .into_iter()
+        .filter(|index| {
+            !index.disable_model_invocation
+                && (matches!(index.source, CommandSource::BuiltinRefact)
+                    || resolution.winners.get(&index.name).is_some_and(|pack| {
+                        diagnostics::requirements(&pack.full).is_ok()
+                            && invocation_route(&pack.full).is_ok()
+                    }))
+        })
+        .collect();
     if eligible.is_empty() {
         return Default::default();
     }
+    eligible.sort_by_key(|index| !matches!(index.source, CommandSource::BuiltinRefact));
     let (text, offered) = super::skills_context::model_index_text(&eligible);
-    let omitted = eligible.iter().skip(offered.len()).take(diagnostics::MAX_CATALOG_OMISSIONS)
-        .map(|index| index.name.clone()).collect();
+    let omitted = eligible
+        .iter()
+        .skip(offered.len())
+        .take(diagnostics::MAX_CATALOG_OMISSIONS)
+        .map(|index| index.name.clone())
+        .collect();
     (text, offered, omitted)
 }
 
@@ -1509,6 +1527,67 @@ mod tests {
         // A fork can copy a preamble, but the old route cannot follow a mode change.
         assert_eq!(StartupWorkflow::from_preamble("task_planner", &resumed), None);
         assert_eq!(StartupWorkflow::from_preamble("plan", &resumed), None);
+    }
+
+    #[tokio::test]
+    async fn model_catalog_offers_shipped_capability_headers_without_activating_them() {
+        const PYTHON: &str = "builtin:capability:refact-python-code-mode";
+        const WORKFLOW: &str = "builtin:workflow:refact-workflow-task-planner";
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        write_pack(root, "workspace-guide", "", "LOCAL BODY SENTINEL");
+        write_pack(root, "manual-guide", "disable-model-invocation: true", "MANUAL BODY");
+        for i in 0..64 {
+            write_pack(root, &format!("z-guide-{i:02}"), "", "OTHER BODY");
+        }
+        let chat = insert_chat(&app, "capability-headers", root).await;
+        refresh_chat_skills(&app, &chat).await;
+        let offered = {
+            let live = chat.lock().await;
+            assert!(live.active_skill_instances.is_empty());
+            let facts = live.skill_load_diagnostics.catalog.clone();
+            let update = next_skill_update_with_facts(
+                &[],
+                &live.active_skill_instances,
+                Some(&live.skill_model_index),
+                &[],
+                facts.clone(),
+            )
+            .unwrap();
+            let text = update.content.content_text_only();
+            assert!(text.contains(PYTHON) && text.contains("workspace-guide"));
+            assert!(!text.contains(WORKFLOW) && !text.contains("manual-guide"));
+            assert!(!text.contains("## Active skill:") && !text.contains("LOCAL BODY SENTINEL"));
+            assert!(facts.offered.iter().any(|id| id == "workspace-guide"));
+            assert!(facts.omitted.iter().any(|id| id == "z-guide-63"));
+            assert!(!text.contains("z-guide-63"));
+            assert!(next_skill_update_with_facts(
+                &[update],
+                &[],
+                Some(&live.skill_model_index),
+                &[],
+                facts.clone(),
+            )
+            .is_none());
+            assert!(next_skill_update(&[], &[], None).is_none());
+            facts.offered
+        };
+        for entry in builtin::index()
+            .iter()
+            .filter(|entry| entry.kind == BuiltinSkillKind::Capability)
+        {
+            assert!(
+                offered.iter().any(|id| id == entry.id),
+                "missing header for {}",
+                entry.id,
+            );
+        }
+        std::fs::write(root.join(".refact/skills.yaml"), "auto_trigger: off\n").unwrap();
+        refresh_chat_skills(&app, &chat).await;
+        let live = chat.lock().await;
+        assert!(live.skill_model_index.is_empty());
+        assert!(live.skill_load_diagnostics.catalog.offered.is_empty());
     }
 
     #[tokio::test]

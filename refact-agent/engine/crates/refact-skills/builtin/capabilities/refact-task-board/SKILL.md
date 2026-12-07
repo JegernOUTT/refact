@@ -16,3 +16,11 @@ Inspect the discovery signature before supplying a real task ID:
 ```python
 help("board_discover") if "board_discover" in tools() else "Read the task in the board UI."
 ```
+
+## Plan and deliver under task custody
+
+1. Open or inspect the correct board and verify task/card identity, current ownership, dependencies, goal/plan and approved scope. Treat readiness as observed state; a copied plan or path supplies no authority. Give each card a bounded deliverable, evidence and a concrete acceptance test.
+2. Launch through the board using its current card/worker and checkout binding. Prefer disjoint edit scopes and explicit dependencies. Use the board’s planner/worker channel (`agent_ask_planner` / `planner_reply`) to resolve ownership or blockers; generic agents and chat mail cannot transfer card custody. Resolve or park blocked work rather than silently broadening it.
+3. Track the actual attempt and observed status. A worker can exit, report completion, or lose its checkout without the card being verified. Inspect current owner/lease, pending turns and verification evidence before reassigning or restarting; don't overwrite another attempt's effects. For workers, report changes and checks through the owning card's finish path, not as an ordinary chat merge.
+4. Verify the exact handed-off candidate in its authorized execution scope. Capture source/root/target revisions, required commands, evidence and outcomes. Use board-authorized verification and merge, not a stale path or ordinary chat landing; check retained checkout and ownership after any refusal. Distinguish reported completion, accepted verified handoff, and landed/verified-on-target.
+- Use `board_authority` to inspect owner and epoch; requesting a transfer does not change custody. A queued `spawn_agent` receipt can have no worktree yet; use `check_agents` and task-agent wait, not a second spawn. `task_verify_card` reruns verification. The dependency gate uses the `done` column, and `merge_agent` can return missing or failed verification as warnings; refuse to treat `done` or successful landing as proof of passed checks.

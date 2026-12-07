@@ -14,3 +14,11 @@ user-invocable: false
 ```python
 help("buddy_user_pref_list") if "buddy_user_pref_list" in tools() else "No Buddy preferences binding here."
 ```
+
+## Companion scope, context, and escalation
+
+- Check which Buddy functions are actually offered and which companion, project, or source chat is selected. A regular Agent, a Buddy interaction, and a launched Buddy workflow do not automatically share the same tool set, chat state, or authority.
+- Inspect a narrow slice of internal context or logs only to diagnose an identified symptom. Use controls, views, and setup actions for the user's next step, not to claim that they approved it or that setup succeeded. `ask_questions` is the native decision surface; a skipped question is not a default or consent.
+- Separate an observed preference from a durable profile claim or a contemporary user's explicit instruction. Save only useful information in its proper scope, with provenance; avoid copying secrets, whole chat logs, or temporary facts. Confirm recent settings from their source when they determine the outcome.
+- If the request needs a workflow outside the companion's authority, explain why and use only an explicit available escalation or ask the user to open the appropriate chat. Preserve the handoff ID and report whether the action was proposed, accepted, or actually running.
+- A source-bound Buddy conversation companion is read-only and uses bounded public excerpts from one project. It is not the operational Buddy toolbox. `buddy_launch_investigation` saves a new investigation chat; the user must open it to start work. On a stale/missing source, cite the observed limitation rather than guessing what happened.

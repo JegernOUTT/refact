@@ -512,6 +512,13 @@ impl NestedDispatcher {
 
     async fn refresh_installed_discovery(&self, latest: &Live, scope: Option<&ExecutionScope>) {
             // Refresh discovery only. The regular refresh can apply configured startup activations.
+            let app = &self.config.app;
+            let projects = crate::ext::skill_activation::skill_projects(app, &latest.1, scope).await;
+            if crate::ext::skills_context::load_skills_config(app, &projects).await.auto_trigger
+                == crate::ext::skills_context::SkillsAutoTrigger::Off
+            {
+                return;
+            }
             if let Ok(index) = self
                 .installed_for_discovery(scope, &latest.1.model)
                 .await

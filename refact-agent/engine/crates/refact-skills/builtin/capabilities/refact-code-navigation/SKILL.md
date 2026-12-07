@@ -21,3 +21,10 @@ if "search_pattern" in tools():
     else:
         print(r["error"])
 ```
+
+## Locate, inspect, and establish coverage
+
+1. Use `tree` for shape, `glob` for a path pattern, and `search_pattern` for text/regular expressions. Start with one subsystem root and a file filter; escape regex metacharacters when searching for literal code. For a rename or call-site audit, search both definitions and uses, including tests and configuration where relevant.
+2. Use `search_symbol_definition` for exact identifiers. A suggestion is not a definition. This lookup uses the graph index without waiting for it to finish; a missing result can mean indexing is incomplete or the parser did not extract the symbol. Fall back to a scoped text query and inspect real source in the current checkout.
+3. Follow results with `cat` or Python `read` for a precise range. For candidate-vs-base comparisons or stable references, use `git("show", rev, path)` instead of reading the current file. Workspace tools may see live editor content; name the revision or buffer context when it matters.
+4. Search is bounded by file, result and byte limits. Returned match counts are bounded findings, not proof of exhaustiveness; unreadable or oversized files may be skipped. Narrow by directory, extension and literal identifiers. A requested line range is applied after the file is opened; it does not necessarily bypass a whole-file byte cap. Do not equate no matches with absence when scope or coverage is uncertain.
