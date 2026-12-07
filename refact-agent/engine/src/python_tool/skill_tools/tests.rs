@@ -121,6 +121,29 @@ fn payload(messages: &[crate::call_validation::ChatMessage], expected: &str) {
 }
 
 #[tokio::test]
+async fn skill_flag_keeps_ordinary_discovery_but_hides_manifest_operations() {
+    let (dir, app, _) = fixture().await;
+    let app = with_tools(app);
+    let session = app.chat.sessions.committed_session(CHAT).unwrap();
+    session.lock().await.thread.code_mode_enabled = Some(true);
+    let _pack = pack(&app, &dir.path().join("project"), "library-a", "ARGS").await;
+    session.lock().await.thread.allow_skills_tools = false;
+    let script = r#"
+inventory = available_tools()
+assert inventory['python'] == tools()
+assert 'python' in inventory['native'] and 'python' not in tools()
+assert 'skill_search' in tools() and 'skill_inspect' in tools()
+assert 'skill_tool_search' not in tools() and 'skill_tool_call' not in tools()
+found = await skill_search(query='library-a')
+assert found['ok'], found
+assert 'library-a' in str(found['data']), found
+'ordinary-discovery-kept'
+"#;
+    let messages = execute(app, &[call("skill-opt-out", script, false)]).await;
+    payload(&messages, "ordinary-discovery-kept");
+}
+
+#[tokio::test]
 async fn skill_tools_search_call_collisions_staleness_and_person_only_approval() {
     let (dir, app, _) = fixture().await;
     let app = with_tools(app);
@@ -277,17 +300,14 @@ assert [tool['tool_name'] for tool in s['data']['tools']] == ['{B}']
 }
 
 #[tokio::test]
-async fn skill_tools_non_code_child_and_forged_native_are_closed() {
+async fn skill_tools_child_and_forged_native_are_closed() {
     let (dir, app, ctx) = fixture().await;
     let app = with_tools(app);
     let session = app.chat.sessions.committed_session(CHAT).unwrap();
     let project = dir.path().join("project");
     let _pack = pack(&app, &project, "library-a", "ARGS").await;
     let absent = "assert 'skill_tool_search' not in tools()\nassert 'skill_tool_call' not in tools()\nassert 'skill_search' not in tools()\nassert 'skill_inspect' not in tools()\nassert 'skill_enable' not in tools()\n'not-bound'";
-    payload(
-        &execute(app.clone(), &[call("native-python", absent, false)]).await,
-        "not-bound",
-    );
+    payload(&execute(app.clone(), &[call("root-python", "assert 'skill_tool_search' in tools()\n'bound'", false)]).await, "bound");
     {
         let mut live = session.lock().await;
         live.thread.code_mode_enabled = Some(true);
@@ -387,7 +407,7 @@ async fn skill_tools_non_code_child_and_forged_native_are_closed() {
         project: &project,
         run_model: "model",
     };
-    assert!(!super::RunSkillTools::bind(authority()).await.is_bound());
+    assert!(super::RunSkillTools::bind(authority()).await.is_bound());
     fs::remove_file(policy).unwrap();
     assert!(super::RunSkillTools::bind(authority()).await.is_bound());
     assert!(!super::RunSkillTools::bind(super::Authority {

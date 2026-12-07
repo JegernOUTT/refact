@@ -7,6 +7,7 @@ use refact_python_kernel::protocol::HostResult;
 use serde_json::{json, Value};
 
 use crate::call_validation::{ChatContent, ChatMessage, ReasoningEffort};
+use crate::subchat::{ToolsPolicy, AUXILIARY_TEXT_STEPS};
 
 pub const LLM_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -327,15 +328,58 @@ mod tests {
     }
 }
 
-struct Answer {
-    text: String,
-    input_tokens: u64,
-    output_tokens: u64,
+struct CallMeter<'a> {
+    inflight: &'a UsageSink,
+    budget: &'a LlmBudget,
+    record: &'a mut refact_chat_api::PythonCallRecord,
+}
+
+impl CallMeter<'_> {
+    fn finish_turn(&mut self, usage: Option<&crate::call_validation::ChatUsage>) -> usize {
+        let partial = take_partial(self.inflight);
+        let (input, output) = usage.map_or(partial, |usage| {
+            (
+                (usage.prompt_tokens
+                    + usage.cache_read_tokens.unwrap_or(0)
+                    + usage.cache_creation_tokens.unwrap_or(0)) as u64,
+                usage.completion_tokens as u64,
+            )
+        });
+        self.record.tokens_in = Some(self.record.tokens_in.unwrap_or(0) + input);
+        self.record.tokens_out = Some(self.record.tokens_out.unwrap_or(0) + output);
+        self.budget.input_tokens.fetch_add(input, Ordering::AcqRel);
+        self.budget.output_tokens.fetch_add(output, Ordering::AcqRel);
+        output as usize
+    }
+
+    fn exhausted(&self) -> bool {
+        self.budget.input_tokens.load(Ordering::Acquire)
+            + self.budget.output_tokens.load(Ordering::Acquire)
+            >= self.budget.max_tokens
+    }
 }
 
 enum Failure {
     Raise(&'static str, String, bool),
     Soft(String),
+}
+
+fn timeout_message(timeout: Duration) -> String {
+    format!("model call timed out after {} s", timeout.as_secs_f64())
+}
+
+fn soft_error(error: String) -> Failure {
+    Failure::Soft(refact_chat_api::diagnostics::safe_provider_error_diagnostic(&error))
+}
+
+impl Failure {
+    fn cancelled() -> Self {
+        Self::Raise("RuntimeError", "python run cancelled".into(), true)
+    }
+
+    fn timeout(timeout: Duration) -> Self {
+        Self::Soft(timeout_message(timeout))
+    }
 }
 
 impl super::dispatcher::NestedDispatcher {
@@ -376,11 +420,9 @@ impl super::dispatcher::NestedDispatcher {
         c.sink.call_started(&record);
         let mut log = json!({"seq":seq,"call_id":record.call_id,"tool":"llm"});
         let inflight = UsageSink::default();
-        let outcome = tokio::select! {
-            biased;
-            _ = c.cancel.cancelled() => Err(Failure::Raise("RuntimeError", "python run cancelled".into(), true)),
-            result = self.llm_inner(kwargs, too_large.as_deref(), &mut record, &mut log, &inflight) => result,
-        };
+        let outcome = self
+            .llm_inner(kwargs, too_large.as_deref(), &mut record, &mut log, &inflight)
+            .await;
         let (input, output) = take_partial(&inflight);
         if input + output > 0 {
             if let Some(budget) = &c.llm {
@@ -489,7 +531,11 @@ impl super::dispatcher::NestedDispatcher {
                 false,
             ));
         }
-        let model = self.llm_model(args.model.as_deref()).await?;
+        let model = tokio::select! {
+            biased;
+            _ = c.cancel.cancelled() => return Err(Failure::cancelled()),
+            result = self.llm_model(args.model.as_deref()) => result?,
+        };
         if budget
             .started
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -511,15 +557,15 @@ impl super::dispatcher::NestedDispatcher {
         log["model"] = json!(model_id);
         let _permit = tokio::select! {
             biased;
-            _ = c.cancel.cancelled() => return Err(Failure::Raise("RuntimeError", "python run cancelled".into(), true)),
+            _ = c.cancel.cancelled() => return Err(Failure::cancelled()),
             permit = self.parallel.acquire() => permit.map_err(|_| Failure::Raise("RuntimeError", "dispatcher closed".into(), true))?,
         };
         budget.calls.fetch_add(1, Ordering::AcqRel);
         budget.models.lock().unwrap().insert(model_id.clone());
-        let mut system = args.system.clone();
+        let mut task_context = args.system.clone();
         if let Some(schema) = &args.schema {
             let instruction = schema_instruction(schema);
-            system = Some(match system {
+            task_context = Some(match task_context {
                 Some(text) if !text.trim().is_empty() => format!("{text}\n\n{instruction}"),
                 _ => instruction,
             });
@@ -530,81 +576,56 @@ impl super::dispatcher::NestedDispatcher {
         let mut prompt = args.prompt.clone();
         let timeout = call_timeout(&c.chat_id);
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut tokens = (0u64, 0u64);
+        let mut meter = CallMeter { inflight, budget: &budget, record };
         let mut answers = Vec::new();
         let mut outcome: Result<(String, Option<Value>), String> = Err(String::new());
         for attempt in 0..2 {
-            let answer = match self
+            let text = match self
                 .llm_request(
-                    record.seq,
                     &model,
-                    system.as_deref(),
+                    task_context.as_deref(),
                     &prompt,
                     output_tokens(args.max_tokens, &model),
                     effort.clone(),
-                    inflight,
+                    &mut meter,
                     (deadline, timeout),
                 )
                 .await
             {
-                Ok(answer) => answer,
+                Ok(text) => text,
                 Err(Failure::Soft(error)) => {
-                    let (input, output) = take_partial(inflight);
-                    tokens.0 += input;
-                    tokens.1 += output;
-                    record.tokens_in = Some(tokens.0);
-                    record.tokens_out = Some(tokens.1);
-                    budget.input_tokens.fetch_add(input, Ordering::AcqRel);
-                    budget.output_tokens.fetch_add(output, Ordering::AcqRel);
+                    meter.finish_turn(None);
                     outcome = Err(error);
                     break;
                 }
-                Err(raise) => {
-                    record.tokens_in = Some(tokens.0);
-                    record.tokens_out = Some(tokens.1);
-                    return Err(raise);
-                }
+                Err(raise) => return Err(raise),
             };
-            take_partial(inflight);
-            tokens.0 += answer.input_tokens;
-            tokens.1 += answer.output_tokens;
-            // A Stop that drops this future later still finds this attempt's tokens in the record.
-            record.tokens_in = Some(tokens.0);
-            record.tokens_out = Some(tokens.1);
-            budget
-                .input_tokens
-                .fetch_add(answer.input_tokens, Ordering::AcqRel);
-            budget
-                .output_tokens
-                .fetch_add(answer.output_tokens, Ordering::AcqRel);
-            answers.push(answer.text.clone());
+            answers.push(text.clone());
             let Some(schema) = &args.schema else {
-                outcome = Ok((answer.text, None));
+                outcome = Ok((text, None));
                 break;
             };
             // Validation can be costly for hostile schemas; keep Stop able to end the run.
             let checked = {
-                let (schema, text) = (schema.clone(), answer.text.clone());
+                let (schema, text) = (schema.clone(), text.clone());
                 let task = tokio::task::spawn_blocking(move || check_answer(&schema, &text));
                 tokio::select! {
                     biased;
-                    _ = c.cancel.cancelled() => {
-                        record.tokens_in = Some(tokens.0);
-                        record.tokens_out = Some(tokens.1);
-                        return Err(Failure::Raise("RuntimeError", "python run cancelled".into(), true));
+                    _ = c.cancel.cancelled() => return Err(Failure::cancelled()),
+                    _ = tokio::time::sleep_until(deadline) => {
+                        outcome = Err(timeout_message(timeout));
+                        break;
                     }
                     result = task => result.unwrap_or_else(|e| Err(format!("validation failed: {e}"))),
                 }
             };
             match checked {
                 Ok(data) => {
-                    outcome = Ok((answer.text, Some(data)));
+                    outcome = Ok((text, Some(data)));
                     break;
                 }
                 Err(violations) if attempt == 0 => {
-                    let used = budget.input_tokens.load(Ordering::Acquire)
-                        + budget.output_tokens.load(Ordering::Acquire);
-                    if used >= budget.max_tokens {
+                    if meter.exhausted() {
                         outcome = Err(format!(
                             "response did not match schema: {violations} (no retry: llm token budget exhausted)"
                         ));
@@ -612,7 +633,7 @@ impl super::dispatcher::NestedDispatcher {
                     }
                     prompt = format!(
                         "{}\n\nYour previous answer did not match the JSON Schema:\n{}\nViolations: {violations}\nAnswer again with exactly one JSON value that matches the schema.",
-                        args.prompt, answer.text
+                        args.prompt, text
                     );
                 }
                 Err(violations) => {
@@ -621,8 +642,7 @@ impl super::dispatcher::NestedDispatcher {
                 }
             }
         }
-        record.tokens_in = Some(tokens.0);
-        record.tokens_out = Some(tokens.1);
+        let tokens = (record.tokens_in.unwrap_or(0), record.tokens_out.unwrap_or(0));
         let usage = json!({"input_tokens":tokens.0,"output_tokens":tokens.1});
         log["answers"] = json!(answers);
         log["usage"] = usage.clone();
@@ -680,105 +700,146 @@ impl super::dispatcher::NestedDispatcher {
 
     async fn llm_request(
         &self,
-        seq: u32,
         model: &crate::caps::ChatModelRecord,
-        system: Option<&str>,
+        task_context: Option<&str>,
         prompt: &str,
         max_tokens: usize,
         effort: Option<ReasoningEffort>,
-        inflight: &UsageSink,
+        meter: &mut CallMeter<'_>,
         (deadline, timeout): (tokio::time::Instant, Duration),
-    ) -> Result<Answer, Failure> {
+    ) -> Result<String, Failure> {
         let c = &self.config;
         let abort = abort_flag();
         // Every exit, including this future being dropped on Stop, aborts the provider request.
         let cancellation = c.cancel.child_token();
         let _abort_on_exit = AbortOnDrop(abort.clone(), cancellation.clone());
-        let (root, task_meta) = {
-            let context = c.ccx.lock().await;
-            (
-                Some(context.root_chat_id.clone())
-                    .filter(|id| !id.trim().is_empty())
-                    .unwrap_or_else(|| c.chat_id.clone()),
-                context.task_meta.clone(),
-            )
+        let stream_id = llm_stream_id(&c.chat_id, &c.run_id, meter.record.seq);
+        let setup = async {
+            let (root, task_meta, execution_scope, subchat_scope) = {
+                let context = c.ccx.lock().await;
+                (
+                    Some(context.root_chat_id.clone())
+                        .filter(|id| !id.trim().is_empty())
+                        .unwrap_or_else(|| c.chat_id.clone()),
+                    context.task_meta.clone(),
+                    context.execution_scope.clone(),
+                    context.subchat_scope.clone(),
+                )
+            };
+            let n_ctx = if model.base.n_ctx > 0 { model.base.n_ctx } else { 128_000 };
+            let subchat_scope = subchat_scope.unwrap_or_else(|| {
+                use crate::yaml_configs::mode_scope::ModeScope;
+                match &execution_scope {
+                    Some(scope) => ModeScope::for_detached_chat(&c.app.gcx, Some(scope.worktree())),
+                    None => ModeScope::Project(c.project_root.clone()),
+                }
+            });
+            let trace = refact_chat_api::ThreadParams {
+                id: stream_id.clone(),
+                root_chat_id: Some(root.clone()),
+                task_meta: task_meta.clone(),
+                worktree: execution_scope.as_ref().map(|scope| scope.worktree().clone()),
+                link_type: Some(crate::chat::trajectories::internal_trace_link_type("python_llm")),
+                admission_scope: Some(subchat_scope.to_admission()),
+                ..Default::default()
+            };
+            let mut context = crate::at_commands::at_commands::AtCommandsContext::new_with_abort_and_execution_scope(
+                c.app.clone(), n_ctx, 1, false, vec![], stream_id.clone(), Some(root),
+                model.base.id.clone(), task_meta, execution_scope, Some(abort.clone()),
+            ).await;
+            context.execution_cancellation = cancellation.clone();
+            context.child_tool_ceiling = Some(ToolsPolicy::None);
+            context.subchat_scope = Some(subchat_scope);
+            (Arc::new(tokio::sync::Mutex::new(context)), trace)
         };
-        let stream_id = llm_stream_id(&c.chat_id, &c.run_id, seq);
-        let n_ctx = if model.base.n_ctx > 0 {
-            model.base.n_ctx
-        } else {
-            128_000
+        let (ccx, trace) = tokio::select! {
+            biased;
+            _ = c.cancel.cancelled() => return Err(Failure::cancelled()),
+            _ = tokio::time::sleep_until(deadline) => return Err(Failure::timeout(timeout)),
+            ccx = setup => ccx,
         };
-        let ccx = Arc::new(tokio::sync::Mutex::new(
-            crate::at_commands::at_commands::AtCommandsContext::new_with_abort(
-                c.app.clone(),
-                n_ctx,
-                1,
-                false,
-                vec![],
-                stream_id.clone(),
-                Some(root),
-                model.base.id.clone(),
-                task_meta,
-                None,
-                Some(abort.clone()),
-            )
-            .await,
-        ));
-        ccx.lock().await.execution_cancellation = cancellation;
         let mut messages = Vec::new();
-        if let Some(system) = system.filter(|s| !s.trim().is_empty()) {
-            messages.push(ChatMessage::new("system".into(), system.into()));
+        if let Some(task_context) = task_context.filter(|s| !s.trim().is_empty()) {
+            messages.push(ChatMessage::new("cd_instruction".into(), task_context.into()));
         }
         messages.push(user_message(prompt));
-        let call = crate::subchat::subchat_stream(
-            ccx,
-            &model.base.id,
-            "agent",
-            messages,
-            vec![],
-            false,
-            None,
-            max_tokens,
-            effort,
-            crate::llm::params::CacheControl::Off,
-            false,
-            None,
-            true,
-        );
-        let call = crate::subchat::with_stream_usage(inflight.clone(), call);
-        let result = tokio::select! {
-            biased;
-            _ = c.cancel.cancelled() => {
-                abort.store(true, Ordering::Release);
-                Err(Failure::Raise("RuntimeError", "python run cancelled".into(), true))
-            }
-            outcome = tokio::time::timeout_at(deadline, call) => match outcome {
-                Err(_) => {
-                    abort.store(true, Ordering::Release);
-                    Err(Failure::Soft(format!("model call timed out after {} s", timeout.as_secs_f64())))
+        let result = async {
+            let mut remaining_output = max_tokens;
+            for step in 0..AUXILIARY_TEXT_STEPS {
+                let stream = crate::subchat::with_stream_usage(
+                    meter.inflight.clone(),
+                    crate::subchat::subchat_stream(
+                        ccx.clone(),
+                        &model.base.id,
+                        "agent",
+                        messages,
+                        vec![],
+                        false,
+                        None,
+                        remaining_output,
+                        effort.clone(),
+                        crate::llm::params::CacheControl::Off,
+                        false,
+                        None,
+                        false,
+                    ),
+                );
+                let choices = tokio::select! {
+                    biased;
+                    _ = c.cancel.cancelled() => return Err(Failure::cancelled()),
+                    _ = tokio::time::sleep_until(deadline) => return Err(Failure::timeout(timeout)),
+                    response = stream => response.map_err(soft_error)?,
+                };
+                let no_answer = || Failure::Soft("model returned no answer".into());
+                messages = choices.into_iter().next().ok_or_else(no_answer)?;
+                let reply = messages.last().filter(|m| m.role == "assistant").ok_or_else(no_answer)?;
+                // Account for each completed turn before tool dispatch or another stream. Stop
+                // can then record the interrupted stream's partial usage separately.
+                let turn_output = meter.finish_turn(reply.usage.as_ref());
+                if reply.tool_calls.as_ref().is_none_or(Vec::is_empty) {
+                    return Ok(reply.content.content_text_only());
                 }
-                Ok(Err(error)) => Err(Failure::Soft(
-                    refact_chat_api::diagnostics::safe_provider_error_diagnostic(&error),
-                )),
-                Ok(Ok(choices)) => {
-                    let reply = choices.into_iter().next().and_then(|m| m.into_iter().last());
-                    match reply.filter(|m| m.role == "assistant") {
-                        Some(reply) => {
-                            let usage = reply.usage.clone().unwrap_or_default();
-                            Ok(Answer {
-                                text: reply.content.content_text_only(),
-                                input_tokens: (usage.prompt_tokens
-                                    + usage.cache_read_tokens.unwrap_or(0)
-                                    + usage.cache_creation_tokens.unwrap_or(0)) as u64,
-                                output_tokens: usage.completion_tokens as u64,
-                            })
-                        }
-                        None => Err(Failure::Soft("model returned no answer".into())),
+                if !model.supports_tools || step + 1 == AUXILIARY_TEXT_STEPS {
+                    break;
+                }
+                remaining_output = remaining_output.saturating_sub(turn_output);
+                if remaining_output == 0 || meter.exhausted() {
+                    return Err(Failure::Soft("llm token budget exhausted before the final answer".into()));
+                }
+                let tools = crate::subchat::execute_pending_tool_calls(
+                    ccx.clone(), &model.base.id, "agent", messages, &ToolsPolicy::None,
+                    step, AUXILIARY_TEXT_STEPS, true, None, false, false, false, None,
+                );
+                tokio::pin!(tools);
+                // A dropped submit future detaches the foreground job. Cancel its owner and
+                // drain terminal dispatch before returning, using the outer Python run's tracked
+                // llm call task rather than spawning another task.
+                let (tool_result, interrupted) = tokio::select! {
+                    biased;
+                    _ = c.cancel.cancelled() => {
+                        cancellation.cancel();
+                        (tools.await, Some(Failure::cancelled()))
                     }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        cancellation.cancel();
+                        (tools.await, Some(Failure::timeout(timeout)))
+                    }
+                    result = &mut tools => (result, None),
+                };
+                // This detached id never points at the calling chat's worker or state.
+                let retired = crate::python_tool::workspace::PythonWorkspace::delete_for_chat(&c.app, &stream_id).await;
+                if let Some(failure) = interrupted {
+                    if let Err(error) = retired {
+                        tracing::warn!(%error, "cannot retire interrupted llm() Python workspace");
+                    }
+                    return Err(failure);
                 }
-            },
+                retired.map_err(soft_error)?;
+                messages = tool_result.map_err(soft_error)?;
+            }
+            Err(Failure::Soft("model returned tool calls instead of a final answer".into()))
         };
+        let result = crate::chat::trajectories::SUBCHAT_TRACE_THREAD.scope(Some(trace), result).await;
         crate::chat::stream_core::clear_unbound_openai_codex_websocket_session(&stream_id).await;
         result
     }

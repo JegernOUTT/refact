@@ -746,6 +746,7 @@ pub(crate) mod tests {
         .await;
         Arc::get_mut(&mut gcx).unwrap().hooks_config.enabled = enabled;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, dir.path()).await;
         let mut shell_policy = crate::tools::shell_gate::ShellGatePolicy::default();
         shell_policy.execution.foreground_timeout_secs = 20;
         crate::tools::shell_gate::save_policy(gcx.clone(), &shell_policy)

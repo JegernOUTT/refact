@@ -31,6 +31,9 @@ use super::preamble_hooks::{Hook, Installed, Point};
 #[path = "preamble_governance_tests.rs"]
 mod governance;
 
+#[path = "preamble_contract_wire_tests.rs"]
+mod contract_wire;
+
 struct Provider {
     model_id: String,
     requests: tokio::sync::mpsc::UnboundedReceiver<Value>,
@@ -307,14 +310,19 @@ async fn chat(
 }
 
 async fn command(app: &AppState, chat_id: &str, body: Value) -> axum::http::StatusCode {
-    crate::chat::handle_v1_chat_command(
+    let response = crate::chat::handle_v1_chat_command(
         axum::extract::State(app.clone()),
         axum::extract::Path(chat_id.to_owned()),
         body.to_string().into(),
     )
     .await
-    .unwrap()
-    .status()
+    .unwrap();
+    let status = response.status();
+    if !status.is_success() {
+        let reason = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        eprintln!("{chat_id}: {status}: {}", String::from_utf8_lossy(&reason));
+    }
+    status
 }
 
 /// Sends the prompt "hello" through the chat's queue: the Send is admitted with pinned
@@ -456,16 +464,47 @@ fn governing_system_prompt(request: &Value) -> String {
     text(&first["content"])
 }
 
-/// The request is exactly the governing system message followed by the prompt "hello".
+fn assert_base_system_prompt(request: &Value) {
+    assert_eq!(governing_system_prompt(request), crate::chat::prompts::BASE_SYSTEM_PROMPT);
+    assert_eq!(transcript(request).iter().filter(|(role, _)| role == "system").count(), 1, "{request}");
+}
+
+fn wire_context(request: &Value, context_role: &str) -> String {
+    transcript(request)
+        .into_iter()
+        .filter_map(|(role, text)| (role == context_role).then_some(text))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn assert_runtime_instruction(request: &Value, governing: &str) {
+    assert_base_system_prompt(request);
+    assert!(wire_context(request, "user").contains(governing), "{request}");
+}
+
+fn available_names(request: &Value) -> HashSet<String> {
+    assert_base_system_prompt(request);
+    let context = wire_context(request, "user");
+    context.lines().find_map(|line| line.strip_prefix("Available tools: "))
+        .and_then(|line| line.strip_suffix('.'))
+        .unwrap_or_else(|| panic!("missing named tool availability in {request}"))
+        .split(", ").map(str::to_owned).collect()
+}
+
+fn without_availability(request: &Value) -> Vec<(String, String)> {
+    transcript(request).into_iter().filter(|(role, text)| {
+        !(role == "user" && text.starts_with("## Tool availability\n"))
+    }).collect()
+}
+
+/// The stable head is followed by the pinned mode context and the original user message.
 fn assert_governed_prompt_only(request: &Value, governing: &str) {
-    let messages = transcript(request);
-    let roles = messages
-        .iter()
-        .map(|(role, _)| role.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(roles, ["system", "user"], "{request}");
-    assert!(messages[0].1.contains(governing), "{request}");
-    assert_eq!(messages[1].1, "hello", "{request}");
+    assert_base_system_prompt(request);
+    let messages = without_availability(request);
+    let roles = messages.iter().map(|(role, _)| role.as_str()).collect::<Vec<_>>();
+    assert_eq!(roles, ["system", "user", "user"], "{request}");
+    assert!(messages[1].1.contains(governing), "{request}");
+    assert_eq!(messages[2].1, "hello", "{request}");
 }
 
 fn assert_mode_unavailable(reason: &str, mode: &str) {
@@ -571,12 +610,33 @@ fn tool_names(reasons: &[PauseReason]) -> Vec<&str> {
 
 #[tokio::test]
 async fn unknown_delivery_continues_with_a_distinct_tool_free_reply() {
+    check_reconciliation_wire(false).await;
+}
+
+#[tokio::test]
+async fn companion_reconciliation_does_not_resend_source_context() {
+    check_reconciliation_wire(true).await;
+}
+
+async fn check_reconciliation_wire(companion: bool) {
     let (_temp, app, workspace) = fixture().await;
     write_mode(&workspace, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
     publish(&app).await;
     let (responses, rx) = tokio::sync::mpsc::unbounded_channel();
     let mut provider = provider_with_responses(&app, "reconciliation", true, Some(rx)).await;
-    let session = chat(&app, "reconciliation", GOVERNED_MODE, &provider.model_id, false, Some(&workspace)).await;
+    let session = if companion {
+        let source = chat(&app, "reconciliation-source", GOVERNED_MODE, &provider.model_id, false, Some(&workspace)).await;
+        source.lock().await.add_message(ChatMessage::new("assistant".into(), "PRIVATE-SOURCE-EXCERPT".into()));
+        let id = crate::buddy::companion::get_or_create(app.clone(), "reconciliation-source").await.unwrap().chat_id;
+        let session = crate::chat::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, &id).await.unwrap();
+        let mut live = session.lock().await;
+        live.thread.model = provider.model_id.clone();
+        live.add_message(ChatMessage::new("user".into(), "hello".into()));
+        drop(live);
+        session
+    } else {
+        chat(&app, "reconciliation", GOVERNED_MODE, &provider.model_id, false, Some(&workspace)).await
+    };
     {
         let caps = instant_settings::published_caps(&app.gcx).await.unwrap();
         let mut live = session.lock().await;
@@ -592,10 +652,15 @@ async fn unknown_delivery_continues_with_a_distinct_tool_free_reply() {
     let turn = spawn_turn(&app, &session).await;
     let original = provider.next_request("original reply").await;
     assert!(transcript(&original).iter().any(|(role, text)| role == "user" && text == "hello"));
+    if companion {
+        assert!(original.to_string().contains("PRIVATE-SOURCE-EXCERPT"), "{original}");
+    }
+    crate::python_tool::workspace::arm_save_fault(&workspace, "ready_timeout");
     responses.send(reply("data: {\"choices\":[]}\n\n")).unwrap();
     let follow_up = provider.next_request("independent reconciliation reply").await;
     let wire = follow_up.to_string();
     assert!(!wire.contains("hello"), "reconciliation replayed the original prompt");
+    assert!(!wire.contains("PRIVATE-SOURCE-EXCERPT"), "{follow_up}");
     let turns = transcript(&follow_up);
     assert_eq!(turns.len(), 2, "the recovery reply must carry only governing instructions and the notice");
     assert_eq!(turns[0].0, "system");
@@ -616,7 +681,24 @@ async fn unknown_delivery_continues_with_a_distinct_tool_free_reply() {
         .is_some_and(|event| event["payload"]["code"] == "delivery_unknown")).count(), 1);
     let answer = live.messages.iter().find(|message| message.content.content_text_only() == "Check existing results first.").unwrap();
     assert!(answer.tool_calls.is_none());
+    assert!(!answer.extra.contains_key(AVAILABILITY_SIGNATURE));
+    assert!(crate::python_tool::workspace::interrupted(&workspace, "ready_timeout"));
     assert!(!live.messages.iter().any(|message| message.role == "tool"));
+}
+
+#[tokio::test]
+async fn reconciliation_preflight_refusal_keeps_original_delivery_unknown() {
+    let (_temp, app, workspace) = fixture().await;
+    let mut live = new_session("reconcile-refusal", "ask", "test/model", false, Some(&workspace));
+    live.add_message(ChatMessage::new("user".into(), "original action".into()));
+    let notice = live.finish_recoverable_reply(RecoveryCode::DeliveryUnknown, DeliveryState::PossiblyDelivered, "Unknown delivery").unwrap();
+    DELIVERY_RECONCILIATION_NOTICE.scope(Some(notice.clone()), async {
+        finish_preamble_recovery(&mut live, PREAMBLE_SCOPE_CHANGED.into());
+    }).await;
+    let status = live.recovery_status(&app.gcx);
+    assert_eq!(status.notice_id, Some(notice));
+    assert_eq!(status.delivery_state, DeliveryState::PossiblyDelivered);
+    assert!(!status.safe_retry);
 }
 
 #[tokio::test]
@@ -739,11 +821,11 @@ async fn ordinary_edits_during_preparation_keep_the_pinned_governing_prompt() {
 }
 
 #[tokio::test]
-async fn removed_mode_with_a_concurrent_edit_refuses_before_any_request() {
+async fn admitted_mode_survives_removal_and_concurrent_edit_but_next_send_refuses() {
     let (_temp, app, workspace) = fixture().await;
     let mode_file = write_mode(&workspace, VANISHING_MODE, "VANISHING-PROMPT-3a9e", &[]);
     publish(&app).await;
-    let provider = provider(&app, "removed-edited").await;
+    let mut provider = provider(&app, "removed-edited").await;
     let session = register(
         &app,
         new_session(
@@ -755,27 +837,45 @@ async fn removed_mode_with_a_concurrent_edit_refuses_before_any_request() {
         ),
     )
     .await;
+    // Hold the processor so HTTP admits and pins the Send before policy removal.
+    let running = session.lock().await.queue_processor_running.clone();
+    running.store(true, Ordering::SeqCst);
+    queued_send(&app, &session, "send-before-removal").await;
+    assert!(session.lock().await.has_queued_settings_pin("send-before-removal"));
     remove_mode(&app, &mode_file).await;
     let (hook, calls) = editing(&app, &session, |call| {
         Some(json!({"temperature": 0.1 * call as f64}))
     });
     let _hook = hook_installation(&session, Point::BeforeInstall, hook).await;
-    queued_send(&app, &session, "send-removed-edited").await;
+    let queue = AbortOnDropHandle::new(tokio::spawn(crate::chat::process_command_queue(
+        app.clone(), session.clone(), running,
+    )));
+    let request = provider.next_request("the Send admitted before mode removal").await;
+    assert_governed_prompt_only(&request, "VANISHING-PROMPT-3a9e");
+    assert!(calls.load(Ordering::SeqCst) >= 1, "no installation point ran");
+    assert!(session.lock().await.thread.temperature.is_some(), "the edit never applied");
+    let status = command(&app, "removed-edited", json!({
+        "type": "user_message", "client_request_id": "send-after-removal", "content": "not admitted",
+    })).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    assert!(!session.lock().await.has_queued_settings_pin("send-after-removal"));
+    assert_eq!(provider.connections.load(Ordering::SeqCst), 1);
+    drop(queue);
+}
+
+async fn wait_for_recovery(session: &Arc<AMutex<ChatSession>>, code: &str) {
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            if session.lock().await.messages.iter().any(|m| {
-                m.extra.get("event").is_some_and(|e| e["source"] == "chat.recovery")
+            if let Some(event) = session.lock().await.messages.iter().find_map(|m| {
+                m.extra.get("event").filter(|e| e["source"] == "chat.recovery").cloned()
             }) {
+                assert_eq!(event["payload"]["code"], code, "{event}");
+                assert_eq!(event["payload"]["delivery_state"], "known_unsent", "{event}");
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-    }).await.expect("the removed mode must emit a recovery notice");
-    assert!(
-        calls.load(Ordering::SeqCst) >= 1,
-        "an installation point did not run"
-    );
-    assert_refused_without_request(&provider, &session, VANISHING_MODE).await;
+    }).await.expect("no reply recovery notice");
 }
 
 #[tokio::test]
@@ -799,39 +899,23 @@ async fn mode_change_after_the_pin_never_installs_another_modes_prompt() {
     let (hook, calls) = editing(&app, &session, |call| {
         (call == 1).then(|| json!({"mode": OTHER_MODE}))
     });
-    let _hook = hook_installation(&session, Point::BeforeInstall, hook).await;
+    let hook = hook_installation(&session, Point::BeforeInstall, hook).await;
     queued_send(&app, &session, "send-mode-change").await;
-    let request = provider
-        .next_request("a turn whose mode changed after the pin")
-        .await;
-    assert!(
-        calls.load(Ordering::SeqCst) >= 1,
-        "no installation point ran"
-    );
-    // The edit also records its mode-switch notice in the history; the turn stays governed by
-    // the pinned mode's prompt alone.
-    let messages = transcript(&request);
-    let systems = messages.iter().filter(|(role, _)| role == "system").count();
-    assert_eq!(
-        (messages[0].0.as_str(), systems),
-        ("system", 1),
-        "{request}"
-    );
-    assert!(messages[0].1.contains(GOVERNING_PROMPT), "{request}");
-    assert_eq!(
-        messages[1],
-        ("user".to_owned(), "hello".to_owned()),
-        "{request}"
-    );
-    assert!(
-        !request.to_string().contains("OTHER-PROMPT-91c4"),
-        "{request}"
-    );
-    assert_eq!(
-        session.lock().await.thread.mode,
-        OTHER_MODE,
-        "the mode change never applied"
-    );
+    wait_for_recovery(&session, "authority_changed").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the mode switch did not run");
+    assert_eq!(provider.connections.load(Ordering::SeqCst), 0);
+    {
+        let live = session.lock().await;
+        assert_eq!(live.thread.mode, OTHER_MODE);
+        assert!(live.messages.iter().all(|m| m.role != "system"));
+        assert!(live.messages.iter().any(|m| m.role == "user" && m.content.content_text_only() == "hello"));
+    }
+    drop(hook);
+
+    queued_send(&app, &session, "send-after-mode-change").await;
+    let request = provider.next_request("a fresh Send after the mode switch").await;
+    assert_runtime_instruction(&request, OTHER_PROMPT);
+    assert!(!request.to_string().contains(GOVERNING_PROMPT), "{request}");
 }
 
 // ---- Unrelated publications and freshness work never strip instructions ----
@@ -977,10 +1061,7 @@ async fn held_discovery_refresh_and_index_writer_serve_committed_instructions() 
         .next_request("first send while replacement discovery and an index writer are held")
         .await;
     let payload = request.to_string();
-    assert!(
-        governing_system_prompt(&request).contains(GOVERNING_PROMPT),
-        "{payload}"
-    );
+    assert_runtime_instruction(&request, GOVERNING_PROMPT);
     assert!(
         payload.contains(PROJECT_INSTRUCTION),
         "committed instruction missing: {payload}"
@@ -1151,7 +1232,10 @@ async fn removed_mode_refuses_tool_step_instead_of_applying_empty_rules() {
         .find(|message| message.role == "tool" && message.tool_call_id == "call-cat")
         .expect("the tool step recorded no result");
     let text = result.content.content_text_only();
-    assert_mode_unavailable(&text, VANISHING_MODE);
+    // The host policy check above still refuses the removed mode; provider-origin `cat`
+    // is now rejected even earlier because it is not in the native declaration set.
+    assert_eq!(result.extra["error_kind"], "tool_does_not_exist");
+    assert!(text.contains("Tool `cat` does not exist as a direct tool"), "{text}");
     assert!(
         !text.contains("TOOL-OUTPUT-SENTINEL-77aa"),
         "the tool ran: {text}"
@@ -1234,27 +1318,21 @@ async fn committed_mode_governs_first_send_until_republished_without_it() {
     );
 
     publish(&app).await;
+    // The never-sent chat still has its creation pin. The republish applies to subsequent
+    // Sends, not the first Send already authorized by that pin.
+    send_command(&app, &after, "first-send-after-republish").await;
+    let request = provider.next_request("first Send with its creation policy").await;
+    assert_governed_prompt_only(&request, COMMITTED_PROMPT);
     let connections = provider.connections.load(Ordering::SeqCst);
-    let mut events = after.lock().await.subscribe();
-    send_command(&app, &after, "send-after-republish").await;
-    let refusal = tokio::time::timeout(TIMEOUT, async {
-        loop {
-            let raw = events.recv().await.unwrap();
-            if let ChatEvent::MessageAdded {
-                message, ..
-            } = serde_json::from_str::<EventEnvelope>(&raw).unwrap().event
-            {
-                if message.role == "event" && message.extra["event"]["source"] == "chat.recovery" {
-                    return message.extra["event"].clone();
-                }
-            }
-        }
-    })
-    .await
-    .expect("the send after the republish was not refused");
-    assert_eq!(refusal["subkind"], "system_notice");
-    assert_eq!(refusal["payload"]["code"], "mode_unavailable");
-    assert_eq!(refusal["payload"]["delivery_state"], "known_unsent");
+    let chat_id = after.lock().await.chat_id.clone();
+    let response = crate::chat::handle_v1_chat_command(
+        axum::extract::State(app.clone()),
+        axum::extract::Path(chat_id),
+        json!({"type":"user_message", "client_request_id":"later-send-after-republish", "content":"not admitted"}).to_string().into(),
+    ).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+    let body: Value = serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap()).unwrap();
+    assert_eq!(body["code"], "mode_unavailable", "{body}");
     assert_eq!(provider.connections.load(Ordering::SeqCst), connections);
     let (asks, denials) = confirm(&app, &after, &provider.model_id).await;
     assert!(asks.is_empty(), "{asks:?}");
@@ -1349,7 +1427,10 @@ async fn two_projects_cold_b() -> (tempfile::TempDir, AppState, PathBuf, PathBuf
         GOVERNING_PROMPT,
         &[("cat", "ask"), ("tree", "deny")],
     );
-    publish(&app).await;
+    // Publish A without touching B's customization cache: the cold-scope test
+    // holds B's first registry load and expects an immediate refusal.
+    commit_registry(&app, &a).await;
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     (temp, app, a, b)
 }
 
@@ -1537,20 +1618,20 @@ fn answered_history(session: &mut ChatSession, system: Option<&str>) {
     assert!(provider_history_started(session));
 }
 
-/// The request is the governing system message followed by the untouched earlier exchange and
-/// the new prompt "hello".
+/// The stable head and pinned mode context precede the untouched earlier exchange and "hello".
 fn assert_governed_history(request: &Value, governing: &str) {
-    let messages = transcript(request);
-    assert_eq!(messages.len(), 4, "{request}");
-    assert_eq!(messages[0].0, "system", "{request}");
-    assert!(messages[0].1.contains(governing), "{request}");
+    assert_base_system_prompt(request);
+    let messages = without_availability(request);
+    assert_eq!(messages.len(), 5, "{request}");
+    assert_eq!(messages[1].0, "user", "{request}");
+    assert!(messages[1].1.contains(governing), "{request}");
     let rest = [
         ("user", "earlier question"),
         ("assistant", "earlier answer"),
         ("user", "hello"),
     ]
     .map(|(role, text)| (role.to_owned(), text.to_owned()));
-    assert_eq!(messages[1..], rest, "{request}");
+    assert_eq!(messages[2..], rest, "{request}");
 }
 
 #[tokio::test]
@@ -1604,10 +1685,7 @@ async fn empty_system_message_is_repaired_in_place_before_the_next_request() {
         .collect::<Vec<_>>();
     assert_eq!(systems.len(), 1, "the system message was duplicated");
     assert_eq!(systems[0].message_id, system_id);
-    assert!(systems[0]
-        .content
-        .content_text_only()
-        .contains(GOVERNING_PROMPT));
+    assert_eq!(systems[0].content.content_text_only(), crate::chat::prompts::BASE_SYSTEM_PROMPT);
 }
 
 #[tokio::test]
@@ -1639,17 +1717,15 @@ async fn tool_result_continuation_installs_the_missing_governing_prompt() {
     let request = provider
         .next_request("the continuation after a tool result")
         .await;
-    let messages = transcript(&request);
-    let roles = messages
-        .iter()
-        .map(|(role, _)| role.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(roles, ["system", "user", "assistant", "tool"], "{request}");
-    assert!(messages[0].1.contains(GOVERNING_PROMPT), "{request}");
-    assert_eq!(messages[1].1, "read the notes", "{request}");
-    assert_eq!(messages[3].1, "notes content", "{request}");
+    assert_base_system_prompt(&request);
+    let messages = without_availability(&request);
+    let roles = messages.iter().map(|(role, _)| role.as_str()).collect::<Vec<_>>();
+    assert_eq!(roles, ["system", "user", "user", "assistant", "tool"], "{request}");
+    assert!(messages[1].1.contains(GOVERNING_PROMPT), "{request}");
+    assert_eq!(messages[2].1, "read the notes", "{request}");
+    assert_eq!(messages[4].1, "notes content", "{request}");
     assert_eq!(
-        request["messages"][2]["tool_calls"][0]["id"], "call-cat",
+        request["messages"][3]["tool_calls"][0]["id"], "call-cat",
         "{request}"
     );
     finish(turn).await;
@@ -1674,12 +1750,11 @@ async fn an_explicitly_empty_mode_prompt_is_policy_not_a_refusal() {
     let request = provider
         .next_request("a fresh chat in a mode with an empty prompt")
         .await;
-    let messages = transcript(&request);
-    assert_eq!(
-        messages.last().unwrap(),
-        &("user".to_owned(), "hello".to_owned()),
-        "{request}"
-    );
+    assert_base_system_prompt(&request);
+    assert!(request.get("tools").is_none(), "text-only provider was given tools: {request}");
+    let messages = without_availability(&request);
+    assert_eq!(messages.len(), 2, "{request}");
+    assert_eq!(messages[1], ("user".to_owned(), "hello".to_owned()), "{request}");
     finish(turn).await;
 
     let mut restored = new_session(
@@ -1695,11 +1770,12 @@ async fn an_explicitly_empty_mode_prompt_is_policy_not_a_refusal() {
     let request = provider
         .next_request("a restored history in that mode")
         .await;
-    let roles = transcript(&request)
+    assert_base_system_prompt(&request);
+    let roles = without_availability(&request)
         .into_iter()
         .map(|(role, _)| role)
         .collect::<Vec<_>>();
-    assert_eq!(roles, ["user", "assistant", "user"], "{request}");
+    assert_eq!(roles, ["system", "user", "assistant", "user"], "{request}");
     for session in [fresh, restored] {
         let session = session.lock().await;
         assert_ne!(
@@ -1847,10 +1923,7 @@ async fn memories_skipped_while_the_index_is_busy_arrive_on_the_next_send() {
     let first = provider
         .next_request("a first send while the index is busy")
         .await;
-    assert!(
-        governing_system_prompt(&first).contains(GOVERNING_PROMPT),
-        "{first}"
-    );
+    assert_runtime_instruction(&first, GOVERNING_PROMPT);
     assert!(!first.to_string().contains(PROJECT_MEMORY), "{first}");
     wait_for_turn_end(&session).await;
     drop(writer);
@@ -1959,10 +2032,7 @@ async fn buddy_pulse_never_waits_for_an_index_writer() {
         .next_request("a send while an index writer is held")
         .await;
     let payload = request.to_string();
-    assert!(
-        governing_system_prompt(&request).contains(GOVERNING_PROMPT),
-        "{payload}"
-    );
+    assert_runtime_instruction(&request, GOVERNING_PROMPT);
     assert!(
         payload.contains("PROJECT LESSONS"),
         "the last pulse was not reused: {payload}"
@@ -2084,9 +2154,65 @@ async fn a_rootless_chat_resolves_in_the_scope_its_admission_uses() {
     queued_send(&app, &session, "send-rootless").await;
     let request = provider.next_request("a rootless chat's pinned Send").await;
     assert_governed_history(&request, GOVERNING_PROMPT);
+    assert_eq!(
+        session.lock().await.admission_scope,
+        Some(crate::yaml_configs::mode_scope::ModeScope::Project(workspace)),
+    );
     let (asks, denials) = confirm(&app, &session, &provider.model_id).await;
     assert_eq!(tool_names(&asks), ["cat"], "{asks:?} {denials:?}");
     assert_eq!(tool_names(&denials), ["tree"], "{denials:?}");
+}
+
+#[tokio::test]
+async fn rejected_first_send_does_not_bind_a_rootless_chat() {
+    use crate::yaml_configs::mode_scope::{mode_scope_of_chats, ModeScope};
+    let (_temp, app, a, b) = two_projects().await;
+    let mut provider = provider(&app, "rejected-first-send").await;
+    let session = register(&app, new_session(
+        "rejected-first-send", GOVERNED_MODE, &provider.model_id, false, None,
+    )).await;
+    let status = command(&app, "rejected-first-send", json!({
+        "type": "user_message", "client_request_id": "invalid-first", "content": "invalid",
+        "app_context_ids": [uuid::Uuid::new_v4().to_string()],
+    })).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    {
+        let live = session.lock().await;
+        assert_eq!(live.admission_scope, None, "the rejected Send pinned {a:?}");
+        assert!(live.messages.is_empty());
+        assert!(!live.has_queued_settings_pin("invalid-first"));
+    }
+    assert_eq!(provider.connections.load(Ordering::SeqCst), 0);
+
+    *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![b.clone()];
+    publish(&app).await;
+    queued_send(&app, &session, "valid-first").await;
+    let request = provider.next_request("first accepted Send in B").await;
+    assert_governed_prompt_only(&request, GOVERNING_PROMPT);
+    assert!(!request.to_string().contains(FOREIGN_PROMPT), "{request}");
+    let expected = ModeScope::Project(b);
+    assert_eq!(session.lock().await.admission_scope.as_ref(), Some(&expected));
+    assert_eq!(mode_scope_of_chats(&app.gcx, ["rejected-first-send"], None), Some(expected));
+}
+
+#[tokio::test]
+async fn bound_send_honors_its_committed_override_of_a_shipped_mode() {
+    let (_temp, app, a, b) = two_projects().await;
+    write_mode(&a, "explore", FOREIGN_PROMPT, &[("cat", "deny")]);
+    write_mode(&b, "explore", GOVERNING_PROMPT, &[("cat", "ask")]);
+    invalidate_customization_caches(&app.gcx, false);
+    publish(&app).await;
+    let mut provider = provider(&app, "scoped-shipped-override").await;
+    let session = register(&app, new_session(
+        "scoped-shipped-override", "explore", &provider.model_id, false, Some(&b),
+    )).await;
+    queued_send(&app, &session, "send-scoped-shipped-override").await;
+    let request = provider.next_request("a bound override of explore").await;
+    assert_governed_prompt_only(&request, GOVERNING_PROMPT);
+    assert!(!request.to_string().contains(FOREIGN_PROMPT), "{request}");
+    let (asks, denials) = confirm(&app, &session, &provider.model_id).await;
+    assert_eq!(tool_names(&asks), ["cat"], "{asks:?} {denials:?}");
+    assert!(denials.is_empty(), "{denials:?}");
 }
 
 /// Publishes the chat while its lock is held, so the store cannot record its root.
@@ -2252,10 +2378,10 @@ async fn staging_offers_a_chat_its_own_projects_modes_only() {
         json!({"mode": "a_only_fixture"}),
     )
     .await;
-    assert_ne!(
+    assert_eq!(
         status,
-        axum::http::StatusCode::OK,
-        "project A's mode was staged for a chat in B"
+        axum::http::StatusCode::CONFLICT,
+        "project A's mode was not rejected as unavailable to a chat in B"
     );
     assert_eq!(session.lock().await.thread.mode, GOVERNED_MODE);
     edit(
@@ -2269,11 +2395,8 @@ async fn staging_offers_a_chat_its_own_projects_modes_only() {
     let request = provider
         .next_request("a send in project B's own mode")
         .await;
-    // The mode switch also records its notice in the history.
-    let messages = transcript(&request);
-    assert_eq!(messages[0].0, "system", "{request}");
-    assert!(messages[0].1.contains("B-ONLY-PROMPT-51ad"), "{request}");
-    assert_eq!(messages.last().unwrap().1, "hello", "{request}");
+    assert_runtime_instruction(&request, "B-ONLY-PROMPT-51ad");
+    assert_eq!(without_availability(&request).last(), Some(&("user".into(), "hello".into())), "{request}");
     assert!(
         !request.to_string().contains("A-ONLY-PROMPT-51ad"),
         "{request}"
@@ -2349,7 +2472,19 @@ async fn persona_prompt(
         }
     };
     finish(turn).await;
-    governing_system_prompt(&request)
+    mode_context(&request)
+}
+
+fn mode_context(request: &Value) -> String {
+    assert_base_system_prompt(request);
+    let messages = without_availability(request);
+    assert_eq!(
+        messages.iter().map(|(role, _)| role.as_str()).collect::<Vec<_>>(),
+        ["system", "user", "user"],
+        "{request}"
+    );
+    assert_eq!(messages[2].1, "hello", "{request}");
+    messages[1].1.clone()
 }
 
 #[tokio::test]
@@ -2398,6 +2533,7 @@ async fn cold_buddy_persona_never_waits_and_a_later_send_can_render_it() {
     let mode = "cold_persona_fixture";
     write_mode(&workspace, mode, "COLD-PERSONA %BUDDY_PERSONALITY%", &[]);
     write_mode(&foreign_root, mode, "FOREIGN-COLD-PERSONA %BUDDY_PERSONALITY%", &[]);
+    commit_registry(&app, &foreign_root).await;
     publish(&app).await;
     let mut provider = provider(&app, "cold-persona").await;
 
@@ -2420,7 +2556,7 @@ async fn cold_buddy_persona_never_waits_and_a_later_send_can_render_it() {
     let request = tokio::time::timeout(std::time::Duration::from_secs(2),
         provider.next_request("a first Send while the cold Buddy service is still locked"))
         .await.expect("cold first Send waited on live Buddy");
-    let prompt = governing_system_prompt(&request);
+    let prompt = mode_context(&request);
     assert_eq!(prompt.trim(), "COLD-PERSONA", "cold Send borrowed a persona: {prompt}");
     drop(held);
     finish(turn).await;
@@ -2468,17 +2604,25 @@ async fn stateless_child_provider_uses_its_parent_scope_not_the_active_project()
     const B_MEMORY: &str = "WIRE-B-MEMORY-1028";
     let (temp, app, a) = fixture().await;
     let b = project(&temp, "wire-project-b");
+    // Both projects can send through mandatory Python, but A remains the fresh-chat scope.
+    *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![a.clone(), b.clone()];
     let mut provider = provider_with(&app, "stateless-child-scope", true).await;
     for (root, marker, tokens) in [(&a, "WIRE-A", 613), (&b, "WIRE-B", 731)] {
-        write_mode(root, MODE, &format!("{marker}-SYSTEM %BUDDY_PERSONALITY%"), &[]);
+        let mode = write_mode(root, MODE, &format!("{marker}-SYSTEM %BUDDY_PERSONALITY%"), &[]);
+        if root == &b {
+            let yaml = std::fs::read_to_string(&mode).unwrap()
+                .replace("[cat, tree]", &format!("[cat, tree, {SUBAGENT}]"));
+            std::fs::write(mode, yaml).unwrap();
+        }
         let subagents = root.join(".refact/subagents");
         std::fs::create_dir_all(&subagents).unwrap();
         std::fs::write(
             subagents.join(format!("{SUBAGENT}.yaml")),
-            format!("schema_version: 1\nid: {SUBAGENT}\ndescription: {marker}-TOOL\nexpose_as_tool: true\nsubchat:\n  model: {}\n  n_ctx: 8192\n  max_new_tokens: {tokens}\n", provider.model_id),
+            format!("schema_version: 1\nid: {SUBAGENT}\ndescription: {marker}-TOOL\nexpose_as_tool: true\nsubchat:\n  model: {}\n  n_ctx: 32768\n  max_new_tokens: {tokens}\n", provider.model_id),
         ).unwrap();
     }
     publish(&app).await;
+    commit_registry(&app, &b).await;
 
     seed_project_memory(&app, &a).await;
     let b_card = b.join(".refact/knowledge/wire-b.md");
@@ -2507,10 +2651,16 @@ async fn stateless_child_provider_uses_its_parent_scope_not_the_active_project()
             crate::buddy::runtime_queue::RuntimeQueue::new(), tx, None,
         ));
         let parent_id = format!("{marker}-parent");
-        let system = persona_prompt(&app, &mut provider, &parent_id, MODE, root, None).await;
-        if root == &b {
-            assert!(system.contains("WIRE-B-PERSONA"), "{system}");
-        }
+        let session = chat(&app, &parent_id, MODE, &provider.model_id, false, Some(root)).await;
+        let mut turn = spawn_turn(&app, &session).await;
+        let request = tokio::select! {
+            biased;
+            request = provider.next_request(&parent_id) => request,
+            result = &mut turn => panic!("parent {parent_id} finished before a provider request: {result:?}"),
+        };
+        assert_runtime_instruction(&request, &format!("{marker}-SYSTEM"));
+        assert_runtime_instruction(&request, &format!("{marker}-PERSONA"));
+        finish(turn).await;
     }
 
     let parent = Some("WIRE-B-parent".to_owned());
@@ -2519,20 +2669,24 @@ async fn stateless_child_provider_uses_its_parent_scope_not_the_active_project()
         app.gcx.clone(), SUBAGENT, false, Some(id.into()), None, parent.clone(), None, parent,
         Some(vec![SUBAGENT.into()]), 1, true, None, MODE.into(), None, None, None, None, None, 1,
     ).await.unwrap();
-    let child = {
+    let mut child = {
         let gcx = app.gcx.clone();
         AbortOnDropHandle::new(tokio::spawn(async move {
             crate::subchat::run_subchat(gcx, vec![ChatMessage::new("user".into(), "child question".into())], config).await
         }))
     };
-    let request = provider.next_request("the bound stateless child").await;
-    let system = governing_system_prompt(&request);
-    assert!(system.contains("WIRE-B-SYSTEM"), "{request}");
-    assert!(system.contains("WIRE-B-PERSONA"), "{request}");
+    let request = tokio::select! {
+        biased;
+        request = provider.next_request("the bound stateless child") => request,
+        result = &mut child => panic!("stateless child finished before a provider request: {:?}", result.map(|result| result.map(|_| ()))),
+    };
+    assert_base_system_prompt(&request);
+    let context = wire_context(&request, "user");
+    assert_eq!(context.matches("WIRE-B-SYSTEM").count(), 1, "{request}");
+    assert_eq!(context.matches("WIRE-B-PERSONA").count(), 1, "{request}");
     assert_eq!(request["max_tokens"], 731, "{request}");
-    assert!(request["tools"].as_array().unwrap().iter().any(|tool|
-        tool["function"]["name"] == SUBAGENT && tool["function"]["description"] == "WIRE-B-TOOL"
-    ), "{request}");
+    assert_eq!(request["tools"], json!(crate::tools::tools_list::provider_tool_specs(true)));
+    assert!(available_names(&request).contains(SUBAGENT), "{request}");
     let wire = request.to_string();
     assert!(wire.contains(B_MEMORY), "{request}");
     assert!(!wire.contains("WIRE-A-") && !wire.contains(PROJECT_MEMORY), "{request}");
@@ -2556,13 +2710,15 @@ async fn detached_provider_status_catalog_and_prompt_use_admission_not_the_activ
             format!("python_tool_enabled: {enabled}\n")).unwrap();
     }
     publish(&app).await;
+    // B is deliberately not open; prime its policy without changing the active project.
+    commit_registry(&app, &b).await;
     let mut thread = ThreadParams {
         id: "detached-provider-scope".into(), mode: MODE.into(), code_mode_enabled: Some(true),
         admission_scope: Some(refact_chat_api::AdmissionScope::Project { root: b }),
         ..Default::default()
     };
     let status = crate::tools::tools_list::code_mode_status(&app, &thread, true, true, true).await.unwrap();
-    assert_eq!(status.reason.as_deref(), Some("Python is disabled for this project."));
+    assert!(status.active, "legacy project opt-out must not disable Python: {status:?}");
     let catalog = crate::tools::tools_list::chat_execution_catalog(&app, &thread, None).await;
     let names = catalog.index.tools.iter().map(|tool| tool.name.as_str()).collect::<HashSet<_>>();
     assert!(names.contains("tree") && !names.contains("cat"), "{names:?}");
@@ -2677,37 +2833,54 @@ async fn subchat_reactive_compaction_uses_admitted_scope_after_trace_owner_remov
         let dir = root.join(".refact/subagents");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("mode_transition.yaml"), format!(
-            "schema_version: 1\nid: mode_transition\nsubchat:\n  n_ctx: 8192\n  max_new_tokens: 512\nmessages:\n  user_template: '{marker} {{target_mode}}'\n"
+            "schema_version: 1\nid: mode_transition\nsubchat:\n  n_ctx: 32768\n  max_new_tokens: 512\nmessages:\n  user_template: '{marker} {{target_mode}}'\n"
         )).unwrap();
     }
+    // two_projects already committed both registries, before these overrides existed.
+    invalidate_customization_caches(&app.gcx, false);
     publish(&app).await;
+    commit_registry(&app, &b).await;
+    for (root, marker) in [(&a, "COMPACTION-A"), (&b, "COMPACTION-B")] {
+        let committed = crate::yaml_configs::mode_scope::committed_subagent_config(
+            &app.gcx, &ModeScope::Project(root.clone()), "mode_transition", None,
+        ).await.unwrap();
+        assert_eq!(committed.messages.user_template.as_deref(), Some(format!("{marker} {{target_mode}}").as_str()));
+    }
     let (respond, responses) = tokio::sync::mpsc::unbounded_channel();
     let mut provider = provider_with_responses(&app, "compaction-scope", true, Some(responses)).await;
     let root_id = "compaction-a-trace-owner";
     let root = chat(&app, root_id, GOVERNED_MODE, &provider.model_id, false, Some(&a)).await;
     let mut config = minimal_config("compaction-b-child", "compaction-b-parent");
+    config.n_ctx = 32768;
     config.stateful = false;
     config.model = provider.model_id.clone();
     config.mode = GOVERNED_MODE.into();
     config.trace_parent = TraceParent::rooted("compaction-b-parent", root_id);
     config.bound_scope = Some(ModeScope::Project(b));
     let gcx = app.gcx.clone();
-    let run = AbortOnDropHandle::new(tokio::spawn(async move {
+    let mut run = AbortOnDropHandle::new(tokio::spawn(async move {
         run_subchat(gcx, vec![
             ChatMessage::new("system".into(), "EXACT-B-CHILD-SYSTEM".into()),
             ChatMessage::new("user".into(), "Finish the task".into()),
         ], config).await
     }));
     let first = provider.next_request("the first child turn").await;
-    assert_eq!(governing_system_prompt(&first), "EXACT-B-CHILD-SYSTEM");
+    assert_runtime_instruction(&first, "EXACT-B-CHILD-SYSTEM");
     assert!(app.chat.sessions.write().await.remove_if_owner(root_id, &root).is_some());
     let rejection = r#"{"error":{"message":"This model's maximum context length was exceeded","type":"invalid_request_error","code":"context_length_exceeded"}}"#;
     respond.send(format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rejection}", rejection.len())).unwrap();
 
-    let analysis = provider.next_request("reactive reconstruction").await;
-    assert_eq!(transcript(&analysis), vec![("user".into(), format!(
+    let analysis = tokio::select! {
+        biased;
+        request = provider.next_request("reactive reconstruction") => request,
+        result = &mut run => panic!("child finished before reactive reconstruction: {:?}", result.map(|result| result.map(|_| ()))),
+    };
+    assert_base_system_prompt(&analysis);
+    let analysis_context = wire_context(&analysis, "user");
+    assert_eq!(analysis_context.matches(&format!(
         "COMPACTION-B {GOVERNED_MODE}\nCaller preservation hints (source-grounded only): "
-    ))]);
+    )).count(), 1, "{analysis}");
+    assert!(!analysis.to_string().contains("COMPACTION-A"), "{analysis}");
     let success = |content: &str| {
         let delta = json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":"stop"}]});
         let body = format!("data: {delta}\n\ndata: [DONE]\n\n");
@@ -2715,7 +2888,9 @@ async fn subchat_reactive_compaction_uses_admitted_scope_after_trace_owner_remov
     };
     respond.send(success("<summary>Continue the task.</summary><handoff_message>Finish the task.</handoff_message>")).unwrap();
     let retry = provider.next_request("the single compacted child retry").await;
-    assert_eq!(governing_system_prompt(&retry), "EXACT-B-CHILD-SYSTEM");
+    assert_runtime_instruction(&retry, "EXACT-B-CHILD-SYSTEM");
+    assert_runtime_instruction(&retry, "Continue the task.");
+    assert_eq!(retry["tools"], first["tools"], "compaction changed static declarations");
     assert!(!retry.to_string().contains("COMPACTION-A"), "{retry}");
     respond.send(success("done")).unwrap();
     let result = tokio::time::timeout(TIMEOUT, run).await.unwrap().unwrap().unwrap();
@@ -2736,7 +2911,8 @@ async fn r11_send_retains_committed_mode_for_nested_python_status() {
     let mode = write_mode(&root, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
     let yaml = std::fs::read_to_string(&mode).unwrap();
     std::fs::write(&mode, yaml.replace("tools: [cat, tree]", "tools: [python]")).unwrap();
-    std::fs::write(root.join(".refact/coordination.yaml"), "python_tool_enabled: true\n").unwrap();
+    // A valid legacy project opt-out cannot suppress a live canonical Python call.
+    std::fs::write(root.join(".refact/coordination.yaml"), "python_tool_enabled: false\n").unwrap();
     publish(&app).await;
     commit_registry(&app, &root).await;
     let (respond, responses) = tokio::sync::mpsc::unbounded_channel();
@@ -2749,7 +2925,7 @@ async fn r11_send_retains_committed_mode_for_nested_python_status() {
     };
     queued_send(&app, &session, "r11-python-send").await;
     let first = provider.next_request("the admitted Python turn").await;
-    assert!(first["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "python"), "{first}");
+    assert_eq!(first["tools"], json!(crate::tools::tools_list::provider_tool_specs(true)));
     let arguments = json!({"code":"s = await engine('session.status')\nassert s['data']['status'] == 'running'\nprint('r11-mode-policy-ok')"}).to_string();
     respond.send(sse(json!({"tool_calls":[{"index":0,"id":"call-r11-python","type":"function","function":{"name":"python","arguments":arguments}}]}), "tool_calls")).unwrap();
     let second = provider.next_request("the Python result under the admitted scope").await;
@@ -2862,10 +3038,12 @@ pub(super) mod confirmed {
         else {
             return;
         };
-        let prompt = messages
-            .iter()
-            .find(|message| message.role == "system")
-            .unwrap();
+        let head = messages.first().expect("prepared preamble");
+        assert_eq!(head.role, "system");
+        assert_eq!(head.content.content_text_only(), crate::chat::prompts::BASE_SYSTEM_PROMPT);
+        let prompt = messages.iter().find(|message| {
+            message.role == "cd_instruction" && message.content.content_text_only().contains(PROMPT)
+        }).expect("prepared committed mode context");
         entered.send(prompt.content.content_text_only()).unwrap();
         release.await.unwrap();
     }
@@ -3019,16 +3197,16 @@ pub(super) mod confirmed {
             .filter(|message| message.role == "system");
         if movement.retains_prompt() {
             assert!(outcome.is_ok());
-            assert!(
-                prompt.is_some_and(|message| message.content.content_text_only().contains(PROMPT)),
-                "{movement:?} discarded the computed system prompt"
-            );
+            assert!(prompt.is_some_and(|message| message.content.content_text_only() == crate::chat::prompts::BASE_SYSTEM_PROMPT));
+            assert!(live.messages.iter().any(|message| {
+                message.role == "cd_instruction" && message.content.content_text_only().contains(PROMPT)
+            }), "{movement:?} discarded the computed mode context");
         } else {
             assert!(outcome.is_err());
-            assert!(
-                prompt.is_none(),
-                "{movement:?} installed stale system prompt"
-            );
+            assert!(prompt.is_none(), "{movement:?} installed a stale system prompt");
+            assert!(live.messages.iter().all(|message| {
+                message.role != "cd_instruction" || !message.content.content_text_only().contains(PROMPT)
+            }), "{movement:?} installed stale mode context");
         }
     }
 
@@ -3121,12 +3299,7 @@ pub(super) mod confirmed {
         .await;
         if movement.retains_prompt() {
             let wire = observed.expect("admitted turn must send its prompt");
-            assert!(
-                wire["messages"].as_array().unwrap().iter().any(|message| {
-                    message["role"] == "system" && message["content"].to_string().contains(PROMPT)
-                }),
-                "{movement:?} omitted the committed prompt: {wire}"
-            );
+            assert_runtime_instruction(&wire, PROMPT);
         } else {
             assert!(observed.is_none());
             assert!(!session
@@ -3134,7 +3307,8 @@ pub(super) mod confirmed {
                 .await
                 .messages
                 .iter()
-                .any(|message| message.role == "system"));
+                .any(|message| message.role == "system" || (message.role == "cd_instruction"
+                    && message.content.content_text_only().contains(PROMPT))));
         }
     }
 
@@ -3688,12 +3862,7 @@ pub(super) mod confirmed {
         let wire = observe_wire(&listener, drive, positive, &format!("{race:?}")).await;
         if positive {
             let wire = wire.expect("an unchanged receipt authority must send the confirmed draft");
-            assert!(
-                wire["messages"].as_array().unwrap().iter().any(|message| {
-                    message["role"] == "system" && message["content"].to_string().contains(PROMPT)
-                }),
-                "{wire}"
-            );
+            assert_runtime_instruction(&wire, PROMPT);
             if memory_scope {
                 let persisted = serde_json::to_string(&session.lock().await.messages).unwrap();
                 let sent = wire["messages"].to_string();
@@ -3744,7 +3913,8 @@ pub(super) mod confirmed {
                 !live
                     .messages
                     .iter()
-                    .any(|message| matches!(message.role.as_str(), "system" | "context_file")),
+                    .any(|message| matches!(message.role.as_str(), "system" | "context_file")
+                        || (message.role == "cd_instruction" && message.content.content_text_only().contains(PROMPT))),
                 "{race:?} persisted preamble for an invalid receipt: {:?}",
                 live.messages
                     .iter()
@@ -3757,9 +3927,20 @@ pub(super) mod confirmed {
     #[tokio::test]
     #[serial_test::serial(coordination_metrics, runtime_settings)]
     async fn confirmed_draft_local_overflow_refuses_endpoint_change_before_reconstruction() {
+        confirmed_draft_local_overflow(true).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn confirmed_draft_local_overflow_sends_reconstruction_to_unchanged_endpoint() {
+        confirmed_draft_local_overflow(false).await;
+    }
+
+    async fn confirmed_draft_local_overflow(replace_endpoint: bool) {
         use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
-        use crate::chat::draft_settings;
+        use crate::chat::{draft_settings, stream_core::PROVIDER_CHANGED};
         use crate::global_context::tests::install_stamped_caps;
+        use crate::yaml_configs::mode_scope::{committed_subagent_config, ModeScope};
         use crate::providers::litellm::LiteLLMProvider;
         use tokio::net::TcpListener;
 
@@ -3802,12 +3983,25 @@ pub(super) mod confirmed {
                 "max_tokens": 512, "auto_compression_cap": 6000})),
         }).await.unwrap_or_else(|error| panic!("{}", error.wire().2));
         let receipt = app.gcx.draft_settings.get(&chat_id, resolved["draft_settings_token"].as_str().unwrap()).unwrap_or_else(|error| panic!("{}", error.wire().2));
+        // Commit the analyzer's registry in the receipt's own scope so a cold registry
+        // cannot masquerade as an endpoint refusal.
+        let root = receipt.effective_project_root.clone();
+        crate::yaml_configs::customization_registry::get_project_registry_for_root(
+            app.gcx.clone(), root.clone(), false,
+        ).await.unwrap();
+        let scope = root.map_or(ModeScope::Global, ModeScope::Project);
+        assert!(committed_subagent_config(&app.gcx, &scope, "mode_transition", None).await.is_some());
         let original = receipt.provider_pin(MODEL);
         assert!(original.verify_published(&app.gcx.provider_dispatch_authority).is_ok());
         let mut live = ChatSession::new(chat_id.clone());
         live.thread = receipt.thread.clone();
         live.work_project_root = receipt.effective_project_root.clone();
-        live.add_message(ChatMessage::new("system".into(), "Governing test instructions".into()));
+        // This synthetic history has no sent-wire checkpoint; its governing head must be
+        // the shipped base for the send to reach the local context limit.
+        live.add_message(ChatMessage::new(
+            "system".into(),
+            crate::chat::prompts::BASE_SYSTEM_PROMPT.into(),
+        ));
         for _ in 0..24 {
             for role in ["user", "assistant"] {
                 live.add_message(ChatMessage::new(role.into(), "Earlier discussion. ".repeat(100)));
@@ -3835,31 +4029,61 @@ pub(super) mod confirmed {
                 Box::pin(async move { entered.notify_one(); release.notified().await; })
             }
         }));
-        let drive = async {
-            tokio::join!(start_generation(app.clone(), session.clone()), async {
-                entered.notified().await;
-                assert!(original.verify_published(&app.gcx.provider_dispatch_authority).is_ok());
-                app.gcx.providers.write().await.add(Box::new(provider(replacement.local_addr().unwrap())));
-                assert!(original.verify_published(&app.gcx.provider_dispatch_authority).is_err());
-                release.notify_one();
-            });
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            tokio::pin!(drive);
+        tokio::time::timeout(TIMEOUT, async {
+            let turn = start_generation(app.clone(), session.clone());
+            tokio::pin!(turn);
             tokio::select! {
                 biased;
-                result = previous.accept() => panic!("stale endpoint received a connection: {result:?}"),
-                result = replacement.accept() => panic!("replacement endpoint received a connection: {result:?}"),
-                () = &mut drive => {
-                    assert!(previous.accept().now_or_never().is_none());
-                    assert!(replacement.accept().now_or_never().is_none());
-                }
+                result = previous.accept() => panic!("overflowing send reached the provider: {result:?}"),
+                result = replacement.accept() => panic!("replacement received a connection before the swap: {result:?}"),
+                () = entered.notified() => {}
+                () = &mut turn => panic!("send stopped before overflow recovery: {:?}", session.lock().await.runtime.error),
             }
-        }).await.expect("confirmed Send never reached the replay-safe overflow recovery gate");
-        let session = session.lock().await;
-        assert!(session.runtime.error.as_deref().is_some_and(|message| message.starts_with("Context rebuild failed:")), "{:?}", session.runtime.error);
-        assert!(session.thread.sent_provider_history.is_none());
-        assert!(!session.messages.iter().any(refact_core::active_context::is_reconstruction_report));
+            assert!(original.verify_published(&app.gcx.provider_dispatch_authority).is_ok());
+            if replace_endpoint {
+                app.gcx.providers.write().await.add(Box::new(provider(replacement.local_addr().unwrap())));
+                assert_eq!(
+                    original.verify_published(&app.gcx.provider_dispatch_authority).unwrap_err(),
+                    PROVIDER_CHANGED,
+                );
+            }
+            // Even a connection already queued in the poll that reached the hook is a leak.
+            assert!(previous.accept().now_or_never().is_none());
+            assert!(replacement.accept().now_or_never().is_none());
+            release.notify_one();
+            if replace_endpoint {
+                tokio::select! {
+                    biased;
+                    result = previous.accept() => panic!("stale endpoint received a connection: {result:?}"),
+                    result = replacement.accept() => panic!("replacement endpoint received a connection: {result:?}"),
+                    () = &mut turn => {}
+                }
+                assert!(previous.accept().now_or_never().is_none());
+                assert!(replacement.accept().now_or_never().is_none());
+                let live = session.lock().await;
+                assert_eq!(
+                    live.runtime.error.as_deref(),
+                    Some(format!("Context rebuild failed: {PROVIDER_CHANGED}").as_str()),
+                );
+                assert!(live.thread.sent_provider_history.is_none());
+                assert!(!live.messages.iter().any(refact_core::active_context::is_reconstruction_report));
+            } else {
+                let analysis = async {
+                    let (mut socket, _) = previous.accept().await.unwrap();
+                    request_body(&mut socket).await
+                };
+                let request = tokio::select! {
+                    biased;
+                    result = replacement.accept() => panic!("unselected endpoint received a connection: {result:?}"),
+                    request = analysis => request,
+                    () = &mut turn => panic!("send stopped before reconstruction dispatch: {:?}", session.lock().await.runtime.error),
+                };
+                assert_base_system_prompt(&request);
+                assert!(wire_context(&request, "user").contains("Caller preservation hints (source-grounded only):"), "{request}");
+                assert!(session.lock().await.thread.sent_provider_history.is_none());
+                assert!(replacement.accept().now_or_never().is_none());
+            }
+        }).await.expect("confirmed overflow did not reach the recovery gate or complete its endpoint check");
     }
 
     #[tokio::test]

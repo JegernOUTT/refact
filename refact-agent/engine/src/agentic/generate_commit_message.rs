@@ -140,7 +140,7 @@ pub async fn generate_commit_message_by_diff_with_abort(
                 .ok_or_else(|| format!("subagent config '{}' not found", SUBAGENT_ID))?;
 
             let messages = if let Some(text) = commit_message_prompt {
-                let system_prompt = subagent_config
+                let job_prompt = subagent_config
                     .prompts
                     .diff_with_user_text
                     .as_ref()
@@ -152,8 +152,8 @@ pub async fn generate_commit_message_by_diff_with_abort(
                     })?;
                 vec![
                     ChatMessage {
-                        role: "system".to_string(),
-                        content: ChatContent::SimpleText(system_prompt.clone()),
+                        role: "cd_instruction".to_string(),
+                        content: ChatContent::SimpleText(job_prompt.clone()),
                         ..Default::default()
                     },
                     ChatMessage {
@@ -166,7 +166,7 @@ pub async fn generate_commit_message_by_diff_with_abort(
                     },
                 ]
             } else {
-                let system_prompt =
+                let job_prompt =
                     subagent_config.prompts.diff_only.as_ref().ok_or_else(|| {
                         format!(
                             "prompts.diff_only not defined for subagent '{}'",
@@ -175,8 +175,8 @@ pub async fn generate_commit_message_by_diff_with_abort(
                     })?;
                 vec![
                     ChatMessage {
-                        role: "system".to_string(),
-                        content: ChatContent::SimpleText(system_prompt.clone()),
+                        role: "cd_instruction".to_string(),
+                        content: ChatContent::SimpleText(job_prompt.clone()),
                         ..Default::default()
                     },
                     ChatMessage {

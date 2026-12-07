@@ -661,9 +661,10 @@ pub(crate) async fn refresh_chat_skills_for_generation(
     dispatch_model: Option<&str>,
 ) {
     use super::skills_context::{load_skills_config, SkillsAutoTrigger};
+    use crate::yaml_configs::mode_scope::ScopeBinding;
     use refact_chat_api::SkillsStatus;
     let extension_generation = app.integrations.ext_cache_generation.load(std::sync::atomic::Ordering::Acquire);
-    let (thread, observed_pins, message, user_id, lease, scheduled, known, run) = {
+    let (thread, observed_pins, message, user_id, lease, scheduled, known, run, mode_scope) = {
         let live = session.lock().await;
         let user = live.messages.iter().rfind(|msg| msg.role == "user");
         let scheduled = live.scheduled_skill_job.clone().filter(|(_, id)| {
@@ -684,13 +685,19 @@ pub(crate) async fn refresh_chat_skills_for_generation(
                 .cloned()
                 .collect::<Vec<_>>(),
             (live.turn_depth > 0).then_some(live.run_serial),
+            dispatch_model.map(|_| ScopeBinding::of(&live)),
         )
     };
     let scope = ExecutionScope::from_thread(&thread);
     let projects = skill_projects(app, &thread, scope.as_ref()).await;
     let remote_model = dispatch_model.unwrap_or(&thread.model);
     let remote_allowed = mcp_skills::eligible(&thread)
-        && mcp_skills::mode_allowed(app, &thread.mode, remote_model).await;
+        && match &mode_scope {
+            Some(binding) => mcp_skills::mode_allowed_in_scope(
+                app, &thread.mode, remote_model, &binding.resolve(&app.gcx),
+            ).await,
+            None => mcp_skills::mode_allowed(app, &thread.mode, remote_model).await,
+        };
     let config = load_skills_config(app, &projects).await;
     let roots = get_skill_roots_for_projects(app, projects.clone()).await;
     let project = projects.last().map(PathBuf::as_path);
@@ -952,6 +959,7 @@ pub(crate) async fn refresh_chat_skills_for_generation(
         || app.integrations.ext_cache_generation.load(std::sync::atomic::Ordering::Acquire) != extension_generation
         || live.thread.mode != thread.mode
         || live.thread.worktree != thread.worktree
+        || mode_scope.as_ref().is_some_and(|scope| *scope != ScopeBinding::of(&live))
         || Binding::of(&live.effective_thread()) != binding
         || mcp_skills::eligible(&live.thread) != mcp_skills::eligible(&thread)
         || live.thread.active_skills != observed_pins

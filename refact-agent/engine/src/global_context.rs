@@ -2484,7 +2484,12 @@ pub mod tests {
             lsp_tcp_client_count: Arc::new(AtomicUsize::new(0)),
             exec_registry: Arc::new(ExecRegistry::new()),
         tool_jobs: crate::tool_jobs::JobRuntime::with_namespace(cache_dir.clone(), 256, crate::tool_jobs::RESULT_RETENTION_BYTES),
-        python_tool: Arc::new(Default::default()),
+        python_tool: Arc::new(crate::python_tool::PythonToolRuntime {
+            registry: crate::python_tool::registry::KernelRegistry::new(
+                crate::python_tool::registry::WorkerBackend::InThread,
+            ),
+            ..Default::default()
+        }),
         review_readiness: Arc::new(Default::default()),
             card_verifier_tasks: Arc::new(AMutex::new(tokio::task::JoinSet::new())),
             card_verifiers_shutting_down: AtomicBool::new(false),

@@ -149,6 +149,19 @@ pub(crate) async fn mode_allowed(app: &AppState, mode: &str, model: &str) -> boo
             .is_some_and(|config| config.allow_mcp)
 }
 
+/// Generation uses the chat's committed mode, without waiting for a customization reload.
+pub(crate) async fn mode_allowed_in_scope(
+    app: &AppState,
+    mode: &str,
+    model: &str,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
+) -> bool {
+    !mode.eq_ignore_ascii_case("NO_TOOLS")
+        && crate::yaml_configs::mode_scope::committed_mode_config(&app.gcx, scope, mode, Some(model))
+            .await
+            .is_some_and(|config| config.allow_mcp)
+}
+
 pub(crate) fn eligible(thread: &refact_chat_api::ThreadParams) -> bool {
     thread.parent_id.is_none()
         && thread.buddy_meta.is_none()
@@ -966,6 +979,66 @@ mod tests {
                 .map(|req| req["method"].as_str().unwrap().into())
                 .collect()
         }
+    }
+
+    #[tokio::test]
+    async fn generation_refresh_checks_the_bound_projects_committed_mcp_policy() {
+        use crate::ext::skill_activation::refresh_chat_skills_for_generation;
+        use crate::yaml_configs::customization_registry::{
+            invalidate_customization_caches,
+            tests::{commit_project_registry, hold_registry_loads},
+        };
+
+        let f = Fixture::new(true, "confirmation: {ask_user: [], deny: []}\n").await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let a = root.join("allow");
+        let b = root.join("deny");
+        *f.app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![a.clone(), b.clone()];
+        const MODE: &str = "mcp_refresh_fixture";
+        const MODEL: &str = "fixture/model";
+        for (project, allow) in [(&a, true), (&b, false)] {
+            let dir = project.join(".refact/modes");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(format!("{MODE}.yaml")),
+                format!("schema_version: 1\nid: {MODE}\ntitle: {MODE}\nallow_mcp: {allow}\n"),
+            ).unwrap();
+            commit_project_registry(&f.app.gcx, project).await;
+        }
+        let held_a = hold_registry_loads(&f.app.gcx, &a);
+        let held_b = hold_registry_loads(&f.app.gcx, &b);
+        invalidate_customization_caches(&f.app.gcx, false);
+
+        let refresh = || async {
+            timeout(
+                Duration::from_secs(5),
+                refresh_chat_skills_for_generation(&f.app, &f.chat, None, Some(MODEL)),
+            ).await.expect("generation waited for a held registry reload");
+        };
+        {
+            let mut live = f.chat.lock().await;
+            live.thread.mode = MODE.into();
+            live.work_project_root = Some(b);
+        }
+        let before = f.methods().await;
+        refresh().await;
+        assert!(!f.chat.lock().await.skill_model_index.contains(ID));
+        assert_eq!(f.methods().await, before, "B must not borrow A's MCP permission");
+
+        f.chat.lock().await.work_project_root = Some(a);
+        refresh().await;
+        assert!(f.chat.lock().await.skill_model_index.contains(ID));
+        let after = f.methods().await;
+        assert!(after.len() > before.len());
+
+        // The explicit legacy exclusion applies even if the mapped Explore mode allows MCP.
+        f.chat.lock().await.thread.mode = "NO_TOOLS".into();
+        refresh().await;
+        assert!(!f.chat.lock().await.skill_model_index.contains(ID));
+        assert_eq!(f.methods().await, after, "NO_TOOLS must not list MCP skills");
+        held_a.close();
+        held_b.close();
     }
 
     #[tokio::test]

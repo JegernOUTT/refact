@@ -769,7 +769,11 @@ impl CallSink for Sink {
 }
 
 async fn fixture() -> (NestedDispatcher, tempfile::TempDir) {
-    let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, dir.path()).await;
+    let app = AppState::from_gcx(gcx).await;
     let thread = ThreadParams {
         id: "nested-test".into(),
         model: "model".into(),
@@ -790,7 +794,6 @@ async fn fixture() -> (NestedDispatcher, tempfile::TempDir) {
         )
         .await,
     ));
-    let dir = tempfile::tempdir().unwrap();
     let dispatcher = NestedDispatcher::new(NestedDispatchConfig {
         app,
         ccx,
@@ -902,6 +905,21 @@ async fn nested_messages_are_not_added_to_session() {
     d.dispatch(1, "fixture", json!({"n":1}), None).await;
     assert_eq!(session.lock().await.messages.len(), before);
 }
+#[tokio::test]
+async fn mcp_flag_denies_known_proxy_before_dispatch() {
+    for (function, args) in [
+        ("mcp_search", json!({"query": "lookup"})),
+        ("mcp_call", json!({"tool_name": "library_lookup", "args": {}})),
+    ] {
+        let (mut dispatcher, _) = fixture().await;
+        dispatcher.config.thread.allow_mcp_tools = false;
+        dispatcher.config.catalog = Arc::new(crate::python_tool::catalog_binding::catalog(&[], true, 10_000));
+        let error = exception(dispatcher.dispatch(1, function, args, None).await, "PermissionError");
+        assert!(error.contains("MCP tools are disabled"), "{error}");
+        assert_eq!(dispatcher.charged_calls(), 0);
+    }
+}
+
 #[tokio::test]
 async fn unknown_function_raises_runtime_error() {
     let (d, _) = fixture().await;

@@ -426,11 +426,8 @@ async fn spawned_subchat_approval_defaults_never_exceed_parent_authority() {
             let thread = session.lock().await.thread.clone();
             request.parent_inherited_launch = Some(crate::agents::spawn::ParentInheritedLaunch {
                 thread,
-                preamble: vec![crate::call_validation::ChatMessage::new(
-                    "system".into(),
-                    "PARENT".into(),
-                )],
-                prompt_source: "parent".into(),
+                context_messages: Vec::new(),
+                parent_instructions: None,
             });
         }
         let launched =
@@ -2059,6 +2056,7 @@ async fn legacy_open_tool_authority_migrates_to_the_concrete_parent_ceiling_on_r
     use sha2::Digest;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let fixture = repo_fixture().await;
+    crate::http::routers::v1::client_state::refresh::publish_startup_modes(&fixture.app.gcx).await;
     let parent_id = "legacy-authority-parent";
     let mut parent = crate::chat::types::ChatSession::new(parent_id.into());
     parent.work_project_root = Some(fixture.source.clone());
@@ -3065,10 +3063,11 @@ async fn inherited_continuation_accepts_live_model_mode_and_cap_but_legacy_recov
         request.parent_inherited_launch = Some(crate::agents::spawn::ParentInheritedLaunch {
             thread: ThreadParams {
                 mode: "agent".into(),
+                allow_mcp_tools: false,
                 ..Default::default()
             },
-            preamble: vec![ChatMessage::new("system".into(), "PARENT".into())],
-            prompt_source: "parent".into(),
+            context_messages: Vec::new(),
+            parent_instructions: None,
         });
         let observed = Arc::new(Mutex::new(Vec::new()));
         let _runner = {
@@ -3139,6 +3138,8 @@ async fn inherited_continuation_accepts_live_model_mode_and_cap_but_legacy_recov
                 "cap" => session.thread.context_tokens_cap = Some(8192),
                 _ => unreachable!(),
             }
+            session.thread.allow_mcp_tools = true;
+            session.thread.allow_skills_tools = false;
             session.increment_version();
             session.thread.clone()
         };
@@ -3181,6 +3182,8 @@ async fn inherited_continuation_accepts_live_model_mode_and_cap_but_legacy_recov
         assert_eq!(thread.model, expected.model);
         assert_eq!(thread.mode, expected.mode);
         assert_eq!(thread.context_tokens_cap, expected.context_tokens_cap);
+        assert!(!thread.allow_mcp_tools, "must not widen accepted grant");
+        assert!(!thread.allow_skills_tools, "child restriction must survive resume");
         drop(observed);
         fixture.app.chat.sessions.write().await.remove(&child_id);
         let recovered =
@@ -3365,8 +3368,8 @@ async fn completed_child_takes_a_continued_turn_without_rewriting_its_completion
             temperature: Some(0.12),
             ..Default::default()
         },
-        preamble: vec![ChatMessage::new("system".into(), "PARENT".into())],
-        prompt_source: "parent".into(),
+        context_messages: Vec::new(),
+        parent_instructions: None,
     });
     let handle = crate::agents::spawn::spawn_background_agent(fixture.app.clone(), request)
         .await

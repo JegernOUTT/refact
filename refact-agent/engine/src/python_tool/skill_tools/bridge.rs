@@ -200,9 +200,13 @@ pub(crate) fn identity(
 
 impl RunSkillTools {
     pub(crate) async fn bind(authority: Authority<'_>) -> Self {
-        let Ok((session, _, checkout)) = authority.live().await else {
+        let Ok((session, thread, checkout)) = authority.live().await else {
             return Self::default();
         };
+        let owner = Some(Arc::downgrade(&session));
+        if !thread.allow_skills_tools {
+            return Self { packs: Vec::new(), session: owner };
+        }
         let candidates: Vec<_> = {
             let live = session.lock().await;
             live.active_skill_instances
@@ -247,7 +251,7 @@ impl RunSkillTools {
         }
         Self {
             packs,
-            session: Some(Arc::downgrade(&session)),
+            session: owner,
         }
     }
 
@@ -257,6 +261,15 @@ impl RunSkillTools {
 
     pub(crate) fn is_bound(&self) -> bool {
         !self.packs.is_empty()
+    }
+
+    pub(crate) fn project_catalog(&self, catalog: &mut refact_python_catalog::PythonCatalog) {
+        if self.discovery_bound() {
+            catalog.bind_skill_source_helpers();
+        }
+        if self.is_bound() {
+            catalog.bind_skill_tool_helpers();
+        }
     }
 }
 
@@ -312,6 +325,11 @@ impl NestedDispatcher {
             let _gate = self.enter_call().await.ok_or(Error::Cancelled)?;
             if !self.charge_nested_call() {
                 return Err(Error::Denied("nested call budget exhausted".into()));
+            }
+            if matches!(function, SKILL_TOOL_SEARCH | SKILL_TOOL_CALL)
+                && !self.config.thread.allow_skills_tools
+            {
+                return Err(Error::Denied("skill tools are disabled for this chat".into()));
             }
             let catalog = &self.config.catalog;
             let binding = catalog
@@ -446,6 +464,9 @@ impl NestedDispatcher {
             _ = c.cancel.cancelled() => Err(Error::Cancelled),
             result = async {
                 let live = self.live_skill_authority().await?;
+                if !live.1.allow_skills_tools {
+                    return Err(Error::Denied("skill tools are disabled for this chat".into()));
+                }
                 let query = query.trim().to_ascii_lowercase();
                 let cap = c.max_nested_result_bytes.min(MAX_SEARCH_BYTES);
                 let mut tools = Vec::new();

@@ -202,8 +202,17 @@ impl MetadataRefresh {
         root: Option<PathBuf>,
         storage_root: PathBuf,
     ) -> Arc<FreshChatModes> {
+        self.modes_snapshot(root, storage_root, crate::yaml_configs::customization_registry::shipped_modes())
+    }
+
+    pub(crate) fn modes_snapshot(
+        &self,
+        root: Option<PathBuf>,
+        storage_root: PathBuf,
+        registry: Arc<ProjectRegistry>,
+    ) -> Arc<FreshChatModes> {
         Arc::new(FreshChatModes {
-            registry: crate::yaml_configs::customization_registry::shipped_modes(),
+            registry,
             policy_id: self.next_modes_policy.fetch_add(1, Ordering::Relaxed),
             has_workspace: root.is_some(),
             effective_project_root: root,

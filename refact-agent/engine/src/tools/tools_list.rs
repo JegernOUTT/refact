@@ -458,12 +458,19 @@ fn builtin_tool_groups(
     availability: &ToolAvailability,
     gated_tools: Option<&mut HashMap<String, ToolGating>>,
 ) -> Vec<ToolGroup> {
-    let config_dir = &gcx.config_dir;
-    let config_path = config_dir
+    let config_path = gcx.config_dir
         .join("builtin_tools.yaml")
         .to_string_lossy()
         .to_string();
+    let mut tool_groups = generic_builtin_tool_groups(config_path);
+    let mut gated_tools = gated_tools;
+    for tool_group in &mut tool_groups {
+        tool_group.retain_available_tools(availability, gated_tools.as_deref_mut());
+    }
+    tool_groups
+}
 
+fn generic_builtin_tool_groups(config_path: String) -> Vec<ToolGroup> {
     let codebase_search_tools: Vec<Box<dyn Tool + Send>> = vec![
         Box::new(crate::tools::tool_ast_definition::ToolAstDefinition {
             config_path: config_path.clone(),
@@ -876,7 +883,7 @@ fn builtin_tool_groups(
         .map(|kind| Box::new(super::tool_review::ToolReview(kind)) as Box<dyn Tool + Send>)
         .collect();
 
-    let mut tool_groups = vec![
+    vec![
         ToolGroup {
             name: "Apps".into(),
             description: "App authoring, state, bindings and supervised viewers".into(),
@@ -975,14 +982,50 @@ fn builtin_tool_groups(
             category: ToolGroupCategory::Builtin,
             tools: review_tools,
         },
-    ];
+    ]
+}
 
-    let mut gated_tools = gated_tools;
-    for tool_group in tool_groups.iter_mut() {
-        tool_group.retain_available_tools(availability, gated_tools.as_deref_mut());
+/// Descriptors without config access, mode filtering, or runtime-specific bindings.
+pub(crate) fn builtin_tool_descriptions() -> &'static [ToolDesc] {
+    static TOOLS: std::sync::OnceLock<Vec<ToolDesc>> = std::sync::OnceLock::new();
+    TOOLS.get_or_init(|| {
+        generic_builtin_tool_groups(String::new())
+            .into_iter()
+            .flat_map(|group| group.tools)
+            .map(|tool| tool.tool_description())
+            .collect()
+    })
+}
+
+/// Provider declarations are cache-stable and never a source of execution grants.
+pub(crate) fn provider_tool_descriptions(supports_tools: bool) -> &'static [ToolDesc] {
+    if !supports_tools {
+        return &[];
     }
+    static TOOLS: std::sync::OnceLock<Vec<ToolDesc>> = std::sync::OnceLock::new();
+    TOOLS.get_or_init(|| {
+        refact_python_catalog::provider_native_tool_names()
+            .map(|name| {
+                let mut desc = builtin_tool_descriptions()
+                    .iter()
+                    .find(|tool| tool.name == name)
+                    .unwrap_or_else(|| panic!("Missing builtin descriptor for native tool {name}"))
+                    .clone();
+                if name == refact_python_catalog::PYTHON_TOOL_NAME {
+                    desc.description.push_str("Discover available Python callables with tools() and inspect their arguments with help(name).");
+                }
+                desc
+            })
+            .collect()
+    })
+}
 
-    tool_groups
+pub(crate) fn provider_tool_specs(supports_tools: bool) -> Vec<serde_json::Value> {
+    provider_tool_descriptions(supports_tools)
+        .iter()
+        .cloned()
+        .map(|tool| tool.into_openai_style(false))
+        .collect()
 }
 
 pub async fn get_integration_tools(gcx: Arc<GlobalContext>) -> Vec<ToolGroup> {
@@ -2907,7 +2950,8 @@ pub(crate) async fn filter_tool_catalog_for_chat_with(
     allowed_tools: &[String],
     catalog: Arc<refact_runtime_api::ToolCatalogSnapshot>,
 ) -> Arc<refact_runtime_api::ToolCatalogSnapshot> {
-    let has_parent = chat_has_parent_agent(app, chat_id).await;
+    let has_parent = catalog.intent == refact_runtime_api::ToolCatalogIntent::OrdinarySubagent
+        || chat_has_parent_agent(app, chat_id).await;
     let hide_engine = python_engine_hidden_with(app, chat_id, allowed_tools).await
         && catalog.index.tools.iter().any(|tool| tool.name == "python");
     let drop_progress = !has_parent
@@ -2921,9 +2965,9 @@ pub(crate) async fn filter_tool_catalog_for_chat_with(
     }
     let mut filtered = (*catalog).clone();
     filter_chat_tools(&mut filtered.index.tools, has_parent);
-    filtered
-        .policy
-        .retain(|tool| tool.name != "progress_report");
+    if drop_progress {
+        filtered.policy.retain(|tool| tool.name != "progress_report");
+    }
     let names = filtered
         .index
         .tools
@@ -2954,20 +2998,6 @@ pub(crate) async fn filter_tool_catalog_for_chat_with(
         }
     }
     Arc::new(filtered)
-}
-
-pub(crate) async fn python_enabled_for_project(gcx: Arc<GlobalContext>) -> bool {
-    let root = crate::files_correction::get_active_project_path(gcx.clone()).await;
-    python_enabled_for_root(root.as_deref()).await
-}
-
-pub(crate) async fn python_enabled_for_root(root: Option<&Path>) -> bool {
-    match root {
-        Some(root) => crate::runtime_settings::coordination_for_project(root)
-            .await
-            .map_or(true, |settings| settings.python_tool_enabled),
-        None => true,
-    }
 }
 
 pub(crate) async fn provider_model_supports_tools(
@@ -3076,12 +3106,7 @@ pub(crate) async fn project_provider_tools<'a>(
         allows("python"),
     )
     .await;
-    let projected = if status.as_ref().is_some_and(|status| status.active) {
-        project_active_code_mode_tools(tools, allows)
-    } else {
-        std::borrow::Cow::Borrowed(tools)
-    };
-    (projected, status)
+    (std::borrow::Cow::Borrowed(provider_tool_descriptions(supports_tools)), status)
 }
 
 pub(crate) fn code_mode_python_authority(
@@ -3104,83 +3129,11 @@ pub(crate) fn code_mode_python_authority(
     (lazy, restricted)
 }
 
-pub(crate) async fn render_code_mode_authority<'a>(
-    scope: &crate::yaml_configs::mode_scope::ModeScope,
-    catalog: &'a refact_runtime_api::ToolRegistryIndex,
-    authority: &(Vec<String>, Option<crate::subchat::ToolsPolicy>),
-    projected: &mut [ToolDesc],
-) -> (std::borrow::Cow<'a, [ToolDesc]>, bool, bool) {
-    let (mcp_lazy, restricted) = code_mode_python_authority(catalog, authority);
-    if !restricted && mcp_lazy == catalog.mcp_lazy_mode {
-        return (
-            std::borrow::Cow::Borrowed(&catalog.tools),
-            mcp_lazy,
-            restricted,
-        );
-    }
-    let authorized = catalog
-        .tools
-        .iter()
-        .filter(|tool| provider_tool_allowed(authority, &tool.name))
-        .cloned()
-        .collect::<Vec<_>>();
-    // `authority` already includes the chat's command and child ceilings.
-    describe_code_mode(projected, &authorized, mcp_lazy, restricted, Some(scope)).await;
-    (std::borrow::Cow::Owned(authorized), mcp_lazy, restricted)
-}
-
-pub(crate) async fn describe_code_mode_for_authority(
-    app: &crate::app_state::AppState,
-    chat_id: &str,
-    projected: &mut [ToolDesc],
-    authorized: &[ToolDesc],
-    mcp_lazy: bool,
-    restricted: bool,
-) {
-    let thread = refact_chat_api::ThreadParams { id: chat_id.to_string(), ..Default::default() };
-    describe_code_mode_for_thread(app, &thread, projected, authorized, mcp_lazy, restricted).await;
-}
-
-pub(crate) async fn describe_code_mode_for_thread(
-    app: &crate::app_state::AppState,
-    thread: &refact_chat_api::ThreadParams,
-    projected: &mut [ToolDesc],
-    authorized: &[ToolDesc],
-    mcp_lazy: bool,
-    restricted: bool,
-) {
-    let scope = provider_mode_scope(app, thread);
-    let hide_engine = restricted || python_engine_hidden(app, &thread.id).await;
-    describe_code_mode(projected, authorized, mcp_lazy, hide_engine, scope.as_ref()).await;
-}
-
-async fn describe_code_mode(
-    projected: &mut [ToolDesc],
-    authorized: &[ToolDesc],
-    mcp_lazy: bool,
-    hide_engine: bool,
-    scope: Option<&crate::yaml_configs::mode_scope::ModeScope>,
-) {
-    use crate::python_tool::catalog_binding as binding;
-    let Some(python) = projected.iter_mut().find(|tool| tool.name == "python") else {
-        return;
-    };
-    let mut options = binding::BindOptions::for_bound_project(scope.and_then(crate::yaml_configs::mode_scope::ModeScope::root)).await;
-    options.engine &= !hide_engine;
-    python.description = format!(
-        "{}{}",
-        binding::INTRO,
-        binding::catalog_with_options(authorized, mcp_lazy, options).description
-    );
-    binding::describe_code_mode(python);
-}
-
 pub(crate) fn same_provider_thread(
     left: &refact_chat_api::ThreadParams,
     right: &refact_chat_api::ThreadParams,
 ) -> bool {
     left.mode == right.mode
-        && left.code_mode_enabled == right.code_mode_enabled
         && left.model == right.model
         && left.worktree == right.worktree
 }
@@ -3192,9 +3145,6 @@ pub(crate) async fn code_mode_status(
     has_python: bool,
     allows_python: bool,
 ) -> Option<refact_chat_api::CodeModeStatus> {
-    if thread.code_mode_enabled != Some(true) {
-        return None;
-    }
     let unavailable = if !supports_tools {
         Some("This model doesn't support tool calls.")
     } else {
@@ -3206,17 +3156,7 @@ pub(crate) async fn code_mode_status(
                 }
                 None => binding.resolve(&app.gcx).root().map(Path::to_path_buf),
             });
-        match root {
-            None => Some("Python requires an active project."),
-            Some(root) => match crate::runtime_settings::coordination_for_project(&root).await {
-                Ok(settings) if settings.python_tool_enabled => None,
-                Ok(_) => Some("Python is disabled for this project."),
-                Err(error) => {
-                    tracing::warn!(%error, "Could not read Python settings for chat {}", thread.id);
-                    Some("Python settings for this project couldn't be read.")
-                }
-            },
-        }
+        root.is_none().then_some("Python requires an active project.")
     };
     let registry = &app.python_tool.registry;
     Some(code_mode_status_for_availability(
@@ -3227,30 +3167,6 @@ pub(crate) async fn code_mode_status(
             .worker_start_failure()
             .or_else(|| registry.chat_worker_start_failure(&thread.id)),
     ))
-}
-
-#[cfg(test)]
-fn project_code_mode_tools<'a>(
-    tools: &'a [ToolDesc],
-    allows: impl Fn(&str) -> bool,
-    unavailable: Option<&str>,
-    worker_error: Option<String>,
-) -> (
-    std::borrow::Cow<'a, [ToolDesc]>,
-    Option<refact_chat_api::CodeModeStatus>,
-) {
-    let status = code_mode_status_for_availability(
-        tools.iter().any(|tool| tool.name == "python"),
-        allows("python"),
-        unavailable,
-        worker_error,
-    );
-    let projected = if status.active {
-        project_active_code_mode_tools(tools, allows)
-    } else {
-        std::borrow::Cow::Borrowed(tools)
-    };
-    (projected, Some(status))
 }
 
 fn code_mode_status_for_availability(
@@ -3272,29 +3188,6 @@ fn code_mode_status_for_availability(
         active: reason.is_none(),
         reason,
     }
-}
-
-fn project_active_code_mode_tools(
-    tools: &[ToolDesc],
-    allows: impl Fn(&str) -> bool,
-) -> std::borrow::Cow<'_, [ToolDesc]> {
-    use refact_python_catalog::{NATIVE_ONLY_TOOLS, PYTHON_TOOL_NAME};
-    let projected = tools
-        .iter()
-        .filter(|tool| {
-            NATIVE_ONLY_TOOLS.contains(&tool.name.as_str())
-                && !matches!(tool.name.as_str(), "mcp_tool_search" | "mcp_call")
-                && allows(&tool.name)
-        })
-        .cloned()
-        .map(|mut tool| {
-            if tool.name == PYTHON_TOOL_NAME {
-                crate::python_tool::catalog_binding::describe_code_mode(&mut tool);
-            }
-            tool
-        })
-        .collect();
-    std::borrow::Cow::Owned(projected)
 }
 
 pub(crate) async fn provider_tool_ceiling(
@@ -3344,7 +3237,8 @@ pub(crate) fn provider_tool_allowed(
     authority: &(Vec<String>, Option<crate::subchat::ToolsPolicy>),
     name: &str,
 ) -> bool {
-    (authority.0.is_empty()
+    name == refact_python_catalog::PYTHON_TOOL_NAME
+        || (authority.0.is_empty()
         || authority.0.iter().any(|allowed| {
             crate::agents::tool_authority::canonical(allowed)
                 == crate::agents::tool_authority::canonical(name)
@@ -3397,10 +3291,8 @@ mod code_mode_tests {
         }
     }
 
-    #[tokio::test]
-    async fn code_mode_restricted_child_does_not_advertise_lazy_mcp_helpers() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = crate::app_state::AppState::from_gcx(gcx).await;
+    #[test]
+    fn code_mode_restricted_child_does_not_advertise_lazy_mcp_helpers() {
         let mode = [
             tool("python"),
             tool("cat"),
@@ -3421,79 +3313,54 @@ mod code_mode_tests {
                 "cat".into(),
             ])),
         );
-        let authorized = mode
-            .iter()
-            .filter(|tool| provider_tool_allowed(&authority, &tool.name))
-            .cloned()
-            .collect::<Vec<_>>();
         let (lazy, restricted) = code_mode_python_authority(&index, &authority);
         assert!(restricted);
         assert!(!lazy);
-        let mut provider = vec![tool("python")];
-        describe_code_mode_for_authority(
-            &app,
-            "restricted-child",
-            &mut provider,
-            &authorized,
-            lazy,
-            true,
-        )
-        .await;
-        assert!(provider[0].description.contains("cat("));
-        assert!(!provider[0].description.contains("mcp_search("));
-        assert!(!provider[0].description.contains("mcp_call("));
+        assert!(provider_tool_allowed(&authority, "cat"));
+        assert!(!provider_tool_allowed(&authority, "mcp_call"));
+        assert!(provider_tool_allowed(&(vec!["cat".into()], Some(crate::subchat::ToolsPolicy::None)), "python"));
     }
 
     #[tokio::test]
-    async fn code_mode_off_leaves_tools_unchanged() {
+    async fn provider_projection_is_identical_across_disjoint_execution_catalogs() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = crate::app_state::AppState::from_gcx(gcx).await;
-        let tools = [tool("cat"), tool("python"), tool("mcp_call")];
-        for preference in [None, Some(false)] {
-            let (projected, status) = project_provider_tools(
-                &app,
-                &refact_chat_api::ThreadParams {
-                    code_mode_enabled: preference,
-                    ..Default::default()
-                },
-                true,
-                &tools,
-                |_| false,
-            )
-            .await;
-            assert!(std::ptr::eq(projected.as_ptr(), tools.as_ptr()));
-            assert!(status.is_none());
-        }
+        let names = [
+            "python", "ask_questions", "set_goal", "update_goal", "get_goal", "validate_goal",
+            "tool_job", "wait", "worktree_create", "worktree_merge", "review_open", "activate_skill", "agent_finish",
+        ];
+        let thread = refact_chat_api::ThreadParams::default();
+        let first = [tool("cat"), tool("python"), tool("mcp_call")];
+        let second = [tool("wait"), tool("agent_finish")];
+        let (normal, _) = project_provider_tools(&app, &thread, true, &first, |_| true).await;
+        let (restricted, _) = project_provider_tools(&app, &thread, true, &second, |_| false).await;
+        let serialize = |tools: &[ToolDesc]| {
+            serde_json::to_vec(&tools.iter().cloned().map(|tool| tool.into_openai_style(false)).collect::<Vec<_>>()).unwrap()
+        };
+        assert_eq!(normal.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), names);
+        assert_eq!(serialize(&normal), serialize(&restricted));
+        assert_eq!(serialize(&normal), serde_json::to_vec(&provider_tool_specs(true)).unwrap());
+        assert!(normal[0].description.contains("help(name)"));
     }
 
-    #[test]
-    fn code_mode_on_uses_native_exclusions_and_hides_mcp_proxies() {
-        let exclusions = refact_python_catalog::NATIVE_ONLY_TOOLS;
-        let mut tools = exclusions.iter().map(|name| tool(name)).collect::<Vec<_>>();
-        tools.push(tool("cat"));
-        let (projected, status) =
-            project_code_mode_tools(&tools, |name| name != "update_goal", None, None);
-        assert_eq!(
-            projected
-                .iter()
-                .map(|tool| tool.name.as_str())
-                .collect::<Vec<_>>(),
-            exclusions
-                .iter()
-                .copied()
-                .filter(|name| !matches!(*name, "mcp_tool_search" | "mcp_call" | "update_goal"))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            status,
-            Some(refact_chat_api::CodeModeStatus {
-                active: true,
-                reason: None
-            })
-        );
-        let python = projected.iter().find(|tool| tool.name == "python").unwrap();
-        assert!(python.description.contains("Code mode is active"));
-        assert_eq!(tools[0].description, "test");
+    #[tokio::test]
+    async fn ordinary_subagent_catalog_adds_only_its_mandatory_controls() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(workspace.path()).unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let modes = root.join(".refact/modes");
+        std::fs::create_dir_all(&modes).unwrap();
+        std::fs::write(modes.join("empty-custom.yaml"), "schema_version: 1\nid: empty-custom\ntools: []\n").unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
+        let scope = crate::yaml_configs::mode_scope::ModeScope::Project(root);
+        let names = |tools: Vec<Box<dyn Tool + Send>>| {
+            tools.into_iter().map(|tool| tool.tool_description().name).collect::<Vec<_>>()
+        };
+        let policy = names(get_tools_for_mode_in_scope(gcx.clone(), &scope, "empty-custom", None, ToolCatalogIntent::Policy).await);
+        let child = names(get_tools_for_mode_in_scope(gcx, &scope, "empty-custom", None, ToolCatalogIntent::OrdinarySubagent).await);
+        assert_eq!(policy, ["python"]);
+        assert_eq!(child, crate::agents::tool_authority::SUBAGENT_FORCE_TOOLS);
     }
 
     #[tokio::test]
@@ -3562,7 +3429,7 @@ mod code_mode_tests {
         let tools = [tool("python"), tool("cat")];
         let (projected, status) =
             project_provider_tools(&app, &thread, false, &tools, |_| true).await;
-        assert!(std::ptr::eq(projected.as_ptr(), tools.as_ptr()));
+        assert!(projected.is_empty());
         assert_eq!(
             status,
             Some(refact_chat_api::CodeModeStatus {
@@ -3573,52 +3440,19 @@ mod code_mode_tests {
     }
 
     #[test]
-    fn code_mode_fallback_reports_mode_project_allowlist_and_worker() {
-        let tools = [tool("cat"), tool("python"), tool("mcp_tool_search")];
-        let verify = |output: (
-            std::borrow::Cow<'_, [ToolDesc]>,
-            Option<refact_chat_api::CodeModeStatus>,
-        ),
-                      expected: &str,
-                      names: &[&str]| {
-            let (projected, status) = output;
-            let status = status.unwrap();
+    fn code_mode_status_reports_missing_grant_project_and_worker() {
+        for (has_python, allows_python, unavailable, worker, expected) in [
+            (false, true, None, None, "This mode doesn't include the python tool."),
+            (true, true, Some("Python requires an active project."), None, "Python requires an active project."),
+            (true, false, None, None, "This chat's tool allowlist doesn't include python."),
+            (true, true, None, Some("ready failed".into()), "Python worker failed to start: ready failed"),
+        ] {
+            let status = code_mode_status_for_availability(has_python, allows_python, unavailable, worker);
             assert!(!status.active);
             assert_eq!(status.reason.as_deref(), Some(expected));
-            assert_eq!(
-                projected
-                    .iter()
-                    .map(|tool| tool.name.as_str())
-                    .collect::<Vec<_>>(),
-                names
-            );
-        };
-        verify(
-            project_code_mode_tools(&tools[..1], |_| true, None, None),
-            "This mode doesn't include the python tool.",
-            &["cat"],
-        );
-        verify(
-            project_code_mode_tools(
-                &tools,
-                |_| true,
-                Some("Python is disabled for this project."),
-                None,
-            ),
-            "Python is disabled for this project.",
-            &["cat", "python", "mcp_tool_search"],
-        );
-        verify(
-            project_code_mode_tools(&tools, |name| name == "cat", None, None),
-            "This chat's tool allowlist doesn't include python.",
-            &["cat", "python", "mcp_tool_search"],
-        );
-        verify(
-            project_code_mode_tools(&tools, |_| true, None, Some("ready failed".into())),
-            "Python worker failed to start: ready failed",
-            &["cat", "python", "mcp_tool_search"],
-        );
+        }
     }
+
 }
 
 fn select_and_order_mode_tools(
@@ -3678,7 +3512,7 @@ pub(crate) struct StatelessRecoveryTools {
 }
 
 impl StatelessRecoveryTools {
-    pub(crate) fn capture(gcx: &GlobalContext, shipped_mode: Option<&str>, python_enabled: bool) -> Self {
+    pub(crate) fn capture(gcx: &GlobalContext, shipped_mode: Option<&str>) -> Self {
         let availability = ToolAvailability {
             codegraph_on: gcx.codegraph.try_lock().is_ok_and(|graph| graph.is_some()),
             is_there_a_thinking_model: gcx.caps_state.try_read().is_ok_and(|state| {
@@ -3692,11 +3526,12 @@ impl StatelessRecoveryTools {
         let shipped = crate::yaml_configs::customization_registry::shipped_modes();
         let names = shipped_mode
             .and_then(|mode| shipped.modes.get(mode))
-            .map(|mode| mode.tools.iter()
-                .filter(|name| !matches!(name.as_str(), "subagent" | "manage_mcp")
-                    && (python_enabled || name.as_str() != "python"))
-                .cloned()
-                .collect())
+            .map(|mode| {
+                let mut names = mode.tools.clone();
+                names.retain(|name| !matches!(name.as_str(), "subagent" | "manage_mcp"));
+                include_python(&mut names);
+                names
+            })
             // Minimal, chat-scoped job diagnostics for a mode we cannot authorize yet.
             .unwrap_or_else(|| vec!["tool_job".into()]);
         let mut recovery = Self { availability, names };
@@ -3730,6 +3565,7 @@ pub async fn get_tools_for_mode(
 pub(crate) enum ToolCatalogIntent {
     Policy,
     UserFacing,
+    OrdinarySubagent,
 }
 
 /// Build a catalog for a user-facing chat when explicitly requested by its caller.
@@ -3772,10 +3608,6 @@ pub(crate) async fn get_tools_for_mode_in_scope(
             return vec![];
         }
     };
-
-    if mode_config.tools.is_empty() && !user_facing {
-        return vec![];
-    }
 
     let availability = ToolAvailability::from_gcx(gcx.clone()).await;
     let mut gated_tools = HashMap::new();
@@ -3829,6 +3661,14 @@ pub(crate) async fn get_tools_for_mode_in_scope(
     };
 
     let mut effective_tools = mode_config.tools.clone();
+    include_python(&mut effective_tools);
+    if intent == ToolCatalogIntent::OrdinarySubagent {
+        for &name in crate::agents::tool_authority::SUBAGENT_FORCE_TOOLS {
+            if !effective_tools.iter().any(|tool| tool == name) {
+                effective_tools.push(name.into());
+            }
+        }
+    }
     if user_facing && !raw_no_tools {
         // Select only the actual built-in App group, not similarly named
         // integration tools, and retain normal enablement/availability checks.
@@ -3854,6 +3694,13 @@ pub(crate) async fn get_tools_for_mode_in_scope(
             .as_ref()
             .map(|(policy, provider)| (policy.as_ref(), provider.as_str())),
     )
+}
+
+fn include_python(tools: &mut Vec<String>) {
+    let python = refact_python_catalog::PYTHON_TOOL_NAME;
+    if !tools.iter().any(|name| name == python) {
+        tools.push(python.into());
+    }
 }
 
 fn is_app_tool_name(name: &str) -> bool {

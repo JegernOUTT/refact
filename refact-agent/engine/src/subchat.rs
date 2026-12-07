@@ -27,7 +27,7 @@ use crate::chat::diagnostics::{make_ui_only_error_message, safe_provider_error_d
 use crate::chat::retry_policy::{classify_llm_error_for_retry, sleep_or_abort};
 use refact_chat_api::diagnostics::{append_error_message_deduped, is_never_model_visible};
 use refact_chat_api::internal_roles::ERROR_ROLE;
-use crate::chat::tools::{execute_tools, resolve_tool_call_aliases, ExecuteToolsOptions};
+use crate::chat::tools::{execute_tools, ExecuteToolsOptions};
 use crate::chat::types::{ChatSession, TaskMeta, ThreadParams};
 use crate::worktrees::types::WorktreeMeta;
 #[cfg(test)]
@@ -40,6 +40,7 @@ use crate::worktrees::types::WorktreeReference;
 pub(crate) mod background_budget;
 
 const MAX_CONTEXT_LIMIT_COMPACT_ATTEMPTS: usize = 1;
+pub(crate) const AUXILIARY_TEXT_STEPS: usize = 2;
 const MAX_EMPTY_CHOICE_RETRIES: usize = 2;
 const OUTPUT_LIMIT_ERROR_PREFIX: &str = "output limit reached with no visible content";
 const EMPTY_CHOICE_ERROR_PREFIX: &str = "subchat produced no visible content";
@@ -76,24 +77,28 @@ fn should_compact_context_limit_error(
         && !is_aborted(abort_flag)
 }
 
-fn validate_refusal_reply(config: &SubchatConfig, messages: &[ChatMessage]) -> Result<(), String> {
+fn validate_refusal_reply(
+    config: &SubchatConfig,
+    messages: &[ChatMessage],
+    terminal: bool,
+) -> Result<(), String> {
     if config.tool_name != "refusal_followup" {
         return Ok(());
     }
     let message = messages
         .last()
         .ok_or("Refusal acknowledgement has no reply")?;
+    let valid_reply = match message.tool_calls.as_deref().unwrap_or_default() {
+        [] => matches!(&message.content, ChatContent::SimpleText(text) if !text.trim().is_empty()),
+        calls => !terminal && calls.iter().all(|call| call.function.name == "python"),
+    };
     if !matches!(config.tools, ToolsPolicy::None)
-        || config.max_steps != 1
+        || config.max_steps != AUXILIARY_TEXT_STEPS
         || config.stateful
         || message.role != "assistant"
-        || message
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| !calls.is_empty())
-        || !matches!(&message.content, ChatContent::SimpleText(text) if !text.trim().is_empty())
+        || !valid_reply
     {
-        return Err("Refusal acknowledgement must be one nonempty text-only reply; no action was dispatched".into());
+        return Err("Refusal acknowledgement must end with a nonempty text reply and may only use pure Python before it".into());
     }
     Ok(())
 }
@@ -618,6 +623,26 @@ impl ToolsPolicy {
                 tools, ..
             } => tools.iter().any(|t| t == tool_name),
         }
+    }
+}
+
+/// Install a single canonical system message. Auxiliary callers historically
+/// supplied their task instructions as system messages; carry those forward
+/// as separate context rather than making them part of the cacheable base.
+fn install_auxiliary_base_prompt(messages: &mut Vec<ChatMessage>) {
+    use crate::chat::prompts::{base_system_message, BASE_SYSTEM_PROMPT};
+
+    let has_base = messages.first().is_some_and(|message| {
+        message.role == "system"
+            && matches!(&message.content, ChatContent::SimpleText(text) if text == BASE_SYSTEM_PROMPT)
+    });
+    for message in messages.iter_mut().skip(usize::from(has_base)) {
+        if message.role == "system" {
+            message.role = "cd_instruction".into();
+        }
+    }
+    if !has_base {
+        messages.insert(0, base_system_message());
     }
 }
 
@@ -1785,7 +1810,7 @@ pub async fn run_subchat_once_with_explicit_params(
         None,
         None,
         Some(vec![]),
-        1,
+        AUXILIARY_TEXT_STEPS,
         false,
         "agent".to_string(),
         parent_task_meta,
@@ -1845,6 +1870,7 @@ fn stateful_thread_from_config(chat_id: &str, config: &SubchatConfig) -> ThreadP
         auto_approve_dangerous_commands: config.auto_approve_dangerous_commands,
         buddy_meta: config.buddy_meta.clone(),
         context_tokens_cap: config.context_tokens_cap(),
+        admission_scope: config.bound_scope.as_ref().map(|scope| scope.to_admission()),
         ..Default::default()
     };
     if let Some(inherited) = &config.parent_inherited_launch {
@@ -1859,7 +1885,8 @@ fn stateful_thread_from_config(chat_id: &str, config: &SubchatConfig) -> ThreadP
         thread.recovery_policy = inherited.recovery_policy.clone();
         thread.include_project_info = inherited.include_project_info.clone();
         thread.auto_enrichment_enabled = inherited.auto_enrichment_enabled.clone();
-        thread.code_mode_enabled = inherited.code_mode_enabled;
+        thread.allow_mcp_tools = inherited.allow_mcp_tools;
+        thread.allow_skills_tools = inherited.allow_skills_tools;
         thread.auto_compact_enabled = inherited.auto_compact_enabled.clone();
         thread.auto_compression_cap = inherited.auto_compression_cap.clone();
         thread.auto_compression_cap_pending = inherited.auto_compression_cap_pending.clone();
@@ -2652,11 +2679,30 @@ async fn run_subchat_with_lease_scoped(
 
     let chat_id = stable_subchat_chat_id(&config, || format!("subchat-{}", Uuid::new_v4()));
 
+    let app = AppState::from_gcx(gcx.clone()).await;
+    let mut messages = messages;
+    let mut migrated = false;
+    if let Some(guard) = runner_guard.as_ref().filter(|_| config.stateful) {
+        let session = &guard.session;
+        let legacy = session.lock().await.thread.model_contract_version
+            < refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION;
+        if legacy {
+            // Resume installation already committed the continuation (including
+            // pending input) under this lease. Migrate before projecting legacy history.
+            crate::chat::context_rebuild::migrate_runner_model_contract_if_needed(
+                gcx.clone(), session, &guard.token,
+            ).await?;
+            let mut live = session.lock().await;
+            live.refresh_runner_history()?;
+            messages = live.messages.clone();
+            migrated = true;
+        }
+    }
     let active = refact_core::active_context::active_context(&messages)
         .map_err(|e| e.to_string())?
         .messages;
     let resuming = config.stateful
-        && (agent_resume_boundary(&active, config.background_agent_id.as_deref()).is_some()
+        && (migrated || agent_resume_boundary(&active, config.background_agent_id.as_deref()).is_some()
             || previous_agent_cap(&active, config.background_agent_id.as_deref()).is_some());
     let mut messages = if resuming {
         // A continuation is the same thread, not a clone for a new model.
@@ -2664,15 +2710,13 @@ async fn run_subchat_with_lease_scoped(
     } else {
         prepare_subchat_messages(prepare_subchat_run_history(active, &config, false))?
     };
-    let app = AppState::from_gcx(gcx.clone()).await;
-    if continuing_subchat(&config) && config.prepend_system_prompt {
-        // A continuing fork must retain the prompt mixer output in its own
-        // history, rather than sending a one-turn preamble that disappears.
+    if config.prepend_system_prompt {
+        // Mix the admitted preamble before adding the shared base: a canonical
+        // head inserted first would mask a missing preamble in the mixer.
+        // Continuing forks keep that result in their own history; resuming
+        // runners already have an accepted preamble and must not render it again.
         if !resuming {
-            let mut thread = stateful_thread_from_config(&chat_id, &config);
-            if let Some(scope) = config.bound_scope.as_ref() {
-                thread.admission_scope = Some(scope.to_admission());
-            }
+            let thread = stateful_thread_from_config(&chat_id, &config);
             let meta = ChatMeta {
                 chat_id: chat_id.clone(),
                 chat_mode: config.mode.clone(),
@@ -2684,9 +2728,10 @@ async fn run_subchat_with_lease_scoped(
                 worktree: thread.worktree.clone(),
             };
             let mut context = crate::scratchpads::scratchpad_utils::HasRagResults::new();
-            let scope = config.bound_scope.clone().or_else(|| {
-                crate::yaml_configs::mode_scope::chat_mode_scope(&app.gcx, &thread)
-            }).ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?;
+            let scope = crate::yaml_configs::mode_scope::provider_scope_binding(&app.gcx, &thread)
+                .ok().flatten()
+                .ok_or_else(|| crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.to_string())?
+                .resolve(&app.gcx);
             let (prepared, _) = crate::chat::prompts::prepend_the_right_system_prompt_and_maybe_more_initial_messages(
                 app.clone(), messages, &meta, &thread.task_meta, &mut context,
                 Default::default(), &config.mode, &config.model, Some(&scope),
@@ -2695,6 +2740,7 @@ async fn run_subchat_with_lease_scoped(
         }
         config.prepend_system_prompt = false;
     }
+    install_auxiliary_base_prompt(&mut messages);
     let progress_messages = new_subchat_progress(messages.clone());
     if should_persist_subchat_trajectory(&config) && !resuming && !config.stateful {
         let thread = trace_thread_from_config(&chat_id, &config);
@@ -3161,7 +3207,7 @@ pub async fn run_subchat_once_with_abort(
         None,
         None,
         Some(vec![]),
-        1,
+        AUXILIARY_TEXT_STEPS,
         false,
         None,
         "agent".to_string(),
@@ -3200,7 +3246,7 @@ pub async fn run_subchat_once_with_parent(
         None,
         None,
         Some(vec![]),
-        1,
+        AUXILIARY_TEXT_STEPS,
         false,
         None,
         "agent".to_string(),
@@ -3880,13 +3926,21 @@ async fn run_subchat_loop(
             }
         }
 
+        // The reserved second model turn in an auxiliary Python lane answers,
+        // rather than starting work that cannot receive a subsequent answer.
+        let terminal_auxiliary = !config.stateful
+            && config.background_agent_id.is_none()
+            && matches!(tools_policy, ToolsPolicy::None)
+            && config.max_steps == AUXILIARY_TEXT_STEPS
+            && step + 1 == AUXILIARY_TEXT_STEPS;
         let results = loop {
-            match runner_model_turn(
+            match runner_model_turn_with_phase(
                 ccx.clone(),
                 config,
                 &mut messages,
                 tools_policy.to_subset_for_llm(),
                 config.prepend_system_prompt && step == 0,
+                terminal_auxiliary,
             )
             .await
             {
@@ -3959,7 +4013,10 @@ async fn run_subchat_loop(
         let gcx = ccx.lock().await.global_context.clone();
         emit_usage_progress(&gcx, config, &results).await;
         messages = results.into_iter().next().unwrap_or(messages);
-        validate_refusal_reply(config, &messages)?;
+        validate_refusal_reply(config, &messages, terminal_auxiliary)?;
+        if terminal_auxiliary && !has_final_answer(&messages) {
+            return Err("Auxiliary step budget exhausted without a text reply".into());
+        }
         persist_subchat_progress(&ccx, config, progress, &messages).await?;
 
         if has_final_answer(&messages) {
@@ -3983,6 +4040,7 @@ async fn run_subchat_loop(
             tools_policy,
             step,
             if unlimited { 0 } else { config.max_steps },
+            matches!(tools_policy, ToolsPolicy::None) && !config.stateful,
             config.parent_tool_call_id.clone(),
             config.autonomous_no_confirm,
             config.auto_approve_editing_tools,
@@ -4216,6 +4274,7 @@ async fn run_subchat_with_wrap_up(
             tools_policy,
             step_n,
             config.max_steps,
+            false,
             config.parent_tool_call_id.clone(),
             config.autonomous_no_confirm,
             config.auto_approve_editing_tools,
@@ -4250,6 +4309,7 @@ async fn run_subchat_with_wrap_up(
         tools_policy,
         step_n,
         config.max_steps,
+        false,
         config.parent_tool_call_id.clone(),
         config.autonomous_no_confirm,
         config.auto_approve_editing_tools,
@@ -4391,7 +4451,7 @@ fn tool_arg_preview(arguments: &str) -> Option<String> {
     None
 }
 
-async fn execute_pending_tool_calls(
+pub(crate) async fn execute_pending_tool_calls(
     ccx: Arc<AMutex<AtCommandsContext>>,
     model_id: &str,
     mode_id: &str,
@@ -4399,6 +4459,7 @@ async fn execute_pending_tool_calls(
     tools_policy: &ToolsPolicy,
     step_idx: usize,
     max_steps: usize,
+    foreground_python_only: bool,
     tx_toolid_mb: Option<String>,
     autonomous_no_confirm: bool,
     auto_approve_editing_tools: bool,
@@ -4436,41 +4497,8 @@ async fn execute_pending_tool_calls(
         Some(tc) if !tc.is_empty() => tc.clone(),
         _ => return Ok(messages),
     };
-    let tool_calls =
-        resolve_tool_call_aliases(app.clone(), tool_calls, mode_id, Some(model_id)).await;
-
-    for tool_call in &tool_calls {
-        if let Some(callback) = &step_progress {
-            callback(SubchatProgress::ToolStarted {
-                name: tool_call.function.name.clone(),
-                arg_preview: tool_arg_preview(&tool_call.function.arguments),
-            });
-        }
-    }
-
-    let mut allowed: Vec<ChatToolCall> = vec![];
-    let mut denied_msgs: Vec<ChatMessage> = vec![];
-
-    for tc in tool_calls.iter() {
-        if !crate::agents::tool_authority::allows_dispatch(tools_policy, &tc.function.name) {
-            denied_msgs.push(ChatMessage {
-                message_id: Uuid::new_v4().to_string(),
-                role: "tool".to_string(),
-                tool_call_id: tc.id.clone(),
-                tool_failed: Some(true),
-                content: ChatContent::SimpleText(format!(
-                    "Tool '{}' not allowed in this subchat",
-                    tc.function.name
-                )),
-                ..Default::default()
-            });
-        } else {
-            allowed.push(tc.clone());
-        }
-    }
-
-    let thread = ThreadParams {
-        id: chat_id,
+    let mut thread = ThreadParams {
+        id: chat_id.clone(),
         model: model_id.to_string(),
         mode: mode_id.to_string(),
         context_tokens_cap: Some(n_ctx),
@@ -4482,19 +4510,77 @@ async fn execute_pending_tool_calls(
         auto_approve_dangerous_commands,
         ..Default::default()
     };
+    if let Some(session) = app.chat.sessions.committed_session(&chat_id) {
+        let session = session.lock().await;
+        thread.parent_id = session.thread.parent_id.clone();
+        thread.link_type = session.thread.link_type.clone();
+        thread.allow_mcp_tools = session.thread.allow_mcp_tools;
+        thread.allow_skills_tools = session.thread.allow_skills_tools;
+        thread.admission_scope = session.thread.admission_scope.clone();
+    }
+    if let Some(scope) = ccx.lock().await.subchat_scope.as_ref() {
+        thread.admission_scope = Some(scope.to_admission());
+    }
+    let catalog = crate::tools::tools_list::chat_execution_catalog(&app, &thread, Some(model_id)).await;
+    let supports_tools = crate::tools::tools_list::provider_model_supports_tools(&app, model_id).await;
+    let (commands, saved_ceiling) = crate::tools::tools_list::provider_tool_ceiling(&app, &chat_id).await;
+    let ceiling = saved_ceiling.as_ref().map_or_else(
+        || tools_policy.clone(),
+        |saved| crate::agents::tool_authority::intersect(tools_policy, saved),
+    );
+    let authority = (commands, Some(ceiling));
+    let mut allowed = Vec::new();
+    let mut denied_msgs = Vec::new();
+    for call in &tool_calls {
+        let python = call.function.name == "python";
+        let denial = crate::chat::tools::provider_tool_declaration_denial(
+            call, (!python).then_some(catalog.as_ref()), supports_tools,
+        ).or_else(|| {
+            (!crate::tools::tools_list::provider_tool_allowed(&authority, &call.function.name))
+                .then(|| crate::chat::tools::provider_tool_denial(call, "tool_unavailable", "not granted to this subchat"))
+        });
+        if let Some(denial) = denial {
+            denied_msgs.push(crate::chat::tools::provider_tool_rejection_result(&denial));
+        } else if foreground_python_only && python && (
+            crate::tools::tool_python::is_recovery_call(call)
+                || call.function.parse_args().is_ok_and(|args| args.get("run_in_background").and_then(Value::as_bool) == Some(true))
+        ) {
+            denied_msgs.push(ChatMessage {
+                message_id: Uuid::new_v4().to_string(),
+                role: "tool".into(),
+                tool_call_id: call.id.clone(),
+                tool_failed: Some(true),
+                content: ChatContent::SimpleText("This subchat only supports foreground Python computation".into()),
+                ..Default::default()
+            });
+        } else {
+            if let Some(callback) = &step_progress {
+                callback(SubchatProgress::ToolStarted {
+                    name: call.function.name.clone(),
+                    arg_preview: tool_arg_preview(&call.function.arguments),
+                });
+            }
+            allowed.push(call.clone());
+        }
+    }
 
     let (confirmations, denials) = crate::chat::tools::check_tools_confirmation(
         app.clone(),
         &allowed,
         &messages,
         &thread,
-        None,
+        Some(&catalog),
         mode_id,
         Some(model_id),
-        &[],
+        &authority.0,
         "subagent",
     )
     .await;
+    let (confirmations, denials): (Vec<_>, Vec<_>) = if foreground_python_only {
+        (Vec::new(), confirmations.into_iter().chain(denials).collect())
+    } else {
+        (confirmations, denials)
+    };
     for denial in denials {
         allowed.retain(|call| call.id != denial.tool_call_id);
         denied_msgs.push(ChatMessage {
@@ -4566,6 +4652,7 @@ async fn execute_pending_tool_calls(
             native_pause,
             native_abort: Some(abort_flag.clone()),
             execution_context: Some(ccx.clone()),
+            wait_until_terminal: foreground_python_only,
             ..Default::default()
         },
     )
@@ -5076,6 +5163,8 @@ async fn subchat_stream_for_thread(
         context_root_id,
         turn_child_ceiling,
         context_app,
+        execution_scope,
+        bound_scope,
     ) = {
         let cgcx = ccx.lock().await;
         (
@@ -5090,6 +5179,8 @@ async fn subchat_stream_for_thread(
             cgcx.root_chat_id.clone(),
             cgcx.child_tool_ceiling.clone(),
             cgcx.app.clone(),
+            cgcx.execution_scope.clone(),
+            cgcx.subchat_scope.clone(),
         )
     };
     // The chat's current turn owns this subchat's settings notice. It is captured before the
@@ -5103,6 +5194,7 @@ async fn subchat_stream_for_thread(
         None => capture_subchat_governance(&context_app, &context_chat_id, live_thread).await?,
     };
     let prompt_scope = governance.as_ref().map(|request| request.pin.scope().clone())
+        .or(bound_scope)
         .unwrap_or_else(|| crate::yaml_configs::mode_scope::ModeScope::for_detached_chat(&gcx, worktree.as_ref()));
 
     let caps = try_load_caps_quickly_if_not_present(gcx.clone(), 0)
@@ -5157,107 +5249,67 @@ async fn subchat_stream_for_thread(
         root_chat_id: stream_root_chat_id,
         ..Default::default()
     });
-    if live_thread.is_none() {
-        if let Some(scope) = ccx.lock().await.subchat_scope.clone() {
-            thread.admission_scope = Some(scope.to_admission());
-        }
-    }
-
     if only_deterministic_messages {
         return Ok(vec![messages]);
     }
-    let app = if thread.code_mode_enabled == Some(true) {
-        context_app
-    } else {
-        AppState::from_gcx(gcx.clone()).await
-    };
-    use crate::tools::tools_list::{
-        project_provider_tools, provider_tool_allowed, provider_tool_ceiling,
-    };
-    let mode_catalog = if thread.code_mode_enabled == Some(true) {
-        Some(crate::tools::tools_list::chat_execution_catalog(&app, &thread, Some(model_id)).await)
-    } else {
-        None
-    };
-    let mut authority = if mode_catalog.is_some() {
-        provider_tool_ceiling(&app, &thread.id).await
-    } else {
-        Default::default()
-    };
-    let turn_blocks_native_search = turn_child_ceiling.as_ref().is_some_and(|ceiling| !crate::agents::tool_authority::allows_dispatch(ceiling, "web_search"));
+    let app = context_app;
+    if live_thread.is_none() && thread.admission_scope.is_none() {
+        thread.admission_scope = Some(prompt_scope.to_admission());
+    }
+    crate::python_tool::require_provider_runtime_in_scope(
+        &app, &thread, model_rec.supports_tools, execution_scope,
+    ).await?;
+    use crate::tools::tools_list::{provider_tool_allowed, provider_tool_ceiling};
+    let mut authority = provider_tool_ceiling(&app, &thread.id).await;
     if let Some(turn_ceiling) = turn_child_ceiling {
         authority.1 = Some(authority.1.as_ref().map_or_else(
             || turn_ceiling.clone(),
             |saved| crate::agents::tool_authority::intersect(&turn_ceiling, saved),
         ));
     }
-    let authorized_tools = mode_catalog.as_ref().map(|catalog| {
-        catalog
-            .index
-            .tools
-            .iter()
-            .filter(|tool| {
-                tools.iter().any(|base| base.name == tool.name)
-                    && provider_tool_allowed(&authority, &tool.name)
-            })
-            .cloned()
-            .collect::<Vec<_>>()
+    let turn_blocks_native_search = authority.1.as_ref().is_some_and(|ceiling| {
+        !crate::agents::tool_authority::allows_dispatch(ceiling, "web_search")
     });
-    let execution_tools = authorized_tools.as_deref().unwrap_or(&tools);
-    let (provider, code_mode) =
-        project_provider_tools(&app, &thread, model_rec.supports_tools, &tools, |name| {
-            execution_tools.iter().any(|tool| tool.name == name)
-        })
-        .await;
-    let code_mode = if let Some(catalog) = mode_catalog.as_ref().filter(|_| !tools.is_empty()) {
-        if code_mode.as_ref().is_some_and(|status| !status.active)
-            && !tools.iter().any(|tool| tool.name == "python")
-        {
-            crate::tools::tools_list::code_mode_status(
-                &app,
-                &thread,
-                model_rec.supports_tools,
-                catalog.index.tools.iter().any(|tool| tool.name == "python"),
-                execution_tools.iter().any(|tool| tool.name == "python"),
-            )
-            .await
-        } else {
-            code_mode
-        }
-    } else {
-        code_mode
-    };
-    let session = if live_thread.is_some() {
-        app.chat.sessions.read().await.get(&thread.id).cloned()
-    } else {
-        None
-    };
     let terminal_without_tools = history.as_ref().is_some_and(|history| history.terminal_without_tools);
-    if let Some(session) = session.filter(|_| !tools.is_empty() && !terminal_without_tools) {
-        let mut session = session.lock().await;
-        if crate::tools::tools_list::same_provider_thread(&session.thread, &thread) {
-            session.set_code_mode_status(code_mode.clone());
-        }
-    }
-    let active = code_mode.as_ref().is_some_and(|status| status.active);
-    let (mcp_lazy, restricted) = mode_catalog.as_ref().map_or((false, false), |catalog| {
-        crate::tools::tools_list::code_mode_python_authority(&catalog.index, &authority)
-    });
-    let mut provider_tools = provider.into_owned();
-    if active {
-        crate::tools::tools_list::describe_code_mode_for_thread(
+    let catalog = crate::tools::tools_list::chat_execution_catalog(&app, &thread, Some(model_id)).await;
+    let tools: Vec<_> = catalog.index.tools.iter().filter(|tool| {
+        tool.name == "python" || (provider_tool_allowed(&authority, &tool.name)
+            && tools.iter().any(|requested| requested.name == tool.name))
+    }).cloned().collect();
+    let (mcp_lazy, _) = crate::tools::tools_list::code_mode_python_authority(&catalog.index, &authority);
+    install_auxiliary_base_prompt(&mut messages);
+    messages.retain(|message| message.tool_call_id != crate::chat::prompts::TOOL_AVAILABILITY_MARKER);
+    let tool_names = if model_rec.supports_tools {
+        crate::chat::prompts::effective_tool_availability_names(
+            &app, &thread, &tools, mcp_lazy, &authority, &prompt_scope,
+        ).await
+    } else {
+        Default::default()
+    };
+    messages.insert(1, crate::chat::prompts::tool_availability_notice(&tool_names));
+    // Derive the workspace guidance from the registered child on this send,
+    // never from its parent's previous prompt or from a persisted path.
+    const CHILD_ARTIFACTS_CONTEXT: &str = "refact_child_artifacts_context";
+    messages.retain(|message| message.tool_call_id != CHILD_ARTIFACTS_CONTEXT);
+    if live_thread.is_some() && thread.parent_id.is_some() && tool_names.contains("python") {
+        let guidance = crate::chat::prompts::expand_artifacts_instructions(
             &app,
-            &thread,
-            &mut provider_tools,
-            execution_tools,
-            mcp_lazy,
-            restricted,
+            crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER,
+            &thread.id,
+            &tool_names,
+            &thread.mode,
         )
         .await;
+        messages.insert(
+            2,
+            ChatMessage {
+                role: "cd_instruction".into(),
+                tool_call_id: CHILD_ARTIFACTS_CONTEXT.into(),
+                content: ChatContent::SimpleText(guidance),
+                ..Default::default()
+            },
+        );
     }
-    crate::chat::prompts::refresh_code_mode_prompt(
-        &app, &mut messages, &thread, execution_tools, &provider_tools, active, mcp_lazy, restricted,
-    ).await;
 
     let mut parameters = if live_thread.is_some() {
         crate::chat::prepare::sampling_parameters_for_thread(
@@ -5285,15 +5337,12 @@ async fn subchat_stream_for_thread(
         append_only_history: history.is_some(),
         allow_at_commands: false,
         allow_tool_prerun: false,
-        supports_tools: model_rec.supports_tools && !terminal_without_tools,
+        supports_tools: model_rec.supports_tools,
+        tool_choice: (model_rec.supports_tools && terminal_without_tools)
+            .then_some(crate::chat::prepare::ToolChoice::None),
         cache_control,
-        code_mode: active,
-        code_mode_mcp_lazy: mcp_lazy,
-        code_mode_engine_restricted: restricted,
-        code_mode_execution_tools: active.then(|| execution_tools.to_vec()),
         ..Default::default()
     };
-    let tools = if terminal_without_tools { Vec::new() } else { provider_tools };
 
     let messages_count = messages.len();
     let tools_count = tools.len();
@@ -5372,6 +5421,10 @@ async fn subchat_stream_for_thread(
 
     let t1 = std::time::Instant::now();
     let mut llm_request = prepared.llm_request;
+    if terminal_without_tools && model_rec.base.wire_format == crate::llm::WireFormat::OllamaNative {
+        // Ollama has no equivalent to an explicit `tool_choice: none`.
+        llm_request.tools = None;
+    }
     llm_request
         .messages
         .retain(|message| !is_never_model_visible(message));
@@ -6062,6 +6115,7 @@ mod subchat_tests {
             let (gcx, app, id) = {
                 let mut ccx = ccx.lock().await;
                 ccx.chat_id = format!("subchat-wire-{}", uuid::Uuid::new_v4());
+                ccx.n_ctx = 32768;
                 (ccx.global_context.clone(), ccx.app.clone(), ccx.chat_id.clone())
             };
             let workspace = tempfile::tempdir().unwrap();
@@ -6072,7 +6126,9 @@ mod subchat_tests {
                     id: model.into(),
                     name: "fixture".into(),
                     tokenizer: "fake".into(),
-                    n_ctx: 4096,
+                    // The continuing runner declares the shared provider schema even
+                    // with no callable workflow tools; leave room for that prefix.
+                    n_ctx: 32768,
                     endpoint: format!("http://{address}/chatgpt.com/backend-api/codex/responses"),
                     wire_format: crate::llm::WireFormat::OpenaiResponses,
                     ..Default::default()
@@ -6092,6 +6148,7 @@ mod subchat_tests {
             if durable {
                 let mut session = ChatSession::new(id.clone());
                 session.thread.model = model.into();
+                session.thread.admission_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx).to_admission());
                 session.thread.codex_developer_instructions = !legacy;
                 session.mirror_runner_messages(messages.clone());
                 config.runner_lease_token = Some(session.claim_runner(
@@ -6103,10 +6160,11 @@ mod subchat_tests {
             let first = rx.try_recv().unwrap();
             assert_eq!(first["input"][0]["role"], if legacy { "user" } else { "developer" });
             if legacy {
-                assert_eq!(first["instructions"], "stable runner instructions");
+                assert_eq!(first["instructions"], crate::chat::prompts::BASE_SYSTEM_PROMPT);
             } else {
-                assert_eq!(first["input"][0]["content"][0]["text"], "stable runner instructions");
+                assert_eq!(first["input"][0]["content"][0]["text"], crate::chat::prompts::BASE_SYSTEM_PROMPT);
             }
+            assert!(first["input"].to_string().contains("stable runner instructions"));
             let owner = super::subchat_history_session(&ccx, &config).await.unwrap().unwrap();
             let first_thread = owner.lock().await.thread.clone();
             assert!(first_thread.sent_provider_history.is_some());
@@ -6160,18 +6218,23 @@ mod subchat_tests {
             messages[1].content = ChatContent::SimpleText("edited accepted input".into());
             let error = super::runner_model_turn(ccx.clone(), &config, &mut messages, Some(vec![]), false)
                 .await.unwrap_err();
-            assert!(error.contains("changed already-sent provider history"), "{error}");
+            assert_eq!(error, "Reply not sent: preparation changed already-sent provider history. Compress the chat or start a new chat before continuing.");
+            assert!(!super::should_compact_context_limit_error(&error, 0, &None), "{error}");
             assert!(rx.try_recv().is_err());
+            assert_eq!(owner.lock().await.thread.sent_provider_history, checkpoint);
+            // Reset deliberately starts a new wire prefix using the modern developer head.
             owner.lock().await.reset_sent_provider_history();
             super::runner_model_turn(ccx, &config, &mut messages, Some(vec![]), false).await.unwrap();
             let reset = rx.try_recv().unwrap();
             assert_eq!(reset["input"][0]["role"], "developer");
+            assert_eq!(reset["input"][0]["content"][0]["text"], crate::chat::prompts::BASE_SYSTEM_PROMPT);
+            assert!(reset["input"].to_string().contains("edited accepted input"));
         }
         server.abort();
     }
 
     #[tokio::test]
-    async fn code_mode_subchat_provider_wire_respects_per_turn_tools() {
+    async fn auxiliary_wire_keeps_base_and_schemas_fixed_across_host_grants() {
         use axum::{extract::State, routing::post, Json, Router};
         use serde_json::Value;
         let gcx = make_test_gcx().await;
@@ -6182,6 +6245,7 @@ mod subchat_tests {
             .workspace_folders
             .lock()
             .unwrap() = vec![root.path().into()];
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, root.path()).await;
         let mut app = app;
         super::lazy_mcp_fixture::install(&mut app, false);
         let lazy = app
@@ -6241,20 +6305,19 @@ mod subchat_tests {
             crate::chat::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, id)
                 .await
                 .unwrap();
-        let mut off_cat = None;
-        for (enabled, subset, force_final) in [
-            (false, vec!["cat"], false),
-            (true, vec!["cat"], false),
-            (true, vec!["cat", "python"], false),
-            (true, vec![], true),
-            (true, vec!["python"], false),
-            (true, vec!["python", "mcp_fixture_0"], false),
+        for (subset, force_final) in [
+            (Some(vec!["cat"]), false),
+            (Some(vec!["cat", "python"]), false),
+            (Some(vec![]), false),
+            (Some(vec![]), true),
+            (None, false),
+            (Some(vec!["python", "mcp_fixture_0"]), false),
         ] {
             let thread = {
                 let mut locked = session.lock().await;
                 locked.thread.model = model.into();
                 locked.thread.mode = "agent".into();
-                locked.thread.code_mode_enabled = Some(enabled);
+                locked.thread.admission_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx).to_admission());
                 locked.thread.include_project_info = false;
                 locked.thread.clone()
             };
@@ -6282,18 +6345,14 @@ mod subchat_tests {
                 None,
             )
             .await;
-            let all = subset == ["python"];
-            let implicit_mcp = subset.contains(&"mcp_fixture_0");
-            ccx.child_tool_ceiling = Some(if all {
-                ToolsPolicy::All
-            } else {
-                ToolsPolicy::Only(subset.iter().map(|name| (*name).to_owned()).collect())
-            });
+            let requested = subset.as_ref().map(|names| names.iter().map(|name| (*name).to_owned()).collect());
+            ccx.child_tool_ceiling = Some(ToolsPolicy::from_option(requested.clone()));
             let ccx = Arc::new(tokio::sync::Mutex::new(ccx));
             if force_final {
                 let mut config = test_subchat_config();
                 config.model = model.into();
                 config.mode = "agent".into();
+                config.final_step_force_answer = true;
                 config.parent_inherited_launch = Some(thread);
                 super::run_forced_final_answer_turn(
                     ccx,
@@ -6310,7 +6369,7 @@ mod subchat_tests {
                     model,
                     "agent",
                     messages,
-                    (!all).then(|| subset.iter().map(|name| (*name).to_owned()).collect()),
+                    requested,
                     false,
                     None,
                     256,
@@ -6327,54 +6386,28 @@ mod subchat_tests {
                 .unwrap();
             }
             let body = rx.try_recv().unwrap();
-            let tools = body["tools"].as_array().map_or(&[][..], Vec::as_slice);
+            assert_eq!(body["tools"], serde_json::json!(crate::tools::tools_list::provider_tool_specs(true)));
+            let messages = body["messages"].as_array().unwrap();
+            let system: Vec<_> = messages.iter().filter(|message| message["role"] == "system").collect();
+            assert_eq!(system.len(), 1);
+            assert_eq!(system[0]["content"], crate::chat::prompts::BASE_SYSTEM_PROMPT);
+            let visible_text = messages.iter().flat_map(|message| {
+                let content = &message["content"];
+                content.as_str().into_iter().chain(content.as_array().into_iter().flatten()
+                    .filter_map(|part| part["text"].as_str()))
+            }).collect::<Vec<_>>();
+            let availability = visible_text.iter().rfind(|text| text.contains("## Tool availability"))
+                .unwrap_or_else(|| panic!("missing availability for {subset:?}, terminal={force_final}: {messages:?}"));
             if force_final {
-                assert!(tools.is_empty(), "forced answer sent tools: {tools:?}");
-                assert!(session
-                    .lock()
-                    .await
-                    .runtime
-                    .code_mode
-                    .as_ref()
-                    .is_some_and(|status| status.active));
-            } else if !enabled {
-                assert_eq!(tools.len(), 1);
-                assert_eq!(tools[0]["function"]["name"], "cat");
-                off_cat = Some(tools.to_vec());
-            } else if subset == ["cat"] {
-                assert_eq!(Some(tools.to_vec()), off_cat);
-                let locked = session.lock().await;
-                assert_eq!(
-                    locked
-                        .runtime
-                        .code_mode
-                        .as_ref()
-                        .and_then(|status| status.reason.as_deref()),
-                    Some("This chat's tool allowlist doesn't include python.")
-                );
-            } else {
-                assert_eq!(tools.len(), 1);
-                assert_eq!(tools[0]["function"]["name"], "python");
-                let description = tools[0]["function"]["description"].as_str().unwrap();
-                if !implicit_mcp {
-                    assert!(description.contains("cat("));
-                }
-                assert!(!description.contains("shell(") && !description.contains("run("));
-                let system = body["messages"][0]["content"].as_str().unwrap();
-                assert!(
-                    system.contains("Tools called from a script follow their own approval rules.")
-                );
-                assert!(!system.contains("Builds and tests:"));
-                assert_eq!(description.contains("mcp_search("), all || implicit_mcp);
-                assert_eq!(
-                    system.contains(crate::chat::prompt_snippets::CODE_MODE_MCP),
-                    all || implicit_mcp
-                );
-                assert_eq!(description.contains("engine("), all);
-                assert_eq!(
-                    system.contains(crate::chat::prompt_snippets::PYTHON_ENGINE_BULLET.trim()),
-                    all
-                );
+                assert_eq!(body["tool_choice"], "none");
+                assert!(availability.contains("python"), "keep the startup inventory stable");
+                assert!(visible_text.iter().any(|text| text.contains("Do not call any tools.")));
+                assert_eq!(visible_text.iter().filter(|text| text.contains("## Tool availability")).count(), 1);
+            } else if let Some(subset) = subset {
+                assert!(availability.contains("python"), "{availability}");
+                assert_eq!(availability.contains("cat"), subset.contains(&"cat"));
+                assert!(!availability.contains("shell") && !availability.contains("engine"));
+                assert!(visible_text.iter().any(|text| text.contains("Finish the task")));
             }
         }
         server.abort();
@@ -7430,6 +7463,53 @@ use crate::chat::trajectories::save_trajectory_as;
     }
 
     #[tokio::test]
+    async fn stateful_child_installs_its_accepted_admission_scope() {
+        let gcx = make_test_gcx().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let project = dunce::canonicalize(workspace.path()).unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.clone()];
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let chat_id = "stateful-accepted-admission";
+        let mut config = super::test_support::minimal_config(chat_id, "parent");
+        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::Project(project.clone()));
+        config.runner_lease_token = Some("stateful-admission-test".into());
+        config.abort_flag = Some(Arc::new(AtomicBool::new(false)));
+        let mut lease = super::install_stateful_subchat_session(&app, chat_id, &config, &[], None)
+            .await.unwrap().unwrap();
+        let thread = lease.session.lock().await.thread.clone();
+        assert_eq!(thread.admission_scope, Some(refact_chat_api::AdmissionScope::Project { root: project }));
+        assert!(super::capture_subchat_governance(&app, chat_id, Some(&thread)).await.unwrap().is_some());
+        lease.release().await;
+    }
+
+    #[tokio::test]
+    async fn pure_auxiliary_rejects_host_and_ungranted_native_tools_before_progress() {
+        let ccx = abort_test_ccx().await;
+        let mut assistant = ChatMessage::new("assistant".into(), "".into());
+        assistant.tool_calls = Some(["shell", "worktree_create"].into_iter().map(|name| {
+            serde_json::from_value(serde_json::json!({
+                "id": name, "type": "function", "function": {"name": name, "arguments": "{}"}
+            })).unwrap()
+        }).collect());
+        let (progress, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = super::execute_pending_tool_calls(
+            ccx, "model", "agent", vec![assistant], &ToolsPolicy::None,
+            0, super::AUXILIARY_TEXT_STEPS, true, None, false, false, false,
+            Some(Arc::new(move |event| { let _ = progress.send(event); })),
+        ).await.unwrap();
+        let results: Vec<_> = result.iter().filter(|message| message.role == "tool").collect();
+        assert_eq!(results.len(), 2);
+        for (name, error) in [("shell", "tool_does_not_exist"), ("worktree_create", "tool_unavailable")] {
+            let result = results.iter().find(|message| message.tool_call_id == name).unwrap();
+            assert_eq!(result.tool_failed, Some(true));
+            assert_eq!(result.extra["error_kind"], error);
+        }
+        while let Ok(event) = progress_rx.try_recv() {
+            assert!(!matches!(event, SubchatProgress::ToolStarted { .. }));
+        }
+    }
+
+    #[tokio::test]
     async fn ordinary_background_runner_continues_past_its_legacy_step_metadata() {
         verify_unlimited_runner(false).await;
     }
@@ -8398,20 +8478,23 @@ use crate::chat::trajectories::save_trajectory_as;
     }
 
     #[test]
-    fn refusal_reply_rejects_tool_dispatch_and_retries_at_shipping_boundary() {
+    fn refusal_reply_accepts_only_python_before_terminal_text_and_never_retries() {
         let mut config = test_subchat_config();
         config.tool_name = "refusal_followup".into();
+        config.max_steps = super::AUXILIARY_TEXT_STEPS;
         let mut reply = ChatMessage::new(
             "assistant".into(),
             "I will not run that. We could inspect the documentation instead.".into(),
         );
-        assert!(super::validate_refusal_reply(&config, &[reply.clone()]).is_ok());
-        reply.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
-            "id":"forbidden", "type":"function", "function":{"name":"shell", "arguments":"{}"}
-        }))
-        .unwrap()]);
-        assert_eq!(super::validate_refusal_reply(&config, &[reply]).unwrap_err(),
-            "Refusal acknowledgement must be one nonempty text-only reply; no action was dispatched");
+        assert!(super::validate_refusal_reply(&config, std::slice::from_ref(&reply), true).is_ok());
+        let call = |name| serde_json::from_value(serde_json::json!({
+            "id":name, "type":"function", "function":{"name":name, "arguments":"{}"}
+        })).unwrap();
+        reply.tool_calls = Some(vec![call("python")]);
+        assert!(super::validate_refusal_reply(&config, std::slice::from_ref(&reply), false).is_ok());
+        assert!(super::validate_refusal_reply(&config, std::slice::from_ref(&reply), true).is_err());
+        reply.tool_calls.as_mut().unwrap().push(call("worktree_create"));
+        assert!(super::validate_refusal_reply(&config, &[reply], false).is_err());
         assert!(!subchat_retries_allowed(&config));
     }
 
@@ -8892,7 +8975,8 @@ use crate::chat::trajectories::save_trajectory_as;
             auto_compression_cap_pending: true,
             include_project_info: false,
             auto_enrichment_enabled: Some(false),
-            code_mode_enabled: Some(false),
+            allow_mcp_tools: false,
+            allow_skills_tools: false,
             auto_compact_enabled: Some(false),
             tool_use: "cat".into(),
             ..Default::default()
@@ -8915,7 +8999,8 @@ use crate::chat::trajectories::save_trajectory_as;
             "auto_compression_cap_pending",
             "include_project_info",
             "auto_enrichment_enabled",
-            "code_mode_enabled",
+            "allow_mcp_tools",
+            "allow_skills_tools",
             "auto_compact_enabled",
             "tool_use",
         ] {

@@ -95,7 +95,7 @@ async fn a_durable_python_run_lands_its_settings_notice_only_while_its_attempt_h
     use refact_work_core::{CoordinationSettings, ProjectKey, WorkKey};
 
     let (dir, app, ccx) = fixture().await;
-    // The last valid file turns Python off; a malformed edit falls back to it with a notice.
+    // A malformed edit after a valid read must notify only the owning durable attempt.
     let file = dir.path().join("project/.refact/coordination.yaml");
     std::fs::write(&file, "python_tool_enabled: false\n").unwrap();
     crate::runtime_settings::python_coordination_for_project(&dir.path().join("project"))
@@ -142,7 +142,7 @@ async fn a_durable_python_run_lands_its_settings_notice_only_while_its_attempt_h
             foreground: true,
             goal_execution: Some(attempt),
         };
-        let error = INVOCATION
+        let outcome = INVOCATION
             .scope(
                 invocation,
                 ToolPython::default().tool_execute(
@@ -151,10 +151,13 @@ async fn a_durable_python_run_lands_its_settings_notice_only_while_its_attempt_h
                     &HashMap::from([("code".into(), json!("1"))]),
                 ),
             )
-            .await
-            .err()
-            .unwrap();
-        assert!(error.contains("disabled"), "{error}");
+            .await;
+        if moved_on {
+            assert!(outcome.err().unwrap().contains("lost authority"));
+        } else {
+            let (_, messages) = outcome.unwrap();
+            assert!(matches!(messages.as_slice(), [ContextEnum::ChatMessage(m)] if m.tool_failed == Some(false)));
+        }
         assert_eq!(
             settings_notices(&session).await,
             usize::from(!moved_on),
@@ -307,20 +310,20 @@ async fn r11_python_without_a_notice_owner_rejects_warm_malformed_settings() {
     );
 }
 
-/// A run that opened the allow before a newer deny replaced it must not start Python.
+/// A run that opened the old settings must not bind a helper disabled by the replacement.
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial(runtime_settings)]
-async fn a_python_run_that_read_a_replaced_allow_does_not_start() {
+async fn a_python_run_that_read_replaced_settings_cannot_use_the_disabled_llm_helper() {
     use crate::runtime_settings::{
         project_coordination_path, python_coordination_for_project, COORDINATION_OPENED_GATE,
     };
     let (dir, _app, ccx) = fixture().await;
     let root = dir.path().join("project");
     let path = project_coordination_path(&root);
-    std::fs::write(&path, "python_tool_enabled: true\n").unwrap();
+    std::fs::write(&path, "python_max_llm_calls: 10\n").unwrap();
     let staged = path.with_extension("yaml.staged");
-    std::fs::write(&staged, "python_tool_enabled: false\n").unwrap();
+    std::fs::write(&staged, "python_max_llm_calls: 0\n").unwrap();
     let (entered, release) = (
         Arc::new(tokio::sync::Notify::new()),
         Arc::new(tokio::sync::Notify::new()),
@@ -332,7 +335,7 @@ async fn a_python_run_that_read_a_replaced_allow_does_not_start() {
                 .tool_execute(
                     ccx,
                     &"replaced".into(),
-                    &HashMap::from([("code".into(), json!("1"))]),
+                    &HashMap::from([("code".into(), json!("llm"))]),
                 )
                 .await
         },
@@ -340,12 +343,12 @@ async fn a_python_run_that_read_a_replaced_allow_does_not_start() {
     // The run holds the allow open; the deny replaces it and another reader observes it.
     entered.notified().await;
     std::fs::rename(&staged, &path).unwrap();
-    assert!(
-        !python_coordination_for_project(&root)
+    assert_eq!(
+        python_coordination_for_project(&root)
             .await
             .unwrap()
             .0
-            .python_tool_enabled
+            .python_max_llm_calls, 0
     );
     // This read, and every later one of the run's own, goes on.
     let releaser = tokio::spawn(async move {
@@ -356,8 +359,9 @@ async fn a_python_run_that_read_a_replaced_allow_does_not_start() {
     });
     let outcome = run.await.unwrap();
     releaser.abort();
-    let error = outcome.err().expect("the replaced allow started Python");
-    assert!(error.contains("disabled"), "{error}");
+    let (_, messages) = outcome.unwrap();
+    assert!(matches!(messages.as_slice(), [ContextEnum::ChatMessage(m)]
+        if m.tool_failed == Some(true) && m.extra["python"]["error"]["type"] == "NameError"));
 }
 
 async fn settings_notices_saying(
@@ -896,23 +900,27 @@ async fn restart_clears_variables_but_keeps_artifacts() {
     assert!(m.content.content_text_only().contains("kept"));
 }
 #[tokio::test]
-async fn disabled_for_project_returns_clear_error() {
+async fn python_execution_uses_its_bound_project_not_the_first_open_folder() {
+    let (dir, app, ccx) = fixture().await;
+    let bound = dir.path().join("project");
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    for (root, value) in [(&bound, "bound"), (&other, "other")] {
+        std::fs::write(root.join("which.txt"), value).unwrap();
+    }
+    *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![other, bound];
+    let reply = run(ccx, "from pathlib import Path\nPath('which.txt').read_text()", false).await;
+    assert_eq!(reply.tool_failed, Some(false));
+    assert!(reply.content.content_text_only().contains("bound"), "{reply:?}");
+}
+
+#[tokio::test]
+async fn legacy_project_opt_out_cannot_disable_python() {
     let (dir, _app, ccx) = fixture().await;
-    std::fs::write(
-        dir.path().join("project/.refact/coordination.yaml"),
-        "python_tool_enabled: false\n",
-    )
-    .unwrap();
-    let e = ToolPython::default()
-        .tool_execute(
-            ccx,
-            &"disabled".into(),
-            &HashMap::from([("code".into(), json!("1"))]),
-        )
-        .await
-        .err()
-        .unwrap();
-    assert!(e.contains("disabled"));
+    std::fs::write(dir.path().join("project/.refact/coordination.yaml"), "python_tool_enabled: false\n").unwrap();
+    let reply = run(ccx, "6 * 7", false).await;
+    assert_eq!(reply.tool_failed, Some(false));
+    assert!(reply.content.content_text_only().contains("Result:\n42"));
 }
 
 struct FixtureTool {

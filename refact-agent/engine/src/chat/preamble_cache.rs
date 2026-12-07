@@ -158,8 +158,8 @@ pub(crate) struct PreambleCache {
     evicted: Mutex<HashMap<DiscoveryKey, u64>>,
     memories: Mutex<Option<CommittedMemories>>,
     pulse: Mutex<Option<(Vec<PathBuf>, ChatMessage)>>,
-    /// The Buddy persona last rendered per project and mode.
-    personas: Mutex<HashMap<(Option<PathBuf>, String), Arc<str>>>,
+    /// The Buddy persona last rendered per project.
+    personas: Mutex<HashMap<Option<PathBuf>, Arc<str>>>,
     #[cfg(test)]
     collect_gate: Mutex<Option<Arc<CollectGate>>>,
 }
@@ -365,18 +365,17 @@ impl PreambleCache {
         *self.pulse.lock().unwrap_or_else(|e| e.into_inner()) = pulse.map(|pulse| (key, pulse));
     }
 
-    /// The Buddy persona last rendered for the exact project and mode. It is not shared across
-    /// projects or through an arbitrary map iteration fallback.
-    pub(crate) fn last_persona(&self, project: &Option<PathBuf>, mode: &str) -> Option<Arc<str>> {
+    /// The Buddy persona is mode-independent, but never shared across projects.
+    pub(crate) fn last_persona(&self, project: &Option<PathBuf>) -> Option<Arc<str>> {
         let personas = self.personas.lock().unwrap_or_else(|e| e.into_inner());
-        personas.get(&(project.clone(), mode.to_owned())).cloned()
+        personas.get(project).cloned()
     }
 
-    pub(crate) fn commit_persona(&self, project: Option<PathBuf>, mode: String, persona: Arc<str>) {
+    pub(crate) fn commit_persona(&self, project: Option<PathBuf>, persona: Arc<str>) {
         self.personas
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((project, mode), persona);
+            .insert(project, persona);
     }
 }
 

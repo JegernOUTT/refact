@@ -499,15 +499,15 @@ async fn streamed_job_binding_and_landing(subsequent: bool) {
 
     let mut replies = Vec::new();
     if subsequent {
-        replies.push((streamed_job_call("call_previous", "alpha"), false));
+        replies.push((streamed_job_call("call_previous", "get_goal"), false));
     }
     replies.extend([
-        (streamed_job_call(CALL_ID, "parallel_barrier"), true),
+        (streamed_job_call(CALL_ID, "activate_skill"), true),
         (ANSWER.into(), false),
     ]);
     if !subsequent {
         replies.extend([
-            (streamed_job_call(CALL_ID, "alpha"), false),
+            (streamed_job_call(CALL_ID, "get_goal"), false),
             (ANSWER.into(), false),
         ]);
     }
@@ -537,7 +537,7 @@ async fn streamed_job_binding_and_landing(subsequent: bool) {
                 message.role == "assistant"
                     && message.tool_calls.as_ref().is_some_and(|calls| {
                         calls.iter().any(|call| {
-                            call.id == CALL_ID && call.function.name == "parallel_barrier"
+                            call.id == CALL_ID && call.function.name == "activate_skill"
                         })
                     })
             })

@@ -480,18 +480,16 @@ async fn a_restricted_child_has_no_engine_and_an_unrestricted_one_keeps_reads() 
 #[tokio::test]
 async fn a_project_file_cannot_switch_engine_functions_back_on() {
     let global = refact_work_core::CoordinationSettings {
-        python_tool_enabled: false,
         python_engine_read_enabled: false,
         python_engine_change_enabled: false,
         python_engine_risky_enabled: false,
         ..Default::default()
     };
     let overrides: crate::runtime_settings::CoordinationOverride = serde_yaml::from_str(
-        "python_tool_enabled: true\npython_engine_read_enabled: true\npython_engine_change_enabled: true\npython_engine_risky_enabled: true\npython_engine_change_with_auto_commands: true\n",
+        "python_engine_read_enabled: true\npython_engine_change_enabled: true\npython_engine_risky_enabled: true\npython_engine_change_with_auto_commands: true\n",
     )
     .unwrap();
     let resolved = crate::runtime_settings::resolve_coordination(&global, &overrides).unwrap();
-    assert!(!resolved.python_tool_enabled);
     assert!(!resolved.python_engine_read_enabled);
     assert!(!resolved.python_engine_change_enabled);
     assert!(!resolved.python_engine_risky_enabled);

@@ -757,7 +757,6 @@ export const sendIdeMessagesToCurrentChat = createAsyncThunk(
 
 export const createChatWithId = createAction<{
   id: string;
-  isNewChat?: boolean;
   title?: string;
   isTaskChat?: boolean;
   openTab?: boolean;
@@ -1195,10 +1194,6 @@ export const markQueuedCommandCancelled = createAction<{
 
 export const setAutoEnrichmentEnabled = createAction<PayloadWithChatAndBoolean>(
   "chatThread/setAutoEnrichmentEnabled",
-);
-
-export const setCodeModeEnabled = createAction<PayloadWithChatAndBoolean>(
-  "chatThread/setCodeModeEnabled",
 );
 
 export const setAutoCompactEnabled = createAction<PayloadWithChatAndBoolean>(

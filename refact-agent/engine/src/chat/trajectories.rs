@@ -2766,12 +2766,8 @@ tokio::task_local! {
     pub(crate) static SUBCHAT_TRACE_THREAD: Option<ThreadParams>;
 }
 
-pub(crate) async fn python_workspace_trajectory_path(
-    app: &AppState,
-    chat_id: &str,
-) -> Result<PathBuf, String> {
-    validate_trajectory_id(chat_id).map_err(|e| e.message)?;
-    let trace = SUBCHAT_TRACE_THREAD
+pub(crate) fn subchat_trace_thread(chat_id: &str) -> Option<ThreadParams> {
+    SUBCHAT_TRACE_THREAD
         .try_with(|thread| {
             thread
                 .as_ref()
@@ -2779,8 +2775,34 @@ pub(crate) async fn python_workspace_trajectory_path(
                 .cloned()
         })
         .ok()
-        .flatten();
-    if let Some(thread) = trace {
+        .flatten()
+}
+
+pub(crate) async fn python_workspace_trajectory_path(
+    app: &AppState,
+    chat_id: &str,
+) -> Result<PathBuf, String> {
+    validate_trajectory_id(chat_id).map_err(|e| e.message)?;
+    if let Some(thread) = subchat_trace_thread(chat_id) {
+        if thread.task_meta.is_none() && thread.buddy_meta.is_none() {
+            use crate::yaml_configs::mode_scope::{provider_scope_binding, ModeScope};
+            let scope = match thread.worktree.as_ref() {
+                Some(worktree) => ModeScope::for_detached_chat(&app.gcx, Some(worktree)),
+                None => provider_scope_binding(&app.gcx, &thread)
+                    .map_err(|()| "Detached Python workspace project binding is unavailable")?
+                    .ok_or("Detached Python workspace project binding is unavailable")?
+                    .resolve(&app.gcx),
+            };
+            let project = scope
+                .root()
+                .ok_or("Detached Python workspace requires a bound project")?;
+            let roots = get_project_dirs(app.gcx.clone()).await;
+            if !roots.iter().any(|root| project.starts_with(root)) {
+                return Err("Reopen the detached Python workspace’s bound project".into());
+            }
+            let base = project.join(".refact").join("trajectories");
+            return new_nested_trajectory_file_in(base, chat_id, thread.root_chat_id.as_deref()).await;
+        }
         return snapshot_target_path(
             app.gcx.clone(),
             chat_id,
@@ -3109,6 +3131,9 @@ fn is_known_trajectory_top_level_key(key: &str) -> bool {
         key,
         "id" | "title"
             | "model"
+            | "model_contract_version"
+            | "allow_mcp_tools"
+            | "allow_skills_tools"
             | "generation_baseline"
             | "mode"
             | "tool_use"
@@ -4070,6 +4095,9 @@ async fn load_pinned_trajectory(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        model_contract_version: t.get("model_contract_version").and_then(|v| v.as_u64()).unwrap_or_default(),
+        allow_mcp_tools: t.get("allow_mcp_tools").and_then(|v| v.as_bool()).unwrap_or(true),
+        allow_skills_tools: t.get("allow_skills_tools").and_then(|v| v.as_bool()).unwrap_or(true),
         generation_baseline: t
             .get("generation_baseline")
             .and_then(|value| serde_json::from_value(value.clone()).ok()),
@@ -4884,6 +4912,9 @@ pub(crate) async fn save_initial_task_chat(
         None
     };
     let snapshot = TrajectorySnapshot {
+        model_contract_version: refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION,
+        allow_mcp_tools: true,
+        allow_skills_tools: true,
         generation_baseline: None,
         persistence: None,
         recovery: None,
@@ -5005,6 +5036,9 @@ pub async fn save_trajectory_as_checked(
         chat_id: thread.id.clone(),
         title: thread.title.clone(),
         model: thread.model.clone(),
+        model_contract_version: thread.model_contract_version,
+        allow_mcp_tools: thread.allow_mcp_tools,
+        allow_skills_tools: thread.allow_skills_tools,
         generation_baseline: thread.generation_baseline.clone(),
         mode: thread.mode.clone(),
         tool_use: thread.tool_use.clone(),
@@ -5489,6 +5523,9 @@ fn trajectory_value_from_snapshot(
         "id": snapshot.chat_id,
         "title": snapshot.title,
         "model": snapshot.model,
+        "model_contract_version": snapshot.model_contract_version,
+        "allow_mcp_tools": snapshot.allow_mcp_tools,
+        "allow_skills_tools": snapshot.allow_skills_tools,
         "mode": snapshot.mode,
         "tool_use": snapshot.tool_use,
         "messages": messages_json,
@@ -14999,6 +15036,9 @@ mod tests {
 
     fn test_snapshot(chat_id: &str, title: &str, messages: Vec<ChatMessage>) -> TrajectorySnapshot {
         TrajectorySnapshot {
+            model_contract_version: refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION,
+            allow_mcp_tools: true,
+            allow_skills_tools: true,
             generation_baseline: None,
             persistence: None,
             recovery: None,
@@ -18375,6 +18415,23 @@ mod tests {
         assert!(load_trajectory_for_chat(gcx, "missing-id").await.is_none());
     }
 
+    #[tokio::test]
+    async fn model_contract_migration_leaves_inactive_legacy_trajectory_unmodified() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gcx, _) = make_app_with_workspace(dir.path()).await;
+        let chat_id = "legacy-model-contract-inactive";
+        let path = dir.path().join(".refact/trajectories").join(format!("{chat_id}.json"));
+        write_trajectory_file_with_user_message(&path, chat_id, "Legacy", "Original message").await;
+        let before = fs::read(&path).await.unwrap();
+        assert!(serde_json::from_slice::<Value>(&before).unwrap().get("model_contract_version").is_none());
+
+        let loaded = load_trajectory_for_chat(gcx, chat_id).await.unwrap();
+        assert_eq!(loaded.thread.model_contract_version, 0);
+        assert!(loaded.thread.allow_mcp_tools && loaded.thread.allow_skills_tools);
+        assert_eq!(loaded.messages.len(), 1);
+        assert_eq!(fs::read(&path).await.unwrap(), before);
+    }
+
     #[test]
     fn test_validate_trajectory_id_rejects_forward_slash() {
         assert!(validate_trajectory_id("a/b").is_err());
@@ -21130,6 +21187,9 @@ mod tests {
             wait_interrupt_token: tokio_util::sync::CancellationToken::new(),
             thread: ThreadParams {
                 recovery_policy: None,
+                model_contract_version: refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION,
+                allow_mcp_tools: true,
+                allow_skills_tools: true,
                 generation_baseline: None,
                 admission_scope: None,
                 id: "test-123".to_string(),
@@ -22273,6 +22333,9 @@ mod tests {
         let worktree = created.worktree.meta.clone();
         let chat_id = "wt-roundtrip".to_string();
         let snapshot = TrajectorySnapshot {
+            model_contract_version: refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION,
+            allow_mcp_tools: true,
+            allow_skills_tools: true,
             generation_baseline: None,
             persistence: None,
             recovery: None,
@@ -24126,14 +24189,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn frozen_legacy_normal_session_migrates_through_session_save() {
+    async fn model_contract_migration_does_not_write_legacy_frozen_prefix_on_open() {
         let dir = tempfile::tempdir().unwrap();
         let (_gcx, app) = make_app_with_workspace(dir.path()).await;
         let chat_id = "legacy-freeze-normal";
         let trajectories_dir = dir.path().join(".refact").join("trajectories");
+        let path = trajectories_dir.join(format!("{chat_id}.json"));
         tokio::fs::create_dir_all(&trajectories_dir).await.unwrap();
         tokio::fs::write(
-            trajectories_dir.join(format!("{chat_id}.json")),
+            &path,
             serde_json::to_string(&json!({
                 "id": chat_id,
                 "title": "Legacy",
@@ -24153,6 +24217,7 @@ mod tests {
         )
         .await
         .unwrap();
+        let original = fs::read(&path).await.unwrap();
         let session_arc = crate::chat::get_or_create_session_with_trajectory(
             app.clone(),
             &app.chat.sessions,
@@ -24168,22 +24233,11 @@ mod tests {
         }
 
         wait_live_writer_for_test(&app, &session_arc).await;
-        let raw: serde_json::Value = serde_json::from_str(
-            &tokio::fs::read_to_string(trajectories_dir.join(format!("{chat_id}.json")))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            raw["frozen_request_prefix"]["system_prompt"],
-            "legacy system"
-        );
-        assert!(raw["frozen_request_prefix"]["tools_canonical"].is_null());
-        assert_eq!(raw["messages"][0]["content"], "legacy system");
+        assert_eq!(fs::read(&path).await.unwrap(), original);
     }
 
     #[tokio::test]
-    async fn frozen_legacy_task_session_migration_does_not_create_generic_copy() {
+    async fn model_contract_migration_does_not_write_or_clone_task_chat_on_open() {
         let dir = tempfile::tempdir().unwrap();
         let (gcx, app) = make_app_with_workspace(dir.path()).await;
         let task_id = "task-legacy-freeze";
@@ -24267,6 +24321,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        let original = fs::read(&task_path).await.unwrap();
         let session_arc = crate::chat::get_or_create_session_with_trajectory(
             app.clone(),
             &app.chat.sessions,
@@ -24293,11 +24348,8 @@ mod tests {
             .join("trajectories")
             .join(format!("{chat_id}.json"));
         wait_live_writer_for_test(&app, &session_arc).await;
-        let raw: serde_json::Value =
-            serde_json::from_str(&tokio::fs::read_to_string(&task_path).await.unwrap()).unwrap();
         assert!(!tokio::fs::try_exists(generic_path).await.unwrap());
-        assert_eq!(raw["frozen_request_prefix"]["system_prompt"], "task system");
-        assert!(raw["frozen_request_prefix"]["tools_canonical"].is_null());
+        assert_eq!(fs::read(&task_path).await.unwrap(), original);
         crate::tasks::admission::end(chat_id).await;
     }
 

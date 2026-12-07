@@ -18,6 +18,7 @@ pub(super) async fn fixture() -> (
     Arc<tokio::sync::Mutex<crate::at_commands::at_commands::AtCommandsContext>>,
 ) {
     let fixture = crate::tools::tool_python::tests::fixture().await;
+    commit_agent_policy(&fixture.1, &fixture.0.path().join("project")).await;
     latch(
         &fixture.1,
         "typed",

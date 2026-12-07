@@ -1182,6 +1182,9 @@ async fn continue_or_switch(
         .or_else(|| Some(chat_id.clone()));
 
     let mut snapshot = TrajectorySnapshot {
+        model_contract_version: refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION,
+        allow_mcp_tools: thread.allow_mcp_tools,
+        allow_skills_tools: thread.allow_skills_tools,
         generation_baseline: if same_workflow { thread.generation_baseline.clone() } else { None },
         persistence: None,
         recovery: None,
@@ -1434,6 +1437,9 @@ pub async fn handle_planner_from_transition(
     let root_chat_id = Some(new_chat_id.clone());
 
     let mut snapshot = TrajectorySnapshot {
+        model_contract_version: refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION,
+        allow_mcp_tools: thread.allow_mcp_tools,
+        allow_skills_tools: thread.allow_skills_tools,
         generation_baseline: None,
         persistence: None,
         recovery: None,
@@ -2713,6 +2719,9 @@ mod tests {
 
     fn transition_identity_snapshot(link_type: &str) -> TrajectorySnapshot {
         let mut snapshot = TrajectorySnapshot {
+            model_contract_version: refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION,
+            allow_mcp_tools: true,
+            allow_skills_tools: true,
             generation_baseline: None,
             persistence: None,
             recovery: None,
@@ -3382,6 +3391,9 @@ mod tests {
             *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().to_path_buf()];
         }
         let snapshot = TrajectorySnapshot {
+            model_contract_version: refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION,
+            allow_mcp_tools: true,
+            allow_skills_tools: true,
             generation_baseline: None,
             persistence: None,
             recovery: None,

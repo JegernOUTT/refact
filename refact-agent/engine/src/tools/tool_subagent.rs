@@ -128,14 +128,14 @@ impl Tool for ToolSubagent {
             },
             experimental: false,
             allow_parallel: true,
-            description: "Spawn a background-only, stateful child trajectory for research or implementation. Omitted prompt, tools and settings inherit the parent chat, never YAML defaults; explicit parameters override, and approval parameters may only narrow. The child receives its coordination toolset even outside the parent ceiling; task wording such as 'read-only' does not restrict capabilities. Use tools explicitly to restrict callable tools; the child runs under the default execution policy. The child can select a configured model or named model, and may receive a goal and optional goal.plan, target files, and an isolated worktree that auto-merges by default. A trajectory link is returned immediately and completion is auto-pushed. Preview resolves launch settings without dispatch; a tools allowlist is not an OS sandbox. Use `agents_overview` and `agent_message` to coordinate with peers.".to_string(),
+            description: "Spawn a background-only, stateful child trajectory for research or implementation. The child uses the shared base prompt; any system_prompt argument is attributed parent guidance, not a replacement. Omitted tools and settings inherit the parent chat; approval and module permissions may only narrow. The child receives Python and its coordination toolset even outside the parent ceiling; task wording such as 'read-only' does not restrict capabilities. Use tools explicitly to restrict callable tools; the child runs under the default execution policy. The child can select a configured model or named model, and may receive a goal and optional goal.plan, target files, and an isolated worktree that auto-merges by default. A trajectory link is returned immediately and completion is auto-pushed. Preview resolves launch settings without dispatch; a tools allowlist is not an OS sandbox. Use `agents_overview` and `agent_message` to coordinate with peers.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "task": {"type": "string", "description": "Focused instructions for the background subagent."},
                     "expected_result": {"type": "string", "description": "Concrete outcome the subagent should deliver."},
                     "target_files": {"type": "array", "items": {"type": "string"}, "description": "Optional declared edit targets, used as collision hints. This is declared intent, not an enforced sandbox: it only restricts built-in mutations when the run's scope guard is strict."},
-                    "tools": {"type": "string", "description": "Optional comma-separated tool allowlist that narrows inherited authority. Omit or leave empty to inherit all parent-chat tools. Task wording such as 'read-only' does not restrict tools. For read-only research, explicitly list only required read tools (e.g. cat, tree, glob, search_pattern, python; python scripts can also read files outside the project, and scripts of a child without file-editing, mv, rm, shell or process_start tools can write files only under its ARTIFACTS_DIR); omit shell and process tools when command execution is not intended. Exclude subagent and review when nested delegation is not intended. The child coordination toolset is always added."},
+                    "tools": {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}], "description": "Optional tool allowlist (array or legacy comma-separated string) that narrows inherited authority. Omit to inherit parent-chat tools; an empty list or string grants only Python and the child coordination tools. Task wording such as 'read-only' does not restrict tools. For read-only research, list only the required read tools (e.g. cat, tree, glob, search_pattern); Python scripts can also read files outside the project, and without file-editing, mv, rm, shell or process_start tools they can write files only under ARTIFACTS_DIR. Exclude shell, process tools, subagent and review when not needed."},
                     "model_type": {"type": "string", "enum": MODEL_TYPES, "description": "Configured model slot. Ignored when model_name is supplied."},
                     "model_name": {"type": "string", "description": "Concrete chat model id. Takes precedence over model_type."},
                     "context_tokens_cap": {"type": "integer", "minimum": 1, "description": "Optional child context limit in tokens, at most the selected model's window. Omit to inherit the parent's raw cap, clamped to the child window for requests."},
@@ -149,7 +149,9 @@ impl Tool for ToolSubagent {
                     "autonomous_no_confirm": {"type": "boolean", "description": "Narrow parent approval only."},
                     "auto_approve_editing_tools": {"type": "boolean", "description": "Narrow parent approval only."},
                     "auto_approve_dangerous_commands": {"type": "boolean", "description": "Narrow parent approval only."},
-                    "system_prompt": {"type": "string", "description": "Override the inherited parent value.", "minLength": 1},
+                    "system_prompt": {"type": "string", "description": "Optional parent-provided child instructions, attributed to the parent in the startup notice. Does not replace the shared base prompt.", "minLength": 1},
+                    "allow_mcp_tools": {"type": "boolean", "description": "Inherit the parent MCP access when omitted; false disables MCP for this child. Cannot re-enable a disabled parent grant."},
+                    "allow_skills_tools": {"type": "boolean", "description": "Inherit the parent Skills access when omitted; false disables Skills for this child. Cannot re-enable a disabled parent grant."},
                     "reasoning_effort": {"type":"string", "enum":["none","minimal","low","medium","high","xhigh","max"], "description":"Replace inherited reasoning settings."},
                     "goal": goal_schema,
                     "worktree": {"type": "string", "enum": ["inherit", "isolated"], "default": "inherit", "description": "Use the parent worktree or create an isolated worktree."},
@@ -384,6 +386,7 @@ impl Tool for ToolSubagent {
             ),
             None => None,
         };
+        let inherited_settings = inherited_thread(&parent_thread, &args, resolved_profile.as_ref())?;
         let target_files = resolved_profile
             .as_ref()
             .map(|profile| profile.target_files.clone())
@@ -432,11 +435,7 @@ impl Tool for ToolSubagent {
                 return Err("concrete child authority unavailable".into())
             }
         };
-        for name in SUBAGENT_FORCE_TOOLS {
-            if !spawn_tools.iter().any(|tool| tool == name) {
-                spawn_tools.push(name.to_string());
-            }
-        }
+        crate::agents::tool_authority::add_subagent_minimum(&mut spawn_tools);
         let launch_ceiling = crate::agents::tool_authority::child_launch_ceiling(
             &app,
             &parent_chat_id,
@@ -495,18 +494,9 @@ impl Tool for ToolSubagent {
         );
         let mut req = SpawnRequest {
             parent_inherited_launch: Some(crate::agents::spawn::ParentInheritedLaunch {
-                thread: inherited_thread(&parent_thread, &args, resolved_profile.as_ref())?,
-                preamble: inherited_preamble(
-                    &parent_messages,
-                    &parent_thread,
-                    args.system_prompt.as_deref(),
-                )?,
-                prompt_source: if args.system_prompt.is_some() {
-                    "override"
-                } else {
-                    "parent"
-                }
-                .into(),
+                thread: inherited_settings,
+                context_messages: inherited_startup_context(&parent_messages),
+                parent_instructions: args.system_prompt.clone(),
             }),
             native_supervision_guard: None,
             kind: BgAgentKind::Subagent,
@@ -796,6 +786,8 @@ fn inherited_thread(
     thread.auto_approve_dangerous_commands = parent.auto_approve_dangerous_commands.clone();
     thread.mode = parent.mode.clone();
     thread.tool_use = parent.tool_use.clone();
+    thread.allow_mcp_tools = parent.allow_mcp_tools;
+    thread.allow_skills_tools = parent.allow_skills_tools;
 
     let profile_reasoning = profile.and_then(|p| p.reasoning_effort.as_ref());
     if profile_reasoning.is_some()
@@ -829,6 +821,12 @@ fn inherited_thread(
         {
             return Err(format!("argument `{key}` may only narrow parent approval"));
         }
+        if matches!(key.as_str(), "allow_mcp_tools" | "allow_skills_tools")
+            && requested == &Value::Bool(true)
+            && value[key] == Value::Bool(false)
+        {
+            return Err(format!("argument `{key}` may only narrow the parent grant"));
+        }
         value[if key == "max_new_tokens" {
             "max_tokens"
         } else {
@@ -842,60 +840,22 @@ fn inherited_thread(
     Ok(thread)
 }
 
-fn inherited_preamble(
-    messages: &[ChatMessage],
-    parent: &crate::chat::types::ThreadParams,
-    override_prompt: Option<&str>,
-) -> Result<Vec<ChatMessage>, String> {
-    let system = override_prompt
-        .or_else(|| {
-            parent
-                .frozen_request_prefix
-                .as_ref()
-                .and_then(|p| p.system_prompt.as_deref())
-                .filter(|text| !text.is_empty())
-        })
-        .or_else(|| {
-            messages
-                .iter()
-                .find(|m| {
-                    m.role == "system"
-                        && m.content.content_text_only()
-                            != crate::subchat::GUARDED_REPORT_INSTRUCTION
-                })
-                .and_then(|m| match &m.content {
-                    ChatContent::SimpleText(text) if !text.is_empty() => Some(text.as_str()),
-                    _ => None,
-                })
-        })
-        .ok_or("parent system prompt unavailable; pass system_prompt")?;
-    let mut copied_system = messages
+fn inherited_startup_context(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    messages
         .iter()
-        .find(|message| {
-            message.role == "system"
-                && message.content.content_text_only() != crate::subchat::GUARDED_REPORT_INSTRUCTION
+        .take_while(|message| !crate::chat::prepare::is_preamble_conversation_start(message))
+        .filter(|message| {
+            message.role == "context_file"
+                && [
+                    "project_context",
+                    "memories_context",
+                    "buddy_project_memory_pulse",
+                    "skills_context",
+                ]
+                .contains(&message.tool_call_id.as_str())
         })
         .cloned()
-        .unwrap_or_else(|| ChatMessage::new("system".into(), system.into()));
-    copied_system.content = ChatContent::SimpleText(system.into());
-    let mut result = vec![copied_system];
-    for message in messages
-        .iter()
-        .take_while(|m| !crate::chat::prepare::is_preamble_conversation_start(m))
-    {
-        if message.role == "context_file"
-            && [
-                "project_context",
-                "memories_context",
-                "buddy_project_memory_pulse",
-                "skills_context",
-            ]
-            .contains(&message.tool_call_id.as_str())
-        {
-            result.push(message.clone());
-        }
-    }
-    Ok(result)
+        .collect()
 }
 
 #[cfg(test)]
@@ -922,7 +882,7 @@ fn parse_subagent_args_with_limits(
         return Err("launch_spec.context_tokens_cap is not supported; use the root field, for example {\"task\":\"Inspect the parser\",\"expected_result\":\"Findings\",\"context_tokens_cap\":32000}. launch_spec.token_budget bounds initial context entries only, not the child's context window.".into());
     }
     let target_files = parse_target_files(args)?;
-    let tools = parse_optional_csv(args, "tools")?;
+    let tools = parse_tools(args)?;
     let model_type = parse_optional_string(args, "model_type")?;
     if let Some(model_type) = &model_type {
         if !MODEL_TYPES.contains(&model_type.as_str()) {
@@ -961,6 +921,8 @@ fn parse_subagent_args_with_limits(
         "autonomous_no_confirm",
         "auto_approve_editing_tools",
         "auto_approve_dangerous_commands",
+        "allow_mcp_tools",
+        "allow_skills_tools",
     ] {
         if let Some(value) = args.get(key) {
             validate_override(key, value)?;
@@ -1107,20 +1069,31 @@ fn parse_optional_string(
     }
 }
 
-fn parse_optional_csv(
-    args: &HashMap<String, Value>,
-    name: &str,
-) -> Result<Option<Vec<String>>, String> {
-    let Some(value) = parse_optional_string(args, name)? else {
-        return Ok(None);
-    };
-    let tools = value
-        .split(',')
-        .map(str::trim)
-        .filter(|tool| !tool.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    Ok((!tools.is_empty()).then_some(tools))
+fn parse_tools(args: &HashMap<String, Value>) -> Result<Option<Vec<String>>, String> {
+    match args.get("tools") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect(),
+        )),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| "argument `tools` must contain only non-empty tool names".into())
+            })
+            .collect::<Result<Vec<_>, String>>()
+            .map(Some),
+        Some(_) => Err("argument `tools` must be an array of tool names or a comma-separated string".into()),
+    }
 }
 
 fn parse_target_files(args: &HashMap<String, Value>) -> Result<Vec<String>, String> {
@@ -1371,7 +1344,7 @@ fn build_subagent_prompt(
     deliverable: Option<&refact_chat_api::DeliverableContract>,
     handoff_limits: &refact_chat_api::HandoffLimits,
 ) -> String {
-    let mut prompt = format!("# Role\nYou are a background child agent started by a parent chat through the `subagent` tool. The system prompt and project context above come from your parent chat. You do not talk to the user directly; your final message is delivered to the parent.\n\n# Your Task\n{task}\n\n# Expected Result\n{expected_result}\n\n");
+    let mut prompt = format!("# Role\nYou are a background child agent started by a parent chat through the `subagent` tool. Use the shared system instructions and the startup context supplied for this assignment. You do not talk to the user directly; your final message is delivered to the parent.\n\n# Your Task\n{task}\n\n# Expected Result\n{expected_result}\n\n");
     if !target_files.is_empty() {
         prompt.push_str("# Target Files\nONLY edit files in this list:\n");
         for path in target_files {
@@ -1790,9 +1763,9 @@ mod tests {
         ])
     }
 
-    #[tokio::test]
-    async fn inherited_prompt_is_exact_allowlisted_preamble_and_override_only_replaces_system() {
-        let mut messages = vec![ChatMessage::new("system".into(), "PARENT".into())];
+    #[test]
+    fn inherited_startup_context_copies_only_allowlisted_context_before_conversation() {
+        let mut messages = vec![ChatMessage::new("system".into(), "PARENT-ONLY SYSTEM".into())];
         for marker in [
             "project_context",
             "memories_context",
@@ -1806,64 +1779,57 @@ mod tests {
             messages.push(message);
         }
         messages.push(ChatMessage::new("user".into(), "conversation".into()));
-        messages.push(ChatMessage::new("assistant".into(), "answer".into()));
         let mut enrichment = ChatMessage::new("context_file".into(), "late".into());
         enrichment.tool_call_id = "project_context".into();
         messages.push(enrichment);
-        let thread = crate::chat::types::ThreadParams::default();
-        let inherited = inherited_preamble(&messages, &thread, None).unwrap();
-        assert_eq!(inherited.len(), 5);
-        assert_eq!(inherited[0].content.content_text_only(), "PARENT");
-        for index in 1..5 {
-            assert_eq!(
-                serde_json::to_value(&inherited[index]).unwrap(),
-                serde_json::to_value(&messages[index]).unwrap()
-            );
-        }
-        let overridden =
-            inherited_preamble(&messages, &thread, Some("  OVERRIDE\n")).unwrap();
-        assert_eq!(overridden[0].content.content_text_only(), "  OVERRIDE\n");
+        let inherited = inherited_startup_context(&messages);
         assert_eq!(
-            serde_json::to_value(&overridden[1..]).unwrap(),
-            serde_json::to_value(&inherited[1..]).unwrap()
+            serde_json::to_value(&inherited).unwrap(),
+            serde_json::to_value(&messages[1..5]).unwrap(),
         );
+        assert!(inherited_startup_context(&[]).is_empty());
         assert_eq!(
-            inherited_preamble(&[], &thread, None).unwrap_err(),
-            "parent system prompt unavailable; pass system_prompt"
-        );
-        let nested = inherited_preamble(&inherited, &thread, None).unwrap();
-        assert_eq!(
-            serde_json::to_value(nested).unwrap(),
-            serde_json::to_value(inherited).unwrap()
+            serde_json::to_value(inherited_startup_context(&inherited)).unwrap(),
+            serde_json::to_value(inherited).unwrap(),
         );
     }
 
-    #[tokio::test]
-    #[serial(test_runner)]
-    async fn inherited_preamble_preserves_nested_prompt() {
-        let workspace = tempfile::tempdir().unwrap();
-        let root = workspace.path().canonicalize().unwrap();
-        let mut messages = vec![ChatMessage::new(
-            "system".into(),
-            "  ORIGINAL PARENT\n".into(),
-        )];
-        for marker in [
-            "project_context",
-            "memories_context",
-            "buddy_project_memory_pulse",
-            "skills_context",
-        ] {
-            let mut message = ChatMessage::new("context_file".into(), "".into());
-            message.tool_call_id = marker.into();
-            message.content = serde_json::from_value(json!([{"file_name": root.join("context.md").to_string_lossy(), "file_content":"context", "line1":1,"line2":1}])).unwrap();
-            messages.push(message);
+    #[test]
+    fn omitted_tools_inherit_but_explicit_empty_requests_the_minimum() {
+        let mut input = args();
+        assert_eq!(parse_subagent_args(&input).unwrap().tools, None);
+        for empty in [json!([]), json!(""), json!(" , ")] {
+            input.insert("tools".into(), empty);
+            assert_eq!(parse_subagent_args(&input).unwrap().tools, Some(vec![]));
         }
-        let thread = crate::chat::types::ThreadParams::default();
-        let inherited = inherited_preamble(&messages, &thread, None).unwrap();
-        assert_eq!(serde_json::to_value(&inherited).unwrap(), serde_json::to_value(&messages).unwrap());
-        let prepared = crate::subchat::prepare_subchat_messages(inherited).unwrap();
-        let nested = inherited_preamble(&prepared, &thread, None).unwrap();
-        assert_eq!(serde_json::to_value(&nested).unwrap(), serde_json::to_value(&prepared).unwrap());
+        for reads in [json!(["cat", "tree"]), json!("cat, tree")] {
+            input.insert("tools".into(), reads);
+            assert_eq!(parse_subagent_args(&input).unwrap().tools, Some(vec!["cat".into(), "tree".into()]));
+        }
+        for invalid in [json!([" "]), json!([false]), json!({})] {
+            input.insert("tools".into(), invalid);
+            assert!(parse_subagent_args(&input).is_err());
+        }
+    }
+
+    #[test]
+    fn module_flags_inherit_and_can_only_narrow() {
+        let parent = crate::chat::types::ThreadParams {
+            allow_mcp_tools: false,
+            allow_skills_tools: true,
+            ..Default::default()
+        };
+        let mut input = args();
+        let child = inherited_thread(&parent, &parse_subagent_args(&input).unwrap(), None).unwrap();
+        assert!(!child.allow_mcp_tools);
+        assert!(child.allow_skills_tools);
+        input.insert("allow_skills_tools".into(), json!(false));
+        let child = inherited_thread(&parent, &parse_subagent_args(&input).unwrap(), None).unwrap();
+        assert!(!child.allow_skills_tools);
+        input.insert("allow_mcp_tools".into(), json!(true));
+        assert!(inherited_thread(&parent, &parse_subagent_args(&input).unwrap(), None).is_err());
+        input.insert("allow_mcp_tools".into(), json!("false"));
+        assert!(parse_subagent_args(&input).is_err());
     }
 
     #[test]
@@ -2462,6 +2428,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preview_distinguishes_inherited_tools_from_an_explicit_empty_grant() {
+        let (ccx, app, parent, _workspace) = profile_parent().await;
+        parent.lock().await.active_command.allowed_tools = vec!["cat".into()];
+        let mut minimum = SUBAGENT_FORCE_TOOLS.to_vec();
+        minimum.sort_unstable();
+        for (tools, inherit) in [(None, true), (Some(json!([])), false), (Some(json!("")), false)] {
+            let mut request = args();
+            request.insert("action".into(), json!("preview"));
+            if let Some(tools) = tools {
+                request.insert("tools".into(), tools);
+            }
+            let result = run_subagent(&app, &ccx, "tool-grant-preview", request).await.unwrap();
+            let mut expected = minimum.clone();
+            if inherit {
+                expected.push("cat");
+                expected.sort_unstable();
+            }
+            assert_eq!(result[0].extra["effective_tools"], json!(expected));
+        }
+    }
+
+    #[tokio::test]
     async fn explicit_non_child_tool_cannot_widen_parent_ceiling() {
         let (ccx, app, parent, _workspace) = profile_parent().await;
         parent.lock().await.active_command.allowed_tools = vec!["cat".into()];
@@ -2508,8 +2496,8 @@ mod tests {
         assert_eq!(effective["n_ctx"], json!(200_000));
         assert_eq!(effective["autonomous_no_confirm"], json!(true));
         assert_eq!(effective["auto_approve_editing_tools"], json!(false));
-        assert_eq!(effective["prompt_source"], json!("parent"));
-        assert_eq!(effective["prompt_chars"], json!(6));
+        assert_eq!(effective["prompt_source"], json!("shared_base"));
+        assert_eq!(effective["prompt_chars"], json!(crate::chat::prompts::BASE_SYSTEM_PROMPT.chars().count()));
         assert_eq!(effective["child_toolset"], json!(SUBAGENT_FORCE_TOOLS));
         assert!(!result[0]
             .content
@@ -2705,13 +2693,8 @@ mod tests {
             .await
             .unwrap();
         let (child_messages, child_tools) = captured.lock().unwrap().clone().expect("child ran");
-        let nested = inherited_preamble(
-            &child_messages,
-            &crate::chat::types::ThreadParams::default(),
-            None,
-        )
-        .unwrap();
-        assert_eq!(nested.len(), 5);
+        let nested = inherited_startup_context(&child_messages);
+        assert_eq!(nested.len(), 4);
         for marker in [
             "project_context",
             "memories_context",

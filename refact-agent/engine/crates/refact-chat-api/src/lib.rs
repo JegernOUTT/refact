@@ -744,8 +744,13 @@ pub struct SkillsStatus {
     pub diagnostics: Vec<String>,
 }
 
+pub const CURRENT_MODEL_CONTRACT_VERSION: u64 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadParams {
+    /// Missing persisted versions use the legacy model-facing contract.
+    #[serde(default)]
+    pub model_contract_version: u64,
     #[serde(default)]
     pub recovery_policy: Option<RecoveryPolicyOverrides>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -814,6 +819,12 @@ pub struct ThreadParams {
     pub auto_enrichment_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_mode_enabled: Option<bool>,
+    /// Accepted authority for MCP discovery and calls. Legacy threads allowed them.
+    #[serde(default = "default_true")]
+    pub allow_mcp_tools: bool,
+    /// Accepted authority for callable skill-defined tools, not ordinary skill use.
+    #[serde(default = "default_true")]
+    pub allow_skills_tools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buddy_meta: Option<BuddyThreadMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -945,6 +956,7 @@ impl ThreadParams {
 impl Default for ThreadParams {
     fn default() -> Self {
         Self {
+            model_contract_version: CURRENT_MODEL_CONTRACT_VERSION,
             recovery_policy: None,
             generation_baseline: None,
             id: Uuid::new_v4().to_string(),
@@ -981,6 +993,8 @@ impl Default for ThreadParams {
             skills_status: None,
             auto_enrichment_enabled: None,
             code_mode_enabled: None,
+            allow_mcp_tools: true,
+            allow_skills_tools: true,
             buddy_meta: None,
             auto_compact_enabled: None,
             frozen_request_prefix: None,
@@ -990,6 +1004,26 @@ impl Default for ThreadParams {
             admission_scope: None,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn thread_tool_family_flags_default_on_for_legacy_and_roundtrip_false() {
+    let thread = ThreadParams {
+        allow_mcp_tools: false,
+        allow_skills_tools: false,
+        ..ThreadParams::default()
+    };
+    let mut value = serde_json::to_value(thread).unwrap();
+    let restored: ThreadParams = serde_json::from_value(value.clone()).unwrap();
+    assert!(!restored.allow_mcp_tools);
+    assert!(!restored.allow_skills_tools);
+    let fields = value.as_object_mut().unwrap();
+    fields.remove("allow_mcp_tools");
+    fields.remove("allow_skills_tools");
+    let legacy: ThreadParams = serde_json::from_value(value).unwrap();
+    assert!(legacy.allow_mcp_tools);
+    assert!(legacy.allow_skills_tools);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

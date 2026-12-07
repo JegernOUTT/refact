@@ -185,6 +185,7 @@ pub(super) async fn generation_fixture_with_tools(
         )
         .await;
     }
+    crate::yaml_configs::customization_registry::get_project_registry(gcx.clone()).await.unwrap();
     let chat_id = "retry-generation-test".to_string();
     let mut session = ChatSession::new(chat_id.clone());
     session.thread.model = model_id.to_string();
@@ -196,11 +197,7 @@ pub(super) async fn generation_fixture_with_tools(
         delay_ms: Some(0),
         total_timeout_ms: Some(600_000),
     });
-    session.add_message(ChatMessage {
-        role: "system".to_string(),
-        content: ChatContent::SimpleText("system".to_string()),
-        ..Default::default()
-    });
+    session.add_message(super::prompts::base_system_message());
     session.add_message(ChatMessage {
         role: "user".to_string(),
         content: ChatContent::SimpleText("hello".to_string()),
@@ -627,16 +624,13 @@ async fn cold_generation_uses_local_caps_while_provider_discovery_is_held() {
         }));
     }
 
+    crate::yaml_configs::customization_registry::get_project_registry(gcx.clone()).await.unwrap();
     let chat_id = "cold-start-local-caps".to_string();
     let mut session = ChatSession::new(chat_id.clone());
     session.thread.model = "test/generation-retry".to_string();
     session.thread.mode = "ask".to_string();
     session.thread.include_project_info = false;
-    session.add_message(ChatMessage {
-        role: "system".to_string(),
-        content: ChatContent::SimpleText("system".to_string()),
-        ..Default::default()
-    });
+    session.add_message(super::prompts::base_system_message());
     session.add_message(ChatMessage {
         role: "user".to_string(),
         content: ChatContent::SimpleText("hello".to_string()),

@@ -78,7 +78,6 @@ fn change_output() -> Option<Value> {
 
 /// Settings no engine function may change.
 pub const LOCKED: &[&str] = &[
-    "python_tool_enabled",
     "python_engine_read_enabled",
     "python_engine_change_enabled",
     "python_engine_risky_enabled",

@@ -15,7 +15,10 @@ import {
 } from "../../../services/refact/eventBus/store";
 import { applyChatEvent, createChatWithId } from "./actions";
 import { selectRuntimeById } from "./selectors";
-import { stageOrdinarySettings } from "./versionedSettings";
+import {
+  ordinarySettingsPatch,
+  stageOrdinarySettings,
+} from "./versionedSettings";
 
 const act = rtlAct as unknown as (
   callback: () => Promise<void>,
@@ -66,6 +69,12 @@ afterEach(() => {
 });
 
 describe("versioned settings", () => {
+  it("does not copy legacy Code Mode values into an ordinary settings patch", () => {
+    expect(
+      ordinarySettingsPatch({ code_mode_enabled: false, temperature: 0.6 }),
+    ).toEqual({ temperature: 0.6 });
+  });
+
   it("clears a conflict after a fresh snapshot without replaying the edit", async () => {
     const f = setup();
     vi.stubGlobal(

@@ -118,6 +118,11 @@ async fn migrate_legacy_frozen_prefix_on_open(
 ) {
     let installed = {
         let mut session = session_arc.lock().await;
+        // Loaded legacy prefixes are useful as read-time metadata, but must not
+        // be installed or written until this chat actually requests a reply.
+        if session.thread.model_contract_version < refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION {
+            return;
+        }
         let prefix = session.thread.frozen_request_prefix.as_ref();
         let needs_prefix = prefix.is_none();
         let needs_legacy_save = prefix

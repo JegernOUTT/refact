@@ -89,7 +89,6 @@ const ORDINARY_FIELDS = new Set<string>([
   "auto_compression_cap",
   "include_project_info",
   "auto_enrichment_enabled",
-  "code_mode_enabled",
   "auto_compact_enabled",
   "boost_reasoning",
   "reasoning_effort",

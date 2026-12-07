@@ -12,6 +12,46 @@ use tokio::sync::broadcast;
 const CHAT: &str = "python-test";
 
 #[tokio::test]
+async fn tool_free_python_cannot_read_write_or_discover_host_helpers() {
+    use crate::tools::{tool_python::ToolPython, tools_description::Tool};
+    let (dir, _app, ctx) = fixture().await;
+    let outside = dir.path().join("project/private.txt");
+    std::fs::write(&outside, "private fixture").unwrap();
+    ctx.lock().await.child_tool_ceiling = Some(crate::subchat::ToolsPolicy::None);
+    let script = r#"
+from pathlib import Path
+import os
+assert available_tools()['native'] == ['python']
+assert available_tools()['python'] == tools()
+assert all(name not in tools() for name in ['read', 'grep', 'replace', 'git', 'llm', 'engine', 'skill_search', 'mcp_search'])
+assert not os.environ
+path = Path(PROJECT_ROOT + '/private.txt')
+for action in ['read', 'exists', 'resolve', 'write']:
+    try:
+        if action == 'read':
+            path.read_text()
+        elif action == 'exists':
+            path.exists()
+        elif action == 'resolve':
+            path.resolve()
+        else:
+            Path(ARTIFACTS_DIR + '/pure-output.txt').write_text('not permitted')
+        assert False, action
+    except PermissionError:
+        pass
+sum([2, 3, 5])
+"#;
+    let (_, messages) = ToolPython::default().tool_execute(
+        ctx, &"pure-python".into(), &[("code".into(), serde_json::json!(script))].into(),
+    ).await.unwrap();
+    let crate::call_validation::ContextEnum::ChatMessage(message) = &messages[0] else {
+        panic!("expected a Python result");
+    };
+    assert_eq!(message.tool_failed, Some(false), "{message:?}");
+    assert_eq!(message.extra["python"]["result_preview"], "10");
+}
+
+#[tokio::test]
 async fn preempting_an_attached_python_turn_does_not_deliver_or_wake_later() {
     use crate::at_commands::at_commands::AtCommandsContext;
     use crate::call_validation::ContextEnum;

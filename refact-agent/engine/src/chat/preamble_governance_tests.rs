@@ -73,7 +73,8 @@ fn non_interactive(session: &mut ChatSession) {
     session.thread.link_type = Some("subagent".into());
 }
 
-/// A context rebuild of the chat's visible history, committed as compaction commits it.
+/// Commit a reconstructed conversation payload. The production reconstruction assembler
+/// outputs conversation/context, not the old chat's system or mode preamble.
 async fn rebuild(app: &AppState, session: &Arc<AMutex<ChatSession>>) {
     use crate::chat::context_rebuild::{commit_report_then_observe, status, RebuildSource};
     let (source, thread, payload) = {
@@ -87,7 +88,11 @@ async fn rebuild(app: &AppState, session: &Arc<AMutex<ChatSession>>) {
             RebuildSource::capture(&live).unwrap(),
             live.thread.clone(),
             // Governance refusal emits a UI-only error, never a reconstruction message.
-            refact_chat_api::diagnostics::filter_ui_only_messages(payload),
+            refact_chat_api::diagnostics::filter_ui_only_messages(payload)
+                .into_iter()
+                .filter(|message| message.role != "system"
+                    && !(message.role == "cd_instruction" && message.tool_call_id == "refact_runtime_context"))
+                .collect::<Vec<_>>(),
         )
     };
     let count = payload.len();
@@ -156,10 +161,7 @@ async fn empty_prompt_history_keeps_its_head(name: &str, interactive: bool) {
     // A context rebuild is an authorized boundary: the published prompt governs after it.
     rebuild(&app, &session).await;
     let rebuilt = send_text(&app, &session, &mut provider, "after the rebuild").await;
-    assert!(
-        governing_system_prompt(&rebuilt).contains(LATE_PROMPT_R4),
-        "{rebuilt}"
-    );
+    assert_runtime_instruction(&rebuilt, LATE_PROMPT_R4);
 
     // And a new chat in that mode starts with it.
     let fresh = register(
@@ -174,10 +176,7 @@ async fn empty_prompt_history_keeps_its_head(name: &str, interactive: bool) {
     )
     .await;
     let request = send_text(&app, &fresh, &mut provider, "hello").await;
-    assert!(
-        governing_system_prompt(&request).contains(LATE_PROMPT_R4),
-        "{request}"
-    );
+    assert_runtime_instruction(&request, LATE_PROMPT_R4);
 }
 
 #[tokio::test]
@@ -249,14 +248,14 @@ async fn a_subagents_ungoverned_sent_history_is_repaired_without_failing() {
     ungoverned_sent_history_is_repaired("r4-ungoverned-subagent", false).await;
 }
 
-// ---- Item 2: the decision comes from the mode's policy, not from what was installed ----
+// ---- Item 2: optional mode context can render empty without erasing the shipped head ----
 
 #[tokio::test]
-async fn a_prompt_that_renders_empty_is_not_an_explicitly_empty_policy() {
+async fn an_empty_optional_mode_render_keeps_the_base_and_user_message() {
     let (_temp, app, workspace) = fixture().await;
     write_mode(&workspace, "rendered_empty_fixture", "%SYSTEM_INFO%", &[]);
     publish(&app).await;
-    let provider = provider(&app, "r4-rendered-empty").await;
+    let mut provider = provider(&app, "r4-rendered-empty").await;
     let session = chat(
         &app,
         "r4-rendered-empty",
@@ -267,22 +266,11 @@ async fn a_prompt_that_renders_empty_is_not_an_explicitly_empty_policy() {
     )
     .await;
     let turn = spawn_turn(&app, &session).await;
+    let request = next_request_without_stopping(&session, &mut provider, "empty mode render").await;
     finish(turn).await;
-    assert_eq!(
-        provider.connections.load(Ordering::SeqCst),
-        0,
-        "a mode prompt that rendered empty reached the provider as if the mode had none"
-    );
-    let live = session.lock().await;
-    assert_eq!(live.runtime.state, SessionState::Error);
-    assert!(
-        live.runtime
-            .error
-            .as_deref()
-            .is_some_and(|error| error.contains("rendered empty")),
-        "{:?}",
-        live.runtime.error
-    );
+    assert_base_system_prompt(&request);
+    assert_eq!(without_availability(&request)[1..], [("user".to_owned(), "hello".to_owned())]);
+    assert!(!request.to_string().contains("%SYSTEM_INFO%"), "{request}");
 }
 
 // ---- Item 3: the policy scope is pinned for the turn and survives a restore ----
@@ -292,6 +280,86 @@ async fn open_workspace(app: &AppState, folders: Vec<PathBuf>) {
     *app.gcx.documents_state.workspace_folders.lock().unwrap() = folders;
     app.gcx.client_state_refresh.workspace_changed(&app.gcx);
     publish(app).await;
+}
+
+async fn scoped_restore_analyzer(app: &AppState, a: &Path, b: &Path) {
+    // The shipped analyzer reserves 32k output tokens; the loopback model has a 32k
+    // total window. Give this fixture's analyzer room to receive the actual transcript.
+    for (root, marker) in [(a, "RESTORE-ANALYZER-A"), (b, "RESTORE-ANALYZER-B")] {
+        let dir = root.join(".refact/subagents");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("mode_transition.yaml"),
+            format!(
+                "schema_version: 1\nid: mode_transition\nsubchat:\n  n_ctx: 32768\n  max_new_tokens: 512\nmessages:\n  user_template: |-\n    {marker} {{target_mode}}\n    {{annotated_message_list}}\n"
+            ),
+        )
+        .unwrap();
+    }
+    invalidate_all_registry_caches(app.gcx.clone()).await;
+    publish(app).await;
+}
+
+async fn migrate_restored_scope(
+    app: &AppState,
+    session: &Arc<AMutex<ChatSession>>,
+    provider: &mut Provider,
+    respond: &tokio::sync::mpsc::UnboundedSender<String>,
+    expected_root: &Path,
+) {
+    const TRIGGER: &str = "hello from the restored conversation";
+    const SUMMARY: &str = "The earlier question was answered.";
+    let trigger_id = {
+        let mut live = session.lock().await;
+        assert_eq!(live.thread.model_contract_version, 0, "opening migrated the chat");
+        assert_eq!(
+            live.messages.iter().map(|m| (m.role.as_str(), m.content.content_text_only())).collect::<Vec<_>>(),
+            [("user", "earlier question".to_owned()), ("assistant", "earlier answer".to_owned())],
+            "opening rewrote the transcript",
+        );
+        assert_eq!(chat_mode_scope(&app.gcx, &live.thread), Some(ModeScope::Project(expected_root.into())));
+        assert_eq!(provider.connections.load(Ordering::SeqCst), 0);
+        live.add_message(ChatMessage::new("user".into(), TRIGGER.into()));
+        live.messages.last().unwrap().message_id.clone()
+    };
+    let reply = |content: &str| {
+        let delta = json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":"stop"}]});
+        let body = format!("data: {delta}\n\ndata: [DONE]\n\n");
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let turn = spawn_turn(app, session).await;
+    let analysis = next_request_without_stopping(session, provider, "restore reconstruction").await;
+    assert_base_system_prompt(&analysis);
+    let analyzer_prompt = wire_context(&analysis, "user");
+    assert!(analyzer_prompt.contains(&format!("RESTORE-ANALYZER-A {GOVERNED_MODE}")), "{analysis}");
+    for text in ["earlier question", "earlier answer", TRIGGER] {
+        assert!(analyzer_prompt.contains(text), "analysis omitted {text:?}: {analysis}");
+    }
+    assert!(!analyzer_prompt.contains("RESTORE-ANALYZER-B"), "{analysis}");
+    respond.send(reply(&format!("<summary>{SUMMARY}</summary><handoff_message>Continue after the earlier exchange.</handoff_message>"))).unwrap();
+
+    let request = next_request_without_stopping(session, provider, "migrated continuation").await;
+    assert_runtime_instruction(&request, FOREIGN_PROMPT);
+    let prompt = wire_context(&request, "user");
+    assert!(!prompt.contains(GOVERNING_PROMPT), "{request}");
+    assert!(prompt.contains(SUMMARY), "{request}");
+    // This text-only request can append its own no-tools notice after the input.
+    let messages = without_availability(&request);
+    assert_eq!(messages.last(), Some(&("user".into(), TRIGGER.into())), "{request}");
+    assert_eq!(prompt.matches(TRIGGER).count(), 1, "{request}");
+    respond.send(reply("done")).unwrap();
+    finish(turn).await;
+    assert_eq!(provider.connections.load(Ordering::SeqCst), 2);
+    let live = session.lock().await;
+    assert_eq!(live.thread.model_contract_version, refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION);
+    assert_eq!(live.thread.mode, GOVERNED_MODE);
+    assert_eq!(chat_mode_scope(&app.gcx, &live.thread), Some(ModeScope::Project(expected_root.into())));
+    let active = refact_core::active_context::active_context(&live.messages).unwrap();
+    let trigger = active.messages.iter().find(|message| message.message_id == trigger_id).unwrap();
+    assert_eq!(trigger.content.content_text_only(), TRIGGER);
 }
 
 #[tokio::test]
@@ -338,7 +406,9 @@ async fn a_workspace_switch_between_prompt_assembly_and_a_tool_step_keeps_the_ch
 #[tokio::test]
 async fn a_rootless_chat_admitted_in_a_and_restored_under_b_keeps_a() {
     let (_temp, app, a, b) = two_projects().await;
-    let mut provider = provider(&app, "r4-restored").await;
+    scoped_restore_analyzer(&app, &a, &b).await;
+    let (respond, responses) = tokio::sync::mpsc::unbounded_channel();
+    let mut provider = provider_with_responses(&app, "r4-restored", false, Some(responses)).await;
     open_workspace(&app, vec![b.clone()]).await;
     // Saved in global storage, bound to no project, admitted while A was the new-chat scope.
     let id = "r4-restored-rootless";
@@ -363,8 +433,7 @@ async fn a_rootless_chat_admitted_in_a_and_restored_under_b_keeps_a() {
         crate::chat::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, id)
             .await
             .unwrap();
-    let request = send_text(&app, &session, &mut provider, "hello").await;
-    assert_governed_history(&request, FOREIGN_PROMPT);
+    migrate_restored_scope(&app, &session, &mut provider, &respond, &a).await;
     let (asks, denials) = confirm(&app, &session, &provider.model_id).await;
     assert!(
         asks.is_empty(),
@@ -461,18 +530,6 @@ fn write_mode_with_tools(root: &Path, id: &str, prompt: &str, tools: &[&str]) {
     .unwrap();
 }
 
-fn request_tool_names(request: &Value) -> Vec<String> {
-    request["tools"]
-        .as_array()
-        .map(|tools| {
-            tools
-                .iter()
-                .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 #[tokio::test]
 async fn a_non_worktree_chat_in_another_project_is_offered_its_own_projects_tools() {
     let (_temp, app, _a, b) = two_projects().await;
@@ -490,13 +547,14 @@ async fn a_non_worktree_chat_in_another_project_is_offered_its_own_projects_tool
         Some(&b),
     )
     .await;
+    session.lock().await.active_command.allowed_tools = vec!["cat".into(), "tree".into()];
     let turn = spawn_turn(&app, &session).await;
     let request = next_request_without_stopping(&session, &mut provider, "Send in project B").await;
     finish(turn).await;
-    let names = request_tool_names(&request);
-    assert!(names.iter().any(|name| name == "cat"), "{names:?}");
+    let names = available_names(&request);
+    assert!(names.contains("cat"), "{names:?}");
     assert!(
-        !names.iter().any(|name| name == "tree"),
+        !names.contains("tree"),
         "a B chat was offered project A's tools: {names:?}"
     );
 }
@@ -805,7 +863,7 @@ async fn a_policy_edit_after_the_turns_policy_read_never_fails_its_first_send() 
 // ---- Item 2: what is sent is what was decided ----
 
 #[tokio::test]
-async fn python_removed_between_the_decision_and_dispatch_keeps_the_decided_head() {
+async fn python_removed_between_decision_and_dispatch_does_not_change_the_abi() {
     let (_temp, app, workspace) = fixture().await;
     write_mode_with_tools(
         &workspace,
@@ -814,7 +872,7 @@ async fn python_removed_between_the_decision_and_dispatch_keeps_the_decided_head
         &["python", "cat"],
     );
     publish(&app).await;
-    let mut provider = provider(&app, "r5-code-head").await;
+    let mut provider = provider_with(&app, "r5-code-head", true).await;
     let session = chat(
         &app,
         "r5-code-head",
@@ -845,7 +903,9 @@ async fn python_removed_between_the_decision_and_dispatch_keeps_the_decided_head
     finish(turn).await;
     assert!(removed.load(Ordering::SeqCst) >= 1, "the removal never ran");
     let installed = session.lock().await.messages[0].content.content_text_only();
-    assert!(!installed.trim().is_empty(), "the decided head is empty");
+    assert_base_system_prompt(&request);
+    assert!(request["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "python"));
+    assert!(!request.to_string().contains("%CODE_MODE%"));
     assert_eq!(
         governing_system_prompt(&request),
         installed,
@@ -856,6 +916,7 @@ async fn python_removed_between_the_decision_and_dispatch_keeps_the_decided_head
 #[tokio::test]
 async fn a_restored_setup_transcript_without_its_head_is_repaired() {
     let (_temp, app, workspace) = fixture().await;
+    write_mode(&workspace, "setup", GOVERNING_PROMPT, &[]);
     publish(&app).await;
     let mut provider = provider(&app, "r5-setup").await;
     let mut session = new_session(
@@ -868,10 +929,7 @@ async fn a_restored_setup_transcript_without_its_head_is_repaired() {
     answered_history(&mut session, None);
     let session = register(&app, session).await;
     let request = send_text(&app, &session, &mut provider, "hello").await;
-    assert!(
-        !governing_system_prompt(&request).trim().is_empty(),
-        "a setup transcript was sent without its governing message: {request}"
-    );
+    assert_governed_history(&request, GOVERNING_PROMPT);
 }
 
 // ---- Item 3: an unrecorded global trajectory has no provenance ----
@@ -879,7 +937,9 @@ async fn a_restored_setup_transcript_without_its_head_is_repaired() {
 #[tokio::test]
 async fn an_unrecorded_global_trajectory_restores_in_the_active_project_and_stays_pinned() {
     let (_temp, app, a, b) = two_projects().await;
-    let mut provider = provider(&app, "r5-legacy").await;
+    scoped_restore_analyzer(&app, &a, &b).await;
+    let (respond, responses) = tokio::sync::mpsc::unbounded_channel();
+    let mut provider = provider_with_responses(&app, "r5-legacy", false, Some(responses)).await;
     let id = "r5-legacy-global";
     let path = app
         .gcx
@@ -901,10 +961,10 @@ async fn an_unrecorded_global_trajectory_restores_in_the_active_project_and_stay
         crate::chat::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, id)
             .await
             .unwrap();
-    let request = send_text(&app, &session, &mut provider, "hello").await;
-    // Project A is the active project: its project-local mode governs, as base resolved it.
-    assert_governed_history(&request, FOREIGN_PROMPT);
+    // A was active when the chat restored. Both reconstruction and Send must still
+    // use it when B becomes active before the first model-triggering message.
     open_workspace(&app, vec![b.clone(), a.clone()]).await;
+    migrate_restored_scope(&app, &session, &mut provider, &respond, &a).await;
     let (asks, denials) = confirm(&app, &session, &provider.model_id).await;
     assert!(
         asks.is_empty(),
@@ -982,8 +1042,12 @@ async fn send_text_after_prompt(
 async fn a_just_published_root_never_waits_for_its_own_registry_load() {
     let (_temp, app, workspace) = fixture().await;
     write_mode(&workspace, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
+    // Commit the policy before blocking later disk reads, then publish that policy for fresh chats.
+    commit_registry(&app, &workspace).await;
     let held = hold_registry_loads(&app.gcx, &workspace);
-    publish(&app).await;
+    tokio::time::timeout(TIMEOUT, publish(&app))
+        .await
+        .expect("fresh-chat publication waited for a second registry load");
     let catalog = tokio::time::timeout(
         TIMEOUT,
         app.tool_registry.acquire_tool_catalog_with_intent(
@@ -1027,6 +1091,7 @@ async fn a_warm_scope_serves_its_persona_without_waiting_for_the_buddy_service()
         None,
     )
     .await;
+    assert!(warm.starts_with("WARM "), "{warm}");
     assert!(warm.contains(PERSONA_TEXT), "{warm}");
     // Another mode in the same scope while the service is busy for the whole turn: a persona in
     // its prompt can only come from what the scope already knows.
@@ -1039,6 +1104,7 @@ async fn a_warm_scope_serves_its_persona_without_waiting_for_the_buddy_service()
         Some(std::time::Duration::ZERO),
     )
     .await;
+    assert!(busy.starts_with("OTHER "), "{busy}");
     assert!(
         busy.contains(PERSONA_TEXT),
         "a warm scope lost its persona: {busy}"
@@ -1323,7 +1389,7 @@ async fn a_chat_whose_scope_is_unknown_is_never_offered_the_active_projects_tool
 }
 
 #[tokio::test]
-async fn final_render_uses_the_captured_allowance_while_the_session_is_held() {
+async fn availability_uses_the_captured_allowance_while_the_session_is_held() {
     let (_temp, app, workspace) = fixture().await;
     write_mode_with_tools(
         &workspace,
@@ -1351,21 +1417,12 @@ async fn final_render_uses_the_captured_allowance_while_the_session_is_held() {
     let allowed = vec!["python".to_owned(), "tree".to_owned()];
     let scope = ModeScope::Project(workspace);
     let view = request_view(&app, &thread, &thread.id, true, &catalog, allowed, &scope).await;
-    let mut head = [ChatMessage::new("system".into(), "%CODE_MODE%".into())];
     let _held = session.lock().await;
-    tokio::time::timeout(
-        TIMEOUT,
-        refresh_generated_instructions(&app, &mut head, &thread, &catalog, &view),
-    )
-    .await
-    .expect("final generated-instruction render waited for the chat's lock")
-    .expect("fresh governing message refused");
-    let rendered = head[0].content.content_text_only();
-    assert!(rendered.contains("await tree()"), "{rendered}");
-    assert!(
-        !rendered.contains("cat(paths=") && !rendered.contains("await engine("),
-        "{rendered}"
-    );
+    let notice = view.availability.next_notice(&[]).expect("restricted run must explain availability");
+    assert_eq!(notice.role, "cd_instruction");
+    assert!(view.availability.names.contains("python") && view.availability.names.contains("tree"));
+    assert!(!view.availability.names.contains("cat"));
+    assert!(notice.content.content_text_only().starts_with("## Tool availability\nAvailable tools: "));
 }
 
 #[test]
@@ -1378,7 +1435,17 @@ fn final_render_never_substitutes_foreign_literal_instructions() {
 }
 
 #[tokio::test]
-async fn final_render_keeps_the_mixed_head_of_an_already_sent_prefix() {
+async fn publication_preserves_sent_mode_context_while_rebuild_refreshes_it() {
+    let current_availability = |request: &Value| -> HashSet<String> {
+        let messages = transcript(request);
+        messages.iter().rev().find_map(|(role, text)| {
+            (role == "user").then(|| text.strip_prefix("## Tool availability\n")).flatten()
+        })
+        .and_then(|notice| notice.strip_prefix("Available tools: "))
+        .and_then(|line| line.strip_suffix('.'))
+        .unwrap_or_else(|| panic!("missing named tool availability in {request}"))
+        .split(", ").map(str::to_owned).collect()
+    };
     const PROMPT: &str =
         "Literal governing instruction before.\n%CODE_MODE%\nLiteral governing instruction after.";
     let (_temp, app, workspace) = fixture().await;
@@ -1391,53 +1458,40 @@ async fn final_render_keeps_the_mixed_head_of_an_already_sent_prefix() {
     publish(&app).await;
     let mut provider = provider_with(&app, "mixed-frozen-head", true).await;
     let new_chat = |id| {
-        let mut s = new_session(
-            id,
-            GOVERNED_MODE,
-            &provider.model_id,
-            false,
-            Some(&workspace),
-        );
-        s.thread.code_mode_enabled = Some(true);
-        s
+        let mut session = new_session(id, GOVERNED_MODE, &provider.model_id, false, Some(&workspace));
+        session.active_command.allowed_tools = vec!["cat".into(), "tree".into()];
+        session
     };
     let session = register(&app, new_chat("mixed-head")).await;
     let fresh = new_chat("mixed-head-new");
     let first = send_text(&app, &session, &mut provider, "first message").await;
-    let wire = governing_system_prompt(&first);
-    assert!(
-        wire.contains("Literal governing instruction before.")
-            && wire.contains("Literal governing instruction after.")
-    );
-    assert!(
-        wire.contains("cat(paths=") && wire.contains("The only direct tools are"),
-        "{wire}"
-    );
+    assert_runtime_instruction(&first, "Literal governing instruction before.");
+    assert_runtime_instruction(&first, "Literal governing instruction after.");
+    assert!(!first.to_string().contains("%CODE_MODE%"), "{first}");
+    assert!(available_names(&first).contains("cat"), "{first}");
     let original = {
         let live = session.lock().await;
         assert!(live.thread.sent_provider_history.is_some());
         let prefix = live.thread.frozen_request_prefix.clone().unwrap();
-        assert_eq!(prefix.system_prompt.as_deref(), Some(wire.as_str()));
+        assert_eq!(prefix.system_prompt.as_deref(), Some(crate::chat::prompts::BASE_SYSTEM_PROMPT));
         prefix
     };
-    // An ordinary registry publication changes the examples in a freshly rendered prompt.
-    let path = workspace
-        .join(".refact/modes")
-        .join(format!("{GOVERNED_MODE}.yaml"));
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(
-        path,
-        format!("{yaml}tool_confirm:\n  rules:\n    - match: cat\n      action: deny\n"),
-    )
-    .unwrap();
+    // A publication changes fresh mode context and live grants, not the sent prefix.
+    const REVISED: &str = "Revised literal governing instruction.";
+    write_mode_with_tools(&workspace, GOVERNED_MODE, REVISED, &["tree"]);
     invalidate_all_registry_caches(app.gcx.clone()).await;
     publish(&app).await;
 
     let second = send_text(&app, &session, &mut provider, "second message").await;
-    assert_eq!(
-        second["messages"][0], first["messages"][0],
-        "publication rewrote the sent head"
-    );
+    let first_messages = first["messages"].as_array().unwrap();
+    let second_messages = second["messages"].as_array().unwrap();
+    assert_eq!(&second_messages[..first_messages.len()], first_messages, "publication rewrote the sent prefix");
+    assert!(!second.to_string().contains(REVISED), "{second}");
+    assert_eq!(second["tools"], first["tools"]);
+    // Notices are append-only: the old grant stays in the prefix, but the most
+    // recent notice must advertise the live grant, not the first notice's grant.
+    let live_names = current_availability(&second);
+    assert!(live_names.contains("tree") && !live_names.contains("cat"), "{second}");
     assert_eq!(
         session.lock().await.thread.frozen_request_prefix.as_ref(),
         Some(&original)
@@ -1448,15 +1502,10 @@ async fn final_render_keeps_the_mixed_head_of_an_already_sent_prefix() {
     let fresh = register(&app, fresh).await;
     let fresh = send_text(&app, &fresh, &mut provider, "new chat").await;
     for request in [rebuilt, fresh] {
-        let prompt = governing_system_prompt(&request);
-        assert!(
-            prompt.contains("Literal governing instruction before.")
-                && prompt.contains("Literal governing instruction after.")
-        );
-        assert!(
-            prompt.contains("await tree()") && !prompt.contains("cat(paths="),
-            "{prompt}"
-        );
+        assert_runtime_instruction(&request, REVISED);
+        assert!(!request.to_string().contains("Literal governing instruction before."), "{request}");
+        assert_eq!(current_availability(&request), live_names, "{request}");
+        assert_eq!(request["tools"], first["tools"]);
     }
 }
 
@@ -1508,24 +1557,17 @@ async fn mismatched_sent_literal(id: &str, after_decision: bool) {
     );
     publish(&app).await;
     let mut provider = provider_with(&app, id, true).await;
-    let mut live = new_session(
-        id,
-        GOVERNED_MODE,
-        &provider.model_id,
-        false,
-        Some(&workspace),
-    );
-    live.thread.code_mode_enabled = Some(true);
+    let live = new_session(id, GOVERNED_MODE, &provider.model_id, false, Some(&workspace));
     let session = register(&app, live).await;
     let first = send_text(&app, &session, &mut provider, "first message").await;
     let sent = governing_system_prompt(&first);
-    assert!(sent.contains(LITERAL) && sent.contains("The only direct tools are"));
+    assert_runtime_instruction(&first, LITERAL);
     let (checkpoint, tampered, installed) = {
         let mut live = session.lock().await;
         let checkpoint = live.thread.sent_provider_history.clone().unwrap();
         let mut tampered = live.thread.frozen_request_prefix.clone().unwrap();
         assert_eq!(tampered.system_prompt.as_deref(), Some(sent.as_str()));
-        tampered.system_prompt = Some(sent.replace(LITERAL, "Foreign literal."));
+        tampered.system_prompt = Some(format!("{sent}\nForeign literal."));
         if !after_decision {
             live.thread.frozen_request_prefix = Some(tampered.clone());
         }
@@ -1555,17 +1597,10 @@ async fn mismatched_sent_literal(id: &str, after_decision: bool) {
     assert!(provider.requests.try_recv().is_err());
     {
         let live = session.lock().await;
-        let reason = live
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == refact_chat_api::internal_roles::ERROR_ROLE)
-            .map(|m| m.content.content_text_only())
-            .unwrap_or_default();
-        assert!(
-            reason.contains("governing instructions differ from the previously sent head"),
-            "unexpected refusal: {reason}"
-        );
+        let recovery = live.recovery_status(&app.gcx);
+        assert_eq!(recovery.code, Some(RecoveryCode::ContextRebuildRequired));
+        assert_eq!(recovery.delivery_state, DeliveryState::KnownUnsent);
+        assert!(!recovery.safe_retry, "changing a frozen head requires explicit rebuild");
         assert!(
             live.runtime.pause_reasons.is_empty(),
             "this is not a Force/Continue decision"
@@ -1599,6 +1634,7 @@ async fn mismatched_sent_literal(id: &str, after_decision: bool) {
         .requests
         .try_recv()
         .expect("rebuilt Send did not reach the provider");
+    assert_runtime_instruction(&rebuilt, LITERAL);
     assert_eq!(governing_system_prompt(&rebuilt), sent);
     assert_eq!(provider.connections.load(Ordering::SeqCst), 2);
 }
@@ -1677,13 +1713,13 @@ async fn final_authority_mixers_use_their_committed_scope_under_held_loads() {
     for mode in ["setup", "configurator"] {
         let id = format!("p5-scoped-mixer-{mode}");
         let session = chat(&app, &id, mode, &provider.model_id, false, Some(&b)).await;
+        session.lock().await.active_command.allowed_tools = vec!["cat".into(), "tree".into()];
         let turn = spawn_turn(&app, &session).await;
         let request = next_request_without_stopping(&session, &mut provider, &id).await;
-        let prompt = governing_system_prompt(&request);
-        assert!(prompt.contains(GOVERNING_PROMPT) && !prompt.contains(FOREIGN_PROMPT), "{request}");
-        let names = request_tool_names(&request);
-        assert!(names.iter().any(|name| name == "cat"), "{names:?}");
-        assert!(!names.iter().any(|name| name == "tree"), "{names:?}");
+        assert_runtime_instruction(&request, GOVERNING_PROMPT);
+        assert!(!request.to_string().contains(FOREIGN_PROMPT), "{request}");
+        let names = available_names(&request);
+        assert!(names.contains("cat") && !names.contains("tree"), "{names:?}");
         finish(turn).await;
     }
     held_a.close();
@@ -1711,7 +1747,7 @@ async fn final_authority_mixers_replace_fresh_and_restored_empty_heads() {
             let session = register(&app, live).await;
             let turn = spawn_turn(&app, &session).await;
             let request = next_request_without_stopping(&session, &mut provider, &id).await;
-            assert!(governing_system_prompt(&request).contains(GOVERNING_PROMPT), "{request}");
+            assert_runtime_instruction(&request, GOVERNING_PROMPT);
             finish(turn).await;
         }
     }

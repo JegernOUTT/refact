@@ -619,6 +619,24 @@ fn pending_manifests(dir: &std::path::Path) -> Vec<PathBuf> {
 }
 
 #[tokio::test]
+async fn readiness_after_rebind_probes_the_new_root_without_resetting_variables() {
+    let (dir, app, registry) = fixture(2).await;
+    let a = dir.path().join("project");
+    let b = dir.path().join("second");
+    std::fs::create_dir(&b).unwrap();
+    let mut lease = registry.reserve_turn("a", "first").acquire().await.unwrap();
+    lease.ensure_ready_at(&app, false, a.clone()).await.unwrap();
+    assert_eq!(feed(&mut lease, "n = 7\nn").await, 7);
+    lease.ensure_ready_at(&app, false, b.clone()).await.unwrap();
+    drop(lease);
+    arm_save_fault(&b, "ready_timeout");
+    registry.require_worker_ready("a", &a, 0).await.unwrap();
+    assert!(registry.require_worker_ready("a", &b, 0).await.unwrap_err().contains("gave no answer"));
+    let mut lease = registry.reserve_turn("a", "second").acquire().await.unwrap();
+    assert_eq!(feed(&mut lease, "n").await, 7);
+}
+
+#[tokio::test]
 async fn a_start_whose_ready_wait_fails_retires_the_new_worker() {
     let (_dir, app, registry) = fixture(2).await;
     let (mut a, dir) = saved(&app, &registry, "x = 42").await;

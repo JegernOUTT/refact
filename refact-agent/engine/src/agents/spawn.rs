@@ -15,7 +15,9 @@ use crate::agents::types::{
     AgentCompletion, BackgroundAgent, BgAgentKind, CreateAgentRequest, NO_TEXT_RESULT_SUMMARY,
 };
 use crate::app_state::AppState;
-use crate::call_validation::{ChatContent, ChatMessage};
+#[cfg(test)]
+use crate::call_validation::ChatContent;
+use crate::call_validation::ChatMessage;
 use crate::chat::internal_roles::{event, EventSubkind};
 use crate::chat::types::{ChatEvent, GoalBudget, GoalCriterion, TaskMeta};
 use crate::ext::hooks::HookEvent;
@@ -149,8 +151,8 @@ pub fn install_test_runner(runner: TestRunner) -> TestRunnerGuard {
 #[derive(Clone)]
 pub struct ParentInheritedLaunch {
     pub thread: crate::chat::types::ThreadParams,
-    pub preamble: Vec<ChatMessage>,
-    pub prompt_source: String,
+    pub context_messages: Vec<ChatMessage>,
+    pub parent_instructions: Option<String>,
 }
 
 #[derive(Clone)]
@@ -602,20 +604,17 @@ pub(crate) async fn recover_run_config(
         && (parent_thread.auto_approve_editing_tools || parent_thread.autonomous_no_confirm);
     config.auto_approve_dangerous_commands &= seed.config.auto_approve_dangerous_commands
         && super::approval::dangerous_confirmation_enabled(app, parent_chat_id).await;
-    let ceiling = if config.parent_inherited_launch.is_some() {
-        super::tool_authority::child_launch_ceiling(
-            app,
-            parent_chat_id,
-            &config.model,
-            &config.mode,
-        )
-        .await?
-    } else {
-        super::tool_authority::current_ceiling(app, parent_chat_id, &config.model, &config.mode)
-            .await?
-    };
     let authority_migrated = matches!(config.tools, crate::subchat::ToolsPolicy::All);
-    config.tools = super::tool_authority::intersect(&config.tools, &ceiling);
+    if !inherited || authority_migrated {
+        let ceiling = if inherited {
+            super::tool_authority::child_launch_ceiling(app, parent_chat_id, &config.model, &config.mode)
+                .await?
+        } else {
+            super::tool_authority::current_ceiling(app, parent_chat_id, &config.model, &config.mode)
+                .await?
+        };
+        config.tools = super::tool_authority::intersect(&config.tools, &ceiling);
+    }
     validate_committed_resume_model(app, &config.model)?;
     Ok(RecoveredRun {
         config,
@@ -1000,22 +999,17 @@ pub async fn preview_launch(app: &AppState, req: &SpawnRequest) -> Result<Launch
         prompt_source: req
             .parent_inherited_launch
             .as_ref()
-            .map(|launch| launch.prompt_source.clone()),
-        prompt_chars: req
-            .parent_inherited_launch
-            .as_ref()
-            .and_then(|launch| launch.preamble.first())
-            .map_or(0, |message| {
-                message.content.content_text_only().chars().count()
-            }),
+            .map(|_| "shared_base".into()),
+        prompt_chars: req.parent_inherited_launch.as_ref().map_or(0, |_| {
+            crate::chat::prompts::BASE_SYSTEM_PROMPT.chars().count()
+        }),
         inherited_context_markers: req
             .parent_inherited_launch
             .as_ref()
             .map(|launch| {
                 launch
-                    .preamble
+                    .context_messages
                     .iter()
-                    .skip(1)
                     .map(|message| message.tool_call_id.clone())
                     .collect()
             })
@@ -1625,6 +1619,9 @@ async fn prepare_launch_for_parent_run(
                 &req.initial_context_messages,
                 &req.prompt,
                 &req.custom_instructions,
+                req.parent_inherited_launch
+                    .as_ref()
+                    .and_then(|launch| launch.parent_instructions.as_ref()),
                 &req.plan,
                 &req.goal,
                 &req.target_files,
@@ -1858,7 +1855,13 @@ async fn prepare_launch_for_parent_run(
             &config.mode,
         )
         .await?;
-        super::tool_authority::intersect(&config.tools, &ceiling)
+        let mut tools = match super::tool_authority::intersect(&config.tools, &ceiling) {
+            crate::subchat::ToolsPolicy::Only(tools) => tools,
+            crate::subchat::ToolsPolicy::None => Vec::new(),
+            _ => return Err("concrete child authority unavailable".into()),
+        };
+        super::tool_authority::add_subagent_minimum(&mut tools);
+        crate::subchat::ToolsPolicy::Only(tools)
     } else {
         super::tool_authority::freeze(
             app,
@@ -1885,23 +1888,17 @@ async fn prepare_launch_for_parent_run(
         };
     }
     let mut messages = if let Some(inherited) = &req.parent_inherited_launch {
-        let mut messages = inherited.preamble.clone();
-        if inherited.prompt_source == "parent" {
-            refresh_inherited_code_mode(app, &config, &mut messages).await;
-            if let Some(text) = inherited_system_text(&mut messages) {
-                defer_inherited_artifacts(text, &req.parent_chat_id);
-            }
-        }
-        messages.push(event(
-            EventSubkind::SystemNotice,
-            crate::agents::push::NOTICE_SPAWN,
-            serde_json::json!({"config_name": req.config_name}),
-            req.prompt.clone(),
+        let mut messages = inherited.context_messages.clone();
+        messages.push(child_startup_notice(
+            &req.config_name,
+            &req.prompt,
+            inherited.parent_instructions.as_deref(),
+            None,
         ));
         append_goal_and_plan_messages(&mut messages, req.plan.as_deref(), req.goal.as_ref());
         messages
     } else {
-        let mut messages = build_messages(
+        build_messages(
             app.clone(),
             &req.config_name,
             &parent_scope,
@@ -1909,11 +1906,7 @@ async fn prepare_launch_for_parent_run(
             req.plan.as_deref(),
             req.goal.as_ref(),
         )
-        .await?;
-        if let Some(instructions) = effective_child_code_mode(app, &config).await {
-            append_python_instructions(&mut messages, &instructions);
-        }
-        messages
+        .await?
     };
     let parent = app
         .chat
@@ -1962,11 +1955,7 @@ async fn prepare_launch_for_parent_run(
                 })
                 .count()
         } else {
-            usize::from(
-                messages
-                    .first()
-                    .is_some_and(|message| message.role == "system"),
-            )
+            0
         };
         messages.splice(index..index, context);
     }
@@ -2073,7 +2062,7 @@ mod accepted_launch_tests {
 
     #[tokio::test]
     #[serial_test::serial(test_runner)]
-    async fn queued_launch_freezes_then_narrows_parent_authority_without_mutating_seed() {
+    async fn queued_and_resumed_public_child_retains_accepted_grant_without_mutating_seed() {
         let (_gcx, app, parent, workspace) =
             super::super::tests::app_with_parent_session("narrow-parent").await;
         let mut limits = refact_work_core::CoordinationSettings::default();
@@ -2097,8 +2086,18 @@ mod accepted_launch_tests {
             .acquire()
             .await
             .unwrap();
-        parent.lock().await.active_command.allowed_tools = vec!["cat".into(), "shell".into()];
-        parent.lock().await.thread.auto_approve_dangerous_commands = true;
+        {
+            let mut parent = parent.lock().await;
+            parent.active_command.allowed_tools = vec!["cat".into(), "shell".into()];
+            parent.thread.auto_approve_dangerous_commands = true;
+        }
+        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&app.gcx).await;
+        let initial_ceiling = super::super::tool_authority::child_launch_ceiling(
+            &app, "narrow-parent", "model", "agent",
+        ).await.unwrap();
+        assert!(initial_ceiling.allows_tool("cat"));
+        assert!(initial_ceiling.allows_tool("shell"));
+        assert!(!initial_ceiling.allows_tool("update_goal"));
         let captured = Arc::new(std::sync::Mutex::new(None));
         let capture = captured.clone();
         let _runner = install_test_runner(Arc::new(move |_gcx, messages, config| {
@@ -2115,6 +2114,14 @@ mod accepted_launch_tests {
         }));
         let mut req = super::super::tests::subagent_spawn_request("narrow-parent", "src/a.rs");
         req.tools = None;
+        let mut accepted_thread = parent.lock().await.thread.clone();
+        accepted_thread.allow_mcp_tools = false;
+        accepted_thread.allow_skills_tools = true;
+        req.parent_inherited_launch = Some(ParentInheritedLaunch {
+            thread: accepted_thread,
+            context_messages: Vec::new(),
+            parent_instructions: None,
+        });
         parent.lock().await.work_project_root = None;
         assert!(validate_launch_request(&app, &req).await.is_err());
         let foreign = tempfile::tempdir().unwrap();
@@ -2148,6 +2155,9 @@ mod accepted_launch_tests {
         assert!(seed.config.auto_approve_dangerous_commands);
         assert!(seed.config.tools.allows_tool("shell"));
         assert!(!seed.config.tools.allows_tool("update_goal"));
+        let accepted_thread = seed.config.parent_inherited_launch.as_ref().unwrap();
+        assert!(!accepted_thread.allow_mcp_tools);
+        assert!(accepted_thread.allow_skills_tools);
         let req = super::super::tests::subagent_spawn_request("narrow-parent", "src/a.rs");
         for source in [None, Some(foreign.path().to_path_buf())] {
             parent.lock().await.work_project_root = source;
@@ -2158,7 +2168,12 @@ mod accepted_launch_tests {
         }
         parent.lock().await.work_project_root = Some(root);
         parent.lock().await.active_command.allowed_tools = vec!["cat".into(), "update_goal".into()];
-        parent.lock().await.thread.auto_approve_dangerous_commands = false;
+        {
+            let mut parent = parent.lock().await;
+            parent.thread.auto_approve_dangerous_commands = false;
+            parent.thread.allow_mcp_tools = true;
+            parent.thread.allow_skills_tools = false;
+        }
         drop(blocker);
         let record = tokio::time::timeout(Duration::from_secs(5), handle.completion_rx)
             .await
@@ -2171,7 +2186,7 @@ mod accepted_launch_tests {
         let (policy, dangerous) = captured.lock().unwrap().clone().unwrap();
         assert!(!dangerous);
         assert!(policy.allows_tool("cat"));
-        assert!(!policy.allows_tool("shell"));
+        assert!(policy.allows_tool("shell"));
         assert!(!policy.allows_tool("update_goal"));
         let unchanged = app
             .agents
@@ -2184,8 +2199,11 @@ mod accepted_launch_tests {
             .unwrap();
         assert!(!recovered.authority_migrated);
         assert!(!recovered.config.auto_approve_dangerous_commands);
-        assert!(!recovered.config.tools.allows_tool("shell"));
+        assert!(recovered.config.tools.allows_tool("shell"));
         assert!(!recovered.config.tools.allows_tool("update_goal"));
+        let recovered_thread = recovered.config.parent_inherited_launch.as_ref().unwrap();
+        assert!(!recovered_thread.allow_mcp_tools);
+        assert!(recovered_thread.allow_skills_tools);
         parent.lock().await.work_project_root = None;
         assert!(recover_run_config(&app, "narrow-parent", &handle.agent_id)
             .await
@@ -2261,6 +2279,7 @@ mod accepted_launch_tests {
     async fn subtree_cancel_settles_unacknowledged_launch_and_rejects_prepared_descendant() {
         let (_gcx, app, _parent, workspace) =
             super::super::tests::app_with_parent_session("cancel-launcher").await;
+        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&app.gcx).await;
         let owner = app
             .agents
             .create(CreateAgentRequest {
@@ -2519,24 +2538,7 @@ mod accepted_launch_tests {
             parent.thread.link_type = Some("subagent".into());
             parent.thread.clone()
         };
-        let names =
-            std::collections::HashSet::from(["cat".into(), "python".into(), "shell".into()]);
-        let code_mode = crate::chat::prompt_snippets::python_tool_instructions(&names, false, true);
-        let parent_workspace = PythonWorkspace::for_chat(&app, parent_id).await.unwrap();
-        let parent_dir = parent_workspace.artifacts_dir();
-        let tail = format!("\n## Other\nKeep `{}` verbatim.", parent_dir.display());
-        let parent_prompt = crate::chat::prompts::expand_artifacts_instructions(
-            &app,
-            &format!("BEFORE\n{code_mode}\n{ARTIFACTS_INSTRUCTIONS_MARKER}{tail}"),
-            parent_id,
-            &names,
-            "agent",
-        )
-        .await;
-        assert!(parent_prompt.contains("refact://artifact/subchat-artifacts-parent/"));
-        assert!(parent_prompt.contains("await run("));
-        assert!(parent_prompt.contains("await engine("));
-        assert!(!parent_prompt.contains("scripts cannot change files"));
+        let parent_dir = PythonWorkspace::for_chat(&app, parent_id).await.unwrap().artifacts_dir();
         let mut req = super::super::tests::subagent_spawn_request(parent_id, "base.txt");
         req.prompt = "Reply with a short acknowledgement. Do not call any tools.".into();
         req.notify_parent = NotifyParent::Silent;
@@ -2545,18 +2547,15 @@ mod accepted_launch_tests {
         req.tools = Some(vec!["cat".into(), "python".into()]);
         req.parent_inherited_launch = Some(ParentInheritedLaunch {
             thread,
-            preamble: vec![ChatMessage::new("system".into(), parent_prompt)],
-            prompt_source: "parent".into(),
+            context_messages: Vec::new(),
+            parent_instructions: Some("PARENT OVERRIDE ONLY IN STARTUP".into()),
         });
         let (prepared, payload) = prepare_launch(&app, &req, &child_id, root.clone())
             .await
             .unwrap();
         assert!(prepared.config.tools.allows_tool("python"));
         assert!(!prepared.config.tools.allows_tool("shell"));
-        assert!(prepared.messages[0]
-            .content
-            .content_text_only()
-            .contains(ARTIFACTS_INSTRUCTIONS_MARKER));
+        assert!(prepared.messages.iter().all(|message| message.role != "system"));
 
         let (start, accepted) = oneshot::channel();
         let digest = launch_digest(&payload);
@@ -2604,27 +2603,16 @@ mod accepted_launch_tests {
             .collect();
         assert!(tool_names.contains(&"python"), "{tool_names:?}");
         assert!(!tool_names.contains(&"shell"), "{tool_names:?}");
-        let child_prompt = requests[0]
-            .messages
-            .iter()
-            .find(|message| message.role == "system")
-            .expect("provider-visible inherited system message")
-            .content
-            .content_text_only();
-        assert!(!child_prompt.contains("await run("), "{child_prompt}");
-        assert!(!child_prompt.contains("await engine("), "{child_prompt}");
-        assert!(
-            child_prompt.contains("Tools called from a script follow their own approval rules.")
-        );
-        assert!(child_prompt.contains("`r = await cat(paths=\"README.md\")`"));
-        assert_eq!(
-            child_prompt.matches("## Python tool (Code Mode)").count(),
-            1
-        );
-        assert!(
-            child_prompt.contains("immediate parent chat's artifacts from PARENT_ARTIFACTS_DIR")
-        );
-        assert!(child_prompt.starts_with("BEFORE\n"));
+        let systems = requests[0].messages.iter().filter(|message| message.role == "system")
+            .map(|message| message.content.content_text_only()).collect::<Vec<_>>();
+        assert_eq!(systems, vec![crate::chat::prompts::BASE_SYSTEM_PROMPT]);
+        let guidance = requests[0].messages.iter().filter(|message| message.role != "system")
+            .map(|message| message.content.content_text_only()).collect::<Vec<_>>().join("\n");
+        assert_eq!(guidance.matches("PARENT OVERRIDE ONLY IN STARTUP").count(), 1);
+        assert!(guidance.contains("Parent-provided child instructions"));
+        assert!(guidance.contains("Tool availability"));
+        assert!(guidance.contains("agents_overview") && guidance.contains("agent_message") && guidance.contains("progress_report"), "{guidance}");
+        assert!(!guidance.contains("Available tools: shell"));
 
         let worker_dir = PythonWorkspace::for_chat(&app, &child_id)
             .await
@@ -2646,130 +2634,44 @@ mod accepted_launch_tests {
             parent_artifacts_dir(&app, &child_id).await,
             Some(parent_dir)
         );
-        let advertised_dir = child_prompt
-            .split_once("## Artifacts for the user\n")
-            .and_then(|(_, section)| section.split('`').nth(1))
-            .expect("provider-visible artifacts path");
-        assert_eq!(Path::new(advertised_dir), worker_dir);
-        assert!(child_prompt.contains(&format!("refact://artifact/{child_id}/")));
-        assert!(!child_prompt.contains("refact://artifact/subchat-artifacts-parent/"));
-        assert!(!child_prompt.contains(ARTIFACTS_INSTRUCTIONS_MARKER));
-        assert!(child_prompt.ends_with(&tail));
+        assert!(guidance.contains(&worker_dir.display().to_string()), "{guidance}");
+        assert!(guidance.contains(&format!("refact://artifact/{child_id}/")));
+        assert!(!guidance.contains("refact://artifact/subchat-artifacts-parent/"));
+        assert!(!guidance.contains(ARTIFACTS_INSTRUCTIONS_MARKER));
     }
 
     #[tokio::test]
-    async fn public_launch_inherited_code_mode_without_python_preserves_custom_text() {
-        let parent_id = "code-mode-text-parent";
-        let (_gcx, app, parent, workspace) =
-            super::super::tests::app_with_parent_session(parent_id).await;
-        let thread = parent.lock().await.thread.clone();
-        let mode = crate::chat::prompt_snippets::python_tool_instructions(
-            &std::collections::HashSet::from(["shell".into()]),
-            true,
-            true,
-        );
-        let prefix = "## Python tool (Code Mode)\nUser-written Python notes.\n\n";
-        let suffix = "\n## Artifacts for the user\nUser-written artifact notes. \n";
-        let prompt = format!("{prefix}{}{suffix}", mode.trim_end());
-        let mut req = super::super::tests::subagent_spawn_request(parent_id, "src/a.rs");
-        req.tools = Some(vec!["cat".into()]);
-        req.parent_inherited_launch = Some(ParentInheritedLaunch {
-            thread,
-            preamble: vec![ChatMessage::new("system".into(), prompt.clone())],
-            prompt_source: "parent".into(),
-        });
-        let root = workspace.path().canonicalize().unwrap();
-        let (prepared, _) = prepare_launch(&app, &req, "subchat-no-python", root.clone())
-            .await
-            .unwrap();
-        assert!(!prepared.config.tools.allows_tool("python"));
-        assert_eq!(
-            prepared.messages[0].content.content_text_only(),
-            format!("{prefix}{suffix}")
-        );
-        req.parent_inherited_launch.as_mut().unwrap().prompt_source = "override".into();
-        let (prepared, _) = prepare_launch(&app, &req, "subchat-code-mode-override", root)
-            .await
-            .unwrap();
-        assert_eq!(prepared.messages[0].content.content_text_only(), prompt);
-    }
-
-    #[tokio::test]
-    async fn public_launch_instructions_follow_inherited_preamble_for_nested_children() {
+    async fn public_launch_preserves_scoped_context_before_attributed_assignment() {
         let (_gcx, app, parent, workspace) =
             super::super::tests::app_with_parent_session("preamble-parent").await;
         let thread = parent.lock().await.thread.clone();
-        let mut preamble = vec![ChatMessage::new("system".into(), "PARENT VERBATIM".into())];
-        for marker in [
-            "project_context",
-            "memories_context",
-            "buddy_project_memory_pulse",
-            "skills_context",
-        ] {
+        let mut startup_context = Vec::new();
+        for marker in ["project_context", "memories_context", "buddy_project_memory_pulse", "skills_context"] {
             let mut file = ChatMessage::new("context_file".into(), marker.into());
             file.tool_call_id = marker.into();
-            preamble.push(file);
+            startup_context.push(file);
         }
         let mut req = super::super::tests::subagent_spawn_request("preamble-parent", "src/a.rs");
+        req.tools = Some(vec![]);
         req.parent_inherited_launch = Some(ParentInheritedLaunch {
-            thread: thread.clone(),
-            preamble: preamble.clone(),
-            prompt_source: "parent".into(),
+            thread,
+            context_messages: startup_context.clone(),
+            parent_instructions: Some("  Parent guidance\n".into()),
         });
-        let (normal, _) = prepare_launch(
-            &app,
-            &req,
-            "subchat-normal-preamble",
-            workspace.path().canonicalize().unwrap(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(normal.messages.len(), 6);
-        assert_eq!(
-            serde_json::to_value(&normal.messages[..5]).unwrap(),
-            serde_json::to_value(&preamble).unwrap()
-        );
-        assert_eq!(
-            normal.messages[5].role,
-            crate::chat::internal_roles::EVENT_ROLE
-        );
-        let normal_prepared = crate::subchat::prepare_subchat_messages(normal.messages.clone()).unwrap();
-        assert_eq!(
-            serde_json::to_value(normal_prepared).unwrap(),
-            serde_json::to_value(normal.messages).unwrap()
-        );
-        req.initial_context_messages = vec![ChatMessage::new(
-            "user".into(),
-            "launch spec context".into(),
-        )];
+        req.initial_context_messages = vec![ChatMessage::new("user".into(), "launch spec context".into())];
         req.profile = Some(resolved_profile(1, 4));
         req.custom_instructions = Some("custom instructions".into());
         let (prepared, _) = prepare_launch(
-            &app,
-            &req,
-            "subchat-preamble",
-            workspace.path().canonicalize().unwrap(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            serde_json::to_value(&prepared.messages[..5]).unwrap(),
-            serde_json::to_value(&preamble).unwrap()
-        );
-        assert_eq!(
-            prepared.messages[5].content.content_text_only(),
-            "launch spec context"
-        );
-        let nested_preamble: Vec<_> = prepared
-            .messages
-            .iter()
-            .take_while(|message| !crate::chat::prepare::is_preamble_conversation_start(message))
-            .cloned()
-            .collect();
-        assert_eq!(
-            serde_json::to_value(nested_preamble).unwrap(),
-            serde_json::to_value(preamble).unwrap()
-        );
+            &app, &req, "subchat-preamble", workspace.path().canonicalize().unwrap(),
+        ).await.unwrap();
+        assert_eq!(serde_json::to_value(&prepared.messages[..4]).unwrap(), serde_json::to_value(startup_context).unwrap());
+        assert_eq!(prepared.messages[4].content.content_text_only(), "launch spec context");
+        assert!(prepared.messages.iter().all(|message| message.role != "system"));
+        let assignment = prepared.messages.last().unwrap();
+        assert_eq!(assignment.role, crate::chat::internal_roles::EVENT_ROLE);
+        assert_eq!(assignment.content.content_text_only(), format!("{}\n\n## Parent-provided child instructions\n  Parent guidance\n", req.prompt));
+        assert!(prepared.config.tools.allows_tool("python"));
+        assert!(!prepared.config.tools.allows_tool("cat"));
     }
 
     #[tokio::test]
@@ -3009,30 +2911,17 @@ async fn revalidate_prepared_launch(
         validate_unscoped_project(app, &prepared.project_root).await?;
     }
     narrow_parent_approval(app, req, &mut prepared.config).await;
-    let ceiling = if req.parent_inherited_launch.is_some() {
-        super::tool_authority::child_launch_ceiling(
+    // Public children run with the grant accepted at launch. The parent's
+    // later mode/command restrictions do not change the child's grant.
+    if prepared.config.parent_inherited_launch.is_none() {
+        let ceiling = super::tool_authority::current_ceiling(
             app,
             &req.parent_chat_id,
             &prepared.config.model,
             &prepared.config.mode,
         )
-        .await?
-    } else {
-        super::tool_authority::current_ceiling(
-            app,
-            &req.parent_chat_id,
-            &prepared.config.model,
-            &prepared.config.mode,
-        )
-        .await?
-    };
-    prepared.config.tools = super::tool_authority::intersect(&prepared.config.tools, &ceiling);
-    if req
-        .parent_inherited_launch
-        .as_ref()
-        .is_some_and(|inherited| inherited.prompt_source == "parent")
-    {
-        refresh_inherited_code_mode(app, &prepared.config, &mut prepared.messages).await;
+        .await?;
+        prepared.config.tools = super::tool_authority::intersect(&prepared.config.tools, &ceiling);
     }
     let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
         .await
@@ -3287,15 +3176,19 @@ async fn resume_agent_for_parent_run(
         previous_attachment.as_ref(),
         &trajectory,
     )?;
-    if config.parent_inherited_launch.is_some() {
+    if let Some(accepted) = &config.parent_inherited_launch {
         if trajectory.thread.mode.trim().is_empty()
             || trajectory.thread.context_tokens_cap == Some(0)
         {
             return Err("live child mode or context cap is invalid".into());
         }
-        config.parent_inherited_launch = Some(trajectory.thread.clone());
-        config.model = trajectory.thread.model.clone();
-        config.mode = trajectory.thread.mode.clone();
+        // Leave the source trajectory unchanged for its queued-resume revision check.
+        let mut effective_thread = trajectory.thread.clone();
+        effective_thread.allow_mcp_tools &= accepted.allow_mcp_tools;
+        effective_thread.allow_skills_tools &= accepted.allow_skills_tools;
+        config.model = effective_thread.model.clone();
+        config.mode = effective_thread.mode.clone();
+        config.parent_inherited_launch = Some(effective_thread);
     }
     config.autonomous_no_confirm &= trajectory.thread.autonomous_no_confirm;
     config.auto_approve_editing_tools &= trajectory.thread.auto_approve_editing_tools;
@@ -4195,6 +4088,10 @@ pub(super) async fn install_resumed_session(
         session.thread.autonomous_no_confirm &= config.autonomous_no_confirm;
         session.thread.auto_approve_editing_tools &= config.auto_approve_editing_tools;
         session.thread.auto_approve_dangerous_commands &= config.auto_approve_dangerous_commands;
+        if let Some(accepted) = &config.parent_inherited_launch {
+            session.thread.allow_mcp_tools &= accepted.allow_mcp_tools;
+            session.thread.allow_skills_tools &= accepted.allow_skills_tools;
+        }
         session.thread.worktree = config.worktree.clone();
         if start {
             // Resuming appends a continuation to the saved history; it is not a
@@ -4217,6 +4114,10 @@ pub(super) async fn install_resumed_session(
         thread.autonomous_no_confirm &= config.autonomous_no_confirm;
         thread.auto_approve_editing_tools &= config.auto_approve_editing_tools;
         thread.auto_approve_dangerous_commands &= config.auto_approve_dangerous_commands;
+        if let Some(accepted) = &config.parent_inherited_launch {
+            thread.allow_mcp_tools &= accepted.allow_mcp_tools;
+            thread.allow_skills_tools &= accepted.allow_skills_tools;
+        }
         thread.worktree = config.worktree.clone();
         let mut session = crate::chat::types::ChatSession::new_with_trajectory(
             chat_id.clone(),
@@ -4697,206 +4598,27 @@ async fn run_background_subchat_inner(
     crate::subchat::run_subchat_with_lease(gcx, messages, config, runner_guard).await
 }
 
-/// Tool names a child's Code Mode section describes: its mode's tools, narrowed to its own list
-/// when it has one, as its runs call only tools of the mode's catalog.
-pub(crate) fn python_prompt_names(
-    tools: &crate::subchat::ToolsPolicy,
-    mode_tools: std::collections::HashSet<String>,
-) -> Option<std::collections::HashSet<String>> {
-    match tools {
-        crate::subchat::ToolsPolicy::All => Some(mode_tools),
-        crate::subchat::ToolsPolicy::Only(names)
-        | crate::subchat::ToolsPolicy::Supervised {
-            tools: names, ..
-        } => Some(
-            mode_tools
-                .into_iter()
-                .filter(|tool| {
-                    names.iter().any(|name| {
-                        crate::agents::tool_authority::canonical(name)
-                            == crate::agents::tool_authority::canonical(tool)
-                    })
-                })
-                .collect(),
-        ),
-        crate::subchat::ToolsPolicy::None => None,
+fn child_startup_notice(
+    config_name: &str,
+    assignment: &str,
+    parent_instructions: Option<&str>,
+    configured_instructions: Option<&str>,
+) -> ChatMessage {
+    let mut text = assignment.to_string();
+    if let Some(instructions) = configured_instructions {
+        text.push_str("\n\n## Configured child role instructions\n");
+        text.push_str(instructions);
     }
-}
-
-fn child_code_mode_instructions(
-    tools: &crate::subchat::ToolsPolicy,
-    names: &std::collections::HashSet<String>,
-    llm: bool,
-    engine: bool,
-) -> Option<String> {
-    if !tools.allows_tool("python") {
-        return None;
+    if let Some(instructions) = parent_instructions {
+        text.push_str("\n\n## Parent-provided child instructions\n");
+        text.push_str(instructions);
     }
-    let engine = engine && matches!(tools, crate::subchat::ToolsPolicy::All);
-    Some(crate::chat::prompt_snippets::python_tool_instructions(
-        names, llm, engine,
-    ))
-}
-
-async fn effective_child_code_mode(app: &AppState, config: &SubchatConfig) -> Option<String> {
-    if !config.tools.allows_tool("python") {
-        return None;
-    }
-    let catalog = app
-        .tool_registry
-        .acquire_tool_catalog_for_mode_scope(
-            &config.mode,
-            Some(&config.model),
-            &config.bound_scope.as_ref()?.to_catalog(),
-        )
-        .await;
-    let mode_tools = catalog
-        .index
-        .tools
-        .iter()
-        .map(|tool| tool.name.clone())
-        .collect();
-    let names = python_prompt_names(&config.tools, mode_tools)?;
-    let mut thread = config.parent_inherited_launch.clone().unwrap_or_default();
-    thread.mode = config.mode.clone();
-    thread.model = config.model.clone();
-    thread.worktree = config.worktree.clone();
-    let scoped_thread = {
-        thread.admission_scope = config.bound_scope.as_ref().map(|scope| scope.to_admission());
-        thread
-    };
-    let names = crate::tools::tool_python::prompt_tool_names(app, &names, &scoped_thread).await;
-    if !names.contains("python") {
-        return None;
-    }
-    let options = crate::python_tool::catalog_binding::BindOptions::for_bound_project(
-        config.bound_scope.as_ref().and_then(crate::yaml_configs::mode_scope::ModeScope::root),
-    ).await;
-    let (tools, status) = crate::tools::tools_list::project_provider_tools(
-        app,
-        &scoped_thread,
-        crate::tools::tools_list::provider_model_supports_tools(app, &config.model).await,
-        &catalog.index.tools,
-        |name| config.tools.allows_tool(name),
+    event(
+        EventSubkind::SystemNotice,
+        crate::agents::push::NOTICE_SPAWN,
+        serde_json::json!({ "config_name": config_name }),
+        text,
     )
-    .await;
-    if status.is_some_and(|status| status.active) {
-        let (mcp_lazy, restricted) = crate::tools::tools_list::code_mode_python_authority(
-            &catalog.index,
-            &(Vec::new(), Some(config.tools.clone())),
-        );
-        let controls = tools
-            .iter()
-            .filter(|tool| tool.name != "python")
-            .map(|tool| tool.name.clone())
-            .collect::<Vec<_>>();
-        return Some(crate::chat::prompt_snippets::code_mode_tool_instructions(
-            &names,
-            options.llm,
-            options.engine
-                && !restricted
-                && !crate::tools::tools_list::python_engine_hidden(app, &scoped_thread.id).await,
-            &controls,
-            mcp_lazy,
-        ));
-    }
-    child_code_mode_instructions(&config.tools, &names, options.llm, options.engine)
-}
-
-fn append_python_instructions(messages: &mut [ChatMessage], instructions: &str) {
-    let Some(system) = messages.iter_mut().find(|m| m.role == "system") else {
-        return;
-    };
-    let text = system.content.content_text_only();
-    if text.contains("## Python tool (Code Mode)") {
-        return;
-    }
-    match &mut system.content {
-        ChatContent::SimpleText(text) => *text = format!("{}\n\n{}", text.trim_end(), instructions),
-        ChatContent::Multimodal(parts) => parts.push(crate::call_validation::MultimodalElement {
-            m_type: "text".into(),
-            m_content: format!("\n\n{instructions}"),
-        }),
-        ChatContent::ContextFiles(_) => {}
-    }
-}
-
-const PARENT_CODE_MODE_ARTIFACTS: &str = "- Read the immediate parent chat's artifacts from PARENT_ARTIFACTS_DIR when available; save your outputs under your own ARTIFACTS_DIR.";
-
-fn inherited_system_text(messages: &mut [ChatMessage]) -> Option<&mut String> {
-    let system = messages
-        .iter_mut()
-        .find(|message| message.role == "system")?;
-    match &mut system.content {
-        ChatContent::SimpleText(text) => Some(text),
-        _ => None,
-    }
-}
-
-fn inherited_code_mode_range(text: &str) -> Option<std::ops::Range<usize>> {
-    use crate::chat::prompt_snippets as snippets;
-
-    let mut range = snippets::python_instructions_range(text)?;
-    let parent = format!("\n{PARENT_CODE_MODE_ARTIFACTS}");
-    if let Some(suffix) = text[range.end..].strip_prefix(&parent) {
-        if suffix.is_empty() || suffix.starts_with('\n') {
-            range.end += parent.len();
-        }
-    }
-    Some(range)
-}
-
-async fn refresh_inherited_code_mode(
-    app: &AppState,
-    config: &SubchatConfig,
-    messages: &mut [ChatMessage],
-) {
-    let Some(text) = inherited_system_text(messages) else {
-        return;
-    };
-    let Some(range) = inherited_code_mode_range(text) else {
-        return;
-    };
-    let instructions = effective_child_code_mode(app, config).await;
-    let replacement =
-        instructions.map(|instructions| format!("{}{PARENT_CODE_MODE_ARTIFACTS}", instructions));
-    text.replace_range(range, replacement.as_deref().unwrap_or_default());
-}
-
-fn defer_inherited_artifacts(text: &mut String, parent_id: &str) {
-    use crate::chat::prompt_snippets as snippets;
-    use crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER;
-
-    let range = text
-        .match_indices("## Artifacts for the user\n")
-        .filter(|(start, _)| *start == 0 || text.as_bytes()[start - 1] == b'\n')
-        .find_map(|(start, _)| {
-            let tail = &text[start..];
-            let is_complete_line = |len| tail[len..].is_empty() || tail[len..].starts_with('\n');
-            for template in [
-                snippets::ARTIFACTS_INSTRUCTIONS_FULL,
-                snippets::ARTIFACTS_INSTRUCTIONS_READ_ONLY,
-            ] {
-                let template = template.trim_end().replace("{CHAT_ID}", parent_id);
-                let (before, after) = template.split_once("{ARTIFACTS_DIR}")?;
-                if let Some((path, _)) = tail.strip_prefix(before).and_then(|s| s.split_once(after))
-                {
-                    let len = before.len() + path.len() + after.len();
-                    if Path::new(path).is_absolute()
-                        && !path.contains('\n')
-                        && is_complete_line(len)
-                    {
-                        return Some(start..start + len);
-                    }
-                }
-            }
-            let unavailable = snippets::ARTIFACTS_INSTRUCTIONS_UNAVAILABLE.trim_end();
-            (tail.starts_with(unavailable) && is_complete_line(unavailable.len()))
-                .then_some(start..start + unavailable.len())
-        });
-    if let Some(range) = range {
-        text.replace_range(range, ARTIFACTS_INSTRUCTIONS_MARKER);
-    }
 }
 
 async fn build_messages(
@@ -4909,15 +4631,7 @@ async fn build_messages(
 ) -> Result<Vec<ChatMessage>, String> {
     #[cfg(test)]
     if config_name == "test_spawn" {
-        let mut messages = vec![
-            ChatMessage::new("system".to_string(), "test system".to_string()),
-            event(
-                EventSubkind::SystemNotice,
-                crate::agents::push::NOTICE_SPAWN,
-                serde_json::json!({ "config_name": config_name, "test": true }),
-                prompt.to_string(),
-            ),
-        ];
+        let mut messages = vec![child_startup_notice(config_name, prompt, None, None)];
         append_goal_and_plan_messages(&mut messages, plan, goal);
         return Ok(messages);
     }
@@ -4927,22 +4641,19 @@ async fn build_messages(
     let config = crate::yaml_configs::customization_registry::resolve_subagent_for_model(
         &registry, config_name, None,
     ).ok_or_else(|| format!("subagent config '{}' not found", config_name))?;
-    let system_prompt = config.messages.system_prompt.ok_or_else(|| {
+    let role_instructions = config.messages.system_prompt.ok_or_else(|| {
         format!("messages.system_prompt not defined for subagent '{}'", config_name)
     })?;
-    let mut messages = vec![
-        ChatMessage {
-            role: "system".to_string(),
-            content: ChatContent::SimpleText(system_prompt),
-            ..Default::default()
-        },
-        event(
-            EventSubkind::SystemNotice,
-            crate::agents::push::NOTICE_SPAWN,
-            serde_json::json!({ "config_name": config_name }),
-            prompt.to_string(),
-        ),
-    ];
+    // Artifact guidance is resolved against the child workspace by the request
+    // path; do not send the legacy template token as part of a configured role.
+    let role_instructions =
+        role_instructions.replace(crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER, "");
+    let mut messages = vec![child_startup_notice(
+        config_name,
+        prompt,
+        None,
+        Some(role_instructions.trim()),
+    )];
     append_goal_and_plan_messages(&mut messages, plan, goal);
     Ok(messages)
 }
@@ -6436,219 +6147,5 @@ mod supervised_rollback_tests {
         })
         .await
         .unwrap();
-    }
-}
-
-#[cfg(test)]
-mod python_prompt_tests {
-    #[tokio::test]
-    async fn code_mode_child_launch_renders_only_authorized_helpers() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let mut app = AppState::from_gcx(gcx).await;
-        crate::subchat::lazy_mcp_fixture::install(&mut app, false);
-        let root = tempfile::tempdir().unwrap();
-        *app.workspace
-            .documents_state
-            .workspace_folders
-            .lock()
-            .unwrap() = vec![root.path().into()];
-        let mut config: SubchatConfig = serde_json::from_value(serde_json::json!({
-            "tool_name":"subagent", "stateful":true, "autonomous_no_confirm":false,
-            "auto_approve_editing_tools":false, "auto_approve_dangerous_commands":false,
-            "tools":{"Only":["python","cat"]}, "max_steps":1,
-            "prepend_system_prompt":false,"model":"model","mode":"agent","n_ctx":4096,
-            "max_new_tokens":512,"cache_control":"ephemeral","soft_abort":false,
-            "subchat_depth":1,"final_step_force_answer":false,"trace_parent":{},
-            "parent_inherited_launch": crate::chat::types::ThreadParams {
-                code_mode_enabled: Some(true), ..Default::default()
-            }
-        }))
-        .unwrap();
-        let prompt = effective_child_code_mode(&app, &config).await.unwrap();
-        assert!(prompt.contains("The only direct tools are `python`."));
-        assert!(prompt.contains("Tools called from a script follow their own approval rules."));
-        assert!(
-            !prompt.contains("Builds and tests:")
-                && !prompt.contains(crate::chat::prompt_snippets::CODE_MODE_MCP)
-        );
-        config.tools =
-            crate::subchat::ToolsPolicy::Only(vec!["python".into(), "mcp_fixture_0".into()]);
-        let prompt = effective_child_code_mode(&app, &config).await.unwrap();
-        assert!(prompt.contains(crate::chat::prompt_snippets::CODE_MODE_MCP));
-    }
-    use super::*;
-    use std::collections::HashSet;
-
-    fn append(messages: &mut [ChatMessage], tools: &crate::subchat::ToolsPolicy, engine: bool) {
-        let names = python_prompt_names(tools, HashSet::from(["cat".into(), "shell".into()]))
-            .unwrap_or_default();
-        if let Some(instructions) = child_code_mode_instructions(tools, &names, false, engine) {
-            append_python_instructions(messages, &instructions);
-        }
-    }
-
-    #[test]
-    fn subagent_prompt_gets_python_section_only_with_python_tool() {
-        let base = || {
-            vec![ChatMessage::new(
-                "system".into(),
-                "You are a focused subagent.".into(),
-            )]
-        };
-        let with = crate::subchat::ToolsPolicy::Only(vec!["python".into(), "cat".into()]);
-        let mut messages = base();
-        append(&mut messages, &with, false);
-        let text = messages[0].content.content_text_only();
-        assert!(text.starts_with("You are a focused subagent."));
-        assert!(text.contains("## Python tool (Code Mode)"));
-        assert!(text.contains("`r = await cat(paths=\"README.md\")`"));
-        assert!(!text.contains("%PYTHON_"));
-        append(&mut messages, &with, false);
-        assert_eq!(
-            messages[0]
-                .content
-                .content_text_only()
-                .matches("## Python tool (Code Mode)")
-                .count(),
-            1
-        );
-        let mut messages = base();
-        append(
-            &mut messages,
-            &crate::subchat::ToolsPolicy::Only(vec!["cat".into()]),
-            false,
-        );
-        assert!(!messages[0]
-            .content
-            .content_text_only()
-            .contains("Code Mode"));
-    }
-    #[test]
-    fn python_instructions_preserve_multimodal_system() {
-        let mut message = ChatMessage::new("system".into(), "".into());
-        message.content = ChatContent::Multimodal(vec![
-            crate::call_validation::MultimodalElement {
-                m_type: "text".into(),
-                m_content: "system".into(),
-            },
-            crate::call_validation::MultimodalElement {
-                m_type: "image".into(),
-                m_content: "image-bytes".into(),
-            },
-        ]);
-        let mut messages = vec![message];
-        append(
-            &mut messages,
-            &crate::subchat::ToolsPolicy::Only(vec!["python".into()]),
-            false,
-        );
-        let ChatContent::Multimodal(parts) = &messages[0].content else {
-            panic!("lost multimodal content")
-        };
-        assert_eq!(parts.len(), 3);
-        assert_eq!(parts[0].m_content, "system");
-        assert_eq!(parts[1].m_content, "image-bytes");
-        assert_eq!(parts[1].m_type, "image");
-        assert!(parts[2].m_content.contains("## Python tool (Code Mode)"));
-    }
-
-    #[test]
-    fn a_restricted_subagent_is_not_told_about_engine() {
-        let system = || vec![ChatMessage::new("system".into(), "Subagent.".into())];
-        let mut restricted = system();
-        append(
-            &mut restricted,
-            &crate::subchat::ToolsPolicy::Only(vec!["python".into()]),
-            true,
-        );
-        let text = restricted[0].content.content_text_only();
-        assert!(
-            text.contains("Code Mode") && !text.contains("engine("),
-            "{text}"
-        );
-        let mut open = system();
-        append(&mut open, &crate::subchat::ToolsPolicy::All, true);
-        assert!(open[0]
-            .content
-            .content_text_only()
-            .contains("await engine("));
-    }
-
-    #[test]
-    fn a_child_hears_of_run_only_with_shell_and_always_hears_write_policy() {
-        let system = || vec![ChatMessage::new("system".into(), "Subagent.".into())];
-        let read_only_tools =
-            crate::subchat::ToolsPolicy::Only(vec!["cat".into(), "python".into()]);
-        let names = python_prompt_names(&read_only_tools, HashSet::new()).unwrap();
-        let mut messages = system();
-        let instructions =
-            child_code_mode_instructions(&read_only_tools, &names, false, false).unwrap();
-        append_python_instructions(&mut messages, &instructions);
-        let text = messages[0].content.content_text_only();
-        assert!(
-            text.contains("Tools called from a script follow their own approval rules."),
-            "{text}"
-        );
-        assert!(!text.contains("await run("), "{text}");
-        assert!(text.contains("await git(\"status\")"), "{text}");
-
-        let all = crate::subchat::ToolsPolicy::All;
-        let names =
-            python_prompt_names(&all, HashSet::from(["shell".into(), "python".into()])).unwrap();
-        let mut messages = system();
-        let instructions = child_code_mode_instructions(&all, &names, false, false).unwrap();
-        append_python_instructions(&mut messages, &instructions);
-        let text = messages[0].content.content_text_only();
-        assert!(
-            text.contains("r = await run(\"cargo test -p x\")"),
-            "{text}"
-        );
-        assert!(!text.contains("cannot change files"), "{text}");
-        assert!(python_prompt_names(&crate::subchat::ToolsPolicy::None, HashSet::new()).is_none());
-    }
-
-    #[test]
-    fn a_child_hears_only_of_tools_its_mode_gives_its_runs() {
-        let mode_tools = HashSet::from(["cat".to_string(), "python".into(), "tree".into()]);
-        let only = crate::subchat::ToolsPolicy::Only(vec!["python".into(), "shell".into()]);
-        assert_eq!(
-            python_prompt_names(&only, mode_tools.clone()),
-            Some(HashSet::from(["python".to_string()]))
-        );
-        let supervised = crate::subchat::ToolsPolicy::Supervised {
-            tools: vec!["cat".into(), "python".into(), "rm".into()],
-            budget: Default::default(),
-        };
-        assert_eq!(
-            python_prompt_names(&supervised, mode_tools),
-            Some(HashSet::from(["cat".to_string(), "python".into()]))
-        );
-    }
-
-    #[tokio::test]
-    async fn child_guidance_does_not_depend_on_editing_approval() {
-        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
-        let mode_tools: HashSet<String> = app
-            .tool_registry
-            .acquire_tool_catalog("agent", Some("model"), None)
-            .await
-            .index
-            .tools
-            .iter()
-            .map(|tool| tool.name.clone())
-            .collect();
-        let all = crate::subchat::ToolsPolicy::All;
-        let names = python_prompt_names(&all, mode_tools).unwrap();
-        let mut thread = crate::tools::tool_python::prompt_thread(&app, "", "agent").await;
-        let before = crate::tools::tool_python::prompt_tool_names(&app, &names, &thread).await;
-        thread.auto_approve_editing_tools = !thread.auto_approve_editing_tools;
-        let after = crate::tools::tool_python::prompt_tool_names(&app, &names, &thread).await;
-        assert_eq!(before, after);
-        let mut messages = vec![ChatMessage::new("system".into(), "Subagent.".into())];
-        let instructions = child_code_mode_instructions(&all, &before, false, false).unwrap();
-        append_python_instructions(&mut messages, &instructions);
-        let text = messages[0].content.content_text_only();
-        assert!(text.contains("require auto-approval"), "{text}");
-        assert!(text.contains("await run("), "{text}");
     }
 }

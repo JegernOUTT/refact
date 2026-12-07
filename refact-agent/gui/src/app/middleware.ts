@@ -44,7 +44,6 @@ import {
   setParallelToolCalls,
   setAutoCompactEnabled,
   setAutoEnrichmentEnabled,
-  setCodeModeEnabled,
   clearChatSettingsConnection,
   observeChatSettingsHeader,
   setAutoCompressionCap,
@@ -1742,16 +1741,6 @@ startListening({
     } else {
       stageOrdinarySettings(listenerApi, chatId, { [field]: value });
     }
-  },
-});
-
-startListening({
-  actionCreator: setCodeModeEnabled,
-  effect: ({ payload }, api) => {
-    if (api.getState().chat.threads[payload.chatId]?.draft_settings)
-      stageOrdinarySettings(api, payload.chatId, {
-        code_mode_enabled: payload.value,
-      });
   },
 });
 

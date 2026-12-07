@@ -432,7 +432,7 @@ async fn invalid_coordination_after_a_valid_one_keeps_python_and_set_recovery_on
 #[serial_test::serial(runtime_settings)]
 async fn cold_invalid_coordination_keeps_python_fail_closed() {
     let (dir, app, ccx) = fixture().await;
-    coordination(&dir, "python_tool_enabled: maybe\n");
+    coordination(&dir, "python_engine_read_enabled: maybe\n");
     let refused = crate::tools::tool_python::ToolPython::default()
         .tool_execute(
             ccx,
@@ -449,9 +449,8 @@ async fn cold_invalid_coordination_keeps_python_fail_closed() {
 async fn absent_coordination_warm_up_then_invalid_file_keeps_python_disabled() {
     let (dir, app, ccx) = fixture().await;
     // The catalog and prompt warm-up read the project while it has no coordination file.
-    assert!(crate::tools::tools_list::python_enabled_for_project(app.gcx.clone()).await);
     crate::python_tool::catalog_binding::BindOptions::for_project(app.gcx.clone()).await;
-    coordination(&dir, "python_tool_enabled: maybe\n");
+    coordination(&dir, "python_engine_read_enabled: maybe\n");
     let refused = crate::tools::tool_python::ToolPython::default()
         .tool_execute(
             ccx,

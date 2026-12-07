@@ -802,9 +802,8 @@ impl AppToolRegistry {
         shipped_mode: Option<&str>,
     ) -> Self {
         let root = scope.root();
-        let python_enabled = crate::tools::tools_list::python_enabled_for_root(root).await;
         let python = crate::python_tool::catalog_binding::BindOptions::for_bound_project(root).await;
-        let tools = crate::tools::tools_list::StatelessRecoveryTools::capture(&gcx, shipped_mode, python_enabled);
+        let tools = crate::tools::tools_list::StatelessRecoveryTools::capture(&gcx, shipped_mode);
         Self {
             stateless_recovery: Some(StatelessRecoveryCatalog {
                 chat_id: chat_id.to_owned(),
@@ -855,8 +854,7 @@ impl AppToolRegistry {
             tokio::task::yield_now().await;
             return fixture_tool_factory();
         }
-        let python_enabled = crate::tools::tools_list::python_enabled_for_root(scope.root()).await;
-        let mut tools = crate::tools::tools_list::get_tools_for_mode_in_scope(
+        crate::tools::tools_list::get_tools_for_mode_in_scope(
             gcx,
             scope,
             mode,
@@ -868,13 +866,12 @@ impl AppToolRegistry {
                 refact_runtime_api::ToolCatalogIntent::UserFacing => {
                     crate::tools::tools_list::ToolCatalogIntent::UserFacing
                 }
+                refact_runtime_api::ToolCatalogIntent::OrdinarySubagent => {
+                    crate::tools::tools_list::ToolCatalogIntent::OrdinarySubagent
+                }
             },
         )
-        .await;
-        if !python_enabled {
-            tools.retain(|t| t.tool_description().name != "python");
-        }
-        tools
+        .await
     }
 
     fn snapshot_cache_enabled() -> bool {
@@ -1401,20 +1398,12 @@ impl ToolRegistry for AppToolRegistry {
                 .iter()
                 .any(|tool| tool.tool_description().name == "python");
         }
-        let python = crate::tools::tool_python::ToolPython::default();
-        if !crate::tools::tools_description::Tool::config(&python)
-            .unwrap_or_default()
-            .enabled
-        {
-            return false;
-        }
         // On the turn path: the committed definition, never a wait for a registry rebuild.
         let scope =
             crate::yaml_configs::mode_scope::ModeScope::for_catalog(&self.gcx, execution_scope);
         crate::yaml_configs::mode_scope::committed_mode_config(&self.gcx, &scope, mode, model_id)
             .await
-        .is_some_and(|mode| mode.tools.iter().any(|name| name == "python"))
-            && crate::tools::tools_list::python_enabled_for_project(self.gcx.clone()).await
+        .is_some()
     }
 
     async fn get_tools_for_mode(
@@ -2724,7 +2713,7 @@ mod tests {
                 gcx.clone(), "g-policy", Some("provider/model"), None, ToolCatalogIntent::Policy,
                 Some(crate::yaml_configs::mode_scope::ModeScope::Project(root.clone())),
             )).await;
-            assert_eq!(snapshot.index.tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), [tool]);
+            assert_eq!(snapshot.index.tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), [tool, "python"]);
             snapshots.push(snapshot);
         }
         assert!(!Arc::ptr_eq(&snapshots[0], &snapshots[1]));

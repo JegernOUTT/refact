@@ -999,3 +999,163 @@ async fn apply_proceeds_past_live_question_and_abandoned_call_without_mutating_h
         assert!(!compression_attempt_active(&s));
     }
 }
+
+#[tokio::test]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn model_contract_migration_keeps_pending_input_and_retries_without_replaying_tools() {
+    use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
+    use crate::chat::trajectories::{load_trajectory_for_chat, save_trajectory_snapshot, trajectory_snapshot_from_session};
+    use crate::llm::WireFormat;
+    use refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION;
+    use tokio::io::AsyncWriteExt;
+
+    let (_dir, gcx, scope) = compression_fixture().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let model = "test/contract-migration";
+    let mut caps = CodeAssistantCaps::default();
+    caps.chat_models.insert(model.into(), Arc::new(ChatModelRecord {
+        base: BaseModelRecord {
+            id: model.into(),
+            name: model.into(),
+            endpoint: format!("http://{address}/v1/chat/completions"),
+            wire_format: WireFormat::OpenaiChatCompletions,
+            tokenizer: "fake".into(),
+            n_ctx: 32_768,
+            ..Default::default()
+        },
+        max_output_tokens: Some(256),
+        ..Default::default()
+    }));
+    caps.defaults.chat_default_model = model.into();
+    crate::global_context::tests::install_stamped_caps(
+        &gcx, Arc::new(caps), chrono::Utc::now().timestamp() as u64,
+    ).await;
+
+    let mut session = ChatSession::new("legacy-model-contract-fixture".into());
+    session.thread.model = model.into();
+    session.thread.mode = "review".into();
+    session.thread.admission_scope = Some(scope.to_admission());
+    session.thread.model_contract_version = 0;
+    session.thread.allow_mcp_tools = false;
+    session.thread.allow_skills_tools = false;
+    session.thread.auto_approve_editing_tools = true;
+    let mut old_summary = msg("legacy-summary", "user", "Old summarized notes");
+    old_summary.extra.insert("compression".into(), serde_json::json!({"kind":"llm_segment_summary"}));
+    let request = msg("pending", "user", "  Use the already completed result.
+Do not run it again.  ");
+    let handled_call = assistant_calls("pending-call", "Obtaining previous result", vec![call("call-1", "cat")]);
+    let handled_result = result("pending-result", "call-1", "Exact previously completed tool result");
+    let mut wake = crate::chat::internal_roles::event(
+        crate::chat::internal_roles::EventSubkind::SystemNotice,
+        "agents.notice", serde_json::json!({}), "Worker completed; continue with its result.",
+    );
+    wake.message_id = "child-wake".into();
+    let mut attachment = msg("selected-file", "context_file", "Exact selected file contents");
+    attachment.tool_call_id = "manual_memory_enrichment".into();
+    for message in [msg("old-system", "system", "Old dynamic governed head"), old_summary, handled_call.clone(), handled_result.clone(), attachment.clone(), request.clone(), wake.clone()] {
+        session.add_message(message);
+    }
+    let raw = session.messages.clone();
+    let original_bytes = serde_json::to_vec(&raw).unwrap();
+    let session = Arc::new(Mutex::new(session));
+
+    // An authentication failure must not mark the trajectory converted or rewrite its log.
+    let (calls, failure_server) = super::generation_retry_tests::serve_statuses(
+        listener, vec![(401, None, r#"{"error":{"message":"not authorized"}}"#)],
+    ).await;
+    let failure = tokio::time::timeout(std::time::Duration::from_secs(15),
+        migrate_model_contract_if_needed(gcx.clone(), &session)).await.unwrap().unwrap_err();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{failure}");
+    failure_server.await.unwrap();
+    {
+        let locked = session.lock().await;
+        assert_eq!(locked.thread.model_contract_version, 0);
+        assert_eq!(serde_json::to_vec(&locked.messages).unwrap(), original_bytes);
+        assert!(!compression_attempt_active(&locked));
+    }
+
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let success_server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let body = super::generation_retry_tests::read_provider_request(&mut socket).await;
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<summary>Earlier work.</summary><messages_to_preserve>MSG_ID:4</messages_to_preserve><tool_outputs_to_include>MSG_ID:3</tool_outputs_to_include><handoff_message>Continue with the approved task.</handoff_message>\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len());
+        socket.write_all(response.as_bytes()).await.unwrap();
+        body
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(15),
+        migrate_model_contract_if_needed(gcx.clone(), &session)).await.unwrap().unwrap();
+    let body = success_server.await.unwrap();
+    let analyzer_text = body["messages"].as_array().unwrap().iter()
+        .flat_map(|message| match &message["content"] {
+            serde_json::Value::String(text) => vec![text.as_str()],
+            serde_json::Value::Array(parts) => parts.iter()
+                .filter_map(|part| part["text"].as_str()).collect(),
+            _ => Vec::new(),
+        }).collect::<Vec<_>>().join("\n");
+    assert!(analyzer_text.contains("Use the already completed result."), "{analyzer_text}");
+    assert!(analyzer_text.contains("Exact previously completed tool result"));
+    assert!(analyzer_text.contains("Legacy summary — lossy historical context"));
+
+    let startup = {
+        let locked = session.lock().await;
+        let active = active_context(&locked.messages).unwrap().messages;
+        let startup = crate::ext::skill_activation::StartupWorkflow::from_preamble("review", &active)
+            .expect("migrated Review selects the shipped workflow");
+        assert_eq!(startup.id(), "builtin:workflow:refact-workflow-review");
+        assert!(active.iter().any(|message| message.role == "cd_instruction"));
+        startup
+    };
+    let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+    crate::ext::skill_activation::refresh_chat_skills_for_generation(&app, &session, Some(startup), Some(model)).await;
+    let snapshot = {
+        let locked = session.lock().await;
+        assert_eq!(locked.thread.model_contract_version, CURRENT_MODEL_CONTRACT_VERSION);
+        assert_eq!(locked.thread.primary_skill(), Some("builtin:workflow:refact-workflow-review"));
+        assert!(locked.thread.auto_approve_editing_tools);
+        assert!(!locked.thread.allow_mcp_tools && !locked.thread.allow_skills_tools);
+        assert_eq!(serde_json::to_vec(&locked.messages[..raw.len()]).unwrap(), original_bytes);
+        let active = active_context(&locked.messages).unwrap().messages;
+        assert_eq!(active[0].role, "system");
+        assert_eq!(active[0].content.content_text_only(), crate::chat::prompts::BASE_SYSTEM_PROMPT);
+        for carried in [&handled_call, &handled_result, &attachment, &request, &wake] {
+            let copies: Vec<_> = active.iter().filter(|m| m.message_id == carried.message_id).collect();
+            assert_eq!(copies.len(), 1);
+            assert_eq!(serde_json::to_value(copies[0]).unwrap(), serde_json::to_value(carried).unwrap());
+        }
+        assert_eq!(active.iter().filter(|m| m.content.content_text_only().contains("Use the already completed result.")).count(), 1);
+        assert_eq!(active.iter().filter(|m| m.content.content_text_only().contains("Exact previously completed tool result")).count(), 1);
+        trajectory_snapshot_from_session(&locked)
+    };
+    let version = snapshot.version;
+    let chat_id = snapshot.chat_id.clone();
+    save_trajectory_snapshot(gcx.clone(), snapshot).await.unwrap();
+    let reloaded = load_trajectory_for_chat(gcx.clone(), &chat_id).await.unwrap();
+    assert_eq!(reloaded.thread.model_contract_version, CURRENT_MODEL_CONTRACT_VERSION);
+    assert!(!reloaded.thread.allow_mcp_tools && !reloaded.thread.allow_skills_tools);
+    migrate_model_contract_if_needed(gcx, &session).await.unwrap();
+    assert_eq!(session.lock().await.trajectory_version, version);
+}
+
+#[tokio::test]
+async fn model_contract_migration_rejects_live_streams_and_unowned_runner_leases() {
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    let mut session = ChatSession::new("model-contract-runner-lease".into());
+    session.thread.model_contract_version = 0;
+    session.set_runtime_state(SessionState::Generating, None);
+    session.runner_lease = Some(("owner".into(), Arc::new(std::sync::atomic::AtomicBool::new(false))));
+    let session = Arc::new(Mutex::new(session));
+    assert_eq!(migrate_model_contract_if_needed(gcx.clone(), &session).await.unwrap_err(), SKIP_NOT_IDLE);
+    assert_eq!(migrate_runner_model_contract_if_needed(gcx.clone(), &session, "other").await.unwrap_err(), SKIP_NOT_IDLE);
+    // The owner passed boundary admission: this empty fixture now fails for content, not lifecycle state.
+    assert_eq!(migrate_runner_model_contract_if_needed(gcx.clone(), &session, "owner").await.unwrap_err(), SKIP_PENDING_TOOLS);
+    session.lock().await.draft_message = Some(msg("draft", "assistant", "Active draft"));
+    assert_eq!(migrate_runner_model_contract_if_needed(gcx, &session, "owner").await.unwrap_err(), SKIP_NOT_IDLE);
+    assert_eq!(session.lock().await.thread.model_contract_version, 0);
+}

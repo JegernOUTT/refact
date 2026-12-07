@@ -101,7 +101,8 @@ pub(super) struct PreparedSentHistory {
     checkpoint: SentProviderHistory,
     prefix_digests: Vec<[u8; 32]>,
     conversation_digests: Vec<[u8; 32]>,
-    no_tools: bool,
+    omits_tool_declarations: bool,
+    disables_tool_choice: bool,
     verified_legacy_checkpoint: Option<SentProviderHistory>,
 }
 
@@ -138,18 +139,22 @@ impl PreparedSentHistory {
         self.checkpoint_for_phase(previous, false, false)
     }
 
+    pub(super) fn omits_tool_declarations(&self) -> bool {
+        self.omits_tool_declarations
+    }
+
     pub(super) fn checkpoint_for_phase(
         &self,
         previous: Option<&SentProviderHistory>,
-        omit_tools: bool,
+        terminal: bool,
         runner: bool,
     ) -> Result<&SentProviderHistory, String> {
-        if omit_tools && !self.no_tools {
-            return Err("A no-tools runner turn produced provider tool declarations.".into());
+        if terminal && !(self.omits_tool_declarations || self.disables_tool_choice) {
+            return Err("A terminal runner turn still permits provider tool calls.".into());
         }
         if self.changed_from(previous)? {
             let same_conversation = previous.is_some_and(|previous| {
-                (omit_tools || (runner && previous.terminal_without_tools))
+                (terminal && self.omits_tool_declarations || (runner && previous.terminal_without_tools))
                     && previous.conversation_digest.as_ref().is_some_and(|digest| {
                         self.conversation_digests.get(previous.len)
                             .is_some_and(|actual| hex::encode(actual) == *digest)
@@ -297,7 +302,14 @@ pub(super) fn prepare_sent_history_with_tool_order(
         checkpoint,
         prefix_digests,
         conversation_digests,
-        no_tools: head[3].is_null() || head[3].as_array().is_some_and(Vec::is_empty),
+        omits_tool_declarations: head[3].is_null() || head[3].as_array().is_some_and(Vec::is_empty),
+        disables_tool_choice: match wire {
+            WireFormat::OpenaiChatCompletions | WireFormat::OpenaiResponses =>
+                request.get("tool_choice").and_then(Value::as_str) == Some("none"),
+            WireFormat::AnthropicMessages =>
+                request.get("tool_choice").and_then(|choice| choice.get("type")).and_then(Value::as_str) == Some("none"),
+            WireFormat::GoogleCloudCode | WireFormat::OllamaNative => false,
+        },
         verified_legacy_checkpoint,
     })
 }
@@ -415,6 +427,34 @@ mod tests {
                 request.messages.push(ChatMessage::new("user".into(), "continue".into()));
             }
         }
+    }
+
+    #[test]
+    fn terminal_choice_preserves_declarations_and_rejects_schema_or_history_drift() {
+        let prepare = |body| {
+            prepare_sent_history("route".into(), &body, WireFormat::OpenaiChatCompletions, false, None, || Ok(())).unwrap()
+        };
+        let first = prepare(json!({
+            "messages": [{"role":"user", "content":"first"}],
+            "tools": [{"name":"python"}],
+        }));
+        let previous = first.checkpoint(None).unwrap();
+        let mut terminal = json!({
+            "messages": [{"role":"user", "content":"first"}, {"role":"user", "content":"finish"}],
+            "tools": [{"name":"python"}],
+            "tool_choice": "none",
+        });
+        let checked = prepare(terminal.clone());
+        assert!(!checked.omits_tool_declarations());
+        assert!(checked.checkpoint_for_phase(Some(previous), true, true).is_ok());
+        terminal["tool_choice"] = json!("auto");
+        assert!(prepare(terminal.clone()).checkpoint_for_phase(Some(previous), true, true).is_err());
+        terminal["tool_choice"] = json!("none");
+        terminal["tools"][0]["name"] = json!("other");
+        assert!(prepare(terminal.clone()).checkpoint_for_phase(Some(previous), true, true).is_err());
+        terminal["tools"][0]["name"] = json!("python");
+        terminal["messages"][0]["content"] = json!("edited");
+        assert!(prepare(terminal).checkpoint_for_phase(Some(previous), true, true).is_err());
     }
 
     #[test]

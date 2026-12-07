@@ -282,8 +282,6 @@ pub struct CoordinationSettings {
     /// reconciliation prunes it. A run whose outcome is unknown is never
     /// pruned by age, however old it is.
     pub run_intent_retention_secs: u64,
-    /// Switches the `python` tool on.
-    pub python_tool_enabled: bool,
     /// Wall-clock limit of one Python run, including waits.
     pub python_max_run_ms: u64,
     /// Maximum uninterrupted stretch of interpreter execution.
@@ -480,7 +478,6 @@ impl Default for CoordinationSettings {
             outbox_retention_secs: 604_800,
             outbox_prune_interval_secs: 3_600,
             run_intent_retention_secs: 604_800,
-            python_tool_enabled: true,
             python_max_run_ms: 7_200_000,
             python_max_compute_ms: 300_000,
             python_max_memory_bytes: 1_073_741_824,
@@ -1323,7 +1320,7 @@ mod tests {
         assert_eq!(legacy, defaults);
         defaults.validate().unwrap();
         let rendered = serde_json::to_value(defaults).unwrap();
-        assert_eq!(rendered["python_tool_enabled"], true);
+        assert!(rendered.get("python_tool_enabled").is_none());
         assert_eq!(
             rendered["python_max_run_ms"],
             serde_json::json!(7_200_000u64)

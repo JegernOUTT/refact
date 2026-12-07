@@ -49,6 +49,12 @@ pub struct PendingBrowserDecisionSnapshot {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TrajectorySnapshot {
     #[serde(default)]
+    pub model_contract_version: u64,
+    #[serde(default = "enabled")]
+    pub allow_mcp_tools: bool,
+    #[serde(default = "enabled")]
+    pub allow_skills_tools: bool,
+    #[serde(default)]
     pub recovery: Option<refact_core::recovery::RecoveryRecord>,
     #[serde(default)]
     pub recovery_policy: Option<refact_core::recovery::RecoveryPolicyOverrides>,
@@ -145,6 +151,10 @@ where
         .collect())
 }
 
+fn enabled() -> bool {
+    true
+}
+
 impl TrajectorySnapshot {
     pub fn from_thread_parts(
         chat_id: String,
@@ -157,6 +167,9 @@ impl TrajectorySnapshot {
             chat_id,
             title: thread.title.clone(),
             model: thread.model.clone(),
+            model_contract_version: thread.model_contract_version,
+            allow_mcp_tools: thread.allow_mcp_tools,
+            allow_skills_tools: thread.allow_skills_tools,
             generation_baseline: thread.generation_baseline.clone(),
             mode: thread.mode.clone(),
             tool_use: thread.tool_use.clone(),

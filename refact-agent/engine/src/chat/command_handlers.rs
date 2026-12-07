@@ -1060,11 +1060,11 @@ async fn handle_retry_from_index(
 }
 
 #[tokio::test]
-async fn code_mode_queued_set_params_keeps_prefix_until_request_and_drops_invalid_patch() {
+async fn legacy_queued_code_mode_toggles_are_no_ops_and_ignore_invalid_values() {
     let root = tempfile::tempdir().unwrap();
-    let (app, mode) = crate::chat::handlers::test_app_with_pythonless_mode(root.path()).await;
+    let app = crate::chat::handlers::test_app_with_workspace(root.path()).await;
     let mut session = ChatSession::new("queued-code-mode".into());
-    session.thread.mode = mode.into();
+    session.thread.codex_developer_instructions = false;
     session.thread.frozen_request_prefix =
         Some(crate::chat::trajectories::new_frozen_request_prefix(
             Some("old".into()),
@@ -1084,6 +1084,8 @@ async fn code_mode_queued_set_params_keeps_prefix_until_request_and_drops_invali
     };
     for (preference, expected) in [
         (serde_json::json!(true), Some(serde_json::json!(true))),
+        (serde_json::json!(false), Some(serde_json::json!(true))),
+        (serde_json::json!(null), Some(serde_json::json!(true))),
         (serde_json::json!("false"), None),
     ] {
         assert!(matches!(
@@ -1097,12 +1099,7 @@ async fn code_mode_queued_set_params_keeps_prefix_until_request_and_drops_invali
         let session = session_arc.lock().await;
         assert_eq!(session.thread.code_mode_enabled, Some(true));
         assert_eq!(session.thread.frozen_request_prefix, prefix);
-        let status = session.runtime.code_mode.as_ref().unwrap();
-        assert!(!status.active);
-        assert_eq!(
-            status.reason.as_deref(),
-            Some("This mode doesn't include the python tool.")
-        );
+        assert!(!session.thread.codex_developer_instructions);
         let mut saw_thread_update = false;
         while let Ok(event) = events.try_recv() {
             let event: serde_json::Value = serde_json::from_str(&event).unwrap();
@@ -1197,11 +1194,9 @@ async fn handle_set_params(
     }
     let old_model = session.thread.model.clone();
     let old_mode = session.thread.mode.clone();
-    let old_code_mode = session.thread.code_mode_enabled;
     let old_worktree = session.thread.worktree.clone();
     let (mut changed, sanitized_patch) = apply_live_setparams_patch(&mut session, &patch);
     let mode_changed = session.thread.mode != old_mode;
-    let code_mode_changed = session.thread.code_mode_enabled != old_code_mode;
     let worktree_message = worktree_update
         .as_ref()
         .filter(|update| update.changed)
@@ -1214,7 +1209,6 @@ async fn handle_set_params(
         changed |= update.changed;
     }
     let refresh_code_mode = mode_changed
-        || code_mode_changed
         || session.thread.model != old_model
         || session.thread.worktree != old_worktree;
 

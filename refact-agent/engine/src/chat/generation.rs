@@ -42,8 +42,7 @@ use super::trajectories::{
 };
 use super::tools::{process_tool_calls_once_with_goal_execution, ToolStepOutcome};
 use super::prepare::{
-    build_canonical_openai_tools_from_aliases, prepare_chat_passthrough_with_model,
-    ChatPrepareOptions, PrepareOutcome,
+    prepare_chat_passthrough_with_model, ChatPrepareOptions, PrepareOutcome,
 };
 use super::stream_core::{
     StreamRunParams, StreamCollector, normalize_tool_call, ChoiceFinal, LlmStreamError,
@@ -458,6 +457,7 @@ fn make_runtime_event(
     }
 }
 
+#[cfg(test)]
 fn build_mcp_lazy_hint(total: usize) -> String {
     format!(
         "💿 MCP Tools — Lazy Mode Active ({total} tools available). \
@@ -536,44 +536,6 @@ pub(super) fn provider_history_started(session: &ChatSession) -> bool {
     }
 }
 
-fn inject_mcp_lazy_hint(session: &mut ChatSession, total: usize) -> bool {
-    if provider_history_started(session) {
-        return false;
-    }
-    let active = match refact_core::active_context::active_context(&session.messages) {
-        Ok(active) => active.messages,
-        Err(error) => {
-            warn!("Skipping MCP lazy hint for {}: {}", session.chat_id, error);
-            return false;
-        }
-    };
-    if active.iter().any(|message| {
-        message.role == "cd_instruction" && message.tool_call_id == MCP_LAZY_INDEX_MARKER
-    }) {
-        return false;
-    }
-
-    let insert_pos = active
-        .iter()
-        .position(|message| message.role == "system")
-        .map(|index| index + 1)
-        .unwrap_or(0);
-    let hint = ChatMessage {
-        extra: [("_engine_unsent_preamble".to_owned(), serde_json::Value::Bool(true))].into_iter().collect(),
-        role: "cd_instruction".to_string(),
-        tool_call_id: MCP_LAZY_INDEX_MARKER.to_string(),
-        content: ChatContent::SimpleText(build_mcp_lazy_hint(total)),
-        ..Default::default()
-    };
-    match session.insert_initial_context(insert_pos, hint) {
-        Ok(_) => true,
-        Err(error) => {
-            warn!("Failed to inject MCP lazy hint: {}", error);
-            false
-        }
-    }
-}
-
 fn preamble_already_present(active_view: &[ChatMessage], msg: &ChatMessage) -> bool {
     if !msg.message_id.is_empty() && active_view.iter().any(|m| m.message_id == msg.message_id) {
         return true;
@@ -581,7 +543,9 @@ fn preamble_already_present(active_view: &[ChatMessage], msg: &ChatMessage) -> b
     match msg.role.as_str() {
         "assistant" | "compression_report" => true,
         "system" => active_view.first().is_some_and(|m| m.role == "system"),
-        "cd_instruction" => active_view.iter().any(|m| m.role == "cd_instruction"),
+        "cd_instruction" => active_view.iter().any(|m| {
+            m.role == "cd_instruction" && m.tool_call_id == msg.tool_call_id
+        }),
         "context_file" => active_view
             .iter()
             .any(|m| m.role == "context_file" && m.tool_call_id == msg.tool_call_id),
@@ -780,16 +744,15 @@ pub fn ensure_session_preamble(
 }
 
 /// The final preparation boundary's decision about a turn's request: the governing message it
-/// leads with, the catalog it offers and the tools and generated instructions that catalog gives
-/// it. Dispatch sends exactly that, so nothing published or refreshed after the decision changes
-/// the turn: the next turn decides again.
+/// leads with, the canonical schema capability, and the catalog used to decide the tools available
+/// to this run. Dispatch uses that decision; later publications apply to the next turn.
 #[derive(Clone)]
 pub struct Governance {
     identity: PreambleIdentity,
     /// The mode scope `identity` resolved to when the decision was made.
     scope: crate::yaml_configs::mode_scope::ModeScope,
-    /// The digest of the active governing message the decision was made on; `None` when it
-    /// carries none: its mode's prompt is explicitly empty (also as the history was sent).
+    /// The digest of the active governing message the decision was made on. If missing, final
+    /// request validation refuses dispatch rather than assuming an ungoverned run is allowed.
     head: Option<[u8; 32]>,
     /// The already-sent wire head (as distinct from `head`, the installed template). Carry
     /// this pin into transport admission along with `head` to verify both on each attempt.
@@ -954,29 +917,61 @@ impl ProviderGovernanceSnapshot {
 struct DecidedRequest {
     supports_tools: bool,
     view: RequestView,
-    head: Option<ChatMessage>,
 }
 
-/// The tools a request offers and the code-mode authority its generated instructions describe.
+/// Fixed provider ABI and the per-run authorization snapshot it must not expose.
 #[derive(Clone)]
 struct RequestView {
     tools: Vec<refact_tool_api::ToolDesc>,
-    code_mode: Option<refact_chat_api::CodeModeStatus>,
-    authorized: Option<Vec<refact_tool_api::ToolDesc>>,
     mcp_lazy_active: bool,
-    restricted: bool,
-    authority: crate::tools::tools_list::ProviderToolCeiling,
-    scope: crate::yaml_configs::mode_scope::ModeScope,
+    availability: ToolAvailability,
 }
 
-impl RequestView {
-    fn code_mode_active(&self) -> bool {
-        self.code_mode.as_ref().is_some_and(|status| status.active)
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ToolAvailability {
+    names: std::collections::HashSet<String>,
+    ordinary: bool,
+}
+
+const AVAILABILITY_SIGNATURE: &str = "refact_availability_signature";
+
+impl ToolAvailability {
+    fn signature(&self) -> serde_json::Value {
+        // The visible summary omits names for a large set; hash all names to detect equal-size
+        // changes without persisting the omitted names or expanding the model-visible notice.
+        use sha2::{Digest, Sha256};
+        let mut names = self.names.iter().collect::<Vec<_>>();
+        names.sort_unstable();
+        let mut digest = Sha256::new();
+        for name in names {
+            digest.update((name.len() as u64).to_le_bytes());
+            digest.update(name.as_bytes());
+        }
+        serde_json::Value::String(format!("{:x}", digest.finalize()))
+    }
+
+    fn next_notice(&self, messages: &[ChatMessage]) -> Option<ChatMessage> {
+        use super::prompts::{tool_availability_notice, TOOL_AVAILABILITY_MARKER};
+        let previous = messages.iter().rev().find_map(|message| {
+            if message.role == "assistant" || (message.role == "cd_instruction"
+                && message.tool_call_id == TOOL_AVAILABILITY_MARKER)
+            {
+                message.extra.get(AVAILABILITY_SIGNATURE)
+            } else {
+                None
+            }
+        });
+        let signature = self.signature();
+        if (self.ordinary && previous.is_none()) || previous == Some(&signature) {
+            return None;
+        }
+        let mut notice = tool_availability_notice(&self.names);
+        notice.extra.insert(AVAILABILITY_SIGNATURE.into(), signature);
+        notice.message_id = Uuid::new_v4().to_string();
+        Some(notice)
     }
 }
 
-/// The tools `catalog` offers a request of `thread` and their code-mode view. `allowed_tools` is
-/// the command allowance captured with the chat's scope, not a second read of its session.
 async fn request_view(
     app: &AppState,
     thread: &ThreadParams,
@@ -986,43 +981,86 @@ async fn request_view(
     allowed_tools: Vec<String>,
     scope: &crate::yaml_configs::mode_scope::ModeScope,
 ) -> RequestView {
-    use crate::tools::tools_list::{
-        project_provider_tools, provider_tool_allowed, provider_tool_ceiling_with,
-    };
-    let authority = provider_tool_ceiling_with(app, chat_id, allowed_tools).await;
-    let (tools, code_mode) =
-        project_provider_tools(app, thread, supports_tools, &catalog.index.tools, |name| {
-            provider_tool_allowed(&authority, name)
-        })
-        .await;
-    let mut tools = tools.into_owned();
-    let active = code_mode.as_ref().is_some_and(|status| status.active);
-    let (authorized, mcp_lazy_active, restricted) = if active {
-        let (authorized, lazy, restricted) = crate::tools::tools_list::render_code_mode_authority(
-            scope,
-            &catalog.index,
-            &authority,
-            &mut tools,
-        )
-        .await;
-        // Borrowed: every catalog tool is authorized.
-        let authorized = match authorized {
-            std::borrow::Cow::Owned(authorized) => Some(authorized),
-            std::borrow::Cow::Borrowed(_) => None,
+    use crate::tools::tools_list::{provider_tool_ceiling_with, provider_tool_descriptions};
+    let tools = provider_tool_descriptions(supports_tools).to_vec();
+    if !supports_tools {
+        return RequestView {
+            tools,
+            mcp_lazy_active: false,
+            availability: ToolAvailability { names: Default::default(), ordinary: false },
         };
-        (authorized, lazy, restricted)
-    } else {
-        (None, catalog.index.mcp_lazy_mode, false)
-    };
-    RequestView {
-        tools,
-        code_mode,
-        authorized,
-        mcp_lazy_active,
-        restricted,
-        authority,
-        scope: scope.clone(),
     }
+    use crate::python_tool::skill_tools::{Authority, RunSkillTools};
+    let authority = provider_tool_ceiling_with(app, chat_id, allowed_tools).await;
+    let pure = crate::python_tool::catalog_binding::python_only(thread, authority.1.as_ref());
+    let denied = if let Some(session) = app.chat.sessions.committed_session(chat_id) {
+        let live = session.lock().await;
+        catalog.index.tools.iter().filter(|tool| !live.skill_allows_tool(&tool.name))
+            .map(|tool| tool.name.clone()).collect::<std::collections::HashSet<_>>()
+    } else {
+        Default::default()
+    };
+    let mut effective = super::prompts::scoped_tool_availability(
+        app, thread, &catalog.index.tools, catalog.index.mcp_lazy_mode, &authority, scope,
+        |name| !denied.contains(name),
+    ).await;
+    let relative = authority.1.is_none() && thread.parent_id.is_none()
+        && thread.link_type.is_none() && thread.task_meta.is_none() && !pure;
+    let mut ordinary = false;
+    if relative {
+        let execution_scope = thread.worktree.as_ref().map(|worktree| worktree.root.to_string_lossy());
+        let baseline = app.tool_registry.acquire_tool_catalog_in_scope(
+            "agent", None, execution_scope.as_deref(), refact_runtime_api::ToolCatalogIntent::UserFacing,
+            Some(&scope.to_catalog()),
+        ).await;
+        let default_thread = ThreadParams { mode: "agent".into(), ..Default::default() };
+        let mut descriptions = baseline.index.tools.clone();
+        crate::tools::tools_list::filter_chat_tools(&mut descriptions, false);
+        let default = super::prompts::scoped_tool_availability(
+            app, &default_thread, &descriptions, baseline.index.mcp_lazy_mode,
+            &(Vec::new(), None), scope, |_| true,
+        ).await;
+        ordinary = default.inventory() == effective.inventory();
+    }
+    if relative && authority.0.is_empty() && !thread.model.is_empty() {
+        let worktree = crate::worktrees::scope::ExecutionScope::from_thread(thread);
+        let project = worktree.as_ref().map(|scope| scope.effective_root()).or_else(|| scope.root());
+        if let Some(project) = project {
+            let ccx = Arc::new(AMutex::new(AtCommandsContext::new_from_app(
+                app.clone(), 0, 0, true, Vec::new(), chat_id.into(), thread.root_chat_id.clone(),
+                thread.model.clone(), thread.task_meta.clone(), thread.worktree.clone(),
+            ).await));
+            let skill_tools = RunSkillTools::bind(Authority {
+                app, ccx: &ccx, chat: chat_id, catalog: Some(catalog), allowed_tools: &authority.0,
+                project, run_model: &thread.model,
+            }).await;
+            if skill_tools.discovery_bound() {
+                effective.python.bind_skill_source_helpers();
+            }
+            if skill_tools.is_bound() {
+                ordinary = false;
+                effective.python.bind_skill_tool_helpers();
+            }
+        }
+    }
+    let inventory = effective.inventory();
+    let names = inventory.native.into_iter().chain(inventory.python).collect();
+    let mcp_lazy_active = thread.allow_mcp_tools
+        && crate::tools::tools_list::code_mode_python_authority(&catalog.index, &authority).0;
+    RequestView { tools, mcp_lazy_active, availability: ToolAvailability { names, ordinary } }
+}
+
+pub(crate) async fn request_tool_availability_notice(
+    app: &AppState,
+    thread: &ThreadParams,
+    supports_tools: bool,
+    catalog: &refact_runtime_api::ToolCatalogSnapshot,
+    allowed_tools: Vec<String>,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
+    messages: &[ChatMessage],
+) -> Option<ChatMessage> {
+    request_view(app, thread, &thread.id, supports_tools, catalog, allowed_tools, scope)
+        .await.availability.next_notice(messages)
 }
 
 pub(crate) const SENT_HEAD_CHANGED: &str = "This chat's governing instructions differ from the previously sent head. \
@@ -1081,45 +1119,26 @@ fn sent_generated_head(installed: &str, sent: &str) -> bool {
         || super::prompt_snippets::python_instructions_range(section) == Some(0..section.len())
 }
 
-/// Renders the generated instructions of the governing message in `messages` for `view`.
-async fn refresh_generated_instructions(
-    app: &AppState,
-    messages: &mut [ChatMessage],
-    thread: &ThreadParams,
-    catalog: &refact_runtime_api::ToolCatalogSnapshot,
-    view: &RequestView,
-) -> Result<(), &'static str> {
-    // A publication can change the examples a new chat would get, but cannot edit a head
-    // already sent to the provider. A rebuild or explicit exposure toggle clears the checkpoint.
-    if let Some(sent) = SentHeadPin::text(thread) {
-        let installed = messages
-            .first_mut()
-            .filter(|message| message.role == "system")
-            .and_then(|message| match &mut message.content {
-                ChatContent::SimpleText(text) => Some(text),
-                _ => None,
-            })
-            .ok_or(SENT_HEAD_CHANGED)?;
+/// Preserve a legitimate frozen wire head without changing either its governing content or
+/// the installed template. Any new provider history must use the shipped base verbatim.
+fn validate_request_head(messages: &mut [ChatMessage], thread: &ThreadParams) -> Result<(), &'static str> {
+    let sent = SentHeadPin::text(thread);
+    let installed = messages.first_mut().filter(|message| message.role == "system")
+        .and_then(|message| match &mut message.content {
+            ChatContent::SimpleText(text) => Some(text),
+            _ => None,
+        })
+        .ok_or(if sent.is_some() { SENT_HEAD_CHANGED } else { UNGOVERNED_DISPATCH })?;
+    if let Some(sent) = sent {
         if !sent_generated_head(installed, sent) {
             return Err(SENT_HEAD_CHANGED);
         }
         if installed != sent {
             *installed = sent.to_owned();
         }
-        return Ok(());
+    } else if installed != super::prompts::BASE_SYSTEM_PROMPT {
+        return Err(UNGOVERNED_DISPATCH);
     }
-    super::prompts::refresh_code_mode_prompt_with(
-        app,
-        messages,
-        thread,
-        view.authorized.as_deref().unwrap_or(&catalog.index.tools),
-        &view.tools,
-        view.code_mode_active(),
-        view.mcp_lazy_active,
-        view.restricted,
-        super::prompts::PromptAuthority::Projected(&view.authority, &view.scope),
-    )
-    .await;
     Ok(())
 }
 
@@ -1155,13 +1174,8 @@ async fn decide(
         &scope,
     )
     .await;
-    let stored = head.filter(|message| message.role == "system");
-    let mut head = stored.iter().cloned().collect::<Vec<_>>();
-    refresh_generated_instructions(app, &mut head, thread, &catalog, &view).await?;
-    // Rendering its generated instructions never leaves a governing message without content: a
-    // catalog that lost the tools they describe applies when the message is next installed.
-    if governing(&head) != Governing::Present {
-        head = stored.into_iter().collect();
+    if sent_head.is_some() || head.is_some() {
+        validate_request_head(&mut head.into_iter().collect::<Vec<_>>(), thread)?;
     }
     Ok(Governance {
         identity,
@@ -1169,17 +1183,12 @@ async fn decide(
         head: digest,
         sent_head,
         catalog: Some(catalog),
-        request: Some(DecidedRequest {
-            supports_tools,
-            view,
-            head: head.into_iter().next(),
-        }),
+        request: Some(DecidedRequest { supports_tools, view }),
     })
 }
 
-/// The catalog a turn's governance is decided with and its request is sent with, and whether the
-/// turn's model takes tools: the chat's own catalog when it matches the turn's intent, else its
-/// scope's current one. `None` when the turn's model is unknown.
+/// Pin the current scoped catalog for this turn. The registry cache serves repeated lookups;
+/// retaining the last turn's session catalog here would hide changes indefinitely.
 async fn decision_catalog(
     app: &AppState,
     session_arc: &Arc<AMutex<ChatSession>>,
@@ -1187,22 +1196,12 @@ async fn decision_catalog(
     scope: &crate::yaml_configs::mode_scope::ModeScope,
 ) -> Option<(Arc<refact_runtime_api::ToolCatalogSnapshot>, bool, Vec<String>)> {
     let intent = tool_catalog_intent_for_thread(app, thread).await;
-    let (cached, chat_id, allowed_tools) = {
+    let (chat_id, allowed_tools) = {
         let session = session_arc.lock().await;
-        (
-            session
-                .tool_catalog
-                .clone()
-                .filter(|catalog| catalog.intent == intent),
-            session.chat_id.clone(),
-            session.active_command.allowed_tools.clone(),
-        )
+        (session.chat_id.clone(), session.active_command.allowed_tools.clone())
     };
     let caps = instant_settings::published_caps(&app.gcx).await.ok()?;
     let model = crate::caps::resolve_chat_model(caps, &thread.model).ok()?;
-    if let Some(cached) = cached {
-        return Some((cached, model.supports_tools, allowed_tools));
-    }
     let execution_scope = thread
         .worktree
         .as_ref()
@@ -1327,6 +1326,10 @@ tokio::task_local! {
 fn finish_preamble_recovery(session: &mut ChatSession, reason: String) {
     #[cfg(test)]
     let _ = PREAMBLE_REFUSAL.try_with(|refusal| refusal.replace(Some(reason.clone())));
+    if is_delivery_reconciliation() {
+        finish_delivery_reconciliation_failure(session);
+        return;
+    }
     let (code, message) = preamble_recovery_details(&reason);
     session.finish_recoverable_reply(code, DeliveryState::KnownUnsent, message);
 }
@@ -1338,6 +1341,17 @@ pub(crate) async fn tool_catalog_intent_for_thread(
     thread: &ThreadParams,
 ) -> refact_runtime_api::ToolCatalogIntent {
     use refact_runtime_api::ToolCatalogIntent;
+    let agent = app.agents.find_agent_id_by_child_chat_id(&thread.id).await;
+    if thread.buddy_meta.is_none() {
+        let config = agent.as_deref().and_then(|id| app.agent_executions.saved_config(id));
+        let ordinary = config.as_ref().map_or_else(
+            || thread.parent_id.is_some() && thread.link_type.as_deref() == Some("subagent"),
+            |config| config.parent_inherited_launch.is_some(),
+        );
+        if ordinary {
+            return ToolCatalogIntent::OrdinarySubagent;
+        }
+    }
     let user_lineage = match thread.link_type.as_deref() {
         Some("handoff" | "mode_transition" | "branch") => true,
         None => thread.parent_id.is_none(),
@@ -1348,11 +1362,7 @@ pub(crate) async fn tool_catalog_intent_for_thread(
             .task_meta
             .as_ref()
             .is_some_and(|meta| matches!(meta.role.as_str(), "agent" | "agents"))
-        || app
-            .agents
-            .find_agent_id_by_child_chat_id(&thread.id)
-            .await
-            .is_some()
+        || agent.is_some()
     {
         ToolCatalogIntent::Policy
     } else {
@@ -1497,113 +1507,21 @@ const PREAMBLE_PROVIDER_UNAVAILABLE: &str = "Reply did not start because the sel
 const PREAMBLE_STARTUP_MODEL_TIMEOUT: &str = "Reply did not start because model setup did not finish in time.";
 const PREAMBLE_MODE_UNAVAILABLE: &str = "Reply did not start because the selected mode is unavailable.";
 
-/// What a chat's mode decides about the system message that governs its requests.
-enum Policy {
-    /// A special mode's mixer builds the system message itself.
-    Mixer(String),
-    /// The mode's prompt is explicitly empty: its requests carry no governing message.
-    Empty,
-    /// The mode's prompt template: its rendering must govern every request.
-    Prompt(String),
-}
-
-/// The policy of the chat's mode in `scope`. Err refuses the turn: the mode is unavailable.
-async fn mode_policy(
-    app: &AppState,
-    scope: &crate::yaml_configs::mode_scope::ModeScope,
-    thread: &ThreadParams,
-) -> Result<Policy, String> {
-    let canonical = crate::call_validation::canonical_mode_id(&thread.mode)
-        .unwrap_or_else(|_| "agent".to_string());
-    let base = super::prompts::resolve_mode_system_prompt(
-        app.clone(),
-        Some(scope),
-        &thread.mode,
-        Some(&thread.model),
-    )
-    .await?;
-    Ok(if matches!(canonical.as_str(), "configurator" | "setup") {
-        Policy::Mixer(base)
-    } else if base.trim().is_empty() {
-        Policy::Empty
-    } else {
-        Policy::Prompt(base)
-    })
-}
-
-/// Builds the same special-mode head used for a fresh chat, without altering its history.
-async fn mixer_system_content(
-    app: &AppState,
-    meta: &ChatMeta,
-    tool_names: std::collections::HashSet<String>,
-    pinned: &super::prompts::PinnedPrompt<'_>,
-    template: &str,
-) -> String {
-    let mut scratch = vec![ChatMessage::new("user".to_string(), String::new())];
-    let mut streamed = crate::scratchpads::scratchpad_utils::HasRagResults::new();
-    super::prompts::mix_special_mode_messages(
-        app, meta, &mut scratch, &mut streamed, template.to_owned(), tool_names, pinned.scope,
-        &pinned.thread.task_meta, Some(pinned),
-    ).await;
-    scratch
-        .first()
-        .filter(|message| message.role == "system")
-        .map(|message| message.content.content_text_only())
-        .unwrap_or_default()
-}
-
-fn rendered_empty(mode: &str) -> String {
-    format!(
-        "This chat's instructions could not be prepared: mode '{mode}' has a prompt, but it \
-         rendered empty with this chat's settings (for example, with project information turned \
-         off). Change the mode's prompt or the chat's settings and send the message again."
-    )
-}
-
-/// The record of a history governed by its mode's explicitly empty prompt in `scope`.
-fn empty_prompt_governance(
-    thread: &ThreadParams,
-    scope: &crate::yaml_configs::mode_scope::ModeScope,
-) -> refact_chat_api::EmptyPromptGovernance {
-    refact_chat_api::EmptyPromptGovernance {
-        mode: crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&thread.mode)
-            .to_string(),
-        scope_root: scope.root().map(std::path::Path::to_path_buf),
-    }
-}
-
-/// Saved with the chat's next snapshot, which the turn's reply causes. A restore without it
-/// treats the empty head as ungoverned and repairs it like a context rebuild.
-fn record_governance(
-    session: &mut ChatSession,
-    record: Option<refact_chat_api::EmptyPromptGovernance>,
-) {
-    if session.empty_prompt_governance != record {
-        session.empty_prompt_governance = record;
-    }
-}
-
-/// Builds governing instructions from the turn's pinned settings in the chat's scope and installs
-/// them into the live turn while that identity holds. The mode's policy decides: a prompt governs
-/// every request, an explicitly empty prompt none. A fresh chat gets its whole preamble. A history
-/// sent under an explicitly empty prompt keeps its head while it is the history as sent, so a
-/// prompt published for that mode later applies at the next context boundary. A history without
-/// the governing message its mode requires is repaired like a context rebuild: the message is
-/// installed and its provider history starts afresh. Err refuses the turn.
-/// `dispatching`: the decision is for a request about to be sent, not for turn preparation.
+/// Builds the shared governing message and installs the scoped runtime context while the turn's
+/// pinned settings and authority still hold. `dispatching` is for a request about to be sent.
 async fn ensure_session_preamble_inner(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
     dispatching: bool,
 ) -> Result<Governance, String> {
     let gcx = app.gcx.clone();
-    let (attempt, draft, modes, revision) = {
+    let (attempt, pin, draft, modes, revision) = {
         let session = session_arc.lock().await;
-        let settings = session.settings.lock().unwrap();
-        let draft = settings.awaiting_dispatch.as_ref().and_then(|pin| pin.draft_receipt.clone());
-        drop(settings);
+        let pin = session.settings.lock().unwrap().awaiting_dispatch.clone();
+        let draft = pin.as_ref().and_then(|pin| pin.draft_receipt.clone());
         (
             PreambleRecovery::capture(&session),
+            pin,
             draft,
             session.committed_dispatch_modes(),
             session.settings_revision(),
@@ -1631,13 +1549,11 @@ async fn ensure_session_preamble_inner(
                     thread,
                     session.chat_id.clone(),
                     provider_history_started(&session),
-                    session.thread.sent_provider_history.is_some(),
                     governing(&active),
                     has_proj,
                     report_index,
                     active_snapshot,
                     active,
-                    session.empty_prompt_governance.clone(),
                     session.active_command.allowed_tools.clone(),
                 ))
             }
@@ -1652,13 +1568,11 @@ async fn ensure_session_preamble_inner(
         thread,
         chat_id,
         history,
-        sent,
         governed,
         has_project_context,
         active_report_index,
         active_snapshot,
         messages,
-        recorded,
         allowed_tools,
     ) = match captured {
         Ok(captured) => captured,
@@ -1690,13 +1604,15 @@ async fn ensure_session_preamble_inner(
     } else {
         None
     };
-    let policy = match mode_policy(&app, &scope, &thread).await {
-        Ok(policy) => {
+    let template = match super::prompts::resolve_mode_system_prompt(
+        app.clone(), Some(&scope), &thread.mode, Some(&thread.model),
+    ).await {
+        Ok(template) => {
             #[cfg(test)]
             if let Some(hook) = preamble_hooks::at(&chat_id, preamble_hooks::Point::AfterPolicy) {
                 hook().await;
             }
-            policy
+            template
         }
         Err(reason) => {
             // The point where its instructions would have been installed refuses the turn.
@@ -1709,27 +1625,14 @@ async fn ensure_session_preamble_inner(
             return Err(format!("{PREAMBLE_MODE_UNAVAILABLE} {reason}"));
         }
     };
-    let empty_record = empty_prompt_governance(&thread, &scope);
-    // The history the provider holds was sent under this mode's explicitly empty prompt.
-    let sent_empty = history && sent && recorded.as_ref() == Some(&empty_record);
-    let initial = !history
-        && (governed == Governing::Missing
-            || (!has_project_context && thread.include_project_info));
-    // A history without the message its mode governs with: a prompt's, or the one a special
-    // mode's mixer builds, which only a fresh chat gets from the mixer itself.
-    let repair = governed != Governing::Present
-        && match policy {
-            Policy::Prompt(_) => (history || governed == Governing::Empty) && !sent_empty,
-            Policy::Mixer(_) => history || governed == Governing::Empty,
-            Policy::Empty => false,
-        };
+    let sent_head = SentHeadPin::capture(&thread);
+    let initial = !history && (governed == Governing::Missing
+        || (!has_project_context && thread.include_project_info));
+    // A provider checkpoint alone may describe legacy history with no system head. A
+    // checkpoint with a frozen head instead proves that the missing/blank head is a mismatch.
+    let repair = governed != Governing::Present && !(!history && governed == Governing::Missing)
+        && sent_head.is_none();
     if !initial && !repair {
-        if matches!(policy, Policy::Empty) {
-            let mut session = session_arc.lock().await;
-            if PreambleIdentity::of(&session).0 == identity {
-                record_governance(&mut session, Some(empty_record));
-            }
-        }
         let decided = match dispatching {
             true => decision_catalog(&app, &session_arc, &thread, &scope).await,
             false => None,
@@ -1792,8 +1695,6 @@ async fn ensure_session_preamble_inner(
     catalog_span.finish(PerfOutcome::Success, None, None, None, None);
     let decided_catalog = tools_for_mode.clone();
     let tools_for_mode = &tools_for_mode.index;
-    let mcp_lazy_total =
-        (initial && tools_for_mode.mcp_lazy_mode).then_some(tools_for_mode.mcp_total_count);
     let tool_names: std::collections::HashSet<String> = tools_for_mode
         .tools
         .iter()
@@ -1814,10 +1715,7 @@ async fn ensure_session_preamble_inner(
         thread: &thread,
         scope: &scope,
         allowed_tools: &allowed_tools,
-        template: match &policy {
-            Policy::Prompt(template) | Policy::Mixer(template) => Some(template.as_str()),
-            Policy::Empty => Some(""),
-        },
+        template: Some(&template),
     };
 
     let prompt_span = perf_diagnostics::span(PerfComponent::PreamblePrompt, None, None);
@@ -1852,23 +1750,11 @@ async fn ensure_session_preamble_inner(
     } else {
         None
     };
-    let repaired = match &policy {
-        Policy::Prompt(base) if repair => Some(
-            super::prompts::system_prompt_add_extra_instructions_for(
-                app.clone(),
-                base.clone(),
-                tool_names,
-                &meta,
-                &thread.task_meta,
-                &thread.mode,
-                Some(&pinned),
-            )
-            .await,
-        ),
-        Policy::Mixer(template) if repair => {
-            Some(mixer_system_content(&app, &meta, tool_names, &pinned, template).await)
-        }
-        _ => None,
+    let repaired_context = if repair {
+        super::prompts::render_mode_runtime_context(&app, &meta, &template, tool_names, &pinned)
+            .await
+    } else {
+        Vec::new()
     };
     let refused = matches!(prepared, Some(Err(_)));
     let outcome = if refused {
@@ -1878,17 +1764,6 @@ async fn ensure_session_preamble_inner(
     };
     prompt_span.finish(outcome, None, None, None, None);
     let prepared = prepared.transpose()?;
-    // A prompt that renders empty governs nothing: it is never sent as an explicitly empty one.
-    let prepared_empty = matches!(policy, Policy::Prompt(_) | Policy::Mixer(_))
-        && prepared.as_ref().is_some_and(|prepared| {
-            governed == Governing::Missing && governing(&prepared.messages) != Governing::Present
-        });
-    let repaired_empty = repaired
-        .as_ref()
-        .is_some_and(|content| content.trim().is_empty());
-    if prepared_empty || repaired_empty {
-        return Err(rendered_empty(&thread.mode));
-    }
     #[cfg(test)]
     if let Some(hook) = preamble_hooks::at(&chat_id, preamble_hooks::Point::BeforeInstall) {
         hook().await;
@@ -1918,8 +1793,12 @@ async fn ensure_session_preamble_inner(
                 (None, None) => true,
                 _ => false,
             };
+            let settings_current = match &pin {
+                Some(pin) if draft.is_none() => pin.verify_pinned_settings(&session).is_ok(),
+                _ => session.settings_revision() == revision,
+            };
             if !attempt.same_attempt(&session) || !instant_settings::admission_scope_open(&session)
-                || preamble_cancelled(&app, &session) || session.settings_revision() != revision
+                || preamble_cancelled(&app, &session) || !settings_current
                 || !refact_core::active_context::active_context(&session.messages).is_ok_and(|current| {
                     current.report_index == active_report_index
                         && current.messages.len() == active_snapshot.len()
@@ -1947,7 +1826,10 @@ async fn ensure_session_preamble_inner(
                     request: None,
                 });
             }
-            if PreambleIdentity::of(&session).0 != identity {
+            if PreambleIdentity::of(&session).0 != identity
+                || (repair && (session.thread.sent_provider_history != thread.sent_provider_history
+                    || session.thread.frozen_request_prefix != thread.frozen_request_prefix))
+            {
                 return Err(PREAMBLE_SCOPE_CHANGED.to_string());
             }
             let providers = gcx.provider_dispatch_authority.snapshot();
@@ -1982,9 +1864,12 @@ async fn ensure_session_preamble_inner(
                 session.memories_deferred |= prepared.memories_deferred;
                 prepared.skills
             });
-            if let Some(content) = repaired {
+            if repair {
+                let context = repaired_context.into_iter().filter(|message| {
+                    !preamble_already_present(&active_snapshot, message)
+                });
                 session
-                    .install_governing_system(content)
+                    .install_governing_system(super::prompts::BASE_SYSTEM_PROMPT.to_owned(), context)
                     .map_err(unavailable)?;
                 if history {
                     session.reset_provider_history_for_repair();
@@ -1993,21 +1878,10 @@ async fn ensure_session_preamble_inner(
             let active = refact_core::active_context::active_context(&session.messages)
                 .map(|active| active.messages)
                 .unwrap_or_default();
-            match &policy {
-                Policy::Prompt(_) if governing(&active) != Governing::Present => {
-                    return Err(unavailable(
-                        "its system message could not be installed".into(),
-                    ));
-                }
-                Policy::Mixer(_) if governing(&active) != Governing::Present => {
-                    return Err(unavailable(
-                        "its system message could not be installed".into(),
-                    ));
-                }
-                Policy::Prompt(_) => record_governance(&mut session, None),
-                Policy::Empty => record_governance(&mut session, Some(empty_record)),
-                Policy::Mixer(_) => record_governance(&mut session, None),
+            if governing(&active) != Governing::Present {
+                return Err(unavailable("its system message could not be installed".into()));
             }
+            session.empty_prompt_governance = None;
             // The turn offers the catalog its governing message was prepared with: a publication
             // before its request is sent applies at the next turn.
             session.tool_catalog = Some(decided_catalog.clone());
@@ -2033,17 +1907,6 @@ async fn ensure_session_preamble_inner(
         );
     }
 
-    // Inject MCP lazy-mode discovery hint (once per session, idempotent via marker).
-    // Detailed names and schemas are returned only when mcp_tool_search is called.
-    if let Some(mcp_total) = mcp_lazy_total {
-        let inserted = {
-            let mut session = session_arc.lock().await;
-            inject_mcp_lazy_hint(&mut session, mcp_total)
-        };
-        if inserted {
-            info!("Injected MCP lazy discovery hint with {} tools", mcp_total);
-        }
-    }
     let decided = dispatching.then_some((decided_catalog, model_rec.supports_tools, allowed_tools));
     let mut thread = thread;
     // A repair starts a new provider history. Keep the selected model and settings but
@@ -2195,35 +2058,18 @@ pub(crate) async fn refresh_code_mode_status(
 pub(crate) async fn compute_code_mode_status(
     app: &AppState,
     thread: &ThreadParams,
-    allowed: Vec<String>,
+    _allowed: Vec<String>,
     model_override: Option<&str>,
 ) -> Option<refact_chat_api::CodeModeStatus> {
-    use crate::tools::tools_list::{
-        code_mode_status, provider_tool_allowed, provider_child_tool_ceiling,
-    };
-    if thread.code_mode_enabled != Some(true) {
-        return None;
-    }
-    let intent = tool_catalog_intent_for_thread(app, &thread).await;
-    let scope = thread
-        .worktree
-        .as_ref()
-        .map(|worktree| worktree.root.to_string_lossy().into_owned());
+    // The command ceiling governs Python's host bindings, not its availability.
     let effective_model = effective_generation_model(&thread.model, model_override);
-    let model = (!effective_model.is_empty()).then_some(effective_model);
-    let has_python = app
-        .tool_registry
-        .mode_has_python(&thread.mode, model, scope.as_deref(), intent)
-        .await;
-    let authority = (allowed, provider_child_tool_ceiling(app, &thread.id).await);
-    code_mode_status(
+    crate::tools::tools_list::code_mode_status(
         app,
-        &thread,
+        thread,
         crate::tools::tools_list::provider_model_supports_tools(app, effective_model).await,
-        has_python,
-        provider_tool_allowed(&authority, "python"),
-    )
-    .await
+        true,
+        true,
+    ).await
 }
 
 struct WorkContextInput {
@@ -2529,12 +2375,18 @@ async fn drain_generation_deliveries(
     {
         let mut session = session_arc.lock().await;
         if let Err(error) = refact_core::active_context::active_context(&session.messages) {
-            let error = format!(
-                "Invalid active context: {error}. Explicit rebuild required before generation"
-            );
-            session.append_error_message_deduped(&error);
-            session.set_runtime_state(SessionState::Error, Some(error));
-            return false;
+            // Only legacy compressed history may be reconstructed by automatic migration.
+            // Admit this turn's delivery first so the migration retains it as live input.
+            if !matches!(error, refact_core::active_context::ActiveContextError::NeedsExplicitRebuild)
+                || session.thread.model_contract_version >= refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION
+            {
+                let error = format!(
+                    "Invalid active context: {error}. Explicit rebuild required before generation"
+                );
+                session.append_error_message_deduped(&error);
+                session.set_runtime_state(SessionState::Error, Some(error));
+                return false;
+            }
         }
         if let Some(turn_id) = turn_id {
             if !session.abort_flag.load(Ordering::Acquire) {
@@ -3282,6 +3134,11 @@ async fn start_generation_iteration(
     // `append` deliveries land here: before the next LLM request, with
     // the previous assistant/tool window closed.
     if !drain_generation_deliveries(app, session_arc, turn_id, enrichment).await {
+        return GenerationAttemptStart::Stop;
+    }
+    if let Err(error) = super::context_rebuild::migrate_model_contract_if_needed(gcx.clone(), session_arc).await {
+        let detail = format!("Context migration failed: {}", safe_provider_error_diagnostic(&error));
+        session_arc.lock().await.set_runtime_state(SessionState::Error, Some(detail));
         return GenerationAttemptStart::Stop;
     }
 
@@ -5101,45 +4958,13 @@ async fn run_llm_generation_with_progress(
     // (including a frozen provider schema). Keep the saved chat open for recovery.
     let saved_policy = crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&thread.mode);
     if saved_policy != "agent" && !crate::buddy::companion::is_companion(&thread) {
-        use crate::yaml_configs::customization_registry::{get_mode_config, get_project_registry_for_root, resolve_mode_for_model};
         use crate::yaml_configs::mode_scope::{committed_mode_config, ScopeBinding};
-        let (source, binding, fresh_continuation) = {
-            let session = session_arc.lock().await;
-            (
-                crate::coordination::scope::session_source_root(&session),
-                ScopeBinding::of(&session),
-                session.turn_origin.as_ref().and_then(|origin| origin.automation.as_deref())
-                    == Some(refact_chat_history::history_gates::COMPRESSION_CONTINUATION_ORIGIN),
-            )
-        };
-        let model = Some(model_rec.base.id.as_str());
-        let (saved, current) = if fresh_continuation {
-            // The child is governed by its persisted source scope, not the first workspace.
-            // Require that same scope at the final native generation boundary.
-            let scope = binding.resolve(&gcx);
-            let saved = get_project_registry_for_root(
-                gcx.clone(), scope.root().map(std::path::Path::to_path_buf), false,
-            ).await.ok().and_then(|registry| resolve_mode_for_model(&registry, saved_policy, model));
-            let current = match &governance {
-                Some(decision) if decision.scope == scope => {
-                    committed_mode_config(&gcx, &scope, saved_policy, model).await
-                }
-                _ => None,
-            };
-            (saved, current)
-        } else {
-            let current = get_mode_config(gcx.clone(), saved_policy, model).await;
-            let saved = match source {
-                Some(root) => get_project_registry_for_root(gcx.clone(), Some(root), false).await.ok()
-                    .and_then(|registry| resolve_mode_for_model(&registry, saved_policy, model)),
-                None => current.clone(),
-            };
-            (saved, current)
-        };
-        if !matches!((saved, current), (Some(saved), Some(current))
-            if serde_json::to_value(&saved).ok() == serde_json::to_value(&current).ok())
+        let binding = ScopeBinding::of(&*session_arc.lock().await);
+        let scope = binding.resolve(&gcx);
+        if governance.as_ref().is_some_and(|pin| pin.scope != scope)
+            || committed_mode_config(&gcx, &scope, saved_policy, Some(&model_rec.base.id)).await.is_none()
         {
-            return Err("This chat's saved policy is unavailable in the current project. Restore its configuration before sending.".to_owned().into());
+            return Err("This chat's saved policy is unavailable in its bound project. Restore its configuration before sending.".to_owned().into());
         }
     }
     let execution_scope = thread
@@ -5214,7 +5039,8 @@ async fn run_llm_generation_with_progress(
             .await
         }
     };
-    let code_mode_active = view.code_mode_active();
+    let code_mode_active = !reconciling && model_rec.supports_tools;
+    crate::python_tool::require_provider_runtime(&app, &thread, code_mode_active).await?;
     let mcp_lazy_active = view.mcp_lazy_active;
 
     info!(
@@ -5228,13 +5054,10 @@ async fn run_llm_generation_with_progress(
     if let Some(hook) = preamble_hooks::at(&chat_id, preamble_hooks::Point::BeforeDispatch) {
         hook().await;
     }
-    let (mut messages, existing_frozen_prefix, history_version, settings_revision, identity_now, skill_binding, skill_update, skill_history, optional_skill_catalog) = {
+    let (mut messages, existing_frozen_prefix, history_version, settings_revision, identity_now, skill_binding, skill_update, skill_history, optional_skill_catalog, availability_notice) = {
         let mut session = session_arc.lock().await;
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
-        }
-        if !reconciling && crate::tools::tools_list::same_provider_thread(&session.thread, &stored_thread) {
-            session.set_code_mode_status(view.code_mode.clone());
         }
         let mut messages = refact_core::active_context::active_context(&session.messages)
             .map_err(|error| error.to_string())?
@@ -5257,17 +5080,21 @@ async fn run_llm_generation_with_progress(
         let mut update = None;
         let mut skill_history = None;
         let mut optional = None;
+        let mut availability_notice = None;
         if !reconciling && !session.has_pending_tool_result_window() {
             let index = (model_rec.supports_tools
-                && view.tools.iter().any(|tool| tool.name == "activate_skill"))
+                && view.availability.names.contains("activate_skill"))
                 .then_some(session.skill_model_index.as_str())
                 .filter(|index| !index.is_empty());
             let facts = session.skill_load_diagnostics.catalog.clone();
             update = crate::ext::skill_activation::next_skill_update_with_facts(
                 &messages, &session.active_skill_instances, index, &session.mcp_skill_index_servers, facts.clone(),
             );
-            if let Some(message) = &update {
+            availability_notice = view.availability.next_notice(&messages);
+            if update.is_some() || availability_notice.is_some() {
                 skill_history = Some(skill_history_digest(&messages)?);
+            }
+            if let Some(message) = &update {
                 if index.is_some() {
                     optional = Some(super::prepare::OptionalSkillCatalog {
                         message_id: message.message_id.clone(),
@@ -5279,83 +5106,47 @@ async fn run_llm_generation_with_progress(
                 }
                 messages.push(message.clone());
             }
+            if let Some(notice) = &availability_notice {
+                messages.push(notice.clone());
+            }
         }
         (messages, session.thread.frozen_request_prefix.clone(), session.trajectory_version,
-            session.settings_revision(), PreambleIdentity::of(&session).0, Binding::of(&session.effective_thread()), update, skill_history, optional)
+            session.settings_revision(), PreambleIdentity::of(&session).0, Binding::of(&session.effective_thread()), update, skill_history, optional, availability_notice)
     };
-    // The last line of defence: the request carries exactly the governance the final boundary
-    // decided; whatever is published or refreshed after it reaches the next turn. Only a change
-    // of what selects the governing policy, the chat's mode or scope, discards the decision.
-    // Without a boundary, a request without a governing message leaves only under a mode that
-    // needs none.
+    // The prepared and installed authority must agree at dispatch. The frozen wire head
+    // may only differ from the installed message in its legacy generated section.
     let head = head_digest(&messages);
     match governance.as_ref() {
         Some(decision) if !decision.governs(&gcx, &identity_now) => {
-            return Err(PREAMBLE_SCOPE_CHANGED.to_string().into());
+            return Err(PREAMBLE_SCOPE_CHANGED.to_owned().into());
         }
         Some(decision) if decision.head != head => {
-            return Err(UNGOVERNED_DISPATCH.to_string().into());
+            return Err(UNGOVERNED_DISPATCH.to_owned().into());
         }
-        Some(_) => {}
-        None => {
-            let governed = head.is_some()
-                || !matches!(
-                    mode_policy(&app, &identity_now.scope.resolve(&gcx), &thread).await?,
-                    Policy::Prompt(_)
-                );
-            if !governed {
-                return Err(UNGOVERNED_DISPATCH.to_string().into());
-            }
-        }
+        _ => {}
     }
-    let canonical_tools = build_canonical_openai_tools_from_aliases(
-        &view.tools,
-        catalog.aliases.clone(),
-        model_rec.supports_strict_tools,
-        model_rec.supports_tools,
-    );
-    let sent_head = match governance.as_ref() {
-        Some(decision) => decision.sent_head,
-        None => SentHeadPin::capture(&thread),
-    };
-    let old_system_prompt = first_system_prompt(&messages);
-    match decided_request {
-        // The governing message as decided, with its generated instructions rendered then.
-        Some(request) => {
-            let first = messages
-                .first_mut()
-                .filter(|message| message.role == "system");
-            if let (Some(decided), Some(first)) = (request.head.as_ref(), first) {
-                first.content = decided.content.clone();
-            }
-        }
-        None => {
-            if refresh_generated_instructions(&app, &mut messages, &thread, &catalog, &view)
-                .await
-                .is_err()
-            {
-                return Ok(GenerationResult::RefusedSentHead);
-            }
-        }
+    let sent_head = governance.as_ref().map_or_else(|| SentHeadPin::capture(&thread), |decision| decision.sent_head);
+    if let Err(reason) = validate_request_head(&mut messages, &thread) {
+        return if reason == SENT_HEAD_CHANGED {
+            Ok(GenerationResult::RefusedSentHead)
+        } else {
+            Err(reason.to_owned().into())
+        };
     }
     if let Some(notice_id) = &reconciliation_notice {
         let notice = messages.iter().find(|message| &message.message_id == notice_id)
             .cloned().ok_or_else(|| PREAMBLE_SCOPE_CHANGED.to_owned())?;
         messages.truncate(usize::from(messages.first().is_some_and(|message| message.role == "system")));
         messages.push(notice);
+        thread.previous_response_id = None;
     }
     let system_prompt = first_system_prompt(&messages);
     let request_head = head_digest(&messages);
-    let canonical_value = serde_json::Value::Array(canonical_tools.tools);
+    let canonical_value = serde_json::Value::Array(crate::tools::tools_list::provider_tool_specs(model_rec.supports_tools));
     let exposure_changed = existing_frozen_prefix.as_ref().is_some_and(|prefix| {
-        super::prepare::frozen_has_stale_tools(prefix)
-            || prefix.code_mode != code_mode_active
-            || (code_mode_active && prefix.tools_canonical.as_ref() != Some(&canonical_value))
-            || (old_system_prompt != system_prompt && prefix.system_prompt != system_prompt)
-            // A frozen prefix never substitutes another governing message for the decided one.
-            || (governance.is_some()
-                && prefix.system_prompt.as_deref().is_some_and(|text| !text.is_empty())
-                && prefix.system_prompt != system_prompt)
+        prefix.code_mode != code_mode_active
+            || prefix.tools_canonical.as_ref() != Some(&canonical_value)
+            || prefix.system_prompt != system_prompt
     });
     let (frozen_request_prefix, installed_frozen_prefix, overflow_source, prepared_history_version) = {
         let mut session = session_arc.lock().await;
@@ -5468,6 +5259,7 @@ async fn run_llm_generation_with_progress(
     let options = ChatPrepareOptions {
         prepend_system_prompt: false,
         append_only_history: !reconciling,
+        delivery_reconciliation: reconciling,
         allow_at_commands: !reconciling,
         allow_tool_prerun: !reconciling && goal_execution.is_none(),
         supports_tools: !reconciling && model_rec.supports_tools,
@@ -5597,6 +5389,11 @@ async fn run_llm_generation_with_progress(
                 session.append_admitted_input(message.clone());
             }
         }
+        if let Some(notice) = availability_notice {
+            if prepared.llm_request.messages.iter().any(|message| message.message_id == notice.message_id) {
+                session.append_admitted_input(notice);
+            }
+        }
         session.last_prompt_messages = prepared.limited_messages.clone();
         session.tool_catalog = Some(catalog);
         append_prepared_context(&mut session, &prepared.rag_results);
@@ -5626,6 +5423,7 @@ async fn run_llm_generation_with_progress(
             goal_execution,
             provider_governance,
             Some(skill_observation),
+            (!reconciling).then(|| view.availability.signature()),
         ),
     ))
     .await
@@ -6738,10 +6536,12 @@ async fn finish_stream_attempt(
         }
     }
 
-    if !result.tool_calls_raw.is_empty()
-        && crate::buddy::companion::is_companion(&session_arc.lock().await.thread)
+    if crate::buddy::companion::is_companion(&session_arc.lock().await.thread)
+        && result.tool_calls_raw.iter().any(|call| {
+            normalize_tool_call(call).is_none_or(|call| call.function.name != "python")
+        })
     {
-        return Err(LlmStreamError::new("Buddy companion returned tool calls; no action was authorized or dispatched", partial_output_emitted));
+        return Err(LlmStreamError::new("Buddy companion returned a non-Python tool call; no action was dispatched", partial_output_emitted));
     }
 
     let draft_usage_for_success = {
@@ -6798,6 +6598,7 @@ async fn run_streaming_generation(
     goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
     governance: Option<super::stream_core::GovernedRequest>,
     skill_observation: Option<crate::ext::skill_load_diagnostics::ProviderObservation>,
+    availability_signature: Option<serde_json::Value>,
 ) -> Result<GenerationResult, LlmStreamError> {
     info!(
         "session generation: model={}, messages={}",
@@ -6850,7 +6651,7 @@ async fn run_streaming_generation(
     };
     let mut attempt = 0;
 
-    let (result, pending_success_event, partial_output_emitted, draft_id) = loop {
+    let (mut result, pending_success_event, partial_output_emitted, draft_id) = loop {
         attempt += 1;
         if can_retry_with_temp_bump && attempt > 1 {
             let retry_temp = TEMPERATURE_BUMP * (attempt - 2) as f32;
@@ -6948,6 +6749,9 @@ async fn run_streaming_generation(
     } else {
         false
     };
+    if let Some(signature) = availability_signature {
+        result.extra.insert(AVAILABILITY_SIGNATURE.into(), signature);
+    }
     if complete_stream_generation(
         &app,
         &session_arc,
@@ -7149,6 +6953,42 @@ mod tests {
     use super::*;
     use crate::call_validation::{ChatToolCall, ChatToolFunction};
 
+    #[test]
+    fn availability_notices_keep_exact_change_identity_without_expanding_large_sets() {
+        let ordinary = ToolAvailability { names: ["python".to_owned(), "cat".to_owned()].into(), ordinary: true };
+        assert!(ordinary.next_notice(&[]).is_none());
+        let mut reply = ChatMessage::new("assistant".into(), "ordinary reply".into());
+        reply.extra.insert(AVAILABILITY_SIGNATURE.into(), ordinary.signature());
+        assert!(ordinary.next_notice(std::slice::from_ref(&reply)).is_none());
+        let changed_default = ToolAvailability { names: ["python".to_owned(), "git".to_owned()].into(), ordinary: true };
+        assert!(changed_default.next_notice(&[reply]).is_some());
+        let restricted = ToolAvailability { names: ["python".to_owned()].into(), ordinary: false };
+        let startup = restricted.next_notice(&[]).unwrap();
+        assert!(startup.content.content_text_only().contains("Available tools: python"));
+        assert!(restricted.next_notice(std::slice::from_ref(&startup)).is_none());
+        let restored = ordinary.next_notice(&[startup]).unwrap();
+        assert!(restored.content.content_text_only().contains("cat, python"));
+        let large = |prefix| ToolAvailability {
+            names: (0..50).map(|number| format!("{prefix}_{number:02}")).collect(), ordinary: false,
+        };
+        let first = large("first").next_notice(&[]).unwrap();
+        let second = large("second").next_notice(std::slice::from_ref(&first)).unwrap();
+        assert_eq!(first.content, second.content);
+        assert!(second.content.content_text_only().contains("available_tools()"));
+        assert!(!second.content.content_text_only().contains("second_00"));
+        assert!(large("second").next_notice(&[first, second]).is_none());
+    }
+
+    #[test]
+    fn unsent_noncanonical_head_is_refused_even_on_text_only_requests() {
+        let thread = ThreadParams::default();
+        let mut arbitrary = [ChatMessage::new("system".into(), "arbitrary instructions".into())];
+        assert_eq!(validate_request_head(&mut arbitrary, &thread), Err(UNGOVERNED_DISPATCH));
+        let mut base = [super::super::prompts::base_system_message()];
+        validate_request_head(&mut base, &thread).unwrap();
+        assert_eq!(base[0].content.content_text_only(), super::super::prompts::BASE_SYSTEM_PROMPT);
+    }
+
     #[cfg(unix)]
     #[test]
     fn passive_background_result_alone_does_not_make_the_tail_need_an_assistant() {
@@ -7162,160 +7002,6 @@ mod tests {
             summary.clone()
         ]));
         assert!(tail_needs_assistant(&[user, summary]));
-    }
-
-    async fn assert_code_mode_introspection_matches_wire(
-        app: &AppState,
-        session: &Arc<AMutex<ChatSession>>,
-        root: &std::path::Path,
-        model: &str,
-        tools: &[serde_json::Value],
-        system: &str,
-        restricted: bool,
-    ) {
-        use crate::http::routers::v1::system_prompt::{
-            handle_v1_prepend_system_prompt_and_maybe_more_initial_messages,
-            PrependSystemPromptPost, PrependSystemPromptResponse,
-        };
-        use crate::python_tool::engine_fns::{lookup, EngineCtx, NestedCalls};
-        let thread = session.lock().await.thread.clone();
-        let catalog =
-            crate::tools::tools_list::chat_execution_catalog(app, &thread, Some(model)).await;
-        let (id, messages) = {
-            let mut live = session.lock().await;
-            if restricted {
-                assert_eq!(catalog.index.mcp_total_count, 16);
-                assert!(catalog.index.tools.iter().any(|tool| tool.name == "shell"));
-                live.thread.frozen_request_prefix = None;
-            }
-            live.tool_catalog = Some(catalog.clone());
-            (live.chat_id.clone(), live.messages[..2].to_vec())
-        };
-        let post = PrependSystemPromptPost {
-            messages,
-            chat_meta: ChatMeta {
-                chat_id: id.clone(),
-                chat_mode: "agent".into(),
-                include_project_info: false,
-                ..Default::default()
-            },
-        };
-        let response = handle_v1_prepend_system_prompt_and_maybe_more_initial_messages(
-            axum::extract::State(app.clone()),
-            serde_json::to_vec(&post).unwrap().into(),
-        )
-        .await
-        .unwrap();
-        let preview: PrependSystemPromptResponse =
-            serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
-                .unwrap();
-        assert!(
-            session
-                .lock()
-                .await
-                .runtime
-                .code_mode
-                .as_ref()
-                .unwrap()
-                .active
-        );
-        assert_eq!(
-            preview.messages[0].content.content_text_only().trim(),
-            system.trim()
-        );
-        if restricted {
-            let live = session.lock().await;
-            let prefix = live.thread.frozen_request_prefix.as_ref().unwrap();
-            let preview_python =
-                &prefix.tools_canonical.as_ref().unwrap()[0]["function"]["description"];
-            let python = tools
-                .iter()
-                .find(|tool| tool["function"]["name"] == "python")
-                .unwrap();
-            let description = python["function"]["description"].as_str().unwrap();
-            assert_eq!(preview_python, description);
-            for item in [
-                "shell(",
-                "run(",
-                "mcp_search(",
-                "mcp_call(",
-                crate::chat::prompt_snippets::CODE_MODE_MCP,
-            ] {
-                assert!(
-                    !description.contains(item),
-                    "advertised {item} in description"
-                );
-                assert!(!system.contains(item), "advertised {item} in prompt");
-            }
-            assert!(!system.contains("Builds and tests:"));
-        }
-        let ccx = AtCommandsContext::new_from_app(
-            app.clone(),
-            8192,
-            1,
-            false,
-            vec![],
-            id.clone(),
-            None,
-            model.into(),
-            None,
-            None,
-        )
-        .await;
-        let mut introspection_app = app.clone();
-        if !restricted {
-            crate::subchat::lazy_mcp_fixture::install(&mut introspection_app, false);
-            app.gcx.tool_catalog_generations.advance_integrations();
-            let fresh = crate::tools::tools_list::chat_execution_catalog(
-                &introspection_app,
-                &thread,
-                Some(model),
-            )
-            .await;
-            assert!(tools
-                .iter()
-                .any(|tool| tool["function"]["name"] == "update_goal"));
-            assert!(!fresh
-                .index
-                .tools
-                .iter()
-                .any(|tool| tool.name == "update_goal"));
-        }
-        let context = EngineCtx {
-            app: introspection_app,
-            ccx: Arc::new(AMutex::new(ccx)),
-            chat_id: id,
-            run_id: "wire-test".into(),
-            outer_tool_call_id: "wire-test".into(),
-            project_root: Some(root.into()),
-            settings: refact_work_core::coordination_settings(),
-            llm: None,
-            nested: NestedCalls {
-                used: 1,
-                limit: 1,
-                parallel_limit: 1,
-            },
-            plan: Default::default(),
-            run: None,
-            completing: Default::default(),
-            settings_notice_owner: None,
-        };
-        let introspection =
-            (lookup("chat.tools").unwrap().handler)(&context, &json!({"names_only":true}))
-                .await
-                .unwrap();
-        if !restricted {
-            app.gcx.tool_catalog_generations.advance_integrations();
-        }
-        assert!(Arc::ptr_eq(
-            session.lock().await.tool_catalog.as_ref().unwrap(),
-            &catalog
-        ));
-        let names = tools
-            .iter()
-            .map(|tool| tool["function"]["name"].clone())
-            .collect::<Vec<_>>();
-        assert_eq!(introspection.data["tools"], json!(names));
     }
 
     #[test]
@@ -7400,10 +7086,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn code_mode_model_override_and_toggle_use_effective_model_on_provider_wire() {
+    async fn model_override_and_tool_restriction_keep_provider_wire_prefix() {
         use axum::{extract::State, routing::post, Json, Router};
         use crate::caps::ChatModelRecord;
-        use refact_core::chat_types::{DeliveryStatus, PendingDelivery, PushMode};
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         let root = tempfile::tempdir().unwrap();
@@ -7484,244 +7169,41 @@ mod tests {
             session.thread.mode = "agent".into();
             session.thread.code_mode_enabled = Some(false);
             session.thread.include_project_info = false;
-            session.add_message(ChatMessage::new(
-                "system".into(),
-                super::super::prompt_snippets::python_tool_instructions(
-                    &Default::default(),
-                    false,
-                    false,
-                ),
-            ));
+            session.add_message(super::super::prompts::base_system_message());
             session.add_message(ChatMessage::new("user".into(), "hello".into()));
         }
-        let mut active_prefix = None;
-        let mut restricted_app = app.clone();
-        crate::subchat::lazy_mcp_fixture::install(&mut restricted_app, true);
-        for (turn, enabled) in [false, true, true, true].into_iter().enumerate() {
-            let restricted = turn == 3;
-            let app = if restricted { &restricted_app } else { &app };
-            if restricted {
-                gcx.tool_catalog_generations.advance_integrations();
-                let mut live = session.lock().await;
-                live.active_command.allowed_tools = vec!["python".into(), "cat".into()];
-                live.tool_catalog = None;
-            }
-            if turn == 1 {
-                assert!(session.lock().await.thread.frozen_request_prefix.is_some());
-                let (revision, mut events) = {
-                    let live = session.lock().await;
-                    (live.settings_revision(), live.subscribe())
-                };
-                let command = serde_json::json!({"type":"set_params_versioned","client_request_id":"wire-toggle","mutation":{
-                    "expected_revision":revision, "mutation_id":Uuid::new_v4(), "patch":{"code_mode_enabled":true}
-                }});
-                let response = crate::chat::handlers::handle_v1_chat_command(
-                    State(app.clone()),
-                    axum::extract::Path(chat_id.into()),
-                    serde_json::to_vec(&command).unwrap().into(),
-                )
-                .await
-                .unwrap();
-                assert_eq!(response.status(), axum::http::StatusCode::OK);
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    loop {
-                        if session
-                            .lock()
-                            .await
-                            .runtime
-                            .code_mode
-                            .as_ref()
-                            .is_some_and(|status| status.active)
-                        {
-                            break;
-                        }
-                        events.recv().await.unwrap();
-                    }
-                })
-                .await
-                .expect("versioned settings must publish active Code mode");
-            }
+        let mut first = None;
+        for turn in 0..3 {
             if turn > 0 {
-                let mut session = session.lock().await;
-                session.add_message(ChatMessage::new("user".into(), "hello again".into()));
-                session.thread.previous_response_id = Some("kept-provider-response".into());
+                let mut live = session.lock().await;
+                live.thread.code_mode_enabled = Some(true);
+                live.active_command.allowed_tools = vec!["python".into(), "cat".into()];
+                live.add_message(ChatMessage::new("user".into(), format!("turn {turn}")));
             }
-            match start_generation_iteration(app, &session, &gcx, None, false, None, None, None).await {
-                GenerationAttemptStart::Generated {
-                    result: Ok(GenerationResult::Completed),
-                    ..
-                } => assert!(
-                    !restricted,
-                    "unannounced exposure change reached the provider"
-                ),
-                GenerationAttemptStart::Generated {
-                    result: Ok(GenerationResult::PausedForUserDecision),
-                    ..
-                } if restricted => {
-                    assert!(rx.try_recv().is_err());
-                    let mut live = session.lock().await;
-                    let [reason] = live.runtime.pause_reasons.as_slice() else {
-                        panic!("expected a single provider history confirmation");
-                    };
-                    assert!(super::super::cache_guard::is_sent_history_pause_id(
-                        &reason.tool_call_id
-                    ));
-                    let decision = refact_chat_api::ToolDecisionItem {
-                        tool_call_id: reason.tool_call_id.clone(),
-                        accepted: false,
-                    };
-                    let checkpoint = live.thread.sent_provider_history.clone();
-                    assert_eq!(
-                        super::super::queue::apply_sent_history_decision(
-                            &mut live,
-                            &[decision],
-                            None,
-                            "stop-unannounced-exposure-change",
-                            None,
-                        ),
-                        Some(false)
-                    );
-                    assert_eq!(live.thread.sent_provider_history, checkpoint);
-                    assert!(rx.try_recv().is_err());
-                    drop(live);
-
-                    assert!(matches!(
-                        start_generation_iteration(app, &session, &gcx, None, false, None, None, None).await,
-                        GenerationAttemptStart::Generated {
-                            result: Ok(GenerationResult::PausedForUserDecision),
-                            ..
-                        }
-                    ));
-                    let suffix = "queued suffix after Force";
-                    let delivery = PendingDelivery::new(
-                        vec![ChatMessage::new("user".into(), suffix.into())],
-                        PushMode::Append,
-                        "test.history-confirmation",
-                        false,
-                    );
-                    let delivery_id = delivery.id.clone();
-                    {
-                        let mut live = session.lock().await;
-                        let id = live.runtime.pause_reasons[0].tool_call_id.clone();
-                        live.restore_pending_deliveries(vec![delivery]);
-                        assert_eq!(
-                            super::super::queue::apply_sent_history_decision(
-                            &mut live,
-                                &[refact_chat_api::ToolDecisionItem {
-                                    tool_call_id: id,
-                                    accepted: true
-                                }],
-                            None,
-                            "force-unannounced-exposure-change",
-                            None,
-                            ),
-                            Some(true)
-                        );
-                    }
-                    match start_generation_iteration(app, &session, &gcx, None, false, None, None, None).await {
-                        GenerationAttemptStart::Generated {
-                            result: Ok(GenerationResult::Completed),
-                            ..
-                        } => {}
-                        GenerationAttemptStart::Generated {
-                            result: Err(error),
-                            ..
-                        } => panic!("approved retry failed: {}", error.message),
-                        _ => panic!("queued append prevented exact approved dispatch"),
-                    }
-                    let forced = rx.try_recv().expect("Force must reach the provider once");
-                    let forced_messages = forced["messages"].as_array().unwrap();
-                    assert!(forced_messages.iter().all(|msg| msg["content"] != suffix));
-                    {
-                        let live = session.lock().await;
-                        assert!(live.sent_history_confirmation.is_none());
-                        assert_eq!(live.delivery_status(&delivery_id), DeliveryStatus::Pending);
-                        assert_ne!(live.thread.sent_provider_history, checkpoint);
-                    }
-                    assert!(matches!(
-                        start_generation_iteration(app, &session, &gcx, None, false, None, None, None).await,
-                        GenerationAttemptStart::Generated {
-                                result: Ok(GenerationResult::Completed),
-                                ..
-                        }
-                        ),
-                        "retained delivery must be an append-only continuation"
-                    );
-                    let continued = rx.try_recv().expect("continuation must reach the provider");
-                    let continued_messages = continued["messages"].as_array().unwrap();
-                    assert!(continued_messages.starts_with(forced_messages));
-                    assert_eq!(continued_messages.last().unwrap()["content"], suffix);
-                    assert_eq!(
-                        session.lock().await.delivery_status(&delivery_id),
-                        DeliveryStatus::Delivered
-                    );
-                    assert!(rx.try_recv().is_err());
-                    break;
-                }
-                GenerationAttemptStart::Generated {
-                    result: Err(error),
-                    ..
-                } => panic!("generation failed: {}", error.message),
+            match start_generation_iteration(&app, &session, &gcx, None, false, None, None, None).await {
+                GenerationAttemptStart::Generated { result: Ok(GenerationResult::Completed), .. } => {}
+                GenerationAttemptStart::Generated { result: Err(error), .. } => panic!("generation failed: {}", error.message),
                 _ => panic!("generation did not complete"),
             }
             let body = rx.try_recv().unwrap();
             assert_eq!(body["model"], model);
-            let tools = body["tools"].as_array().unwrap();
-            let has_tool = |name| {
-                tools
-                    .iter()
-                    .any(|tool| tool["function"]["name"].as_str() == Some(name))
-            };
-            assert!(has_tool("python"));
-            assert!(!has_tool("handoff_to_mode"));
-            assert_eq!(has_tool("cat"), !enabled);
-            let system = body["messages"][0]["content"].as_str().unwrap();
-            assert_eq!(system.contains("The only direct tools are"), enabled);
-            if enabled && !restricted {
-                let thread = session.lock().await.thread.clone();
-                let catalog =
-                    crate::tools::tools_list::chat_execution_catalog(app, &thread, Some(model))
-                        .await;
-                let mut expected = catalog
-                    .index
-                    .tools
-                    .iter()
-                    .find(|tool| tool.name == "python")
-                    .unwrap()
-                    .clone();
-                crate::python_tool::catalog_binding::describe_code_mode(&mut expected);
-                assert_eq!(
-                    tools
-                        .iter()
-                        .find(|tool| tool["function"]["name"] == "python")
-                        .unwrap(),
-                    &expected.into_openai_style(false)
-                );
-            }
-            if turn == 1 || restricted {
-                assert_code_mode_introspection_matches_wire(
-                    app,
-                    &session,
-                    root.path(),
-                    model,
-                    tools,
-                    system,
-                    restricted,
-                )
-                .await;
-            }
+            assert_eq!(body["tools"], json!(crate::tools::tools_list::provider_tool_specs(true)));
+            assert_eq!(body["messages"][0]["content"], super::super::prompts::BASE_SYSTEM_PROMPT);
             let live = session.lock().await;
-            let prefix = live.thread.frozen_request_prefix.as_ref().unwrap();
-            assert_eq!(prefix.code_mode, enabled);
-            if turn == 1 {
-                assert!(live.thread.previous_response_id.is_none());
-                active_prefix = Some(prefix.clone());
-            } else if turn == 2 {
-                assert_eq!(live.thread.frozen_request_prefix, active_prefix);
-                assert_eq!(
-                    live.thread.previous_response_id.as_deref(),
-                    Some("kept-provider-response")
-                );
+            let prefix = live.thread.frozen_request_prefix.clone().unwrap();
+            let notices = live.messages.iter().filter(|message| {
+                message.tool_call_id == super::super::prompts::TOOL_AVAILABILITY_MARKER
+            }).collect::<Vec<_>>();
+            assert_eq!(notices.len(), usize::from(turn != 0));
+            if let Some(notice) = notices.last() {
+                let text = notice.content.content_text_only();
+                assert!(text.contains("cat"));
+                assert!(!text.contains("shell"));
+            }
+            if let Some(initial) = &first {
+                assert_eq!(&prefix, initial);
+            } else {
+                first = Some(prefix);
             }
         }
         let mut thread = session.lock().await.thread.clone();
@@ -7840,7 +7322,7 @@ mod tests {
             live.thread.auto_approve_editing_tools = false;
             live.thread.auto_approve_dangerous_commands = false;
             live.thread.autonomous_no_confirm = false;
-            live.add_message(ChatMessage::new("system".into(), "%CODE_MODE%".into()));
+            live.add_message(super::super::prompts::base_system_message());
             live.add_message(ChatMessage::new("user".into(), "first user input".into()));
         }
 
@@ -9324,6 +8806,7 @@ mod tests {
             Some(goal_execution),
             None,
             None,
+            None,
         );
         let request = async {
             if stop_at_commit {
@@ -9499,6 +8982,7 @@ mod tests {
                             None,
                             None,
                             proof,
+                            None,
                             None,
                             None,
                         ),

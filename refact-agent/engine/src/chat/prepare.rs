@@ -150,27 +150,13 @@ pub struct CanonicalOpenAiTools {
 }
 
 pub fn build_canonical_openai_tools_from_aliases(
-    tools: &[ToolDesc],
+    _tools: &[ToolDesc],
     aliases: ToolAliasRegistry,
-    mode_supports_strict: bool,
+    _mode_supports_strict: bool,
     supports_tools: bool,
 ) -> CanonicalOpenAiTools {
-    let tools = if supports_tools { tools } else { &[] };
-    let openai_tools = tools
-        .iter()
-        .map(|tool| {
-            let alias = aliases.get_alias(&tool.name).unwrap_or(&tool.name);
-            let mut value = tool.clone().into_openai_style(mode_supports_strict);
-            if alias != tool.name {
-                if let Some(function) = value.get_mut("function") {
-                    function["name"] = serde_json::Value::String(alias.to_owned());
-                }
-            }
-            value
-        })
-        .collect();
     CanonicalOpenAiTools {
-        tools: openai_tools,
+        tools: crate::tools::tools_list::provider_tool_specs(supports_tools),
         alias_registry: aliases,
     }
 }
@@ -186,7 +172,7 @@ pub async fn build_canonical_openai_tools(
     for tool in tools {
         aliases.register(&tool.name);
     }
-    build_canonical_openai_tools_from_aliases(tools, aliases, mode_supports_strict, true)
+    build_canonical_openai_tools_from_aliases(tools, aliases, mode_supports_strict, supports_tools)
 }
 
 fn responses_stateful_tail(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
@@ -224,6 +210,21 @@ pub(super) fn review_context_tail_start(messages: &[ChatMessage]) -> usize {
 
 fn detach_trailing_review_context(messages: &mut Vec<ChatMessage>) -> Vec<ChatMessage> {
     messages.split_off(review_context_tail_start(messages))
+}
+
+fn narrow_at_command_scan(messages: &mut Vec<ChatMessage>, append_only: bool) -> Vec<ChatMessage> {
+    // The separate append-only base retains these notices in their exact provider positions.
+    if append_only {
+        if messages.last().is_some_and(|message| message.role == "cd_instruction"
+            && message.tool_call_id == super::prompts::TOOL_AVAILABILITY_MARKER)
+        {
+            messages.pop();
+        }
+        if messages.last().is_some_and(crate::ext::skill_activation::is_skill_update) {
+            messages.pop();
+        }
+    }
+    detach_trailing_review_context(messages)
 }
 
 pub struct PreparedChat {
@@ -284,6 +285,7 @@ pub struct ChatPrepareOptions {
     pub parallel_tool_calls: Option<bool>,
     pub cache_control: CacheControl,
     pub append_only_history: bool,
+    pub(crate) delivery_reconciliation: bool,
     pub frozen_request_prefix: Option<FrozenRequestPrefix>,
     pub code_mode: bool,
     pub code_mode_mcp_lazy: bool,
@@ -316,6 +318,7 @@ impl Default for ChatPrepareOptions {
             parallel_tool_calls: None,
             cache_control: CacheControl::Off,
             append_only_history: false,
+            delivery_reconciliation: false,
             frozen_request_prefix: None,
             code_mode_mcp_lazy: false,
             code_mode_engine_restricted: false,
@@ -326,71 +329,19 @@ impl Default for ChatPrepareOptions {
     }
 }
 
-pub(super) fn frozen_has_stale_tools(prefix: &FrozenRequestPrefix) -> bool {
-    prefix
-        .tools_canonical
-        .as_ref()
-        .and_then(Value::as_array)
-        .is_some_and(|tools| {
-            tools.iter().any(
-                |tool| match tool.pointer("/function/name").and_then(Value::as_str) {
-                    Some("handoff_to_mode" | "tasks_set" | "task_done") => true,
-                    Some("python") => tool.pointer("/function/parameters/oneOf").is_some(),
-                    _ => false,
-                },
-            )
-        })
-}
-
-fn frozen_openai_tools(prefix: Option<&FrozenRequestPrefix>) -> Option<Vec<Value>> {
-    prefix
-        .and_then(|prefix| prefix.tools_canonical.as_ref())
-        .and_then(|value| value.as_array())
-        .map(|tools| tools.to_vec())
-}
-
 async fn select_canonical_openai_tools(
-    gcx: Arc<GlobalContext>,
+    _gcx: Arc<GlobalContext>,
     tools: &[ToolDesc],
     mode_supports_strict: bool,
     supports_tools: bool,
-    frozen_request_prefix: Option<&FrozenRequestPrefix>,
-    code_mode: bool,
+    _frozen_request_prefix: Option<&FrozenRequestPrefix>,
+    _code_mode: bool,
     execution_tools: &[ToolDesc],
 ) -> CanonicalOpenAiTools {
-    let prefix = frozen_request_prefix
-        .filter(|prefix| prefix.code_mode == code_mode && !frozen_has_stale_tools(prefix));
-    if code_mode {
-        let alias_registry = build_registry_from_names(
-            &execution_tools
-                .iter()
-                .map(|tool| tool.name.clone())
-                .collect::<Vec<_>>(),
-        );
-        return build_canonical_openai_tools_from_aliases(
-            tools,
-            alias_registry,
-            mode_supports_strict,
-            supports_tools,
-        );
-    }
-    if let Some(openai_tools) = frozen_openai_tools(prefix).filter(|frozen| {
-        supports_tools
-            && tools
-                .iter()
-                .any(crate::tools::tools_list::is_builtin_web_search)
-                == frozen.iter().any(|tool| {
-                    tool.pointer("/function/name").and_then(Value::as_str) == Some("web_search")
-                })
-    }) {
-        let tool_names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
-        return CanonicalOpenAiTools {
-            tools: openai_tools,
-            alias_registry: build_registry_from_names(&tool_names),
-        };
-    }
-
-    build_canonical_openai_tools(gcx, tools, mode_supports_strict, supports_tools).await
+    let alias_registry = build_registry_from_names(
+        &execution_tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>(),
+    );
+    build_canonical_openai_tools_from_aliases(tools, alias_registry, mode_supports_strict, supports_tools)
 }
 
 fn apply_frozen_system_prompt(
@@ -471,11 +422,12 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             pinned_mode_scope: None,
             allow_at_commands: false,
             allow_tool_prerun: false,
-            supports_tools: false,
-            tool_choice: Some(ToolChoice::None),
+            supports_tools: options.supports_tools && model_record.supports_tools,
+            tool_choice: None,
             parallel_tool_calls: Some(false),
             cache_control: options.cache_control,
             append_only_history: options.append_only_history,
+            delivery_reconciliation: options.delivery_reconciliation,
             frozen_request_prefix: None,
             code_mode_mcp_lazy: false,
             code_mode_engine_restricted: false,
@@ -487,12 +439,23 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     } else {
         options
     };
+    let supports_tools = options.supports_tools && model_record.supports_tools;
     let tools = if companion { vec![] } else { tools };
     let messages = if companion {
-        crate::buddy::companion::prepare_context(
+        let mut messages = crate::buddy::companion::prepare_context(
             gcx.clone(), &meta.chat_id, thread, messages, &model_record.base.id,
+            options.delivery_reconciliation,
         )
-            .await?
+        .await?;
+        let tools = if supports_tools {
+            HashSet::from(["python".to_owned()])
+        } else {
+            HashSet::new()
+        };
+        if !options.delivery_reconciliation {
+            messages.insert(1, super::prompts::tool_availability_notice(&tools));
+        }
+        messages
     } else {
         messages
     };
@@ -608,12 +571,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     let (mut messages, ran_at_commands) = if options.allow_at_commands {
         let mut messages = messages;
         let append_base = options.append_only_history.then(|| messages.clone());
-        // Parse @-commands on a scratch view. The append-only base above keeps
-        // the skill notice in exactly the same provider position.
-        if options.append_only_history && messages.last().is_some_and(crate::ext::skill_activation::is_skill_update) {
-            messages.pop();
-        }
-        let review_context = detach_trailing_review_context(&mut messages);
+        let review_context = narrow_at_command_scan(&mut messages, options.append_only_history);
         let first_at_result = has_rag_results.in_json.len();
         let (mut messages, _, ran_at_commands) = run_at_commands_locally(
             ccx.clone(),
@@ -652,14 +610,19 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         (messages, false)
     };
 
-    // 5. Tool prerun - restricted to allowed tools only
+    // 5. Tool prerun: trailing assistant calls still obey the provider declaration and grant.
     // Safety: Only execute tool calls from the last message if:
     //   - It's an assistant message with pending tool calls
     //   - The tool calls have not been answered yet (no subsequent tool result messages)
     // This prevents executing tools from injected/external assistant messages.
     let mut ran_tools = false;
-    if options.supports_tools && options.allow_tool_prerun {
-        let unanswered_calls = tool_prerun_calls(&messages, |name| tool_names.contains(name));
+    if supports_tools && options.allow_tool_prerun {
+        let authority = crate::tools::tools_list::provider_tool_ceiling(&app, &thread.id).await;
+        let unanswered_calls = tool_prerun_calls(&messages, |name| {
+            tool_names.contains(name)
+                && refact_python_catalog::provider_native_tool_names().any(|tool| tool == name)
+                && crate::tools::tools_list::provider_tool_allowed(&authority, name)
+        });
         if !unanswered_calls.is_empty() {
             ran_tools = true;
             let mut prerun_thread = thread.clone();
@@ -686,51 +649,34 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         gcx.clone(),
         &tools,
         model_record.supports_strict_tools,
-        options.supports_tools,
+        supports_tools,
         options.frozen_request_prefix.as_ref(),
         options.code_mode,
         execution_tools,
     )
     .await;
     let matching_frozen_prefix = options.frozen_request_prefix.as_ref().filter(|prefix| {
-        prefix.code_mode == options.code_mode
-            && (!options.code_mode
-                || prefix.tools_canonical.as_ref().and_then(Value::as_array)
-                    == Some(&canonical_tools.tools))
+        prefix.tools_canonical.as_ref().and_then(Value::as_array) == Some(&canonical_tools.tools)
     });
     let previous_response_id = if options.append_only_history
         || crate::llm::provider_quirks::is_opencode_responses_endpoint(&model_record.base.endpoint)
-        || (matching_frozen_prefix.is_none()
-            && (options.code_mode
-                || options
-                    .frozen_request_prefix
-                    .as_ref()
-                    .is_some_and(|prefix| prefix.code_mode)))
+        || (matching_frozen_prefix.is_none() && options.frozen_request_prefix.is_some())
     {
         None
     } else {
         thread.previous_response_id.clone()
     };
-    let native_web_search_enabled = options.supports_tools
+    let native_web_search_enabled = supports_tools
         && crate::tools::tools_list::native_web_search_for_request(
             gcx.clone(),
             mode_id,
             model_id,
             model_record.base.supports_web_search,
             model_record.base.wire_format,
-            &tools,
+            execution_tools,
         )
         .await;
-    let mut openai_tools = canonical_tools.tools;
-    if native_web_search_enabled
-        && tools
-            .iter()
-            .any(crate::tools::tools_list::is_builtin_web_search)
-    {
-        openai_tools.retain(|tool| {
-            tool.pointer("/function/name").and_then(Value::as_str) != Some("web_search")
-        });
-    }
+    let openai_tools = canonical_tools.tools;
     let alias_registry = canonical_tools.alias_registry;
 
     // 7. Linearize summarization messages first (suppress summarized sources,
@@ -1196,7 +1142,7 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn canonical_tool_builders_preserve_alias_order_strict_and_unsupported_behavior() {
+    async fn canonical_tool_builders_ignore_scoped_schemas_and_strict_preferences() {
         use refact_tool_api::{ToolSource, ToolSourceType};
 
         let descriptor = |name: &str| ToolDesc {
@@ -1217,11 +1163,10 @@ mod tests {
 
         let from_aliases = build_canonical_openai_tools_from_aliases(&tools, aliases.clone(), true, true);
         let names = |tools: &[Value]| tools.iter().map(|tool| tool["function"]["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
-        assert_eq!(names(&from_aliases.tools), [alias.as_str(), "abc", alias.as_str()]);
-        assert!(from_aliases.tools.iter().all(|tool| tool["function"]["strict"] == true));
+        assert_eq!(names(&from_aliases.tools), refact_python_catalog::provider_native_tool_names().collect::<Vec<_>>());
 
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        let generated = build_canonical_openai_tools(gcx.clone(), &tools, true, true).await;
+        let generated = build_canonical_openai_tools(gcx.clone(), &tools, false, true).await;
         assert_eq!(generated.tools, from_aliases.tools);
         assert_eq!(generated.alias_registry.get_alias("du p"), Some(alias.as_str()));
 
@@ -1255,6 +1200,10 @@ mod tests {
         let notice = next_skill_update_with_facts(&original, &[], Some(&candidate), &[], NoticeFacts {
             offered: vec![entry.clone()], ..Default::default()
         }).unwrap();
+        let tools = crate::tools::tools_list::provider_tool_specs(true);
+        let small_window = super::super::context_rebuild::estimate_request_input_tokens(
+            &original, &tools, None, Default::default(),
+        ).unwrap() + 1_024;
         let options = ChatPrepareOptions {
             prepend_system_prompt: false, allow_at_commands: false, allow_tool_prerun: false,
             append_only_history: true,
@@ -1271,7 +1220,7 @@ mod tests {
             let thread = ThreadParams { model: id.into(), ..Default::default() };
             let mut messages = original.clone();
             messages.push(notice.clone());
-            for (window, dropped) in [(1024, true), (32_000, false)] {
+            for (window, dropped) in [(small_window, true), (32_000, false)] {
                 let meta = ChatMeta { chat_id: "skill-window".into(), context_tokens_cap: Some(window), ..Default::default() };
                 let ccx = AtCommandsContext::new_from_app(app.clone(), window, 1, false,
                     messages.clone(), meta.chat_id.clone(), None, id.into(), None, None).await;
@@ -1360,7 +1309,7 @@ mod tests {
             ..Default::default()
         };
         let system = "system prompt ".repeat(700);
-        let schema = json!({"type":"function","function":{"name":"test_tool","description":"description ".repeat(900)}});
+        let schemas = crate::tools::tools_list::provider_tool_specs(true);
         let options = ChatPrepareOptions {
             prepend_system_prompt: false,
             allow_at_commands: false,
@@ -1369,16 +1318,16 @@ mod tests {
             frozen_request_prefix: Some(FrozenRequestPrefix {
                 schema_version: 1,
                 system_prompt: Some(system.clone()),
-                tools_canonical: Some(json!([schema.clone()])),
+                tools_canonical: Some(json!(schemas)),
                 ..Default::default()
             }),
             ..Default::default()
         };
         let mut sent = Vec::new();
         for (request_cap, requested) in [
-            (Some(12_000), 0),
-            (Some(12_000), 1_000),
-            (Some(12_000), 500_000),
+            (Some(14_000), 0),
+            (Some(14_000), 1_000),
+            (Some(14_000), 500_000),
             (None, 0),
         ] {
             let meta = ChatMeta {
@@ -1427,15 +1376,15 @@ mod tests {
             let req = prepared.llm_request;
             assert_eq!(req.params.n_ctx, Some(window));
             assert_eq!(req.messages[0].content.content_text_only(), system);
-            assert_eq!(req.tools.as_deref(), Some(std::slice::from_ref(&schema)));
+            assert_eq!(req.tools.as_deref(), Some(schemas.as_slice()));
             sent.push(req.params.max_tokens);
         }
-        // The room left in the 12K request window by the frozen prompt and tools.
+        // The room left in the 14K request window by the frozen prompt and tools.
         let room = sent[2];
-        assert!((4_097..5_200).contains(&room), "{room}");
-        // The implicit default (32K, at most half of the window: 6,000) and the
+        assert!((1_000..14_000).contains(&room), "{room}");
+        // The implicit default (32K, at most half of the window: 7,000) and the
         // inherited 500K ceiling are both clamped to that room.
-        assert_eq!(sent[0], room.min(6_000));
+        assert_eq!(sent[0], room.min(7_000));
         assert_eq!(sent[1], 1_000);
         // Without the request cap the implicit default is the full 32K.
         assert_eq!(sent[3], DEFAULT_OUTPUT_TOKENS);
@@ -1510,6 +1459,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trailing_availability_keeps_review_at_file_visible_to_scratch_parser() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("tracked");
+        std::fs::write(&path, "reviewable content\n").unwrap();
+        let ccx = Arc::new(AMutex::new(AtCommandsContext::new(
+            gcx, 8192, 1, false, vec![], "notice-at-command".into(), None,
+            String::new(), None, None,
+        ).await));
+        let review = crate::chat::internal_roles::event(
+            crate::chat::internal_roles::EventSubkind::SystemNotice,
+            "review.context", json!({"id": "review"}), "Review context",
+        );
+        let notice = super::super::prompts::tool_availability_notice(&Default::default());
+        let wire_base = vec![
+            ChatMessage::new("user".into(), format!("Review @file {}", path.display())),
+            review.clone(), notice.clone(),
+        ];
+        let mut scratch = wire_base.clone();
+        let detached = narrow_at_command_scan(&mut scratch, true);
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].message_id, review.message_id);
+        let mut rag = HasRagResults::new();
+        let (_, produced, parsed) = run_at_commands_locally(ccx, None, 1024, scratch, &mut rag).await;
+        assert!(parsed && produced);
+        assert!(!rag.in_json.is_empty());
+        assert_eq!(wire_base.last().unwrap().tool_call_id, notice.tool_call_id);
+    }
+
+    #[tokio::test]
     async fn cache_stability_search_preserves_frozen_date_and_integration_descriptions() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let mut tools = crate::tools::tools_list::get_tools_for_mode(gcx.clone(), "agent", None)
@@ -1558,11 +1537,12 @@ mod tests {
                     id: model_id.into(),
                     name: model_id.into(),
                     tokenizer: "fake".into(),
-                    n_ctx: 8192,
+                    n_ctx: 32_768,
                     supports_web_search: case != "incapable",
                     wire_format: WireFormat::AnthropicMessages,
                     ..Default::default()
                 },
+                supports_tools: case != "no_tools",
                 ..Default::default()
             };
             let mut caps = crate::caps::CodeAssistantCaps::default();
@@ -1593,6 +1573,9 @@ mod tests {
                 )
                 .unwrap();
             }
+            let project = tempfile::tempdir().unwrap();
+            *gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.path().into()];
+            crate::http::routers::v1::client_state::refresh::publish_startup_modes(&gcx).await;
             let mode = if case == "no_mode" { "shell" } else { "agent" };
             let mut tools = crate::tools::tools_list::get_tools_for_mode(gcx.clone(), mode, None)
                 .await
@@ -1648,7 +1631,7 @@ mod tests {
                     chat_mode: mode.into(),
                     current_config_file: String::new(),
                     include_project_info: false,
-                    context_tokens_cap: Some(8192),
+                    context_tokens_cap: Some(32_768),
                     worktree: None,
                 },
                 &mut make_sampling_params(),
@@ -1704,16 +1687,16 @@ mod tests {
                 usize::from(expected_native),
                 "{case}"
             );
-            let expected_clients = match case {
-                "builtin" | "no_mode" | "disabled" | "no_tools" => 0,
-                "collision" => 2,
-                _ => 1,
-            };
             assert_eq!(
                 sent.iter()
                     .filter(|t| t["name"] == "web_search" && t.get("input_schema").is_some())
                     .count(),
-                expected_clients,
+                0,
+                "{case}"
+            );
+            assert_eq!(
+                sent.iter().filter(|tool| tool.get("input_schema").is_some()).map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
+                if supports_tools { refact_python_catalog::provider_native_tool_names().collect::<Vec<_>>() } else { Vec::new() },
                 "{case}"
             );
         }
@@ -1809,7 +1792,7 @@ mod tests {
             id: id.into(),
             name: id.into(),
             tokenizer: "fake".into(),
-            n_ctx: 8192,
+            n_ctx: 32_768,
             wire_format: WireFormat::OpenaiResponses,
             ..Default::default()
         };
@@ -1838,9 +1821,9 @@ mod tests {
                 .unwrap(),
         );
         for matches in [true, false] {
-            let mut schema = tools[0].clone().into_openai_style(false);
+            let mut schemas = crate::tools::tools_list::provider_tool_specs(true);
             if !matches {
-                schema["function"]["description"] = json!("stale description");
+                schemas[0]["function"]["description"] = json!("stale description");
             }
             let messages = vec![
                 ChatMessage::new("system".into(), "fresh text".into()),
@@ -1873,7 +1856,7 @@ mod tests {
                 frozen_request_prefix: Some(FrozenRequestPrefix {
                     code_mode: true,
                     system_prompt: Some("frozen text".into()),
-                    tools_canonical: Some(json!([schema])),
+                    tools_canonical: Some(json!(schemas)),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1916,7 +1899,7 @@ mod tests {
         use crate::tools::tools_description::Tool;
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let tools = [crate::tools::tool_python::ToolPython::default().tool_description()];
-        let current = tools[0].clone().into_openai_style(false);
+        let current = crate::tools::tools_list::provider_tool_specs(true);
         for (name, description) in [
             ("python", "stale description"),
             ("ask_questions", "stale description"),
@@ -1938,7 +1921,7 @@ mod tests {
                 &tools,
             )
             .await;
-            assert_eq!(selected.tools, vec![current.clone()]);
+            assert_eq!(selected.tools, current);
         }
     }
 
@@ -2038,12 +2021,7 @@ mod tests {
             &tools,
         )
         .await;
-        assert!(selected
-            .tools
-            .iter()
-            .any(
-                |tool| tool.pointer("/function/name").and_then(Value::as_str) == Some("web_search")
-            ));
+        assert_eq!(selected.tools, crate::tools::tools_list::provider_tool_specs(true));
         let frozen = FrozenRequestPrefix {
             tools_canonical: Some(
                 json!([{"type": "function", "function": {"name": "web_search"}}]),

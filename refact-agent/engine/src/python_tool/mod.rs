@@ -9,6 +9,10 @@ pub mod llm;
 #[cfg(test)]
 mod llm_tests;
 pub mod registry;
+mod runtime_admission;
+pub(crate) use runtime_admission::{
+    python_execution_project, require_provider_runtime, require_provider_runtime_in_scope,
+};
 pub(crate) mod skill_tools;
 pub mod workspace;
 #[cfg(test)]

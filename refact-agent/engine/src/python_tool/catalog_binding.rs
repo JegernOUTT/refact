@@ -1,7 +1,82 @@
 use std::path::Path;
 
-use refact_python_catalog::{build_catalog, CatalogOptions, PythonCatalog};
+use refact_chat_api::ThreadParams;
+use refact_python_catalog::{build_catalog, provider_native_tool_names, CatalogOptions, PythonCatalog};
 use refact_tool_api::ToolDesc;
+
+use crate::agents::tool_authority::{allows_dispatch, canonical};
+use crate::subchat::ToolsPolicy;
+use crate::tools::tools_list::is_mcp_tool;
+
+pub(crate) struct EffectiveTools {
+    pub native: Vec<String>,
+    pub python: PythonCatalog,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ToolInventory {
+    pub native: Vec<String>,
+    pub python: Vec<String>,
+}
+
+impl EffectiveTools {
+    pub(crate) fn inventory(&self) -> ToolInventory {
+        ToolInventory {
+            native: self.native.clone(),
+            python: self.python.functions.iter().chain(&self.python.helpers)
+                .map(|function| function.py_name.clone()).collect(),
+        }
+    }
+}
+
+pub(crate) fn is_mcp_proxy(name: &str) -> bool {
+    matches!(name, "mcp_tool_search" | "mcp_call")
+}
+
+pub(crate) fn family_allows(thread: &ThreadParams, tool: &ToolDesc) -> bool {
+    thread.allow_mcp_tools || !(is_mcp_proxy(&tool.name) || is_mcp_tool(tool))
+}
+
+pub(crate) fn python_only(thread: &ThreadParams, child: Option<&ToolsPolicy>) -> bool {
+    crate::buddy::companion::is_companion(thread) || matches!(child, Some(ToolsPolicy::None))
+}
+
+/// Build both inventories from the already scoped mode catalog and pinned turn authority.
+pub(crate) fn effective_tools(
+    thread: &ThreadParams,
+    descriptions: &[ToolDesc],
+    mcp_lazy: bool,
+    (commands, child): &(Vec<String>, Option<ToolsPolicy>),
+    mut options: BindOptions,
+) -> EffectiveTools {
+    options.engine &= commands.is_empty()
+        && child.as_ref().is_none_or(|policy| matches!(policy, ToolsPolicy::All));
+    let authorized = |tool: &ToolDesc| {
+        family_allows(thread, tool)
+            && (commands.is_empty() || commands.iter().any(|allowed| canonical(allowed) == canonical(&tool.name)))
+            && child.as_ref().is_none_or(|policy| allows_dispatch(policy, &tool.name))
+    };
+    let has = |name: &str| descriptions.iter().any(|tool| tool.name == name && authorized(tool));
+    if python_only(thread, child.as_ref()) {
+        let mut python = catalog_with_options(&[], false, BindOptions { llm: false, engine: false, ..options });
+        python.helpers.retain(|function| matches!(function.py_name.as_str(),
+            "help" | "tools" | refact_python_catalog::AVAILABLE_TOOLS_HELPER | refact_python_catalog::SHOW_HELPER));
+        let native = vec![refact_python_catalog::PYTHON_TOOL_NAME.to_owned()];
+        return EffectiveTools { native, python };
+    }
+    let native = provider_native_tool_names().filter(|name| {
+        *name == refact_python_catalog::PYTHON_TOOL_NAME || has(name)
+    }).map(str::to_owned).collect();
+    let mut python = catalog_with_options(descriptions, mcp_lazy, options);
+    python.functions.retain(|function| has(&function.tool_name));
+    python.helpers.retain(|function| match function.tool_name.as_str() {
+        "mcp_search" => has("mcp_tool_search"),
+        "mcp_call" => has("mcp_call"),
+        refact_python_catalog::RUN_HELPER => has(refact_python_catalog::RUN_TOOL),
+        _ => true,
+    });
+    EffectiveTools { native, python }
+}
 
 pub const INTRO: &str = "Run Python 3 (Monty subset), including top-level await, to compose tools. The last expression is returned. Nested tools return ToolResult dictionaries (ok, data, text, files, diffs, images, error, truncated). Use result['ok'] and result['text'], not result.ok or result.text. Await async tools with named arguments; do not await synchronous helpers like read and grep. PermissionError means a call was denied; TypeError means invalid arguments. Scripts can write to ARTIFACTS_DIR; other direct file changes require an auto-approved equivalent editing tool. Call the editing tool if approval is needed. Variables persist per chat; restart clears variables, not files. If Python is stuck, call with action: hard_restart instead of code. Recovery requires approval and keeps files. A long run continues in the background; its result arrives in this chat by itself and starts your next turn. Do not poll or start another Python run while it is active.\n\n";
 

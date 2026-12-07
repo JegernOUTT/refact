@@ -608,6 +608,12 @@ impl HostFs {
     }
     fn judge(&self, rules: &Rules, p: &Path, access: Access) -> io::Result<Option<PathBuf>> {
         let write = rules.write;
+        // A pure-compute run has no read exceptions, including on other volumes.
+        if !write && rules.allow.is_empty() {
+            if let Some(reason) = &self.config.deny_read.read_only {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason.clone()));
+            }
+        }
         let entry = matches!(access, Access::Create | Access::Remove);
         let destructive = access == Access::Remove;
         if self.matches_denied_file(p, rules, !entry)? {
@@ -650,6 +656,11 @@ impl HostFs {
                     }
                 }
                 return Ok(Some(target));
+            }
+        }
+        if !write {
+            if let Some(reason) = &self.config.deny_read.read_only {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason.clone()));
             }
         }
         let mut judged = vec![resolved];
@@ -947,6 +958,16 @@ impl HostFs {
     }
     fn dispatch(&mut self, call: OsFunctionCall) -> io::Result<MontyObject> {
         let op = call.name();
+        // In a run with no filesystem access, even metadata-only operations (exists and
+        // resolve) must not consult the host. Other runs retain the per-operation policy.
+        if call.fs_primary_path().is_some()
+            && self.config.deny_read.allow_prefixes.is_empty()
+            && self.config.deny_write.allow_prefixes.is_empty()
+        {
+            if let Some(reason) = &self.config.deny_read.read_only {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason.clone()));
+            }
+        }
         let p = call.fs_primary_path().map(|p| self.resolve(p));
         let p = p.as_deref().unwrap_or(Path::new(""));
         let mutation = match &call {

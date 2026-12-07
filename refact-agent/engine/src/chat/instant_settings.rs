@@ -236,18 +236,39 @@ impl ChatSession {
     }
 
     pub(in crate::chat) fn select_send_modes(&self, gcx: &crate::global_context::GlobalContext) -> Option<Arc<FreshChatModes>> {
+        self.select_send_modes_for_admission(gcx, None)
+    }
+
+    pub(super) fn select_send_modes_for_admission(
+        &self,
+        gcx: &crate::global_context::GlobalContext,
+        prospective_scope: Option<&crate::yaml_configs::mode_scope::ModeScope>,
+    ) -> Option<Arc<FreshChatModes>> {
         if self.thread.worktree.is_some() || !super::super::draft_settings::ordinary_thread(&self.thread) {
             return None;
         }
         let state = self.settings.lock().unwrap();
-        let root = self.work_project_root.as_ref();
-        let matches_root = |modes: &&Arc<FreshChatModes>| modes.effective_project_root.as_ref() == root;
+        let root = self.send_mode_project_root().or_else(|| prospective_scope.and_then(|scope| scope.root()));
+        let matches_root = |modes: &&Arc<FreshChatModes>| modes.effective_project_root.as_ref().map(|root| root.as_path()) == root;
         let refresh = &gcx.client_state_refresh;
-        Some(state.fresh_modes.as_ref().filter(matches_root).cloned()
-            .or_else(|| refresh.committed_project_modes(root))
+        let root = root.map(std::path::Path::to_path_buf);
+        state.fresh_modes.as_ref().filter(matches_root).cloned()
+            .or_else(|| refresh.committed_project_modes(root.as_ref()))
+            .or_else(|| {
+                use crate::yaml_configs::mode_scope::ModeScope;
+                let scope = root.clone().map_or(ModeScope::Global, ModeScope::Project);
+                gcx.committed_registries.send_modes_snapshot(gcx, &scope)
+            })
             .or_else(|| state.last_admitted_modes.as_ref().filter(matches_root).cloned())
-            .or_else(|| refresh.committed_chat_modes(root))
-            .unwrap_or_else(|| refresh.shipped_snapshot(root.cloned(), root.unwrap_or(&gcx.config_dir).clone())))
+            .or_else(|| refresh.committed_chat_modes(root.as_ref()))
+            .or_else(|| {
+                let storage_root = root.clone().unwrap_or_else(|| gcx.config_dir.clone());
+                Some(refresh.shipped_snapshot(root, storage_root))
+            })
+    }
+
+    fn send_mode_project_root(&self) -> Option<&std::path::Path> {
+        self.work_project_root.as_deref().or_else(|| self.admission_scope.as_ref().and_then(|scope| scope.root()))
     }
 
     pub(crate) fn committed_dispatch_modes(&self) -> Option<Arc<FreshChatModes>> {
@@ -286,7 +307,7 @@ impl ChatSession {
         let Some(modes) = self.select_send_modes(gcx) else { return false; };
         let Some(publication) = gcx.published_chat_caps.load_full() else { return false; };
         if publication.effective_project_root() != modes.effective_project_root.as_deref()
-            || modes.effective_project_root != self.work_project_root
+            || modes.effective_project_root.as_deref() != self.send_mode_project_root()
         {
             // No same-scope committed tuple yet. Never project another project's defaults.
             return false;
@@ -656,14 +677,23 @@ impl SettingsPin {
         session: &ChatSession,
     ) -> Result<(), SettingsCheckError> {
         Self::verify_scope(app, arc, session)?;
+        self.check_pinned_settings(session)
+    }
+
+    // Used under the owner guard when installing a preamble, before transport admission.
+    pub(in crate::chat) fn verify_pinned_settings(&self, session: &ChatSession) -> Result<(), &'static str> {
+        self.check_pinned_settings(session).map_err(SettingsCheckError::reason)
+    }
+
+    fn check_pinned_settings(&self, session: &ChatSession) -> Result<(), SettingsCheckError> {
         self.verify_incarnation(session)?;
         self.check_settings(session)
     }
 
     fn verify_incarnation(&self, session: &ChatSession) -> Result<(), SettingsCheckError> {
         if self.committed_modes.as_ref().is_some_and(|modes| {
-            modes.has_workspace != session.work_project_root.is_some()
-                || (modes.has_workspace && Some(dunce::simplified(&modes.storage_root)) != session.work_project_root.as_deref())
+            modes.has_workspace != session.send_mode_project_root().is_some()
+                || (modes.has_workspace && Some(dunce::simplified(&modes.storage_root)) != session.send_mode_project_root())
                 || session.thread.worktree.is_some()
         }) {
             return Err("scope_changed".into());
@@ -1411,6 +1441,9 @@ fn finish_effects(
             changed: true
         }
     ) {
+        if patch.as_json().get("code_mode_enabled").is_some() {
+            publish_locked(session, json!({"code_mode_enabled": true}), false);
+        }
         return;
     }
     let model_changed = session.thread.model != before.old_model;
@@ -1419,6 +1452,9 @@ fn finish_effects(
         session.release_turn_only_state();
     }
     let mut params = patch.as_json();
+    if let Some(value) = params.get_mut("code_mode_enabled") {
+        *value = json!(true);
+    }
     if model_changed && staged.model.as_ref().is_some_and(|model| model.baseline.is_some()) {
         if let (Some(params), Value::Object(sampling)) = (params.as_object_mut(), sampling(&session.thread)) {
             params.extend(sampling);

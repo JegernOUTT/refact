@@ -136,6 +136,9 @@ async fn check_visibility(
     thread: &ThreadParams,
     id: &str,
 ) -> Result<(), SkillToolError> {
+    if !thread.allow_skills_tools {
+        return Err(SkillToolError::Denied("skill tools are disabled for this chat".into()));
+    }
     let c = &bridge.config;
     crate::agents::tool_authority::ensure_skill_tool(&c.app, &c.chat_id, id)
         .await

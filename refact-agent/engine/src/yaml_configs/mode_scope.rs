@@ -58,6 +58,16 @@ impl ModeScope {
     /// current workspace, or that workspace's project before any are committed.
     pub(crate) fn for_new_chat(gcx: &GlobalContext) -> Self {
         let (root, committed) = committed_fresh_modes(gcx);
+        Self::from_fresh_chat_modes(root, committed)
+    }
+
+    /// Resolves the admission scope from workspace folders already captured by the caller.
+    pub(crate) fn for_new_chat_with_folders(gcx: &GlobalContext, folders: &[PathBuf]) -> Self {
+        let (root, committed) = fresh_modes_for_folders(gcx, folders);
+        Self::from_fresh_chat_modes(root, committed)
+    }
+
+    fn from_fresh_chat_modes(root: Option<PathBuf>, committed: Option<Result<Arc<FreshChatModes>, String>>) -> Self {
         match committed {
             Some(Ok(modes)) if modes.has_workspace => Self::Project(modes.storage_root.clone()),
             Some(Ok(_)) => Self::Global,
@@ -272,8 +282,14 @@ fn committed_fresh_modes(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let root =
-        crate::http::routers::v1::client_state::refresh::effective_fresh_chat_root(gcx, &folders);
+    fresh_modes_for_folders(gcx, &folders)
+}
+
+fn fresh_modes_for_folders(
+    gcx: &GlobalContext,
+    folders: &[PathBuf],
+) -> (Option<PathBuf>, Option<Result<Arc<FreshChatModes>, String>>) {
+    let root = crate::http::routers::v1::client_state::refresh::effective_fresh_chat_root(gcx, folders);
     let committed = gcx
         .client_state_refresh
         .fresh_chat_modes_for_root(root.as_ref());
@@ -441,6 +457,7 @@ struct Full {
     registry: Arc<ProjectRegistry>,
     /// The customization cache publication it was copied from.
     published: Option<SystemTime>,
+    send_snapshot: std::sync::OnceLock<Arc<FreshChatModes>>,
 }
 
 struct Committed {
@@ -561,6 +578,23 @@ impl CommittedRegistries {
         self.registry(gcx, scope).await
     }
 
+    /// Pins a previously committed scope for Send without starting a load or reading disk.
+    pub(crate) fn send_modes_snapshot(&self, gcx: &GlobalContext, scope: &ModeScope) -> Option<Arc<FreshChatModes>> {
+        let mut scopes = self.scopes();
+        let entry = scopes.get_mut(scope)?;
+        entry.used = Instant::now();
+        let full = match (&entry.full, &entry.fresh) {
+            (Some(full), fresh) if fresh.as_ref().is_none_or(|(sequence, _)| full.sequence > *sequence) => full,
+            (_, Some((_, modes))) => return Some(modes.clone()),
+            _ => return None,
+        };
+        Some(full.send_snapshot.get_or_init(|| {
+            let root = scope.root().map(Path::to_path_buf);
+            let storage_root = root.clone().unwrap_or_else(|| gcx.config_dir.clone());
+            gcx.client_state_refresh.modes_snapshot(root, storage_root, full.registry.clone())
+        }).clone())
+    }
+
     async fn modes(&self, gcx: &Arc<GlobalContext>, scope: &ModeScope) -> Option<CommittedModes> {
         if let Some(registry) = self.from_published(gcx, scope) {
             return Some(CommittedModes::Registry(registry));
@@ -598,6 +632,7 @@ impl CommittedRegistries {
             sequence,
             registry: Arc::new(cached.registry.clone()),
             published: Some(cached.last_scan),
+            send_snapshot: Default::default(),
         };
         drop(cache);
         Some(self.commit(gcx, scope, full))
@@ -664,6 +699,7 @@ impl CommittedRegistries {
             sequence,
             registry: Arc::new(loaded),
             published: None,
+            send_snapshot: Default::default(),
         })
     }
 
@@ -808,6 +844,7 @@ mod tests {
             sequence: sequence.unwrap_or_else(|| committed.next()),
             registry: Arc::new(ProjectRegistry::default()),
             published: None,
+            send_snapshot: Default::default(),
         }
     }
 

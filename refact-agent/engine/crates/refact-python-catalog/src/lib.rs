@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const PYTHON_TOOL_NAME: &str = "python";
+pub const AVAILABLE_TOOLS_HELPER: &str = "available_tools";
 pub const SKILL_SEARCH: &str = "skill_search";
 pub const SKILL_INSTALL: &str = "skill_install";
 pub const SKILL_DIAGNOSE: &str = "skill_diagnose";
@@ -13,8 +14,9 @@ pub const SKILL_INSPECT: &str = "skill_inspect";
 pub const SKILL_ENABLE: &str = "skill_enable";
 pub const SKILL_TOOL_SEARCH: &str = "skill_tool_search";
 pub const SKILL_TOOL_CALL: &str = "skill_tool_call";
+/// Tools excluded from generic Python bindings, in native declaration order.
 pub const NATIVE_ONLY_TOOLS: &[&str] = &[
-    "python",
+    PYTHON_TOOL_NAME,
     "ask_questions",
     "set_goal",
     "update_goal",
@@ -32,6 +34,12 @@ pub const NATIVE_ONLY_TOOLS: &[&str] = &[
     "mcp_call",
     "agent_finish",
 ];
+
+/// The fixed provider-facing native declaration order excludes MCP proxies;
+/// their dedicated Python helpers are the model's MCP entrypoints.
+pub fn provider_native_tool_names() -> impl Iterator<Item = &'static str> {
+    NATIVE_ONLY_TOOLS.iter().copied().filter(|name| !matches!(*name, "mcp_tool_search" | "mcp_call"))
+}
 const CONSTANTS: &[&str] = &[
     "PROJECT_ROOT",
     "CHAT_ID",
@@ -45,6 +53,7 @@ const CONSTANTS: &[&str] = &[
 const HELPERS: &[&str] = &[
     "help",
     "tools",
+    AVAILABLE_TOOLS_HELPER,
     "host_path",
     "virtual_path",
     "mcp_search",
@@ -965,6 +974,12 @@ fn helper_functions(lazy: bool, llm: bool, run: bool) -> Vec<CatalogFunction> {
             false,
         ),
         (
+            AVAILABLE_TOOLS_HELPER,
+            "List available native tool names and callable Python function names separately.",
+            json!({"type":"object","properties":{}}),
+            false,
+        ),
+        (
             "host_path",
             "Translate a virtual path to a host path.",
             json!({"type":"object","properties":{"p":{"type":"string"}},"required":["p"]}),
@@ -1301,7 +1316,7 @@ fn function_help(f: &CatalogFunction, used: &BTreeSet<String>) -> String {
 const CONVENTIONS: &str = "# Await every tool call; arguments are keyword-only and omitted optional arguments default to None. Nested object arguments are plain dicts.\n";
 const ENVELOPE: &str = "# ToolResult = {ok: bool, data: the tool's structured result or None, text: str, files: list[{path: str, line1: int, line2: int, content: str}], diffs: list[dict], images: list[{image: str, index: int}], images_dropped: int, error: str | None, truncated: bool}. Check ok and truncated.\n";
 const CONSTANTS_TEXT: &str = "# Constants: PROJECT_ROOT, CHAT_ID, WORKSPACE_DIR, ARTIFACTS_DIR, RUNS_DIR, RUN_ID, RUN_DIR: str; PARENT_ARTIFACTS_DIR: str | None (None without a parent or when the parent has no Python workspace yet).\n";
-const HELPERS_TEXT: &str = "def help(name: str | None = None) -> str: ...  # one function's full typed signature, parameter docs and data types; no name: the function index\ndef tools() -> list[str]: ...\ndef host_path(p: str) -> str: ...\ndef virtual_path(p: str) -> str: ...\ndef read(path: str, start: int = 1, end: int | None = None, *, numbered: bool = True) -> str: ...  # lines start..end of a text file (1-based, inclusive; start=-N: last N lines) as \"  12 | text\"; numbered=False: the exact text\ndef grep(pattern: str, path: str = \".\", *, context: int = 0, glob: str | None = None, ignore_case: bool = False, limit: int = 200, data: bool = False) -> str | dict: ...  # regex search in a file or directory (search_pattern syntax and ignore rules): \"path:line: text\" lines\ndef replace(path: str, old: str, new: str, *, count: int = 1) -> str: ...  # exact-text edit; ValueError unless exactly count matches (0: all, at least one); returns a unified diff\n";
+const HELPERS_TEXT: &str = "def help(name: str | None = None) -> str: ...  # one function's full typed signature, parameter docs and data types; no name: the function index\ndef tools() -> list[str]: ...\ndef available_tools() -> dict[str, list[str]]: ...  # native and Python names, under keys native and python\ndef host_path(p: str) -> str: ...\ndef virtual_path(p: str) -> str: ...\ndef read(path: str, start: int = 1, end: int | None = None, *, numbered: bool = True) -> str: ...  # lines start..end of a text file (1-based, inclusive; start=-N: last N lines) as \"  12 | text\"; numbered=False: the exact text\ndef grep(pattern: str, path: str = \".\", *, context: int = 0, glob: str | None = None, ignore_case: bool = False, limit: int = 200, data: bool = False) -> str | dict: ...  # regex search in a file or directory (search_pattern syntax and ignore rules): \"path:line: text\" lines\ndef replace(path: str, old: str, new: str, *, count: int = 1) -> str: ...  # exact-text edit; ValueError unless exactly count matches (0: all, at least one); returns a unified diff\n";
 const MCP_STUB: &str = "async def mcp_search(*, query: str) -> ToolResult[Any]: ...\nasync def mcp_call(*, tool_name: str, args: dict[str, Any]) -> ToolResult[Any]: ...\n";
 const FUNCTIONS_HEADER: &str = "# Tool functions are async and take keyword arguments: the same arguments as the direct tool of the same name. Each returns ToolResult. name(a, b, …) lists the required arguments; … means optional ones exist. After -> come the keys of data: key? may be missing or None, key[] is a list, key[{…}] a list of dicts, key{…} a dict, {*} arbitrary keys. help(\"name\") prints the full typed signature and data types.\n";
 

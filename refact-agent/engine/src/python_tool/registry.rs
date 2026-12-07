@@ -73,7 +73,7 @@ struct Session {
     max_state_bytes: u64,
     last_run_id: String,
     reset_reason: Option<String>,
-    project_root: PathBuf,
+    spawned_root: PathBuf,
     last_bytes: Option<u64>,
     /// A run reached the worker since the last save.
     dirty: bool,
@@ -347,6 +347,29 @@ impl KernelRegistry {
             }
         }
     }
+    pub(super) async fn require_worker_ready(
+        &self,
+        chat_id: &str,
+        root: &Path,
+        memory_limit_bytes: u64,
+    ) -> Result<(), String> {
+        check_worker_cwd(root).map_err(|failure| failure.detail)?;
+        let slot = self.0.slots.lock().unwrap().get(chat_id).cloned();
+        if let Some(slot) = slot {
+            if let Ok(session) = slot.session.try_lock() {
+                if slot.has_live_worker() && session.spawned_root == root {
+                    return Ok(());
+                }
+            }
+        }
+        // Probe the real backend without opening, resetting or consuming the chat’s saved state.
+        let mut client = spawn_worker(self.0.backend, root, memory_limit_bytes)
+            .map_err(|failure| failure.detail)?;
+        ready(&mut client, root)
+            .await
+            .map_err(|error| format!("Python worker unavailable: {error}"))
+    }
+
     fn spawn_worker(
         &self,
         slot: &Slot,
@@ -431,7 +454,7 @@ impl KernelRegistry {
                         max_state_bytes: 0,
                         last_run_id: String::new(),
                         reset_reason: None,
-                        project_root: PathBuf::new(),
+                        spawned_root: PathBuf::new(),
                         last_bytes: None,
                         dirty: false,
                         oversize_capture: None,
@@ -796,7 +819,6 @@ impl SessionLease {
         }
         s.workspace = Some(workspace.clone());
         s.max_state_bytes = settings.python_max_state_bytes;
-        s.project_root = root.clone();
         if restart {
             self.slot.invalidate_publication();
             crate::chat::trajectory_archive::with_trajectory_mutation_lock(workspace.clear_state()).await?;
@@ -825,8 +847,6 @@ impl SessionLease {
         s.client = Some(client);
         s.dirty = false;
         s.keep_saved = false;
-        self.slot.live.store(true, Ordering::SeqCst);
-        self.registry.schedule_idle_recycle();
         let (restored, note) =
             match start_worker(s, &self.slot, &workspace, restart, &self.registry, &spawn).await {
                 Ok(started) => started,
@@ -840,6 +860,9 @@ impl SessionLease {
                     return Err(e);
                 }
             };
+        s.spawned_root = root;
+        self.slot.live.store(true, Ordering::SeqCst);
+        self.registry.schedule_idle_recycle();
         let start = SessionStart {
             restored,
             reset_reason: s.reset_reason.take(),

@@ -1,4 +1,5 @@
 pub(crate) const SUBAGENT_FORCE_TOOLS: &[&str] = &[
+    "python",
     "progress_report",
     "agents_overview",
     "agent_message",
@@ -9,7 +10,8 @@ use std::collections::BTreeSet;
 
 use crate::app_state::AppState;
 use crate::subchat::ToolsPolicy;
-use crate::tools::tools_list::get_tools_for_mode;
+use crate::tools::tools_list::{get_tools_for_mode_in_scope, ToolCatalogIntent};
+use crate::yaml_configs::mode_scope::{ModeScope, ScopeBinding};
 
 pub(crate) fn canonical(name: &str) -> String {
     let name = name.trim();
@@ -119,7 +121,7 @@ pub(crate) async fn current_ceiling(
     child_mode: &str,
 ) -> Result<ToolsPolicy, String> {
     let parent = app.chat.sessions.read().await.get(parent_id).cloned();
-    let (mode, parent_model, command_tools) = if let Some(parent) = &parent {
+    let (mode, parent_model, command_tools, parent_thread, binding) = if let Some(parent) = &parent {
         let parent = parent.lock().await;
         if parent.closed {
             return Err("parent tool authority is unavailable".into());
@@ -128,14 +130,25 @@ pub(crate) async fn current_ceiling(
             parent.thread.mode.clone(),
             parent.thread.model.clone(),
             parent.active_command.allowed_tools.clone(),
+            Some(parent.thread.clone()),
+            Some(ScopeBinding::of(&parent)),
         )
     } else {
-        (child_mode.to_string(), model.to_string(), Vec::new())
+        (child_mode.to_string(), model.to_string(), Vec::new(), None, None)
     };
-    let mut names: BTreeSet<String> = get_tools_for_mode(app.gcx.clone(), &mode, Some(model))
+    let scope = binding.map_or_else(|| ModeScope::for_new_chat(&app.gcx), |b| b.resolve(&app.gcx));
+    let mut names: BTreeSet<String> = get_tools_for_mode_in_scope(
+        app.gcx.clone(), &scope, &mode, Some(model), ToolCatalogIntent::Policy,
+    )
         .await
         .into_iter()
-        .map(|tool| tool.tool_description().name)
+        .map(|tool| tool.tool_description())
+        .filter(|tool| {
+            parent_thread.as_ref().is_none_or(|thread| {
+                crate::python_tool::catalog_binding::family_allows(thread, tool)
+            })
+        })
+        .map(|tool| tool.name)
         .collect();
     if let Some(parent) = &parent {
         let parent = parent.lock().await;
@@ -143,7 +156,9 @@ pub(crate) async fn current_ceiling(
     }
     let mut ceiling = ToolsPolicy::from_option(Some(names.into_iter().collect()));
     if !parent_model.is_empty() && parent_model != model {
-        let parent_names = get_tools_for_mode(app.gcx.clone(), &mode, Some(&parent_model))
+        let parent_names = get_tools_for_mode_in_scope(
+            app.gcx.clone(), &scope, &mode, Some(&parent_model), ToolCatalogIntent::Policy,
+        )
             .await
             .into_iter()
             .map(|tool| tool.tool_description().name)
@@ -184,13 +199,17 @@ pub(crate) async fn child_launch_ceiling(
         ToolsPolicy::None => Vec::new(),
         ToolsPolicy::All => return Err("concrete parent authority unavailable".into()),
     };
+    add_subagent_minimum(&mut tools);
+    Ok(ToolsPolicy::Only(tools))
+}
+
+pub(crate) fn add_subagent_minimum(tools: &mut Vec<String>) {
     for name in SUBAGENT_FORCE_TOOLS {
         if !tools.iter().any(|tool| tool == name) {
             tools.push((*name).into());
         }
     }
     tools.sort();
-    Ok(ToolsPolicy::Only(tools))
 }
 
 pub(crate) async fn freeze(
@@ -232,6 +251,10 @@ pub(crate) fn allows_dispatch(policy: &ToolsPolicy, tool_name: &str) -> bool {
 }
 
 pub(crate) async fn ensure_skill_tool(app: &AppState, chat_id: &str, name: &str) -> Result<(), String> {
+    if name == refact_python_catalog::PYTHON_TOOL_NAME {
+        // Python is the native interpreter, not a grant for its host bindings.
+        return Ok(());
+    }
     if let Some(session) = app.chat.sessions.committed_session(chat_id) {
         if !session.lock().await.skill_allows_tool(name) {
             return Err(format!("Tool '{name}' is outside active skill restrictions"));
@@ -268,11 +291,12 @@ pub(crate) async fn ensure_context_tool(
             intersect(ceiling, &config.tools)
         }));
     }
-    let allowed = ceiling.as_ref().is_none_or(|ceiling| {
-        ceiling.allows_tool(registered_name)
-            || (matches!(registered_name, "mcp_call" | "mcp_tool_search")
-                && allows_dispatch(ceiling, registered_name))
-    });
+    let allowed = registered_name == refact_python_catalog::PYTHON_TOOL_NAME
+        || ceiling.as_ref().is_none_or(|ceiling| {
+            ceiling.allows_tool(registered_name)
+                || (matches!(registered_name, "mcp_call" | "mcp_tool_search")
+                    && allows_dispatch(ceiling, registered_name))
+        });
     if allowed {
         Ok(())
     } else {
@@ -285,9 +309,38 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn child_grant_uses_the_bound_parent_project_not_the_fresh_chat_project() {
+        use crate::yaml_configs::customization_registry::tests::commit_project_registry;
+        let (gcx, app, parent, a) = crate::agents::tests::app_with_parent_session("bound-grant").await;
+        let b = tempfile::tempdir().unwrap();
+        let a = a.path().canonicalize().unwrap();
+        let b_root = b.path().canonicalize().unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![a.clone(), b_root.clone()];
+        for (root, tool) in [(&a, "cat"), (&b_root, "tree")] {
+            let dir = root.join(".refact/modes");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("local.yaml"), format!(
+                "schema_version: 1\nid: local\ntitle: Local\nprompt: Local\ntools: [{tool}]\n"
+            )).unwrap();
+            commit_project_registry(&gcx, root).await;
+        }
+        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
+        assert_eq!(ModeScope::for_new_chat(&gcx).root(), Some(a.as_path()));
+        {
+            let mut live = parent.lock().await;
+            live.work_project_root = Some(b_root);
+            live.thread.mode = "local".into();
+        }
+        let grant = child_launch_ceiling(&app, "bound-grant", "model", "local").await.unwrap();
+        assert!(grant.allows_tool("tree"));
+        assert!(!grant.allows_tool("cat"));
+    }
+
+    #[tokio::test]
     async fn public_child_ceiling_keeps_child_toolset_when_parent_revokes_other_tools() {
         let (_gcx, app, parent, _workspace) =
             crate::agents::tests::app_with_parent_session("public-tool-parent").await;
+        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&app.gcx).await;
         parent.lock().await.active_command.allowed_tools = vec!["cat".into()];
         let accepted = child_launch_ceiling(&app, "public-tool-parent", "model", "agent")
             .await
@@ -320,6 +373,7 @@ mod tests {
     async fn registered_dispatch_enforces_deny_all_and_exact_alias_target() {
         let (_gcx, app, parent, _workspace) =
             crate::agents::tests::app_with_parent_session("dispatch-parent").await;
+        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&app.gcx).await;
         let context = std::sync::Arc::new(tokio::sync::Mutex::new(
             crate::at_commands::at_commands::AtCommandsContext::new_from_app(
                 app.clone(),
@@ -345,6 +399,8 @@ mod tests {
             .await;
         for ceiling in [ToolsPolicy::None, ToolsPolicy::Only(vec!["cat".into()])] {
             context.lock().await.child_tool_ceiling = Some(ceiling);
+            assert!(ensure_context_tool(&context, "python").await.is_ok());
+            assert!(ensure_context_tool(&context, "shell").await.is_err());
             for with_pool in [false, true] {
                 let result = app
                     .tool_registry
@@ -431,6 +487,7 @@ mod tests {
     async fn parent_command_and_mode_are_independent_ceilings() {
         let (_gcx, app, parent, _workspace) =
             crate::agents::tests::app_with_parent_session("tools-parent").await;
+        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&app.gcx).await;
         parent.lock().await.thread.mode = "agent".into();
         let frozen = freeze(&app, "tools-parent", "model", "agent", &ToolsPolicy::All)
             .await
@@ -479,6 +536,7 @@ mod tests {
         use crate::agents::types::{BgAgentKind, CreateAgentRequest};
         let (_gcx, app, _parent, _workspace) =
             crate::agents::tests::app_with_parent_session("nested-root").await;
+        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&app.gcx).await;
         let (record, _, _) = app
             .agents
             .create(CreateAgentRequest {

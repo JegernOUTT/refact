@@ -21,6 +21,16 @@ fn answer(text: &str, input: usize, output: usize) -> ChoiceFinal {
     }
 }
 
+fn requested_tools(calls: &[(&str, &str, Value)], input: usize, output: usize) -> ChoiceFinal {
+    ChoiceFinal {
+        tool_calls_raw: calls.iter().map(|(id, name, args)| json!({
+            "id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}
+        })).collect(),
+        finish_reason: Some("tool_calls".into()),
+        ..answer("", input, output)
+    }
+}
+
 fn model(id: &str) -> Arc<crate::caps::ChatModelRecord> {
     Arc::new(crate::caps::ChatModelRecord {
         base: crate::caps::BaseModelRecord {
@@ -103,6 +113,15 @@ impl Llm {
     fn stop(&self, id: &str) {
         self.app.python_tool.stop_run(&self.chat, id).unwrap();
     }
+
+    async fn enable_light_tools(&self) {
+        let mut state = self.app.gcx.caps_state.write().await;
+        let mut caps = (**state.caps.as_ref().unwrap()).clone();
+        let mut capable = (*model("cheap/light")).clone();
+        capable.supports_tools = true;
+        caps.chat_models.insert(capable.base.id.clone(), Arc::new(capable));
+        state.caps = Some(Arc::new(caps));
+    }
 }
 
 fn python_of(messages: &[crate::call_validation::ChatMessage]) -> Value {
@@ -184,8 +203,12 @@ async fn llm_fixture_in(chat: &str, settings: &str, fixture_tools: bool) -> Llm 
         )
         .await;
     }
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(
+        &app.gcx, &dir.path().join("project"),
+    ).await;
     let mut session = crate::chat::types::ChatSession::new(chat.into());
     session.thread.model = "model".into();
+    session.work_project_root = Some(dir.path().join("project"));
     app.chat
         .sessions
         .write()
@@ -241,10 +264,15 @@ async fn llm_returns_text_usage_and_records_everywhere() {
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0].model_id, "cheap/light");
         assert_eq!(sent[1].model_id, "model");
-        let roles: Vec<_> = sent[0].messages.iter().map(|m| m.role.as_str()).collect();
-        assert_eq!(roles, ["system", "user"]);
-        assert_eq!(sent[0].messages[1].content.content_text_only(), "Capital of France?");
-        assert!(sent[0].tools.as_ref().is_none_or(|t| t.is_empty()));
+        for request in &sent {
+            assert_eq!(request.messages[0].role, "system");
+            assert_eq!(request.messages[0].content.content_text_only(), crate::chat::prompts::BASE_SYSTEM_PROMPT);
+            assert_eq!(request.messages.iter().filter(|m| m.role == "system").count(), 1);
+            assert!(request.tools.as_ref().is_none_or(|t| t.is_empty()));
+        }
+        assert_eq!(sent[0].messages.last().unwrap().content.content_text_only(), "Capital of France?");
+        assert!(sent[0].messages.iter().any(|m| m.role == "cd_instruction" && m.content.content_text_only() == "Be brief."));
+        assert!(!sent[1].messages.iter().any(|m| m.content.content_text_only().contains("Be brief.")));
         let calls = python["calls"].as_array().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0]["tool"], "llm");
@@ -313,12 +341,145 @@ async fn schema_answers_are_parsed_validated_and_retried_once() {
         assert!(value[2]["error"].as_str().unwrap().starts_with("response did not match schema: "));
         let sent = llm.requests();
         assert_eq!(sent.len(), 5);
-        assert!(sent[0].messages[0].content.content_text_only().contains("JSON Schema"));
+        assert!(sent.iter().all(|request| {
+            request.messages[0].content.content_text_only() == crate::chat::prompts::BASE_SYSTEM_PROMPT
+                && request.messages.iter().any(|m| m.role == "cd_instruction" && m.content.content_text_only().contains("JSON Schema"))
+        }));
         assert!(sent[2].messages.last().unwrap().content.content_text_only().contains("did not match"));
         assert_eq!(python["calls"][2]["status"], "failed");
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(python_llm_backend)]
+async fn tool_capable_llm_runs_pure_python_with_stable_declarations_and_no_parent_state() {
+    let llm = llm_fixture("pyllm-isolated-python", "").await;
+    llm.enable_light_tools().await;
+    llm.reply(vec![
+        requested_tools(&[
+            ("calculate", "python", json!({"code": "result = [6 * 7]\ntry:\n    caller_secret\n    result.append(False)\nexcept NameError:\n    result.append(True)\ntry:\n    llm\n    result.append(False)\nexcept NameError:\n    result.append(True)\nresult"})),
+            ("background", "python", json!({"code": "print('must not execute')", "run_in_background": true})),
+            ("denied", "activate_skill", json!({})),
+        ], 11, 7),
+        answer("computed", 17, 2),
+    ], None);
+    let history = [crate::python_tool::llm::user_message("PARENT_HISTORY_SENTINEL")];
+    let python = llm.run_with_history(&history, "isolated-python",
+        "caller_secret = 'PARENT_GLOBAL_SENTINEL'\nawait llm('Compute.', system='Task instructions only.', max_tokens=300)",
+    ).await;
+    let value = result(&python);
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["text"], "computed");
+    assert_eq!(value["usage"], json!({"input_tokens":28,"output_tokens":9}));
+    assert_eq!(python["llm"]["calls"], 1);
+    let sent = llm.requests();
+    assert_eq!(sent.len(), 2);
+    let canonical_tools = crate::tools::tools_list::provider_tool_specs(true);
+    assert!(canonical_tools.iter().any(|tool| tool["function"]["name"] == "python"));
+    for request in &sent {
+        assert_eq!(request.messages[0].content.content_text_only(), crate::chat::prompts::BASE_SYSTEM_PROMPT);
+        assert_eq!(request.messages.iter().filter(|m| m.role == "system").count(), 1);
+        assert_eq!(request.tools.as_ref(), Some(&canonical_tools));
+        assert!(request.previous_response_id.is_none());
+        assert!(request.messages.iter().all(|m| !m.content.content_text_only().contains("PARENT_")));
+        assert!(request.messages.iter().any(|m| m.role == "cd_instruction" && m.content.content_text_only() == "Task instructions only."));
+    }
+    assert_eq!((sent[0].params.max_tokens, sent[1].params.max_tokens), (300, 293));
+    let result_for = |id: &str| {
+        sent[1].messages.iter().find(|message| message.role == "tool" && message.tool_call_id == id)
+            .unwrap_or_else(|| panic!("missing tool result for {id:?}"))
+    };
+    let computed = result_for("calculate").content.content_text_only();
+    let compact: String = computed.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(compact.contains("[42,true,true]"), "{computed}");
+    assert!(result_for("background").content.content_text_only().contains("only supports foreground Python"));
+    assert_eq!(result_for("denied").tool_failed, Some(true));
+    let stream_id = crate::python_tool::llm::llm_stream_id(&llm.chat, python["run_id"].as_str().unwrap(), 1);
+    assert!(!llm.app.python_tool.registry.session_status(&stream_id).live);
+    assert!(llm.app.chat.sessions.read().await.get(&stream_id).is_none());
+    let next = llm.run("outer-still-live", "caller_secret").await;
+    assert_eq!(result(&next), "PARENT_GLOBAL_SENTINEL");
+}
+
+#[tokio::test]
+#[serial_test::serial(python_llm_backend)]
+async fn tool_capable_llm_uses_the_callers_project_not_the_fresh_chat_default() {
+    let llm = llm_fixture("pyllm-two-projects", "").await;
+    llm.enable_light_tools().await;
+    let admitted = llm.dir.path().join("project");
+    let fresh = llm.dir.path().join("other-project");
+    std::fs::create_dir_all(fresh.join(".refact")).unwrap();
+    *llm.app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![fresh.clone(), admitted.clone()];
+    assert_eq!(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&llm.app.gcx).root(), Some(fresh.as_path()));
+    crate::python_tool::workspace::arm_save_fault(&fresh, "ready_timeout");
+    llm.reply(vec![
+        requested_tools(&[("root", "python", json!({"code": "PROJECT_ROOT"}))], 2, 1),
+        answer("done", 4, 1),
+    ], None);
+    let python = llm.run("project-bound", "await llm('What is the current project?')").await;
+    // If admission used the fresh project's worker, it would consume the armed failure
+    // and never send the first request. Consume the fault before making other assertions.
+    let unused_fresh_fault = crate::python_tool::workspace::interrupted(&fresh, "ready_timeout");
+    assert!(unused_fresh_fault, "fresh-project Python worker was contacted: {python}");
+    assert_eq!(result(&python)["ok"], true, "{python}");
+    let sent = llm.requests();
+    assert_eq!(sent.len(), 2);
+    let root = sent[1].messages.iter().find(|m| m.role == "tool" && m.tool_call_id == "root").unwrap();
+    let content = root.content.content_text_only();
+    assert_ne!(root.tool_failed, Some(true), "{content}");
+    let expected = refact_python_kernel::hostfs::virtual_path(
+        &std::fs::canonicalize(admitted).unwrap(),
+        if cfg!(windows) { refact_python_kernel::hostfs::Platform::Windows } else { refact_python_kernel::hostfs::Platform::Unix },
+    );
+    assert!(content.contains(&expected), "expected {expected:?}: {content}");
+}
+
+#[tokio::test]
+#[serial_test::serial(python_llm_backend)]
+async fn tool_capable_llm_fails_if_its_last_turn_is_not_an_answer() {
+    let llm = llm_fixture("pyllm-terminal-tool-call", "").await;
+    llm.enable_light_tools().await;
+    llm.reply(vec![
+        requested_tools(&[("first", "python", json!({"code": "2 + 2"}))], 5, 1),
+        requested_tools(&[("last", "python", json!({"code": "5 + 5"}))], 7, 2),
+    ], None);
+    let python = llm.run("bounded-python", "await llm('Compute.')").await;
+    let value = result(&python);
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["usage"], json!({"input_tokens":12,"output_tokens":3}));
+    assert!(value["error"].as_str().unwrap().contains("instead of a final answer"));
+    assert_eq!(llm.requests().len(), 2);
+    let stream_id = crate::python_tool::llm::llm_stream_id(&llm.chat, python["run_id"].as_str().unwrap(), 1);
+    let jobs = llm.app.runtime.tool_jobs.list(Some(&stream_id));
+    assert!(jobs.iter().all(|(job, _)| job.receipt.binding.tool_call_id != "last"));
+}
+
+#[tokio::test]
+#[serial_test::serial(python_llm_backend)]
+async fn stopping_nested_python_drains_the_foreground_job_before_returning() {
+    let llm = llm_fixture("pyllm-stop-nested-python", "").await;
+    llm.enable_light_tools().await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    llm.replies(vec![Ok(requested_tools(&[("slow", "python", json!({"code": "2 + 2"}))], 5, 1))], None, Some(gate.clone()));
+    let worker = llm.spawn_run("stop-nested", "await llm('Compute.')");
+    until("the first provider request", || llm.concurrency().0 == 1).await;
+    let root = llm.dir.path().join("project");
+    let pause = crate::python_tool::workspace::arm_pause(&root, "before_run_privacy");
+    gate.add_permits(1);
+    pause.reached().await;
+    llm.stop("stop-nested");
+    pause.release();
+    let python = worker.await.unwrap();
+    assert_eq!(python["status"], "cancelled", "{python}");
+    assert_eq!(python["calls"][0]["status"], "cancelled", "{python}");
+    assert_eq!(python["llm"]["input_tokens"], 5);
+    assert_eq!(python["llm"]["output_tokens"], 1);
+    assert_eq!(llm.requests().len(), 1);
+    let stream_id = crate::python_tool::llm::llm_stream_id(&llm.chat, python["run_id"].as_str().unwrap(), 1);
+    assert!(!llm.app.python_tool.registry.session_status(&stream_id).live);
+    assert!(llm.app.runtime.tool_jobs.list(Some(&stream_id)).iter().all(|(job, _)| job.status.is_terminal()));
 }
 
 #[tokio::test]

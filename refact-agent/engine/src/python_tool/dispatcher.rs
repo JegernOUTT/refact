@@ -720,6 +720,16 @@ impl NestedDispatcher {
             ));
         }
         record.tool = tool.into();
+        if !c.thread.allow_mcp_tools
+            && (super::catalog_binding::is_mcp_proxy(tool)
+                || c.tool_catalog.as_ref().is_some_and(|catalog| {
+                    catalog.index.tools.iter().any(|entry| {
+                        entry.name == tool && crate::tools::tools_list::is_mcp_tool(entry)
+                    })
+                }))
+        {
+            return Err(("PermissionError", "MCP tools are disabled for this chat".into(), false));
+        }
         if c.tool_catalog
             .as_ref()
             .is_some_and(|catalog| !catalog.index.tools.iter().any(|entry| entry.name == tool))

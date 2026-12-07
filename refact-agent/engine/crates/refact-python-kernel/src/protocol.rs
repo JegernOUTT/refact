@@ -7,8 +7,8 @@ pub struct PathDenyRules {
     pub files: Vec<std::path::PathBuf>,
     #[serde(default)]
     pub allow_prefixes: Vec<std::path::PathBuf>,
-    /// Write rules only: every write outside the allow prefixes raises PermissionError with
-    /// this text, ahead of every other rule.
+    /// Deny access outside allow prefixes with this message. Writes check this before
+    /// touching the path; reads check it before resolving denied paths.
     #[serde(default)]
     pub read_only: Option<String>,
     /// Auto-approved script writes outside the write allow prefixes. Production sets both fields.

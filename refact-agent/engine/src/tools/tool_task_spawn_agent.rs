@@ -1298,6 +1298,7 @@ pub(crate) async fn rollback_retain(
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FirstLaunchWorkerSettings {
     code_mode_enabled: Option<bool>,
+    module_grants: Option<(bool, bool)>,
 }
 
 impl FirstLaunchWorkerSettings {
@@ -1318,7 +1319,10 @@ impl FirstLaunchWorkerSettings {
         {
             return Self::default();
         }
-        Self { code_mode_enabled: planner.thread.code_mode_enabled }
+        Self {
+            code_mode_enabled: planner.thread.code_mode_enabled,
+            module_grants: Some((planner.thread.allow_mcp_tools, planner.thread.allow_skills_tools)),
+        }
     }
 
     pub(crate) fn apply(self, thread: &mut ThreadParams) {
@@ -1326,6 +1330,10 @@ impl FirstLaunchWorkerSettings {
         // worker snapshot. Unset leaves the worker-specific default intact.
         if let Some(enabled) = self.code_mode_enabled {
             thread.code_mode_enabled = Some(enabled);
+        }
+        if let Some((mcp, skills)) = self.module_grants {
+            thread.allow_mcp_tools = mcp;
+            thread.allow_skills_tools = skills;
         }
     }
 }
@@ -1384,6 +1392,9 @@ pub(crate) fn build_agent_thread_params(
         skills_status: None,
         auto_enrichment_enabled: None,
         code_mode_enabled: Some(true),
+        allow_mcp_tools: true,
+        allow_skills_tools: true,
+        model_contract_version: refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION,
         buddy_meta: None,
         auto_compact_enabled: None,
         frozen_request_prefix: None,
@@ -2125,6 +2136,18 @@ mod tests {
         assert_eq!(params.frozen_request_prefix, None);
         assert_eq!(params.mode, "task_agent");
         assert_eq!(params.parent_id.as_deref(), Some("planner-chat-1"));
+        assert_eq!(params.model_contract_version, refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION);
+        assert!(params.allow_mcp_tools);
+        assert!(params.allow_skills_tools);
+        let mut worker = params;
+        FirstLaunchWorkerSettings {
+            code_mode_enabled: None,
+            module_grants: Some((false, true)),
+        }.apply(&mut worker);
+        assert!(!worker.allow_mcp_tools);
+        assert!(worker.allow_skills_tools);
+        assert_eq!(worker.mode, "task_agent");
+        assert_eq!(worker.parent_id.as_deref(), Some("planner-chat-1"));
     }
 
     fn test_card(id: &str, column: &str, worktree: Option<String>) -> BoardCard {

@@ -47,7 +47,6 @@ export type OrdinarySettingsPatch = {
   auto_compression_cap?: number | null;
   include_project_info?: boolean;
   auto_enrichment_enabled?: boolean | null;
-  code_mode_enabled?: boolean | null;
   auto_compact_enabled?: boolean | null;
   boost_reasoning?: boolean | null;
   reasoning_effort?: string | null;
@@ -89,6 +88,7 @@ export type EffectiveDraftSettings = EffectiveGenerationSettings & {
   tool_use?: string;
   parallel_tool_calls?: boolean | null;
   auto_enrichment_enabled?: boolean | null;
+  /** Legacy response metadata; not sent as a setting. */
   code_mode_enabled?: boolean | null;
   auto_compact_enabled?: boolean | null;
 };

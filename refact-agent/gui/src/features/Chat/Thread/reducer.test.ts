@@ -12,11 +12,6 @@ import {
   restoreChat,
   createChatWithId,
 } from "./actions";
-import {
-  selectCodeModeEnabledById,
-  selectCodeModeStatusById,
-} from "./selectors";
-import { store } from "../../../app/store";
 import type {
   ChatEventEnvelope,
   DeltaOp,
@@ -754,11 +749,10 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
     });
   });
 
-  describe("Code mode", () => {
-    const enabled = (chat: Chat, id: string) =>
-      selectCodeModeEnabledById({ ...store.getState(), chat }, id);
-    const status = (chat: Chat, id: string) =>
-      selectCodeModeStatusById({ ...store.getState(), chat }, id);
+  describe("legacy Code Mode metadata", () => {
+    const preference = (chat: Chat, id: string) =>
+      chat.threads[id]?.thread.code_mode_enabled;
+    const status = (chat: Chat, id: string) => chat.threads[id]?.code_mode;
 
     const snapshot = (
       id: string,
@@ -789,17 +783,14 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
       messages: [],
     });
 
-    test("defaults new chats on but takes server snapshots as authoritative", () => {
-      expect(enabled(initialState, chatId)).toBe(true);
-      const id = "identified-new-chat";
-      const newChat = chatReducer(
-        initialState,
-        createChatWithId({ id, isNewChat: true }),
-      );
-      expect(enabled(newChat, id)).toBe(true);
+    test("does not synthesize local values but reads authoritative snapshots", () => {
+      expect(preference(initialState, chatId)).toBeUndefined();
+      const id = "identified-chat";
+      const newChat = chatReducer(initialState, createChatWithId({ id }));
+      expect(preference(newChat, id)).toBeUndefined();
       const event = snapshot(chatId);
       let state = chatReducer(initialState, applyChatEvent(event));
-      expect(enabled(state, chatId)).toBe(false);
+      expect(preference(state, chatId)).toBeUndefined();
       for (const [index, value] of [false, true, null].entries()) {
         state = chatReducer(
           state,
@@ -809,11 +800,11 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
             thread: { ...event.thread, code_mode_enabled: value },
           }),
         );
-        expect(enabled(state, chatId)).toBe(value ?? false);
+        expect(preference(state, chatId)).toBe(value);
       }
     });
 
-    test("treats omitted values on old chats as off and merges restores and thread updates", () => {
+    test("preserves omitted, explicit null, and boolean values across restore and thread updates", () => {
       const id = "old-chat";
       const record = {
         id,
@@ -825,33 +816,33 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
         updatedAt: "",
       };
       let state = chatReducer(initialState, restoreChat(record));
-      expect(enabled(state, id)).toBe(false);
+      expect(preference(state, id)).toBeUndefined();
       state = chatReducer(state, applyChatEvent(snapshot(id)));
-      expect(enabled(state, id)).toBe(false);
+      expect(preference(state, id)).toBeUndefined();
       state = chatReducer(
         state,
         restoreChat({ ...record, code_mode_enabled: true }),
       );
       state = chatReducer(state, restoreChat(record));
-      expect(enabled(state, id)).toBe(true);
+      expect(preference(state, id)).toBe(true);
       const update = { chat_id: id, type: "thread_updated" } as const;
       state = chatReducer(state, applyChatEvent({ ...update, seq: "2" }));
-      expect(enabled(state, id)).toBe(true);
+      expect(preference(state, id)).toBe(true);
       state = chatReducer(
         state,
         applyChatEvent({ ...update, seq: "3", code_mode_enabled: null }),
       );
-      expect(enabled(state, id)).toBe(false);
+      expect(preference(state, id)).toBeNull();
       state = chatReducer(
         state,
         applyChatEvent({ ...update, seq: "4", code_mode_enabled: true }),
       );
-      expect(enabled(state, id)).toBe(true);
+      expect(preference(state, id)).toBe(true);
       state = chatReducer(
         state,
         applyChatEvent({ ...update, seq: "5", code_mode_enabled: false }),
       );
-      expect(enabled(state, id)).toBe(false);
+      expect(preference(state, id)).toBe(false);
     });
 
     test("ignores non-boolean, non-null Code mode values on the SSE wire", () => {
@@ -869,7 +860,7 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
         thread: { ...event.thread, code_mode_enabled: 0 },
       } as unknown as ChatEventEnvelope;
       state = chatReducer(state, applyChatEvent(invalidSnapshot));
-      expect(enabled(state, chatId)).toBe(true);
+      expect(preference(state, chatId)).toBe(true);
       const invalidUpdate = {
         chat_id: chatId,
         type: "thread_updated",
@@ -877,7 +868,7 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
         code_mode_enabled: "false",
       } as unknown as ChatEventEnvelope;
       state = chatReducer(state, applyChatEvent(invalidUpdate));
-      expect(enabled(state, chatId)).toBe(true);
+      expect(preference(state, chatId)).toBe(true);
     });
 
     test("loads effective status from snapshots and replaces it only on explicit runtime updates", () => {
@@ -910,7 +901,7 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
         applyChatEvent({ ...update, seq: "4", code_mode: null }),
       );
       expect(status(state, chatId)).toBeNull();
-      expect(enabled(state, chatId)).toBe(true);
+      expect(preference(state, chatId)).toBe(true);
     });
   });
 

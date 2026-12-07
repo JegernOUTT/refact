@@ -26,6 +26,73 @@ use crate::yaml_configs::mode_scope::{committed_mode_config, ModeScope};
 const BUDDY_PERSONALITY_MARKER: &str = "%BUDDY_PERSONALITY%";
 const BUDDY_PULSE_MARKER: &str = "buddy_project_memory_pulse";
 
+pub(crate) const BASE_SYSTEM_PROMPT: &str = include_str!("base_system_prompt.md");
+pub(crate) const TOOL_AVAILABILITY_MARKER: &str = "refact_tool_availability";
+const RUNTIME_CONTEXT_MARKER: &str = "refact_runtime_context";
+
+pub(crate) fn base_system_message() -> ChatMessage {
+    ChatMessage::new("system".into(), BASE_SYSTEM_PROMPT.into())
+}
+
+/// Effective scoped catalog with mode-level denial rules applied. `allow` further narrows
+/// live requests by their active skill, without coupling detached runs to a parent session.
+pub(super) async fn scoped_tool_availability(
+    app: &AppState,
+    thread: &refact_chat_api::ThreadParams,
+    descriptions: &[refact_tool_api::ToolDesc],
+    mcp_lazy: bool,
+    authority: &ProviderToolCeiling,
+    scope: &ModeScope,
+    allow: impl Fn(&str) -> bool,
+) -> crate::python_tool::catalog_binding::EffectiveTools {
+    use crate::python_tool::catalog_binding::{effective_tools, BindOptions};
+    let names = descriptions.iter().map(|tool| tool.name.clone()).collect();
+    let mut visible = crate::tools::tool_python::prompt_tool_names_in_scope(app, &names, thread, Some(scope)).await;
+    visible.retain(|name| allow(name));
+    visible.insert("python".into());
+    let options = BindOptions::for_bound_project(scope.root()).await;
+    let mut effective = effective_tools(thread, descriptions, mcp_lazy, authority, options);
+    effective.native.retain(|name| visible.contains(name));
+    effective.python.functions.retain(|item| visible.contains(&item.tool_name));
+    effective.python.helpers.retain(|item| match item.tool_name.as_str() {
+        "mcp_search" => visible.contains("mcp_tool_search"),
+        "mcp_call" => visible.contains("mcp_call"),
+        refact_python_catalog::RUN_HELPER => visible.contains(refact_python_catalog::RUN_TOOL),
+        _ => true,
+    });
+    effective
+}
+
+pub(crate) async fn effective_tool_availability_names(
+    app: &AppState,
+    thread: &refact_chat_api::ThreadParams,
+    descriptions: &[refact_tool_api::ToolDesc],
+    mcp_lazy: bool,
+    authority: &ProviderToolCeiling,
+    scope: &ModeScope,
+) -> HashSet<String> {
+    let inventory = scoped_tool_availability(app, thread, descriptions, mcp_lazy, authority, scope, |_| true)
+        .await.inventory();
+    inventory.native.into_iter().chain(inventory.python).collect()
+}
+
+pub(crate) fn tool_availability_notice(tool_names: &HashSet<String>) -> ChatMessage {
+    const MAX_INLINE_TOOLS: usize = 24;
+    let mut names = tool_names.iter().map(String::as_str).collect::<Vec<_>>();
+    names.sort_unstable();
+    let summary = match names.len() {
+        0 => "No tools are available in this run. Answer without tools.".to_owned(),
+        1..=MAX_INLINE_TOOLS => format!("Available tools: {}.", names.join(", ")),
+        n => format!("{n} tools are available. Use `available_tools()` in Python for the complete inventory."),
+    };
+    ChatMessage {
+        role: "cd_instruction".into(),
+        tool_call_id: TOOL_AVAILABILITY_MARKER.into(),
+        content: ChatContent::SimpleText(format!("## Tool availability\n{summary}")),
+        ..Default::default()
+    }
+}
+
 #[derive(Clone)]
 struct BuddyPersonaCacheEntry {
     version: u64,
@@ -862,7 +929,7 @@ async fn buddy_persona_block(
     let mode_id = map_legacy_mode_to_id(mode_id).to_string();
     let project = scope.and_then(ModeScope::root).map(std::path::Path::to_path_buf);
     let known = &app.gcx.preamble_cache;
-    let last = known.last_persona(&project, &mode_id);
+    let last = known.last_persona(&project);
     let Some(snapshot) = app.buddy_event_sink.snapshot_nowait() else {
         return last.unwrap_or_else(|| Arc::from(""));
     };
@@ -883,7 +950,7 @@ async fn buddy_persona_block(
     if let Some(entry) = cache.get(&cache_key) {
         if entry.version == version && entry.identity_name == identity_name {
             let rendered = Arc::clone(&entry.rendered);
-            known.commit_persona(project, mode_id, Arc::clone(&rendered));
+            known.commit_persona(project, Arc::clone(&rendered));
             return rendered;
         }
     }
@@ -892,7 +959,7 @@ async fn buddy_persona_block(
         snapshot.settings.personality_prompt.as_deref(),
     )
     .into();
-    known.commit_persona(project, mode_id, Arc::clone(&rendered));
+    known.commit_persona(project, Arc::clone(&rendered));
     cache.insert(
         cache_key,
         BuddyPersonaCacheEntry {
@@ -1057,18 +1124,8 @@ mod tests {
         service.state.identity.name = name.to_string();
     }
 
-    fn system_text(messages: &[ChatMessage]) -> &str {
-        let Some(message) = messages.iter().find(|m| m.role == "system") else {
-            panic!("system message not found");
-        };
-        match &message.content {
-            ChatContent::SimpleText(text) => text,
-            _ => panic!("system content must be simple text"),
-        }
-    }
-
     #[tokio::test]
-    async fn artifacts_system_multimodal_preserves_non_text_parts() {
+    async fn existing_multimodal_head_is_unchanged_and_artifact_context_preserves_parts() {
         let (_temp, app, _) = task_memory_test_app("multimodal-artifacts").await;
         for text in ["no marker", ARTIFACTS_INSTRUCTIONS_MARKER] {
             let mut message = ChatMessage::new("system".into(), "".into());
@@ -1100,18 +1157,43 @@ mod tests {
             )
             .await
             .unwrap();
-            if text == "no marker" {
-                assert_eq!(serde_json::to_vec(&messages[0]).unwrap(), before);
+            assert_eq!(serde_json::to_vec(&messages[0]).unwrap(), before);
+            // Artifact retargeting remains available for contextual messages without changing
+            // any non-text parts in a legacy message already in history.
+            let mut contextual_content = messages[0].content.clone();
+            replace_artifacts_in_content(&mut contextual_content, "contextual artifact instructions");
+            let ChatContent::Multimodal(parts) = contextual_content else { panic!("lost multimodal content") };
+            assert_eq!(parts[0].m_content, if text == "no marker" { text } else { "contextual artifact instructions" });
+            assert_eq!(parts[1].m_type, "image");
+            assert_eq!(parts[1].m_content, "opaque-image");
+        }
+    }
+
+    #[tokio::test]
+    async fn modes_and_model_specific_context_share_one_governing_message() {
+        let (_temp, app, project) = task_memory_test_app("shared-base").await;
+        let scope = ModeScope::Project(project.canonicalize().unwrap());
+        for (mode, model, template) in [
+            ("agent", "model/a", "private custom workflow A\n%ARTIFACTS_INSTRUCTIONS%"),
+            ("ask", "model/b", "private custom workflow B"),
+            ("agent", "model/c", ""),
+        ] {
+            let thread = refact_chat_api::ThreadParams { mode: mode.into(), model: model.into(), ..Default::default() };
+            let pinned = PinnedPrompt { thread: &thread, scope: &scope, allowed_tools: &[], template: Some(template) };
+            let prepared = prepend_with_workspace_discovery(
+                app.clone(), vec![ChatMessage::new("user".into(), "test question".into())],
+                &ChatMeta { chat_id: "shared-base".into(), chat_mode: mode.into(), include_project_info: false, ..Default::default() },
+                &None, &mut HasRagResults::new(), HashSet::new(), mode, model, None, Some(&scope), Some(&pinned),
+            ).await.unwrap();
+            assert_eq!(prepared.messages[0].content.content_text_only().as_bytes(), BASE_SYSTEM_PROMPT.as_bytes());
+            assert_eq!(prepared.messages.iter().filter(|message| message.role == "system").count(), 1);
+            if let Some(workflow) = template.lines().next() {
+                let context = &prepared.messages[1];
+                assert_eq!(context.role, "cd_instruction");
+                assert!(context.content.content_text_only().contains(workflow));
+                assert!(!BASE_SYSTEM_PROMPT.contains(workflow));
             } else {
-                let ChatContent::Multimodal(parts) = &messages[0].content else {
-                    panic!("lost multimodal content")
-                };
-                assert_eq!(parts.len(), 2);
-                assert!(parts[0]
-                    .m_content
-                    .contains("refact://artifact/multimodal-chat/"));
-                assert_eq!(parts[1].m_type, "image");
-                assert_eq!(parts[1].m_content, "opaque-image");
+                assert_eq!(prepared.messages[1].role, "user");
             }
         }
     }
@@ -1845,36 +1927,53 @@ pub(super) struct PreparedPreamble {
     pub(super) memories_deferred: bool,
 }
 
-/// The special-mode mixer consumes the turn's already scoped template and tool names.
-pub(super) async fn mix_special_mode_messages(
+/// Render runtime-only context from the committed mode, for startup or migration. This never
+/// produces a system message or includes the conversation passed by the requesting user.
+pub(super) async fn render_mode_runtime_context(
     app: &AppState,
     meta: &call_validation::ChatMeta,
-    messages: &mut Vec<ChatMessage>,
-    stream: &mut HasRagResults,
-    mut template: String,
+    template: &str,
     tool_names: HashSet<String>,
-    scope: &ModeScope,
-    task_meta: &Option<crate::chat::types::TaskMeta>,
-    pinned: Option<&PinnedPrompt<'_>>,
-) {
-    let setup = canonical_mode_id(&meta.chat_mode).as_deref() == Ok("setup");
-    if setup {
-        template = crate::integrations::setup_chat::expand_setup_prompt(app.gcx.clone(), template).await;
-    }
-    let prompt = system_prompt_add_extra_instructions_for(
-        app.clone(), template, tool_names, meta, task_meta, &meta.chat_mode, pinned,
-    ).await;
-    if setup {
-        crate::integrations::setup_chat::mix_setup_messages(prompt, messages, stream);
+    pinned: &PinnedPrompt<'_>,
+) -> Vec<ChatMessage> {
+    let mode_id = &pinned.thread.mode;
+    let canonical = canonical_mode_id(mode_id).unwrap_or_else(|_| mode_id.clone());
+    let setup = canonical == "setup";
+    let configurator = canonical == "configurator";
+    let template = if setup {
+        crate::integrations::setup_chat::expand_setup_prompt(app.gcx.clone(), template.to_owned()).await
+    } else if canonical == "agent" && crate::ext::skills::builtin::workflow_instructions("agent")
+        .is_some_and(|shipped| shipped.prompt == template) {
+        // Generic Agent behavior is already in the base prompt.
+        "%ARTIFACTS_INSTRUCTIONS%\n\n%SYSTEM_INFO%\n\n%MODELS_INFO%\n\n%ENVIRONMENT_INFO%\n\n%WORKSPACE_INFO%\n\n%PROJECT_CONFIGS%\n\n%PROJECT_TREE%".into()
     } else {
+        template.to_owned()
+    };
+    let content = system_prompt_add_extra_instructions_for(
+        app.clone(), template.replace("%CODE_MODE%", ""), tool_names, meta,
+        &pinned.thread.task_meta, mode_id, Some(pinned),
+    ).await;
+    let mut context = if configurator {
+        let mut scratch = vec![ChatMessage::new("user".into(), String::new())];
         crate::integrations::config_chat::mix_config_messages(
-            app.gcx.clone(), meta, prompt, scope, messages, stream,
+            app.gcx.clone(), meta, content, pinned.scope, &mut scratch, &mut HasRagResults::new(),
         ).await;
+        scratch.pop();
+        scratch
+    } else {
+        vec![ChatMessage::new("cd_instruction".into(), content)]
+    };
+    let mode_context = &mut context[0];
+    mode_context.role = "cd_instruction".into();
+    mode_context.tool_call_id = RUNTIME_CONTEXT_MARKER.into();
+    if mode_context.content.content_text_only().trim().is_empty() {
+        context.remove(0);
     }
+    context
 }
 
-/// Err refuses the request: a missing system prompt would come from a mode that cannot be
-/// resolved, and is never replaced with an empty one. Project instructions follow `scope`.
+/// Prepare the shared governing message and separately render the committed mode's context.
+/// Err refuses an unresolved mode; a valid mode may intentionally have no extra context.
 pub(super) async fn prepend_with_workspace_discovery(
     app: AppState,
     mut messages: Vec<call_validation::ChatMessage>,
@@ -1901,22 +2000,6 @@ pub(super) async fn prepend_with_workspace_discovery(
         .first()
         .map(|m| m.role == "system")
         .unwrap_or(false);
-    if have_system
-        && messages[0]
-            .content
-            .content_text_only()
-            .contains(ARTIFACTS_INSTRUCTIONS_MARKER)
-    {
-        let rendered = expand_artifacts_instructions(
-            &app,
-            ARTIFACTS_INSTRUCTIONS_MARKER,
-            &chat_meta.chat_id,
-            &tool_names,
-            mode_id,
-        )
-        .await;
-        replace_artifacts_in_content(&mut messages[0].content, &rendered);
-    }
     let have_project_context = messages
         .iter()
         .any(|m| m.role == "context_file" && m.tool_call_id == PROJECT_CONTEXT_MARKER);
@@ -1924,45 +2007,37 @@ pub(super) async fn prepend_with_workspace_discovery(
     if !have_system {
         let canonical_mode =
             canonical_mode_id(&chat_meta.chat_mode).unwrap_or_else(|_| chat_meta.chat_mode.clone());
-        let base_prompt = match pinned.and_then(|pinned| pinned.template) {
+        let template = match pinned.and_then(|pinned| pinned.template) {
             Some(template) => template.to_owned(),
             None => resolve_mode_system_prompt(app.clone(), scope, mode_id, Some(model_id)).await?,
         };
-        match canonical_mode.as_str() {
-            "configurator" | "setup" => {
-                let effective_scope = scope.cloned().unwrap_or_else(|| ModeScope::for_new_chat(&app.gcx));
-                mix_special_mode_messages(
-                    &app, chat_meta, &mut messages, stream_back_to_user, base_prompt, tool_names,
-                    &effective_scope, task_meta, pinned,
-                ).await;
-            }
-            _ => {
-                let startup = crate::ext::skill_activation::StartupWorkflow::for_prompt(
-                    &canonical_mode,
-                    &base_prompt,
-                );
-                let system_message_content = system_prompt_add_extra_instructions_for(
-                    app.clone(),
-                    base_prompt,
-                    tool_names,
-                    chat_meta,
-                    task_meta,
-                    mode_id,
-                    pinned,
-                )
-                .await;
-                let mut msg = ChatMessage {
-                    role: "system".to_string(),
-                    content: ChatContent::SimpleText(system_message_content),
+        let startup = crate::ext::skill_activation::StartupWorkflow::for_prompt(&canonical_mode, &template);
+        let mut base = base_system_message();
+        if let Some(startup) = startup {
+            startup.mark_preamble(&mut base);
+        }
+        let (owned_thread, owned_scope, allowance);
+        let pinned = match pinned {
+            Some(pinned) => pinned,
+            None => {
+                owned_thread = refact_chat_api::ThreadParams {
+                    id: chat_meta.chat_id.clone(),
+                    mode: mode_id.to_owned(),
+                    model: model_id.to_owned(),
+                    task_meta: task_meta.clone(),
+                    worktree: chat_meta.worktree.clone(),
                     ..Default::default()
                 };
-                if let Some(startup) = startup {
-                    startup.mark_preamble(&mut msg);
-                }
-                stream_back_to_user.push_in_json(serde_json::json!(msg));
-                messages.insert(0, msg);
+                owned_scope = scope.cloned().unwrap_or_else(|| ModeScope::for_new_chat(&app.gcx));
+                allowance = PinnedPrompt { thread: &owned_thread, scope: &owned_scope, allowed_tools: &[], template: None };
+                &allowance
             }
+        };
+        let context = render_mode_runtime_context(&app, chat_meta, &template, tool_names, pinned).await;
+        for message in std::iter::once(&base).chain(&context) {
+            stream_back_to_user.push_in_json(serde_json::json!(message));
         }
+        messages.splice(0..0, std::iter::once(base).chain(context));
     }
 
     let skills_tracking = SkillsTrackingInfo::default();

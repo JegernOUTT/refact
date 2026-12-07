@@ -305,6 +305,7 @@ impl KernelClient {
                     child.wait().await
                 },
             };
+            kill_rx.close();
             writer.abort();
             if tokio::time::timeout(Duration::from_secs(1), async {
                 let _ = tokio::join!(&mut output, &mut error_reader);

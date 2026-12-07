@@ -326,9 +326,10 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
     let mut thread = previous.as_ref().map_or_else(|| ThreadParams {
         id: chat_id.to_owned(),
         auto_enrichment_enabled: Some(true),
-        code_mode_enabled: Some(true),
         ..Default::default()
     }, |receipt| receipt.thread.clone());
+    // Draft settings are live, not historical metadata. The legacy flag cannot opt out.
+    thread.code_mode_enabled = Some(true);
     let selected = patch.as_ref().and_then(OrdinaryPatch::model)
         .or_else(|| previous.as_ref().map(|receipt| receipt.thread.model.as_str()))
         .unwrap_or(&caps.defaults.chat_default_model);

@@ -106,6 +106,7 @@ pub enum ToolCatalogIntent {
     #[default]
     Policy,
     UserFacing,
+    OrdinarySubagent,
 }
 
 #[derive(Clone)]

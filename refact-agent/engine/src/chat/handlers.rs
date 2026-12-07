@@ -1961,7 +1961,6 @@ async fn dispatch_chat_command(
         }
         let old_model = session.thread.model.clone();
         let old_mode = session.thread.mode.clone();
-        let old_code_mode = session.thread.code_mode_enabled;
         let old_worktree = session.thread.worktree.clone();
         let (mut changed, sanitized_patch) =
             super::queue::apply_live_setparams_patch(&mut session, patch);
@@ -1977,9 +1976,7 @@ async fn dispatch_chat_command(
             changed |= update.changed;
         }
         let mode_changed = session.thread.mode != old_mode;
-        let code_mode_changed = session.thread.code_mode_enabled != old_code_mode;
         let refresh_code_mode = mode_changed
-            || code_mode_changed
             || session.thread.model != old_model
             || session.thread.worktree != old_worktree;
         let title_in_patch = patch.get("title").and_then(|v| v.as_str());
@@ -2448,8 +2445,9 @@ async fn admit_send(
             Err(error) => return Err(error.into()),
         }
     };
+    use crate::yaml_configs::mode_scope::{ModeScope, ScopeBinding};
     // Fence against custody transfer before any live reload or queued admission.
-    let (owner_scope, incarnation, reconcile_pending) = {
+    let (owner_scope, incarnation, reconcile_pending, needs_admission_scope) = {
         let mut session = session_arc.lock().await;
         match super::session_runtime::lock_live_worker_open(&app, &mut session).await {
             Ok(fence) => drop(fence),
@@ -2462,6 +2460,7 @@ async fn admit_send(
             send_owner_scope(&session),
             send_incarnation(&session),
             reconcile_pending,
+            !ScopeBinding::of(&session).is_bound(),
         )
     };
     let staged_reload = if reconcile_pending {
@@ -2470,6 +2469,11 @@ async fn admit_send(
         None
     };
     let sealed = crate::agents::seal::seal_reason(&app, &chat_id).await;
+    let prospective_scope = needs_admission_scope.then(|| {
+        let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
+        let scope = ModeScope::for_new_chat_with_folders(&app.gcx, &folders);
+        (folders, scope)
+    });
     let draft_scope = send.draft_settings_token.as_ref().map(|_| {
         let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
         let publication = crate::http::routers::v1::client_state::refresh::ScopePublications::capture(&app.gcx);
@@ -2546,11 +2550,12 @@ async fn admit_send(
         return Err(SessionOpenError::Busy.into());
     }
     let draft = session.settings.get_mut().unwrap().draft_admission.clone();
-    let draft_roots = draft_scope.as_ref().map(|_| {
+    let needs_admission_scope = !ScopeBinding::of(&session).is_bound();
+    let live_roots = (needs_admission_scope || draft_scope.is_some()).then(|| {
         app.gcx.documents_state.workspace_folders.lock().unwrap()
     });
     if send.draft_settings_token.is_some() {
-        if !draft.as_ref().zip(draft_roots.as_ref()).zip(draft_scope.as_ref())
+        if !draft.as_ref().zip(live_roots.as_ref()).zip(draft_scope.as_ref())
             .is_some_and(|((draft, roots), (folders, effective, publication))| {
             *effective == draft.receipt.effective_project_root
                 && publication.scope_is_current(
@@ -2577,7 +2582,15 @@ async fn admit_send(
             payload,
         ));
     }
-    let modes = session.select_send_modes(&app.gcx);
+    let admission_scope = if needs_admission_scope {
+        let (_, scope) = prospective_scope.filter(|(folders, _)| {
+            live_roots.as_ref().is_some_and(|live| live.as_slice() == folders.as_slice())
+        }).ok_or(SessionOpenError::Busy)?;
+        Some(scope)
+    } else {
+        None
+    };
+    let modes = session.select_send_modes_for_admission(&app.gcx, admission_scope.as_ref());
     if modes.as_ref().is_some_and(|modes| {
         let mode = crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&session.thread.mode);
         !modes.registry.modes.contains_key(mode)
@@ -2604,6 +2617,10 @@ async fn admit_send(
             payload,
         ));
     }
+    let publish_admission_scope = admission_scope.is_some();
+    if let Some(scope) = admission_scope {
+        session.admission_scope = Some(scope);
+    }
     let mut pin = instant_settings::SendPin::admit(&session, &request_id, digest);
     let settings = session.settings.get_mut().unwrap();
     settings.fresh_modes = None;
@@ -2618,7 +2635,11 @@ async fn admit_send(
         timing.mark(super::request_timing::Stage::Queued);
     }
     session.enqueue_admitted_send(instant_settings::AdmittedSend::new(request, pin, digest));
-    drop(draft_roots);
+    if publish_admission_scope {
+        session.publish_scope_binding();
+        sessions.refresh_scope(&chat_id, &session_arc, session.scope_binding.clone());
+    }
+    drop(live_roots);
     let payload = json!({"status":"queued", "client_request_id":request_id});
     session.remember_accepted_request(&request_id);
     session.emit(ChatEvent::Ack {
@@ -3205,7 +3226,7 @@ pub async fn handle_v1_chat_reprioritize_queued(
 }
 
 #[cfg(test)]
-async fn test_app_with_workspace(root: &std::path::Path) -> AppState {
+pub(super) async fn test_app_with_workspace(root: &std::path::Path) -> AppState {
     let gcx = crate::global_context::tests::make_test_gcx().await;
     let app = AppState::from_gcx(gcx).await;
     *app.workspace
@@ -3214,21 +3235,6 @@ async fn test_app_with_workspace(root: &std::path::Path) -> AppState {
         .lock()
         .unwrap() = vec![root.to_path_buf()];
     app
-}
-
-#[cfg(test)]
-pub(super) async fn test_app_with_pythonless_mode(
-    root: &std::path::Path,
-) -> (AppState, &'static str) {
-    const MODE: &str = "fixture_without_python";
-    let modes = root.join(".refact/modes");
-    std::fs::create_dir_all(&modes).unwrap();
-    std::fs::write(
-        modes.join(format!("{MODE}.yaml")),
-        format!("schema_version: 1\nid: {MODE}\ntools: [cat]\n"),
-    )
-    .unwrap();
-    (test_app_with_workspace(root).await, MODE)
 }
 
 #[cfg(test)]
@@ -3652,108 +3658,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn code_mode_set_params_roundtrips_and_refreshes_runtime_status() {
+    async fn legacy_versioned_code_mode_toggles_are_validated_no_ops() {
         let root = tempfile::tempdir().unwrap();
-        let (app, mode) = test_app_with_pythonless_mode(root.path()).await;
+        let app = test_app_with_workspace(root.path()).await;
         let chat_id = "code-mode-set-params";
-        let session =
-            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id)
-                .await
-                .unwrap();
-        let mut events = {
+        let session = get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id)
+            .await
+            .unwrap();
+        let (mut events, prefix, revision, version) = {
             let mut session = session.lock().await;
             assert_eq!(session.thread.code_mode_enabled, Some(true));
-            session.thread.code_mode_enabled = None;
-            session.thread.mode = mode.into();
-            session.add_message(crate::call_validation::ChatMessage::new(
-                "user".into(),
-                "hello".into(),
+            session.thread.frozen_request_prefix = Some(super::super::trajectories::new_frozen_request_prefix(
+                Some("frozen".into()), json!([]),
             ));
-            session.subscribe()
+            (session.subscribe(), session.thread.frozen_request_prefix.clone(),
+                session.settings_revision(), session.trajectory_version)
         };
-        for (i, enabled) in [(0, Some(true)), (1, Some(false)), (2, None)] {
-            let revision = session.lock().await.settings_revision();
-            let body = serde_json::to_vec(&serde_json::json!({
+        for (i, enabled) in [json!(true), json!(false), json!(null), json!("false")].into_iter().enumerate() {
+            let invalid = enabled.is_string();
+            let body = serde_json::to_vec(&json!({
                 "client_request_id": format!("code-mode-{i}"),
                 "type": "set_params_versioned",
                 "mutation": {"expected_revision":revision, "mutation_id":uuid::Uuid::new_v4(), "patch":{"code_mode_enabled":enabled}},
-            }))
-            .unwrap();
-            let response =
-                handle_v1_chat_command(State(app.clone()), Path(chat_id.into()), body.into())
-                    .await
-                    .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let mut saw_thread_update = false;
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    let live = session.lock().await;
-                    if live.runtime.code_mode.as_ref().is_some_and(|status| {
-                        status.reason.as_deref()
-                            == Some("This mode doesn't include the python tool.")
-                    }) == (enabled == Some(true))
-                        && (enabled == Some(true) || live.runtime.code_mode.is_none())
-                    {
-                        break;
-                    }
-                    drop(live);
-                    let event = events.recv().await.unwrap();
-                    let value: serde_json::Value = serde_json::from_str(&event).unwrap();
-                    if value["type"] == "thread_updated" && value.get("code_mode_enabled").is_some()
-                    {
-                        assert_eq!(value["code_mode_enabled"], serde_json::json!(enabled));
-                        saw_thread_update = true;
-                    }
-                }
-            })
-            .await
-            .expect("background Code mode refresh must publish current status");
+            })).unwrap();
+            let response = handle_v1_chat_command(State(app.clone()), Path(chat_id.into()), body.into())
+                .await.unwrap();
+            assert_eq!(response.status(), if invalid { StatusCode::BAD_REQUEST } else { StatusCode::OK });
             let live = session.lock().await;
-            assert_eq!(live.thread.code_mode_enabled, enabled);
-            if enabled == Some(true) {
-                let status = live.runtime.code_mode.as_ref().unwrap();
-                assert!(!status.active);
-                assert_eq!(
-                    status.reason.as_deref(),
-                    Some("This mode doesn't include the python tool.")
-                );
-            } else {
-                assert!(live.runtime.code_mode.is_none());
-            }
+            assert_eq!(live.thread.code_mode_enabled, Some(true));
+            assert_eq!(live.thread.frozen_request_prefix, prefix);
+            assert_eq!(live.settings_revision(), revision);
+            assert_eq!(live.trajectory_version, version);
+            let mut updated = Vec::new();
             while let Ok(event) = events.try_recv() {
-                let value: serde_json::Value = serde_json::from_str(&event).unwrap();
-                if value["type"] == "thread_updated" && value.get("code_mode_enabled").is_some() {
-                    assert_eq!(value["code_mode_enabled"], serde_json::json!(enabled));
-                    saw_thread_update = true;
+                let event: serde_json::Value = serde_json::from_str(&event).unwrap();
+                if event["type"] == "thread_updated" {
+                    updated.extend(event.get("code_mode_enabled").cloned());
                 }
             }
-            assert!(saw_thread_update);
-            drop(live);
-            crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
-            let loaded =
-                crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), chat_id)
-                    .await
-                    .unwrap();
-            assert_eq!(loaded.thread.code_mode_enabled, enabled);
-        }
-        let revision = session.lock().await.settings_revision();
-        let invalid = serde_json::json!({"type":"set_params_versioned","client_request_id":"invalid-code-mode","mutation":{
-            "expected_revision":revision, "mutation_id":uuid::Uuid::new_v4(), "patch":{"code_mode_enabled":"true"}
-        }});
-        let response = handle_v1_chat_command(
-            State(app.clone()),
-            Path(chat_id.into()),
-            serde_json::to_vec(&invalid).unwrap().into(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(session.lock().await.thread.code_mode_enabled, None);
-        while let Ok(event) = events.try_recv() {
-            let event: serde_json::Value = serde_json::from_str(&event).unwrap();
-            if event["type"] == "thread_updated" {
-                assert!(event.get("code_mode_enabled").is_none());
-            }
+            assert_eq!(updated, if invalid { Vec::new() } else { vec![json!(true)] });
         }
     }
 

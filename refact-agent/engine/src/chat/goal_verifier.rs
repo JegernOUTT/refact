@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +9,9 @@ use uuid::Uuid;
 
 use crate::app_state::AppState;
 use crate::at_commands::at_commands::AtCommandsContext;
-use crate::call_validation::{ChatContent, ChatMessage, ChatMeta, ChatUsage, SamplingParameters};
+use crate::call_validation::{
+    ChatContent, ChatMessage, ChatMeta, ChatToolCall, ChatUsage, SamplingParameters,
+};
 use crate::chat::evidence::{
     evaluate_goal_gates, measured_criterion_verdicts, specs_from_criteria, unexecuted_record,
     EvidenceContext, EvidenceDefaults, EvidenceRecord, EvidenceService, EvidenceVerdict, GateBlock,
@@ -17,11 +20,18 @@ use crate::chat::evidence::{
 use std::future::Future;
 use crate::chat::internal_roles::{self, EventSubkind};
 use crate::chat::prepare::{prepare_chat_passthrough, ChatPrepareOptions, PrepareOutcome, ToolChoice};
+use crate::chat::prompts::{
+    base_system_message, tool_availability_notice, BASE_SYSTEM_PROMPT, TOOL_AVAILABILITY_MARKER,
+};
 use crate::chat::stream_core::{
-    run_llm_stream, ChoiceFinal, LlmStreamOutcome, StreamCollector, StreamRunParams,
-    ABORT_ERROR_MESSAGE,
+    normalize_tool_call_with_finish, run_llm_stream, ChoiceFinal, LlmStreamOutcome,
+    StreamCollector, StreamRunParams, ABORT_ERROR_MESSAGE,
 };
 use crate::chat::types::*;
+use crate::chat::tools::{
+    check_tools_confirmation, execute_tools, provider_tool_declaration_denial,
+    provider_tool_rejection_result, ExecuteToolsOptions,
+};
 use crate::chat::verifier_diff::git_head_commit;
 use crate::chat::verify_cmd::VerifyCommandPolicy;
 use crate::constants::CHAT_TOP_N;
@@ -29,11 +39,16 @@ use crate::global_context::GlobalContext;
 use crate::llm::params::CacheControl;
 use crate::scratchpad_abstract::HasTokenizerAndEot;
 use crate::tasks::types::VerificationOutcome;
+use crate::tools::tools_list::{chat_execution_catalog, provider_tool_descriptions};
+use crate::worktrees::scope::ExecutionScope;
+use crate::yaml_configs::mode_scope::ScopeBinding;
+use refact_python_catalog::PYTHON_TOOL_NAME;
 use refact_tool_api::ToolDesc;
 
 const GOAL_VERIFIER_SOURCE: &str = "chat.goal_verifier";
 const INCONCLUSIVE_GAP: &str = "verification inconclusive; continue";
 const GOAL_VERIFIER_MAX_TOKENS: usize = 1024;
+const GOAL_VERIFIER_TOOL_ROUND_TOKENS: usize = GOAL_VERIFIER_MAX_TOKENS / 2;
 const GOAL_VERIFIER_BLOCKED_BACKOFF_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,7 +432,7 @@ pub fn goal_verification_message(goal_text: &str, criteria: &[GoalCriterion]) ->
         message_id: Uuid::new_v4().to_string(),
         role: "user".to_string(),
         content: ChatContent::SimpleText(format!(
-            "[goal verification]\n\nSynthesized goal:\n{goal_text}\n\nAcceptance criteria:\nUse every explicit criterion in the synthesized goal above.{criteria_block}\n\nJudge ONLY whether the work so far FULLY satisfies the goal and every criterion. Respond EXACTLY: first line `GOAL: MET` or `GOAL: UNMET`; if UNMET, a bullet list of unmet requirements; call NO tools.\n\nIf the remaining work is blocked on something that settles on its own, answer instead `GOAL: WAIT process:<id>` / `agent:<id>` / `event:<name>` / `deadline:<epoch_ms>`, optionally followed by ` until <epoch_ms>`. A bare `GOAL: WAIT` is not accepted."
+            "[goal verification]\n\nSynthesized goal:\n{goal_text}\n\nAcceptance criteria:\nUse every explicit criterion in the synthesized goal above.{criteria_block}\n\nJudge ONLY whether the work so far FULLY satisfies the goal and every criterion. Respond EXACTLY: first line `GOAL: MET` or `GOAL: UNMET`; if UNMET, a bullet list of unmet requirements.\n\nIf the remaining work is blocked on something that settles on its own, answer instead `GOAL: WAIT process:<id>` / `agent:<id>` / `event:<name>` / `deadline:<epoch_ms>`, optionally followed by ` until <epoch_ms>`. A bare `GOAL: WAIT` is not accepted."
         )),
         extra: serde_json::Map::from_iter([(
             "goal_verification".to_string(),
@@ -561,20 +576,6 @@ struct GoalVerifierPrepareInputs {
     options: ChatPrepareOptions,
 }
 
-impl GoalVerifierPrepareInputs {
-    fn apply_provider_exposure(
-        &mut self,
-        supports_tools: bool,
-        active: bool,
-        catalog: &refact_runtime_api::ToolCatalogSnapshot,
-    ) {
-        self.options.supports_tools = supports_tools;
-        self.options.code_mode = active;
-        self.options.code_mode_mcp_lazy = catalog.index.mcp_lazy_mode;
-        self.options.code_mode_execution_tools = active.then(|| catalog.index.tools.clone());
-    }
-}
-
 fn goal_text_for_verifier(session: &ChatSession) -> Result<String, String> {
     crate::chat::goal_role::try_synthesize_current_goal(session)?
         .or_else(|| session.goal.as_ref().map(|goal| goal.content.clone()))
@@ -608,28 +609,59 @@ fn goal_verifier_prepare_inputs_from_parts(
     goal_text: String,
     criteria: Vec<GoalCriterion>,
     chat_id: String,
-    tools: Vec<ToolDesc>,
+    supports_tools: bool,
 ) -> GoalVerifierPrepareInputs {
+    // Verifier requests are independent of the parent's frozen prompt and provider state.
+    // Carry its instructions and evidence forward as context, never as another system prompt.
+    messages.retain(|message| {
+        message.tool_call_id != TOOL_AVAILABILITY_MARKER
+            && !(message.role == "system"
+                && matches!(&message.content, ChatContent::SimpleText(text) if text == BASE_SYSTEM_PROMPT))
+    });
+    for message in &mut messages {
+        if message.role == "system" {
+            message.role = "cd_instruction".into();
+        }
+    }
+    messages.insert(0, base_system_message());
+    let tool_names = if supports_tools {
+        HashSet::from([PYTHON_TOOL_NAME.to_owned()])
+    } else {
+        HashSet::new()
+    };
+    messages.push(tool_availability_notice(&tool_names));
+    if supports_tools {
+        messages.push(ChatMessage::new(
+            "cd_instruction".into(),
+            "For this verification only, you may make one foreground Python tool round for computations on the supplied evidence. No host tools or delegation are available. Finish with the requested verdict.".into(),
+        ));
+    }
     messages.push(goal_verification_message(&goal_text, &criteria));
+    thread.frozen_request_prefix = None;
+    thread.previous_response_id = None;
     thread.max_tokens = Some(GOAL_VERIFIER_MAX_TOKENS);
     thread.temperature = Some(0.0);
-    let sampling_parameters = verifier_sampling_parameters(&thread);
+    let mut sampling_parameters = verifier_sampling_parameters(&thread);
+    if supports_tools {
+        sampling_parameters.max_new_tokens = GOAL_VERIFIER_TOOL_ROUND_TOKENS;
+    }
+    let tools = provider_tool_descriptions(supports_tools).to_vec();
     let options = ChatPrepareOptions {
         prepend_system_prompt: false,
-        pinned_mode_scope: None,
         allow_at_commands: false,
         allow_tool_prerun: false,
-        supports_tools: true,
-        tool_choice: Some(ToolChoice::None),
+        supports_tools,
+        tool_choice: supports_tools.then_some(ToolChoice::Auto),
         parallel_tool_calls: Some(false),
         cache_control: CacheControl::Ephemeral,
-        append_only_history: false,
-        frozen_request_prefix: thread.frozen_request_prefix.clone(),
-        code_mode_mcp_lazy: false,
-        code_mode_engine_restricted: false,
-        code_mode: false,
-        code_mode_execution_tools: None,
-        optional_skill_catalog: None,
+        code_mode_execution_tools: Some(
+            tools
+                .iter()
+                .filter(|tool| tool_names.contains(&tool.name))
+                .cloned()
+                .collect(),
+        ),
+        ..Default::default()
     };
     GoalVerifierPrepareInputs {
         thread,
@@ -662,7 +694,7 @@ fn deliver_verifier_event(
 #[cfg(test)]
 fn goal_verifier_prepare_inputs(
     session: &ChatSession,
-    tools: Vec<ToolDesc>,
+    supports_tools: bool,
 ) -> Result<GoalVerifierPrepareInputs, String> {
     Ok(goal_verifier_prepare_inputs_from_parts(
         session.thread.clone(),
@@ -676,7 +708,7 @@ fn goal_verifier_prepare_inputs(
             .map(|goal| goal.criteria.clone())
             .unwrap_or_default(),
         session.chat_id.clone(),
-        tools,
+        supports_tools,
     ))
 }
 
@@ -981,93 +1013,138 @@ async fn defer_verifier_readiness(
     }
 }
 
-async fn verifier_provider_tools(
-    app: &AppState,
+fn verifier_tool_thread(
     thread: &ThreadParams,
-    model_rec: &crate::caps::ChatModelRecord,
-    messages: &mut Vec<ChatMessage>,
-) -> (
-    Vec<ToolDesc>,
-    Option<refact_runtime_api::ToolCatalogSnapshot>,
-) {
-    let projected = if thread.code_mode_enabled == Some(true) {
-        let catalog = crate::tools::tools_list::chat_execution_catalog(
-            &app,
-            &thread,
-            Some(&model_rec.base.id),
-        )
-        .await;
-        let authority = crate::tools::tools_list::provider_tool_ceiling(&app, &thread.id).await;
-        let (tools, status) = crate::tools::tools_list::project_provider_tools(
-            &app,
-            &thread,
-            model_rec.supports_tools,
-            &catalog.index.tools,
-            |name| crate::tools::tools_list::provider_tool_allowed(&authority, name),
-        )
-        .await;
-        let active = status.is_some_and(|status| status.active);
-        let mut tools = tools.into_owned();
-        let catalog = if active {
-            let mut authorized = (*catalog).clone();
-            authorized.index.tools.retain(|tool| {
-                crate::tools::tools_list::provider_tool_allowed(&authority, &tool.name)
-            });
-            let (mcp_lazy, restricted) =
-                crate::tools::tools_list::code_mode_python_authority(&catalog.index, &authority);
-            authorized.index.mcp_lazy_mode = mcp_lazy;
-            if restricted || mcp_lazy != catalog.index.mcp_lazy_mode {
-                crate::tools::tools_list::describe_code_mode_for_authority(
-                    &app,
-                    &thread.id,
-                    &mut tools,
-                    &authorized.index.tools,
-                    authorized.index.mcp_lazy_mode,
-                    restricted,
-                )
-                .await;
-            }
-            super::prompts::refresh_code_mode_prompt(
-                &app,
-                messages,
-                &thread,
-                &authorized.index.tools,
-                &tools,
-                true,
-                authorized.index.mcp_lazy_mode,
-                restricted,
-            )
-            .await;
-            super::generation::refresh_code_mode_mcp_hint(
-                messages,
-                true,
-                authorized.index.mcp_lazy_mode,
-            );
-            Some(authorized)
+    chat_id: &str,
+    scope: &ScopeBinding,
+    gcx: &GlobalContext,
+) -> ThreadParams {
+    ThreadParams {
+        id: format!("subchat-goal-verifier-{}", Uuid::new_v4()),
+        model: thread.model.clone(),
+        mode: thread.mode.clone(),
+        root_chat_id: Some(chat_id.to_owned()),
+        link_type: Some(crate::chat::trajectories::internal_trace_link_type(
+            "goal_verifier",
+        )),
+        context_tokens_cap: thread.context_tokens_cap,
+        admission_scope: Some(scope.resolve(gcx).to_admission()),
+        worktree: scope.worktree.clone(),
+        ..Default::default()
+    }
+}
+
+fn verifier_call_denial(
+    call: &ChatToolCall,
+    catalog: &refact_runtime_api::ToolCatalogSnapshot,
+) -> Option<PauseReason> {
+    provider_tool_declaration_denial(call, Some(catalog), true).or_else(|| {
+        let args = call.function.parse_args().ok()?;
+        if args.get("run_in_background") == Some(&json!(true))
+            || crate::tools::tool_python::is_recovery_call(call)
+        {
+            Some(PauseReason {
+                reason_type: "tool_unavailable".into(),
+                tool_call_id: call.id.clone(),
+                tool_name: call.function.name.clone(),
+                command: String::new(),
+                rule: "Goal verification only supports foreground Python computation".into(),
+                integr_config_path: None,
+            })
         } else {
             None
-        };
-        catalog.map(|catalog| (tools, catalog))
-    } else {
-        None
-    };
-    if let Some((tools, catalog)) = projected {
-        (tools, Some(catalog))
-    } else {
-        let scope = thread
-            .worktree
+        }
+    })
+}
+
+async fn execute_verifier_tools(
+    app: &AppState,
+    thread: &ThreadParams,
+    model: &str,
+    n_ctx: usize,
+    calls: &[ChatToolCall],
+    messages: &[ChatMessage],
+    abort: Arc<AtomicBool>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Vec<ChatMessage> {
+    let catalog = chat_execution_catalog(app, thread, Some(model)).await;
+    let mut restricted = (*catalog).clone();
+    restricted
+        .index
+        .tools
+        .retain(|tool| tool.name == PYTHON_TOOL_NAME);
+    let restricted = Arc::new(restricted);
+    let (mut allowed, mut results) = (Vec::new(), Vec::new());
+    for call in calls {
+        if let Some(denial) = verifier_call_denial(call, &restricted) {
+            results.push(provider_tool_rejection_result(&denial));
+        } else {
+            allowed.push(call.clone());
+        }
+    }
+    if allowed.is_empty() {
+        return results;
+    }
+    let (confirmations, denials) = check_tools_confirmation(
+        app.clone(),
+        &allowed,
+        messages,
+        thread,
+        Some(&restricted),
+        &thread.mode,
+        Some(model),
+        &[],
+        GOAL_VERIFIER_SOURCE,
+    )
+    .await;
+    for denial in confirmations.into_iter().chain(denials) {
+        allowed.retain(|call| call.id != denial.tool_call_id);
+        results.push(provider_tool_rejection_result(&denial));
+    }
+    if !allowed.is_empty() {
+        let mut context = AtCommandsContext::new_with_abort(
+            app.clone(),
+            n_ctx,
+            CHAT_TOP_N,
+            false,
+            messages.to_vec(),
+            thread.id.clone(),
+            thread.root_chat_id.clone(),
+            model.to_owned(),
+            None,
+            thread.worktree.clone(),
+            Some(abort.clone()),
+        )
+        .await;
+        context.subchat_scope = thread
+            .admission_scope
             .as_ref()
-            .map(|worktree| worktree.root.to_string_lossy());
-        let index = app
-            .tool_registry
-            .get_tools_index_for_mode_and_scope(
-                &thread.mode,
-                Some(&model_rec.base.id),
-                scope.as_deref(),
+            .map(crate::yaml_configs::mode_scope::ModeScope::from_admission);
+        context.child_tool_ceiling = Some(crate::subchat::ToolsPolicy::None);
+        context.execution_cancellation = cancel;
+        let (executed, _) = crate::chat::trajectories::SUBCHAT_TRACE_THREAD
+            .scope(
+                Some(thread.clone()),
+                execute_tools(
+                    app.clone(),
+                    &allowed,
+                    messages,
+                    thread,
+                    &thread.mode,
+                    Some(model),
+                    ExecuteToolsOptions {
+                        catalog: Some(restricted),
+                        execution_context: Some(Arc::new(AMutex::new(context))),
+                        native_abort: Some(abort),
+                        wait_until_terminal: true,
+                        ..Default::default()
+                    },
+                ),
             )
             .await;
-        (index.tools, None)
+        results.extend(executed);
     }
+    results
 }
 
 pub async fn run_goal_verifier(
@@ -1079,7 +1156,7 @@ pub async fn run_goal_verifier(
         return Err(ABORT_ERROR_MESSAGE.to_string());
     }
     let gcx = app.gcx.clone();
-    let (thread, messages, goal_text, criteria, chat_id, abort_token, source_facts) = {
+    let (thread, messages, goal_text, criteria, chat_id, abort_token, source_facts, scope) = {
         let session = session_arc.lock().await;
         let goal_text = goal_text_for_verifier(&session)?;
         (
@@ -1104,6 +1181,7 @@ pub async fn run_goal_verifier(
                     goal_content: goal.content.clone(),
                     goal_criteria: goal.criteria.clone(),
                 }),
+            ScopeBinding::of(&session),
         )
     };
 
@@ -1115,16 +1193,32 @@ pub async fn run_goal_verifier(
         .await
         .map_err(|e| e.message)?;
     let model_rec = crate::caps::resolve_chat_model(caps, &thread.model)?;
-    let mut messages = messages;
-    let (tools, code_mode_catalog) =
-        verifier_provider_tools(&app, &thread, &model_rec, &mut messages).await;
-    let mut prepare_inputs = goal_verifier_prepare_inputs_from_parts(
-        thread, messages, goal_text, criteria, chat_id, tools,
+    let mut thread = thread;
+    // The verifier uses the companion's filtered context when applicable, but not the
+    // companion's request settings: this fork must keep its own instructions and budget.
+    let messages = if crate::buddy::companion::is_companion(&thread) {
+        let messages = crate::buddy::companion::prepare_context(
+            gcx.clone(),
+            &chat_id,
+            &thread,
+            messages,
+            &model_rec.base.id,
+            false,
+        )
+        .await?;
+        thread.buddy_meta = None;
+        messages
+    } else {
+        messages
+    };
+    let prepare_inputs = goal_verifier_prepare_inputs_from_parts(
+        thread,
+        messages,
+        goal_text,
+        criteria,
+        chat_id,
+        model_rec.supports_tools,
     );
-    prepare_inputs.options.supports_tools = model_rec.supports_tools;
-    if let Some(catalog) = code_mode_catalog {
-        prepare_inputs.apply_provider_exposure(model_rec.supports_tools, true, &catalog);
-    }
     let model_n_ctx = if model_rec.base.n_ctx > 0 {
         model_rec.base.n_ctx
     } else {
@@ -1164,17 +1258,18 @@ pub async fn run_goal_verifier(
             .unwrap_or_else(|| Uuid::new_v4().to_string()),
         worktree: prepare_inputs.thread.worktree.clone(),
     };
+    let ccx = Arc::new(AMutex::new(ccx));
     let mut sampling_parameters = prepare_inputs.sampling_parameters;
-    let options = prepare_inputs.options;
+    let mut options = prepare_inputs.options;
     let prepared = prepare_chat_passthrough(
-        gcx,
-        Arc::new(AMutex::new(ccx)),
+        gcx.clone(),
+        ccx.clone(),
         &t,
         prepare_inputs.messages,
         &prepare_inputs.thread,
         &model_rec.base.id,
         &prepare_inputs.thread.mode,
-        prepare_inputs.tools,
+        prepare_inputs.tools.clone(),
         &meta,
         &mut sampling_parameters,
         &options,
@@ -1194,6 +1289,27 @@ pub async fn run_goal_verifier(
         return Err(ABORT_ERROR_MESSAGE.to_string());
     }
 
+    let tool_thread = if model_rec.supports_tools {
+        let mut scope = scope;
+        if let Some(worktree) = ccx.lock().await.execution_scope_worktree() {
+            scope.worktree = Some(worktree);
+        }
+        if !scope.is_bound() {
+            return Err(crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE.into());
+        }
+        let thread = verifier_tool_thread(&prepare_inputs.thread, &meta.chat_id, &scope, &gcx);
+        crate::python_tool::require_provider_runtime_in_scope(
+            &app,
+            &thread,
+            true,
+            ExecutionScope::from_thread(&thread),
+        )
+        .await?;
+        Some(thread)
+    } else {
+        None
+    };
+
     let source_capture = match source_facts {
         Some(facts) => match crate::buddy::supervision_proof::capture_before_stream(
             app.paths.cache_dir.clone(),
@@ -1210,32 +1326,106 @@ pub async fn run_goal_verifier(
         None => None,
     };
     let verifier_abort_flag = Arc::new(AtomicBool::new(false));
-    let params = StreamRunParams {
+    let stream = |llm_request: crate::llm::LlmRequest| StreamRunParams {
         recovery_budget: None,
         goal_run: None,
-        llm_request: prepared.llm_request,
+        llm_request,
         model_rec: model_rec.base.clone(),
         chat_id: None,
         allow_websocket: true,
-        abort_flag: Some(verifier_abort_flag),
-        abort_token: Some(abort_token),
+        abort_flag: Some(verifier_abort_flag.clone()),
+        abort_token: Some(abort_token.clone()),
         supports_tools: model_rec.supports_tools,
         supports_reasoning: model_rec.has_reasoning_support(),
         reasoning_type: model_rec.reasoning_type_string(),
         supports_temperature: model_rec.supports_temperature,
     };
-    let mut collector = GoalVerifierCollector;
-    let choices = run_llm_stream(app, params, &mut collector)
-        .await
-        .map_err(|error| error.message)
-        .and_then(|outcome| match outcome {
-            LlmStreamOutcome::Choices(choices) => Ok(choices),
-            LlmStreamOutcome::PausedForCacheGuard => {
-                Err("verification paused by cache guard".to_string())
-            }
-        })?;
-    let choice = choices.into_iter().next().unwrap_or_default();
-    let reply = goal_verifier_reply_from_choice(choice);
+    let first_limit = if tool_thread.is_some() {
+        GOAL_VERIFIER_TOOL_ROUND_TOKENS
+    } else {
+        GOAL_VERIFIER_MAX_TOKENS
+    };
+    let choice = stream_verifier_choice(
+        app.clone(),
+        stream(verifier_cap_output(prepared.llm_request, first_limit)),
+    )
+    .await?;
+    let reply = if let (Some(thread), Some(calls)) = (&tool_thread, verifier_tool_calls(&choice)) {
+        if verifier_cancel_requested(&session_arc).await || abort_token.is_cancelled() {
+            return Err(ABORT_ERROR_MESSAGE.into());
+        }
+        let first_tokens = verifier_choice_tokens(&choice);
+        let mut messages = prepared.limited_messages;
+        messages.push(verifier_tool_turn(choice, calls.clone()));
+        let results = execute_verifier_tools(
+            &app,
+            thread,
+            &model_rec.base.id,
+            effective_n_ctx,
+            &calls,
+            &messages,
+            verifier_abort_flag.clone(),
+            abort_token.clone(),
+        )
+        .await;
+        app.python_tool.registry.drop_chat(&thread.id).await;
+        if verifier_cancel_requested(&session_arc).await || abort_token.is_cancelled() {
+            return Err(ABORT_ERROR_MESSAGE.into());
+        }
+        if calls.iter().any(|call| {
+            !results
+                .iter()
+                .any(|result| result.role == "tool" && result.tool_call_id == call.id)
+        }) {
+            return Err("Goal verifier Python round did not return every tool result".into());
+        }
+        messages.extend(results);
+        messages.push(ChatMessage::new(
+            "user".into(),
+            "The tool round is over. Give the requested goal verdict now without calling tools."
+                .into(),
+        ));
+        let finish_meta = ChatMeta {
+            chat_id: thread.id.clone(),
+            request_attempt_id: thread.id.clone(),
+            ..meta
+        };
+        options.tool_choice = Some(ToolChoice::None);
+        options.code_mode_execution_tools = Some(Vec::new());
+        let mut sampling_parameters = verifier_sampling_parameters(&prepare_inputs.thread);
+        sampling_parameters.max_new_tokens =
+            GOAL_VERIFIER_MAX_TOKENS - GOAL_VERIFIER_TOOL_ROUND_TOKENS;
+        // Continue with the already prepared and checked review evidence under the
+        // verifier's own ID; the parent readiness receipt is single-consumption.
+        let prepared = prepare_chat_passthrough(
+            gcx,
+            ccx,
+            &t,
+            messages,
+            thread,
+            &model_rec.base.id,
+            &thread.mode,
+            prepare_inputs.tools,
+            &finish_meta,
+            &mut sampling_parameters,
+            &options,
+        )
+        .await?;
+        let PrepareOutcome::Ready(prepared) = prepared else {
+            return Err("Goal verifier continuation unexpectedly required review readiness".into());
+        };
+        let limit = GOAL_VERIFIER_MAX_TOKENS - GOAL_VERIFIER_TOOL_ROUND_TOKENS;
+        let choice = stream_verifier_choice(
+            app,
+            stream(verifier_cap_output(prepared.llm_request, limit)),
+        )
+        .await?;
+        let mut reply = goal_verifier_reply_from_choice(choice);
+        reply.tokens = reply.tokens.saturating_add(first_tokens);
+        reply
+    } else {
+        goal_verifier_reply_from_choice(choice)
+    };
     if let Some(capture) = source_capture {
         if matches!(&reply.verdict, GoalVerdict::Met)
             && crate::buddy::supervision_proof::bind_after_stream(capture, &reply.verifier_reply)
@@ -1248,14 +1438,63 @@ pub async fn run_goal_verifier(
     Ok(reply)
 }
 
+fn verifier_cap_output(
+    mut request: crate::llm::LlmRequest,
+    limit: usize,
+) -> crate::llm::LlmRequest {
+    request.params.max_tokens = request.params.max_tokens.min(limit);
+    request
+}
+
+async fn stream_verifier_choice(
+    app: AppState,
+    params: StreamRunParams,
+) -> Result<ChoiceFinal, String> {
+    let mut collector = GoalVerifierCollector;
+    match run_llm_stream(app, params, &mut collector)
+        .await
+        .map_err(|error| error.message)?
+    {
+        LlmStreamOutcome::Choices(choices) => Ok(choices.into_iter().next().unwrap_or_default()),
+        LlmStreamOutcome::PausedForCacheGuard => Err("verification paused by cache guard".into()),
+    }
+}
+
+fn verifier_tool_calls(choice: &ChoiceFinal) -> Option<Vec<ChatToolCall>> {
+    if choice.tool_calls_raw.is_empty() {
+        return None;
+    }
+    choice
+        .tool_calls_raw
+        .iter()
+        .map(|call| normalize_tool_call_with_finish(call, choice.finish_reason.as_deref()))
+        .collect()
+}
+
+fn verifier_tool_turn(choice: ChoiceFinal, calls: Vec<ChatToolCall>) -> ChatMessage {
+    ChatMessage {
+        message_id: Uuid::new_v4().to_string(),
+        role: "assistant".into(),
+        content: ChatContent::SimpleText(choice.content),
+        tool_calls: Some(calls),
+        reasoning_content: (!choice.reasoning.is_empty()).then_some(choice.reasoning),
+        thinking_blocks: (!choice.thinking_blocks.is_empty()).then_some(choice.thinking_blocks),
+        finish_reason: choice.finish_reason,
+        ..Default::default()
+    }
+}
+
+fn verifier_choice_tokens(choice: &ChoiceFinal) -> u64 {
+    choice
+        .usage
+        .as_ref()
+        .map_or(0, |usage| usage.total_tokens as u64)
+}
+
 fn goal_verifier_reply_from_choice(choice: ChoiceFinal) -> GoalVerifierReply {
     let tool_called = !choice.tool_calls_raw.is_empty();
     let verdict = parse_goal_verdict(&choice.content, tool_called);
-    let tokens = choice
-        .usage
-        .as_ref()
-        .map(|usage| usage.total_tokens as u64)
-        .unwrap_or(0);
+    let tokens = verifier_choice_tokens(&choice);
     let criteria_verdicts = parse_criteria_verdicts(&choice.content);
     GoalVerifierReply {
         verdict,
@@ -1802,7 +2041,6 @@ mod tests {
         try_apply_goal_nudge, GoalNudgeConfig, GoalNudgeOutcome, GoalNudgeSkip, GoalNudgeTrigger,
     };
     use refact_chat_api::FrozenRequestPrefix;
-    use refact_tool_api::{ToolSource, ToolSourceType};
     use serde_json::json;
     use std::time::{Duration, Instant};
 
@@ -1915,7 +2153,10 @@ mod tests {
             key: WorkKey::goal("adopted-verifier"),
             origin_chat_id: "origin".into(),
             controller_chat_id: Some(session.chat_id.clone()),
-            revision: GoalWorkRevision { custody: 1, state: 2 },
+            revision: GoalWorkRevision {
+                custody: 1,
+                state: 2,
+            },
         });
         let fork = GoalVerificationFork::capture(&session);
         let session = Arc::new(AMutex::new(session));
@@ -1936,7 +2177,8 @@ mod tests {
             fork,
             PushMode::Append,
             None,
-        ).await;
+        )
+        .await;
         assert_eq!(outcome, GoalVerificationApplyOutcome::Superseded);
         let live = session.lock().await;
         assert_eq!(live.goal_status, Some(GoalStatus::Verifying));
@@ -2248,23 +2490,6 @@ mod tests {
         budget
     }
 
-    fn tool_desc(name: &str) -> ToolDesc {
-        ToolDesc {
-            name: name.to_string(),
-            display_name: name.to_string(),
-            source: ToolSource {
-                source_type: ToolSourceType::Builtin,
-                config_path: String::new(),
-            },
-            experimental: false,
-            allow_parallel: false,
-            description: format!("{name} tool"),
-            input_schema: json!({"type": "object", "properties": {}}),
-            output_schema: None,
-            annotations: None,
-        }
-    }
-
     fn drain_runtime_states(session: &mut ChatSession) -> Vec<SessionState> {
         let mut rx = session.subscribe();
         session.set_runtime_state(SessionState::ExecutingTools, None);
@@ -2564,7 +2789,7 @@ mod tests {
         )
         .unwrap();
         session.messages.push(boundary);
-        let inputs = goal_verifier_prepare_inputs(&session, vec![]).unwrap();
+        let inputs = goal_verifier_prepare_inputs(&session, false).unwrap();
         let serialized = serde_json::to_string(&inputs.messages).unwrap();
         assert!(serialized.contains("active evidence"));
         assert!(!serialized.contains("ARCHIVED_VERIFIER_SENTINEL"));
@@ -2580,7 +2805,7 @@ mod tests {
         let mut legacy = ChatMessage::new("assistant".into(), "summary".into());
         legacy.summarized_range = Some((0, 0));
         session.messages.push(legacy);
-        assert!(goal_verifier_prepare_inputs(&session, vec![]).is_err());
+        assert!(goal_verifier_prepare_inputs(&session, false).is_err());
         assert_eq!(
             session.messages.last().unwrap().summarized_range,
             Some((0, 0))
@@ -2588,145 +2813,231 @@ mod tests {
     }
 
     #[test]
-    fn verifier_prepare_inputs_preserve_parent_cache_and_messages() {
+    fn verifier_request_uses_fixed_preamble_and_preserves_parent_state() {
         let mut session = session_with_goal();
         session.thread.frozen_request_prefix = Some(FrozenRequestPrefix {
             schema_version: 1,
             code_mode: false,
-            created_at: "2026-01-01T00:00:00Z".to_string(),
-            system_prompt: Some("cached system".to_string()),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            system_prompt: Some("never replay legacy cached system".into()),
             tools_canonical: Some(json!([{"name": "finish"}])),
         });
+        session.thread.previous_response_id = Some("parent-response".into());
+        session.add_message(ChatMessage::new(
+            "system".into(),
+            "parent mode instructions".into(),
+        ));
+        session.add_message(tool_availability_notice(&HashSet::from(["shell".into()])));
+        session.add_message(ChatMessage::new("user".into(), "please ship".into()));
         session.add_message(ChatMessage {
-            message_id: "user-1".to_string(),
-            role: "user".to_string(),
-            content: ChatContent::SimpleText("please ship".to_string()),
-            ..Default::default()
-        });
-        session.add_message(ChatMessage {
-            message_id: "assistant-1".to_string(),
-            role: "assistant".to_string(),
-            content: ChatContent::SimpleText("working".to_string()),
+            role: "assistant".into(),
+            content: ChatContent::SimpleText("working".into()),
             thinking_blocks: Some(vec![json!({"type": "thinking", "signature": "sig-1"})]),
             ..Default::default()
         });
-        let original_messages = session.messages.clone();
-        let tools = vec![tool_desc("task_done")];
-
-        let inputs = goal_verifier_prepare_inputs(&session, tools.clone()).unwrap();
-
-        assert_eq!(inputs.messages.len(), original_messages.len() + 1);
-        for (left, right) in inputs.messages.iter().zip(original_messages.iter()) {
-            assert_eq!(left.message_id, right.message_id);
-            assert_eq!(left.role, right.role);
+        let original = serde_json::to_value(&session.messages).unwrap();
+        session.thread.code_mode_enabled = Some(false);
+        let off = goal_verifier_prepare_inputs(&session, true).unwrap();
+        session.thread.code_mode_enabled = Some(true);
+        let on = goal_verifier_prepare_inputs(&session, true).unwrap();
+        let text = goal_verifier_prepare_inputs(&session, false).unwrap();
+        for inputs in [&off, &on, &text] {
+            assert_eq!(inputs.messages[0].role, "system");
             assert_eq!(
-                left.content.content_text_only(),
-                right.content.content_text_only()
+                inputs.messages[0].content.content_text_only(),
+                BASE_SYSTEM_PROMPT
             );
-            assert_eq!(left.thinking_blocks, right.thinking_blocks);
+            assert_eq!(
+                inputs
+                    .messages
+                    .iter()
+                    .filter(|message| message.role == "system")
+                    .count(),
+                1
+            );
+            assert!(inputs.messages.iter().any(|m| m.role == "cd_instruction"
+                && m.content.content_text_only() == "parent mode instructions"));
+            assert!(inputs.messages.iter().any(|m| m
+                .thinking_blocks
+                .as_ref()
+                .is_some_and(|b| b[0]["signature"] == "sig-1")));
+            assert!(!inputs.messages.iter().any(|m| m
+                .content
+                .content_text_only()
+                .contains("Available tools: shell")));
+            assert!(inputs
+                .messages
+                .last()
+                .unwrap()
+                .extra
+                .contains_key("goal_verification"));
+            assert!(inputs.options.frozen_request_prefix.is_none());
+            assert!(inputs.thread.frozen_request_prefix.is_none());
+            assert!(inputs.thread.previous_response_id.is_none());
+            assert!(!inputs.options.prepend_system_prompt);
+            assert!(!inputs.options.allow_at_commands);
+            assert!(!inputs.options.allow_tool_prerun);
+            assert_eq!(inputs.options.parallel_tool_calls, Some(false));
         }
-        let appended = inputs.messages.last().unwrap();
-        assert_eq!(appended.role, "user");
-        assert!(appended.extra.contains_key("goal_verification"));
+        let descriptors = serde_json::to_value(provider_tool_descriptions(true)).unwrap();
+        for inputs in [&off, &on] {
+            assert_eq!(serde_json::to_value(&inputs.tools).unwrap(), descriptors);
+            assert!(matches!(inputs.options.tool_choice, Some(ToolChoice::Auto)));
+            assert!(inputs.messages.iter().any(|m| m
+                .content
+                .content_text_only()
+                .contains("Available tools: python")));
+            assert_eq!(
+                inputs.sampling_parameters.max_new_tokens,
+                GOAL_VERIFIER_TOOL_ROUND_TOKENS
+            );
+        }
+        assert!(text.tools.is_empty());
+        assert!(text.options.tool_choice.is_none());
+        assert!(text.messages.iter().any(|m| m
+            .content
+            .content_text_only()
+            .contains("No tools are available")));
         assert_eq!(
-            inputs.options.frozen_request_prefix,
-            session.thread.frozen_request_prefix
+            text.sampling_parameters.max_new_tokens,
+            GOAL_VERIFIER_MAX_TOKENS
         );
-        assert!(!inputs.options.prepend_system_prompt);
-        assert!(!inputs.options.allow_at_commands);
-        assert!(!inputs.options.allow_tool_prerun);
-        assert!(matches!(inputs.options.tool_choice, Some(ToolChoice::None)));
-        assert_eq!(inputs.options.parallel_tool_calls, Some(false));
+        assert_eq!(serde_json::to_value(&session.messages).unwrap(), original);
         assert_eq!(
-            serde_json::to_value(&inputs.tools).unwrap(),
-            serde_json::to_value(&tools).unwrap()
+            session.thread.previous_response_id.as_deref(),
+            Some("parent-response")
         );
+        assert!(session.thread.frozen_request_prefix.is_some());
     }
 
     #[tokio::test]
-    async fn code_mode_inactive_child_verifier_uses_off_tool_array() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = AppState::from_gcx(gcx).await;
-        let root = tempfile::tempdir().unwrap();
-        *app.workspace
-            .documents_state
-            .workspace_folders
-            .lock()
-            .unwrap() = vec![root.path().into()];
-        let mut session = session_with_goal();
-        session.thread.mode = "agent".into();
-        session.thread.parent_id = Some("parent".into());
-        session.thread.link_type = Some("subagent".into());
-        session.active_command.allowed_tools = vec!["cat".into()];
-        let id = session.thread.id.clone();
-        let mut thread = session.thread.clone();
-        app.chat
-            .sessions
-            .write()
-            .await
-            .insert(id, Arc::new(AMutex::new(session)));
-        let model = crate::caps::ChatModelRecord {
-            supports_tools: true,
+    async fn verifier_python_is_isolated_and_only_computes_in_the_accepted_scope() {
+        let (dir, app, _) = crate::tools::tool_python::tests::fixture().await;
+        let app = crate::tools::tool_python::tests::with_tools(app);
+        let root = dir.path().join("project");
+        let mode_dir = root.join(".refact/modes");
+        std::fs::create_dir_all(&mode_dir).unwrap();
+        std::fs::write(
+            mode_dir.join("verifier_fixture.yaml"),
+            "schema_version: 1
+id: verifier_fixture
+title: Verifier fixture
+prompt: Fixture
+tools: [python]
+",
+        )
+        .unwrap();
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![other.clone(), root.clone()];
+        crate::yaml_configs::customization_registry::get_project_registry_for_root(
+            app.gcx.clone(),
+            Some(root.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        let scope = ScopeBinding {
+            project_root: Some(root.clone()),
             ..Default::default()
         };
-        thread.code_mode_enabled = Some(false);
-        let (off, projection) =
-            verifier_provider_tools(&app, &thread, &model, &mut Vec::new()).await;
-        assert!(projection.is_none());
-        assert!(off.iter().any(|tool| tool.name == "python"));
-        thread.code_mode_enabled = Some(true);
-        let (on, projection) =
-            verifier_provider_tools(&app, &thread, &model, &mut Vec::new()).await;
-        assert!(projection.is_none());
-        assert_eq!(
-            serde_json::to_vec(&on).unwrap(),
-            serde_json::to_vec(&off).unwrap()
+        let thread = verifier_tool_thread(
+            &ThreadParams {
+                model: "model".into(),
+                mode: "verifier_fixture".into(),
+                ..Default::default()
+            },
+            "python-test",
+            &scope,
+            &app.gcx,
         );
-    }
-
-    #[tokio::test]
-    async fn code_mode_verifier_preserves_projected_frozen_prefix_and_execution_tools() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = AppState::from_gcx(gcx).await;
-        let root = tempfile::tempdir().unwrap();
-        *app.workspace
-            .documents_state
-            .workspace_folders
-            .lock()
-            .unwrap() = vec![root.path().into()];
-        let mut session = session_with_goal();
-        session.thread.code_mode_enabled = Some(true);
-        session.thread.mode = "agent".into();
-        let catalog =
-            crate::tools::tools_list::chat_execution_catalog(&app, &session.thread, None).await;
-        let (tools, status) = crate::tools::tools_list::project_provider_tools(
+        assert_ne!(thread.id, "python-test");
+        assert!(
+            crate::yaml_configs::mode_scope::committed_mode_config(
+                &app.gcx,
+                &scope.resolve(&app.gcx),
+                &thread.mode,
+                Some(&thread.model),
+            )
+            .await
+            .is_some(),
+            "the fixture mode must be committed in the accepted project"
+        );
+        assert_eq!(
+            thread.admission_scope,
+            Some(refact_chat_api::AdmissionScope::Project {
+                root: root.clone()
+            })
+        );
+        let choice = ChoiceFinal {
+            content: "GOAL: MET".into(),
+            tool_calls_raw: vec![
+                json!({"id":"allowed", "function":{"name":"python", "arguments":{"code":"sum([6, 7, 8])"}}}),
+                json!({"id":"shell", "function":{"name":"shell", "arguments":{}}}),
+                json!({"id":"bg", "function":{"name":"python", "arguments":{"code":"99", "run_in_background":true}}}),
+                json!({"id":"reset", "function":{"name":"python", "arguments":{"action":"hard_restart"}}}),
+            ],
+            ..Default::default()
+        };
+        let calls = verifier_tool_calls(&choice).unwrap();
+        let messages = [verifier_tool_turn(choice, calls.clone())];
+        let results = execute_verifier_tools(
             &app,
-            &session.thread,
-            true,
-            &catalog.index.tools,
-            |_| true,
+            &thread,
+            "model",
+            16384,
+            &calls,
+            &messages,
+            Arc::new(AtomicBool::new(false)),
+            tokio_util::sync::CancellationToken::new(),
         )
         .await;
-        let active = status.unwrap().active;
-        assert!(active);
-        let mut prefix = crate::chat::trajectories::new_frozen_request_prefix(
-            Some("cached system".into()),
-            serde_json::json!([]),
+        let result = |id| {
+            results
+                .iter()
+                .find(|message| message.role == "tool" && message.tool_call_id == id)
+                .unwrap()
+        };
+        assert_ne!(
+            result("allowed").tool_failed,
+            Some(true),
+            "{}",
+            result("allowed").content.content_text_only()
         );
-        prefix.code_mode = true;
-        session.thread.frozen_request_prefix = Some(prefix.clone());
-        let mut inputs = goal_verifier_prepare_inputs(&session, tools.into_owned()).unwrap();
-        inputs.apply_provider_exposure(true, active, &catalog);
-        assert_eq!(inputs.options.frozen_request_prefix, Some(prefix));
-        assert!(inputs.options.code_mode);
-        assert!(inputs.tools.iter().any(|tool| tool.name == "python"));
-        assert!(!inputs.tools.iter().any(|tool| tool.name == "cat"));
-        assert!(inputs
-            .options
-            .code_mode_execution_tools
-            .unwrap()
-            .iter()
-            .any(|tool| tool.name == "cat"));
+        assert!(result("allowed").content.content_text_only().contains("21"));
+        for id in ["shell", "bg", "reset"] {
+            assert_eq!(result(id).tool_failed, Some(true));
+        }
+        assert!(app.chat.sessions.committed_session(&thread.id).is_none());
+        let relative_workspace =
+            PathBuf::from(".refact/trajectories/python-test/python").join(&thread.id);
+        assert!(root.join(&relative_workspace).is_dir());
+        assert!(!other.join(&relative_workspace).exists());
+        app.python_tool.registry.drop_chat(&thread.id).await;
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[test]
+    fn verifier_tool_call_never_counts_as_a_final_verdict() {
+        let choice = ChoiceFinal {
+            content: "GOAL: MET".into(),
+            tool_calls_raw: vec![json!({"id":"malformed"})],
+            ..Default::default()
+        };
+        assert!(verifier_tool_calls(&choice).is_none());
+        assert_eq!(
+            goal_verifier_reply_from_choice(choice).verdict,
+            inconclusive_verdict()
+        );
+        let choice = ChoiceFinal {
+            content: "GOAL: MET".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            goal_verifier_reply_from_choice(choice).verdict,
+            GoalVerdict::Met
+        );
     }
 
     #[test]

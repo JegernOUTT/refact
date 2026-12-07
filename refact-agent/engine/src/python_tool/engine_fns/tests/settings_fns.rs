@@ -13,7 +13,7 @@ async fn get_schema_diff_and_limits_read_the_fixture_project() {
     coordination(&dir, "python_max_llm_calls: 7\n");
     let m = run(
         &app,
-        "full = await engine('settings.get')\nassert full['ok'] and 'trajectory_writer_enabled' not in full['data']['settings'], full\nassert all(key in full['data']['settings'] for key in ['python_max_llm_calls', 'max_queue_size', 'event_channel_capacity', 'python_tool_enabled']), full\ng = await engine('settings.get', keys=['python_max_llm_calls', 'max_queue_size', 'event_channel_capacity', 'python_tool_enabled'])\ns = await engine('settings.schema')\nd = await engine('settings.diff')\nl = await engine('session.limits')\ni = await engine('system.info')\n[g['data'], s['data'], d['data'], l['data'], i['data']]",
+        "full = await engine('settings.get')\nassert full['ok'] and 'trajectory_writer_enabled' not in full['data']['settings'], full\nassert 'python_tool_enabled' not in full['data']['settings'], full\nassert all(key in full['data']['settings'] for key in ['python_max_llm_calls', 'max_queue_size', 'event_channel_capacity']), full\ng = await engine('settings.get', keys=['python_max_llm_calls', 'max_queue_size', 'event_channel_capacity'])\ns = await engine('settings.schema')\nd = await engine('settings.diff')\nl = await engine('session.limits')\ni = await engine('system.info')\n[g['data'], s['data'], d['data'], l['data'], i['data']]",
     )
     .await;
     let out = result(&m);
@@ -29,9 +29,9 @@ async fn get_schema_diff_and_limits_read_the_fixture_project() {
     assert!(llm.get("restart_only").is_none());
     assert_eq!(row(get, "max_queue_size")["source"], "default");
     assert_eq!(row(get, "event_channel_capacity")["restart_only"], true);
-    assert_eq!(row(get, "python_tool_enabled")["value"], true);
     let schema = &out[1]["keys"];
     assert!(schema.get("trajectory_writer_enabled").is_none());
+    assert!(schema.get("python_tool_enabled").is_none());
     for key in [
         "python_engine_read_enabled",
         "python_engine_change_enabled",
@@ -167,7 +167,7 @@ async fn out_of_bounds_locked_and_restart_only_keys_are_refused_before_asking() 
     let (_dir, app, _) = fixture().await;
     let m = run(
         &app,
-        "out = []\nfor values, scope in [({'python_max_parallel_calls': 1000}, 'project'), ({'max_queue_size': 0}, 'global'), ({'no_such_key': 1}, 'project'), ({'max_queue_size': 5}, 'project')]:\n    try:\n        await engine('settings.set', values=values, scope=scope)\n        out.append('applied')\n    except TypeError as e:\n        out.append('TypeError: ' + str(e))\nfor values, scope in [({'python_tool_enabled': False}, 'project'), ({'python_engine_change_enabled': False}, 'project'), ({'python_engine_read_enabled': False}, 'global'), ({'event_channel_capacity': 64}, 'global')]:\n    try:\n        await engine('settings.set', values=values, scope=scope)\n        out.append('applied')\n    except PermissionError as e:\n        out.append('PermissionError: ' + str(e))\nout",
+        "out = []\nfor values, scope in [({'python_max_parallel_calls': 1000}, 'project'), ({'max_queue_size': 0}, 'global'), ({'no_such_key': 1}, 'project'), ({'max_queue_size': 5}, 'project'), ({'python_tool_enabled': False}, 'project')]:\n    try:\n        await engine('settings.set', values=values, scope=scope)\n        out.append('applied')\n    except TypeError as e:\n        out.append('TypeError: ' + str(e))\nfor values, scope in [({'python_engine_change_enabled': False}, 'project'), ({'python_engine_read_enabled': False}, 'global'), ({'event_channel_capacity': 64}, 'global')]:\n    try:\n        await engine('settings.set', values=values, scope=scope)\n        out.append('applied')\n    except PermissionError as e:\n        out.append('PermissionError: ' + str(e))\nout",
     )
     .await;
     let out = result(&m);
@@ -193,7 +193,8 @@ async fn out_of_bounds_locked_and_restart_only_keys_are_refused_before_asking() 
         texts[3].starts_with("TypeError") && texts[3].contains("scope=\"global\""),
         "{texts:?}"
     );
-    for text in &texts[4..7] {
+    assert!(texts[4].starts_with("TypeError") && texts[4].contains("python_tool_enabled"), "{texts:?}");
+    for text in &texts[5..7] {
         assert!(
             text.starts_with("PermissionError") && text.contains("locked"),
             "{texts:?}"
@@ -275,7 +276,7 @@ async fn reset_and_clear_project_override() {
     let (dir, app, _) = fixture().await;
     coordination(
         &dir,
-        "max_subchat_depth: 9\nmax_resume_burst: 8\npython_tool_enabled: true\n",
+        "max_subchat_depth: 9\nmax_resume_burst: 8\npython_engine_read_enabled: true\npython_tool_enabled: false\n",
     );
     let task = spawn(
         &app,
@@ -310,11 +311,13 @@ async fn reset_and_clear_project_override() {
     let m = finish(task).await;
     assert_eq!(
         result(&m)["skipped"],
-        json!([{"key":"python_tool_enabled","reason":"locked"}])
+        json!([{"key":"python_engine_read_enabled","reason":"locked"}])
     );
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(
-        !text.contains("max_subchat_depth") && text.contains("python_tool_enabled"),
+        !text.contains("max_subchat_depth")
+            && text.contains("python_engine_read_enabled")
+            && !text.contains("python_tool_enabled"),
         "{text}"
     );
 }

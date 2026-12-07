@@ -845,17 +845,6 @@ pub fn apply_setparams_patch(
             }
         }
     }
-    if let Some(val) = patch.get("code_mode_enabled") {
-        if val.is_null() || val.is_boolean() {
-            let enabled = val.as_bool();
-            if thread.code_mode_enabled != enabled {
-                thread.code_mode_enabled = enabled;
-                thread.sent_provider_history = None;
-                thread.codex_developer_instructions = true;
-                changed = true;
-            }
-        }
-    }
     if let Some(val) = patch.get("auto_compact_enabled") {
         if val.is_null() {
             if thread.auto_compact_enabled.is_some() {
@@ -950,8 +939,9 @@ pub fn apply_setparams_patch(
         if let Some(value) = patch.get("code_mode_enabled") {
             if value.is_null() || value.is_boolean() {
                 obj.insert(
+                    // Accept legacy toggles as no-ops without changing stored history.
                     "code_mode_enabled".into(),
-                    serde_json::json!(thread.code_mode_enabled),
+                    serde_json::json!(true),
                 );
             } else {
                 obj.remove("code_mode_enabled");
@@ -3792,12 +3782,12 @@ mod tests {
         paused.message_id = TURN_ID.into();
         paused.tool_calls = Some(vec![serde_json::from_value(json!({
             "id": CALL_ID, "type": "function",
-            "function": {"name": "parallel_barrier", "arguments": "{}"},
+            "function": {"name": "activate_skill", "arguments": "{}"},
         })).unwrap()]);
         live.add_message(paused);
         live.set_paused_with_reasons_and_auto_approved(vec![PauseReason {
-            reason_type: "confirmation".into(), tool_name: "parallel_barrier".into(),
-            command: "parallel_barrier".into(), rule: "ask".into(),
+            reason_type: "confirmation".into(), tool_name: "activate_skill".into(),
+            command: "activate_skill".into(), rule: "ask".into(),
             tool_call_id: CALL_ID.into(), integr_config_path: None,
         }], vec![], Some(index));
         let session = Arc::new(AMutex::new(live));

@@ -334,28 +334,20 @@ impl Tool for ToolPython {
         let notice_owner = crate::chat::recovery::SettingsNoticeOwner::of_chat(&app, &chat)
             .await
             .map(|owner| owner.in_attempt(goal_execution.clone()));
-        let (root, workspace_folders) = match scope.as_ref() {
-            Some(scope) => {
-                scope.ensure_active_root()?;
-                (
-                    scope.effective_root().to_path_buf(),
-                    scope.effective_project_dirs(),
-                )
+        let binding = {
+            let context = ccx.lock().await;
+            refact_chat_api::ThreadParams {
+                id: chat.clone(),
+                root_chat_id: Some(context.root_chat_id.clone()),
+                admission_scope: context.subchat_scope.as_ref().map(|scope| scope.to_admission()),
+                ..Default::default()
             }
-            None => (
-                crate::files_correction::get_active_project_path(app.gcx.clone())
-                    .await
-                    .ok_or("Python requires an active project")?,
-                crate::files_correction::get_project_dirs(app.gcx.clone()).await,
-            ),
         };
+        let (root, workspace_folders) = crate::python_tool::python_execution_project(
+            &app, &binding, scope.clone(),
+        ).await?;
         let policy = ProjectSettingsRead::for_python_turn(notice_owner.as_ref());
         let settings = policy.resolve(&app, &root).await?;
-        if !settings.python_tool_enabled {
-            return Err(
-                "Python tool is disabled for this project (python_tool_enabled=false)".into(),
-            );
-        }
         let Some(code) = code else {
             recover_python(&app, &chat, id, root, policy, &execution_cancellation).await?;
             let text = "Python worker restarted. Variables were cleared; artifacts were kept.";
@@ -456,45 +448,78 @@ impl Tool for ToolPython {
                     .await
             }
         };
-        let llm_enabled = settings.python_max_llm_calls > 0;
-        let restricted_child = !allowed_tools.is_empty()
-            || ccx
-                .lock()
-                .await
-                .child_tool_ceiling
-                .as_ref()
-                .is_some_and(|ceiling| !matches!(ceiling, crate::subchat::ToolsPolicy::All))
-            || crate::tools::tools_list::python_engine_hidden(&app, &chat).await;
+        let child_ceiling = ccx.lock().await.child_tool_ceiling.clone();
+        let pure = crate::python_tool::catalog_binding::python_only(&thread, child_ceiling.as_ref());
+        let llm_enabled = !pure && settings.python_max_llm_calls > 0;
         let mut options =
             crate::python_tool::catalog_binding::BindOptions::for_run(app.gcx.clone(), &settings)
                 .await;
-        options.engine &= !restricted_child;
-        let skill_tools = crate::python_tool::skill_tools::RunSkillTools::bind(
-            crate::python_tool::skill_tools::Authority {
-                app: &app,
-                ccx: &ccx,
-                chat: &chat,
-                catalog: Some(&tool_catalog),
-                allowed_tools: &allowed_tools,
-                project: &root,
-                run_model: &model,
-            },
-        )
-        .await;
-        let mut catalog = crate::python_tool::catalog_binding::catalog_with_options(
-            &tool_catalog.index.tools,
+        options.engine &= child_ceiling.as_ref().is_none_or(|policy| matches!(policy, crate::subchat::ToolsPolicy::All))
+            && !crate::tools::tools_list::python_engine_hidden_with(&app, &chat, &allowed_tools).await;
+        let skill_tools = if pure {
+            crate::python_tool::skill_tools::RunSkillTools::default()
+        } else {
+            crate::python_tool::skill_tools::RunSkillTools::bind(
+                crate::python_tool::skill_tools::Authority {
+                    app: &app,
+                    ccx: &ccx,
+                    chat: &chat,
+                    catalog: Some(&tool_catalog),
+                    allowed_tools: &allowed_tools,
+                    project: &root,
+                    run_model: &model,
+                },
+            )
+            .await
+        };
+        let descriptions = &tool_catalog.index.tools;
+        let catalog_scope = tool_catalog.mode_scope.as_ref()
+            .map(crate::yaml_configs::mode_scope::ModeScope::from_catalog);
+        let names = descriptions.iter().map(|tool| tool.name.clone()).collect();
+        let mut names = prompt_tool_names_in_scope(&app, &names, &thread, catalog_scope.as_ref()).await;
+        // Python is the fixed native entry point, even if the host-tool mode denies everything.
+        names.insert(refact_python_catalog::PYTHON_TOOL_NAME.to_owned());
+        if !crate::tools::tools_list::chat_has_parent_agent(&app, &chat).await {
+            names.remove("progress_report");
+        }
+        if let Some(session) = app.chat.sessions.committed_session(&chat) {
+            let session = session.lock().await;
+            names.retain(|name| name == refact_python_catalog::PYTHON_TOOL_NAME || session.skill_allows_tool(name));
+        }
+        let mut effective = crate::python_tool::catalog_binding::effective_tools(
+            &thread,
+            descriptions,
             tool_catalog.index.mcp_lazy_mode,
+            &(allowed_tools.clone(), child_ceiling),
             options,
         );
-        if skill_tools.discovery_bound() {
-            catalog.bind_skill_source_helpers();
-        }
-        if skill_tools.is_bound() {
-            catalog.bind_skill_tool_helpers();
-        }
+        // Keep known restricted calls on the normal audited denial path without advertising them.
+        effective.native.retain(|name| names.contains(name));
+        effective.python.functions.retain(|function| names.contains(&function.tool_name));
+        effective.python.helpers.retain(|function| match function.tool_name.as_str() {
+            "mcp_search" => names.contains("mcp_tool_search"),
+            "mcp_call" => names.contains("mcp_call"),
+            refact_python_catalog::RUN_HELPER => names.contains(refact_python_catalog::RUN_TOOL),
+            _ => true,
+        });
+        let catalog = if pure {
+            effective.python.clone()
+        } else {
+            let mut catalog = crate::python_tool::catalog_binding::catalog_with_options(
+                descriptions, tool_catalog.index.mcp_lazy_mode && thread.allow_mcp_tools, options,
+            );
+            catalog.functions.retain(|function| descriptions.iter().any(|tool| {
+                tool.name == function.tool_name
+                    && crate::python_tool::catalog_binding::family_allows(&thread, tool)
+            }));
+            skill_tools.project_catalog(&mut effective.python);
+            skill_tools.project_catalog(&mut catalog);
+            catalog
+        };
+        let inventory = effective.inventory();
+        let discovery_catalog = effective.python;
         let catalog = Arc::new(catalog);
-        let engine_state = options
-            .engine
+        let engine_state = catalog.resolve(refact_python_catalog::ENGINE_HELPER).is_some()
             .then(|| Arc::new(crate::python_tool::engine_fns::EngineRunState::new()));
         let llm_budget = llm_enabled.then(|| {
             Arc::new(crate::python_tool::llm::LlmBudget::new(
@@ -502,7 +527,11 @@ impl Tool for ToolPython {
                 settings.python_max_llm_tokens,
             ))
         });
-        let write_policy = script_writes(&app, &ccx, &tool_catalog, &allowed_tools, &thread).await;
+        let write_policy = if pure {
+            ScriptWritePolicy::default()
+        } else {
+            script_writes(&app, &ccx, &tool_catalog, &allowed_tools, &thread).await
+        };
         let read_only = script_read_only(&write_policy);
         let (mut deny_write, mut deny_read) = protected_paths(&app, &root, &workspace, policy).await;
         #[cfg(test)]
@@ -530,10 +559,16 @@ impl Tool for ToolPython {
                 privacy: Some((**filename_policy).clone()),
             },
         );
-        deny_read.allow_prefixes = vec![workspace.dir().to_path_buf()];
-        deny_read
-            .allow_prefixes
-            .extend(parent_artifacts.iter().cloned());
+        let parent_artifacts = if pure {
+            deny_read.read_only = Some("Python host filesystem access is disabled for this chat".into());
+            deny_read.allow_prefixes.clear();
+            deny_write.allow_prefixes.clear();
+            None
+        } else {
+            deny_read.allow_prefixes = vec![workspace.dir().to_path_buf()];
+            deny_read.allow_prefixes.extend(parent_artifacts.iter().cloned());
+            parent_artifacts
+        };
 
         let snapshot = PythonRunSnapshot {
             tool_call_id: id.clone(),
@@ -684,21 +719,21 @@ impl Tool for ToolPython {
                 kind: GlobalKind::Json(value),
             });
         }
-        let mut errors = vec![];
-        let replacements =
-            crate::integrations::setting_up_integrations::get_public_vars_for_replacements(
-                app.gcx.clone(),
-                &mut errors,
-            )
-            .await;
-        let env = refact_exec::build_child_env(
-            &refact_exec::ExecEnvPolicy::Scrubbed {
-                passthrough: app.gcx.terminal_security_config.env_passthrough.clone(),
-            },
-            &replacements,
-        )
-        .into_iter()
-        .collect();
+        let env = if pure {
+            Default::default()
+        } else {
+            let mut errors = vec![];
+            let replacements =
+                crate::integrations::setting_up_integrations::get_public_vars_for_replacements(
+                    app.gcx.clone(), &mut errors,
+                ).await;
+            refact_exec::build_child_env(
+                &refact_exec::ExecEnvPolicy::Scrubbed {
+                    passthrough: app.gcx.terminal_security_config.env_passthrough.clone(),
+                },
+                &replacements,
+            ).into_iter().collect()
+        };
         lease.remember_reset_reason(start.reset_reason.clone());
         lease.remember_restored(start.restored);
         let configure = lease
@@ -1060,7 +1095,7 @@ impl Tool for ToolPython {
                             }
                         }
                     } else {
-                        sync_helper(&catalog, &function, &args, too_large.as_deref(), settings.python_max_result_chars)
+                        sync_helper(&discovery_catalog, &inventory, &function, &args, too_large.as_deref(), settings.python_max_result_chars)
                     };
                     if stop() {
                         suspended = Some(vec![]);
@@ -1629,6 +1664,7 @@ fn too_large(
 }
 fn sync_helper(
     catalog: &refact_python_catalog::PythonCatalog,
+    inventory: &crate::python_tool::catalog_binding::ToolInventory,
     function: &str,
     args: &Value,
     too_large: Option<&str>,
@@ -1645,12 +1681,10 @@ fn sync_helper(
     let a = args.as_array();
     let arg = a.and_then(|a| a.first()).and_then(Value::as_str);
     let value = match function {
-        "tools" if a.is_some_and(|a| a.is_empty()) => Some(json!(catalog
-            .functions
-            .iter()
-            .chain(&catalog.helpers)
-            .map(|f| f.py_name.clone())
-            .collect::<Vec<_>>())),
+        "tools" if a.is_some_and(|a| a.is_empty()) => Some(json!(inventory.python)),
+        refact_python_catalog::AVAILABLE_TOOLS_HELPER if a.is_some_and(|a| a.is_empty()) => {
+            Some(json!(inventory))
+        }
         "help" if a.is_some_and(|a| a.is_empty() || (a.len() == 1 && a[0].is_null())) => {
             Some(Value::String(catalog.help_index(max_result_chars / 2)))
         }

@@ -111,7 +111,6 @@ import {
   setTaskWidgetExpanded,
   setTaskGoalExpanded,
   setAutoEnrichmentEnabled,
-  setCodeModeEnabled,
   setAutoCompactEnabled,
   markMemoryEnrichmentUserTouched,
   setManualPreviewItems,
@@ -173,7 +172,6 @@ const createChatThread = (
     include_project_info: true,
     context_tokens_cap: undefined,
     auto_enrichment_enabled: true,
-    code_mode_enabled: true,
   };
 };
 
@@ -236,7 +234,6 @@ function createPersistedThreadRuntime(
   runtime.thread.title = tab.title ?? "New Chat";
   runtime.thread.tool_use = toolUse;
   runtime.thread.mode = normalizeLegacyMode(tab.mode);
-  runtime.thread.code_mode_enabled = undefined;
   runtime.session_state = tab.session_state;
 
   if (tab.is_buddy_chat) {
@@ -882,7 +879,6 @@ const metadataActions = new Set<string>([
   openBuddyChat.type,
   newBuddyChatAction.type,
   setAutoEnrichmentEnabled.type,
-  setCodeModeEnabled.type,
   setAutoCompactEnabled.type,
   markMemoryEnrichmentUserTouched.type,
   setManualPreviewItems.type,
@@ -1122,7 +1118,6 @@ export const chatReducer = createReducer(initialState, (builder) => {
       draft.thread.boost_reasoning = undefined;
       draft.thread.include_project_info = undefined;
       draft.thread.auto_enrichment_enabled = undefined;
-      draft.thread.code_mode_enabled = undefined;
       const id = `draft:${draft.thread.id}`;
       draft.thread.id = id;
       state.threads[id] = draft;
@@ -1163,7 +1158,6 @@ export const chatReducer = createReducer(initialState, (builder) => {
   builder.addCase(createChatWithId, (state, action) => {
     const {
       id,
-      isNewChat,
       title,
       isTaskChat,
       openTab,
@@ -1223,7 +1217,6 @@ export const chatReducer = createReducer(initialState, (builder) => {
     newRuntime.locally_created = locallyCreated;
 
     newRuntime.thread.id = id;
-    if (!isNewChat) newRuntime.thread.code_mode_enabled = undefined;
     newRuntime.thread.model =
       model ?? lastParams.model ?? currentRt?.thread.model ?? "";
     newRuntime.thread.boost_reasoning =
@@ -1408,7 +1401,6 @@ export const chatReducer = createReducer(initialState, (builder) => {
       buddy_chat_kind: "conversation",
       workflow_id: null,
     };
-    newRuntime.thread.code_mode_enabled = undefined;
     if (title) newRuntime.thread.title = title;
     state.threads[chat_id] = newRuntime;
     state.open_thread_ids.push(chat_id);
@@ -1441,12 +1433,6 @@ export const chatReducer = createReducer(initialState, (builder) => {
     const rt = getRuntime(state, action.payload.chatId);
     if (rt?.draft_settings) return;
     if (rt) rt.thread.auto_enrichment_enabled = action.payload.value;
-  });
-
-  builder.addCase(setCodeModeEnabled, (state, action) => {
-    const rt = getRuntime(state, action.payload.chatId);
-    if (rt?.draft_settings) return;
-    if (rt) rt.thread.code_mode_enabled = action.payload.value;
   });
 
   builder.addCase(setAutoCompactEnabled, (state, action) => {

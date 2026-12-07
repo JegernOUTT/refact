@@ -4846,9 +4846,21 @@ impl ChatSession {
         self.provider_usage_stale = true;
     }
 
-    /// Installs or repairs the governing system message at the head of the active context, also
-    /// after provider history started. No other message is touched.
-    pub(super) fn install_governing_system(&mut self, content: String) -> Result<(), String> {
+    /// Repair the missing or blank active head and install its mode context without changing the
+    /// order or identity of the existing conversation. Call only after the repair is authorized.
+    pub(super) fn install_governing_system(
+        &mut self,
+        content: String,
+        context: impl IntoIterator<Item = ChatMessage>,
+    ) -> Result<(), String> {
+        self.repair_governing_system_message(content)?;
+        for (index, message) in context.into_iter().enumerate() {
+            self.insert_active(index + 1, message)?;
+        }
+        Ok(())
+    }
+
+    fn repair_governing_system_message(&mut self, content: String) -> Result<(), String> {
         use refact_core::active_context::MessageOrigin;
         let active = refact_core::active_context::active_context(&self.messages)
             .map_err(|error| error.to_string())?;

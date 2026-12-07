@@ -25,7 +25,8 @@ mod generation;
 mod instant_enrichment;
 mod instant_progress;
 pub(crate) use generation::{
-    compute_code_mode_status, effective_generation_model, tool_catalog_intent_for_thread,
+    compute_code_mode_status, effective_generation_model, request_tool_availability_notice,
+    tool_catalog_intent_for_thread,
     ProviderGovernance,
 };
 pub mod live_diagnostics;

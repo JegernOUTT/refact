@@ -18,8 +18,6 @@ import {
   selectAutoCompressionCapById,
   selectChatError,
   selectChatErrorById,
-  selectCodeModeEnabledById,
-  selectCodeModeStatusById,
   selectContextTokensCap,
   selectContextTokensCapById,
   selectCurrentRuntime,
@@ -273,7 +271,6 @@ function makeRuntime(id: "thread-A" | "thread-B"): ChatThreadRuntime {
       include_project_info: isA,
       context_tokens_cap: isA ? 4000 : 32000,
       auto_enrichment_enabled: !isA,
-      code_mode_enabled: isA ? null : true,
       auto_compact_enabled: isA,
       worktree: isA ? worktreeA : worktreeB,
     },
@@ -286,7 +283,6 @@ function makeRuntime(id: "thread-A" | "thread-B"): ChatThreadRuntime {
     attached_images: isA ? imagesA : imagesB,
     attached_text_files: isA ? textFilesA : textFilesB,
     background_agents: {},
-    code_mode: isA ? null : { active: false, reason: "Python tool missing" },
     confirmation: {
       pause: !isA,
       pause_reasons: isA ? pauseReasonsA : pauseReasonsB,
@@ -599,17 +595,6 @@ function selectCurrentRuntimeById(state: RootState, chatId: string) {
 }
 
 describe("thread-scoped selectors", () => {
-  it("selects Code mode preference and effective status independently by chat", () => {
-    expect(selectCodeModeEnabledById(state, "thread-A")).toBe(false);
-    expect(selectCodeModeEnabledById(state, "thread-B")).toBe(true);
-    expect(selectCodeModeEnabledById(state, "missing")).toBe(false);
-    expect(selectCodeModeStatusById(state, "thread-A")).toBeNull();
-    expect(selectCodeModeStatusById(state, "thread-B")).toEqual({
-      active: false,
-      reason: "Python tool missing",
-    });
-    expect(selectCodeModeStatusById(state, "missing")).toBeUndefined();
-  });
   it.each(selectorCases)(
     "$name delegates to current id and reads requested background id",
     ({ select, selectById, expectedThreadB }) => {

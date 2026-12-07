@@ -47,6 +47,14 @@ fn denied_tool_result(call_id: &str, tool_name: &str, code: &str, detail: &str) 
             format!("Preflight check failed: {detail}; tool was not run"),
             "Choose an action whose checks can complete, or yield.",
         ),
+        "tool_does_not_exist" => (
+            format!("Tool `{tool_name}` does not exist as a direct tool"),
+            "Use a declared native tool, or discover Python callables with tools().",
+        ),
+        "tool_unavailable" => (
+            format!("Tool `{tool_name}` is unavailable: {detail}"),
+            "Choose an allowed action or yield.",
+        ),
         _ => (
             format!("Denied by policy: {detail}; tool was not run"),
             "Do not retry this invocation unchanged or bypass policy. Choose an allowed action or yield.",
@@ -68,6 +76,47 @@ fn denied_tool_result(call_id: &str, tool_name: &str, code: &str, detail: &str) 
         extra: serde_json::Map::from_iter([("error_kind".into(), serde_json::json!(code))]),
         ..Default::default()
     }
+}
+
+/// Check a provider-origin call, not commands submitted by a host tool or by Python.
+pub(crate) fn provider_tool_declaration_denial(
+    call: &ChatToolCall,
+    catalog: Option<&ToolCatalogSnapshot>,
+    supports_tools: bool,
+) -> Option<PauseReason> {
+    let name = &call.function.name;
+    let (reason_type, rule) = if !supports_tools
+        || !refact_python_catalog::provider_native_tool_names().any(|native| native == name)
+    {
+        ("tool_does_not_exist", "not declared to the provider")
+    } else if catalog.is_some_and(|catalog| !catalog.index.tools.iter().any(|tool| tool.name == *name)) {
+        ("tool_unavailable", "not granted in this execution scope")
+    } else {
+        return None;
+    };
+    Some(provider_tool_denial(call, reason_type, rule))
+}
+
+pub(crate) fn provider_tool_denial(call: &ChatToolCall, reason_type: &str, rule: &str) -> PauseReason {
+    PauseReason {
+        reason_type: reason_type.into(),
+        tool_call_id: call.id.clone(),
+        tool_name: call.function.name.clone(),
+        command: String::new(),
+        rule: rule.into(),
+        integr_config_path: None,
+    }
+}
+
+pub(crate) fn provider_tool_rejection_result(denial: &PauseReason) -> ChatMessage {
+    let code = match denial.reason_type.as_str() {
+        "invalid_arguments" => "invalid_arguments",
+        "preflight_unavailable" => "preflight_unavailable",
+        "tool_does_not_exist" => "tool_does_not_exist",
+        "tool_unavailable" => "tool_unavailable",
+        _ => "policy_denied",
+    };
+    denied_tool_result(&denial.tool_call_id, &denial.tool_name, code, &denial.rule)
 }
 
 fn make_runtime_event(
@@ -1004,7 +1053,7 @@ pub(super) mod tests {
 
     impl DeterministicToolRegistry {
         fn tools(&self) -> Vec<Box<dyn crate::tools::tools_description::Tool + Send>> {
-            ["alpha", "beta", "wait"]
+            ["get_goal", "beta", "wait"]
                 .into_iter()
                 .map(|name| {
                     Box::new(DeterministicTool {
@@ -1047,7 +1096,7 @@ pub(super) mod tests {
         }
 
         fn tool_description(&self) -> refact_tool_api::ToolDesc {
-            deterministic_tool_desc("parallel_barrier")
+            deterministic_tool_desc("activate_skill")
         }
 
         async fn match_against_confirm_deny(
@@ -1057,7 +1106,7 @@ pub(super) mod tests {
         ) -> Result<refact_tool_api::MatchConfirmDeny, String> {
             Ok(refact_tool_api::MatchConfirmDeny {
                 result: MatchConfirmDenyResult::PASS,
-                command: "parallel_barrier".to_string(),
+                command: "activate_skill".to_string(),
                 rule: "parallel test".to_string(),
             })
         }
@@ -1088,7 +1137,7 @@ pub(super) mod tests {
             Arc::new(move || {
                 let mut tools = fixture.tools();
                 tools.push(Box::new(DeterministicTool {
-                    name: "alpha".into(),
+                    name: "get_goal".into(),
                     confirmation_result: MatchConfirmDenyResult::PASS,
                     runtime_failure: false,
                 }));
@@ -1142,7 +1191,7 @@ pub(super) mod tests {
         }
 
         fn tool_description(&self) -> refact_tool_api::ToolDesc {
-            let mut desc = deterministic_tool_desc("serial_pause");
+            let mut desc = deterministic_tool_desc("activate_skill");
             desc.allow_parallel = false;
             desc
         }
@@ -1154,7 +1203,7 @@ pub(super) mod tests {
         ) -> Result<refact_tool_api::MatchConfirmDeny, String> {
             Ok(refact_tool_api::MatchConfirmDeny {
                 result: MatchConfirmDenyResult::PASS,
-                command: "serial_pause".to_string(),
+                command: "activate_skill".to_string(),
                 rule: "serial pause test".to_string(),
             })
         }
@@ -1206,7 +1255,7 @@ pub(super) mod tests {
 
     #[test]
     fn timing_checks_call_membership_in_the_dispatch_snapshot_and_live_turn() {
-        let call = deterministic_tool_call("reused", "serial_pause");
+        let call = deterministic_tool_call("reused", "activate_skill");
         let mut origin = ChatMessage::new("assistant".into(), String::new());
         origin.message_id = Uuid::new_v4().to_string();
         origin.tool_calls = Some(vec![call.clone()]);
@@ -1240,7 +1289,7 @@ pub(super) mod tests {
         jobs.set_test_inline_budget(None);
         let timeout = std::time::Duration::from_secs(10);
         let (blocker, _) = tokio::time::timeout(timeout, execute_tools(
-            app.clone(), &[deterministic_tool_call("gate-holder", "serial_pause")],
+            app.clone(), &[deterministic_tool_call("gate-holder", "activate_skill")],
             &[], &thread, "agent", None, ExecuteToolsOptions::default(),
         )).await.unwrap();
         assert_eq!(blocker[0].extra["tool_job"]["status"], "accepted");
@@ -1252,7 +1301,7 @@ pub(super) mod tests {
         if followup {
             let mut previous = ChatMessage::new("assistant".into(), String::new());
             previous.message_id = Uuid::new_v4().to_string();
-            previous.tool_calls = Some(vec![deterministic_tool_call("prior-call", "serial_pause")]);
+            previous.tool_calls = Some(vec![deterministic_tool_call("prior-call", "activate_skill")]);
             live.add_message(previous);
             let mut prior_result = ChatMessage::new("tool".into(), "prior result".into());
             prior_result.tool_call_id = "prior-call".into();
@@ -1262,7 +1311,7 @@ pub(super) mod tests {
         let prompt = live.messages.clone();
         let mut origin = ChatMessage::new("assistant".into(), String::new());
         origin.message_id = if idless { String::new() } else { Uuid::new_v4().to_string() };
-        origin.tool_calls = Some(vec![deterministic_tool_call(CALL, "serial_pause")]);
+        origin.tool_calls = Some(vec![deterministic_tool_call(CALL, "activate_skill")]);
         let mut history = live.messages.clone();
         let index = history.len();
         history.push(origin.clone());
@@ -1364,7 +1413,7 @@ pub(super) mod tests {
             let mut live = ChatSession::new(chat_id.clone());
             live.thread.model = thread.model;
             let mut call = ChatMessage::new("assistant".into(), String::new());
-            call.tool_calls = Some(vec![deterministic_tool_call("probe", "serial_pause")]);
+            call.tool_calls = Some(vec![deterministic_tool_call("probe", "activate_skill")]);
             live.add_message(call);
             let session = Arc::new(AMutex::new(live));
             app.chat
@@ -1486,7 +1535,7 @@ pub(super) mod tests {
             live.thread.model = "model".into();
             live.set_runtime_state(SessionState::Generating, None);
             let mut call = ChatMessage::new("assistant".into(), String::new());
-            call.tool_calls = Some(vec![deterministic_tool_call("probe", "alpha")]);
+            call.tool_calls = Some(vec![deterministic_tool_call("probe", "get_goal")]);
             live.add_message(call);
             let session = Arc::new(AMutex::new(live));
             app.chat.sessions.write().await.insert(chat_id.clone(), session.clone());
@@ -1638,7 +1687,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn code_mode_hidden_authorized_tool_still_dispatches_directly() {
+    async fn provider_rejects_undeclared_and_unavailable_calls_without_restricting_host_dispatch() {
         let app = output_fixture_app().await;
         let root = tempfile::tempdir().unwrap();
         *app.workspace
@@ -1654,24 +1703,23 @@ pub(super) mod tests {
         .await
         .unwrap();
         let thread = live.lock().await.thread.clone();
-        assert_eq!(thread.code_mode_enabled, Some(true));
         let catalog = app
             .tool_registry
             .acquire_tool_catalog("agent", None, None)
             .await;
-        let (provider, status) = crate::tools::tools_list::project_provider_tools(
-            &app,
-            &thread,
-            true,
-            &catalog.index.tools,
-            |_| true,
-        )
-        .await;
-        assert!(status.as_ref().unwrap().active);
+        let provider = crate::tools::tools_list::provider_tool_descriptions(true);
         {
             let mut session = live.lock().await;
-            session.set_code_mode_status(status);
             session.tool_catalog = Some(catalog.clone());
+            session.active_command.allowed_tools = vec!["output_fixture".into()];
+            let mut assistant = ChatMessage::new("assistant".into(), String::new());
+            assistant.tool_calls = Some(vec![
+                deterministic_tool_call("hidden-direct", "output_fixture"),
+                deterministic_tool_call("forged-mcp", "mcp_call"),
+                deterministic_tool_call("restricted-direct", "get_goal"),
+                deterministic_tool_call("mode-missing", "agent_finish"),
+            ]);
+            session.add_message(assistant);
         }
         assert!(!provider.iter().any(|tool| tool.name == "output_fixture"));
         assert!(catalog
@@ -1679,9 +1727,24 @@ pub(super) mod tests {
             .tools
             .iter()
             .any(|tool| tool.name == "output_fixture"));
+        assert!(matches!(process_tool_calls_once(app.clone(), live.clone(), "agent", None).await, ToolStepOutcome::Continue));
+        {
+            let session = live.lock().await;
+            assert!(session.runtime.pause_reasons.is_empty());
+            for (call, expected) in [
+                ("hidden-direct", "tool_does_not_exist"),
+                ("forged-mcp", "tool_does_not_exist"),
+                ("restricted-direct", "tool_unavailable"),
+                ("mode-missing", "tool_unavailable"),
+            ] {
+                let result = session.messages.iter().find(|msg| msg.role == "tool" && msg.tool_call_id == call).unwrap();
+                assert_eq!(result.tool_failed, Some(true), "{call}");
+                assert_eq!(result.extra["error_kind"], expected, "{call}");
+            }
+        }
         let (messages, _) = execute_tools(
             app.clone(),
-            &[deterministic_tool_call("hidden-direct", "output_fixture")],
+            &[deterministic_tool_call("host-dispatch", "output_fixture")],
             &[],
             &thread,
             "agent",
@@ -1932,7 +1995,7 @@ pub(super) mod tests {
             "code_health",
             "web",
             "apply_patch",
-            "parallel_barrier",
+            "activate_skill",
         ] {
             assert!(tool_job_foreground_reason(name).is_none(), "{name}");
         }
@@ -2108,7 +2171,7 @@ pub(super) mod tests {
             model: "model".into(),
             ..Default::default()
         };
-        let call = deterministic_tool_call("owned-job-call", "parallel_barrier");
+        let call = deterministic_tool_call("owned-job-call", "activate_skill");
         let (messages, corrections) = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             execute_tools(
@@ -2177,7 +2240,7 @@ pub(super) mod tests {
                 .unwrap();
         let mut custom = registry.modes.get("agent").unwrap().clone();
         custom.id = mode.into();
-        custom.tools = vec!["parallel_barrier".into()];
+        custom.tools = vec!["activate_skill".into()];
         custom.allow_integrations = false;
         custom.allow_mcp = false;
         custom.allow_subagents = false;
@@ -2218,14 +2281,14 @@ pub(super) mod tests {
             .acquire_tool_catalog(mode, Some("model"), None)
             .await;
         assert_eq!(catalog.index.tools.len(), 1);
-        assert_eq!(catalog.index.tools[0].name, "parallel_barrier");
+        assert_eq!(catalog.index.tools[0].name, "activate_skill");
         assert!(!catalog
             .index
             .tools
             .iter()
             .any(|tool| tool.name == "tool_job"));
         let assistant_message_id = Uuid::new_v4().to_string();
-        let call = deterministic_tool_call("custom-call", "parallel_barrier");
+        let call = deterministic_tool_call("custom-call", "activate_skill");
         let mut assistant = ChatMessage::new("assistant".into(), String::new());
         assistant.message_id = assistant_message_id.clone();
         assistant.tool_calls = Some(vec![call.clone()]);
@@ -2240,7 +2303,7 @@ pub(super) mod tests {
                 mode,
                 Some("model"),
                 ExecuteToolsOptions {
-                    allowed_tools: vec!["parallel_barrier".into()],
+                    allowed_tools: vec!["activate_skill".into()],
                     catalog: Some(catalog),
                     assistant_message_id: Some(assistant_message_id.clone()),
                     ..Default::default()
@@ -2357,7 +2420,7 @@ pub(super) mod tests {
             let abort = Arc::new(AtomicBool::new(false));
             let (messages, _) = execute_tools(
                 app.clone(),
-                &[deterministic_tool_call("native-paused", "parallel_barrier")],
+                &[deterministic_tool_call("native-paused", "activate_skill")],
                 &[],
                 &thread,
                 "agent",
@@ -2422,8 +2485,8 @@ pub(super) mod tests {
         };
         app.runtime.tool_jobs.set_test_inline_budget(None);
         let calls = [
-            deterministic_tool_call("fifo-first", "serial_pause"),
-            deterministic_tool_call("fifo-second", "serial_pause"),
+            deterministic_tool_call("fifo-first", "activate_skill"),
+            deterministic_tool_call("fifo-second", "activate_skill"),
         ];
         let (messages, _) = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -2497,13 +2560,14 @@ pub(super) mod tests {
             source_project: None,
             source_created_at: None,
         });
-        let call = deterministic_tool_call("unexpected-call", "alpha");
+        let call = deterministic_tool_call("unexpected-call", "get_goal");
         let mut assistant = ChatMessage::new("assistant".into(), String::new());
         assistant.tool_calls = Some(vec![call.clone()]);
         session.add_message(assistant);
         let session = Arc::new(AMutex::new(session));
         let outcome = process_tool_calls_once(app.clone(), session.clone(), "agent", None).await;
-        assert!(matches!(outcome, ToolStepOutcome::Stop));
+        assert!(matches!(outcome, ToolStepOutcome::Continue));
+        assert_eq!(session.lock().await.messages.last().unwrap().extra["error_kind"], "tool_unavailable");
         assert_eq!(catalog_reads.load(AtomicOrdering::SeqCst), 0);
         let stale_thread = ThreadParams {
             id: "companion-tool-guard".into(),
@@ -2555,10 +2619,11 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn invalid_arguments_fail_tool_step_without_policy_denial_or_execution() {
-        let mut malformed = deterministic_tool_call("malformed", "alpha");
+        let mut malformed = deterministic_tool_call("malformed", "get_goal");
         malformed.function.arguments = "{".into();
-        let missing_command = deterministic_tool_call("missing", "shell");
-        let raw = serde_json::json!({"id":"truncated-shell","type":"function","function":{"name":"shell","arguments":"{\"command\":\"cat <<EOF"}});
+        let mut missing_command = deterministic_tool_call("missing", "wait");
+        missing_command.function.arguments = "{not-json}".into();
+        let raw = serde_json::json!({"id":"truncated-shell","type":"function","function":{"name":"wait","arguments":"{\"command\":\"cat <<EOF"}});
         let truncated =
             super::super::stream_core::normalize_tool_call_with_finish(&raw, Some("max_tokens"))
                 .unwrap();
@@ -2651,7 +2716,7 @@ pub(super) mod tests {
             assistant.tool_calls = Some(
                 (0..TOOL_COUNT)
                     .map(|index| {
-                        deterministic_tool_call(&format!("parallel-{index}"), "parallel_barrier")
+                        deterministic_tool_call(&format!("parallel-{index}"), "activate_skill")
                     })
                     .collect(),
             );
@@ -3115,8 +3180,8 @@ pub(super) mod tests {
         let gate = Arc::new(refact_agents_core::registry::PauseGate::default());
         let abort = Arc::new(AtomicBool::new(false));
         let calls = vec![
-            deterministic_tool_call("serial-first", "serial_pause"),
-            deterministic_tool_call("serial-second", "serial_pause"),
+            deterministic_tool_call("serial-first", "activate_skill"),
+            deterministic_tool_call("serial-second", "activate_skill"),
         ];
         let execution = tokio::spawn({
             let gate = gate.clone();
@@ -3171,8 +3236,8 @@ pub(super) mod tests {
         let gate = Arc::new(refact_agents_core::registry::PauseGate::default());
         let abort = Arc::new(AtomicBool::new(false));
         let calls = vec![
-            deterministic_tool_call("serial-first", "serial_pause"),
-            deterministic_tool_call("serial-second", "serial_pause"),
+            deterministic_tool_call("serial-first", "activate_skill"),
+            deterministic_tool_call("serial-second", "activate_skill"),
         ];
         let execution = tokio::spawn({
             let gate = gate.clone();
@@ -4061,9 +4126,6 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
             return ToolStepOutcome::Stop;
         }
     }
-    if crate::buddy::companion::is_companion(&session_arc.lock().await.thread) {
-        return ToolStepOutcome::Stop;
-    }
     if session_arc.lock().await.planner_pause_at_boundary() {
         return ToolStepOutcome::Stop;
     }
@@ -4175,6 +4237,30 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
         return ToolStepOutcome::NoToolCalls;
     }
 
+    let effective_model = model_id.unwrap_or(&thread.model);
+    let supports_tools = crate::tools::tools_list::provider_model_supports_tools(&app, effective_model).await;
+    let companion = crate::buddy::companion::is_companion(&thread);
+    if companion && tool_calls.iter().all(|call| call.function.name != "python") {
+        let finish = |session: &mut ChatSession| {
+            for call in &tool_calls {
+                let denial = provider_tool_declaration_denial(call, None, supports_tools).unwrap_or_else(|| {
+                    provider_tool_denial(call, "tool_unavailable", "Buddy companions can only execute Python")
+                });
+                session.add_message(provider_tool_rejection_result(&denial));
+            }
+            session.release_turn_only_state();
+            session.set_runtime_state(SessionState::Idle, None);
+        };
+        if let Some(pin) = goal_execution.as_ref() {
+            if pin.with_live(&app, finish).await.is_none() {
+                return ToolStepOutcome::Stop;
+            }
+        } else {
+            finish(&mut *session_arc.lock().await);
+        }
+        return ToolStepOutcome::Continue;
+    }
+
     let catalog_pool_span =
         perf_diagnostics::span(PerfComponent::ToolCatalogPoolAcquire, None, None);
     let (session_catalog, binding) = {
@@ -4223,9 +4309,27 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
         tool_calls.len()
     );
 
+    let child = crate::tools::tools_list::provider_child_tool_ceiling(&app, &thread.id).await;
+    let authority = (allowed_tools.clone(), child);
+    let mut admitted = Vec::with_capacity(tool_calls.len());
+    let mut declaration_denials = Vec::new();
+    for call in &tool_calls {
+        let denial = provider_tool_declaration_denial(call, Some(&catalog), supports_tools)
+            .or_else(|| {
+                let name = &call.function.name;
+                ((companion && name != "python")
+                    || !crate::tools::tools_list::provider_tool_allowed(&authority, name))
+                    .then(|| provider_tool_denial(call, "tool_unavailable", "not granted to this chat"))
+            });
+        if let Some(denial) = denial {
+            declaration_denials.push(denial);
+        } else {
+            admitted.push(call.clone());
+        }
+    }
     let (mut confirmations, mut denials) = check_tools_confirmation_with_pool(
         app.clone(),
-        &tool_calls,
+        &admitted,
         &messages,
         &thread,
         Some(&catalog),
@@ -4237,6 +4341,7 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
         Some(&scope),
     )
     .await;
+    denials.extend(declaration_denials);
 
     #[cfg(test)]
     wait_durable_tool_boundary(DurableToolBoundary::PolicyMutation).await;
@@ -4323,14 +4428,7 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
     if !denials.is_empty() {
         let add_denials = |session: &mut ChatSession| {
             for denial in &denials {
-                let code = match denial.reason_type.as_str() {
-                    "invalid_arguments" => "invalid_arguments",
-                    "preflight_unavailable" => "preflight_unavailable",
-                    _ => "policy_denied",
-                };
-                session.add_message(denied_tool_result(
-                    &denial.tool_call_id, &denial.tool_name, code, &denial.rule,
-                ));
+                session.add_message(provider_tool_rejection_result(denial));
             }
         };
         if let Some(pin) = goal_execution.as_ref() {
@@ -5226,7 +5324,7 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
             });
             continue;
         }
-        let child_allowed = ccx
+        let child_allowed = tool_call.function.name == "python" || ccx
             .lock()
             .await
             .child_tool_ceiling
@@ -5245,7 +5343,7 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
             });
             continue;
         }
-        if thread.autonomous_no_confirm && !allowed_tools.is_empty() {
+        if tool_call.function.name != "python" && thread.autonomous_no_confirm && !allowed_tools.is_empty() {
             let resolved = crate::llm::adapters::claude_code_compat::cc_resolve_tool_name(
                 &tool_call.function.name,
             );
@@ -5567,9 +5665,9 @@ pub async fn execute_tools_with_session(
         return (vec![], false);
     }
 
-    if crate::buddy::companion::is_companion(thread)
-        || crate::buddy::companion::is_companion(&session_arc.lock().await.thread)
-    {
+    let companion = crate::buddy::companion::is_companion(thread)
+        || crate::buddy::companion::is_companion(&session_arc.lock().await.thread);
+    if companion && tool_calls.iter().any(|call| call.function.name != "python") {
         return context_error_results(tool_calls, "Buddy companions cannot execute tools".into());
     }
 
@@ -5679,6 +5777,9 @@ pub async fn execute_tools_with_session(
         }
         cgcx.tokens_for_rag = (n_ctx / 2).max(4096);
         cgcx.goal_pause_receipt = options.goal_pause_receipt.take();
+        if companion {
+            cgcx.child_tool_ceiling = Some(crate::subchat::ToolsPolicy::None);
+        }
         if let Some(ref params) = options.subchat_tool_parameters {
             cgcx.subchat_tool_parameters = params.clone();
         }
@@ -6353,6 +6454,13 @@ async fn execute_admitted_tool(
     let admission_shutdown = app.gcx.shutdown.clone();
     let python_app = app.clone();
     let python_chat = chat_id.clone();
+    // Runtime-owned jobs are spawned separately, so carry the caller's matching
+    // detached Python storage identity across that task boundary explicitly.
+    let trace = if tool_call.function.name == "python" {
+        crate::chat::trajectories::subchat_trace_thread(&chat_id)
+    } else {
+        None
+    };
     let python_completion = is_python
         .then(|| PythonJobCompletion::new(app.clone(), chat_id.clone(), tool_call.id.clone()));
     let python_completed = python_completion
@@ -6433,6 +6541,7 @@ async fn execute_admitted_tool(
                 None => invocation.await,
             }
         };
+        let invocation = crate::chat::trajectories::SUBCHAT_TRACE_THREAD.scope(trace, invocation);
         let invocation_result = match native_fence {
             Some(fence) => {
                 fence
@@ -6626,7 +6735,7 @@ async fn execute_single_tool_owned(
         }
     }
 
-    let child_allowed = ccx
+    let child_allowed = tool_call.function.name == "python" || ccx
         .lock()
         .await
         .child_tool_ceiling
@@ -7210,7 +7319,7 @@ async fn execute_tools_inner(
         }
 
         let options_allowed_tools = &options.allowed_tools;
-        if !options_allowed_tools.is_empty() {
+        if tool_call.function.name != "python" && !options_allowed_tools.is_empty() {
             let resolved = crate::llm::adapters::claude_code_compat::cc_resolve_tool_name(
                 &tool_call.function.name,
             );

@@ -1,6 +1,18 @@
 # Retiring chat workflow modes
 
-**Cutover scope.** New clients use one non-selectable baseline based on **resolved Agent** behavior, direct workflow entry actions, and composable skills. The engine retains its legacy profile resolution and wire/storage adapters; no user configuration or history is deleted. The full compatibility, policy and rollback matrix below remains a release gate for removing those adapters.
+## Shared chat contract
+
+New Chat, Review, Task, delegated agents and auxiliary jobs use the same shipped system message. Project instructions, assignments, workflow Skills and current tool availability are context messages, not replacements for that system message. Review and Task still bind to the Review Canvas and task board. Older profile IDs are retained for decoding and runtime policy, not for selecting the system message.
+
+For a tool-capable model, Refact declares `python` and a fixed set of native controls. Open a project before starting the run. Python must work; a broken worker is an error before the request, not a reason to expose Python-only tools as native controls. Text-only models receive a notice and no tool declarations. Provider-hosted features are unchanged.
+
+- In Python, `tools()` lists callable Python functions. `available_tools()` lists both Python functions and available native controls. Declarations tell the model *how* to call a tool; they do not grant permission. Calling a Python-only name directly returns “tool does not exist.” Calling a restricted declared tool returns an availability error, not a request for approval.
+- Ordinary subagents inherit the parent’s tool grant when `tools` is omitted. Explicitly empty `tools` means the minimum: Python, `progress_report`, `agents_overview`, `agent_message` and `validate_goal`. Board workers have their own finish action. A parent’s `system_prompt` launch argument is delivered as parent instructions in the notice, never as a new system message.
+- `allow_mcp_tools` and `allow_skills_tools` default to true in root chats; children inherit and can narrow them at launch. Disabling a group removes tool search and invocation for that group. Disabling Skill tools does **not** disable discovering, activating or reading Skills.
+- Children receive the assignment and availability at startup. Ordinary root chats get an availability notice only if their tools differ from the default. Changes are announced before the next model turn. An already-admitted call, pending approval, running Python script or child retains its accepted grant; changing a parent’s permissions is not a cancellation mechanism.
+- An inactive legacy chat is not rewritten on open or at upgrade. Its next model-triggering message or wake uses the existing compression continuation, with the triggering input included in compression and retained verbatim for delivery. A failed compression leaves the old history and pending input intact. Migration preserves applicable restrictions and workflow bindings.
+
+The inventory below describes the compatibility adapters and the earlier workflow cutover. It is not a list of selectable system prompts.
 
 ## Shipped inventory and disposition
 

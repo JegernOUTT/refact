@@ -27,6 +27,9 @@ async fn create_warning_chat(gcx: Arc<GlobalContext>, reason: &str) -> Result<St
     let model =
         crate::buddy::actor::resolve_buddy_chat_model(AppState::from_gcx(gcx.clone()).await).await;
     let snapshot = TrajectorySnapshot {
+        model_contract_version: refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION,
+        allow_mcp_tools: true,
+        allow_skills_tools: true,
         generation_baseline: None,
         persistence: None,
         recovery: None,

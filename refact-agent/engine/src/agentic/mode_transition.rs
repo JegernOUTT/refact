@@ -22,7 +22,7 @@ use crate::call_validation::{ChatContent, ChatMessage};
 use crate::global_context::GlobalContext;
 use crate::subchat::{
     run_subchat, resolve_subchat_config_with_explicit_params,
-    resolve_subchat_model, ExplicitSubchatSpec, TraceParent,
+    resolve_subchat_model, ExplicitSubchatSpec, TraceParent, AUXILIARY_TEXT_STEPS,
 };
 use crate::yaml_configs::mode_scope::{committed_subagent_config, ModeScope};
 
@@ -618,7 +618,7 @@ async fn analyze_with_model<R: Fn(AnalysisRenderStep) -> String>(
         None,
         None,
         Some(vec![]),
-        1,
+        AUXILIARY_TEXT_STEPS,
         false,
         "agent".into(),
         None,
@@ -696,15 +696,16 @@ pub async fn reconstruct_context(
     gcx: Arc<GlobalContext>,
     request: ReconstructionRequest<'_>,
 ) -> Result<ReconstructionOutcome, String> {
-    reconstruct_context_with_failure(gcx, request, true).await.map_err(|error| error.message)
+    reconstruct_context_with_failure(gcx, request, true, &[]).await.map_err(|error| error.message)
 }
 
 pub(crate) async fn reconstruct_context_with_failure(
     gcx: Arc<GlobalContext>,
     request: ReconstructionRequest<'_>,
     enforce_symbol_budget: bool,
+    verbatim_continuation: &[ChatMessage],
 ) -> Result<ReconstructionOutcome, ReconstructionFailure> {
-    reconstruct_context_inner(gcx, request, enforce_symbol_budget, &[]).await
+    reconstruct_context_inner(gcx, request, enforce_symbol_budget, &[], verbatim_continuation).await
 }
 
 pub(crate) async fn reconstruct_context_with_carried_skills(
@@ -712,7 +713,7 @@ pub(crate) async fn reconstruct_context_with_carried_skills(
     request: ReconstructionRequest<'_>,
     carried_skills: &[ChatMessage],
 ) -> Result<ReconstructionOutcome, String> {
-    reconstruct_context_inner(gcx, request, true, carried_skills)
+    reconstruct_context_inner(gcx, request, true, carried_skills, &[])
         .await
         .map_err(|error| error.message)
 }
@@ -722,6 +723,7 @@ async fn reconstruct_context_inner(
     request: ReconstructionRequest<'_>,
     enforce_symbol_budget: bool,
     carried_skills: &[ChatMessage],
+    verbatim_continuation: &[ChatMessage],
 ) -> Result<ReconstructionOutcome, ReconstructionFailure> {
     check_cancelled(&request)?;
     let live_before = match request.live_agents_scope {
@@ -830,8 +832,32 @@ async fn reconstruct_context_inner(
         *paths = safe;
     }
     let mandatory: Vec<_> = live_agents.into_iter().chain(carried_skills.iter().cloned()).collect();
+    // The analyzer sees the pending turn. Do not also render its selected source
+    // excerpts when the continuation carries those same messages verbatim.
+    let mut assembly_source = None;
+    if !verbatim_continuation.is_empty() {
+        let carried_ids: std::collections::HashSet<_> = verbatim_continuation
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect();
+        let mut source = request.messages.to_vec();
+        let mut carried_indices = std::collections::HashSet::new();
+        for (index, message) in source.iter_mut().enumerate() {
+            if carried_ids.contains(message.message_id.as_str()) {
+                carried_indices.insert(index);
+                message.preserve = None;
+            }
+        }
+        let not_carried = |reference: &String| {
+            reference.trim_start_matches("MSG_ID:").parse::<usize>()
+                .map_or(true, |index| !carried_indices.contains(&index))
+        };
+        decisions.messages_to_preserve.retain(not_carried);
+        decisions.tool_outputs_to_include.retain(not_carried);
+        assembly_source = Some(source);
+    }
     let mut messages = refact_agentic::mode_transition::assemble_reconstruction_with_mandatory(
-        request.messages,
+        assembly_source.as_deref().unwrap_or(request.messages),
         &decisions,
         request.target_mode,
         &workspace_dirs,

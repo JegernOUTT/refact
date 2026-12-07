@@ -4529,7 +4529,8 @@ async fn admit_model_send_bound(
                 history.checkpoint(live.thread.sent_provider_history.as_ref())?
             };
             let mut checkpoint = checkpoint.clone();
-            checkpoint.terminal_without_tools = runner.is_some_and(|runner| runner.terminal_without_tools);
+            checkpoint.terminal_without_tools = history.omits_tool_declarations()
+                && runner.is_some_and(|runner| runner.terminal_without_tools);
             if let Some(confirmed) = &fence.confirmed_history {
                 if !confirmed.consumed.swap(true, Ordering::AcqRel) {
                     live.sent_history_confirmation = None;

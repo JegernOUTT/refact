@@ -790,10 +790,13 @@ describe("ChatForm", () => {
     expect(fakeOnSubmit).toHaveBeenCalledWith(expected, "after_flow");
   });
 
-  test("leaves Skills unpinned with an active skill and Automatic Off, and keeps normal Send", async () => {
+  test("expands a legacy chat without a Code Mode toggle and retains Skills and Send", async () => {
     const onSubmit = vi.fn();
     const { store, user } = render(<App onSubmit={onSubmit} />, {
-      preloadedState: engineConfigState,
+      preloadedState: {
+        chat: chatStateWithThread({ code_mode_enabled: false }),
+        ...engineConfigState,
+      },
     });
     const { byKey } = store.getState().eventBus;
     const skillProjection = Object.entries(byKey).find(
@@ -839,6 +842,9 @@ describe("ChatForm", () => {
     expect(skills).toHaveAccessibleName("Skills");
     await user.type(textarea, "Hello");
     expect(skills).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /code mode/i }),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByText(
         /add skills to this chat|automatic (skill )?context:? off|old-review/i,

@@ -641,7 +641,8 @@ async fn x1_r2_missing_primary_defaults_do_not_leak_into_effective_secondary() {
     let preview = handle_v1_chat_command(
         State(app.clone()),
         Path(draft_id.clone()),
-        json!({"type":"resolve_draft_settings","client_request_id":"primary-preview"})
+        json!({"type":"resolve_draft_settings","client_request_id":"primary-preview",
+            "patch":{"code_mode_enabled":false}})
             .to_string().into(),
     ).await.unwrap();
     assert_eq!(preview.status(), StatusCode::OK);
@@ -649,16 +650,18 @@ async fn x1_r2_missing_primary_defaults_do_not_leak_into_effective_secondary() {
         &hyper::body::to_bytes(preview.into_body()).await.unwrap(),
     ).unwrap();
     assert_eq!(preview["settings"]["model"], "test/second");
+    assert_eq!(preview["settings"]["code_mode_enabled"], true);
     std::fs::remove_dir_all(&first).unwrap();
     let secondary = dunce::canonicalize(second.path()).unwrap();
     let (status, body) = create(&app, json!({
-        "client_request_id":"shipped-secondary","seed":{"mode":"ask"},
+        "client_request_id":"shipped-secondary","seed":{"mode":"ask","code_mode_enabled":false},
     })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let shipped = app.chat.sessions.committed_session(body["chat_id"].as_str().unwrap()).unwrap();
     let baseline = {
         let session = shipped.lock().await;
         assert_eq!(session.thread.mode, "ask");
+        assert_eq!(session.thread.code_mode_enabled, Some(true));
         assert_eq!(session.thread.model, "test/first");
         assert_eq!(session.work_project_root.as_deref(), Some(secondary.as_path()));
         let policy = session.settings.lock().unwrap().fresh_modes.clone().unwrap();
@@ -2176,7 +2179,7 @@ async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
         // A matching cached title config is usable; its foreign counterpart is not.
         let title_registry = |template: &str| {
             let mut registry = crate::yaml_configs::customization_types::ProjectRegistry::default();
-            let row = serde_yaml::from_str(&format!("schema_version: 1\nid: title_generation\nsubchat:\n  model: test/second\n  n_ctx: 4096\n  max_new_tokens: 64\nmessages:\n  user_template: {template}\n")).unwrap();
+            let row = serde_yaml::from_str(&format!("schema_version: 1\nid: title_generation\nsubchat:\n  model: test/second\n  n_ctx: 32768\n  max_new_tokens: 64\nmessages:\n  user_template: {template}\n")).unwrap();
             registry.subagents.insert("title_generation".into(), row);
             registry
         };
@@ -2207,7 +2210,10 @@ async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
         let mut seen_prompt = false;
         let mut seen_title = false;
         while !seen_prompt || (opened && !seen_title) {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let (mut socket, _) = tokio::time::timeout(std::time::Duration::from_secs(20), listener.accept())
+                .await
+                .unwrap_or_else(|_| panic!("provider did not receive both requests: opened={opened}, chat={seen_prompt}, title={seen_title}"))
+                .unwrap();
             let bytes = super::super::generation_retry_tests::read_provider_request(&mut socket).await;
             let wire: Value = serde_json::from_slice(&bytes).unwrap();
             let messages = wire["messages"].to_string();

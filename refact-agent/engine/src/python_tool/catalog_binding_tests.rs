@@ -45,8 +45,36 @@ fn lazy_mcp_mode_exposes_mcp_helpers_not_typed_mcp_functions() {
     assert!(c.resolve("mcp_call").is_some());
 }
 
+#[test]
+fn mcp_flag_hides_lazy_and_eager_operations_but_keeps_ordinary_skills() {
+    use refact_chat_api::ThreadParams;
+    let mut descriptions = descriptions();
+    for name in ["activate_skill", "mcp_tool_search", "mcp_call", "mcp_library_lookup"] {
+        let mut description = ToolPython::default().tool_description();
+        description.name = name.into();
+        if name == "mcp_library_lookup" {
+            description.source.source_type = refact_tool_api::tool_desc::ToolSourceType::Integration;
+        }
+        descriptions.push(description);
+    }
+    let options = BindOptions { max_chars: 10_000, llm: false, engine: false };
+    let open = ThreadParams::default();
+    let restricted = ThreadParams { allow_mcp_tools: false, allow_skills_tools: false, ..open.clone() };
+    let names = |thread: &ThreadParams, lazy| effective_tools(thread, &descriptions, lazy, &(vec![], None), options).inventory();
+    assert!(names(&open, false).python.iter().any(|name| name == "mcp_library_lookup"));
+    assert!(names(&open, true).python.iter().any(|name| name == "mcp_search"));
+    assert!(names(&open, true).python.iter().any(|name| name == "mcp_call"));
+    assert_eq!(names(&restricted, false), names(&restricted, true));
+    let disabled = names(&restricted, true);
+    assert!(!disabled.python.iter().any(|name| name.starts_with("mcp_")));
+    assert_eq!(disabled.native, ["python", "activate_skill"]);
+    let restricted_command = effective_tools(&open, &descriptions, true, &(vec!["fixture".into()], None), options).inventory();
+    assert_eq!(restricted_command.native, ["python"]);
+    assert!(restricted_command.python.iter().any(|name| name == "fixture"));
+}
+
 #[tokio::test]
-async fn python_tool_removed_when_disabled_for_project() {
+async fn legacy_project_opt_out_cannot_remove_python() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("project");
     std::fs::create_dir_all(root.join(".refact")).unwrap();
@@ -60,13 +88,17 @@ async fn python_tool_removed_when_disabled_for_project() {
         dir.path().join("config"),
     )
     .await;
-    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root];
+    let root = dunce::canonicalize(root).unwrap();
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
+    assert!(gcx.client_state_refresh.committed_chat_modes(Some(&root)).is_some());
+    crate::runtime_settings::coordination_for_project(&root).await.unwrap();
     let app = crate::app_state::AppState::from_gcx(gcx).await;
     let tools = app
         .tool_registry
         .get_tools_for_mode("agent", Some("model"))
         .await;
-    assert!(!tools.iter().any(|t| t.name == "python"));
+    assert!(tools.iter().any(|t| t.name == "python"));
 }
 
 #[tokio::test]
