@@ -60,8 +60,8 @@ where
 }
 
 /// Lands a candidate. With `required`, or when the target's landing policy requires checks, the
-/// checks must pass on the exact tree the merge would produce, checked under the target's merge
-/// lease when one is available, and the merge then applies exactly the commits that were checked.
+/// checks must pass on the exact tree the merge would produce. The checks run without
+/// the merge permit or target lease; the guarded apply lands exactly the checked commits.
 /// Returns the landing and the passing integrated check, if one ran.
 pub(crate) async fn land_under_available_lease(
     app: &crate::app_state::AppState,
@@ -150,10 +150,7 @@ where
         app.runtime.tool_jobs.scopes.clone(),
     )
     .fence_merge_worktree(worktree_id, Some(&target))
-    .await?
-    .acquire_merge_permit()
     .await?;
-    let service = service.for_merge_target(&target).await?;
     let required = match required {
         Some(required) => Some(required),
         None => protected_target_check(app, &service, worktree_id, &target).await?,
@@ -161,26 +158,37 @@ where
     let Some(leases) =
         crate::coordination::leases::merge_leases_for(app, service.source_workspace_root()).await?
     else {
+        use crate::coordination::merge_gate::{
+            apply_checked_landing, prepare_checked_landing, refuse_unchecked_on_protected,
+        };
+        let checked = match required {
+            Some(required) => Some(
+                Box::pin(prepare_checked_landing(&service, worktree_id, &target, &request, required))
+                    .await
+                    .map_err(landing_error)?,
+            ),
+            None => None,
+        };
+        let service = service.acquire_merge_permit().await?.for_merge_target(&target).await?;
         service.checkpoint_merge_phase().await?;
         let delete_requested = request.delete_after_merge;
         let request = MergeWorktreeRequest {
             delete_after_merge: false,
             ..request
         };
-        let (mut response, integrated) = match required {
-            Some(required) => {
-                let (response, integrated) = Box::pin(crate::coordination::merge_gate::land_checked_tree(
-                    &service,
-                    worktree_id,
-                    &target,
-                    request,
-                    required,
+        let (mut response, integrated) = match checked {
+            Some(checked) => {
+                let (response, integrated) = Box::pin(apply_checked_landing(
+                    &service, worktree_id, &target, request, checked,
                 ))
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(landing_error)?;
                 (response, Some(integrated))
             }
-            None => (service.merge_worktree(worktree_id, request).await?, None),
+            None => {
+                refuse_unchecked_on_protected(&service, &target).await.map_err(landing_error)?;
+                (service.merge_worktree(worktree_id, request).await?, None)
+            }
         };
         let verification = if response.merged && !response.source_kept {
             crate::coordination::merge_gate::MERGE_PHASE_SCOPE
@@ -284,13 +292,7 @@ where
             .await
         }
     }
-    .map_err(|error| match error {
-        crate::coordination::merge_gate::MergeGateError::Busy(_) => {
-            crate::coordination::error::WorkError::new("merge_busy", error.to_string(), true)
-                .to_string()
-        }
-        other => other.to_string(),
-    })?;
+    .map_err(landing_error)?;
     let post_merge = outcome.post_merge.clone();
     let integrated = outcome.pre_merge.clone();
     let mut response = outcome.response;
@@ -304,6 +306,18 @@ where
         });
     }
     Ok((response, post_merge, true, integrated))
+}
+
+fn landing_error(error: crate::coordination::merge_gate::MergeGateError) -> String {
+    use crate::coordination::merge_gate::MergeGateError;
+    let code = match &error {
+        MergeGateError::Busy(_) => "merge_busy",
+        MergeGateError::StaleCheck {
+            ..
+        } => "merge_stale_check",
+        _ => return error.to_string(),
+    };
+    crate::coordination::error::WorkError::new(code, error.to_string(), true).to_string()
 }
 
 async fn verify_merged_checkout<F, Fut>(

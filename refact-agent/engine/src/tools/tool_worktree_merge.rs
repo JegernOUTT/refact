@@ -1099,7 +1099,7 @@ fn merge_input_schema(mut schema: Value) -> Value {
             serde_json::json!({
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Commands that must pass on the integrated tree (the current target plus this candidate, including auto-committed changes) before anything is applied. Checked under the target's merge lease, so a candidate racing an earlier landing is checked against the moved target; a failure refuses the merge and leaves the target untouched. Each command follows the verify_command rules. A target protected by `.refact/landing.yaml` (protected_targets.<branch>.required_checks, read from the target's own commit) always runs its own checks first, whatever is passed here.",
+                "description": "Commands that must pass on the integrated tree (the current target plus this candidate, including auto-committed changes) before anything is applied. Checks run without holding the merge permit or target lease. The guarded apply refuses if either branch moved after the check; retry to check against the new commits. A failed check leaves the target untouched. An auto-commit made on the source before validation is retained even if landing is refused. Each command follows the verify_command rules. A target protected by `.refact/landing.yaml` (protected_targets.<branch>.required_checks, read from the target's own commit) always runs its own checks first, whatever is passed here.",
             }),
         );
     }

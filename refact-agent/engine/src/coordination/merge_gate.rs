@@ -78,6 +78,11 @@ pub enum MergeGateError {
     Busy(Box<MergeBusy>),
     Lease(LeaseError),
     Merge(String),
+    /// A checked commit changed before the landing transaction could start.
+    StaleCheck {
+        branch: String,
+        side: &'static str,
+    },
     /// The candidate's required check failed on the tree it would produce on the target;
     /// nothing was merged.
     IntegratedCheckFailed(Box<MergeVerification>),
@@ -94,6 +99,10 @@ impl std::fmt::Display for MergeGateError {
             ),
             MergeGateError::Lease(error) => write!(f, "{error}"),
             MergeGateError::Merge(error) => f.write_str(error),
+            MergeGateError::StaleCheck { branch, side } => write!(
+                f,
+                "{side} branch '{branch}' moved after the integrated check; nothing was landed. Retry to check it against the current commits"
+            ),
             MergeGateError::IntegratedCheckFailed(check) => {
                 write!(
                     f,
@@ -120,7 +129,10 @@ impl std::error::Error for MergeGateError {}
 
 impl MergeGateError {
     pub fn is_retryable(&self) -> bool {
-        matches!(self, MergeGateError::Busy(_))
+        matches!(
+            self,
+            MergeGateError::Busy(_) | MergeGateError::StaleCheck { .. }
+        )
     }
 }
 
@@ -581,7 +593,7 @@ pub(crate) async fn current_target_requirements(
 /// An unchecked merge never lands on a protected target. Production landings route protected
 /// targets through the checked path before they queue for the lease; this refuses one that a
 /// policy landed while it waited.
-async fn refuse_unchecked_on_protected(
+pub(crate) async fn refuse_unchecked_on_protected(
     service: &WorktreeService,
     target: &str,
 ) -> Result<(), MergeGateError> {
@@ -649,9 +661,8 @@ where
 }
 
 /// Lands a candidate on a protected target only if `required` passes on the exact tree the
-/// merge would produce. The tree is built and checked while the merge lease is held, so a
-/// candidate racing an earlier landing is checked against the moved target; the first
-/// passing candidate wins and a later one that no longer passes is refused untouched.
+/// merge would produce. Checks run without the repository permit or target lease. The
+/// guarded apply refuses if either branch has moved since the check.
 pub async fn land_protected<F, Fut>(
     gate: &MergeGate,
     service: &WorktreeService,
@@ -767,7 +778,7 @@ async fn check_integrated_tree(
     required: IntegratedCheck,
     target: TargetChecks,
 ) -> Result<(MergeVerification, Option<String>), MergeGateError> {
-    let repository = service.merge_checkout_root().to_path_buf();
+    let repository = service.source_workspace_root().to_path_buf();
     let path = std::env::temp_dir().join(format!("refact-integrated-{}", uuid::Uuid::new_v4()));
     let path_arg = path.to_string_lossy().into_owned();
     let scratch = ScratchCheckout {
@@ -802,80 +813,140 @@ async fn check_integrated_tree(
     ))
 }
 
-/// Commits the candidate's uncommitted changes when the request includes them, pins the source and
-/// target commits, checks the tree they integrate into and lands exactly those commits. Anything
-/// that moves between the check and the merge refuses the landing with nothing applied.
-pub(crate) async fn land_checked_tree(
+pub(crate) enum CheckedLanding {
+    Refused(Box<MergeWorktreeResponse>),
+    Ready {
+        pin: MergePin,
+        committed: Option<String>,
+        verification: Box<MergeVerification>,
+    },
+}
+
+/// The caller holds the source effect fence, but must not hold the repository permit
+/// or target lease. Take a short permit for the snapshot (which can commit the source),
+/// then release it before building and checking the integrated tree.
+pub(crate) async fn prepare_checked_landing(
     service: &WorktreeService,
     worktree_id: &str,
     target: &str,
-    request: MergeWorktreeRequest,
+    request: &MergeWorktreeRequest,
     required: IntegratedCheck,
-) -> Result<(MergeWorktreeResponse, MergeVerification), MergeGateError> {
+) -> Result<CheckedLanding, MergeGateError> {
     if request.strategy != crate::worktrees::types::WorktreeMergeStrategy::Squash {
         return Err(MergeGateError::Merge(
             "Protected landing uses the squash strategy so the landed tree is the checked tree; nothing was landed".into(),
         ));
     }
-    // Refuse an unacknowledged dirty target before the source is touched, as a plain merge does.
-    if let Some(refusal) = service
-        .dirty_target_refusal(worktree_id, &request)
-        .await
-        .map_err(MergeGateError::Merge)?
-    {
+    let (mut pin, committed, target_checks) = {
+        let snapshot = service
+            .acquire_merge_permit()
+            .await
+            .map_err(MergeGateError::Merge)?
+            .for_merge_target(target)
+            .await
+            .map_err(MergeGateError::Merge)?;
+        // Refuse a dirty target or unreadable policy before committing the source.
+        if let Some(refusal) = snapshot
+            .dirty_target_refusal(worktree_id, request)
+            .await
+            .map_err(MergeGateError::Merge)?
+        {
+            return Ok(CheckedLanding::Refused(Box::new(refusal)));
+        }
+        let repository = snapshot.source_workspace_root();
+        let target_head = resolve_commit(repository, target).await?;
+        let target_checks = target_requirements(repository, &target_head, target)
+            .await
+            .map_err(MergeGateError::Merge)?;
+        let committed = if request.include_uncommitted {
+            let message = request
+                .commit_message
+                .as_deref()
+                .filter(|message| !message.trim().is_empty())
+                .unwrap_or("Uncommitted changes checked for protected landing");
+            snapshot
+                .commit_source_for_landing(worktree_id, message)
+                .await
+                .map_err(MergeGateError::Merge)?
+        } else {
+            None
+        };
+        let pin = MergePin {
+            source_head: candidate_head(&snapshot, worktree_id).await?,
+            target_head,
+            tree: None,
+        };
+        (pin, committed, target_checks)
+    };
+
+    let (verification, tree) =
+        check_integrated_tree(service, &pin, required, target_checks).await?;
+    if !verification.passed {
+        return Err(MergeGateError::IntegratedCheckFailed(Box::new(
+            verification,
+        )));
+    }
+    pin.tree = tree;
+    Ok(CheckedLanding::Ready {
+        pin,
+        committed,
+        verification: Box::new(verification),
+    })
+}
+
+/// Apply the prepared result under the repository permit and the target lease (when
+/// configured). The worktree service checks the pins again inside the Git transaction.
+pub(crate) async fn apply_checked_landing(
+    service: &WorktreeService,
+    worktree_id: &str,
+    target: &str,
+    request: MergeWorktreeRequest,
+    checked: CheckedLanding,
+) -> Result<(MergeWorktreeResponse, MergeVerification), MergeGateError> {
+    let CheckedLanding::Ready {
+        pin,
+        committed,
+        verification,
+    } = checked
+    else {
+        let CheckedLanding::Refused(refusal) = checked else {
+            unreachable!()
+        };
         let skipped = MergeVerification {
             skipped_reason: Some("the target checkout has uncommitted changes".into()),
             ..integrated_failure("required checks".into(), String::new())
         };
-        return Ok((refusal, skipped));
-    }
-    // The target head and what its policy requires are fixed before anything changes, so an
-    // unreadable policy refuses with the source untouched.
-    let repository = service.source_workspace_root();
-    let target_head = resolve_commit(repository, target).await?;
-    let target_checks = target_requirements(repository, &target_head, target)
-        .await
-        .map_err(MergeGateError::Merge)?;
-    let committed = match request.include_uncommitted {
-        true => {
-            let message = request
-                .commit_message
-                .clone()
-                .filter(|message| !message.trim().is_empty())
-                .unwrap_or_else(|| "Uncommitted changes checked for protected landing".to_string());
-            service
-                .commit_source_for_landing(worktree_id, &message)
-                .await
-                .map_err(MergeGateError::Merge)?
-        }
-        false => None,
+        return Ok((*refusal, skipped));
     };
-    let mut pin = MergePin {
-        source_head: candidate_head(service, worktree_id).await?,
-        target_head,
-        tree: None,
-    };
-    let (verification, tree) =
-        check_integrated_tree(service, &pin, required, target_checks).await?;
-    if !verification.passed {
-        return Err(MergeGateError::IntegratedCheckFailed(Box::new(verification)));
-    }
-    if resolve_commit(repository, target).await? != pin.target_head {
-        return Err(MergeGateError::Merge(format!(
-            "Target branch '{target}' moved after the integrated check; nothing was landed. Land it again to check it against the moved target"
-        )));
-    }
-    pin.tree = tree;
     service
         .checkpoint_merge_phase()
         .await
         .map_err(MergeGateError::Merge)?;
+    if resolve_commit(service.source_workspace_root(), target).await? != pin.target_head {
+        return Err(MergeGateError::StaleCheck {
+            branch: target.into(),
+            side: "Target",
+        });
+    }
+    if candidate_head(service, worktree_id).await? != pin.source_head {
+        let branch = service
+            .get_worktree(worktree_id)
+            .await
+            .map_err(MergeGateError::Merge)?
+            .meta
+            .branch
+            .ok_or_else(|| MergeGateError::Merge("Source branch missing".into()))?;
+        return Err(MergeGateError::StaleCheck {
+            branch,
+            side: "Source",
+        });
+    }
     let mut response = service
         .merge_worktree_pinned(
             worktree_id,
             MergeWorktreeRequest {
                 include_uncommitted: false,
-                target_branch: Some(target.to_string()),
+                target_branch: Some(target.into()),
                 ..request
             },
             pin,
@@ -885,7 +956,7 @@ pub(crate) async fn land_checked_tree(
     if response.committed_uncommitted.is_none() {
         response.committed_uncommitted = committed;
     }
-    Ok((response, verification))
+    Ok((response, *verification))
 }
 
 async fn merge_under_lease_with<F, Fut>(
@@ -906,9 +977,6 @@ where
     let service = service
         .fence_merge_worktree(worktree_id, request.target_branch.as_deref())
         .await
-        .map_err(MergeGateError::Merge)?
-        .acquire_merge_permit()
-        .await
         .map_err(MergeGateError::Merge)?;
     let target = match request.target_branch.clone() {
         Some(target) => target,
@@ -920,7 +988,23 @@ where
             .base_branch
             .ok_or_else(|| MergeGateError::Merge("Merge target branch missing".into()))?,
     };
+    let checked = match required {
+        Some(required) => Some(
+            Box::pin(prepare_checked_landing(
+                &service,
+                worktree_id,
+                &target,
+                &request,
+                required,
+            ))
+            .await?,
+        ),
+        None => None,
+    };
     let service = service
+        .acquire_merge_permit()
+        .await
+        .map_err(MergeGateError::Merge)?
         .for_merge_target(&target)
         .await
         .map_err(MergeGateError::Merge)?;
@@ -939,11 +1023,16 @@ where
             delete_after_merge: false,
             ..request
         };
-        let (mut response, pre_merge) = match required {
-            Some(required) => {
-                let (response, verification) =
-                    Box::pin(land_checked_tree(&service, worktree_id, &target, request, required))
-                        .await?;
+        let (mut response, pre_merge) = match checked {
+            Some(checked) => {
+                let (response, verification) = Box::pin(apply_checked_landing(
+                    &service,
+                    worktree_id,
+                    &target,
+                    request,
+                    checked,
+                ))
+                .await?;
                 (response, Some(verification))
             }
             None => {
@@ -1439,13 +1528,19 @@ mod tests {
             nothing_verified,
         )
         .await;
-        match outcome {
-            Err(MergeGateError::Merge(reason)) => {
-                assert!(reason.contains("moved after its integrated check"), "{reason}")
+        let error = outcome.expect_err("a source that moved during its check must not land");
+        assert!(error.is_retryable());
+        assert!(matches!(
+            error,
+            MergeGateError::StaleCheck {
+                side: "Source",
+                ..
             }
-            other => panic!("a source that moved during its check must not land: {other:?}"),
-        }
-        assert!(!source.join("migrations").exists(), "nothing reached the target");
+        ));
+        assert!(
+            !source.join("migrations").exists(),
+            "nothing reached the target"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1467,13 +1562,20 @@ mod tests {
             nothing_verified,
         )
         .await;
-        match outcome {
-            Err(MergeGateError::Merge(reason)) => {
-                assert!(reason.contains("moved after the integrated check"), "{reason}")
+        let error =
+            outcome.expect_err("a target that moved during its check must not take the merge");
+        assert!(error.is_retryable());
+        assert!(matches!(
+            error,
+            MergeGateError::StaleCheck {
+                side: "Target",
+                ..
             }
-            other => panic!("a target that moved during the check must not take the merge: {other:?}"),
-        }
-        assert!(!source.join("migrations").exists(), "nothing reached the target");
+        ));
+        assert!(
+            !source.join("migrations").exists(),
+            "nothing reached the target"
+        );
         assert!(source.join("external.txt").exists());
     }
 
@@ -1718,55 +1820,109 @@ mod tests {
         assert!(root.join("notes.txt").exists());
     }
 
-    /// Release gate 2, headless: independent candidates race to a protected target and only
-    /// the first one whose check passes on the integrated tree lands.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn release_gate_racing_candidates_land_only_the_first_that_passes() {
+    async fn integrated_check_allows_same_repo_worktree_creation_and_a_competing_landing() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("repo");
         init_repo(&source);
-        let service = crate::worktrees::service::fenced_service(
-            WorktreeService::new(temp.path().join("cache"), source.clone()).unwrap(),
-            Arc::new(crate::tool_jobs::scope::ScopeCoordinator::default()),
-        );
+        let service = protected_service(&temp, &source);
         let (gate, _leases) = shared_gate(&Uuid::new_v4().to_string()).await;
-        let (first_id, _) =
-            worktree_with_commit(&service, "refact/chat/race-a", "migrations/001_a.sql", "a\n").await;
-        let (second_id, _) =
-            worktree_with_commit(&service, "refact/chat/race-b", "migrations/001_b.sql", "b\n").await;
-
-        let (first, second) = tokio::join!(
-            land_protected(&gate, &service, &first_id, merge_request(), one_migration(), nothing_verified),
-            land_protected(&gate, &service, &second_id, merge_request(), one_migration(), nothing_verified),
-        );
-        let outcomes = [first, second];
-        let landed = outcomes.iter().filter(|outcome| outcome.as_ref().is_ok_and(|merge| merge.response.merged)).count();
-        assert_eq!(landed, 1, "exactly one candidate lands: {outcomes:?}");
-        let refused = outcomes
-            .iter()
-            .find_map(|outcome| match outcome {
-                Err(MergeGateError::IntegratedCheckFailed(check)) => Some(check.clone()),
-                _ => None,
+        let (first_id, _) = worktree_with_commit(
+            &service,
+            "refact/chat/race-a",
+            "migrations/001_a.sql",
+            "a\n",
+        )
+        .await;
+        let (entered, check_started) = tokio::sync::oneshot::channel();
+        let (resume, proceed) = tokio::sync::oneshot::channel();
+        let paused_check: IntegratedCheck = Box::new(move |tree, target| {
+            Box::pin(async move {
+                entered.send(tree.clone()).unwrap();
+                proceed.await.unwrap();
+                one_migration()(tree, target).await
             })
-            .expect("the later candidate is refused with its failed check");
-        assert_eq!(refused.output_tail, "2 migrations");
-        assert!(!refused.to_owned().passed);
-        let landed_check = outcomes
-            .iter()
-            .find_map(|outcome| outcome.as_ref().ok())
-            .and_then(|merge| merge.pre_merge.clone())
-            .unwrap();
-        assert_eq!(landed_check.stage, VerificationStage::Integrated);
-        assert!(landed_check.passed);
-        let migrations = std::fs::read_dir(source.join("migrations")).unwrap().count();
-        assert_eq!(migrations, 1, "the target holds only the winner's migration");
-        let leftover = std::fs::read_dir(std::env::temp_dir())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("refact-integrated-"))
-            .filter(|entry| entry.path().join("migrations").exists())
-            .count();
-        assert_eq!(leftover, 0, "scratch checkouts are removed");
+        });
+        let first = land_protected(
+            &gate,
+            &service,
+            &first_id,
+            merge_request(),
+            paused_check,
+            nothing_verified,
+        );
+        tokio::pin!(first);
+        let (scratch, winner) = {
+            let competing = async {
+                let scratch = check_started.await.unwrap();
+                let (second_id, _) = worktree_with_commit(
+                    &service,
+                    "refact/chat/race-b",
+                    "migrations/001_b.sql",
+                    "b\n",
+                )
+                .await;
+                let winner = land_protected(
+                    &gate,
+                    &service,
+                    &second_id,
+                    merge_request(),
+                    one_migration(),
+                    nothing_verified,
+                )
+                .await
+                .unwrap();
+                (scratch, winner)
+            };
+            tokio::select! {
+                result = &mut first => panic!("the first check is paused: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(10), competing) => {
+                    result.expect("worktree creation and landing must not wait for the paused check")
+                }
+            }
+        };
+        assert!(winner.response.merged);
+        assert!(winner.pre_merge.unwrap().passed);
+        resume.send(()).unwrap();
+        let stale = first
+            .await
+            .expect_err("the earlier check must not authorize a stale landing");
+        assert!(matches!(
+            stale,
+            MergeGateError::StaleCheck {
+                side: "Target",
+                ..
+            }
+        ));
+        assert!(!scratch.exists(), "the scratch checkout was not removed");
+        assert_eq!(
+            std::fs::read_dir(source.join("migrations"))
+                .unwrap()
+                .count(),
+            1
+        );
+
+        let retry = land_protected(
+            &gate,
+            &service,
+            &first_id,
+            merge_request(),
+            one_migration(),
+            nothing_verified,
+        )
+        .await;
+        match retry {
+            Err(MergeGateError::IntegratedCheckFailed(check)) => {
+                assert_eq!(check.output_tail, "2 migrations");
+            }
+            other => panic!("the retry must check on top of the winning landing: {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_dir(source.join("migrations"))
+                .unwrap()
+                .count(),
+            1
+        );
     }
 
     /// Release gate 2, headless: a candidate that arrives first but fails its check on the
