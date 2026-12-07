@@ -55,6 +55,21 @@ function receive(
 }
 
 describe("ordered turn progress over chat.thread", () => {
+  it("accepts the first-reply model setup wait in deltas and snapshots", () => {
+    const waiting: TurnProgress = {
+      ...progress,
+      stage: "waiting_for_startup_model",
+    };
+    const frames = [
+      update("1", waiting),
+      { ...snapshot("2"), turn_progress: waiting },
+    ];
+    expect(receive(frames)).toMatchObject([
+      { type: "turn_progress_updated", seq: "1", turn_progress: waiting },
+      { type: "snapshot", seq: "2", turn_progress: waiting },
+    ]);
+  });
+
   it("rejects malformed frames without dropping the next valid update", () => {
     const events = receive([
       { ...update("1"), turn_progress: undefined },

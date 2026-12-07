@@ -395,6 +395,7 @@ export type ExecProcessSpawn = {
 const TURN_PROGRESS_STAGES = [
   "queued",
   "preparing",
+  "waiting_for_startup_model",
   "explicit_context",
   "automatic_enrichment",
   "privacy",

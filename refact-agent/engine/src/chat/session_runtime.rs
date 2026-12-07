@@ -1009,6 +1009,7 @@ async fn create_ordinary_chat(
     candidate.trajectory_events_tx = Some(app.chat.trajectory_events_tx.clone());
     candidate.task_monitor_changed = Some(app.gcx.task_monitor_changed.clone());
     let detached = recovery_history.is_some();
+    candidate.fresh_client_chat = !detached;
     if let Some((source_root, history)) = recovery_history {
         if !modes.has_workspace || dunce::simplified(&modes.storage_root) != dunce::simplified(&source_root) {
             return Err(FreshChatError::StorageUnavailable("Select the worker's original project before detaching its text".into()));
@@ -1913,6 +1914,7 @@ async fn get_or_create_session_under_transition(
             .is_none();
     let draft_receipt = draft.as_ref().map(|draft| draft.receipt.clone());
     let draft_open = draft_receipt.is_some();
+    session.fresh_client_chat = fresh_for_client;
     if let Some(draft) = draft {
         #[cfg(test)]
         let _ = DRAFT_OPEN_SCOPE_HOOK.try_with(|hook| hook(true));

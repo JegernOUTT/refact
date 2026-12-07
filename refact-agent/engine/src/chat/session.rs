@@ -1363,6 +1363,7 @@ impl ChatSession {
             work_project_root: None,
             restored_planner_path: None,
             memories_deferred: false,
+            fresh_client_chat: false,
             admission_scope: None,
             empty_prompt_governance: None,
             scope_binding: Default::default(),
@@ -1571,6 +1572,7 @@ impl ChatSession {
             work_project_root: None,
             restored_planner_path: None,
             memories_deferred: false,
+            fresh_client_chat: false,
             admission_scope: None,
             empty_prompt_governance: None,
             scope_binding: Default::default(),
@@ -5952,7 +5954,7 @@ impl ChatSession {
         code: super::notifications::RecoveryCode,
         delivery: super::notifications::DeliveryState,
         message: &str,
-    ) {
+    ) -> String {
         let (message_id, request_id) = {
             let settings = self.settings.get_mut().unwrap();
             let message_id = settings.awaiting_message_id.clone().or_else(|| {
@@ -5961,9 +5963,12 @@ impl ChatSession {
             let request_id = settings.awaiting_dispatch.as_ref().map(|pin| pin.request_id.clone());
             (message_id, request_id)
         };
-        self.add_message(super::notifications::recovery_notice(
+        let notice = super::notifications::recovery_notice(
             code, delivery, message, message_id.as_deref(), request_id.as_deref(),
-        ));
+        );
+        let id = notice.message_id.clone();
+        self.add_message(notice);
+        id
     }
 
     /// Finish only this generation action. Do not signal a global abort, touch subsequent
@@ -5973,17 +5978,22 @@ impl ChatSession {
         code: super::notifications::RecoveryCode,
         delivery: super::notifications::DeliveryState,
         message: &str,
-    ) {
+    ) -> Option<String> {
         if self.closed || self.execution_abort.load(Ordering::Acquire)
             || self.user_interrupt_flag.load(Ordering::Acquire)
         {
-            return;
+            return None;
         }
         self.preserve_interrupted_recovery_output();
-        self.add_recovery_notice(code, delivery, message);
+        let notice = self.add_recovery_notice(code, delivery, message);
+        if code == super::notifications::RecoveryCode::DeliveryUnknown && self.runtime.recovery.is_some() {
+            self.archive_recovery();
+            self.update_recovery(None);
+        }
         self.drop_turn_settings();
         self.set_runtime_state(SessionState::Idle, None);
         self.queue_notify.notify_one();
+        Some(notice)
     }
 
     pub(crate) fn recovery_status(

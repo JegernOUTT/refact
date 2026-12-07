@@ -398,6 +398,7 @@ pub struct ChatSession {
     pub(crate) restored_planner_path: Option<std::path::PathBuf>,
     /// The first preamble skipped project memories while the index was busy.
     pub(crate) memories_deferred: bool,
+    pub(super) fresh_client_chat: bool,
     /// The mode scope this chat was admitted in when it is bound to no project root or worktree.
     pub(crate) admission_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
     /// See `refact_chat_api::EmptyPromptGovernance`.

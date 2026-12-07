@@ -1238,6 +1238,7 @@ pub struct BackgroundAgentSummary {
 pub enum TurnProgressStage {
     Queued,
     Preparing,
+    WaitingForStartupModel,
     ExplicitContext,
     AutomaticEnrichment,
     Privacy,

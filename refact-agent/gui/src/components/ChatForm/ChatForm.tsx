@@ -141,6 +141,7 @@ type SendPolicy = "immediate" | "after_flow";
 const busyLabels: Partial<Record<TurnProgressStage, string>> = {
   queued: "Message accepted — waiting to start…",
   preparing: "Preparing the request…",
+  waiting_for_startup_model: "Waiting for model setup to finish…",
   explicit_context: "Gathering requested context…",
   automatic_enrichment: "Looking up related context…",
   privacy: "Checking privacy settings…",
@@ -946,9 +947,11 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   const showOutcomeInPlaceholder =
     !!outcome && canShowStatus && displayedInputValue.length === 0;
   const progressLabel =
-    activity === "working"
-      ? `${busyLabel ?? "Agent is working…"} type to queue a message`
-      : sendLabel;
+    stage === "waiting_for_startup_model" && busyLabel
+      ? busyLabel
+      : activity === "working"
+        ? `${busyLabel ?? "Agent is working…"} type to queue a message`
+        : sendLabel;
   const placeholder = editingHistory
     ? "Edit message"
     : isVoiceActive

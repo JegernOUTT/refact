@@ -2077,7 +2077,7 @@ tokio::task_local! {
 #[cfg(test)]
 tokio::task_local! {
     static BEFORE_RUNNER_SAVE_COMMIT: std::cell::RefCell<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>;
-    static RUNNER_SAVE_BUSY_RETRY: Arc<tokio::sync::Notify>;
+    static RUNNER_SAVE_WAITING_FOR_SESSION: Arc<tokio::sync::Notify>;
 }
 
 async fn save_through_runner_session(
@@ -2093,8 +2093,6 @@ async fn save_through_runner_session(
         if !busy || attempt == 5 || app.runtime.shutdown_flag.load(Ordering::Acquire) {
             return result;
         }
-        #[cfg(test)]
-        let _ = RUNNER_SAVE_BUSY_RETRY.try_with(|notify| notify.notify_one());
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(25 << attempt)) => {},
             _ = crate::background_tasks::wait_for_shutdown(app.gcx.clone()) => return result,
@@ -2175,6 +2173,21 @@ async fn save_through_runner_session_once(
         release.notified().await;
     }
     {
+        let mut live = match session.try_lock() {
+            Ok(live) => live,
+            Err(_) => {
+                #[cfg(test)]
+                let _ = RUNNER_SAVE_WAITING_FOR_SESSION.try_with(|notify| notify.notify_one());
+                tokio::select! {
+                    biased;
+                    _ = app.gcx.shutdown.cancelled() => return Some(Err("Engine stopping; retain runner progress".into())),
+                    live = tokio::time::timeout(std::time::Duration::from_secs(5), session.lock()) => match live {
+                        Ok(live) => live,
+                        Err(_) => return Some(Err("Timed out waiting to save retained runner progress".into())),
+                    },
+                }
+            }
+        };
         let sessions = match app.chat.sessions.try_read() {
             Ok(sessions) => sessions,
             Err(_) => return Some(Err("Runner session registry busy; retain progress".into())),
@@ -2185,33 +2198,29 @@ async fn save_through_runner_session_once(
         {
             return Some(Err("Runner session changed; refusing stale progress".into()));
         }
-        let mut session = match session.try_lock() {
-            Ok(session) => session,
-            Err(_) => return Some(Err("Runner session busy; retain progress".into())),
-        };
         let effective_thread = runner_custody_thread(app, config, thread);
         if let Err(error) =
-            crate::chat::worktree_lifecycle::check_unchanged_attachment(&session, &effective_thread)
+            crate::chat::worktree_lifecycle::check_unchanged_attachment(&live, &effective_thread)
         {
             return Some(Err(error));
         }
-        if !session.runner_owned_by(config.runner_lease_token.as_deref())
-            || !session.runner_history_unchanged()
-            || session.work_project_root != source
-            || session.recent_request_ids != requests
-            || session.abort_flag.load(Ordering::Acquire) != aborted
-            || session.user_interrupt_flag.load(Ordering::Acquire) != interrupted
-            || !session.command_queue.is_empty()
+        if !live.runner_owned_by(config.runner_lease_token.as_deref())
+            || !live.runner_history_unchanged()
+            || live.work_project_root != source
+            || live.recent_request_ids != requests
+            || live.abort_flag.load(Ordering::Acquire) != aborted
+            || live.user_interrupt_flag.load(Ordering::Acquire) != interrupted
+            || !live.command_queue.is_empty()
         {
             return Some(Err(
                 "Runner no longer owns the current session; retain its history and checkout".into(),
             ));
         }
-        if session.trajectory_version != version {
+        if live.trajectory_version != version {
             return Some(Err("Runner session busy; retain progress".into()));
         }
-        session.mirror_runner_messages(messages.to_vec());
-        session.increment_version();
+        live.mirror_runner_messages(messages.to_vec());
+        live.increment_version();
     }
     crate::chat::trajectories::maybe_save_trajectory_background(app.clone(), session);
     Some(Ok(()))
@@ -9162,8 +9171,8 @@ use crate::chat::trajectories::save_trajectory_as;
             .contains("provider failed")));
     }
 
-    #[tokio::test]
-    async fn runner_save_retries_session_contention_without_losing_lease() {
+    #[tokio::test(start_paused = true)]
+    async fn runner_save_waits_for_session_contention_without_losing_progress() {
         let app = AppState::from_gcx(make_test_gcx().await).await;
         let mut config = super::test_support::minimal_config("busy-child", "parent");
         config.runner_lease_token = Some("owner".into());
@@ -9184,19 +9193,21 @@ use crate::chat::trajectories::save_trajectory_as;
             .clone();
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let retry = Arc::new(tokio::sync::Notify::new());
+        let waiting = Arc::new(tokio::sync::Notify::new());
         let save = {
             let app = app.clone();
             let entered = entered.clone();
             let release = release.clone();
-            let retry = retry.clone();
+            let waiting = waiting.clone();
             tokio::spawn(async move {
+                let mut messages = messages;
+                messages.push(ChatMessage::new("assistant".into(), "completed work".into()));
                 let thread = stateful_thread_from_config("busy-child", &config);
                 super::BEFORE_RUNNER_SAVE_COMMIT
                     .scope(
                         std::cell::RefCell::new(Some((entered, release))),
-                        super::RUNNER_SAVE_BUSY_RETRY.scope(
-                            retry,
+                        super::RUNNER_SAVE_WAITING_FOR_SESSION.scope(
+                            waiting,
                             super::save_subchat_trajectory(
                                 &app,
                                 &config,
@@ -9208,16 +9219,24 @@ use crate::chat::trajectories::save_trajectory_as;
                     .await
             })
         };
-        entered.notified().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("runner never reached the checkpoint commit");
         let held = session.lock().await;
         release.notify_one();
-        retry.notified().await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiting.notified())
+            .await
+            .expect("runner did not wait for the busy session");
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert!(!save.is_finished());
+        assert_eq!(held.messages.len(), 1);
         assert!(held.runner_owned_by(Some("owner")));
         drop(held);
         save.await.unwrap().unwrap();
         let session = session.lock().await;
         assert!(session.runner_owned_by(Some("owner")));
         assert_eq!(session.messages[0].content.content_text_only(), "retained");
+        assert_eq!(session.messages[1].content.content_text_only(), "completed work");
     }
 
     #[tokio::test]

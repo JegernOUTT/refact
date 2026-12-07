@@ -1232,7 +1232,10 @@ const SKILL_HISTORY_CHANGED: &str =
 
 fn skill_history_digest(messages: &[ChatMessage]) -> Result<[u8; 32], String> {
     use sha2::Digest;
-    let bytes = serde_json::to_vec(messages).map_err(|error| error.to_string())?;
+    let visible: Vec<_> = messages.iter()
+        .filter(|message| !refact_core::chat_types::is_never_model_visible(message))
+        .collect();
+    let bytes = serde_json::to_vec(&visible).map_err(|error| error.to_string())?;
     Ok(sha2::Sha256::digest(bytes).into())
 }
 
@@ -1307,6 +1310,8 @@ fn preamble_recovery_details(reason: &str) -> (RecoveryCode, &'static str) {
         (RecoveryCode::AuthorityChanged, "Reply did not start because its configuration or authority changed.")
     } else if reason == PREAMBLE_PROVIDER_UNAVAILABLE {
         (RecoveryCode::ProviderUnavailable, PREAMBLE_PROVIDER_UNAVAILABLE)
+    } else if reason == PREAMBLE_STARTUP_MODEL_TIMEOUT {
+        (RecoveryCode::ProviderUnavailable, PREAMBLE_STARTUP_MODEL_TIMEOUT)
     } else if reason.starts_with(PREAMBLE_MODE_UNAVAILABLE) {
         (RecoveryCode::ModeUnavailable, PREAMBLE_MODE_UNAVAILABLE)
     } else {
@@ -1489,6 +1494,7 @@ pub(super) const UNGOVERNED_DISPATCH: &str = "This chat's instructions were miss
     was not sent. Send the message again.";
 
 const PREAMBLE_PROVIDER_UNAVAILABLE: &str = "Reply did not start because the selected provider or model is unavailable.";
+const PREAMBLE_STARTUP_MODEL_TIMEOUT: &str = "Reply did not start because model setup did not finish in time.";
 const PREAMBLE_MODE_UNAVAILABLE: &str = "Reply did not start because the selected mode is unavailable.";
 
 /// What a chat's mode decides about the system message that governs its requests.
@@ -1893,107 +1899,129 @@ async fn ensure_session_preamble_inner(
         preamble_install_tests::confirmed::before_install(&prepared.messages).await;
     }
     let install_workspace = discovery_revision.as_ref().map(|_| super::preamble_cache::Revision::read(&gcx));
-    let (active_skill, skills_info, head) = {
-        let mut session = session_arc.lock().await;
-        let _owner = app.chat.sessions.owner_guard(&chat_id)
-            .filter(|owner| owner.is_owner(&session_arc))
-            .ok_or_else(|| PREAMBLE_SCOPE_CHANGED.to_owned())?;
-        let _workspace = if let Some((original, current)) = discovery_revision.as_ref().zip(install_workspace.as_ref()) {
-            if original.discovery_roots() != current.discovery_roots() || !original.same_registry(current) {
-                return Err("the confirmed draft workspace changed".into());
+    let startup_wait_until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let (active_skill, skills_info, head) = 'install: loop {
+        let cancelled = 'commit: {
+            let mut session = session_arc.lock().await;
+            let _owner = app.chat.sessions.owner_guard(&chat_id)
+                .filter(|owner| owner.is_owner(&session_arc))
+                .ok_or_else(|| PREAMBLE_SCOPE_CHANGED.to_owned())?;
+            let _workspace = if let Some((original, current)) = discovery_revision.as_ref().zip(install_workspace.as_ref()) {
+                if original.discovery_roots() != current.discovery_roots() || !original.same_registry(current) {
+                    return Err("the confirmed draft workspace changed".into());
+                }
+                Some(current.try_pin_workspace(&gcx).ok_or("the confirmed draft workspace changed")?)
+            } else { None };
+            let privacy_now = gcx.privacy_settings.read().unwrap();
+            let modes_current = match (&modes, session.committed_dispatch_modes()) {
+                (Some(expected), Some(current)) => Arc::ptr_eq(expected, &current),
+                (None, None) => true,
+                _ => false,
+            };
+            if !attempt.same_attempt(&session) || !instant_settings::admission_scope_open(&session)
+                || preamble_cancelled(&app, &session) || session.settings_revision() != revision
+                || !refact_core::active_context::active_context(&session.messages).is_ok_and(|current| {
+                    current.report_index == active_report_index
+                        && current.messages.len() == active_snapshot.len()
+                        && current.messages.iter().zip(&active_snapshot).all(|(current, captured)| {
+                            current.message_id == captured.message_id
+                                && current.role == captured.role
+                                && current.content == captured.content
+                                && current.tool_call_id == captured.tool_call_id
+                        })
+                })
+                || !modes_current
+                || privacy_commit.is_none() || privacy_commit != gcx.privacy_commit.current()
+                || privacy.privacy_rules.blocked != privacy_now.privacy_rules.blocked
+                || privacy.privacy_rules.only_send_to_servers_I_control != privacy_now.privacy_rules.only_send_to_servers_I_control
+            {
+                return Err(PREAMBLE_SCOPE_CHANGED.to_owned());
             }
-            Some(current.try_pin_workspace(&gcx).ok_or("the confirmed draft workspace changed")?)
-        } else { None };
-        let privacy_now = gcx.privacy_settings.read().unwrap();
-        let providers = gcx.provider_dispatch_authority.snapshot();
-        let caps_pin = draft_provider.is_none().then(|| gcx.try_pin_chat_caps(|current| {
-            super::preamble_cache::model_is_current(&thread.model, &model_rec, &publication, current, &providers)
-        }));
-        let caps_current = match &draft_provider {
-            Some(provider) => !gcx.provider_dispatch_authority.is_closed() && provider.matches(&providers),
-            None => caps_pin.as_ref().is_some_and(Option::is_some),
-        };
-        let modes_current = match (&modes, session.committed_dispatch_modes()) {
-            (Some(expected), Some(current)) => Arc::ptr_eq(expected, &current),
-            (None, None) => true,
-            _ => false,
-        };
-        if !attempt.same_attempt(&session) || !instant_settings::admission_scope_open(&session)
-            || preamble_cancelled(&app, &session) || session.settings_revision() != revision
-            || !refact_core::active_context::active_context(&session.messages).is_ok_and(|current| {
-                current.report_index == active_report_index
-                    && current.messages.len() == active_snapshot.len()
-                    && current.messages.iter().zip(&active_snapshot).all(|(current, captured)| {
-                        current.message_id == captured.message_id
-                            && current.role == captured.role
-                            && current.content == captured.content
-                            && current.tool_call_id == captured.tool_call_id
-                    })
-            })
-            || !modes_current || !caps_current
-            || privacy_commit.is_none() || privacy_commit != gcx.privacy_commit.current()
-            || privacy.privacy_rules.blocked != privacy_now.privacy_rules.blocked
-            || privacy.privacy_rules.only_send_to_servers_I_control != privacy_now.privacy_rules.only_send_to_servers_I_control
-        {
-            return Err(PREAMBLE_SCOPE_CHANGED.to_owned());
-        }
-        if session.closed {
-            return Ok(Governance {
-                identity,
-                scope,
-                head: None,
-                sent_head: None,
-                catalog: None,
-                request: None,
+            if session.closed {
+                return Ok(Governance {
+                    identity,
+                    scope,
+                    head: None,
+                    sent_head: None,
+                    catalog: None,
+                    request: None,
+                });
+            }
+            if PreambleIdentity::of(&session).0 != identity {
+                return Err(PREAMBLE_SCOPE_CHANGED.to_string());
+            }
+            let providers = gcx.provider_dispatch_authority.snapshot();
+            let _caps_pin = match &draft_provider {
+                Some(provider) if !gcx.provider_dispatch_authority.is_closed() && provider.matches(&providers) => None,
+                Some(_) => return Err(PREAMBLE_SCOPE_CHANGED.to_owned()),
+                None => match gcx.try_pin_chat_caps_distinguishing_busy(|current| {
+                    super::preamble_cache::model_is_current(&thread.model, &model_rec, &publication, current, &providers)
+                }) {
+                    Ok(Some(pin)) => Some(pin),
+                    Ok(None) => return Err(PREAMBLE_SCOPE_CHANGED.to_owned()),
+                    Err(()) if initial && session.fresh_client_chat && attempt.turn_id == Some(1) => {
+                        if tokio::time::Instant::now() >= startup_wait_until {
+                            return Err(PREAMBLE_STARTUP_MODEL_TIMEOUT.to_owned());
+                        }
+                        session.advance_turn_progress(1, TurnProgressStage::WaitingForStartupModel);
+                        break 'commit session.execution_cancellation.clone();
+                    }
+                    Err(()) => return Err(PREAMBLE_SCOPE_CHANGED.to_owned()),
+                },
+            };
+            if session.turn_progress().is_some_and(|progress| progress.stage == TurnProgressStage::WaitingForStartupModel) {
+                session.advance_current_turn_progress(TurnProgressStage::Preparing);
+            }
+            let skills_info = prepared.map(|prepared| {
+                session.skills_available_count = prepared.skills.available_count;
+                session.skills_included = prepared.skills.included_names.clone();
+                let inserted = persist_preamble_messages(&mut session, &prepared.messages);
+                if inserted > 0 {
+                    info!("Saved {} preamble messages to session", inserted);
+                }
+                session.memories_deferred |= prepared.memories_deferred;
+                prepared.skills
             });
-        }
-        if PreambleIdentity::of(&session).0 != identity {
-            return Err(PREAMBLE_SCOPE_CHANGED.to_string());
-        }
-        let skills_info = prepared.map(|prepared| {
-            session.skills_available_count = prepared.skills.available_count;
-            session.skills_included = prepared.skills.included_names.clone();
-            let inserted = persist_preamble_messages(&mut session, &prepared.messages);
-            if inserted > 0 {
-                info!("Saved {} preamble messages to session", inserted);
+            if let Some(content) = repaired {
+                session
+                    .install_governing_system(content)
+                    .map_err(unavailable)?;
+                if history {
+                    session.reset_provider_history_for_repair();
+                }
             }
-            session.memories_deferred |= prepared.memories_deferred;
-            prepared.skills
-        });
-        if let Some(content) = repaired {
-            session
-                .install_governing_system(content)
-                .map_err(unavailable)?;
-            if history {
-                session.reset_provider_history_for_repair();
+            let active = refact_core::active_context::active_context(&session.messages)
+                .map(|active| active.messages)
+                .unwrap_or_default();
+            match &policy {
+                Policy::Prompt(_) if governing(&active) != Governing::Present => {
+                    return Err(unavailable(
+                        "its system message could not be installed".into(),
+                    ));
+                }
+                Policy::Mixer(_) if governing(&active) != Governing::Present => {
+                    return Err(unavailable(
+                        "its system message could not be installed".into(),
+                    ));
+                }
+                Policy::Prompt(_) => record_governance(&mut session, None),
+                Policy::Empty => record_governance(&mut session, Some(empty_record)),
+                Policy::Mixer(_) => record_governance(&mut session, None),
             }
+            // The turn offers the catalog its governing message was prepared with: a publication
+            // before its request is sent applies at the next turn.
+            session.tool_catalog = Some(decided_catalog.clone());
+            break 'install (
+                session.thread.active_skill.clone(),
+                skills_info,
+                active.into_iter().next(),
+            );
+        };
+        tokio::select! {
+            _ = cancelled.cancelled() => return Err(PREAMBLE_SCOPE_CHANGED.to_owned()),
+            _ = gcx.shutdown.cancelled() => return Err(PREAMBLE_SCOPE_CHANGED.to_owned()),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
         }
-        let active = refact_core::active_context::active_context(&session.messages)
-            .map(|active| active.messages)
-            .unwrap_or_default();
-        match &policy {
-            Policy::Prompt(_) if governing(&active) != Governing::Present => {
-                return Err(unavailable(
-                    "its system message could not be installed".into(),
-                ));
-            }
-            Policy::Mixer(_) if governing(&active) != Governing::Present => {
-                return Err(unavailable(
-                    "its system message could not be installed".into(),
-                ));
-            }
-            Policy::Prompt(_) => record_governance(&mut session, None),
-            Policy::Empty => record_governance(&mut session, Some(empty_record)),
-            Policy::Mixer(_) => record_governance(&mut session, None),
-        }
-        // The turn offers the catalog its governing message was prepared with: a publication
-        // before its request is sent applies at the next turn.
-        session.tool_catalog = Some(decided_catalog.clone());
-        (
-            session.thread.active_skill.clone(),
-            skills_info,
-            active.into_iter().next(),
-        )
     };
     if let Some(skills_info) = skills_info {
         super::send_events::publish_skills_changed(
@@ -3140,6 +3168,26 @@ enum GenerationLoopControl {
     Stop,
 }
 
+tokio::task_local! {
+    static DELIVERY_RECONCILIATION_NOTICE: Option<String>;
+}
+
+fn is_delivery_reconciliation() -> bool {
+    DELIVERY_RECONCILIATION_NOTICE.try_with(Option::is_some).unwrap_or(false)
+}
+
+fn finish_delivery_reconciliation_failure(session: &mut ChatSession) {
+    tracing::warn!(chat_id = %session.chat_id, "Delivery reconciliation reply failed");
+    session.preserve_interrupted_recovery_output();
+    session.add_message(refact_chat_api::internal_roles::event(
+        refact_chat_api::internal_roles::EventSubkind::SystemNotice,
+        "chat.reconciliation",
+        json!({}),
+        "The reconciliation reply did not complete. The earlier action was not replayed; the chat can accept new work.",
+    ));
+    session.set_runtime_state(SessionState::Idle, None);
+}
+
 fn generation_chat_label(thread: &ThreadParams) -> String {
     let title = thread.title.trim();
     if title.is_empty() || title == "New Chat" {
@@ -3269,7 +3317,9 @@ async fn start_generation_iteration(
         return GenerationAttemptStart::Stop;
     }
     refresh_generation_skills(app, session_arc, &thread.model).await;
-    let invocation = {
+    let invocation = if is_delivery_reconciliation() {
+        None
+    } else {
         let mut live = session_arc.lock().await;
         if let Some((next, user_id)) = live.pending_skill_invocation.take() {
             if !live.messages.iter().rfind(|m| m.role == "user").is_some_and(|m| m.message_id == user_id) {
@@ -3416,8 +3466,11 @@ async fn start_generation_iteration(
         };
     }
 
-    let compaction = super::context_rebuild::maybe_auto_compact(gcx.clone(), session_arc, &thread)
-    .await;
+    let compaction = if is_delivery_reconciliation() {
+        super::context_rebuild::CompactionOutcome::NothingToCompact
+    } else {
+        super::context_rebuild::maybe_auto_compact(gcx.clone(), session_arc, &thread).await
+    };
     match compaction {
         super::context_rebuild::CompactionOutcome::LlmUnavailable => {
             return GenerationAttemptStart::Stop;
@@ -4318,6 +4371,7 @@ fn start_generation_inner(
         };
         let mut overflow_rebuild_attempted = false;
         let mut configuration_rebind_attempted = false;
+        let mut reconciliation_notice = None;
         loop {
             let Some(Ok(operation)) = super::recovery::within_budget(
                 &session_arc,
@@ -4332,7 +4386,7 @@ fn start_generation_inner(
                 if goal_wake_superseded(&mut session, goal_wake.as_ref()) {
                     break;
                 }
-                if session.planner_paused() {
+                if session.planner_paused() || reconciliation_notice.is_some() {
                     false
                 } else {
                     std::mem::take(&mut session.planner_pause_pending_tools)
@@ -4412,20 +4466,21 @@ fn start_generation_inner(
                     count_start: None,
                 })
             };
-            let Some(attempt) = super::recovery::within_budget(
+            let attempt = Box::pin(start_generation_iteration(
+                &app,
                 &session_arc,
-                instant_settings::with_provider_scope(
-                    scope.clone(),
-                    start_generation_iteration(
-                        &app,
-                        &session_arc,
-                        &gcx,
-                        turn_id,
-                        admitted_send,
-                        enrichment.take(),
-                        goal_wake.as_ref(),
-                        turn_guard.goal_execution(),
-                    ),
+                &gcx,
+                turn_id,
+                admitted_send,
+                enrichment.take(),
+                goal_wake.as_ref(),
+                turn_guard.goal_execution(),
+            ));
+            let Some(attempt) = DELIVERY_RECONCILIATION_NOTICE.scope(
+                reconciliation_notice.clone(),
+                super::recovery::within_budget(
+                    &session_arc,
+                    instant_settings::with_provider_scope(scope.clone(), attempt),
                 ),
             )
             .await
@@ -4440,6 +4495,23 @@ fn start_generation_inner(
                 } => (context, result),
             };
 
+            if reconciliation_notice.is_some() {
+                match generation_result {
+                    Ok(GenerationResult::Completed) => {
+                        handle_goal_turn_end(app.clone(), session_arc.clone()).await;
+                    }
+                    Ok(GenerationResult::PausedForUserDecision | GenerationResult::PendingReadiness) => {}
+                    Ok(GenerationResult::RefusedSentHead) | Err(_) => {
+                        let mut session = session_arc.lock().await;
+                        if context.owns_generation_draft(&session) && !preamble_cancelled(&app, &session)
+                            && app.chat.sessions.is_committed_owner(&session.chat_id, &session_arc)
+                        {
+                            finish_delivery_reconciliation_failure(&mut session);
+                        }
+                    }
+                }
+                break;
+            }
             if matches!(
                 &generation_result,
                 Ok(GenerationResult::PausedForUserDecision | GenerationResult::PendingReadiness)
@@ -4467,7 +4539,15 @@ fn start_generation_inner(
                             continue;
                         }
                     }
-                    session.finish_recoverable_reply(code, delivery, message);
+                    let notice = session.finish_recoverable_reply(code, delivery, message);
+                    if code == RecoveryCode::DeliveryUnknown && !session.has_pending_tool_result_window() {
+                        if let Some(notice) = notice {
+                            reconciliation_notice = Some(notice);
+                            session.skill_invocation = None;
+                            session.pending_skill_invocation = None;
+                            continue;
+                        }
+                    }
                     break;
                 }
                 if let Some(source) = error.context_overflow_source.clone().filter(|_| !overflow_rebuild_attempted) {
@@ -4910,6 +4990,8 @@ async fn run_llm_generation_with_progress(
     governance: Option<Governance>,
 ) -> Result<GenerationResult, LlmStreamError> {
     use crate::ext::skill_load_diagnostics::{Binding, ProviderObservation};
+    let reconciliation_notice = DELIVERY_RECONCILIATION_NOTICE.try_with(Clone::clone).ok().flatten();
+    let reconciling = reconciliation_notice.is_some();
     let effective_thread = thread.clone();
     let mut stored_thread = thread.clone();
     stored_thread.model = stored_model;
@@ -5151,7 +5233,7 @@ async fn run_llm_generation_with_progress(
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
         }
-        if crate::tools::tools_list::same_provider_thread(&session.thread, &stored_thread) {
+        if !reconciling && crate::tools::tools_list::same_provider_thread(&session.thread, &stored_thread) {
             session.set_code_mode_status(view.code_mode.clone());
         }
         let mut messages = refact_core::active_context::active_context(&session.messages)
@@ -5175,7 +5257,7 @@ async fn run_llm_generation_with_progress(
         let mut update = None;
         let mut skill_history = None;
         let mut optional = None;
-        if !session.has_pending_tool_result_window() {
+        if !reconciling && !session.has_pending_tool_result_window() {
             let index = (model_rec.supports_tools
                 && view.tools.iter().any(|tool| tool.name == "activate_skill"))
                 .then_some(session.skill_model_index.as_str())
@@ -5256,6 +5338,12 @@ async fn run_llm_generation_with_progress(
             }
         }
     }
+    if let Some(notice_id) = &reconciliation_notice {
+        let notice = messages.iter().find(|message| &message.message_id == notice_id)
+            .cloned().ok_or_else(|| PREAMBLE_SCOPE_CHANGED.to_owned())?;
+        messages.truncate(usize::from(messages.first().is_some_and(|message| message.role == "system")));
+        messages.push(notice);
+    }
     let system_prompt = first_system_prompt(&messages);
     let request_head = head_digest(&messages);
     let canonical_value = serde_json::Value::Array(canonical_tools.tools);
@@ -5287,32 +5375,36 @@ async fn run_llm_generation_with_progress(
         }
         let history_current = session.trajectory_version == history_version;
         verify_skill_history(&session, history_version, settings_revision, skill_history)?;
-        if exposure_changed {
-            session.invalidate_request_prefix();
-            thread.previous_response_id = None;
-        }
-        let overflow_source_current = history_current && session.settings_revision() == settings_revision;
-        let installed = ensure_frozen_prefix_for_exposure(
-            &mut session,
-            system_prompt,
-            Some(canonical_value),
-            code_mode_active,
-        )
-        .is_some();
-        let overflow_source = overflow_source_current.then_some(ContextOverflowSource {
-            version: session.trajectory_version,
-            settings: settings_revision,
-            output_boost: None,
-            dispatch: published_provider.clone().map(|selected| super::stream_core::ReconstructionDispatch {
-                selected,
-                publication: authorities.clone(),
-                governance: governance.as_ref().map(|decision| super::stream_core::GovernedRequest {
-                    pin: decision.provider_pin(chat_id.clone()),
-                    owner: Arc::downgrade(&session_arc),
+        if reconciling {
+            (None, false, None, session.trajectory_version)
+        } else {
+            if exposure_changed {
+                session.invalidate_request_prefix();
+                thread.previous_response_id = None;
+            }
+            let overflow_source_current = history_current && session.settings_revision() == settings_revision;
+            let installed = ensure_frozen_prefix_for_exposure(
+                &mut session,
+                system_prompt,
+                Some(canonical_value),
+                code_mode_active,
+            )
+            .is_some();
+            let overflow_source = overflow_source_current.then_some(ContextOverflowSource {
+                version: session.trajectory_version,
+                settings: settings_revision,
+                output_boost: None,
+                dispatch: published_provider.clone().map(|selected| super::stream_core::ReconstructionDispatch {
+                    selected,
+                    publication: authorities.clone(),
+                    governance: governance.as_ref().map(|decision| super::stream_core::GovernedRequest {
+                        pin: decision.provider_pin(chat_id.clone()),
+                        owner: Arc::downgrade(&session_arc),
+                    }),
                 }),
-            }),
-        });
-        (session.thread.frozen_request_prefix.clone(), installed, overflow_source, session.trajectory_version)
+            });
+            (session.thread.frozen_request_prefix.clone(), installed, overflow_source, session.trajectory_version)
+        }
     };
     if installed_frozen_prefix {
         maybe_save_trajectory_background(app.clone(), session_arc.clone());
@@ -5375,16 +5467,16 @@ async fn run_llm_generation_with_progress(
 
     let options = ChatPrepareOptions {
         prepend_system_prompt: false,
-        append_only_history: true,
-        allow_at_commands: true,
-        allow_tool_prerun: goal_execution.is_none(),
-        supports_tools: model_rec.supports_tools,
+        append_only_history: !reconciling,
+        allow_at_commands: !reconciling,
+        allow_tool_prerun: !reconciling && goal_execution.is_none(),
+        supports_tools: !reconciling && model_rec.supports_tools,
         parallel_tool_calls: thread.parallel_tool_calls,
         cache_control: CacheControl::Ephemeral,
         frozen_request_prefix: frozen_request_prefix.clone(),
-        code_mode: code_mode_active,
-        code_mode_mcp_lazy: mcp_lazy_active,
-        code_mode_execution_tools: code_mode_active.then(|| catalog.index.tools.clone()),
+        code_mode: !reconciling && code_mode_active,
+        code_mode_mcp_lazy: !reconciling && mcp_lazy_active,
+        code_mode_execution_tools: (!reconciling && code_mode_active).then(|| catalog.index.tools.clone()),
         optional_skill_catalog,
         ..Default::default()
     };
@@ -5399,7 +5491,7 @@ async fn run_llm_generation_with_progress(
         &model_rec.base.id,
         &model_rec,
         &thread.mode,
-        view.tools,
+        if reconciling { Vec::new() } else { view.tools },
         &meta,
         &mut parameters,
         &options,
@@ -5422,6 +5514,9 @@ async fn run_llm_generation_with_progress(
             receipt,
             turn_nonce,
         } => {
+            if reconciling {
+                return Err("The reconciliation reply could not run while review preparation was pending.".to_owned().into());
+            }
             // Release all admission/transition guards before starting the observer.
             drop(_operation);
             drop(_board_operation);
@@ -5440,10 +5535,12 @@ async fn run_llm_generation_with_progress(
         return Err("An active skill blocks provider-hosted web search. The existing provider request was not changed or sent.".to_owned().into());
     }
 
-    let claude_code_identity = ensure_claude_code_identity(&session_arc, &model_rec.base).await;
-    prepared.llm_request = prepared
-        .llm_request
-        .with_claude_code_identity(claude_code_identity);
+    if reconciling {
+        prepared.llm_request.previous_response_id = None;
+    } else {
+        let identity = ensure_claude_code_identity(&session_arc, &model_rec.base).await;
+        prepared.llm_request = prepared.llm_request.with_claude_code_identity(identity);
+    }
 
     #[cfg(test)]
     if let Some(hook) = preamble_hooks::at(&chat_id, preamble_hooks::Point::AfterPrepare) {
@@ -5616,7 +5713,10 @@ impl StreamCollector for SessionCollector {
         }
     }
 
-    fn on_delta_ops(&mut self, _choice_idx: usize, ops: Vec<DeltaOp>) {
+    fn on_delta_ops(&mut self, _choice_idx: usize, mut ops: Vec<DeltaOp>) {
+        if is_delivery_reconciliation() {
+            ops.retain(|op| !matches!(op, DeltaOp::SetToolCalls { .. }));
+        }
         self.partial_output_emitted |= ops
             .iter()
             .any(|op| !matches!(op, DeltaOp::SetUsage { .. } | DeltaOp::MergeExtra { .. }));
@@ -5926,10 +6026,10 @@ async fn run_stream_attempt(
         llm_request: llm_request.clone(),
         model_rec: model_rec.base.clone(),
         chat_id: Some(chat_id.to_string()),
-        allow_websocket: true,
+        allow_websocket: !is_delivery_reconciliation(),
         abort_flag: Some(abort_flag.clone()),
         abort_token: Some(abort_token.clone()),
-        supports_tools: model_rec.supports_tools,
+        supports_tools: !is_delivery_reconciliation() && model_rec.supports_tools,
         supports_reasoning: model_rec.has_reasoning_support(),
         reasoning_type: model_rec.reasoning_type_string(),
         supports_temperature: model_rec.supports_temperature,
@@ -5938,7 +6038,7 @@ async fn run_stream_attempt(
     let mut provider_scope = instant_settings::capture_provider_scope();
     let count_handoff = super::stream_core::CountHandoff::default();
     let scoped_count = provider_scope.is_some();
-    let count_allowed = params.goal_run.is_none();
+    let count_allowed = params.goal_run.is_none() && !is_delivery_reconciliation();
     let (count_permission, count_signal) = if let Some(scope) = provider_scope.as_mut() {
         scope.main_request = true;
         scope.count_start = None;
@@ -6384,7 +6484,8 @@ fn reconcile_stream_draft(
     }
 
     let is_chatgpt_backend = model_rec.base.endpoint.contains("chatgpt.com/backend-api");
-    if model_rec.base.wire_format == crate::llm::WireFormat::OpenaiResponses
+    if !is_delivery_reconciliation()
+        && model_rec.base.wire_format == crate::llm::WireFormat::OpenaiResponses
         && !is_chatgpt_backend
         && !crate::llm::provider_quirks::is_opencode_responses_endpoint(&model_rec.base.endpoint)
     {
@@ -6533,10 +6634,17 @@ async fn finish_stream_attempt(
         }
     }
 
-    recover_stream_tool_calls(&mut result, &llm_request.tools).map_err(|mut error| {
-        error.partial_output_emitted |= partial_output_emitted;
-        error
-    })?;
+    if is_delivery_reconciliation() {
+        result.tool_calls_raw.clear();
+        if matches!(result.finish_reason.as_deref(), Some("tool_calls" | "tool_use")) {
+            result.finish_reason = Some("stop".into());
+        }
+    } else {
+        recover_stream_tool_calls(&mut result, &llm_request.tools).map_err(|mut error| {
+            error.partial_output_emitted |= partial_output_emitted;
+            error
+        })?;
+    }
 
     if is_result_empty(&result) {
         let draft_usage = {
@@ -6733,7 +6841,8 @@ async fn run_streaming_generation(
     let model_supports_temperature = model_rec.supports_temperature;
     let recovery_controlled = session_arc.lock().await.recovery_budget.is_some();
     let can_retry_with_temp_bump =
-        !recovery_controlled && user_specified_temp.is_none() && model_supports_temperature;
+        !is_delivery_reconciliation() && !recovery_controlled
+            && user_specified_temp.is_none() && model_supports_temperature;
     let max_attempts = if can_retry_with_temp_bump {
         (MAX_RETRY_TEMPERATURE / TEMPERATURE_BUMP).floor() as usize + 2
     } else {
@@ -8130,6 +8239,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum SkillPreparationChange {
         Title,
+        UiOnlyNotice,
         UserMessage,
     }
 
@@ -8137,6 +8247,11 @@ mod tests {
     async fn skill_catalog_admission_ignores_title_change_but_rejects_history_edit() {
         check_first_agent_request(true, true, Some(SkillPreparationChange::Title)).await;
         check_first_agent_request(true, true, Some(SkillPreparationChange::UserMessage)).await;
+    }
+
+    #[tokio::test]
+    async fn skill_catalog_admission_ignores_ui_only_notice() {
+        check_first_agent_request(true, true, Some(SkillPreparationChange::UiOnlyNotice)).await;
     }
 
     async fn check_first_agent_request(
@@ -8198,6 +8313,9 @@ mod tests {
                             SkillPreparationChange::Title => {
                                 live.set_title("Generated title".into(), true)
                             }
+                            SkillPreparationChange::UiOnlyNotice => {
+                                live.add_message(make_ui_only_error_message("UI-only startup diagnostic"));
+                            }
                             SkillPreparationChange::UserMessage => {
                                 let mut messages = live.messages.clone();
                                 messages
@@ -8241,6 +8359,7 @@ mod tests {
             return;
         }
         let request = run_workflow_first_iteration(&app, &session, provider).await;
+        assert!(!request.contains("UI-only startup diagnostic"));
         let signature = resolved.prompt.lines().next().unwrap();
         assert!(!signature.is_empty());
         assert_eq!(request.matches(signature).count(), 1);

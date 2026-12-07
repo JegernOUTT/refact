@@ -886,8 +886,15 @@ impl GlobalContext {
         &self,
         matches: impl FnOnce(&PublishedChatCaps) -> bool,
     ) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
-        let publication = self.chat_caps_publication.try_read()?;
-        self.published_chat_caps.load().as_deref().is_some_and(matches).then_some(publication)
+        self.try_pin_chat_caps_distinguishing_busy(matches).ok().flatten()
+    }
+
+    pub(crate) fn try_pin_chat_caps_distinguishing_busy(
+        &self,
+        matches: impl FnOnce(&PublishedChatCaps) -> bool,
+    ) -> Result<Option<parking_lot::RwLockReadGuard<'_, ()>>, ()> {
+        let publication = self.chat_caps_publication.try_read().ok_or(())?;
+        Ok(self.published_chat_caps.load().as_deref().is_some_and(matches).then_some(publication))
     }
 }
 

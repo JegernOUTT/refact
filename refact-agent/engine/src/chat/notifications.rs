@@ -73,6 +73,10 @@ pub(crate) fn recovery_notice(
     request_id: Option<&str>,
 ) -> ChatMessage {
     let (recovery_instructions, safe_retry_conditions) = match (code, delivery) {
+        (RecoveryCode::DeliveryUnknown, DeliveryState::PossiblyDelivered | DeliveryState::Delivered) => (
+            "The chat is available. For a reconciliation reply, explain that the previous response did not finish and its effects are unverified. Recommend checking existing results, logs, or downstream state before taking another action. Do not claim any work succeeded or failed without evidence.",
+            "Do not replay the interrupted action. Continue independent work; only reconsider replay after reconciling effects and getting an explicit decision.",
+        ),
         (_, DeliveryState::PossiblyDelivered | DeliveryState::Delivered) => (
             "The chat is available. Inspect the provider or downstream effects and any partial response before deciding how to proceed.",
             "Do not automatically replay this action. A new independent request is safe; replay requires an explicit decision after reconciliation.",

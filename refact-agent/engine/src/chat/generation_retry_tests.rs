@@ -515,21 +515,24 @@ async fn prepared_goal_wake_cannot_start_an_edited_goal() {
 #[serial(coordination_metrics, runtime_settings)]
 async fn d10_scoped_http_incomplete_success_is_not_replayed() {
     for body in ["", "data: {\"choices\": []}\n\n"] {
-        // A second POST would immediately get a valid stream; count it rather than
-        // relying on a delay or a closed listener to detect an automatic retry.
+        // The second POST may reconcile, but must not replay the original action.
         let responses = vec![
             (200, None, body),
             (200, None, "data: {\"choices\":[{\"delta\":{\"content\":\"complete\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
         ];
-        let (count, _, messages, recovery) =
+        let (count, error, messages, recovery) =
             run_generation_with_admission(responses.clone(), true).await;
-        assert_eq!(count, 1, "recovery repeated an accepted HTTP prompt ({body:?})");
+        assert_eq!(count, 2, "expected the first POST and one reconciliation ({body:?})");
+        assert!(error.is_empty());
         assert!(retry_statuses(&messages).is_empty());
-        let recovery = recovery.expect("ambiguous delivery must produce a recovery record");
-        assert_eq!(recovery.state, RecoveryState::NeedsAction);
-        assert_eq!(recovery.latest_error.raw_error, super::stream_core::DELIVERY_UNKNOWN);
-        assert!(!recovery.latest_error.is_retryable);
-        assert_eq!(recovery.retries_used, 0);
+        assert!(recovery.is_none(), "unknown delivery must not hold the chat");
+        assert!(messages.iter().any(|message| message.extra.get("event").is_some_and(|event| {
+            event["source"] == "chat.recovery"
+                && event["payload"]["code"] == "delivery_unknown"
+                && event["payload"]["delivery_state"] == "possibly_delivered"
+        })));
+        assert!(messages.iter().any(|message| message.role == "assistant"
+            && message.content.content_text_only() == "complete"));
         let (count, error, _, _) = run_generation(responses).await;
         assert_eq!(count, 2, "the legacy unscoped attempt may retry ({body:?})");
         assert!(error.is_empty(), "the unscoped retry should complete: {error}");

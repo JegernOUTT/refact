@@ -570,6 +570,139 @@ fn tool_names(reasons: &[PauseReason]) -> Vec<&str> {
 // ---- P1: a turn's governing prompt follows its pinned settings ----
 
 #[tokio::test]
+async fn unknown_delivery_continues_with_a_distinct_tool_free_reply() {
+    let (_temp, app, workspace) = fixture().await;
+    write_mode(&workspace, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
+    publish(&app).await;
+    let (responses, rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut provider = provider_with_responses(&app, "reconciliation", true, Some(rx)).await;
+    let session = chat(&app, "reconciliation", GOVERNED_MODE, &provider.model_id, false, Some(&workspace)).await;
+    {
+        let caps = instant_settings::published_caps(&app.gcx).await.unwrap();
+        let mut live = session.lock().await;
+        let mut pin = instant_settings::SendPin::admit(&live, "reconciliation-send", [0; 32]);
+        pin.refresh_before_preparation(&live, Ok(caps));
+        assert_eq!(pin.settings.model_id, live.thread.model);
+        live.attach_send_dispatch(pin);
+    }
+    let reply = |body: &str| format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    );
+    let turn = spawn_turn(&app, &session).await;
+    let original = provider.next_request("original reply").await;
+    assert!(transcript(&original).iter().any(|(role, text)| role == "user" && text == "hello"));
+    responses.send(reply("data: {\"choices\":[]}\n\n")).unwrap();
+    let follow_up = provider.next_request("independent reconciliation reply").await;
+    let wire = follow_up.to_string();
+    assert!(!wire.contains("hello"), "reconciliation replayed the original prompt");
+    let turns = transcript(&follow_up);
+    assert_eq!(turns.len(), 2, "the recovery reply must carry only governing instructions and the notice");
+    assert_eq!(turns[0].0, "system");
+    assert!(turns[1].1.contains("Do not replay the interrupted action"));
+    assert!(follow_up.get("tools").is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));
+    assert!(follow_up.get("previous_response_id").is_none());
+    responses.send(reply(concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Check existing results first.\",",
+        "\"tool_calls\":[{\"index\":0,\"id\":\"unexpected-call\",\"type\":\"function\",\"function\":{\"name\":\"cat\",\"arguments\":\"{}\"}}]},",
+        "\"finish_reason\":\"tool_calls\"}]}\n\n", "data: [DONE]\n\n",
+    ))).unwrap();
+    finish(turn).await;
+    let live = session.lock().await;
+    assert_eq!(provider.connections.load(Ordering::SeqCst), 2);
+    assert!(live.runtime.error.is_none());
+    assert!(!live.runtime.paused);
+    assert_eq!(live.messages.iter().filter(|message| message.extra.get("event")
+        .is_some_and(|event| event["payload"]["code"] == "delivery_unknown")).count(), 1);
+    let answer = live.messages.iter().find(|message| message.content.content_text_only() == "Check existing results first.").unwrap();
+    assert!(answer.tool_calls.is_none());
+    assert!(!live.messages.iter().any(|message| message.role == "tool"));
+}
+
+#[tokio::test]
+async fn fresh_first_reply_waits_for_model_publication_and_preserves_history() {
+    for edit_while_waiting in [false, true] {
+        let (_temp, app, workspace) = fixture().await;
+        write_mode(&workspace, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
+        publish(&app).await;
+        let mut provider = provider(&app, "startup-publication").await;
+        let mut candidate = new_session(
+            "startup-publication", GOVERNED_MODE, &provider.model_id, false, Some(&workspace),
+        );
+        candidate.fresh_client_chat = true;
+        let session = register(&app, candidate).await;
+        let mut events = session.lock().await.subscribe();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (hook, _) = at_installation({
+            let (entered, release) = (entered.clone(), release.clone());
+            move |call| {
+                let (entered, release) = (entered.clone(), release.clone());
+                async move {
+                    if call == 1 {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                }.boxed()
+            }
+        });
+        let _hook = hook_installation(&session, Point::BeforeInstall, hook).await;
+        queued_send(&app, &session, "startup-send").await;
+        tokio::time::timeout(TIMEOUT, entered.notified()).await.unwrap();
+        let publication = app.gcx.hold_chat_caps_publication();
+        release.notify_one();
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let event: Value = serde_json::from_str(&events.recv().await.unwrap()).unwrap();
+                if event["type"] == "turn_progress_updated"
+                    && event["turn_progress"]["stage"] == "waiting_for_startup_model"
+                {
+                    assert_eq!(event["turn_progress"]["turn_id"], 1);
+                    break;
+                }
+            }
+        }).await.expect("the first reply must surface its wait");
+        assert_eq!(provider.connections.load(Ordering::SeqCst), 0);
+        let user_id = {
+            let mut live = session.lock().await;
+            let mut messages = live.messages.clone();
+            let user = messages.iter_mut().find(|message| message.role == "user").unwrap();
+            let id = user.message_id.clone();
+            if edit_while_waiting {
+                user.content = ChatContent::SimpleText("changed while waiting".into());
+                live.replace_messages(messages);
+            }
+            id
+        };
+        drop(publication);
+        if edit_while_waiting {
+            tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    if session.lock().await.messages.iter().any(|message| {
+                        message.extra.get("event").is_some_and(|event| {
+                            event["source"] == "chat.recovery"
+                                && event["payload"]["code"] == "authority_changed"
+                                && event["payload"]["delivery_state"] == "known_unsent"
+                        })
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.expect("a real edit must refuse the original reply");
+            assert_eq!(provider.connections.load(Ordering::SeqCst), 0);
+        } else {
+            let request = provider.next_request("original first reply after model setup").await;
+            assert_governed_prompt_only(&request, GOVERNING_PROMPT);
+        }
+        let live = session.lock().await;
+        let users: Vec<_> = live.messages.iter().filter(|message| message.role == "user").collect();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].message_id, user_id);
+    }
+}
+
+#[tokio::test]
 async fn ordinary_edits_during_preparation_keep_the_pinned_governing_prompt() {
     let (_temp, app, workspace) = fixture().await;
     write_mode(&workspace, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
