@@ -208,7 +208,11 @@ jobs:
             --mount "type=bind,source=${{ github.workspace }}/refact-agent/engine/crates/refact-runtime-api/fixtures/event-bus-v1.json,target=/engine/crates/refact-runtime-api/fixtures/event-bus-v1.json,readonly"
             --env REFACT_BUILD_VERSION --env REFACT_SOURCE_SHA
         run: |
-          GITHUB_SHA="$REFACT_SOURCE_SHA" CROSS_NO_WARNINGS=0 cross +${RUSTUP_TOOLCHAIN} build -Zprofile-rustflags --config "$REFACT_RELEASE_RUSTFLAGS" --workspace --profile ci-release --target ${{ matrix.target }}
+          # Cross 0.2.5 can append the active nightly date again when given +nightly-DATE.
+          # Cross selects the pinned sysroot through the workflow's RUSTUP_TOOLCHAIN instead.
+          sysroot="$(rustc --print sysroot)"
+          test "${sysroot##*/}" = "$RUSTUP_TOOLCHAIN-x86_64-unknown-linux-gnu"
+          GITHUB_SHA="$REFACT_SOURCE_SHA" CROSS_NO_WARNINGS=0 cross build -Zprofile-rustflags --config "$REFACT_RELEASE_RUSTFLAGS" --workspace --profile ci-release --target ${{ matrix.target }}
           cp ./target/${{ matrix.target }}/ci-release/refact-lsp${{ matrix.ext }} ../..
           cp ./target/${{ matrix.target }}/ci-release/refact${{ matrix.ext }} ../..
 

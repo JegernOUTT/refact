@@ -416,6 +416,26 @@ class InventoryTests(unittest.TestCase):
                 self.assertIs(step['with']['include-hidden-files'], True)
                 self.assertEqual(step['with']['if-no-files-found'], 'error')
 
+    def test_browser_witness_anchors_match_on_lf_and_crlf(self):
+        from browser_artifact_witness import mutation_bytes, witness_cases
+
+        for name, path, before, after, count, *_ in witness_cases(ci.ROOT):
+            original = path.read_bytes().replace(b"\r\n", b"\n")
+            for newline in [b"\n", b"\r\n"]:
+                with self.subTest(witness=name, newline=newline):
+                    saved = original.replace(b"\n", newline)
+                    mutant = mutation_bytes(name, saved, before, after, count)
+                    self.assertNotEqual(saved, mutant)
+                    needle = before.encode().replace(b"\n", newline)
+                    with self.assertRaisesRegex(RuntimeError, "production mutation anchors"):
+                        mutation_bytes(name, saved + newline + needle, before, after, count)
+                    if name == "blocked_expired_read":
+                        guard = b"if now.saturating_duration_since(entry.last) >= TTL {"
+                        self.assertEqual(saved.count(guard), 2)
+                        self.assertEqual(mutant.count(guard), 1)
+                        report = saved.index(b"pub fn read_report(", saved.index(guard))
+                        self.assertEqual(mutant[:report], saved[:report])
+
     def test_distribution_toolchains_include_rustfmt(self):
         workflow = (ci.ROOT / '.github/workflows/agent_engine_build.yml').read_text()
         self.assertIn('RUSTUP_TOOLCHAIN: ${{ inputs.rust_toolchain }}', workflow)
@@ -425,7 +445,10 @@ class InventoryTests(unittest.TestCase):
         self.assertIn('rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src,rustfmt --target ${{ matrix.target }} --no-self-update', host)
         self.assertIn('-e RUSTUP_TOOLCHAIN', arm)
         self.assertIn('rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src,rustfmt --target aarch64-unknown-linux-gnu --no-self-update', arm)
-        self.assertIn('cross +${RUSTUP_TOOLCHAIN} build', workflow)
+        cross = workflow.split('- name: Build linux-like artifact', 1)[1].split('\n      - name:', 1)[0]
+        self.assertIn('test "${sysroot##*/}" = "$RUSTUP_TOOLCHAIN-x86_64-unknown-linux-gnu"', cross)
+        self.assertIn('CROSS_NO_WARNINGS=0 cross build', cross)
+        self.assertNotIn('cross +', cross)
         self.assertIn("if: matrix.target == 'aarch64-unknown-linux-gnu'", arm)
 
     def test_manual_distribution_verification_uses_the_dispatched_revision_without_publish(self):

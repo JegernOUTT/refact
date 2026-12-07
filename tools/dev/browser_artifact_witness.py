@@ -23,19 +23,10 @@ def run(command, root, log):
     return result.returncode, result.stdout.decode("utf-8", errors="replace")
 
 
-def main():
-    if sys.platform != "win32":
-        raise RuntimeError("Windows execution is required for artifact qualification")
-    root = Path(__file__).resolve().parents[2]
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    expected = os.environ.get("BROWSER_QUALIFICATION_SHA")
-    if not expected or revision != expected:
-        raise RuntimeError("Qualification revision does not match the expected source")
-    output = root / "refact-agent/engine/target/browser-artifact-witness"
-    output.mkdir(parents=True, exist_ok=True)
+def witness_cases(root):
     store = root / "refact-agent/engine/crates/refact-browser/src/artifact_store.rs"
     startup = root / "refact-agent/engine/vendor/headless_chrome/src/browser/process.rs"
-    cases = [
+    return [
         (
             "owner_acl",
             store,
@@ -69,8 +60,14 @@ def main():
         (
             "blocked_expired_read",
             store,
-            "if now.saturating_duration_since(entry.last) >= TTL {",
-            "if false {",
+            'if now.saturating_duration_since(entry.last) >= TTL {\n'
+            '                return Err("artifact expired but cleanup is blocked".into());\n'
+            '            }\n'
+            '            if !entry.mime.starts_with("text/")',
+            'if false {\n'
+            '                return Err("artifact expired but cleanup is blocked".into());\n'
+            '            }\n'
+            '            if !entry.mime.starts_with("text/")',
             1,
             "refact-browser",
             "artifact_store::windows_platform::tests::windows_quota_lru_and_idle_ttl",
@@ -97,14 +94,34 @@ def main():
             "typed startup timeout",
         ),
     ]
+
+
+def mutation_bytes(name, saved, before, after, count):
+    newline = "\r\n" if b"\r\n" in saved else "\n"
+    before = before.replace("\n", newline).encode("utf-8")
+    after = after.replace("\n", newline).encode("utf-8")
+    if saved.count(before) != count:
+        raise RuntimeError(f"{name}: expected {count} production mutation anchors")
+    return saved.replace(before, after)
+
+
+def main():
+    if sys.platform != "win32":
+        raise RuntimeError("Windows execution is required for artifact qualification")
+    root = Path(__file__).resolve().parents[2]
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    expected = os.environ.get("BROWSER_QUALIFICATION_SHA")
+    if not expected or revision != expected:
+        raise RuntimeError("Qualification revision does not match the expected source")
+    output = root / "refact-agent/engine/target/browser-artifact-witness"
+    output.mkdir(parents=True, exist_ok=True)
+    cases = witness_cases(root)
+    sources = sorted({case[1].relative_to(root).as_posix() for case in cases})
     receipts = []
     try:
         for name, path, before, after, count, package, test, oracle in cases:
             saved = path.read_bytes()
-            text = saved.decode("utf-8")
-            if text.count(before) != count:
-                raise RuntimeError(f"{name}: expected {count} production mutation anchors")
-            mutant = text.replace(before, after).encode("utf-8")
+            mutant = mutation_bytes(name, saved, before, after, count)
             command = [
                 "cargo", "test", "--locked", "--profile", "ci-test", "-p", package,
                 "--lib", test, "--", "--exact", "--nocapture", "--test-threads=1",
@@ -136,7 +153,7 @@ def main():
                 raise RuntimeError(f"{name}: restored production test did not pass")
             print(json.dumps(receipt), flush=True)
         subprocess.run(
-            ["git", "diff", "--exit-code", "--", store.relative_to(root).as_posix(), startup.relative_to(root).as_posix()],
+            ["git", "diff", "--exit-code", "--", *sources],
             cwd=root,
             check=True,
         )
