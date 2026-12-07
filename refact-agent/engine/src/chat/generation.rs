@@ -6350,7 +6350,9 @@ fn reconcile_stream_draft(
     }
 
     let is_chatgpt_backend = model_rec.base.endpoint.contains("chatgpt.com/backend-api");
-    if model_rec.base.wire_format == crate::llm::WireFormat::OpenaiResponses && !is_chatgpt_backend
+    if model_rec.base.wire_format == crate::llm::WireFormat::OpenaiResponses
+        && !is_chatgpt_backend
+        && !crate::llm::provider_quirks::is_opencode_responses_endpoint(&model_rec.base.endpoint)
     {
         if let Some(resp_id) = session
             .draft_message

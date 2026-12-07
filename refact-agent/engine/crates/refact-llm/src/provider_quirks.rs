@@ -42,6 +42,10 @@ pub fn is_github_copilot_request(req: &LlmRequest, settings: &AdapterSettings) -
         || is_github_copilot_endpoint(&settings.endpoint)
 }
 
+pub fn is_opencode_responses_endpoint(endpoint: &str) -> bool {
+    is_opencode_inference_endpoint(endpoint, "openai/v1/responses")
+}
+
 pub(crate) fn is_opencode_inference_endpoint(endpoint: &str, protocol_path: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(endpoint) else {
         return false;

@@ -699,6 +699,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
                     == Some(&canonical_tools.tools))
     });
     let previous_response_id = if options.append_only_history
+        || crate::llm::provider_quirks::is_opencode_responses_endpoint(&model_record.base.endpoint)
         || (matching_frozen_prefix.is_none()
             && (options.code_mode
                 || options
@@ -1716,6 +1717,86 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn opencode_responses_replay_history_even_with_a_saved_response_id() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let id = "opencode/subq-savant-1.4-free";
+        let model = ChatModelRecord {
+            base: crate::caps::BaseModelRecord {
+                id: id.into(),
+                endpoint: "https://opencode.ai/inference/openai/v1/responses".into(),
+                n_ctx: 8192,
+                wire_format: WireFormat::OpenaiResponses,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let thread = ThreadParams {
+            model: id.into(),
+            previous_response_id: Some("resp_prior".into()),
+            ..Default::default()
+        };
+        let messages = vec![
+            ChatMessage::new("user".into(), "Remember pebble".into()),
+            ChatMessage::new("assistant".into(), "I will remember pebble".into()),
+            ChatMessage::new("user".into(), "What did I ask?".into()),
+        ];
+        let meta = ChatMeta {
+            chat_id: "opencode-history-test".into(),
+            ..Default::default()
+        };
+        let ccx = AtCommandsContext::new_from_app(
+            app,
+            8192,
+            1,
+            false,
+            messages.clone(),
+            meta.chat_id.clone(),
+            None,
+            id.into(),
+            None,
+            None,
+        )
+        .await;
+        let options = ChatPrepareOptions {
+            prepend_system_prompt: false,
+            allow_at_commands: false,
+            allow_tool_prerun: false,
+            append_only_history: false,
+            ..Default::default()
+        };
+        let outcome = prepare_chat_passthrough_with_model(
+            gcx,
+            Arc::new(AMutex::new(ccx)),
+            &HasTokenizerAndEot::new(None),
+            messages,
+            &thread,
+            id,
+            &model,
+            "agent",
+            vec![],
+            &meta,
+            &mut make_sampling_params(),
+            &options,
+        )
+        .await
+        .unwrap();
+        let PrepareOutcome::Ready(prepared) = outcome else {
+            panic!("unexpected pending request")
+        };
+        assert!(prepared.llm_request.previous_response_id.is_none());
+        assert_eq!(
+            prepared
+                .llm_request
+                .messages
+                .iter()
+                .map(|message| message.content.content_text_only())
+                .collect::<Vec<_>>(),
+            ["Remember pebble", "I will remember pebble", "What did I ask?"],
+        );
     }
 
     #[tokio::test]

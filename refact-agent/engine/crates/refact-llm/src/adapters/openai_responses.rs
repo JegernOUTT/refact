@@ -84,8 +84,9 @@ impl LlmWireAdapter for OpenAiResponsesAdapter {
         let supports_openai_include_extensions =
             supports_openai_include_extensions(&settings.endpoint);
 
-        // ChatGPT backend rejects store=true; Platform API needs it for previous_response_id chaining.
-        body["store"] = json!(!is_chatgpt_backend);
+        let is_opencode = crate::provider_quirks::is_opencode_responses_endpoint(&settings.endpoint);
+        let supports_response_storage = !is_chatgpt_backend && !is_opencode;
+        body["store"] = json!(supports_response_storage);
 
         if is_chatgpt_backend {
             // ChatGPT backend rejects most sampling params.
@@ -152,7 +153,7 @@ impl LlmWireAdapter for OpenAiResponsesAdapter {
             _ => {}
         }
 
-        if !is_chatgpt_backend {
+        if supports_response_storage {
             if let Some(prev) = &req.previous_response_id {
                 if !prev.is_empty() {
                     body["previous_response_id"] = json!(prev);
@@ -1647,6 +1648,57 @@ mod tests {
             http.body.get("top_p").is_none(),
             "Responses requests for reasoning-capable models must omit top_p"
         );
+    }
+
+    #[test]
+    fn opencode_responses_send_prior_output_without_remote_state() {
+        let request = LlmRequest::new(
+            "subq-savant-1.4-free".to_string(),
+            vec![
+                ChatMessage::new("user".to_string(), "Remember pebble".to_string()),
+                ChatMessage::new(
+                    "assistant".to_string(),
+                    "I will remember pebble".to_string(),
+                ),
+                ChatMessage::new("user".to_string(), "What did I ask?".to_string()),
+            ],
+        )
+        .with_previous_response_id(Some("resp_prior".to_string()));
+
+        for (endpoint, storage_supported) in [
+            ("https://opencode.ai/inference/openai/v1/responses", false),
+            (
+                "https://opencode.ai/inference/go/openai/v1/responses",
+                false,
+            ),
+            ("https://api.openai.com/v1/responses", true),
+            ("https://api.x.ai/v1/responses", true),
+        ] {
+            let settings = AdapterSettings {
+                endpoint: endpoint.to_string(),
+                ..default_settings()
+            };
+            let http = OpenAiResponsesAdapter
+                .build_http(&request, &settings)
+                .unwrap();
+
+            assert_eq!(http.body["store"], storage_supported, "{endpoint}");
+            assert_eq!(
+                http.body.get("previous_response_id"),
+                storage_supported.then_some(&json!("resp_prior")),
+                "{endpoint}"
+            );
+            assert_eq!(
+                http.body["input"].as_array().unwrap().len(),
+                3,
+                "{endpoint}"
+            );
+            assert_eq!(
+                http.body["input"][1],
+                json!({"type": "message", "role": "assistant", "content": "I will remember pebble"}),
+                "{endpoint}"
+            );
+        }
     }
 
     #[test]
