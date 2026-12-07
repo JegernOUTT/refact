@@ -205,7 +205,7 @@ try {
     Write-KnownFolderEvidence 'before-isolation'
     $env:LIBCLANG_PATH = Join-Path $env:ProgramFiles 'LLVM/bin'
     if (-not (Test-Path (Join-Path $env:LIBCLANG_PATH 'libclang.dll'))) { throw 'LLVM libclang.dll missing' }
-    $env:RUST_MIN_STACK = '16777216'
+    $env:RUST_MIN_STACK = '67108864'
     $env:REFACT_BROWSER_E2E = '1'
     Set-Location $engine
     Run-Logged 'precompile-root-lib-tests' 'cargo' @('test','--locked','--profile','ci-test','--lib','--no-run')

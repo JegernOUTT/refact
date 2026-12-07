@@ -528,7 +528,7 @@ class InventoryTests(unittest.TestCase):
     def test_performance_uses_the_engine_test_stack_without_skipping_fixtures(self):
         import yaml
         workflow = yaml.safe_load((ci.ROOT / '.github/workflows/engine_perf.yml').read_text())
-        self.assertEqual(str(workflow['env']['RUST_MIN_STACK']), '16777216')
+        self.assertEqual(str(workflow['env']['RUST_MIN_STACK']), '67108864')
         steps = workflow['jobs']['engine-perf']['steps']
         performance = next(step for step in steps if step.get('name') == 'Run engine performance benchmarks')
         coordination = next(step for step in steps if step.get('name') == 'Run all ignored coordination benchmarks')
@@ -547,7 +547,7 @@ class InventoryTests(unittest.TestCase):
         self.assertLess(steps.index(compile_step), steps.index(run_step))
         self.assertEqual(compile_step['timeout-minutes'], 120)
         self.assertEqual(run_step['timeout-minutes'], 60)
-        expected_env = {'RUST_MIN_STACK': '16777216',
+        expected_env = {'RUST_MIN_STACK': '67108864',
                         'REFACT_GUI_DIR': '${{ github.workspace }}\\refact-agent\\gui',
                         'CMAKE_POLICY_DEFAULT_CMP0091': 'NEW',
                         'CMAKE_MSVC_RUNTIME_LIBRARY': 'MultiThreaded'}

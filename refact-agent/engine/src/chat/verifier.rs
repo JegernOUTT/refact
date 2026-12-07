@@ -1793,7 +1793,7 @@ pub(crate) fn verifier_command_env(
         env.entry("CARGO_INCREMENTAL".to_string())
             .or_insert_with(|| "0".to_string());
         env.entry("RUST_MIN_STACK".to_string())
-            .or_insert_with(|| "16777216".to_string());
+            .or_insert_with(|| crate::runtime_config::DEFAULT_RUST_STACK_BYTES.to_string());
         if let Some(skip_gui_build) = skip_gui_build {
             env.entry("REFACT_SKIP_GUI_BUILD".to_string())
                 .or_insert_with(|| skip_gui_build.to_string());

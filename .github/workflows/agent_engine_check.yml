@@ -133,7 +133,7 @@ jobs:
 
       - name: Run workspace library tests
         env:
-          RUST_MIN_STACK: "16777216"
+          RUST_MIN_STACK: "67108864"
         shell: bash
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
@@ -150,7 +150,7 @@ jobs:
 
       - name: Run workspace integration tests
         env:
-          RUST_MIN_STACK: "16777216"
+          RUST_MIN_STACK: "67108864"
         shell: bash
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
@@ -165,7 +165,7 @@ jobs:
 
       - name: Run daemon E2E suite
         env:
-          RUST_MIN_STACK: "16777216"
+          RUST_MIN_STACK: "67108864"
         shell: bash
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
@@ -313,7 +313,7 @@ jobs:
         if: startsWith(matrix.os, 'windows')
         timeout-minutes: 120
         env:
-          RUST_MIN_STACK: "16777216"
+          RUST_MIN_STACK: "67108864"
           REFACT_GUI_DIR: ${{ github.workspace }}\refact-agent\gui
           CMAKE_POLICY_DEFAULT_CMP0091: NEW
           CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
@@ -326,7 +326,7 @@ jobs:
         if: startsWith(matrix.os, 'windows')
         timeout-minutes: 90
         env:
-          RUST_MIN_STACK: "16777216"
+          RUST_MIN_STACK: "67108864"
           REFACT_GUI_DIR: ${{ github.workspace }}\refact-agent\gui
           CMAKE_POLICY_DEFAULT_CMP0091: NEW
           CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
@@ -340,7 +340,7 @@ jobs:
       - name: Run workspace library tests (macOS)
         if: startsWith(matrix.os, 'macos')
         env:
-          RUST_MIN_STACK: "16777216"
+          RUST_MIN_STACK: "67108864"
           OPENSSL_STATIC: "1"
         shell: bash
         run: |
@@ -352,7 +352,7 @@ jobs:
       - name: Run workspace library tests (Linux ARM)
         if: startsWith(matrix.os, 'ubuntu')
         env:
-          RUST_MIN_STACK: "16777216"
+          RUST_MIN_STACK: "67108864"
           OPENSSL_STATIC: "1"
         shell: bash
         run: |
@@ -365,7 +365,7 @@ jobs:
         if: startsWith(matrix.os, 'windows')
         timeout-minutes: 120
         env:
-          RUST_MIN_STACK: "16777216"
+          RUST_MIN_STACK: "67108864"
           REFACT_GUI_DIR: ${{ github.workspace }}\refact-agent\gui
           CMAKE_POLICY_DEFAULT_CMP0091: NEW
           CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
@@ -378,7 +378,7 @@ jobs:
         if: startsWith(matrix.os, 'windows')
         timeout-minutes: 60
         env:
-          RUST_MIN_STACK: "16777216"
+          RUST_MIN_STACK: "67108864"
           REFACT_GUI_DIR: ${{ github.workspace }}\refact-agent\gui
           CMAKE_POLICY_DEFAULT_CMP0091: NEW
           CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
@@ -392,7 +392,7 @@ jobs:
       - name: Run workspace integration tests (macOS)
         if: startsWith(matrix.os, 'macos')
         env:
-          RUST_MIN_STACK: "16777216"
+          RUST_MIN_STACK: "67108864"
           OPENSSL_STATIC: "1"
         shell: bash
         run: |
@@ -404,7 +404,7 @@ jobs:
       - name: Run workspace integration tests (Linux ARM)
         if: startsWith(matrix.os, 'ubuntu')
         env:
-          RUST_MIN_STACK: "16777216"
+          RUST_MIN_STACK: "67108864"
           OPENSSL_STATIC: "1"
         shell: bash
         run: |
@@ -421,7 +421,7 @@ jobs:
     permissions:
       contents: read
     env:
-      RUST_MIN_STACK: "16777216"
+      RUST_MIN_STACK: "67108864"
       BROWSER_QUALIFICATION_SHA: ${{ inputs.source_sha || inputs.expected_sha }}
     steps:
       - uses: actions/setup-python@v5

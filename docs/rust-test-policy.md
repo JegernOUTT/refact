@@ -45,8 +45,8 @@ checks and independent code review. For example, from `refact-agent/engine`:
 ```bash
 cargo fmt --check
 cargo check --workspace --profile ci-test
-RUST_MIN_STACK=16777216 cargo test --workspace --profile ci-test --lib
-RUST_MIN_STACK=16777216 cargo test --workspace --profile ci-test --test '*'
+RUST_MIN_STACK=67108864 cargo test --workspace --profile ci-test --lib
+RUST_MIN_STACK=67108864 cargo test --workspace --profile ci-test --test '*'
 cargo test --workspace --profile ci-test --doc
 ```
 

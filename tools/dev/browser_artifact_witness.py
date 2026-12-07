@@ -14,7 +14,7 @@ def run(command, root, log):
     result = subprocess.run(
         command,
         cwd=root / "refact-agent/engine",
-        env=dict(os.environ, CARGO_TERM_COLOR="never", RUST_MIN_STACK="16777216"),
+        env=dict(os.environ, CARGO_TERM_COLOR="never", RUST_MIN_STACK="67108864"),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         timeout=900,
