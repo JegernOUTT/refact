@@ -252,6 +252,7 @@ jobs:
     if: ${{ !inputs.browser_artifacts_only && !inputs.browser_roadmap_windows && (inputs.source_sha != '' || github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')) }}
     env:
       REFACT_SKIP_GUI_BUILD: "1"
+      CARGO_BUILD_JOBS: ${{ startsWith(matrix.os, 'windows') && '1' || '2' }}
     strategy:
       fail-fast: false
       matrix:
@@ -498,6 +499,7 @@ jobs:
         if: ${{ inputs.browser_roadmap_windows }}
         shell: pwsh
         env:
+          CARGO_BUILD_JOBS: "1"
           REFACT_GUI_DIR: ${{ github.workspace }}\refact-agent\gui
           CMAKE_POLICY_DEFAULT_CMP0091: NEW
           CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded

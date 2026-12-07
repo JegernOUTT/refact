@@ -181,6 +181,7 @@ jobs:
       - name: Build artifact
         if: matrix.cross == null && startsWith(matrix.os, 'windows')
         env:
+          CARGO_BUILD_JOBS: "1"
           REFACT_GUI_DIR: ${{ github.workspace }}\refact-agent\gui
         shell: bash
         run: |
@@ -219,6 +220,7 @@ jobs:
       - name: Build native linux ARM artifact
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         env:
+          CARGO_BUILD_JOBS: "2"
           CARGO_PROFILE_CI_RELEASE_LTO: thin
           OPENSSL_STATIC: "1"
         run: |
@@ -233,6 +235,7 @@ jobs:
             -e REFACT_BUILD_VERSION \
             -e REFACT_SOURCE_SHA \
             -e GITHUB_SHA="$REFACT_SOURCE_SHA" \
+            -e CARGO_BUILD_JOBS \
             -e CARGO_PROFILE_CI_RELEASE_LTO \
             -e OPENSSL_STATIC \
             -e REFACT_GUI_DIR=/workspace/refact-agent/gui \

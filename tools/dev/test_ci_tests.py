@@ -608,6 +608,30 @@ class InventoryTests(unittest.TestCase):
             self.assertNotIn('continue-on-error', step)
             self.assertNotIn('if', step)
 
+    def test_large_builds_fit_hosted_runner_concurrency_budget(self):
+        import yaml
+
+        def jobs(name):
+            return yaml.safe_load((ci.ROOT / '.github/workflows' / name).read_text())['jobs']
+
+        check = jobs('agent_engine_check.yml')
+        platform = check['platform-tests']
+        self.assertEqual(platform['env']['CARGO_BUILD_JOBS'],
+                         "${{ startsWith(matrix.os, 'windows') && '1' || '2' }}")
+        roadmap = next(step for step in check['browser-artifacts-windows']['steps']
+                       if step.get('name') == 'Run isolated Windows Chrome roadmap qualification')
+        self.assertEqual(roadmap['env']['CARGO_BUILD_JOBS'], '1')
+        for workflow, job in [('agent_browser_e2e.yml', 'browser-e2e'), ('engine_perf.yml', 'engine-perf')]:
+            self.assertEqual(jobs(workflow)[job]['env']['CARGO_BUILD_JOBS'], '2')
+
+        steps = jobs('agent_engine_build.yml')['dist']['steps']
+        windows = next(step for step in steps if step.get('name') == 'Build artifact'
+                       and "startsWith(matrix.os, 'windows')" in step.get('if', ''))
+        arm = next(step for step in steps if step.get('name') == 'Build native linux ARM artifact')
+        self.assertEqual(windows['env']['CARGO_BUILD_JOBS'], '1')
+        self.assertEqual(arm['env']['CARGO_BUILD_JOBS'], '2')
+        self.assertIn('-e CARGO_BUILD_JOBS ', arm['run'])
+
     def test_windows_integration_compilation_is_separate_from_execution(self):
         import yaml
         workflow = yaml.safe_load((ci.ROOT / '.github/workflows/agent_engine_check.yml').read_text())
