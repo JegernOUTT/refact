@@ -2203,7 +2203,10 @@ mod tests {
 
         assert_eq!((renamed.dev, renamed.ino), (first.dev, first.ino));
         assert_eq!(renamed.len, replacement.len);
-        assert_ne!((renamed.dev, renamed.ino), (replacement.dev, replacement.ino));
+        assert_ne!(
+            (renamed.dev, renamed.ino),
+            (replacement.dev, replacement.ino)
+        );
     }
 
     #[tokio::test]

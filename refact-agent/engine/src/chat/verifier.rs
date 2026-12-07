@@ -3821,8 +3821,10 @@ pub(crate) mod tests {
             working_card.completed_at = None;
             write_task(temp.path(), gcx.clone(), working_card).await;
             let root = dunce::canonicalize(temp.path()).unwrap();
-            crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root)
-                .await;
+            crate::yaml_configs::customization_registry::tests::commit_project_registry(
+                &gcx, &root,
+            )
+            .await;
             register_candidate(gcx.clone(), "task-1", "T-1", "model").await;
             let app = AppState::from_gcx(gcx.clone()).await;
             let child = app.chat.sessions.read().await["worker-chat"].clone();

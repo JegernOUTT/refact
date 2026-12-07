@@ -446,7 +446,11 @@ pub(crate) mod tests {
                 .tool_registry
                 .acquire_tool_catalog_for_mode_scope("agent", Some("model"), &scope.to_catalog())
                 .await;
-            Some(capture_scoped_job_authorization(&app, chat_id, "agent", &catalog).await.unwrap())
+            Some(
+                capture_scoped_job_authorization(&app, chat_id, "agent", &catalog)
+                    .await
+                    .unwrap(),
+            )
         } else {
             None
         };
@@ -851,7 +855,8 @@ pub(crate) mod tests {
         use crate::yaml_configs::mode_scope::{governing_fresh_modes, ModeScope};
         let scope = ModeScope::for_new_chat(gcx);
         let root = scope.root().expect("the fixture is project-scoped");
-        crate::yaml_configs::customization_registry::tests::commit_project_registry(gcx, root).await;
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(gcx, root)
+            .await;
         crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(gcx).await;
         assert_eq!(
             governing_fresh_modes(gcx, &scope).unwrap().registry.modes["agent"].tools,
@@ -911,7 +916,9 @@ pub(crate) mod tests {
         let gcx = app.gcx.clone();
         let _reset = HookReset;
         BEFORE_INSPECTION_COMMIT.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || publish_agent_tools_at_boundary(&gcx, &["tree"])));
+            *hook.borrow_mut() = Some(Box::new(move || {
+                publish_agent_tools_at_boundary(&gcx, &["tree"])
+            }));
         });
         let observation = checked_snapshot(&app, chat, &receipt.job_id).await;
         assert!(observation.is_err(), "a real saved revocation must deny inspection");
@@ -2409,7 +2416,8 @@ pub(crate) mod tests {
         JobReceipt,
     ) {
         // Legacy jobs have no model pin, so the current destination’s filename policy decides.
-        let (temp, app, session, receipt) = policy_fixture_with_binding(chat, true, None, false).await;
+        let (temp, app, session, receipt) =
+            policy_fixture_with_binding(chat, true, None, false).await;
         let mut caps = (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
         for id in ["a/model", "b/model"] {
             let mut model = (*caps.chat_models["model"]).clone();

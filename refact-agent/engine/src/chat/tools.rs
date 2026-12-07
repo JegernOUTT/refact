@@ -1533,9 +1533,13 @@ pub(super) mod tests {
                 std::fs::write(
                     modes.join("durable-test.yaml"),
                     "schema_version: 1\nid: durable-test\ntools: [get_goal]\n",
-                ).unwrap();
+                )
+                .unwrap();
                 base_app.gcx.client_state_refresh.modes_changed();
-                crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&base_app.gcx).await;
+                crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(
+                    &base_app.gcx,
+                )
+                .await;
                 "durable-test"
             } else {
                 "agent"
@@ -1600,7 +1604,11 @@ pub(super) mod tests {
                     TEST_POST_TOOL_HOOK_RUNS.scope(
                         post_hook_runs.clone(),
                         process_tool_calls_once_with_goal_execution(
-                            app.clone(), session.clone(), mode, None, Some(pin),
+                            app.clone(),
+                            session.clone(),
+                            mode,
+                            None,
+                            Some(pin),
                         ),
                     ),
                 ),
@@ -3822,8 +3830,11 @@ pub(super) mod tests {
         std::fs::create_dir_all(root.join("src")).unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
         let scope_root = dunce::canonicalize(&root).unwrap();
-        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &scope_root)
-            .await;
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(
+            &gcx,
+            &scope_root,
+        )
+        .await;
         let config_parent = gcx
             .config_dir
             .parent()

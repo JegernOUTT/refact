@@ -2533,8 +2533,13 @@ mod tests {
         use crate::app_state::AppState;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let (gcx, _temp, source) = setup_repo_task().await;
-        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &source).await;
-        let old_chat = if force_parked { "old-parked-chat" } else { "old-chat" };
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &source)
+            .await;
+        let old_chat = if force_parked {
+            "old-parked-chat"
+        } else {
+            "old-chat"
+        };
         *gcx.privacy_policy_load.write().unwrap() = Default::default();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -3036,7 +3041,11 @@ mod tests {
                 let live = seeded.lock().await;
                 (live.settings_revision(), live.thread.clone())
             };
-            let patch = if change_mode { json!({"mode": "ask"}) } else { json!({"code_mode_enabled": false}) };
+            let patch = if change_mode {
+                json!({"mode": "ask"})
+            } else {
+                json!({"code_mode_enabled": false})
+            };
             let response = crate::chat::handle_v1_chat_command(
                 State(app.clone()),
                 Path(chat.into()),
@@ -3141,19 +3150,30 @@ mod tests {
         } else {
             assert_eq!(hits.load(Ordering::SeqCst), 1);
             let live = seeded.lock().await;
-            let action = live.messages.iter().rfind(|message| {
-                message.role == "user" && message.content.content_text_only() == NEXT_TURN
-            }).expect("the undispatched input remains in the worker history");
-            let failures = live.messages.iter().filter_map(|message| {
-                let event = message.extra.get("event")?;
-                let payload = &event["payload"];
-                (event["source"] == "chat.recovery"
-                    && payload["code"] == "authority_changed"
-                    && payload["delivery_state"] == "known_unsent"
-                    && payload["affected_action"]["user_message_id"] == action.message_id)
-                    .then_some(payload)
-            }).count();
-            assert_eq!(failures, 1, "stale worker turn must report one unsent authority refusal");
+            let action = live
+                .messages
+                .iter()
+                .rfind(|message| {
+                    message.role == "user" && message.content.content_text_only() == NEXT_TURN
+                })
+                .expect("the undispatched input remains in the worker history");
+            let failures = live
+                .messages
+                .iter()
+                .filter_map(|message| {
+                    let event = message.extra.get("event")?;
+                    let payload = &event["payload"];
+                    (event["source"] == "chat.recovery"
+                        && payload["code"] == "authority_changed"
+                        && payload["delivery_state"] == "known_unsent"
+                        && payload["affected_action"]["user_message_id"] == action.message_id)
+                        .then_some(payload)
+                })
+                .count();
+            assert_eq!(
+                failures, 1,
+                "stale worker turn must report one unsent authority refusal"
+            );
             assert!(live.task_agent_error.is_none());
             assert_eq!(board.get_card("T-1").unwrap().column, "doing");
             drop(live);

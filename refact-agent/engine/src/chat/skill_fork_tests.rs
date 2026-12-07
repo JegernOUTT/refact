@@ -56,7 +56,13 @@ async fn skill_invocation_child_wire_receives_rendered_skill_base_arguments_and_
     *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.clone()];
     crate::yaml_configs::customization_registry::tests::commit_project_registry(&app.gcx, &project)
         .await;
-    let caps = app.gcx.published_chat_caps.load_full().unwrap().caps.clone();
+    let caps = app
+        .gcx
+        .published_chat_caps
+        .load_full()
+        .unwrap()
+        .caps
+        .clone();
     crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
     admit_pack(
         &app,
@@ -98,11 +104,23 @@ async fn skill_invocation_child_wire_receives_rendered_skill_base_arguments_and_
     assert!(messages.contains("RENDERED: two words"), "{messages}");
     assert!(messages.contains("Raw invocation arguments (data): 'two words'"));
     assert!(messages.contains(&root.path().display().to_string()));
-    assert_eq!(body["tools"], json!(crate::tools::tools_list::provider_tool_specs(true)));
-    let availability = body["messages"].as_array().unwrap().iter().find_map(|message| {
-        message["content"].as_str().filter(|text| text.contains("## Tool availability"))
-    }).expect("the shared schemas must be paired with scoped availability");
-    let names: Vec<_> = availability.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
+    assert_eq!(
+        body["tools"],
+        json!(crate::tools::tools_list::provider_tool_specs(true))
+    );
+    let availability = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|message| {
+            message["content"]
+                .as_str()
+                .filter(|text| text.contains("## Tool availability"))
+        })
+        .expect("the shared schemas must be paired with scoped availability");
+    let names: Vec<_> = availability
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .collect();
     assert!(names.contains(&"cat"), "{availability}");
     for unavailable in ["shell", "tree", "subagent"] {
         assert!(!names.contains(&unavailable), "{availability}");

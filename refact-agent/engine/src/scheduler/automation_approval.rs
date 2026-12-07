@@ -379,7 +379,8 @@ mod tests {
         .await;
         let root = dunce::canonicalize(dir.path()).unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
-        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root).await;
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root)
+            .await;
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(
             "test/model".into(),

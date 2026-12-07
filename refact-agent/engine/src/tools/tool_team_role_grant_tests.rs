@@ -468,21 +468,41 @@ async fn role_grant_is_approval_free_but_respects_mode_denial() {
     let modes = root.join(".refact/modes");
     std::fs::create_dir_all(&modes).unwrap();
     for deny in [false, true] {
-        let rule = if deny { "\ntool_confirm:\n  rules:\n    - match: team_role_grant\n      action: deny\n" } else { "" };
+        let rule = if deny {
+            "\ntool_confirm:\n  rules:\n    - match: team_role_grant\n      action: deny\n"
+        } else {
+            ""
+        };
         std::fs::write(
             modes.join("role-grant-test.yaml"),
             format!("schema_version: 1\nid: role-grant-test\ntools: [team_role_grant]\n{rule}"),
-        ).unwrap();
-        crate::yaml_configs::customization_registry::invalidate_customization_caches(&app.gcx, true);
-        crate::yaml_configs::customization_registry::tests::commit_project_registry(&app.gcx, &root).await;
+        )
+        .unwrap();
+        crate::yaml_configs::customization_registry::invalidate_customization_caches(
+            &app.gcx, true,
+        );
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(
+            &app.gcx, &root,
+        )
+        .await;
         let (confirmations, denials) = crate::chat::tools::check_tools_confirmation(
-            app.clone(), std::slice::from_ref(&call), &[], &thread, Some(&catalog),
-            "role-grant-test", None, &[], "",
-        ).await;
+            app.clone(),
+            std::slice::from_ref(&call),
+            &[],
+            &thread,
+            Some(&catalog),
+            "role-grant-test",
+            None,
+            &[],
+            "",
+        )
+        .await;
 
         assert!(confirmations.is_empty(), "{confirmations:?}");
         if deny {
-            let [denial] = denials.as_slice() else { panic!("expected a mode denial: {denials:?}") };
+            let [denial] = denials.as_slice() else {
+                panic!("expected a mode denial: {denials:?}")
+            };
             assert_eq!(denial.tool_call_id, call.id);
             assert_eq!(denial.rule, "mode policy: deny");
         } else {

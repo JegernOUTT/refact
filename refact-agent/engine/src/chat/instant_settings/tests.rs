@@ -55,8 +55,7 @@ async fn app() -> (tempfile::TempDir, AppState) {
         .workspace_folders
         .lock()
         .unwrap() = vec![workspace.path().to_path_buf()];
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx)
-        .await;
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     (workspace, app)
 }
 
@@ -1293,8 +1292,7 @@ async fn crash_test_app(root: &std::path::Path, provider: String) -> AppState {
     ).await).await;
     *app.workspace.documents_state.workspace_folders.lock().unwrap() = vec![root.to_path_buf()];
     *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx)
-        .await;
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     install_fixture_caps(&app, provider).await;
     app
 }
@@ -1306,10 +1304,21 @@ async fn chat_persistence_crash_child() {
     let root = std::path::PathBuf::from(root);
     let app = crash_test_app(&root, std::env::var(CRASH_PROVIDER).unwrap()).await;
     let session = crate::chat::session_runtime::get_or_create_session_with_trajectory(
-        app.clone(), &app.chat.sessions, CRASH_CHAT,
-    ).await.unwrap();
-    let (_storage_lock, _) = crate::chat::trajectories::hold_live_writer_for_test(&app, CRASH_CHAT).await;
-    let response = send(&app, CRASH_CHAT, "before-crash", json!("first provider effect")).await;
+        app.clone(),
+        &app.chat.sessions,
+        CRASH_CHAT,
+    )
+    .await
+    .unwrap();
+    let (_storage_lock, _) =
+        crate::chat::trajectories::hold_live_writer_for_test(&app, CRASH_CHAT).await;
+    let response = send(
+        &app,
+        CRASH_CHAT,
+        "before-crash",
+        json!("first provider effect"),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert!(!session.lock().await.closed);
     std::future::pending::<()>().await;
@@ -1349,8 +1358,14 @@ async fn chat_persistence_crash_does_not_replay_and_explicit_resend_dispatches_o
         result = child.wait() => panic!("engine fixture exited before it dispatched: {result:?}"),
         body = timeout(DEADLINE, seen.recv()) => body.unwrap().unwrap(),
     };
-    assert!(body["messages"].to_string().contains("first provider effect"));
-    assert_eq!(tokio::fs::read(&path).await.unwrap(), before, "the child holds the backing lock after Open");
+    assert!(body["messages"]
+        .to_string()
+        .contains("first provider effect"));
+    assert_eq!(
+        tokio::fs::read(&path).await.unwrap(),
+        before,
+        "the child holds the backing lock after Open"
+    );
     child.kill().await.unwrap();
 
     let app = crash_test_app(root.path(), endpoint).await;

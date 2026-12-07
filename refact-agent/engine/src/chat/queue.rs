@@ -3540,8 +3540,17 @@ mod tests {
             let project = tempfile::tempdir().unwrap();
             let root = dunce::canonicalize(project.path()).unwrap();
             *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
-            crate::yaml_configs::customization_registry::tests::commit_project_registry(&app.gcx, &root).await;
-            let caps = app.gcx.published_chat_caps.load_full().unwrap().caps.clone();
+            crate::yaml_configs::customization_registry::tests::commit_project_registry(
+                &app.gcx, &root,
+            )
+            .await;
+            let caps = app
+                .gcx
+                .published_chat_caps
+                .load_full()
+                .unwrap()
+                .caps
+                .clone();
             crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
             session.lock().await.work_project_root = Some(root);
             app.python_tool = Arc::new(crate::python_tool::PythonToolRuntime {
@@ -6184,13 +6193,21 @@ mod tests {
                 },
                 messages: vec![],
             },
-        ).await.unwrap_err();
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(duplicate,
             super::super::session_runtime::SessionOpenError::Failed(detail)
                 if detail == "the new chat ID already exists"
         ));
-        assert!(app.chat.sessions.is_committed_owner("branch-target", &target));
-        assert_eq!(target.lock().await.thread.worktree, Some(created.worktree.meta.clone()));
+        assert!(app
+            .chat
+            .sessions
+            .is_committed_owner("branch-target", &target));
+        assert_eq!(
+            target.lock().await.thread.worktree,
+            Some(created.worktree.meta.clone())
+        );
     }
 
     #[tokio::test]
@@ -6910,9 +6927,9 @@ mod tests {
             .iter()
             .filter(|message| {
                 message["role"] == "user"
-                    && !message["content"].as_str().is_some_and(|text| {
-                        text.starts_with("## Tool availability\n")
-                    })
+                    && !message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("## Tool availability\n"))
             })
             .collect();
         let send_acks: Vec<_> = drain_events(&mut events)
@@ -7208,8 +7225,10 @@ mod tests {
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace.clone()];
         for root in std::iter::once(&workspace).chain(project.as_ref()) {
             let root = dunce::canonicalize(root).unwrap();
-            crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root)
-                .await;
+            crate::yaml_configs::customization_registry::tests::commit_project_registry(
+                &gcx, &root,
+            )
+            .await;
         }
         *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
         let app = AppState::from_gcx(gcx).await;

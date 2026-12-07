@@ -192,7 +192,11 @@ async fn real_generation_reports_provider_before_visible_output() {
     let mut events = session.subscribe();
     let chat_id = session.chat_id.clone();
     let session = Arc::new(AMutex::new(session));
-    app.chat.sessions.write().await.insert(chat_id, session.clone());
+    app.chat
+        .sessions
+        .write()
+        .await
+        .insert(chat_id, session.clone());
 
     let generation = AbortOnDropHandle::new(tokio::spawn(start_generation(app, session.clone())));
     assert_eq!(next_progress(&mut events, id).await, Privacy);

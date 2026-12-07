@@ -2985,7 +2985,10 @@ mod tests {
                 })
             }));
         let mut request = args();
-        request.insert("system_prompt".into(), json!("Review only the completed change"));
+        request.insert(
+            "system_prompt".into(),
+            json!("Review only the completed change"),
+        );
         request.insert(
             "launch_spec".into(),
             json!({"history_mode":"fork_completed_prefix"}),
@@ -3083,15 +3086,22 @@ mod tests {
             .any(|message| message.message_id == "unfinished"));
         assert!(!messages.iter().any(|message| {
             message.role == "system"
-                || message.content.content_text_only().contains("parent policy is not child policy")
+                || message
+                    .content
+                    .content_text_only()
+                    .contains("parent policy is not child policy")
         }));
-        let startup = messages.iter().find(|message| {
-            message.role == "event"
-                && message.extra["event"]["source"] == crate::agents::push::NOTICE_SPAWN
-        }).expect("the child has its own startup notice");
-        assert!(startup.content.content_text_only().contains(
-            "## Parent-provided child instructions\nReview only the completed change"
-        ));
+        let startup = messages
+            .iter()
+            .find(|message| {
+                message.role == "event"
+                    && message.extra["event"]["source"] == crate::agents::push::NOTICE_SPAWN
+            })
+            .expect("the child has its own startup notice");
+        assert!(startup
+            .content
+            .content_text_only()
+            .contains("## Parent-provided child instructions\nReview only the completed change"));
     }
 
     #[tokio::test]

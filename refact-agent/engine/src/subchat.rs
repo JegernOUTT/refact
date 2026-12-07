@@ -1944,7 +1944,9 @@ fn should_persist_subchat_trajectory(config: &SubchatConfig) -> bool {
 }
 
 fn is_tool_free_skill_fork(config: &SubchatConfig) -> bool {
-    !config.stateful && config.tool_name == "skill_fork" && matches!(config.tools, ToolsPolicy::None)
+    !config.stateful
+        && config.tool_name == "skill_fork"
+        && matches!(config.tools, ToolsPolicy::None)
 }
 
 type SubchatProgressMessages = Arc<SubchatProgressState>;
@@ -5268,8 +5270,12 @@ async fn subchat_stream_for_thread(
     }
     let supports_tools = model_rec.supports_tools && !tool_free_skill_fork;
     crate::python_tool::require_provider_runtime_in_scope(
-        &app, &thread, supports_tools, execution_scope,
-    ).await?;
+        &app,
+        &thread,
+        supports_tools,
+        execution_scope,
+    )
+    .await?;
     use crate::tools::tools_list::{provider_tool_allowed, provider_tool_ceiling};
     let mut authority = provider_tool_ceiling(&app, &thread.id).await;
     if let Some(turn_ceiling) = turn_child_ceiling {
@@ -5290,7 +5296,8 @@ async fn subchat_stream_for_thread(
     let (mcp_lazy, _) = crate::tools::tools_list::code_mode_python_authority(&catalog.index, &authority);
     let mut wire_messages = messages.clone();
     install_auxiliary_base_prompt(&mut wire_messages);
-    wire_messages.retain(|message| message.tool_call_id != crate::chat::prompts::TOOL_AVAILABILITY_MARKER);
+    wire_messages
+        .retain(|message| message.tool_call_id != crate::chat::prompts::TOOL_AVAILABILITY_MARKER);
     let tool_names = if supports_tools {
         crate::chat::prompts::effective_tool_availability_names(
             &app, &thread, &tools, mcp_lazy, &authority, &prompt_scope,
@@ -5298,7 +5305,10 @@ async fn subchat_stream_for_thread(
     } else {
         Default::default()
     };
-    wire_messages.insert(1, crate::chat::prompts::tool_availability_notice(&tool_names));
+    wire_messages.insert(
+        1,
+        crate::chat::prompts::tool_availability_notice(&tool_names),
+    );
     // Derive the workspace guidance from the registered child on this send,
     // never from its parent's previous prompt or from a persisted path.
     const CHILD_ARTIFACTS_CONTEXT: &str = "refact_child_artifacts_context";
@@ -7577,7 +7587,9 @@ use crate::chat::trajectories::save_trajectory_as;
         let mut config = test_subchat_config();
         config.stateful = true;
         config.n_ctx = context_window;
-        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx));
+        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(
+            &gcx,
+        ));
         config.unlimited_configured_steps = configured;
         if configured {
             config.tool_name = "configured_regression".into();
@@ -7671,7 +7683,9 @@ use crate::chat::trajectories::save_trajectory_as;
         );
         install_caps(gcx.clone(), caps).await;
         let mut config = test_subchat_config();
-        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx));
+        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(
+            &gcx,
+        ));
         config.chat_id = Some(chat_id.into());
         config.background_agent_id = Some("public-live-agent".into());
         config.parent_inherited_launch = Some(ThreadParams {
@@ -7781,7 +7795,9 @@ use crate::chat::trajectories::save_trajectory_as;
         install_caps(gcx.clone(), caps).await;
         let mut config = test_subchat_config();
         config.stateful = true;
-        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx));
+        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(
+            &gcx,
+        ));
         config.runner_lease_token = Some("snapshot-runner".into());
         config.abort_flag = Some(Arc::new(AtomicBool::new(false)));
         config.chat_id = Some(chat_id.into());
@@ -8422,7 +8438,9 @@ use crate::chat::trajectories::save_trajectory_as;
         let config_dir = gcx.config_dir.clone();
         global_configs_try_create_all(&config_dir).await.unwrap();
         crate::yaml_configs::customization_registry::get_project_registry_for_root(
-            gcx.clone(), None, false,
+            gcx.clone(),
+            None,
+            false,
         )
         .await
         .unwrap();
@@ -10135,7 +10153,9 @@ use crate::chat::trajectories::save_trajectory_as;
         let config_dir = gcx.config_dir.clone();
         global_configs_try_create_all(&config_dir).await.unwrap();
         crate::yaml_configs::customization_registry::get_project_registry_for_root(
-            gcx.clone(), None, false,
+            gcx.clone(),
+            None,
+            false,
         )
         .await
         .unwrap();

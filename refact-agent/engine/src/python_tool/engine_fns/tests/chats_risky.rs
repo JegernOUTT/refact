@@ -382,7 +382,9 @@ async fn retry_from_cuts_at_a_user_message_and_starts_a_turn() {
     })
     .await;
     let s = target.lock().await;
-    let turns: Vec<_> = s.messages.iter()
+    let turns: Vec<_> = s
+        .messages
+        .iter()
         .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
         .collect();
     assert_eq!(turns[0].message_id, "zone-retry-m0");

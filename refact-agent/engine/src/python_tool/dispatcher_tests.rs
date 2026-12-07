@@ -460,8 +460,7 @@ async fn hook_fixture(command: &str) -> (NestedDispatcher, tempfile::TempDir, te
     .await;
     let root = dunce::canonicalize(run.path()).unwrap();
     *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
-    crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root)
-        .await;
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root).await;
     d.config.app = AppState::from_gcx(gcx).await;
     std::fs::write(config.path().join("hooks.yaml"),format!("hooks:\n  PreToolUse:\n    - hooks:\n        - type: command\n          command: {command:?}\n")).unwrap();
     crate::ext::hooks_runner::clear_hook_cache_for_tests();
@@ -782,7 +781,9 @@ async fn fixture() -> (NestedDispatcher, tempfile::TempDir) {
     let thread = ThreadParams {
         id: "nested-test".into(),
         model: "model".into(),
-        admission_scope: Some(refact_chat_api::AdmissionScope::Project { root }),
+        admission_scope: Some(refact_chat_api::AdmissionScope::Project {
+            root,
+        }),
         ..Default::default()
     };
     let ccx = Arc::new(AMutex::new(

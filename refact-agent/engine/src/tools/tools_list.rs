@@ -2465,7 +2465,9 @@ pub(crate) mod tests {
         .await
         .unwrap();
         crate::yaml_configs::customization_registry::get_project_registry_for_root(
-            gcx.clone(), None, false,
+            gcx.clone(),
+            None,
+            false,
         )
         .await
         .unwrap();
@@ -3271,7 +3273,9 @@ mod code_mode_tests {
     async fn code_mode_python_probe_matches_catalog_with_ignored_builtin_entry() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         crate::yaml_configs::customization_registry::get_project_registry_for_root(
-            gcx.clone(), None, false,
+            gcx.clone(),
+            None,
+            false,
         )
         .await
         .unwrap();
@@ -3700,7 +3704,8 @@ pub(crate) async fn get_tools_for_mode_in_scope(
     }
 
     // Mandatory Python does not grant optional tool groups to an empty Policy mode.
-    let allow_optional_groups = intent != ToolCatalogIntent::Policy || !mode_config.tools.is_empty();
+    let allow_optional_groups =
+        intent != ToolCatalogIntent::Policy || !mode_config.tools.is_empty();
     select_and_order_mode_tools(
         described_tools,
         &effective_tools,

@@ -23,8 +23,10 @@ async fn python_merges_a_completed_task_agent_in_the_bound_planner_checkout() {
 
     let fixture = Fixture::new(false).await;
     crate::yaml_configs::customization_registry::tests::commit_project_registry(
-        &fixture.gcx, &fixture.source,
-    ).await;
+        &fixture.gcx,
+        &fixture.source,
+    )
+    .await;
     fixture.write_board(false);
     storage::update_board_atomic(fixture.gcx.clone(), TASK, |board| {
         board.authorize_owner(CHAT)

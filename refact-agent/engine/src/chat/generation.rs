@@ -7388,7 +7388,10 @@ mod tests {
                     Some("resp_initial")
                 );
                 assert!(body.get("previous_response_id").is_none());
-                assert_eq!(body["instructions"], super::super::prompts::BASE_SYSTEM_PROMPT);
+                assert_eq!(
+                    body["instructions"],
+                    super::super::prompts::BASE_SYSTEM_PROMPT
+                );
                 let tools = body["tools"].as_array().unwrap();
                 let canonical = crate::tools::tools_list::provider_tool_specs(true);
                 assert_eq!(tools.len(), canonical.len());

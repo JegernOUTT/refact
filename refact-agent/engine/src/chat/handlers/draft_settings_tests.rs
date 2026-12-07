@@ -179,7 +179,10 @@ struct DraftSendOutcome {
 }
 
 fn confirmed_draft_refusal(session: &ChatSession) -> Option<&ChatMessage> {
-    let user = session.messages.iter().rfind(|message| message.role == "user")?;
+    let user = session
+        .messages
+        .iter()
+        .rfind(|message| message.role == "user")?;
     session.messages.iter().rev().find_map(|message| {
         let event = message.extra.get("event")?;
         let payload = &event["payload"];
@@ -230,7 +233,11 @@ async fn x1_send_draft_after_provider_edit(
                 assert!(live.runtime.error.is_none());
                 break;
             }
-            assert!(live.runtime.error.is_none(), "unexpected runtime error: {:?}", live.runtime.error);
+            assert!(
+                live.runtime.error.is_none(),
+                "unexpected runtime error: {:?}",
+                live.runtime.error
+            );
             drop(live);
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
@@ -259,7 +266,10 @@ fn assert_draft_refused(outcome: DraftSendOutcome, change: &str) {
     assert_eq!(outcome.replacement_requests, 0, "the confirmed draft was redirected after {change}");
     assert_eq!(outcome.provider_requests, 0, "the confirmed draft was sent after {change}");
     assert!(outcome.runtime_error.is_none(), "{change}");
-    assert!(outcome.authority_refused, "missing typed refusal after {change}");
+    assert!(
+        outcome.authority_refused,
+        "missing typed refusal after {change}"
+    );
 }
 
 #[tokio::test]
@@ -437,7 +447,11 @@ async fn x1_confirmed_oauth_draft_is_refused_after_an_account_switch() {
                 assert!(live.runtime.error.is_none());
                 break;
             }
-            assert!(live.runtime.error.is_none(), "unexpected runtime error: {:?}", live.runtime.error);
+            assert!(
+                live.runtime.error.is_none(),
+                "unexpected runtime error: {:?}",
+                live.runtime.error
+            );
             drop(live);
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
@@ -451,7 +465,10 @@ async fn x1_confirmed_oauth_draft_is_refused_after_an_account_switch() {
     .await
     .expect("the confirmed draft must be refused");
     let live = session.lock().await;
-    assert!(confirmed_draft_refusal(&live).is_some(), "missing typed refusal after the account switch");
+    assert!(
+        confirmed_draft_refusal(&live).is_some(),
+        "missing typed refusal after the account switch"
+    );
 }
 
 #[tokio::test]

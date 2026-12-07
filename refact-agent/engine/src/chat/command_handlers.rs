@@ -4211,7 +4211,10 @@ mod recovery_acceptance_regressions {
         use refact_core::recovery::RecoveryState;
 
         let context = context("cold-recovery-override").await;
-        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&context.app.gcx).await;
+        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(
+            &context.app.gcx,
+        )
+        .await;
         {
             let mut live = context.session_arc.lock().await;
             live.thread.mode = "ask".into();
@@ -4844,8 +4847,17 @@ mod recovery_acceptance_regressions {
         let (app, session_arc) = generation_fixture(listener.local_addr().unwrap()).await;
         let root = dunce::canonicalize(project.path()).unwrap();
         *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
-        crate::yaml_configs::customization_registry::tests::commit_project_registry(&app.gcx, &root).await;
-        let caps = app.gcx.published_chat_caps.load_full().unwrap().caps.clone();
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(
+            &app.gcx, &root,
+        )
+        .await;
+        let caps = app
+            .gcx
+            .published_chat_caps
+            .load_full()
+            .unwrap()
+            .caps
+            .clone();
         crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
         let answer = concat!(
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Answered\"}}]}\n\n",

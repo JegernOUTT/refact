@@ -591,13 +591,26 @@ async fn daemon_skill_typed_workflows() {
             .collect::<Vec<_>>()
     };
     let mut catalog_count = 0;
-    for (before, after) in [(&review_saved, &review_after), (&planner_saved, &planner_after)] {
+    for (before, after) in [
+        (&review_saved, &review_after),
+        (&planner_saved, &planner_after),
+    ] {
         let updates = catalog_updates(before);
-        assert!(updates.len() <= 1, "duplicate catalog update before restart");
+        assert!(
+            updates.len() <= 1,
+            "duplicate catalog update before restart"
+        );
         catalog_count += updates.len();
-        assert_eq!(catalog_updates(after), updates, "reopen must not replay the catalog update");
+        assert_eq!(
+            catalog_updates(after),
+            updates,
+            "reopen must not replay the catalog update"
+        );
     }
-    assert!(catalog_count > 0, "expected a persisted public skill catalog");
+    assert!(
+        catalog_count > 0,
+        "expected a persisted public skill catalog"
+    );
     quiet(&mut rx).await;
     daemon.shutdown().await;
     assert_eq!(

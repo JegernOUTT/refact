@@ -1998,7 +1998,8 @@ mod tests {
         .await;
         let root = dunce::canonicalize(dir.path()).unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
-        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root).await;
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root)
+            .await;
         let mut source = stale_tools_session();
         source.thread.worktree = Some(sample_worktree(dir.path()));
         let app = AppState::from_gcx(gcx.clone()).await;

@@ -37,7 +37,7 @@ COMMAND_TIMEOUT_SECONDS = 150
 MODEL_CONTEXT = 131072
 
 
-from owned_engine import StubProvider, Engine, HTTP, until, write_fixture, verified_copy, terminal_job_status
+from owned_engine import FIRST_PROMPT, StubProvider, Engine, HTTP, until, write_fixture, verified_copy, terminal_job_status
 from event_bus_test_client import worker_bus
 
 
@@ -65,7 +65,7 @@ async def run(args):
                     patch={"model": MODEL, "mode": "agent", "code_mode_enabled": False},
                 )
                 assert params.get("status") == "applied", params
-                await http.command(chat, "user_message", content="Use cmdline_smoke exactly once and stop.")
+                await http.command(chat, "user_message", content=FIRST_PROMPT)
                 await until("native command barrier entered", lambda: asyncio.to_thread((workspace / "started").exists))
                 before = await wait_for_receipt(http, chat)
                 messages = before.get("messages", [])
@@ -99,7 +99,11 @@ async def run(args):
                 assert len(native) == 1 and MARKER in text(native[0]), native
                 assert native[0].get("tool_call_id") == "call-smoke-once"
                 assert native[0].get("tool_failed") is False
-                assert native[0].get("exec", {}).get("exit_code") == 0
+                run_result = native[0]["python"]
+                assert run_result["status"] == "completed" and not run_result["calls_truncated"], run_result
+                nested, = run_result["calls"]
+                assert nested["tool"] == CMDLINE_NAME and nested["status"] == "ok", nested
+                assert "finished with exit code 0" in text(native[0]), native
                 assert (await http.job_result(result_path))["result"] == result["result"]
                 after = await until("one completion notice", lambda: _completion_snapshot(http, chat, job_id))
                 notices = completion_notices(after, job_id)

@@ -3185,8 +3185,10 @@ mod tests {
             )
             .await;
             *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
-            crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &source)
-                .await;
+            crate::yaml_configs::customization_registry::tests::commit_project_registry(
+                &gcx, &source,
+            )
+            .await;
             crate::privacy::save_privacy_policy(gcx.clone(), Default::default())
                 .await
                 .unwrap();

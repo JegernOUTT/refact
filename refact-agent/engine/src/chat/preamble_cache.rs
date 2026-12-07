@@ -707,10 +707,16 @@ mod tests {
                 panic!("expected workspace instruction files")
             };
             assert_eq!(messages[0].role, "system");
-            assert_eq!(messages[0].content.content_text_only(), super::super::prompts::BASE_SYSTEM_PROMPT);
-            let runtime = messages.iter().find(|msg| {
-                msg.tool_call_id == "refact_runtime_context" && msg.role == "cd_instruction"
-            }).expect("separate runtime mode instructions");
+            assert_eq!(
+                messages[0].content.content_text_only(),
+                super::super::prompts::BASE_SYSTEM_PROMPT
+            );
+            let runtime = messages
+                .iter()
+                .find(|msg| {
+                    msg.tool_call_id == "refact_runtime_context" && msg.role == "cd_instruction"
+                })
+                .expect("separate runtime mode instructions");
             (
                 runtime.content.content_text_only(),
                 files

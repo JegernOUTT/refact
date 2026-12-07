@@ -80,8 +80,11 @@ fn fixture() -> Fixture {
 async fn ccx(fixture: &Fixture, enforce: bool) -> Arc<AMutex<AtCommandsContext>> {
     let gcx = crate::global_context::tests::make_test_gcx().await;
     *gcx.documents_state.workspace_folders.lock().unwrap() = vec![fixture.source.clone()];
-    crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &fixture.source)
-        .await;
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(
+        &gcx,
+        &fixture.source,
+    )
+    .await;
     *gcx.privacy_settings.write().unwrap() = Arc::new(crate::privacy::PrivacySettings {
         privacy_rules: crate::privacy::FilePrivacySettings {
             only_send_to_servers_I_control: Vec::new(),
@@ -117,7 +120,10 @@ async fn execute_tool(
 ) -> Result<Vec<ContextEnum>, String> {
     let (registry, project) = {
         let context = ccx.lock().await;
-        let project = context.execution_scope_worktree().unwrap().source_workspace_root;
+        let project = context
+            .execution_scope_worktree()
+            .unwrap()
+            .source_workspace_root;
         (context.app.tool_registry.clone(), project)
     };
     let scope = crate::yaml_configs::mode_scope::ModeScope::Project(project);

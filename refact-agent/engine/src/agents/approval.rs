@@ -1403,9 +1403,14 @@ pub(crate) mod tests {
         let pending = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if futures::poll!(step.as_mut()).is_ready() {
-                    panic!("child tool step ended before approval: {:?}", session.lock().await.messages);
+                    panic!(
+                        "child tool step ended before approval: {:?}",
+                        session.lock().await.messages
+                    );
                 }
-                if session.lock().await.runtime.state == crate::chat::types::SessionState::WaitingUserInput {
+                if session.lock().await.runtime.state
+                    == crate::chat::types::SessionState::WaitingUserInput
+                {
                     if let Some(pending) = fixture
                         .app
                         .agent_approvals
@@ -1427,7 +1432,12 @@ pub(crate) mod tests {
         assert_eq!(pending.args["command"], command);
         let execution = pending.execution.as_ref().unwrap();
         assert_eq!(execution.command, command.as_str().unwrap());
-        assert_eq!(execution.cwd, dunce::canonicalize(fixture.dir.path()).unwrap().to_string_lossy());
+        assert_eq!(
+            execution.cwd,
+            dunce::canonicalize(fixture.dir.path())
+                .unwrap()
+                .to_string_lossy()
+        );
         assert!(!fixture.dir.path().join("approval.txt").exists());
         fixture
             .app
@@ -1543,10 +1553,12 @@ pub(crate) mod tests {
             1
         );
         assert_eq!(
-            fixture
-                .app
-                .agent_approvals
-                .consume(&pending.id, &pending.tool_call_id, &pending.args, now_ms()),
+            fixture.app.agent_approvals.consume(
+                &pending.id,
+                &pending.tool_call_id,
+                &pending.args,
+                now_ms()
+            ),
             Err(refact_work_core::ApprovalError::Consumed)
         );
         assert!(fixture.execution.holds_permit());

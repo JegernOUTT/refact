@@ -1870,7 +1870,8 @@ async fn g_first_send_uses_shipped_policy_while_cold_modes_fail() {
     let root = dunce::canonicalize(workspace.path()).unwrap();
     let modes_dir = root.join(".refact/modes");
     overfill_modes_dir(&modes_dir);
-    let held = crate::yaml_configs::customization_registry::tests::hold_registry_loads(&app.gcx, &root);
+    let held =
+        crate::yaml_configs::customization_registry::tests::hold_registry_loads(&app.gcx, &root);
     assert!(app.gcx.client_state_refresh.fresh_chat_modes().is_none());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     app.gcx.providers.write().await.add(Box::new(
@@ -1951,19 +1952,31 @@ async fn g_first_send_uses_shipped_policy_while_cold_modes_fail() {
     };
     let wire = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         tokio::select! { wire = provider => wire, _ = rejection => unreachable!() }
-    }).await.expect("the provider must receive Send while both mode loaders are held");
+    })
+    .await
+    .expect("the provider must receive Send while both mode loaders are held");
     assert_eq!(wire["model"], "first-send");
     let messages = wire["messages"].as_array().unwrap();
     assert_eq!(messages[0]["role"], "system");
-    assert_eq!(messages[0]["content"], crate::chat::prompts::BASE_SYSTEM_PROMPT);
-    assert!(messages.iter().any(|msg| {
-        msg["role"] == "user" && msg["content"].as_str().is_some_and(|text| {
-            text.contains("Today your job is to answer questions directly and concisely.")
-        })
-    }), "{wire}");
-    assert!(messages.iter().any(|msg| {
-        msg["role"] == "user" && msg["content"].to_string().contains("g first question")
-    }), "{wire}");
+    assert_eq!(
+        messages[0]["content"],
+        crate::chat::prompts::BASE_SYSTEM_PROMPT
+    );
+    assert!(
+        messages.iter().any(|msg| {
+            msg["role"] == "user"
+                && msg["content"].as_str().is_some_and(|text| {
+                    text.contains("Today your job is to answer questions directly and concisely.")
+                })
+        }),
+        "{wire}"
+    );
+    assert!(
+        messages.iter().any(|msg| {
+            msg["role"] == "user" && msg["content"].to_string().contains("g first question")
+        }),
+        "{wire}"
+    );
     assert!(app.gcx.client_state_refresh.fresh_chat_modes().is_none());
     release.cancel();
     refresh.await.unwrap();
@@ -2062,15 +2075,29 @@ async fn g_queued_send_rebinds_policy_without_rewriting_sent_history() {
     }).await.expect("first Send reaches the provider");
     let first_messages = first_wire["messages"].as_array().unwrap();
     assert_eq!(first_messages[0]["role"], "system");
-    assert_eq!(first_messages[0]["content"], super::super::prompts::BASE_SYSTEM_PROMPT);
-    assert!(first_messages.iter().any(|message| {
-        message["role"] == "user" && message["content"] == "Current prompt B"
-    }), "{first_wire}");
-    assert!(!first_wire["messages"].to_string().contains("Pinned prompt A"));
-    assert_eq!(first_wire["tools"], json!(crate::tools::tools_list::provider_tool_specs(true)));
+    assert_eq!(
+        first_messages[0]["content"],
+        super::super::prompts::BASE_SYSTEM_PROMPT
+    );
+    assert!(
+        first_messages.iter().any(|message| {
+            message["role"] == "user" && message["content"] == "Current prompt B"
+        }),
+        "{first_wire}"
+    );
+    assert!(!first_wire["messages"]
+        .to_string()
+        .contains("Pinned prompt A"));
+    assert_eq!(
+        first_wire["tools"],
+        json!(crate::tools::tools_list::provider_tool_specs(true))
+    );
     let checkpoint = {
         let session = live.lock().await;
-        assert!(Arc::ptr_eq(&session.committed_dispatch_modes().unwrap(), &policy_b));
+        assert!(Arc::ptr_eq(
+            &session.committed_dispatch_modes().unwrap(),
+            &policy_b
+        ));
         let tools = &session.tool_catalog.as_ref().unwrap().index.tools;
         assert!(tools.iter().any(|tool| tool.name == "web_search"));
         assert!(!tools.iter().any(|tool| tool.name == "set_trajectory_label"));
@@ -2108,23 +2135,42 @@ async fn g_queued_send_rebinds_policy_without_rewriting_sent_history() {
         failure.len(),
     ).as_bytes()).await.unwrap();
     drop(first);
-    let (second, second_wire) = tokio::time::timeout(std::time::Duration::from_secs(10),
+    let (second, second_wire) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
         provider_request(&listener),
-    ).await.expect("second Send reaches the provider without rewriting history");
+    )
+    .await
+    .expect("second Send reaches the provider without rewriting history");
     let second_messages = second_wire["messages"].as_array().unwrap();
-    assert!(second_messages.starts_with(first_messages), "sent prefix changed: {second_wire}");
+    assert!(
+        second_messages.starts_with(first_messages),
+        "sent prefix changed: {second_wire}"
+    );
     assert_eq!(second_wire["tools"], first_wire["tools"]);
     let suffix = &second_messages[first_messages.len()..];
-    assert!(suffix.iter().any(|message| {
-        message["role"] == "user" && message["content"] == "second queued question"
-    }), "{suffix:?}");
-    assert!(!second_wire["messages"].to_string().contains("third queued question"));
-    assert!(!second_wire["messages"].to_string().contains("Published prompt C"));
+    assert!(
+        suffix.iter().any(|message| {
+            message["role"] == "user" && message["content"] == "second queued question"
+        }),
+        "{suffix:?}"
+    );
+    assert!(!second_wire["messages"]
+        .to_string()
+        .contains("third queued question"));
+    assert!(!second_wire["messages"]
+        .to_string()
+        .contains("Published prompt C"));
     {
         let session = live.lock().await;
         assert!(session.runtime.pause_reasons.is_empty());
-        assert_eq!(session.command_queue.front().unwrap().client_request_id, "g-race-third");
-        assert!(Arc::ptr_eq(&session.committed_dispatch_modes().unwrap(), &policy_c));
+        assert_eq!(
+            session.command_queue.front().unwrap().client_request_id,
+            "g-race-third"
+        );
+        assert!(Arc::ptr_eq(
+            &session.committed_dispatch_modes().unwrap(),
+            &policy_c
+        ));
         let tools = &session.tool_catalog.as_ref().unwrap().index.tools;
         assert!(tools.iter().any(|tool| tool.name == "get_goal"));
         assert!(!tools.iter().any(|tool| tool.name == "web_search"));
@@ -2197,7 +2243,9 @@ async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
             app.gcx.project_registry_cache.write().unwrap().insert(foreign.path().to_owned(), title_registry("Foreign title instructions"));
         }
         overfill_modes_dir(&root.join(".refact/modes"));
-        let held = crate::yaml_configs::customization_registry::tests::hold_registry_loads(&app.gcx, &root);
+        let held = crate::yaml_configs::customization_registry::tests::hold_registry_loads(
+            &app.gcx, &root,
+        );
         let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
         let release = tokio_util::sync::CancellationToken::new();
         let worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
@@ -2405,8 +2453,10 @@ async fn seeded_open(app: &AppState, id: &str, request: &str, seed: Value) -> Va
 async fn fresh_seeded_open_applies_model_mode_and_revision() {
     let (workspace, app) = app_with_workspace().await;
     crate::yaml_configs::customization_registry::tests::commit_project_registry(
-        &app.gcx, workspace.path(),
-    ).await;
+        &app.gcx,
+        workspace.path(),
+    )
+    .await;
     let model = seed_model(&app).await;
     let id = uuid::Uuid::new_v4().to_string();
     let opened = seeded_open(&app, &id, "first", json!({"model": model, "mode": "ask"})).await;
@@ -2428,8 +2478,10 @@ async fn fresh_seeded_open_applies_model_mode_and_revision() {
 async fn second_seeded_open_cannot_change_live_settings() {
     let (workspace, app) = app_with_workspace().await;
     crate::yaml_configs::customization_registry::tests::commit_project_registry(
-        &app.gcx, workspace.path(),
-    ).await;
+        &app.gcx,
+        workspace.path(),
+    )
+    .await;
     let model = seed_model(&app).await;
     let id = uuid::Uuid::new_v4().to_string();
     let first = seeded_open(&app, &id, "first", json!({"model": model, "mode": "ask"})).await;

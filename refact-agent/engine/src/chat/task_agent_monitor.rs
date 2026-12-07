@@ -2346,8 +2346,16 @@ pub(crate) mod tests {
         let error = worker.lock().await.runtime.error.clone();
         let board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
         let column = board.get_card("T-1").unwrap().column.as_str();
-        assert_eq!((error.as_deref(), worker_hit.load(Ordering::SeqCst), column, published),
-            (None, true, "doing", Some(true)), "first launch must reach the provider without a settings refusal");
+        assert_eq!(
+            (
+                error.as_deref(),
+                worker_hit.load(Ordering::SeqCst),
+                column,
+                published
+            ),
+            (None, true, "doing", Some(true)),
+            "first launch must reach the provider without a settings refusal"
+        );
         let request = timeout(deadline, provider).await.unwrap().unwrap();
         assert_eq!(request["model"], "first");
     }

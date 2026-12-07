@@ -22,6 +22,7 @@ PROVIDER_PORT = 8018
 MODEL = "localstub/foreground-smoke"
 MARKER = "TOOL_JOB_SMOKE_NATIVE_RESULT"
 CMDLINE_NAME = "cmdline_smoke"
+FIRST_PROMPT = "Use cmdline_smoke exactly once and stop."
 SECOND_PROMPT = "Second human turn while native job is pending."
 PHASE_TIMEOUT_SECONDS = 20
 RECEIPT_TIMEOUT_SECONDS = 75
@@ -50,19 +51,17 @@ class StubProvider:
         payload = await request.json()
         self.calls.append(payload)
         messages = payload.get("messages", [])
-        tool_specs = {item.get("function", {}).get("name"): item.get("function", {})
-                      for item in payload.get("tools", [])}
-        if self.tool_call and CMDLINE_NAME not in tool_specs:
-            raise web.HTTPBadRequest(text=f"expected configured {CMDLINE_NAME} tool")
-        # First turn: emit exactly one invocation, then block the actual tool
-        # process while the server's foreground generation returns its receipt.
-        if self.tool_call and self.emitted == 0:
+        tool_names = {item.get("function", {}).get("name") for item in payload.get("tools", [])}
+        if self.tool_call and ("python" not in tool_names or CMDLINE_NAME in tool_names):
+            raise web.HTTPBadRequest(text="expected Python, not direct integration exposure")
+        if self.tool_call and self.emitted == 0 and any(
+            item.get("role") == "user" and item.get("content") == FIRST_PROMPT for item in messages
+        ):
             self.emitted += 1
-            # The cmdline integration's schema consists of the declared command
-            # arguments directly; this fixture declares none.
-            args = {}
+            args = {"code": f"result = await {CMDLINE_NAME}()\nassert result['ok'], result['error']\nprint(result['text'])",
+                    "run_in_background": True}
             call = {"id": "call-smoke-once", "type": "function", "function": {
-                "name": CMDLINE_NAME, "arguments": json.dumps(args)}}
+                "name": "python", "arguments": json.dumps(args)}}
             response = {"id": "stub-first", "object": "chat.completion", "created": 1,
                 "model": MODEL, "choices": [{"index": 0, "finish_reason": "tool_calls",
                     "message": {"role": "assistant", "content": None, "tool_calls": [call]}}]}

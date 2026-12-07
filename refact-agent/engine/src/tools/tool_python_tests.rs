@@ -580,8 +580,7 @@ async fn fixture_in(
             .secrets_yaml = path.to_string_lossy().into_owned();
     }
     *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
-    crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root)
-        .await;
+    crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &root).await;
     let mut app = AppState::from_gcx(gcx).await;
     app.python_tool = Arc::new(crate::python_tool::PythonToolRuntime {
         registry: crate::python_tool::registry::KernelRegistry::new(
