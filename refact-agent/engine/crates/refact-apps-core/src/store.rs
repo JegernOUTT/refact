@@ -12,9 +12,7 @@ use std::{
 use uuid::Uuid;
 
 pub type AppResult<T> = Result<T, String>;
-pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_FILES: usize = 512;
+const MAX_PROVENANCE_BYTES: usize = 4 * 1024 * 1024;
 const MANIFEST: &str = "app.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,12 +164,7 @@ fn atomic(dir: &Dir, path: &str, bytes: &[u8]) -> AppResult<()> {
     }
     result
 }
-fn walk(
-    dir: &Dir,
-    prefix: &str,
-    files: &mut BTreeMap<String, Vec<u8>>,
-    total: &mut usize,
-) -> AppResult<()> {
+fn walk(dir: &Dir, prefix: &str, files: &mut BTreeMap<String, Vec<u8>>) -> AppResult<()> {
     if prefix.len() > 512 {
         return Err("resource nesting limit exceeded".into());
     }
@@ -193,19 +186,10 @@ fn walk(
             if path != "ui" && path != "assets" && path != "sources" && path != "scripts" {
                 validate_resource_path(&format!("{path}/placeholder"))?;
             }
-            walk(
-                &child(dir, &name, false)?,
-                &format!("{path}/"),
-                files,
-                total,
-            )?;
+            walk(&child(dir, &name, false)?, &format!("{path}/"), files)?;
         } else {
             validate_resource_path(&path)?;
-            let bytes = read(dir, &name, MAX_FILE_BYTES)?;
-            *total += bytes.len();
-            if *total > MAX_BUNDLE_BYTES || files.len() >= MAX_FILES {
-                return Err("bundle limit exceeded".into());
-            }
+            let bytes = read_optional_limit(dir, &name, None)?;
             files.insert(path, bytes);
         }
     }
@@ -223,7 +207,7 @@ fn digest(files: &BTreeMap<String, Vec<u8>>) -> String {
 }
 fn bundle(dir: &Dir) -> AppResult<PublishedBundle> {
     let mut files = BTreeMap::new();
-    walk(dir, "", &mut files, &mut 0)?;
+    walk(dir, "", &mut files)?;
     let manifest: AppManifest =
         serde_json::from_slice(files.get(MANIFEST).ok_or("missing app.json")?).map_err(err)?;
     manifest.validate()?;
@@ -351,7 +335,7 @@ fn identity_and_active(root: &Dir, slug: &str) -> AppResult<(Uuid, Option<String
     if let Some(revision) = active(&dir)? {
         return Ok((load_revision(&dir, &revision)?.manifest.app_id, Some(revision)));
     }
-    if let Ok(bytes) = read(&dir, MANIFEST, MAX_FILE_BYTES) {
+    if let Ok(bytes) = read_optional_limit(&dir, MANIFEST, None) {
         if let Ok(manifest) = serde_json::from_slice::<AppManifest>(&bytes) {
             manifest.validate()?;
             return Ok((manifest.app_id, None));
@@ -537,7 +521,7 @@ impl AppStore {
         self.transaction(move |root| {
             unique(root, &slug)?;
             validate_resource_path(&path)?;
-            read(&child(root, &slug, false)?, &path, MAX_FILE_BYTES)
+            read_optional_limit(&child(root, &slug, false)?, &path, None)
         })
         .await
     }
@@ -555,17 +539,9 @@ impl AppStore {
             let app = unique(root, &slug)?;
             expect(&app.revision, &expected_revision)?;
             validate_resource_path(&path)?;
-            if bytes.len() > MAX_FILE_BYTES {
-                return Err("file exceeds limit".into());
-            }
             let dir = child(root, &slug, false)?;
             let mut b = bundle(&dir)?;
             b.files.insert(path.clone(), bytes.clone());
-            if b.files.values().map(Vec::len).sum::<usize>() > MAX_BUNDLE_BYTES
-                || b.files.len() > MAX_FILES
-            {
-                return Err("bundle limit exceeded".into());
-            }
             let manifest: AppManifest = serde_json::from_slice(&b.files[MANIFEST]).map_err(err)?;
             manifest.validate()?;
             if manifest.app_id != app.manifest.app_id {
@@ -765,7 +741,8 @@ impl AppStore {
             if !local.try_exists("provenance.json").map_err(err)? {
                 return Ok(AppState::default());
             }
-            serde_json::from_slice(&read(&local, "provenance.json", MAX_FILE_BYTES)?).map_err(err)
+            serde_json::from_slice(&read(&local, "provenance.json", MAX_PROVENANCE_BYTES)?)
+                .map_err(err)
         })
         .await
     }
@@ -782,7 +759,7 @@ impl AppStore {
             let dir = child(root, &slug, false)?;
             let local = child(&dir, ".local", true)?;
             let old: AppState = if local.try_exists("provenance.json").map_err(err)? {
-                serde_json::from_slice(&read(&local, "provenance.json", MAX_FILE_BYTES)?)
+                serde_json::from_slice(&read(&local, "provenance.json", MAX_PROVENANCE_BYTES)?)
                     .map_err(err)?
             } else {
                 AppState::default()
@@ -798,7 +775,7 @@ impl AppStore {
                 value,
             };
             let bytes = serde_json::to_vec(&next).map_err(err)?;
-            if bytes.len() > MAX_FILE_BYTES {
+            if bytes.len() > MAX_PROVENANCE_BYTES {
                 return Err("provenance exceeds limit".into());
             }
             atomic(&local, "provenance.json", &bytes)?;
@@ -866,10 +843,10 @@ fn install(root: &Dir, slug: &str, files: &BTreeMap<String, Vec<u8>>) -> AppResu
 fn load_revision(dir: &Dir, revision: &str) -> AppResult<PublishedBundle> {
     revision_ok(revision)?;
     let revisions = child(&child(dir, ".local", false)?, "revisions", false)?;
-    let b: PublishedBundle = serde_json::from_slice(&read(
+    let b: PublishedBundle = serde_json::from_slice(&read_optional_limit(
         &revisions,
         &format!("{revision}.json"),
-        MAX_BUNDLE_BYTES * 5,
+        None,
     )?)
     .map_err(err)?;
     if b.revision != revision || digest(&b.files) != revision {
@@ -884,18 +861,10 @@ fn load_revision(dir: &Dir, revision: &str) -> AppResult<PublishedBundle> {
     {
         return Err("revision manifest mismatch".into());
     }
-    let mut size = 0;
-    for (path, bytes) in &b.files {
+    for path in b.files.keys() {
         validate_resource_path(path)?;
-        if bytes.len() > MAX_FILE_BYTES {
-            return Err("revision file too large".into());
-        }
-        size += bytes.len();
     }
-    if size > MAX_BUNDLE_BYTES
-        || b.files.len() > MAX_FILES
-        || !b.files.contains_key(&b.manifest.entrypoint)
-    {
+    if !b.files.contains_key(&b.manifest.entrypoint) {
         return Err("invalid revision bundle".into());
     }
     Ok(b)
@@ -924,6 +893,59 @@ fn state(dir: &Dir, scope: &StateScope) -> AppResult<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn large_bundle_roundtrips_after_reopen() {
+        let project = tempfile::tempdir().unwrap();
+        let store = AppStore::open(project.path()).await.unwrap();
+        let app = store.create("large", "Large").await.unwrap();
+        let path = "assets/data.bin";
+        let data = vec![0xff; 20 * 1024 * 1024 + 1];
+        let draft = store
+            .write_file("large", path, data.clone(), &app.revision)
+            .await
+            .unwrap();
+        assert!(
+            store.read_file("large", path).await.unwrap() == data,
+            "draft bytes changed"
+        );
+
+        let published = store.publish("large", &draft.revision).await.unwrap();
+        assert_eq!(published.revision, draft.revision);
+        drop(published);
+        drop(store);
+
+        let reopened = AppStore::open(project.path()).await.unwrap();
+        let restored = reopened.published("large").await.unwrap();
+        assert_eq!(restored.revision, draft.revision);
+        assert!(restored.files[path] == data, "published bytes changed");
+    }
+
+    #[tokio::test]
+    async fn bundle_with_many_files_can_be_saved_and_published() {
+        let project = tempfile::tempdir().unwrap();
+        let store = AppStore::open(project.path()).await.unwrap();
+        let app = store.create("many", "Many").await.unwrap();
+        let assets = project.path().join(".refact/apps/many/assets");
+        std::fs::create_dir(&assets).unwrap();
+        for i in 0..512 - app.files.len() {
+            std::fs::write(assets.join(format!("{i}.txt")), b"hello").unwrap();
+        }
+        let draft = store.get("many").await.unwrap();
+        assert_eq!(draft.files.len(), 512);
+
+        let path = "assets/last.txt";
+        let draft = store
+            .write_file("many", path, b"last".to_vec(), &draft.revision)
+            .await
+            .unwrap();
+        assert_eq!(draft.files.len(), 513);
+        store.publish("many", &draft.revision).await.unwrap();
+        let published = store.published("many").await.unwrap();
+        assert_eq!(published.revision, draft.revision);
+        assert_eq!(published.files.len(), 513);
+        assert_eq!(published.files[path], b"last");
+    }
 
     #[cfg(unix)]
     #[tokio::test]
