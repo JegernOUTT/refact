@@ -5569,7 +5569,7 @@ dependencies = [
 
 [[package]]
 name = "refact-lsp"
-version = "8.8.0"
+version = "8.9.0"
 dependencies = [
  "arc-swap",
  "astral-tokio-tar",
