@@ -1007,8 +1007,29 @@ fn sanitize_schema_inner(schema: &mut Value, source: &Value, resolving_refs: &mu
             ] {
                 object.remove(key);
             }
-            for value in object.values_mut() {
-                sanitize_schema_inner(value, source, resolving_refs);
+            if let Some([first, second]) = object
+                .get("type")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+            {
+                let non_null = match (first.as_str(), second.as_str()) {
+                    (Some("null"), Some(kind)) | (Some(kind), Some("null")) if kind != "null" => {
+                        Some(kind)
+                    }
+                    _ => None,
+                };
+                if let Some(kind) = non_null {
+                    object.insert("type".into(), json!(kind));
+                    object.insert("nullable".into(), Value::Bool(true));
+                }
+            }
+            if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
+                for property in properties.values_mut() {
+                    sanitize_schema_inner(property, source, resolving_refs);
+                }
+            }
+            if let Some(items) = object.get_mut("items") {
+                sanitize_schema_inner(items, source, resolving_refs);
             }
             if object.get("type").and_then(|value| value.as_str()) == Some("object")
                 && !object.contains_key("properties")
@@ -1468,6 +1489,96 @@ mod tests {
             }
             assert_eq!(body["toolConfig"]["functionCallingConfig"], config);
         }
+    }
+
+    #[test]
+    fn gemini_requests_encode_nullable_types_in_nested_tool_parameters() {
+        let tool = json!({
+            "type": "function",
+            "function": {
+                "name": "agent_finish",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "verification": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "command": {"type": "string"},
+                                    "exit_code": {"type": ["integer", "null"]}
+                                },
+                                "required": ["command"]
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let request = LlmRequest::new(
+            "gemini-2.5-pro".into(),
+            vec![ChatMessage::new(
+                "user".into(),
+                "Report the test results".into(),
+            )],
+        )
+        .with_tools(vec![tool.clone()], None);
+        for (settings, prefix) in [
+            (cloudcode_settings(true, "oauth-token"), "/request"),
+            (public_settings(), ""),
+        ] {
+            let http = GoogleCloudCodeAdapter
+                .build_http(&request, &settings)
+                .unwrap();
+            let item = http
+                .body
+                .pointer(&format!(
+                    "{prefix}/tools/0/functionDeclarations/0/parameters/properties/verification/items"
+                ))
+                .unwrap();
+            assert_eq!(
+                item,
+                &json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "exit_code": {"type": "integer", "nullable": true}
+                    },
+                    "required": ["command"]
+                })
+            );
+        }
+        assert_eq!(request.tools, Some(vec![tool]));
+    }
+
+    #[test]
+    fn nullable_type_conversion_preserves_literal_default_values() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "type": {
+                    "type": ["null", "object"],
+                    "default": {"type": ["integer", "null"]}
+                }
+            },
+            "required": ["type"]
+        });
+        sanitize_schema(&mut schema);
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "type": {
+                        "type": "object",
+                        "nullable": true,
+                        "properties": {},
+                        "default": {"type": ["integer", "null"]}
+                    }
+                },
+                "required": ["type"]
+            })
+        );
     }
 
     #[test]
