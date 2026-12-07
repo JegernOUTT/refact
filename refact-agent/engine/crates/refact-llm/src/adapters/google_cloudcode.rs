@@ -12,6 +12,7 @@ use crate::adapter::{
 use crate::canonical::{CanonicalToolChoice, LlmRequest, LlmStreamDelta};
 use crate::params::ReasoningIntent;
 
+const REPLAY_PARTS_KEY: &str = "_google_cloud_code_parts";
 const PROJECT_HEADER: &str = "x-refact-internal-cloudcode-project";
 pub const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
@@ -86,6 +87,25 @@ impl LlmWireAdapter for GoogleCloudCodeAdapter {
     }
 
     fn parse_stream_chunk(&self, data: &str) -> Result<Vec<LlmStreamDelta>, StreamParseError> {
+        Self::parse_chunk(data, 0)
+    }
+
+    fn parse_stream_chunk_with_context(
+        &self,
+        data: &str,
+        prior_extra: &Map<String, Value>,
+    ) -> Result<Vec<LlmStreamDelta>, StreamParseError> {
+        // Native SSE frames append parts; their array positions are local to the frame.
+        let part_offset = prior_extra
+            .get(REPLAY_PARTS_KEY)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        Self::parse_chunk(data, part_offset)
+    }
+}
+
+impl GoogleCloudCodeAdapter {
+    fn parse_chunk(data: &str, part_offset: usize) -> Result<Vec<LlmStreamDelta>, StreamParseError> {
         let trimmed = data.trim();
         if trimmed.is_empty() {
             return Err(StreamParseError::Skip);
@@ -140,7 +160,8 @@ impl LlmWireAdapter for GoogleCloudCodeAdapter {
             .and_then(|content| content.get("parts"))
             .and_then(|parts| parts.as_array())
         {
-            for (index, part) in parts.iter().enumerate() {
+            for (frame_index, part) in parts.iter().enumerate() {
+                let index = part_offset + frame_index;
                 let replay_part = part.clone();
                 if part.get("thought").and_then(|value| value.as_bool()) == Some(true) {
                     if let Some(text) = part.get("text").and_then(|value| value.as_str()) {
@@ -281,7 +302,7 @@ impl LlmWireAdapter for GoogleCloudCodeAdapter {
         if !replay_parts.is_empty() {
             let mut extra = Map::new();
             extra.insert(
-                "_google_cloud_code_parts".to_string(),
+                REPLAY_PARTS_KEY.to_string(),
                 Value::Array(replay_parts),
             );
             deltas.push(LlmStreamDelta::MergeExtra {
@@ -649,7 +670,7 @@ fn signed_thinking_parts(message: &ChatMessage) -> Vec<Value> {
 fn exact_cloud_code_parts(message: &ChatMessage) -> Option<Vec<Value>> {
     let parts = message
         .extra
-        .get("_google_cloud_code_parts")
+        .get(REPLAY_PARTS_KEY)
         .and_then(Value::as_array)
         .filter(|parts| !parts.is_empty())?;
     exact_parts_match_message(parts, message).then(|| {

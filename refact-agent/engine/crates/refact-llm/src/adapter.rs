@@ -39,6 +39,15 @@ pub trait LlmWireAdapter: Send + Sync {
     ) -> Result<HttpParts, String>;
 
     fn parse_stream_chunk(&self, data: &str) -> Result<Vec<LlmStreamDelta>, StreamParseError>;
+
+    /// `prior_extra` is the accumulated response metadata for this stream, before this chunk.
+    fn parse_stream_chunk_with_context(
+        &self,
+        data: &str,
+        _prior_extra: &Map<String, Value>,
+    ) -> Result<Vec<LlmStreamDelta>, StreamParseError> {
+        self.parse_stream_chunk(data)
+    }
 }
 
 #[derive(Debug)]

@@ -1386,7 +1386,7 @@ fn process_stream_event_data_classified<C: StreamCollector>(
     collector: &mut C,
     malformed_is_fatal: bool,
 ) -> Result<bool, StreamEventFailure> {
-    let deltas = match adapter.parse_stream_chunk(data) {
+    let deltas = match adapter.parse_stream_chunk_with_context(data, &accumulators[0].extra) {
         Ok(d) => d,
         Err(StreamParseError::Skip) => return Ok(false),
         Err(StreamParseError::MalformedChunk(e)) if malformed_is_fatal => {
@@ -12232,6 +12232,84 @@ mod tests {
             dst.len(),
             2,
             "Blocks with no dedup key should always append"
+        );
+    }
+
+    #[test]
+    fn gemini_split_tool_calls_replay_in_order_with_the_original_signature() {
+        use crate::call_validation::ChatContent;
+
+        let adapter = get_adapter(WireFormat::GoogleCloudCode);
+        let mut accumulators = vec![ChoiceAccumulator::default()];
+        let mut collector = ReplayCollector::default();
+        let parts = [
+            json!({"text": "Checking", "thoughtSignature": "signed-text"}),
+            json!({"functionCall": {"name": "get_goal", "args": {}}, "thoughtSignature": "signed-call"}),
+            json!({"functionCall": {"name": "python", "args": {"code": "print(1)"}}}),
+        ];
+        for part in &parts {
+            let chunk = json!({"response": {"candidates": [{"content": {"parts": [part]}}]}});
+            assert!(!process_stream_event_data(
+                adapter,
+                "",
+                &chunk.to_string(),
+                &mut accumulators,
+                &mut collector,
+                true,
+            )
+            .unwrap());
+        }
+        let final_choice = finalize_accumulators(accumulators, &mut collector).remove(0);
+        let calls: Vec<_> = final_choice
+            .tool_calls_raw
+            .iter()
+            .map(|call| normalize_tool_call(call).unwrap())
+            .collect();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call.function.name.as_str())
+                .collect::<Vec<_>>(),
+            ["get_goal", "python"]
+        );
+        assert_ne!(calls[0].id, calls[1].id);
+
+        let first_id = calls[0].id.clone();
+        let second_id = calls[1].id.clone();
+        let results: Vec<_> = calls
+            .iter()
+            .map(|call| ChatMessage {
+                role: "tool".into(),
+                tool_call_id: call.id.clone(),
+                content: ChatContent::SimpleText(format!("{} result", call.function.name)),
+                ..Default::default()
+            })
+            .collect();
+        let mut messages = vec![ChatMessage {
+            role: "assistant".into(),
+            content: ChatContent::SimpleText(final_choice.content),
+            tool_calls: Some(calls),
+            extra: final_choice.extra,
+            ..Default::default()
+        }];
+        messages.extend(results);
+        let mut settings = adapter_settings(&model_record("google_antigravity"));
+        settings.extra_headers.insert(
+            "x-refact-internal-cloudcode-project".into(),
+            "test-project".into(),
+        );
+        let body = adapter
+            .build_http(&LlmRequest::new("model".into(), messages), &settings)
+            .unwrap()
+            .body;
+        let contents = &body["request"]["contents"];
+        assert_eq!(contents[0], json!({"role": "model", "parts": parts}));
+        assert_eq!(
+            contents[1],
+            json!({"role": "user", "parts": [
+                {"functionResponse": {"id": first_id, "name": "get_goal", "response": {"result": "get_goal result"}}},
+                {"functionResponse": {"id": second_id, "name": "python", "response": {"result": "python result"}}},
+            ]})
         );
     }
 

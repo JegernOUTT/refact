@@ -1226,6 +1226,42 @@ async fn decision_catalog(
     .await;
     Some((catalog, model.supports_tools, allowed_tools))
 }
+
+const SKILL_HISTORY_CHANGED: &str =
+    "Chat history changed while preparing skill context. Please retry.";
+
+fn skill_history_digest(messages: &[ChatMessage]) -> Result<[u8; 32], String> {
+    use sha2::Digest;
+    let bytes = serde_json::to_vec(messages).map_err(|error| error.to_string())?;
+    Ok(sha2::Sha256::digest(bytes).into())
+}
+
+fn verify_skill_history(
+    session: &ChatSession,
+    version: u64,
+    settings: refact_chat_api::versioned_settings::SettingsRevision,
+    expected: Option<[u8; 32]>,
+) -> Result<(), String> {
+    let Some(expected) = expected.filter(|_| session.trajectory_version != version) else {
+        return Ok(());
+    };
+    if session.settings_revision() != settings || session.has_pending_tool_result_window() {
+        return Err(SKILL_HISTORY_CHANGED.into());
+    }
+    // The persistence version also changes for metadata such as the generated title.
+    let mut messages = refact_core::active_context::active_context(&session.messages)
+        .map_err(|error| error.to_string())?
+        .messages;
+    if session.task_goal_messages.is_some() {
+        let controls = session.try_accepted_control_projection()?.messages;
+        super::linearize::append_task_goal_context(&mut messages, controls);
+    }
+    if skill_history_digest(&messages)? != expected {
+        return Err(SKILL_HISTORY_CHANGED.into());
+    }
+    Ok(())
+}
+
 /// The digest of the governing system message at the head of `messages`, if one leads them.
 fn head_digest(messages: &[ChatMessage]) -> Option<[u8; 32]> {
     use sha2::Digest;
@@ -5110,7 +5146,7 @@ async fn run_llm_generation_with_progress(
     if let Some(hook) = preamble_hooks::at(&chat_id, preamble_hooks::Point::BeforeDispatch) {
         hook().await;
     }
-    let (mut messages, existing_frozen_prefix, history_version, settings_revision, identity_now, skill_binding, skill_update, optional_skill_catalog) = {
+    let (mut messages, existing_frozen_prefix, history_version, settings_revision, identity_now, skill_binding, skill_update, skill_history, optional_skill_catalog) = {
         let mut session = session_arc.lock().await;
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
@@ -5137,6 +5173,7 @@ async fn run_llm_generation_with_progress(
                 .to_owned().into());
         }
         let mut update = None;
+        let mut skill_history = None;
         let mut optional = None;
         if !session.has_pending_tool_result_window() {
             let index = (model_rec.supports_tools
@@ -5148,6 +5185,7 @@ async fn run_llm_generation_with_progress(
                 &messages, &session.active_skill_instances, index, &session.mcp_skill_index_servers, facts.clone(),
             );
             if let Some(message) = &update {
+                skill_history = Some(skill_history_digest(&messages)?);
                 if index.is_some() {
                     optional = Some(super::prepare::OptionalSkillCatalog {
                         message_id: message.message_id.clone(),
@@ -5161,7 +5199,7 @@ async fn run_llm_generation_with_progress(
             }
         }
         (messages, session.thread.frozen_request_prefix.clone(), session.trajectory_version,
-            session.settings_revision(), PreambleIdentity::of(&session).0, Binding::of(&session.effective_thread()), update, optional)
+            session.settings_revision(), PreambleIdentity::of(&session).0, Binding::of(&session.effective_thread()), update, skill_history, optional)
     };
     // The last line of defence: the request carries exactly the governance the final boundary
     // decided; whatever is published or refreshed after it reaches the next turn. Only a change
@@ -5248,9 +5286,7 @@ async fn run_llm_generation_with_progress(
             return Ok(GenerationResult::RefusedSentHead);
         }
         let history_current = session.trajectory_version == history_version;
-        if skill_update.is_some() && !history_current {
-            return Err("Chat history changed while preparing skill context. Please retry.".to_owned().into());
-        }
+        verify_skill_history(&session, history_version, settings_revision, skill_history)?;
         if exposure_changed {
             session.invalidate_request_prefix();
             thread.previous_response_id = None;
@@ -5452,10 +5488,8 @@ async fn run_llm_generation_with_progress(
         if sent_head.is_some_and(|pin| pin.verify_locked(&session).is_err()) {
             return Ok(GenerationResult::RefusedSentHead);
         }
+        verify_skill_history(&session, prepared_history_version, settings_revision, skill_history)?;
         if let Some(update) = skill_update {
-            if session.trajectory_version != prepared_history_version {
-                return Err("Chat history changed while preparing skill context. Please retry.".to_owned().into());
-            }
             let admitted_id = if prepared.skill_window_omissions.is_none() {
                 Some(update.message_id.as_str())
             } else {
@@ -8088,12 +8122,28 @@ mod tests {
 
     #[tokio::test]
     async fn skill_catalog_on_first_agent_request_requires_provider_tools() {
-        check_first_agent_request(true, true).await;
-        check_first_agent_request(false, true).await;
-        check_first_agent_request(true, false).await;
+        check_first_agent_request(true, true, None).await;
+        check_first_agent_request(false, true, None).await;
+        check_first_agent_request(true, false, None).await;
     }
 
-    async fn check_first_agent_request(supports_tools: bool, automatic_catalog: bool) {
+    #[derive(Clone, Copy)]
+    enum SkillPreparationChange {
+        Title,
+        UserMessage,
+    }
+
+    #[tokio::test]
+    async fn skill_catalog_admission_ignores_title_change_but_rejects_history_edit() {
+        check_first_agent_request(true, true, Some(SkillPreparationChange::Title)).await;
+        check_first_agent_request(true, true, Some(SkillPreparationChange::UserMessage)).await;
+    }
+
+    async fn check_first_agent_request(
+        supports_tools: bool,
+        automatic_catalog: bool,
+        change: Option<SkillPreparationChange>,
+    ) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
         write_fake_workflow(&root, "refact-workflow-agent");
@@ -8134,6 +8184,61 @@ mod tests {
             live.thread.auto_compact_enabled = Some(false);
             live.add_message(make_user_msg("Start an ordinary chat"));
             live.set_runtime_state(SessionState::Idle, None);
+        }
+        let _hook = change.map(|change| {
+            let session = session.clone();
+            preamble_hooks::set(
+                id,
+                preamble_hooks::Point::AfterPrepare,
+                Arc::new(move || {
+                    let session = session.clone();
+                    Box::pin(async move {
+                        let mut live = session.lock().await;
+                        match change {
+                            SkillPreparationChange::Title => {
+                                live.set_title("Generated title".into(), true)
+                            }
+                            SkillPreparationChange::UserMessage => {
+                                let mut messages = live.messages.clone();
+                                messages
+                                    .iter_mut()
+                                    .find(|message| message.role == "user")
+                                    .unwrap()
+                                    .content =
+                                    ChatContent::SimpleText("Edited during preparation".into());
+                                live.replace_messages(messages);
+                            }
+                        }
+                    })
+                }),
+            )
+        });
+        if matches!(change, Some(SkillPreparationChange::UserMessage)) {
+            let attempt =
+                start_generation_iteration(&app, &session, &app.gcx, None, false, None, None, None)
+                    .await;
+            let GenerationAttemptStart::Generated {
+                result: Err(error),
+                ..
+            } = attempt
+            else {
+                panic!("expected a history conflict");
+            };
+            assert_eq!(
+                error.message,
+                "Chat history changed while preparing skill context. Please retry."
+            );
+            let live = session.lock().await;
+            assert!(live
+                .messages
+                .iter()
+                .any(|message| message.content.content_text_only() == "Edited during preparation"));
+            assert!(!live
+                .messages
+                .iter()
+                .any(crate::ext::skill_activation::is_skill_update));
+            provider.abort();
+            return;
         }
         let request = run_workflow_first_iteration(&app, &session, provider).await;
         let signature = resolved.prompt.lines().next().unwrap();
