@@ -1519,6 +1519,38 @@ async fn fetch_git(
     .map_err(|_| E::Unavailable)?
 }
 
+fn skill_git_remote<'repo>(
+    repo: &'repo git2::Repository,
+    url: &Url,
+) -> Result<git2::Remote<'repo>, E> {
+    // The URL was already approved and DNS-checked. Do not let ambient Git
+    // configuration rewrite it or supply unapproved transport settings.
+    let empty_config = repo.path().join("refact-empty-config");
+    std::fs::File::create_new(&empty_config).map_err(|_| E::Unavailable)?;
+    let mut config = repo.config().map_err(|_| E::Unavailable)?;
+    for level in [
+        git2::ConfigLevel::ProgramData,
+        git2::ConfigLevel::System,
+        git2::ConfigLevel::XDG,
+        git2::ConfigLevel::Global,
+    ] {
+        config
+            .add_file(&empty_config, level, true)
+            .map_err(|_| E::Unavailable)?;
+    }
+    config
+        .open_level(git2::ConfigLevel::Local)
+        .and_then(|mut local| local.set_bool("http.sslVerify", true))
+        .map_err(|_| E::Unavailable)?;
+    let remote = repo
+        .remote_anonymous(url.as_str())
+        .map_err(|_| E::Unavailable)?;
+    if remote.url() != Some(url.as_str()) {
+        return Err(E::NotAllowed);
+    }
+    Ok(remote)
+}
+
 fn git_tree(
     url: Url,
     git_ref: Option<String>,
@@ -1532,15 +1564,7 @@ fn git_tree(
     let mut init = git2::RepositoryInitOptions::new();
     init.bare(true).external_template(false);
     let repo = git2::Repository::init_opts(temporary.path(), &init).map_err(|_| E::Unavailable)?;
-    repo.config()
-        .and_then(|mut config| config.set_bool("http.sslVerify", true))
-        .map_err(|_| E::Unavailable)?;
-    let mut remote = repo
-        .remote_anonymous(url.as_str())
-        .map_err(|_| E::Unavailable)?;
-    if remote.url() != Some(url.as_str()) {
-        return Err(E::NotAllowed);
-    }
+    let mut remote = skill_git_remote(&repo, &url)?;
     let mut callbacks = git2::RemoteCallbacks::new();
     let host = url.host_str().ok_or(E::NotAllowed)?.to_owned();
     callbacks.certificate_check(move |_, valid_host| {
@@ -1682,6 +1706,40 @@ fn git_tree(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn skill_git_remote_ignores_ambient_url_rewrites() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut init = git2::RepositoryInitOptions::new();
+        init.bare(true).external_template(false);
+        let repo = git2::Repository::init_opts(temporary.path().join("repo"), &init).unwrap();
+        let ambient_path = temporary.path().join("gitconfig");
+        let approved = Url::parse("https://github.com/example/skills").unwrap();
+        let rewritten = "https://mirror.example/skills";
+        assert_ne!(approved.as_str(), rewritten);
+        let key = format!("url.{rewritten}.insteadOf");
+        let mut ambient = git2::Config::open(&ambient_path).unwrap();
+        ambient.set_str(&key, approved.as_str()).unwrap();
+        ambient.set_bool("http.sslVerify", false).unwrap();
+        repo.config()
+            .unwrap()
+            .add_file(&ambient_path, git2::ConfigLevel::Global, true)
+            .unwrap();
+
+        let ordinary_remote = repo.remote_anonymous(approved.as_str()).unwrap();
+        assert_eq!(ordinary_remote.url(), Some(rewritten));
+        let skill_remote = skill_git_remote(&repo, &approved).unwrap();
+        assert_eq!(skill_remote.url(), Some(approved.as_str()));
+        assert!(repo.config().unwrap().get_bool("http.sslVerify").unwrap());
+        assert!(!ambient.get_bool("http.sslVerify").unwrap());
+        assert_eq!(
+            git2::Config::open(&ambient_path)
+                .unwrap()
+                .get_string(&key)
+                .unwrap(),
+            approved.as_str()
+        );
+    }
 
     fn zip_bytes(path: &str, body: &[u8]) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
