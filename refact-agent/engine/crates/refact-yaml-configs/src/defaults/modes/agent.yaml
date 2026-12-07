@@ -1,4 +1,4 @@
-schema_version: 50
+schema_version: 51
 id: agent
 title: Agent
 description: Full multi-step workflow with tools and editing capabilities

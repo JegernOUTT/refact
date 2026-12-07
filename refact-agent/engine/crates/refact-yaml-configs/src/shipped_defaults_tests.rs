@@ -310,6 +310,62 @@ tool_confirm:
 }
 
 #[tokio::test]
+async fn agent_prompt_upgrade_replaces_the_shipped_v50_but_preserves_customizations() {
+    const KEY: &str = "modes/agent.yaml";
+    let old_default = include_str!("fixtures/agent-v50.yaml");
+    let old_checksum = compute_checksum(old_default);
+    assert!(shipped_defaults()[KEY].contains(&(50, old_checksum.clone())));
+    let expected = crate::project_configs_bootstrap::embedded_default("modes", "agent.yaml")
+        .expect("embedded Agent mode");
+    let mode: serde_yaml::Value = serde_yaml::from_str(&expected).unwrap();
+    assert_eq!(mode["schema_version"].as_u64(), Some(51));
+    assert!(mode["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("## Use skills when they apply"));
+
+    for (installed, recorded) in [
+        (old_default.to_owned(), false),
+        (old_default.to_owned(), true),
+        (
+            old_default.replace("## Understand the task and act", "## My local workflow"),
+            true,
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(KEY);
+        fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+        fs::write(&path, &installed).await.unwrap();
+        let checksums_path = temp.path().join("default-checksums.yaml");
+        if recorded {
+            let checksums = HashMap::from([(KEY, &old_checksum)]);
+            fs::write(&checksums_path, serde_yaml::to_string(&checksums).unwrap())
+                .await
+                .unwrap();
+        }
+
+        global_configs_try_create_all(temp.path()).await.unwrap();
+
+        let (expected_file, expected_checksum) = if installed == old_default {
+            (&expected, compute_checksum(&expected))
+        } else {
+            (&installed, old_checksum.clone())
+        };
+        assert_eq!(&fs::read_to_string(&path).await.unwrap(), expected_file);
+        let checksums: HashMap<String, String> =
+            serde_yaml::from_str(&fs::read_to_string(&checksums_path).await.unwrap()).unwrap();
+        assert_eq!(checksums[KEY], expected_checksum);
+        let mut files = fs::read_dir(path.parent().unwrap()).await.unwrap();
+        while let Some(entry) = files.next_entry().await.unwrap() {
+            assert!(!entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("agent.yaml.bak-"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn organization_bootstrap_installs_exact_semantic_no_tools_builtin() {
     let dir = tempfile::tempdir().unwrap();
     global_configs_try_create_all(dir.path()).await.unwrap();
@@ -745,22 +801,29 @@ fn shipped_coding_and_review_guidance_stays_aligned() {
             assert!(!prompt.contains(retired), "{kind}/{name}: {retired}");
         }
     }
-    let domains: Vec<String> = ["agent.yaml", "task_planner.yaml", "debug.yaml"]
-        .into_iter()
-        .map(|name| {
-            let prompt = text("modes", name);
-            assert!(
-                prompt.contains("no finding rests on presumed authorship"),
-                "{name}"
-            );
-            prompt
-                .lines()
-                .find(|line| line.trim_start().starts_with("Select relevant domains:"))
-                .unwrap_or_else(|| panic!("{name} missing review domains"))
-                .trim()
-                .to_string()
-        })
-        .collect();
+    let agent = text("modes", "agent.yaml");
+    assert!(agent.contains("`refact-review` for review procedure and evidence"));
+    let agent_review = refact_skills::builtin::load_pack("builtin:capability:refact-review")
+        .expect("Agent's on-demand review procedure should be shipped");
+    let domains: Vec<String> = [
+        ("refact-review", agent_review.to_owned()),
+        ("task_planner.yaml", text("modes", "task_planner.yaml")),
+        ("debug.yaml", text("modes", "debug.yaml")),
+    ]
+    .into_iter()
+    .map(|(name, prompt)| {
+        assert!(
+            prompt.contains("no finding rests on presumed authorship"),
+            "{name}"
+        );
+        prompt
+            .lines()
+            .find(|line| line.trim_start().starts_with("Select relevant domains:"))
+            .unwrap_or_else(|| panic!("{name} missing review domains"))
+            .trim()
+            .to_string()
+    })
+    .collect();
     assert!(domains[0].contains("**verification integrity**"));
     assert!(domains.iter().all(|line| line == &domains[0]));
     let review = text("modes", "review.yaml");
