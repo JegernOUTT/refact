@@ -3597,7 +3597,6 @@ async fn runner_model_turn_with_phase(
         let projected = refact_core::active_context::active_context(messages)
             .map_err(|e| e.to_string())?
             .messages;
-        let projected_len = projected.len();
         let result = {
             let generation = subchat_single_internal(
                 ccx.clone(),
@@ -3609,7 +3608,6 @@ async fn runner_model_turn_with_phase(
                     .map_or(config.mode.as_str(), |thread| thread.mode.as_str()),
                 projected,
                 tools_subset.clone(),
-                false,
                 if live_thread.is_some() {
                     None
                 } else {
@@ -3655,7 +3653,6 @@ async fn runner_model_turn_with_phase(
                         raw.extend(
                             choice
                                 .into_iter()
-                                .skip(projected_len)
                                 .filter(|message| !retained_errors || message.role != ERROR_ROLE),
                         );
                         raw
@@ -5100,7 +5097,11 @@ pub(crate) async fn subchat_stream(
         max_new_tokens,
         reasoning_effort,
         cache_control,
-        only_deterministic_messages,
+        if only_deterministic_messages {
+            SubchatOutput::Deterministic
+        } else {
+            SubchatOutput::FullHistory
+        },
         progress_tool_call_id,
         allow_provider_retries,
         live_thread.as_ref(),
@@ -5133,6 +5134,12 @@ async fn capture_subchat_governance(
     Ok(Some(GovernedRequest { pin: snapshot.resolve(&app.gcx), owner: Arc::downgrade(&owner) }))
 }
 
+enum SubchatOutput {
+    Deterministic,
+    FullHistory,
+    NewMessages,
+}
+
 async fn subchat_stream_for_thread(
     ccx: Arc<AMutex<AtCommandsContext>>,
     model_id: &str,
@@ -5144,7 +5151,7 @@ async fn subchat_stream_for_thread(
     max_new_tokens: usize,
     reasoning_effort: Option<ReasoningEffort>,
     cache_control: CacheControl,
-    only_deterministic_messages: bool,
+    output: SubchatOutput,
     progress_tool_call_id: Option<&str>,
     allow_provider_retries: bool,
     live_thread: Option<&ThreadParams>,
@@ -5249,7 +5256,7 @@ async fn subchat_stream_for_thread(
         root_chat_id: stream_root_chat_id,
         ..Default::default()
     });
-    if only_deterministic_messages {
+    if matches!(output, SubchatOutput::Deterministic) {
         return Ok(vec![messages]);
     }
     let app = context_app;
@@ -5786,7 +5793,12 @@ async fn subchat_stream_for_thread(
         t1.elapsed().as_millis() as i32
     );
 
-    convert_results_to_messages(results, messages)
+    let history = if matches!(output, SubchatOutput::NewMessages) {
+        messages.split_off(messages_count)
+    } else {
+        messages
+    };
+    convert_results_to_messages(results, history)
 }
 
 fn convert_results_to_messages(
@@ -5916,7 +5928,6 @@ async fn subchat_single_internal(
     mode_id: &str,
     messages: Vec<ChatMessage>,
     tools_subset: Option<Vec<String>>,
-    only_deterministic_messages: bool,
     temperature: Option<f32>,
     max_new_tokens: usize,
     reasoning_effort: Option<ReasoningEffort>,
@@ -5979,7 +5990,7 @@ async fn subchat_single_internal(
         max_new_tokens,
         reasoning_effort,
         cache_control,
-        only_deterministic_messages,
+        SubchatOutput::NewMessages,
         progress_tool_call_id,
         allow_provider_retries,
         live_thread,
@@ -6042,10 +6053,11 @@ pub(crate) mod lazy_mcp_fixture {
 #[cfg(test)]
 mod subchat_tests {
     #[tokio::test]
-    async fn continuing_runner_prepares_append_only_history() {
+    async fn continuing_runner_keeps_request_preamble_out_of_history() {
         let ccx = abort_test_ccx().await;
         let (chat_id, gcx) = {
-            let ctx = ccx.lock().await;
+            let mut ctx = ccx.lock().await;
+            ctx.chat_id = "runner-request-preamble-history".into();
             (ctx.chat_id.clone(), ctx.global_context.clone())
         };
         let mut caps = CodeAssistantCaps::default();
@@ -6063,27 +6075,46 @@ mod subchat_tests {
         );
         install_caps(gcx, caps).await;
         let mut fixture = super::SubchatModelFixture::default();
-        fixture.responses.push_back(Ok(super::ChoiceFinal {
-            content: "done".into(),
-            finish_reason: Some("stop".into()),
-            ..Default::default()
-        }));
+        for reply in ["first reply", "second reply"] {
+            fixture.responses.push_back(Ok(super::ChoiceFinal {
+                content: reply.into(),
+                finish_reason: Some("stop".into()),
+                ..Default::default()
+            }));
+        }
         super::insert_model_fixture(&chat_id, fixture);
-        let mut messages = vec![ChatMessage::new("user".into(), "start".into())];
+        let spawn = super::event(
+            super::EventSubkind::SystemNotice,
+            crate::agents::push::NOTICE_SPAWN,
+            serde_json::json!({ "config_name": "fixture" }),
+            "start synthetic child task",
+        );
+        let base = crate::chat::prompts::base_system_message();
+        let mut messages = vec![base.clone(), spawn.clone()];
         let mut config = test_subchat_config();
         config.max_steps = 2;
-        let result = super::runner_model_turn(
-            ccx,
-            &config,
-            &mut messages,
-            Some(vec![]),
-            false,
-        )
-        .await;
+        for reply in ["first reply", "second reply"] {
+            let mut choices =
+                super::runner_model_turn(ccx.clone(), &config, &mut messages, Some(vec![]), false)
+                    .await
+                    .unwrap();
+            messages = choices.pop().unwrap();
+            let active = refact_core::active_context::active_context(&messages).unwrap();
+            assert_eq!(active.messages[0].message_id, base.message_id);
+            assert_eq!(active.messages[1].message_id, spawn.message_id);
+            assert!(active.messages[2..].iter().all(|m| m.role == "assistant"));
+            assert_eq!(
+                active.messages.last().unwrap().content.content_text_only(),
+                reply
+            );
+        }
+        assert_eq!(messages.len(), 4);
         let fixture = super::take_model_fixture(&chat_id).unwrap();
-        result.unwrap();
-        assert_eq!(fixture.requests.len(), 1);
-        assert!(fixture.requests[0].append_only_history);
+        assert_eq!(fixture.requests.len(), 2);
+        assert!(fixture
+            .requests
+            .iter()
+            .all(|request| request.append_only_history));
     }
 
     #[tokio::test]
@@ -6370,7 +6401,6 @@ mod subchat_tests {
                     "agent",
                     messages,
                     requested,
-                    false,
                     None,
                     256,
                     None,
