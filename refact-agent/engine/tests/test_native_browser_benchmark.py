@@ -32,6 +32,7 @@ class Client:
         self.engine = f'http://127.0.0.1:{engine.port}'
         self.chat = 'isolated-perf-' + uuid.uuid4().hex
         self.generation = None
+        self.project_runtime = None
         self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.profiles = []
         open_chat_sync(self.engine, self.chat, opener=self.http)
@@ -94,6 +95,10 @@ class Client:
         if self.generation is None:
             self.generation = generation
         assert generation == self.generation, 'generation changed during baseline'
+        project = messages[0].get('browser_project')
+        if project is not None:
+            assert project.get('runtime_id') == generation, f'project browser evidence {project} is not runtime {generation}'
+            self.project_runtime = generation
         profile = report.get('browser_profile', envelope.get('browser_profile'))
         assert isinstance(profile, dict) and profile, 'browser_profile evidence required for every completed call'
         self.profiles.append(profile)
@@ -101,11 +106,23 @@ class Client:
 
 
     def stop_browser(self):
+        """Stops the browser this chat drove through the lifecycle that owns it.
+
+        A chat-owned runtime is stopped by the chat-keyed endpoint, which must confirm it. A
+        project chat's default session runs in the project browser instead: its owner is
+        `project-browser:<project id>`, never a chat id, and the project's chats share it, so the
+        chat-keyed endpoints cannot see or stop it by design. It closes when the owned worker
+        shuts down, which `stop_project_worker` proves and the entry point's Chrome descendant
+        observer confirms.
+        """
+        if self.project_runtime is not None:
+            return dict(owner='project', runtime_id=self.project_runtime, stopped_by='worker_shutdown')
         request = urllib.request.Request(self.engine + '/v1/browser/stop',
             data=json.dumps({'chat_id': self.chat}).encode(),
             headers={'Content-Type': 'application/json'})
         with self.http.open(request, timeout=30) as response:
             assert response.status == 200
+        return dict(owner='chat', runtime_id=self.generation, stopped_by='/v1/browser/stop')
 
 
 def require(condition, message):
@@ -127,6 +144,37 @@ def finish_cleanup(primary_error, errors):
             primary_error.add_note(f'Cleanup failed: {error!r}')
     elif errors:
         raise BaseExceptionGroup('Benchmark cleanup failed', errors)
+
+
+def worker_serving(engine):
+    """The owned worker still serves: it owns its listener and its event bus reports it ready."""
+    from owned_engine import owns_listener
+    require(owns_listener(engine.process.pid, engine.port), 'owned worker no longer owns its listener')
+    with worker_bus_sync(f'http://127.0.0.1:{engine.port}', timeout=10) as bus:
+        bus.subscribe(('worker.health', None))
+        health = bus.snapshot('worker.health')
+    require(health.get('state') == 'ready' and health.get('instance_id') == bus.identity.get('instance_id'),
+            f'owned worker is not ready: {health}')
+    return health['state']
+
+
+def stop_project_worker(engine, cleanup, serving=worker_serving):
+    """Stops the owned worker that holds the project browser and proves the shutdown that closes it.
+
+    The project browser has no chat-keyed stop; its worker's shutdown closes it. That only counts
+    if the worker still served immediately before SIGTERM and then exited by itself with status 0:
+    a worker that had already died or had to be killed never ran that shutdown.
+    """
+    evidence = cleanup['worker_shutdown'] = {}
+    try:
+        require(engine.process is not None and engine.process.poll() is None,
+                'owned worker exited before the shutdown that must close the project browser')
+        evidence['serving'] = serving(engine)
+    finally:
+        engine.stop()
+        evidence.update(engine.stop_evidence)
+    require(evidence['running'] and not evidence['killed'] and evidence['returncode'] == 0,
+            f'owned worker did not shut down gracefully: {evidence}')
 
 
 def action(name, **kw):
@@ -236,7 +284,7 @@ def run(engine, args):
             close_owned_tabs(c, owned, attempt)
             output['cleanup_owned_tabs_remaining'] = len(owned)
             if c.generation is not None:
-                attempt(c.stop_browser)
+                attempt(lambda: output.update(browser_cleanup=c.stop_browser()))
         if server is not None:
             if thread is not None and thread.ident is not None:
                 attempt(server.shutdown)
@@ -302,6 +350,158 @@ def test_early_setup_failure_closes_fixture(monkeypatch, tmp_path):
     else:
         raise AssertionError('primary failure lost')
     assert closed == [True] and json.loads(output.read_text())['fixture_closed']
+
+
+class OfflineResponse:
+    def __init__(self, body, status=200):
+        self.body, self.status = json.dumps(body).encode(), status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def read(self, _limit=-1):
+        return self.body
+
+
+class OfflineEngine:
+    """The owned engine's HTTP surface for one chat: every chrome call reports `generation`, the
+    first one also names `project_runtime` the way the engine marks a project-browser call, and
+    the chat-keyed stop answers `stop_status`, raising for an error status as urllib does."""
+
+    def __init__(self, generation, project_runtime=None, stop_status=200):
+        self.generation, self.project_runtime, self.stop_status = generation, project_runtime, stop_status
+        self.paths = []
+
+    def open(self, request, timeout):
+        import io
+        import urllib.error
+        import urllib.parse
+        path = urllib.parse.urlsplit(request.full_url).path
+        self.paths.append(path)
+        if path == '/v1/browser/stop':
+            if self.stop_status >= 400:
+                raise urllib.error.HTTPError(request.full_url, self.stop_status, 'stop refused', {}, io.BytesIO())
+            return OfflineResponse({'status': 'stopped'}, self.stop_status)
+        assert path == '/v1/tools-execute', path
+        call = json.loads(request.data)['messages'][0]['tool_calls'][0]
+        steps = json.loads(call['function']['arguments'])['request']['steps']
+        report = dict(ok=True, session_generation=self.generation, browser_profile=dict(total_ms=1),
+                      completion=dict(steps_requested=len(steps), steps_reported=len(steps)),
+                      steps=[dict(ok=True) for _ in steps])
+        message = dict(role='tool', tool_call_id=call['id'], content=json.dumps(report))
+        if self.project_runtime is not None and len(self.paths) == 1:
+            message['browser_project'] = dict(open_browser_tab=True, runtime_id=self.project_runtime,
+                                              tab_id='tab-1', tab_name=None)
+        return OfflineResponse(dict(messages=[message]))
+
+
+def offline_client(monkeypatch, engine):
+    from types import SimpleNamespace
+    monkeypatch.setitem(sys.modules, 'owned_engine', SimpleNamespace(owns_listener=lambda _pid, _port: True))
+    monkeypatch.setattr(__import__(__name__), 'open_chat_sync', lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(urllib.request, 'build_opener', lambda *_handlers: engine)
+    return Client(SimpleNamespace(port=1, process=SimpleNamespace(pid=1, poll=lambda: None)))
+
+
+def test_project_browser_is_left_to_worker_shutdown_not_the_chat_stop(monkeypatch):
+    # A project chat's default session runs in the shared project browser, which no chat owns,
+    # so the engine refuses the chat-keyed stop by design; cleanup must not depend on it.
+    engine = OfflineEngine('rt-project', project_runtime='rt-project', stop_status=404)
+    client = offline_client(monkeypatch, engine)
+    client.call([action('open_tab', url='http://127.0.0.1:1/')])
+    client.call([action('close_tab', tab=dict(type='id', id='tab-1'))])
+    assert client.stop_browser() == dict(owner='project', runtime_id='rt-project', stopped_by='worker_shutdown')
+    assert engine.paths == ['/v1/tools-execute'] * 2
+
+
+def test_chat_owned_browser_stop_must_be_confirmed(monkeypatch):
+    import urllib.error
+    for stop_status in (200, 204, 404):
+        engine = OfflineEngine('rt-chat', stop_status=stop_status)
+        client = offline_client(monkeypatch, engine)
+        client.call([action('list_tabs')])
+        try:
+            stopped = client.stop_browser()
+        except urllib.error.HTTPError as error:
+            assert error.code == stop_status == 404
+        except AssertionError:
+            assert stop_status == 204, f'a stop answered {stop_status} was refused'
+        else:
+            assert stop_status == 200, f'an unconfirmed stop ({stop_status}) of a chat-owned browser was accepted'
+            assert stopped == dict(owner='chat', runtime_id='rt-chat', stopped_by='/v1/browser/stop')
+        assert engine.paths == ['/v1/tools-execute', '/v1/browser/stop']
+
+
+def test_project_evidence_must_name_the_reporting_runtime(monkeypatch):
+    client = offline_client(monkeypatch, OfflineEngine('rt-chat', project_runtime='rt-elsewhere'))
+    try:
+        client.call([action('list_tabs')])
+    except AssertionError as error:
+        assert 'rt-elsewhere' in str(error)
+    else:
+        raise AssertionError('project evidence for another runtime was accepted')
+
+
+class OfflineWorker:
+    """A worker process as `owned_engine.Engine.stop` sees it: running, already `exited`, ignoring
+    SIGTERM (`stubborn`) or exiting with `status` once signalled."""
+    pid = 1
+
+    def __init__(self, exited=None, stubborn=False, status=0):
+        self.returncode, self.stubborn, self.status = exited, stubborn, status
+        self.signals = []
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.signals.append('SIGTERM')
+        if not self.stubborn:
+            self.returncode = self.status
+
+    def kill(self):
+        self.signals.append('SIGKILL')
+        self.returncode = -9
+
+    def wait(self, timeout):
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired('refact-lsp', timeout)
+        return self.returncode
+
+
+def test_project_worker_must_serve_until_sigterm_and_exit_gracefully():
+    # The project browser closes only with its worker: that worker must still serve right before
+    # SIGTERM and then exit by itself with status 0, and it is stopped whatever the outcome.
+    from owned_engine import Engine
+    def ready(_engine):
+        return 'ready'
+    def not_ready(_engine):
+        raise AssertionError('owned worker is not ready')
+    def shut_down(process, serving=ready):
+        engine = Engine(Path('unused'), Path('unused'), Path('unused'), Path('unused'))
+        engine.process, cleanup = process, {}
+        try:
+            stop_project_worker(engine, cleanup, serving=serving)
+        except AssertionError as error:
+            refusal = str(error)
+        else:
+            refusal = None
+        assert process.poll() is not None, 'the owned worker must be stopped either way'
+        return cleanup['worker_shutdown'], refusal
+    graceful = OfflineWorker()
+    assert shut_down(graceful) == (dict(serving='ready', running=True, killed=False, returncode=0), None)
+    assert graceful.signals == ['SIGTERM']
+    for process, serving, expected in [
+        (OfflineWorker(exited=0), ready, 'exited before the shutdown'),
+        (OfflineWorker(), not_ready, 'not ready'),
+        (OfflineWorker(stubborn=True), ready, 'did not shut down gracefully'),
+        (OfflineWorker(status=1), ready, 'did not shut down gracefully'),
+    ]:
+        evidence, refusal = shut_down(process, serving)
+        assert refusal is not None and expected in refusal, (evidence, refusal)
 
 
 if __name__ == '__main__':

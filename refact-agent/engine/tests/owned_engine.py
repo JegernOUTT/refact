@@ -145,13 +145,18 @@ class Engine:
         raise AssertionError("owned engine readiness timeout")
 
     def stop(self):
-        if self.process and self.process.poll() is None:
+        status = self.process.poll() if self.process else None
+        running = bool(self.process) and status is None
+        # What this stop observed, for callers that must prove a graceful exit; it changes nothing here.
+        self.stop_evidence = {"running": running, "killed": False, "returncode": status}
+        if running:
             self.process.terminate()
             try:
-                self.process.wait(timeout=15)
+                self.stop_evidence["returncode"] = self.process.wait(timeout=15)
             except subprocess.TimeoutExpired:
+                self.stop_evidence["killed"] = True
                 self.process.kill()
-                self.process.wait(timeout=5)
+                self.stop_evidence["returncode"] = self.process.wait(timeout=5)
         assert not self.process or self.process.poll() is not None, "owned worker cleanup unconfirmed"
         if getattr(self, "log", None):
             self.log.close()

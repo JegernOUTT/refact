@@ -11,7 +11,7 @@ import time
 from types import SimpleNamespace
 
 from owned_engine import Engine, verified_copy, write_fixture
-from test_native_browser_benchmark import run, sha, finish_cleanup
+from test_native_browser_benchmark import run, sha, finish_cleanup, stop_project_worker
 
 
 def proc_identity(pid):
@@ -113,7 +113,7 @@ def main():
                                 + str(binary) + '" "$@"\n')
             launcher.chmod(0o700)
             engine = Engine(launcher, workspace, cache, config)
-            observer = None
+            observer = browser_cleanup = None
             try:
                 engine.start()
                 observer = ChromeDescendants(engine.process.pid)
@@ -121,6 +121,7 @@ def main():
                 result.update(pid=engine.process.pid, port=engine.port, workspace=str(workspace))
                 bench_args = SimpleNamespace(**{**vars(args), 'binary': binary})
                 measured = run(engine, bench_args)
+                browser_cleanup = result['browser_cleanup'] = measured['browser_cleanup']
                 assert measured['cleanup_owned_tabs_remaining'] == 0
                 assert measured['fixture_closed'] is True
                 assert all(len(row['samples']) == args.samples for row in measured['results'].values())
@@ -130,8 +131,10 @@ def main():
             finally:
                 primary_error = sys.exception()
                 errors = []
+                # The project browser closes only with its worker, so that shutdown must be proven.
+                project_owned = browser_cleanup is not None and browser_cleanup['owner'] == 'project'
                 for callback in (
-                    engine.stop,
+                    (lambda: stop_project_worker(engine, browser_cleanup)) if project_owned else engine.stop,
                     lambda: result.update(worker_cleanup_confirmed=engine.process is None or engine.process.poll() is not None),
                     lambda: observer.finish(result) if observer else None,
                     lambda: shutil.copyfile(engine.log_path, args.output.with_suffix('.engine.log')) if getattr(engine, 'log_path', None) else None,
