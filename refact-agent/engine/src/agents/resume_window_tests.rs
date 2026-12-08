@@ -182,7 +182,11 @@ async fn accept_queued_run(
     (queued, start)
 }
 
-async fn wait_for_generation_end(app: &AppState, agent_id: &str, generation: u64) -> BackgroundAgent {
+async fn wait_for_generation_end(
+    app: &AppState,
+    agent_id: &str,
+    generation: u64,
+) -> BackgroundAgent {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let record = app.agents.get_any(agent_id).await.unwrap();
@@ -233,7 +237,9 @@ async fn continued_turn_of_a_completed_child_with_an_active_goal_is_not_nudged_w
     {
         let mut live = session.lock().await;
         assert!(
-            live.goal.as_ref().is_some_and(|goal| goal.active && goal.status == GoalStatus::Active),
+            live.goal
+                .as_ref()
+                .is_some_and(|goal| goal.active && goal.status == GoalStatus::Active),
             "a child that completes normally keeps its active goal"
         );
         stall_for_goal_monitor(&mut live);
@@ -244,8 +250,14 @@ async fn continued_turn_of_a_completed_child_with_an_active_goal_is_not_nudged_w
         "a finished child is sealed against goal nudges"
     );
 
-    let (queued, start) =
-        accept_queued_run(&app, parent_id, &completed, "Now do the second half.", false).await;
+    let (queued, start) = accept_queued_run(
+        &app,
+        parent_id,
+        &completed,
+        "Now do the second half.",
+        false,
+    )
+    .await;
     // Accepting the turn lifts the seal and publishes a registry revision,
     // which is exactly when the goal monitor re-examines this idle child.
     let before = goal_surface(&*session.lock().await);
@@ -265,7 +277,10 @@ async fn continued_turn_of_a_completed_child_with_an_active_goal_is_not_nudged_w
         outcome,
         GoalNudgeOutcome::Skipped(GoalNudgeSkip::IntentionallyWaiting)
     );
-    assert_eq!(after, before, "the queued turn's history was left untouched");
+    assert_eq!(
+        after, before,
+        "the queued turn's history was left untouched"
+    );
     assert_eq!(done.result_summary.as_deref(), Some("answer 1"));
     assert_eq!(child.attempts.load(Ordering::SeqCst), 2);
     let resumed = child.resumed_with.lock().await;
@@ -290,8 +305,14 @@ async fn idle_cleanup_leaves_a_continued_child_session_to_its_queued_turn() {
     let child_chat_id = completed.child_chat_id.clone().unwrap();
     crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
 
-    let (queued, start) =
-        accept_queued_run(&app, parent_id, &completed, "Now do the second half.", false).await;
+    let (queued, start) = accept_queued_run(
+        &app,
+        parent_id,
+        &completed,
+        "Now do the second half.",
+        false,
+    )
+    .await;
     {
         // The continuation waits for admission while the child's idle timeout runs out.
         let mut live = session.lock().await;
@@ -419,7 +440,10 @@ async fn queued_recovery_still_refuses_another_actors_goal_ledger_or_queue_edit(
                 }
                 "chat_queue" => {
                     live.enqueue_delivery(PendingDelivery::new(
-                        vec![ChatMessage::new("user".into(), "typed into the child".into())],
+                        vec![ChatMessage::new(
+                            "user".into(),
+                            "typed into the child".into(),
+                        )],
                         PushMode::Append,
                         "user",
                         false,
@@ -432,13 +456,22 @@ async fn queued_recovery_still_refuses_another_actors_goal_ledger_or_queue_edit(
         start.send(()).unwrap();
 
         let done = wait_for_generation_end(&app, &failed.agent_id, queued.run_generation).await;
-        assert_eq!(done.status, BgAgentStatus::Failed, "{edit}: {:?}", done.error);
+        assert_eq!(
+            done.status,
+            BgAgentStatus::Failed,
+            "{edit}: {:?}",
+            done.error
+        );
         let error = done.error.clone().unwrap_or_default();
         assert!(
             error.contains("child trajectory changed while resume was queued"),
             "{edit}: {error}"
         );
-        assert_eq!(child.attempts.load(Ordering::SeqCst), 1, "{edit}: nothing was dispatched");
+        assert_eq!(
+            child.attempts.load(Ordering::SeqCst),
+            1,
+            "{edit}: nothing was dispatched"
+        );
         fixture.app.agent_executions.shutdown().await;
     }
 }
