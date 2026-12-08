@@ -2606,14 +2606,13 @@ pub async fn run_subchat(
     run_subchat_with_lease(gcx, messages, config, None).await
 }
 
-pub(crate) async fn run_subchat_with_lease(
+pub(crate) fn run_subchat_with_lease(
     gcx: Arc<GlobalContext>,
     messages: Vec<ChatMessage>,
     config: SubchatConfig,
     runner_guard: Option<RunnerLeaseGuard>,
-) -> Result<SubchatResult, String> {
-    use futures::FutureExt;
-    run_subchat_with_lease_body(gcx, messages, config, runner_guard).boxed().await
+) -> futures::future::BoxFuture<'static, Result<SubchatResult, String>> {
+    Box::pin(run_subchat_with_lease_body(gcx, messages, config, runner_guard))
 }
 
 async fn run_subchat_with_lease_body(
