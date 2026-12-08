@@ -6901,21 +6901,20 @@ fn register_live_writer(
             },
         )
         .ok_or("Trajectory writer is closing")?;
+    use crate::event_bus::{chat_key, hub::Partition};
+    use refact_runtime_api::event_bus::Topic;
+
     let mut status = source.subscribe();
-    let initial_status = source.status();
+    let key = chat_key(&app.gcx, Topic::ChatPersistence, &session.chat_id);
+    source.with_current_status(|status| {
+        if app.gcx.event_bus.reset(Partition::Project, key.clone(), status).is_err() {
+            app.gcx.event_bus.checkpoint_unavailable(Partition::Project, key.clone());
+        }
+    });
     let gcx = Arc::downgrade(&app.gcx);
-    let chat_id = session.chat_id.clone();
     session.persistence_binding = Some((path.clone(), pin));
     session.persistence_source = Some(source);
     tokio::spawn(async move {
-        use crate::event_bus::{chat_key, hub::Partition};
-        use refact_runtime_api::event_bus::Topic;
-        let Some(context) = gcx.upgrade() else { return };
-        let key = chat_key(&context, Topic::ChatPersistence, &chat_id);
-        let _ = context
-            .event_bus
-            .reset(Partition::Project, key.clone(), &initial_status);
-        drop(context);
         while status.changed().await.is_ok() {
             let state = status.borrow_and_update().clone();
             let Some(owner) = weak.upgrade() else { return };
@@ -6931,13 +6930,12 @@ fn register_live_writer(
                 && !live.trajectory_dirty
                 && !live.closed
                 && live.thread.buddy_meta.is_none();
+            let Some(context) = gcx.upgrade() else { return };
+            if let Some(committed) = context.chat_sessions.owner_guard(&live.chat_id) {
+                committed.with_owner(&owner, || live.publish_persistence_status(&context, &key, true));
+            }
             drop(live);
             drop(owner);
-            let Some(context) = gcx.upgrade() else { return };
-            let _ =
-                context
-                    .event_bus
-                    .publish(Partition::Project, key.clone(), &state, Some(&state));
             if became_clean {
                 let result = match state.saved_version.and_then(|version| source.take_projection(version)) {
                     Some(committed) => index_live_commit(context.clone(), &path, &source, committed).await,

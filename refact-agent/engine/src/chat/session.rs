@@ -3315,6 +3315,26 @@ impl ChatSession {
         super::ui_history::checkpoint(self, self.event_seq)
     }
 
+    pub(crate) fn publish_persistence_status(
+        &self,
+        gcx: &crate::global_context::GlobalContext,
+        key: &refact_runtime_api::event_bus::TopicKey,
+        delta: bool,
+    ) -> bool {
+        use crate::event_bus::hub::Partition;
+
+        !self.closed && self.persistence_source.as_ref().is_some_and(|source| {
+            source.with_current_status(|status| {
+                if delta {
+                    gcx.event_bus.publish(Partition::Project, key.clone(), status, Some(status))
+                } else {
+                    gcx.event_bus.checkpoint(Partition::Project, key.clone(), status)
+                }
+                .is_ok()
+            }).unwrap_or(false)
+        })
+    }
+
     pub(crate) fn subscribe_ui_thread(&self) -> broadcast::Receiver<Arc<serde_json::Value>> {
         self.ui_event_tx.subscribe()
     }

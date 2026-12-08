@@ -456,13 +456,25 @@ async fn chat_forward(
     session: Arc<tokio::sync::Mutex<ChatSession>>,
 ) {
     let exit = forward_chat(&gcx, &id, &session).await;
-    drop(session);
     let Some(gcx) = gcx.upgrade() else {
         return;
     };
+    finish_chat_forward(&gcx, &id, &session, exit).await;
+}
+
+async fn finish_chat_forward(
+    gcx: &GlobalContext,
+    id: &str,
+    session: &Arc<tokio::sync::Mutex<ChatSession>>,
+    exit: ForwardExit,
+) {
+    let sessions = gcx.chat_sessions.read().await;
+    if sessions.get(id).is_some_and(|current| !Arc::ptr_eq(current, session)) {
+        return;
+    }
     match exit {
-        ForwardExit::Unloaded => unload_chat(&gcx, &id),
-        ForwardExit::Revoked => revoke_chat(&gcx, &id),
+        ForwardExit::Unloaded => unload_chat(gcx, id),
+        ForwardExit::Revoked => revoke_chat(gcx, id),
         ForwardExit::Shutdown => {}
     }
 }
@@ -513,6 +525,18 @@ async fn forward_chat(
             }
             if !in_project(&locked, &dirs) {
                 return ForwardExit::Revoked;
+            }
+            if first {
+                let key = chat_key(&context, Topic::ChatPersistence, id);
+                if context.event_bus.demand(&Partition::Project, &key).is_some() {
+                    let Some(owner) = context.chat_sessions.owner_guard(id) else {
+                        return ForwardExit::Unloaded;
+                    };
+                    if !owner.is_owner(session) {
+                        return ForwardExit::Shutdown;
+                    }
+                    checkpoint_persistence(&context, &locked, &key);
+                }
             }
             let Ok(snapshot) = locked.ui_checkpoint() else {
                 return ForwardExit::Unloaded;
@@ -612,8 +636,27 @@ async fn forward_chat(
                         .checkpoint_unavailable(Partition::Project, key);
                 }
             }
+            let persistence = chat_key(&context, Topic::ChatPersistence, id);
+            if context.event_bus.needs_checkpoint(&Partition::Project, &persistence) {
+                let dirs = crate::files_correction::get_unscoped_project_dirs(context.clone()).await;
+                let locked = session.lock().await;
+                if locked.closed {
+                    return ForwardExit::Unloaded;
+                }
+                if !in_project(&locked, &dirs) {
+                    return ForwardExit::Revoked;
+                }
+                let Some(owner) = context.chat_sessions.owner_guard(id) else {
+                    return ForwardExit::Unloaded;
+                };
+                if !owner.is_owner(session) {
+                    return ForwardExit::Shutdown;
+                }
+                checkpoint_persistence(&context, &locked, &persistence);
+            }
             let refresh = CHAT_TOPICS.into_iter().any(|topic| {
-                (topic != Topic::ChatThread || pending_thread_cut.is_none())
+                topic != Topic::ChatPersistence
+                    && (topic != Topic::ChatThread || pending_thread_cut.is_none())
                     && context
                         .event_bus
                         .needs_checkpoint(&Partition::Project, &chat_key(&context, topic, id))
@@ -731,6 +774,15 @@ async fn forward_chat(
                 break;
             }
         }
+    }
+}
+
+fn checkpoint_persistence(context: &GlobalContext, session: &ChatSession, key: &TopicKey) {
+    if crate::chat::trajectories::is_internal_trace_link_type(session.thread.link_type.as_deref()) {
+        // Trace status comes from its own publisher, not a live trajectory writer.
+        context.event_bus.finish_remote_checkpoint(&Partition::Project, key);
+    } else if !session.publish_persistence_status(context, key, false) {
+        context.event_bus.checkpoint_unavailable(Partition::Project, key.clone());
     }
 }
 
@@ -909,6 +961,115 @@ mod tests {
             epoch: frame.epoch.clone(),
             seq: frame.seq,
         }
+    }
+
+    #[tokio::test]
+    async fn idle_persistence_subscribe_and_reset_deliver_saved_status_without_a_write() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        *app.workspace.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut live = ChatSession::new(id.clone());
+        live.work_project_root = Some(root);
+        live.increment_version();
+        let session = Arc::new(tokio::sync::Mutex::new(live));
+        gcx.chat_sessions.write().await.insert(id.clone(), session.clone());
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
+
+        let key = chat_key(&gcx, Topic::ChatPersistence, &id);
+        let mut retained = subscribe(&gcx, vec![(key.clone(), None)], false).await;
+        let saved = loop {
+            let frame = data(&mut retained).await;
+            if frame.payload["status"] == "saved"
+                && frame.payload["saved_version"].is_u64()
+                && frame.payload["saved_version"] == frame.payload["live_version"]
+            {
+                break frame;
+            }
+        };
+        let principal = Principal::new("persistence-reset-test".into());
+        let mut conn = gcx.event_bus.open(principal.clone(), super::super::identity(&gcx)).unwrap();
+        let WireRecord::Control(ControlEnvelope { record: ControlRecord::Hello(hello), .. }) = next(&mut conn).await else {
+            panic!("hello first");
+        };
+        let control = |request_id, replace, reset| gcx.event_bus.commit_with_fresh_snapshots(
+            &principal,
+            ControlRequest { connection_id: hello.connection_id.clone(), request_id, replace, reset },
+            |_| Ok(Partition::Project),
+            |_| true,
+        ).unwrap();
+        control(1, Some(vec![Interest { topic: key.topic, scope: key.scope.clone(), cursor: None, credits: None }]), None);
+        assert!(gcx.event_bus.needs_checkpoint(&Partition::Project, &key));
+        let _forwarder = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(chats(app)));
+        for request_id in 1..=2 {
+            if request_id == 2 {
+                control(2, None, Some(vec![key.clone()]));
+            }
+            assert!(matches!(next(&mut conn).await, WireRecord::Control(ControlEnvelope {
+                record: ControlRecord::SubscriptionAck(ack), ..
+            }) if ack.request_id == request_id));
+            let frame = data(&mut conn).await;
+            assert_eq!(frame.topic, Topic::ChatPersistence);
+            assert_eq!(frame.data_type, DataType::Snapshot);
+            assert_eq!(frame.payload, saved.payload);
+            assert_eq!(cursor(&frame), cursor(&saved));
+            assert!(!gcx.event_bus.needs_checkpoint(&Partition::Project, &key));
+        }
+
+        session.lock().await.increment_version();
+        loop {
+            let frame = data(&mut conn).await;
+            assert_eq!(frame.topic, Topic::ChatPersistence);
+            assert_eq!(frame.data_type, DataType::Delta);
+            if frame.payload["saved_version"].as_u64().unwrap_or(0) > saved.payload["saved_version"].as_u64().unwrap() {
+                assert_eq!(frame.payload["status"], "saved");
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn old_forwarder_cannot_erase_a_replacement_persistence_snapshot() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let old = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
+        let replacement = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
+        gcx.chat_sessions.write().await.insert(id.clone(), old.clone());
+        let key = chat_key(&gcx, Topic::ChatPersistence, &id);
+        let mut conn = subscribe(&gcx, vec![(key.clone(), None)], true).await;
+        let payload = json!({
+            "incarnation": "replacement", "status": "saved", "live_version": 1,
+            "saved_version": 1, "pending_since": null,
+        });
+        {
+            let mut sessions = gcx.chat_sessions.write().await;
+            gcx.event_bus.reset(Partition::Project, key, &payload).unwrap();
+            sessions.insert(id.clone(), replacement);
+        }
+        finish_chat_forward(&gcx, &id, &old, ForwardExit::Unloaded).await;
+        let frame = data(&mut conn).await;
+        assert_eq!(frame.topic, Topic::ChatPersistence);
+        assert_eq!(frame.data_type, DataType::Snapshot);
+        assert_eq!(frame.payload, payload);
+    }
+
+    #[tokio::test]
+    async fn writerless_chat_resolves_persistence_interest_as_unavailable() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
+        gcx.chat_sessions.write().await.insert(id.clone(), session);
+        let key = chat_key(&gcx, Topic::ChatPersistence, &id);
+        let mut conn = subscribe(&gcx, vec![(key.clone(), None)], true).await;
+        assert!(gcx.event_bus.needs_checkpoint(&Partition::Project, &key));
+        let _forwarder = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(chats(app)));
+        let frame = data(&mut conn).await;
+        assert_eq!(frame.topic, Topic::ChatPersistence);
+        assert_eq!(frame.data_type, DataType::Unavailable);
+        assert!(!gcx.event_bus.needs_checkpoint(&Partition::Project, &key));
     }
 
     #[tokio::test]

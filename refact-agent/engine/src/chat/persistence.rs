@@ -164,6 +164,11 @@ impl Source {
         self.0.state.lock().unwrap().status(self.id())
     }
 
+    pub(super) fn with_current_status<T>(&self, publish: impl FnOnce(&Status) -> T) -> Option<T> {
+        let state = self.0.state.lock().unwrap();
+        (!self.is_revoked()).then(|| publish(&state.status(self.id())))
+    }
+
     pub(super) fn subscribe(&self) -> watch::Receiver<Status> {
         self.0.status.subscribe()
     }
@@ -216,6 +221,7 @@ impl Source {
     }
 
     pub(super) fn revoke(&self) {
+        let _state = self.0.state.lock().unwrap();
         self.0.revoked.store(true, Ordering::Release);
         self.0.ready.notify_one();
     }
@@ -341,7 +347,7 @@ impl Registry {
         }));
         let mut current = slot.current.lock().unwrap();
         if let Some(previous) = current.as_ref() {
-            previous.0.revoked.store(true, Ordering::Release);
+            previous.revoke();
         }
         *current = Some(source.clone());
         slot.ready.notify_one();
@@ -366,9 +372,8 @@ impl Registry {
             .as_ref()
             .is_some_and(|live| Arc::ptr_eq(&live.0, &source.0))
         {
-            source.0.revoked.store(true, Ordering::Release);
+            source.revoke();
             *current = None;
-            slot.ready.notify_one();
         }
     }
 
