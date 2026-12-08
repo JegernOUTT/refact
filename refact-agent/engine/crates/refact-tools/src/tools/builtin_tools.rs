@@ -1022,7 +1022,9 @@ mod tests {
         for config_path in ["", located.as_str()] {
             let mirror = catalog_snapshot(&core_test_tools::CoreTestTools, config_path);
             let factory = catalog_snapshot(installed, config_path);
-            if let Some(difference) = first_difference("catalog", &mirror, &factory) {
+            if mirror != factory {
+                let difference = first_difference("catalog", &mirror, &factory)
+                    .unwrap_or_else(|| "an unlocated difference".to_string());
                 panic!(
                     "core's test mirror differs from the installed factory (config path \
                      {config_path:?}) at {difference}; update refact_lsp::wiring::tools::\
@@ -1131,18 +1133,34 @@ mod tests {
             (Value::Object(left), Value::Object(right)) => {
                 let keys: std::collections::BTreeSet<&String> =
                     left.keys().chain(right.keys()).collect();
-                keys.into_iter().find_map(|key| {
-                    first_difference(
-                        &format!("{path}.{key}"),
-                        left.get(key).unwrap_or(&Value::Null),
-                        right.get(key).unwrap_or(&Value::Null),
-                    )
+                keys.into_iter().find_map(|key| match (left.get(key), right.get(key)) {
+                    (Some(left), Some(right)) => {
+                        first_difference(&format!("{path}.{key}"), left, right)
+                    }
+                    (Some(left), None) => {
+                        Some(format!("{path}.{key}: only the mirror has it ({})", shown(left)))
+                    }
+                    (None, Some(right)) => {
+                        Some(format!("{path}.{key}: only the factory has it ({})", shown(right)))
+                    }
+                    (None, None) => None,
                 })
             }
             _ => (mirror != factory).then(|| {
                 format!("{path}: the mirror has {}, the factory {}", shown(mirror), shown(factory))
             }),
         }
+    }
+
+    #[test]
+    fn first_difference_reports_keys_present_on_one_side() {
+        let mirror = serde_json::json!({"desc": {"name": "t", "default": null}});
+        let factory = serde_json::json!({"desc": {"name": "t"}});
+        let difference = first_difference("catalog", &mirror, &factory).expect("absent vs null differs");
+        assert!(difference.contains("catalog.desc.default: only the mirror has it"), "{difference}");
+        let difference = first_difference("catalog", &factory, &mirror).expect("null vs absent differs");
+        assert!(difference.contains("only the factory has it"), "{difference}");
+        assert_eq!(first_difference("catalog", &mirror, &mirror), None);
     }
 
     fn names(tools: &[Box<dyn Tool + Send>]) -> Vec<String> {
