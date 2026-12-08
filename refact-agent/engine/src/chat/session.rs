@@ -191,6 +191,9 @@ impl std::fmt::Display for AutoSubGoalLaneRefusal {
 pub(crate) const TOOL_CALL_CUT_OFF_BY_RESTART: &str =
     "Tool call has no result: the engine stopped before it finished. It was not retried; any effects it had are unknown.";
 
+pub(crate) const TOOL_CALL_SKIPPED_BY_STOP: &str =
+    "Tool call not run: the batch stopped before it started. Call it again if it is still needed.";
+
 const GOAL_EVIDENCE_EXEMPT_TOOLS: &[&str] = &["wait", "get_goal", "pause", "resume"];
 
 fn tool_result_counts_as_goal_evidence(message: &ChatMessage, history: &[ChatMessage]) -> bool {
@@ -6389,6 +6392,23 @@ impl ChatSession {
 
     pub(crate) fn close_tool_calls_cut_off_by_restart(&mut self) -> usize {
         self.close_pending_tool_calls(TOOL_CALL_CUT_OFF_BY_RESTART)
+    }
+
+    pub(crate) fn close_tool_calls_skipped_by_stop(
+        &mut self,
+        batch: &[crate::call_validation::ChatToolCall],
+    ) {
+        for tool_call_id in self.pending_tool_call_ids() {
+            if batch.iter().any(|call| call.id == tool_call_id) {
+                self.add_message(ChatMessage {
+                    role: "tool".into(),
+                    content: ChatContent::SimpleText(TOOL_CALL_SKIPPED_BY_STOP.into()),
+                    tool_call_id,
+                    tool_failed: Some(true),
+                    ..Default::default()
+                });
+            }
+        }
     }
 
     fn close_pending_tool_calls(&mut self, content: &str) -> usize {

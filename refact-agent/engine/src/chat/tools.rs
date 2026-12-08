@@ -1663,6 +1663,182 @@ pub(super) mod tests {
         }
     }
 
+    struct TurnStopTool {
+        failed: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::tools_description::Tool for TurnStopTool {
+        async fn tool_execute(
+            &mut self,
+            ccx: Arc<AMutex<AtCommandsContext>>,
+            tool_call_id: &String,
+            _args: &std::collections::HashMap<String, serde_json::Value>,
+        ) -> Result<(bool, Vec<crate::call_validation::ContextEnum>), String> {
+            ccx.lock()
+                .await
+                .abort_flag
+                .store(true, AtomicOrdering::SeqCst);
+            let mut message = ChatMessage::new("tool".to_string(), "asked".to_string());
+            message.tool_call_id = tool_call_id.clone();
+            message.tool_failed = self.failed.then_some(true);
+            Ok((
+                false,
+                vec![crate::call_validation::ContextEnum::ChatMessage(message)],
+            ))
+        }
+
+        fn tool_description(&self) -> refact_tool_api::ToolDesc {
+            refact_tool_api::ToolDesc {
+                allow_parallel: false,
+                ..deterministic_tool_desc("ask_questions")
+            }
+        }
+
+        async fn match_against_confirm_deny(
+            &self,
+            _ccx: Arc<AMutex<AtCommandsContext>>,
+            _args: &std::collections::HashMap<String, serde_json::Value>,
+        ) -> Result<refact_tool_api::MatchConfirmDeny, String> {
+            Ok(refact_tool_api::MatchConfirmDeny {
+                result: MatchConfirmDenyResult::PASS,
+                command: "ask_questions".to_string(),
+                rule: "turn stop test".to_string(),
+            })
+        }
+    }
+
+    async fn run_turn_stop(chat_id: &str, failed: bool) -> Arc<AMutex<ChatSession>> {
+        let base_app = warm_global_tool_policy().await;
+        let app = AppState {
+            tool_registry: Arc::new(
+                crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+                    base_app.gcx.clone(),
+                    Arc::new(move || {
+                        vec![
+                            Box::new(TurnStopTool {
+                                failed,
+                            })
+                                as Box<dyn crate::tools::tools_description::Tool + Send>,
+                            Box::new(DeterministicTool {
+                                name: "get_goal".to_string(),
+                                confirmation_result: MatchConfirmDenyResult::PASS,
+                                runtime_failure: false,
+                            }),
+                        ]
+                    }),
+                ),
+            ),
+            ..base_app
+        };
+        let session = Arc::new(AMutex::new(ChatSession::new(chat_id.to_string())));
+        {
+            let mut locked = session.lock().await;
+            locked.thread.model = "model".to_string();
+            let mut assistant = ChatMessage::new("assistant".to_string(), String::new());
+            assistant.tool_calls = Some(vec![
+                deterministic_tool_call("ask", "ask_questions"),
+                deterministic_tool_call("later", "get_goal"),
+            ]);
+            locked.add_message(assistant);
+            locked.queue_post_tool_side_effect(ChatMessage::new(
+                "cd_instruction".to_string(),
+                "deferred notice".to_string(),
+            ));
+        }
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.to_string(), session.clone());
+        process_tool_calls_once(app, session.clone(), "agent", None).await;
+        session
+    }
+
+    fn assert_skipped_call_closed(session: &ChatSession) {
+        let results = |id: &str| {
+            session
+                .messages
+                .iter()
+                .filter(|message| message.role == "tool" && message.tool_call_id == id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(results("ask").len(), 1);
+        let skipped = results("later");
+        assert_eq!(skipped.len(), 1, "the skipped call must be answered once");
+        assert_eq!(skipped[0].tool_failed, Some(true));
+        assert!(!session.has_pending_tool_result_window());
+        assert_eq!(
+            session.messages.last().unwrap().content.content_text_only(),
+            "deferred notice"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_initiated_stop_answers_the_calls_it_skipped() {
+        let session = run_turn_stop("turn-stop", false).await;
+        let session = session.lock().await;
+        assert_eq!(session.runtime.state, SessionState::WaitingUserInput);
+        assert_skipped_call_closed(&session);
+    }
+
+    #[tokio::test]
+    async fn failed_stop_call_still_answers_the_calls_it_skipped() {
+        let session = run_turn_stop("failed-turn-stop", true).await;
+        let session = session.lock().await;
+        assert_ne!(session.runtime.state, SessionState::WaitingUserInput);
+        assert_skipped_call_closed(&session);
+    }
+
+    #[test]
+    fn tool_requested_stop_honors_only_successful_stop_calls() {
+        let result = |id: &str, failed: bool, content: &str| {
+            let mut message = ChatMessage::new("tool".to_string(), content.to_string());
+            message.tool_call_id = id.to_string();
+            message.tool_failed = failed.then_some(true);
+            message
+        };
+        let ask = deterministic_tool_call("ask", "ask_questions");
+        let finish = deterministic_tool_call("finish", "agent_finish");
+        let wait = deterministic_tool_call("wait", "wait");
+        let prefixed_ask = deterministic_tool_call("t-ask", "t_ask");
+        let cases = [
+            (
+                vec![ask.clone(), finish.clone()],
+                vec![result("ask", false, "asked")],
+                (SessionState::WaitingUserInput, None),
+            ),
+            (
+                vec![ask.clone()],
+                vec![result("ask", true, "denied")],
+                (SessionState::Idle, None),
+            ),
+            (
+                vec![finish.clone()],
+                vec![result("finish", false, "done")],
+                (SessionState::Completed, Some("agent_finish".to_string())),
+            ),
+            (
+                vec![wait.clone()],
+                vec![result("wait", false, r#"{"outcome":"parked"}"#)],
+                (SessionState::WaitingUserInput, None),
+            ),
+            (
+                vec![wait],
+                vec![result("wait", false, r#"{"outcome":"elapsed"}"#)],
+                (SessionState::Idle, None),
+            ),
+            (
+                vec![prefixed_ask],
+                vec![result("t-ask", false, "asked")],
+                (SessionState::WaitingUserInput, None),
+            ),
+        ];
+        for (calls, results, expected) in cases {
+            assert_eq!(tool_requested_stop(&calls, &results), expected, "{calls:?}");
+        }
+    }
+
     async fn output_fixture_app() -> AppState {
         let base = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
         AppState {
@@ -4145,6 +4321,41 @@ fn tool_result_allows_goal_pause_stop(result: &ChatMessage) -> bool {
             .is_some_and(|calls| calls.iter().all(|call| call["status"] == "ok"))
 }
 
+pub(crate) fn tool_requested_stop(
+    calls: &[ChatToolCall],
+    results: &[ChatMessage],
+) -> (SessionState, Option<String>) {
+    let mut final_state = SessionState::Idle;
+    let mut completion_trigger = None;
+    for call in calls {
+        let succeeded = |parked: bool| {
+            results.iter().any(|message| {
+                message.role == "tool"
+                    && message.tool_call_id == call.id
+                    && message.tool_failed != Some(true)
+                    && (!parked
+                        || serde_json::from_str::<serde_json::Value>(
+                            &message.content.content_text_only(),
+                        )
+                        .is_ok_and(|body| body["outcome"] == "parked"))
+            })
+        };
+        let name = crate::llm::adapters::claude_code_compat::cc_normalize_internal_tool_name(
+            &call.function.name,
+        );
+        match name.as_str() {
+            "ask_questions" if succeeded(false) => final_state = SessionState::WaitingUserInput,
+            "wait" if succeeded(true) => final_state = SessionState::WaitingUserInput,
+            "agent_finish" if succeeded(false) => {
+                final_state = SessionState::Completed;
+                completion_trigger = Some(name);
+            }
+            _ => {}
+        }
+    }
+    (final_state, completion_trigger)
+}
+
 pub async fn process_tool_calls_once(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
@@ -4874,39 +5085,7 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
     // further LLM generation — but they still need their state transition applied.
     // Only apply stop state if the tool actually succeeded (tool_failed != Some(true)), otherwise
     // let the loop continue so the LLM can see the error and retry with correct arguments.
-    let mut final_state = SessionState::Idle;
-    let mut completion_trigger: Option<String> = None;
-    for tool_call in &tools_to_execute {
-        let failed = tool_results
-            .iter()
-            .any(|r| r.tool_call_id == tool_call.id && r.tool_failed == Some(true));
-        if !failed {
-            let tool_name =
-                crate::llm::adapters::claude_code_compat::cc_normalize_internal_tool_name(
-                    &tool_call.function.name,
-                );
-            match tool_name.as_str() {
-                "ask_questions" => final_state = SessionState::WaitingUserInput,
-                "wait"
-                    if tool_results.iter().any(|m| {
-                        m.tool_call_id == tool_call.id
-                            && m.tool_failed != Some(true)
-                            && serde_json::from_str::<serde_json::Value>(
-                                &m.content.content_text_only(),
-                            )
-                            .is_ok_and(|body| body["outcome"] == "parked")
-                    }) =>
-                {
-                    final_state = SessionState::WaitingUserInput
-                }
-                "agent_finish" => {
-                    final_state = SessionState::Completed;
-                    completion_trigger = Some(tool_name.to_string());
-                }
-                _ => {}
-            }
-        }
-    }
+    let (final_state, completion_trigger) = tool_requested_stop(&tools_to_execute, &tool_results);
 
     let tool_initiated_stop = matches!(
         final_state,
@@ -4956,6 +5135,9 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
         if !was_interrupted || tool_initiated_stop {
             for result_msg in tool_results {
                 session.add_message(result_msg);
+            }
+            if tool_initiated_stop || was_aborted {
+                session.close_tool_calls_skipped_by_stop(&tools_to_execute);
             }
             session.drain_post_tool_side_effects();
         } else {

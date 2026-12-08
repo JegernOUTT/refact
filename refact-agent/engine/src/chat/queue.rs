@@ -3292,34 +3292,8 @@ async fn execute_regular_tool_calls(
         // Determine tool-requested final state before checking abort.
         // Some tools (ask_questions/agent_finish) set abort_flag=true as part of
         // normal operation to stop further LLM generation.
-        let mut final_state = SessionState::Idle;
-        let mut completion_trigger: Option<String> = None;
-        for tool_call in &tool_calls_to_execute {
-            let tool_name =
-                crate::llm::adapters::claude_code_compat::cc_normalize_internal_tool_name(
-                    &tool_call.function.name,
-                );
-            match tool_name.as_str() {
-                "ask_questions" => final_state = SessionState::WaitingUserInput,
-                "wait"
-                    if tool_results.iter().any(|message| {
-                        message.tool_call_id == tool_call.id
-                            && message.tool_failed != Some(true)
-                            && serde_json::from_str::<serde_json::Value>(
-                                &message.content.content_text_only(),
-                            )
-                            .is_ok_and(|body| body["outcome"] == "parked")
-                    }) =>
-                {
-                    final_state = SessionState::WaitingUserInput
-                }
-                "agent_finish" => {
-                    final_state = SessionState::Completed;
-                    completion_trigger = Some(tool_name.to_string());
-                }
-                _ => {}
-            }
-        }
+        let (final_state, completion_trigger) =
+            super::tools::tool_requested_stop(&tool_calls_to_execute, &tool_results);
 
         let tool_initiated_stop = matches!(
             final_state,
@@ -3340,6 +3314,11 @@ async fn execute_regular_tool_calls(
             let mut session = session_arc.lock().await;
             for result_msg in tool_results {
                 session.add_message(result_msg);
+            }
+            if tool_initiated_stop
+                || (was_aborted && !session.user_interrupt_flag.load(Ordering::Acquire))
+            {
+                session.close_tool_calls_skipped_by_stop(&tool_calls_to_execute);
             }
             session.drain_post_tool_side_effects();
             if tool_initiated_stop {
