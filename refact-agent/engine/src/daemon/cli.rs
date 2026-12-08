@@ -3681,7 +3681,15 @@ mod tests {
             .unwrap(),
             0
         );
-        assert!(String::from_utf8(out).unwrap().contains("daemon healthy"));
+        let status = String::from_utf8(out).unwrap();
+        assert!(
+            status.starts_with(&format!("daemon pid={} port={} ", info.pid, info.port)),
+            "{status}"
+        );
+        assert!(
+            status.contains(&format!("HTTP bind: {}\n", info.bind)),
+            "{status}"
+        );
 
         shutdown_test_daemon(&info, task).await;
     }
