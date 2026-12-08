@@ -51,6 +51,15 @@ describe("buildAppDocument", () => {
       buildAppDocument({ ...base, html: "", generation: -1 }),
     ).toThrow();
   });
+  it("keeps app html larger than five million characters whole", () => {
+    const body = `<p>${"x".repeat(6_000_000)}</p>`;
+    const doc = buildAppDocument({
+      ...base,
+      html: `<!doctype html><html><body>${body}</body></html>`,
+    });
+    expect(doc.length).toBeGreaterThan(6_000_000);
+    expect(doc).toContain(body);
+  });
   it("embeds channel and generation", () => {
     const doc = buildAppDocument({
       ...base,

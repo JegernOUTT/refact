@@ -106,9 +106,6 @@ pub fn inline(bundle: &PublishedBundle) -> Result<String, String> {
                 .unwrap_or_else(|| c[0].into())
         })
         .into_owned();
-    if html.len() > 5_000_000 {
-        return Err("inlined document exceeds host limit".into());
-    }
     Ok(html)
 }
 #[cfg(test)]
@@ -122,5 +119,34 @@ mod tests {
         );
         assert!(resolve("ui/index.html", "../../secret").is_none());
         assert!(resolve("ui/index.html", "https://evil").is_none());
+    }
+    #[test]
+    fn documents_over_five_megabytes_are_inlined_whole() {
+        let manifest: refact_apps_core::AppManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "app_id": uuid::Uuid::new_v4(),
+            "name": "Large",
+        }))
+        .unwrap();
+        let script = format!("const data = '{}';", "x".repeat(6_000_000));
+        let image = vec![0xff; 1_000_000];
+        let bundle = PublishedBundle {
+            manifest,
+            revision: String::new(),
+            files: [
+                (
+                    "ui/index.html".to_string(),
+                    b"<html><body><img src=\"pic.png\"><script src=\"app.js\"></script></body></html>"
+                        .to_vec(),
+                ),
+                ("ui/app.js".to_string(), script.clone().into_bytes()),
+                ("ui/pic.png".to_string(), image.clone()),
+            ]
+            .into(),
+        };
+        let html = inline(&bundle).unwrap();
+        assert!(html.len() > 7_000_000, "inlined {} bytes", html.len());
+        assert!(html.contains(&format!("<script>{script}</script>")));
+        assert!(html.contains(&data("ui/pic.png", &image)));
     }
 }

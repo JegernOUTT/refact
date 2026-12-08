@@ -5172,6 +5172,7 @@ dependencies = [
 name = "refact-apps-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "cap-fs-ext",
  "cap-std",
  "fd-lock",

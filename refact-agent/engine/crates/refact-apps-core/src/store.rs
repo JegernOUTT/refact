@@ -9,11 +9,14 @@ use std::{
     path::{Path},
     sync::Arc,
 };
+use base64::Engine as _;
 use uuid::Uuid;
 
 pub type AppResult<T> = Result<T, String>;
 const MAX_PROVENANCE_BYTES: usize = 4 * 1024 * 1024;
 const MANIFEST: &str = "app.json";
+#[cfg(unix)]
+const MAX_VERIFIED_REVISIONS: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppRecord {
@@ -47,6 +50,115 @@ pub struct AppStore {
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+/// Published revisions store each file as a base64 string. Revisions written earlier hold a
+/// JSON byte array per file and remain readable.
+struct EncodedBytes<'a>(&'a [u8]);
+impl Serialize for EncodedBytes<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(self.0))
+    }
+}
+#[derive(Serialize)]
+struct RevisionOut<'a> {
+    manifest: &'a AppManifest,
+    revision: &'a str,
+    files: BTreeMap<&'a str, EncodedBytes<'a>>,
+}
+struct StoredBytes(Vec<u8>);
+impl<'de> Deserialize<'de> for StoredBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Bytes;
+        impl<'de> serde::de::Visitor<'de> for Bytes {
+            type Value = StoredBytes;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a base64 string or a byte array")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<StoredBytes, E> {
+                base64::engine::general_purpose::STANDARD
+                    .decode(value)
+                    .map(StoredBytes)
+                    .map_err(E::custom)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<StoredBytes, A::Error> {
+                let mut bytes = Vec::new();
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    bytes.push(byte);
+                }
+                Ok(StoredBytes(bytes))
+            }
+        }
+        deserializer.deserialize_any(Bytes)
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevisionIn {
+    manifest: AppManifest,
+    revision: String,
+    files: BTreeMap<String, StoredBytes>,
+}
+fn encode_revision(b: &PublishedBundle) -> AppResult<Vec<u8>> {
+    serde_json::to_vec(&RevisionOut {
+        manifest: &b.manifest,
+        revision: &b.revision,
+        files: b
+            .files
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), EncodedBytes(bytes)))
+            .collect(),
+    })
+    .map_err(err)
+}
+fn decode_revision(bytes: &[u8]) -> AppResult<PublishedBundle> {
+    let stored: RevisionIn = serde_json::from_slice(bytes).map_err(err)?;
+    Ok(PublishedBundle {
+        manifest: stored.manifest,
+        revision: stored.revision,
+        files: stored
+            .files
+            .into_iter()
+            .map(|(path, bytes)| (path, bytes.0))
+            .collect(),
+    })
+}
+
+/// A revision file as last seen on disk. Rewriting, replacing or relinking a file moves its
+/// change time, which cannot be set back. Only a rewrite or replacement within the timestamp
+/// tick of its verification can go unnoticed here; serving a revision always verifies the
+/// whole bundle.
+#[cfg(unix)]
+#[derive(PartialEq, Eq, Hash)]
+struct RevisionFile {
+    revision: String,
+    device: u64,
+    inode: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+/// App identities of revision files whose whole bundle passed `load_revision`.
+#[cfg(unix)]
+static VERIFIED_REVISIONS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<RevisionFile, Uuid>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+thread_local! {
+    /// Full draft bundle reads and full revision loads made on this thread.
+    static FULL_LOADS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+#[cfg(test)]
+fn count_full_load(kind: usize) {
+    FULL_LOADS.with(|loads| {
+        let mut value = loads.get();
+        value[kind] += 1;
+        loads.set(value);
+    });
 }
 
 pub fn validate_resource_path(path: &str) -> AppResult<()> {
@@ -206,6 +318,8 @@ fn digest(files: &BTreeMap<String, Vec<u8>>) -> String {
     hex::encode(hash.finalize())
 }
 fn bundle(dir: &Dir) -> AppResult<PublishedBundle> {
+    #[cfg(test)]
+    count_full_load(0);
     let mut files = BTreeMap::new();
     walk(dir, "", &mut files)?;
     let manifest: AppManifest =
@@ -255,23 +369,23 @@ fn record_projected<T>(
     slug: &str,
     project: &impl Fn(&PublishedBundle) -> T,
 ) -> AppResult<(AppRecord, T)> {
+    record_and_bundle(root, slug).map(|(record, b)| (record, project(&b)))
+}
+fn record_and_bundle(root: &Dir, slug: &str) -> AppResult<(AppRecord, PublishedBundle)> {
     slug_ok(slug)?;
     let dir = child(root, slug, false)?;
     let b = bundle(&dir)?;
     if b.manifest.app_id != identity(root, slug)? {
         return Err("draft app_id differs from published identity".into());
     }
-    let projection = project(&b);
-    Ok((
-        AppRecord {
-            slug: slug.into(),
-            manifest: b.manifest,
-            revision: b.revision,
-            active_revision: active(&dir)?,
-            files: b.files.into_keys().collect(),
-        },
-        projection,
-    ))
+    let record = AppRecord {
+        slug: slug.into(),
+        manifest: b.manifest.clone(),
+        revision: b.revision.clone(),
+        active_revision: active(&dir)?,
+        files: b.files.keys().cloned().collect(),
+    };
+    Ok((record, b))
 }
 fn listing(root: &Dir) -> AppResult<AppListing> {
     listing_projected(root, &|_| ()).map(|(listing, _)| listing)
@@ -333,7 +447,7 @@ fn identity_and_active(root: &Dir, slug: &str) -> AppResult<(Uuid, Option<String
     slug_ok(slug)?;
     let dir = child(root, slug, false)?;
     if let Some(revision) = active(&dir)? {
-        return Ok((load_revision(&dir, &revision)?.manifest.app_id, Some(revision)));
+        return Ok((verified_revision_identity(&dir, &revision)?, Some(revision)));
     }
     if let Ok(bytes) = read_optional_limit(&dir, MANIFEST, None) {
         if let Ok(manifest) = serde_json::from_slice::<AppManifest>(&bytes) {
@@ -342,6 +456,57 @@ fn identity_and_active(root: &Dir, slug: &str) -> AppResult<(Uuid, Option<String
         }
     }
     Err("no valid app identity".into())
+}
+#[cfg(unix)]
+fn revision_file(dir: &Dir, revision: &str) -> AppResult<Option<RevisionFile>> {
+    use cap_std::fs::MetadataExt;
+    let revisions = child(&child(dir, ".local", false)?, "revisions", false)?;
+    let metadata = revisions
+        .symlink_metadata(format!("{revision}.json"))
+        .map_err(err)?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Ok(None);
+    }
+    Ok(Some(RevisionFile {
+        revision: revision.to_owned(),
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        len: metadata.len(),
+        modified: (metadata.mtime(), metadata.mtime_nsec()),
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
+    }))
+}
+/// The app_id of an active revision. On unix the whole revision is loaded and verified only
+/// when its file is new or has changed since it last passed verification. Elsewhere file
+/// metadata can be set back, so every call verifies the whole revision.
+fn verified_revision_identity(dir: &Dir, revision: &str) -> AppResult<Uuid> {
+    revision_ok(revision)?;
+    #[cfg(unix)]
+    {
+        let file = revision_file(dir, revision)?;
+        if let Some(file) = &file {
+            let verified = VERIFIED_REVISIONS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(id) = verified.get(file) {
+                return Ok(*id);
+            }
+        }
+        let id = load_revision(dir, revision)?.manifest.app_id;
+        // Remember the identity only if the file read is still the file that was stat'ed.
+        if let Some(file) =
+            file.filter(|file| revision_file(dir, revision).ok().flatten().as_ref() == Some(file))
+        {
+            let mut verified = VERIFIED_REVISIONS.lock().unwrap_or_else(|e| e.into_inner());
+            if verified.len() >= MAX_VERIFIED_REVISIONS {
+                verified.clear();
+            }
+            verified.insert(file, id);
+        }
+        Ok(id)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(load_revision(dir, revision)?.manifest.app_id)
+    }
 }
 fn published_identity(root: &Dir, slug: &str) -> AppResult<Uuid> {
     let id = identity(root, slug)?;
@@ -355,16 +520,39 @@ fn published_identity(root: &Dir, slug: &str) -> AppResult<Uuid> {
     Ok(id)
 }
 fn unique(root: &Dir, slug: &str) -> AppResult<AppRecord> {
-    let list = listing(root)?;
-    list.apps
-        .into_iter()
-        .find(|a| a.slug == slug)
-        .ok_or_else(|| {
-            list.diagnostics
-                .into_iter()
-                .find(|d| d.slug == slug)
-                .map_or("app not found".into(), |d| d.message)
-        })
+    unique_with_bundle(root, slug).map(|(record, _)| record)
+}
+/// The catalog record of one app, read without loading any other app's bundle. Other apps
+/// are checked only by identity, which still quarantines a duplicated app_id.
+fn unique_with_bundle(root: &Dir, slug: &str) -> AppResult<(AppRecord, PublishedBundle)> {
+    let mut found = false;
+    let mut others = Vec::new();
+    for entry in root.entries().map_err(err)? {
+        let name = entry
+            .map_err(err)?
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        if name == slug {
+            found = true;
+        } else {
+            others.push(name);
+        }
+    }
+    if !found {
+        return Err("app not found".into());
+    }
+    let (record, b) = record_and_bundle(root, slug)?;
+    if others
+        .iter()
+        .any(|name| identity(root, name).ok() == Some(record.manifest.app_id))
+    {
+        return Err("duplicate app_id".into());
+    }
+    Ok((record, b))
 }
 fn expect(actual: &str, expected: &str) -> AppResult<()> {
     if actual != expected {
@@ -536,12 +724,11 @@ impl AppStore {
         let path = path.to_owned();
         let expected_revision = expected_revision.to_owned();
         self.transaction(move |root| {
-            let app = unique(root, &slug)?;
+            let (app, mut b) = unique_with_bundle(root, &slug)?;
             expect(&app.revision, &expected_revision)?;
             validate_resource_path(&path)?;
             let dir = child(root, &slug, false)?;
-            let mut b = bundle(&dir)?;
-            b.files.insert(path.clone(), bytes.clone());
+            b.files.insert(path.clone(), bytes);
             let manifest: AppManifest = serde_json::from_slice(&b.files[MANIFEST]).map_err(err)?;
             manifest.validate()?;
             if manifest.app_id != app.manifest.app_id {
@@ -555,7 +742,7 @@ impl AppStore {
             {
                 return Err("missing entrypoint or icon".into());
             }
-            atomic(&dir, &path, &bytes)?;
+            atomic(&dir, &path, &b.files[&path])?;
             record(root, &slug)
         })
         .await
@@ -654,10 +841,9 @@ impl AppStore {
     pub async fn publish(&self, slug: &str, expected_revision: &str) -> AppResult<PublishedBundle> {
         let (slug, expected_revision) = (slug.to_owned(), expected_revision.to_owned());
         self.transaction(move |root| {
-            let app = unique(root, &slug)?;
+            let (app, b) = unique_with_bundle(root, &slug)?;
             expect(&app.revision, &expected_revision)?;
             let dir = child(root, &slug, false)?;
-            let b = bundle(&dir)?;
             let local = child(&dir, ".local", true)?;
             let revisions = child(&local, "revisions", true)?;
             let name = format!("{}.json", b.revision);
@@ -667,7 +853,7 @@ impl AppStore {
                     return Err("immutable revision collision".into());
                 }
             } else {
-                atomic(&revisions, &name, &serde_json::to_vec(&b).map_err(err)?)?;
+                atomic(&revisions, &name, &encode_revision(&b)?)?;
             }
             atomic(
                 &local,
@@ -841,14 +1027,15 @@ fn install(root: &Dir, slug: &str, files: &BTreeMap<String, Vec<u8>>) -> AppResu
     result
 }
 fn load_revision(dir: &Dir, revision: &str) -> AppResult<PublishedBundle> {
+    #[cfg(test)]
+    count_full_load(1);
     revision_ok(revision)?;
     let revisions = child(&child(dir, ".local", false)?, "revisions", false)?;
-    let b: PublishedBundle = serde_json::from_slice(&read_optional_limit(
+    let b = decode_revision(&read_optional_limit(
         &revisions,
         &format!("{revision}.json"),
         None,
-    )?)
-    .map_err(err)?;
+    )?)?;
     if b.revision != revision || digest(&b.files) != revision {
         return Err("revision integrity failure".into());
     }
@@ -893,6 +1080,64 @@ fn state(dir: &Dir, scope: &StateScope) -> AppResult<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn take_full_loads() -> [usize; 2] {
+        FULL_LOADS.with(|loads| loads.replace([0; 2]))
+    }
+
+    #[test]
+    fn revision_files_decode_from_base64_strings_or_legacy_byte_arrays() {
+        let decode = |files: serde_json::Value| {
+            decode_revision(
+                &serde_json::to_vec(&serde_json::json!({
+                    "manifest": {"schema_version": 1, "app_id": Uuid::new_v4(), "name": "x"},
+                    "revision": "r",
+                    "files": files,
+                }))
+                .unwrap(),
+            )
+        };
+        let decoded = decode(serde_json::json!({"a": "aGk=", "b": [104, 105]})).unwrap();
+        assert_eq!(decoded.files["a"], b"hi");
+        assert_eq!(decoded.files["b"], b"hi");
+        for invalid in [
+            serde_json::json!({"a": "not base64!"}),
+            serde_json::json!({"a": [256]}),
+            serde_json::json!({"a": 5}),
+        ] {
+            assert!(decode(invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn one_app_operation_does_not_load_other_apps() {
+        let project = tempfile::tempdir().unwrap();
+        let store = AppStore::open(project.path()).await.unwrap();
+        for slug in ["alpha", "beta", "target"] {
+            let app = store.create(slug, slug).await.unwrap();
+            store.publish(slug, &app.revision).await.unwrap();
+        }
+        let root = store.root.clone();
+        listing(&root).unwrap();
+        take_full_loads();
+
+        unique(&root, "target").unwrap();
+        let [drafts, revisions] = take_full_loads();
+        assert_eq!(drafts, 1, "unique read another app's draft");
+        published_identity(&root, "target").unwrap();
+        identity_and_active(&root, "alpha").unwrap();
+        let [later_drafts, later_revisions] = take_full_loads();
+        assert_eq!(later_drafts, 0);
+        // Only unix remembers verified revisions; elsewhere identity verifies every time.
+        #[cfg(unix)]
+        assert_eq!(
+            [revisions, later_revisions],
+            [0, 0],
+            "revisions loaded again"
+        );
+        #[cfg(not(unix))]
+        let _ = (revisions, later_revisions);
+    }
 
     #[tokio::test]
     async fn large_bundle_roundtrips_after_reopen() {

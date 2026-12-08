@@ -16,7 +16,6 @@ import {
 export const APP_IFRAME_SANDBOX = "allow-scripts";
 export const APP_IFRAME_ALLOW = "";
 export const APP_IFRAME_REFERRER_POLICY = "no-referrer";
-export const APP_MAX_HTML_CHARS = 5_000_000;
 
 export const APP_DOCUMENT_CSP = [
   "default-src 'none'",
@@ -84,8 +83,6 @@ export function buildAppDocument(options: BuildAppDocumentOptions): string {
   const { html, channel, generation } = options;
   if (typeof html !== "string")
     throw new AppDocumentError("html must be a string");
-  if (html.length > APP_MAX_HTML_CHARS)
-    throw new AppDocumentError("html too large");
   if (!CHANNEL_RE.test(channel)) throw new AppDocumentError("invalid channel");
   if (!Number.isSafeInteger(generation) || generation < 0) {
     throw new AppDocumentError("invalid generation");
