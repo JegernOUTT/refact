@@ -16,19 +16,25 @@ import ci_tests as ci
 ENGINE_WORKFLOWS = ['agent_engine_check.yml', 'agent_browser_e2e.yml', 'engine_perf.yml']
 # Build-reuse guards for the engine workflows. They statically read run blocks as bash:
 # backslash-newline continuations are joined; simple commands are split at ; & && || | ( ) and
-# keywords; env comes from workflow, job and step `env:`, earlier $GITHUB_ENV/$GITHUB_PATH writes and
-# the run block's own export, unset and assignments.
+# keywords; cargo is a command word, possibly behind NAME=value prefixes and COMMAND_WRAPPERS; env
+# comes from workflow, job and step `env:`, earlier $GITHUB_ENV/$GITHUB_PATH writes and the run
+# block's own export, unset, assignments and `env` wrapper.
 # Residual limits, accepted rather than modelled:
 # - shell functions, eval, bash -c/sh -c strings, sourced files, heredocs, and backslash-newline
 #   inside single quotes;
+# - cargo run by path or behind other wrappers such as exec or command;
 # - env or PATH changes made by `uses:` actions;
-# - errexit beyond `set -e`, `set +e` and pipefail.
+# - errexit beyond `set -e`, `set +e` and pipefail;
+# - `continue-on-error`, which the workflow tests forbid on the compile steps instead.
 # Conservative choices, which can only over-report:
 # - bare lower-case assignments are treated as shell locals;
 # - cargo in non-bash steps is never credited as an earlier build;
-# - credit needs the identical `--test` selection.
-# Unsupported `if:` conditions, and unrecognised uses of $GITHUB_ENV/$GITHUB_PATH in a job that runs
-# cargo, raise ValueError rather than being guessed.
+# - a sudo-wrapped cargo command never shares a build key with an unwrapped one;
+# - an owned-subject provider needs credit from the identical `--test` selection;
+# - a library-test build needs credit from a `--test '*'` or refact-app [[test]] selection, and an
+#   && chain credits only its own later members.
+# Unsupported `if:` conditions, `env` options other than -u before cargo, and unrecognised uses of
+# $GITHUB_ENV/$GITHUB_PATH in a job that runs cargo, raise ValueError rather than being guessed.
 # A binary a step runs straight from target/<profile>/ (optionally under a target triple).
 OWNED_SUBJECT = re.compile(r'target/(?:\$\{\{ matrix\.target \}\}/|[a-z0-9_]+-[a-z0-9_-]+/)?(?:debug|ci-test)/([\w-]+)')
 # Env that only changes how tests run or how output looks; no build script or env!() in the engine graph tracks it.
@@ -38,9 +44,21 @@ TARGET_DIR_ENV = ('CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR')
 CARGO_VALUE_FLAGS = {'--profile', '--target', '--target-dir', '--features', '-F', '-p', '--package', '--exclude',
                      '--test', '--bin', '--example', '--bench', '--manifest-path', '--config', '-Z', '-C', '-j',
                      '--jobs', '--color', '--message-format'}
-# Flags that change what Cargo builds. '+toolchain' records a `cargo +toolchain` override.
-CARGO_BUILD_FLAGS = ('+toolchain', '--workspace', '--profile', '--release', '--target', '--features', '-F',
+# Flags that change what Cargo builds. '+toolchain' records a `cargo +toolchain` override and 'sudo' a
+# sudo wrapper, whose reset environment is not modelled.
+CARGO_BUILD_FLAGS = ('+toolchain', 'sudo', '--workspace', '--profile', '--release', '--target', '--features', '-F',
                      '--all-features', '--no-default-features', '--exclude', '--manifest-path', '--config', '-Z', '-C')
+# Commands that run the command after their options, with the options that take a separate value.
+COMMAND_WRAPPERS = {
+    'xvfb-run': {'-n', '--server-num', '-s', '--server-args', '-e', '--error-file', '-f', '--auth-file',
+                 '-p', '--xauth-protocol', '-w', '--wait'},
+    'env': {'-u', '--unset'},
+    'time': {'-f', '--format', '-o', '--output'},
+    'nice': {'-n', '--adjustment'},
+    'timeout': {'-s', '--signal', '-k', '--kill-after'},
+    'sudo': {'-u', '--user', '-g', '--group', '-h', '--host', '-p', '--prompt', '-C', '--close-from', '-D',
+             '--chdir', '-r', '--role', '-t', '--type', '-T', '--command-timeout', '-U', '--other-user'},
+}
 # Owned-subject providers allowed to do their job's first engine build instead of reusing an earlier one.
 INITIAL_PROVIDERS = {('agent_browser_e2e.yml', 'browser-e2e', 'Build fresh owned browser benchmark subject (dev)')}
 ASSIGNMENT = re.compile(r'([A-Za-z_]\w*)=(.*)', re.S)
@@ -49,16 +67,19 @@ SHELL_OPENERS = {'if', 'while', 'until', 'for', 'case', 'select'}
 SHELL_CLOSERS = {'fi', 'done', 'esac'}
 SHELL_KEYWORDS = SHELL_OPENERS | SHELL_CLOSERS | {'!', '{', '}', 'then', 'else', 'elif', 'do', 'time'}
 GITHUB_FILE = re.compile(r'GITHUB_(?:ENV|PATH)\b')
-CargoCommand = collections.namedtuple('CargoCommand', 'command flags env unconditional')
-Build = collections.namedtuple('Build', 'command flags key unconditional')
+CargoCommand = collections.namedtuple('CargoCommand', 'command flags env unconditional after')
+Build = collections.namedtuple('Build', 'command flags key unconditional after')
 # Suite order of the platform job's launcher smokes, as it was before they reused the integration build.
 PLATFORM_SMOKE_ORDER = [
     ('Run workspace integration tests (Windows)', 'Smoke test the native CLI launcher (Windows)'),
     ('Run workspace integration tests (macOS)', 'Smoke test the native CLI launcher (macOS and Linux ARM)'),
-    ('Run workspace library tests (Linux ARM)', 'Compile workspace integration tests (Linux ARM)'),
-    ('Compile workspace integration tests (Linux ARM)', 'Smoke test the native CLI launcher (macOS and Linux ARM)'),
+    ('Run workspace library tests (Linux ARM)', 'Smoke test the native CLI launcher (macOS and Linux ARM)'),
+    ('Compile workspace integration tests (macOS and Linux ARM)', 'Smoke test the native CLI launcher (macOS and Linux ARM)'),
     ('Smoke test the native CLI launcher (macOS and Linux ARM)', 'Run workspace integration tests (Linux ARM)'),
 ]
+# `cargo test` target selections; without any, it builds every target, library tests included.
+CARGO_TARGET_SELECTION = ('--lib', '--bins', '--bin', '--examples', '--example', '--tests', '--test',
+                          '--benches', '--bench', '--all-targets', '--doc')
 
 
 def logical_lines(run):
@@ -86,13 +107,17 @@ def shell_set(args, pipefail, errexit):
 
 
 def shell_commands(run, pipefail=False):
-    """Yield (tokens, unconditional) for each simple command of a bash run block.
+    """Yield (tokens, unconditional, after) for each simple command of a bash run block.
 
     A command is unconditional when its failure stops the step: errexit is on, it is not inside
     if/while/until/for/case or negated, does not follow && or ||, is not followed by && || or &,
-    and, unless pipefail is set, is not followed by a pipe.
+    and, unless pipefail is set, is not followed by a pipe. `after` holds the yield indices of the
+    earlier commands that must have succeeded for this one to run: the members of its && chain
+    before it, as long as no || came first, each not negated and, unless pipefail is set, last in
+    its pipeline. A line ending in && || or | continues on the next line.
     """
-    depth, errexit = 0, True
+    depth, errexit, count, previous, current = 0, True, 0, ';', []
+    chain, pipeline, broken = [], [], False  # guaranteed chain members, the open pipeline, chain met ||
     for line in logical_lines(run):
         line = re.sub(r'\$\{\{\s*(.*?)\s*\}\}', lambda m: '${{' + m.group(1).replace(' ', '') + '}}', line)
         lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
@@ -101,8 +126,9 @@ def shell_commands(run, pipefail=False):
             tokens = list(lexer)
         except ValueError:
             continue
-        previous, current = ';', []
-        for token in tokens + [';']:
+        if not tokens:
+            continue
+        for token in tokens + ([] if tokens[-1] in ('&&', '||', '|', '|&') else [';']):
             if token not in SHELL_SEPARATORS:
                 current.append(token)
                 continue
@@ -111,11 +137,19 @@ def shell_commands(run, pipefail=False):
                 keyword = current.pop(0)
                 depth += (keyword in SHELL_OPENERS) - (keyword in SHELL_CLOSERS)
                 negated |= keyword == '!'
+                if keyword == 'time' and current[:1] == ['-p']:
+                    current.pop(0)
             if current and current[0] == 'set':
                 pipefail, errexit = shell_set(current[1:], pipefail, errexit)
             if current:
                 yield current, (errexit and depth == 0 and not negated and previous not in ('&&', '||')
-                                and token not in ('&&', '||', '&') and (pipefail or token not in ('|', '|&')))
+                                and token not in ('&&', '||', '&') and (pipefail or token not in ('|', '|&'))), tuple(chain)
+                pipeline.append((count, negated))
+                count += 1
+            if token == '&&' and pipeline and not broken and not any(flag for _, flag in pipeline):
+                chain, pipeline = chain + [index for index, _ in (pipeline if pipefail else pipeline[-1:])], []
+            elif token not in ('|', '|&'):
+                chain, pipeline, broken = [], [], token == '||' or (token == '&&' and broken)
             previous, current = token, []
 
 
@@ -138,15 +172,52 @@ def cargo_flags(args):
     return flags
 
 
+def command_start(tokens):
+    """Return (index, env, wrappers, unsupported) for the command word of a simple command.
+
+    The command word follows NAME=value prefixes and COMMAND_WRAPPERS with their options (`timeout`
+    also takes a duration); index is None when there is none. env holds what the prefixes, `env
+    NAME=value` and `env -u NAME` (as None) set for it; unsupported lists other `env` options.
+    """
+    index, env, wrappers, unsupported = 0, {}, [], []
+    while index < len(tokens):
+        token, match = tokens[index], ASSIGNMENT.fullmatch(tokens[index])
+        if match and wrappers[-1:] in ([], ['env']):
+            env[match.group(1)] = match.group(2)
+            index += 1
+            continue
+        if token not in COMMAND_WRAPPERS:
+            return index, env, wrappers, unsupported
+        wrappers.append(token)
+        index += 1
+        while index < len(tokens) and tokens[index].startswith('-'):
+            option, index = tokens[index], index + 1
+            if option == '--':
+                break
+            name, has_value, value = option.partition('=')
+            takes_value = name in COMMAND_WRAPPERS[token] and not has_value
+            if token == 'env' and takes_value:
+                env[tokens[index] if index < len(tokens) else ''] = None
+            elif token == 'env' and name in COMMAND_WRAPPERS['env']:
+                env[value] = None
+            elif token == 'env':
+                unsupported.append(option)
+            index += takes_value
+        index += token == 'timeout'  # the duration
+    return None, env, wrappers, unsupported
+
+
 def cargo_invocations(run, pipefail=False):
     """Return a CargoCommand for each `cargo test`/`cargo build` command of a bash run block.
 
-    env holds what the run block sets before the command: `export NAME=value`, `unset NAME`
-    (recorded as None), bare upper-case `NAME=value` (lower-case names are shell locals, not
-    environment), and the inline `NAME=value cargo ...` prefix.
+    cargo counts only as the command word (see command_start), never as an argument such as in
+    `echo cargo test`. env holds what the run block sets before the command: `export NAME=value`,
+    `unset NAME` (recorded as None), bare upper-case `NAME=value` (lower-case names are shell locals,
+    not environment), the inline `NAME=value cargo ...` prefix and an `env` wrapper's settings.
+    after holds the indices of earlier invocations that its && chain guarantees succeeded.
     """
-    invocations, block_env = [], {}
-    for tokens, unconditional in shell_commands(run, pipefail):
+    invocations, block_env, positions = [], {}, {}
+    for index, (tokens, unconditional, after) in enumerate(shell_commands(run, pipefail)):
         assignments = [ASSIGNMENT.fullmatch(token) for token in tokens]
         if tokens[0] == 'export':
             block_env.update(match.groups() for match in assignments[1:] if match)
@@ -154,9 +225,13 @@ def cargo_invocations(run, pipefail=False):
             block_env.update((name, None) for name in tokens[1:] if re.fullmatch(r'[A-Za-z_]\w*', name))
         elif all(assignments):
             block_env.update(match.groups() for match in assignments if match.group(1).isupper())
-        elif 'cargo' in tokens:
-            start = tokens.index('cargo')
-            env = {**block_env, **dict(match.groups() for match in assignments[:start] if match)}
+        else:
+            start, command_env, wrappers, unsupported = command_start(tokens)
+            if start is None or tokens[start] != 'cargo':
+                continue
+            if unsupported:
+                raise ValueError(f"unsupported env option before cargo: {' '.join(tokens)}")
+            env = {**block_env, **command_env}
             args, global_args = tokens[start + 1:], []
             while args and args[0].startswith(('+', '-')):  # toolchain override and global flags
                 global_args.append(args.pop(0))
@@ -168,7 +243,10 @@ def cargo_invocations(run, pipefail=False):
             if args[:end] and args[0] in ('test', 'build'):
                 flags = cargo_flags([arg for arg in global_args if not arg.startswith('+')] + args[1:end])
                 flags.update({'+toolchain': [arg for arg in global_args if arg.startswith('+')]} if global_args else {})
-                invocations.append(CargoCommand(args[0], flags, env, unconditional))
+                flags.update({'sudo': [True]} if 'sudo' in wrappers else {})
+                positions[index] = len(invocations)
+                invocations.append(CargoCommand(args[0], flags, env, unconditional,
+                                                tuple(positions[i] for i in after if i in positions)))
     return invocations
 
 
@@ -198,7 +276,7 @@ def github_file_writes(run):
         if not GITHUB_FILE.search(line):
             continue
         found = []
-        for tokens, _ in shell_commands(line):
+        for tokens, _, _ in shell_commands(line):
             redirect = next((i for i, token in enumerate(tokens) if token in ('>', '>>')), None)
             target = tokens[redirect + 1] if redirect is not None and redirect + 1 < len(tokens) else ''
             content = None
@@ -281,7 +359,7 @@ def build_steps(workflow, job, os_name):
             packages = tuple(sorted(command.flags.get('-p', []) + command.flags.get('--package', [])))
             flags = tuple((name, tuple(map(str, command.flags.get(name, [])))) for name in CARGO_BUILD_FLAGS)
             builds.append(Build(command.command, command.flags, (packages, flags, cwd, target_dir, build_env),
-                                command.unconditional and bash))
+                                command.unconditional and bash, command.after if bash else ()))
         yield step, run, used, builds
         for kind, entry in writes:
             if kind == 'GITHUB_PATH':
@@ -359,6 +437,53 @@ def cargo_resolution_violations(text, workflow_name=None):
                     first = groups.setdefault(build.key[0], (build.key[1:], label))
                     if first[0] != build.key[1:]:
                         violations.append(f'{label}: cargo build key (flags, directories or env) differs from {first[1]}')
+    return violations
+
+
+def refact_app_tests():
+    """refact-app's declared [[test]] targets. They link refact-app, so the plain refact-lsp library."""
+    import tomllib
+    manifest = tomllib.loads((ci.ROOT / 'refact-agent/engine/crates/refact-app/Cargo.toml').read_text())
+    return {test['name'] for test in manifest.get('test', [])}
+
+
+def library_build_order_violations(text, workflow_name=None):
+    """A workspace library-test build must follow a same-OS workspace integration-test build of its key.
+
+    Both builds compile the plain refact-lsp library, identically, and add their own test harnesses.
+    Run first, the integration-test build compiles that library alone. A library-test build (`--lib`,
+    `--tests`, `--all-targets` or no target selection) without that predecessor compiles the library
+    next to refact-lsp's library-test harness, and together they exhaust a 16 GB runner. Credit comes
+    only from a `cargo test --workspace` with the identical build key whose `--test` selection builds
+    the library: `'*'` or one of refact_app_tests(). It must be unconditional in an earlier step or
+    earlier in the same step, or precede the library-test build in its && chain.
+    """
+    import yaml
+    workflow = yaml.safe_load(text)
+    warming = {'*'} | refact_app_tests()
+
+    def warms(build):
+        return (build.command == 'test' and bool(build.flags.get('--workspace'))
+                and bool(set(build.flags.get('--test', [])) & warming))
+
+    violations = []
+    for job_name, job in workflow['jobs'].items():
+        for os_name in job_oses(job):
+            built = set()
+            for step, _, _, builds in build_steps(workflow, job, os_name):
+                label = f"{job_name}/{step.get('name', '?')} on {os_name}"
+                for build in builds:
+                    if build.command != 'test' or not build.flags.get('--workspace'):
+                        continue
+                    selected = {name for name in CARGO_TARGET_SELECTION if build.flags.get(name)}
+                    library_tests = not selected or bool(selected & {'--lib', '--tests', '--all-targets'})
+                    chained = {builds[index].key for index in build.after if warms(builds[index])}
+                    if library_tests and build.key not in built | chained:
+                        violations.append(f'{label}: workspace library-test build with no earlier workspace '
+                                          'integration-test build of the same key on this OS that builds refact-app '
+                                          "tests compiles the plain library next to refact-lsp's library-test harness")
+                    if warms(build) and build.unconditional:
+                        built.add(build.key)
     return violations
 
 
@@ -628,8 +753,8 @@ class InventoryTests(unittest.TestCase):
     def test_platform_cli_launcher_smoke_reuses_each_os_integration_build(self):
         import yaml
         text = (ci.ROOT / '.github/workflows/agent_engine_check.yml').read_text()
-        # Linux ARM compiles its integration tests before the smoke so the smoke stays a bounded
-        # no-op there too, while the suites keep their order.
+        # macOS and Linux ARM compile their integration tests before their library tests, so the smoke
+        # stays a bounded no-op on Linux ARM too, while the suites keep their order.
         self.assertEqual(platform_smoke_order_violations(text), [])
         job = yaml.safe_load(text)['jobs']['platform-tests']
         for os_name in job_oses(job):
@@ -653,9 +778,10 @@ class InventoryTests(unittest.TestCase):
                 return text
             return mutate
 
-        arm_compile = 'Compile workspace integration tests (Linux ARM)'
+        arm_compile = 'Compile workspace integration tests (macOS and Linux ARM)'
         arm_line = "cargo test --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run\n"
-        arm_env = f"name: {arm_compile}\n        if: startsWith(matrix.os, 'ubuntu')\n        env:\n"
+        arm_if = "${{ !startsWith(matrix.os, 'windows') }}"
+        arm_env = f"name: {arm_compile}\n        if: {arm_if}\n        timeout-minutes: 120\n        env:\n"
         windows_smoke = 'Smoke test the native CLI launcher (Windows)'
         windows_env = (f"name: {windows_smoke}\n        if: startsWith(matrix.os, 'windows')\n"
                        "        timeout-minutes: 45\n        env:\n")
@@ -666,6 +792,13 @@ class InventoryTests(unittest.TestCase):
         benchmark = '          set -o pipefail\n          evidence="$GITHUB_WORKSPACE/.refact/verification/'
         unix_smoke = ("cargo test --locked --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run\n"
                       '          binary="target/${{ matrix.target }}/ci-test/refact"\n')
+        check_test_line = "          cargo test --workspace --profile ci-test --test '*' --no-run\n"
+        check_compile = ('      - name: Compile workspace integration tests\n        timeout-minutes: 120\n        shell: bash\n'
+                         '        run: |\n          export GITHUB_SHA="$REFACT_SOURCE_SHA"\n' + check_test_line + '\n')
+        check_lib_compile = '          cargo test --workspace --profile ci-test --lib --no-run\n'
+        check_lib_compile_step = ('      - name: Compile workspace library tests\n        timeout-minutes: 120\n        shell: bash\n'
+                                  '        run: |\n          export GITHUB_SHA="$REFACT_SOURCE_SHA"\n' + check_lib_compile + '\n')
+        check_lib_run = '          cargo test --workspace --profile ci-test --lib 2>&1 | tee test-output.txt\n'
         mutations = [
             ('daemon binary from cargo build', owned_subject_violations, check, replace((
                 "cargo test --locked --workspace --profile ci-test --test '*' --no-run\n          test -x target/ci-test/refact\n",
@@ -675,11 +808,14 @@ class InventoryTests(unittest.TestCase):
                 'cargo build --locked --bin refact-lsp --profile ci-test\n'))),
             ('smoke without test -x', owned_subject_violations, check,
              replace(('ci-test/refact"\n          test -x "$binary"\n', 'ci-test/refact"\n'))),
+            ('daemon binary provider only echoes cargo', owned_subject_violations, check, replace((
+                "cargo test --locked --workspace --profile ci-test --test '*' --no-run\n          test -x target/ci-test/refact\n",
+                "echo cargo test --locked --workspace --profile ci-test --test '*' --no-run\n          test -x target/ci-test/refact\n"))),
             ('benchmark subject from cargo build', owned_subject_violations, browser,
              replace(('cargo test --locked --workspace --test it --no-run\n', 'cargo build --locked --bin refact-lsp\n'))),
             # Reuse-only providers: the ARM smoke would compile the cold integration build under its timeout.
-            ('ARM precompile runs on macOS instead', owned_subject_violations, check,
-             replace((arm_env, arm_env.replace("'ubuntu'", "'macos'")))),
+            ('ARM precompile runs on macOS only', owned_subject_violations, check,
+             replace((arm_env, arm_env.replace(arm_if, "startsWith(matrix.os, 'macos')")))),
             ('ARM precompile deleted', owned_subject_violations, check,
              lambda text: re.sub(rf'(?ms)^      - name: {re.escape(arm_compile)}\n.*?(?=^      - )', '', text, count=1)),
             ('ARM precompile into another target dir', owned_subject_violations, check,
@@ -721,6 +857,8 @@ class InventoryTests(unittest.TestCase):
             # step (like the ARM layout), but it would reorder the suites.
             ('Windows smoke above the Windows integration run', platform_smoke_order_violations, check,
              lambda text: move_step(text, windows_smoke, 'Run workspace integration tests (Windows)')),
+            ('Linux ARM library tests after the smoke', platform_smoke_order_violations, check,
+             lambda text: move_step(text, 'Run workspace library tests (Linux ARM)', 'Run workspace integration tests (Linux ARM)')),
             ('daemon E2E without --workspace', cargo_resolution_violations, check, replace((
                 'PYTHON3=python3 cargo test --workspace --profile ci-test --test it',
                 'PYTHON3=python3 cargo test --profile ci-test --test it'))),
@@ -751,7 +889,8 @@ class InventoryTests(unittest.TestCase):
             ('benchmark prepends to GITHUB_PATH', cargo_resolution_violations, browser,
              replace((benchmark, '          echo "$HOME/.local/bin" >> "$GITHUB_PATH"\n' + benchmark))),
         ]
-        guards = (owned_subject_violations, cargo_resolution_violations, platform_smoke_order_violations)
+        guards = (owned_subject_violations, cargo_resolution_violations, platform_smoke_order_violations,
+                  library_build_order_violations)
         for label, guard, name, mutate in mutations:
             with self.subTest(mutation=label):
                 mutated = mutate(texts[name])
@@ -769,8 +908,12 @@ class InventoryTests(unittest.TestCase):
             ('browser E2E with NO_COLOR', browser,
              replace((browser_e2e, browser_e2e.replace('xvfb-run -a cargo', 'NO_COLOR=1 xvfb-run -a cargo')))),
             ('ARM precompile after success()', check, replace((
-                arm_env, arm_env.replace("if: startsWith(matrix.os, 'ubuntu')",
-                                         "if: ${{ success() && startsWith(matrix.os, 'ubuntu') }}")))),
+                arm_env, arm_env.replace(arm_if, "${{ success() && !startsWith(matrix.os, 'windows') }}")))),
+            ('integration build earlier in the library compile step', check,
+             replace((check_compile, ''), (check_lib_compile, check_test_line + check_lib_compile))),
+            # `A && B` runs B only after A succeeded, though A alone is not unconditional.
+            ('library run chained after the integration build', check, replace(
+                (check_compile + check_lib_compile_step, ''), (check_lib_run, check_test_line[:-1] + ' && ' + check_lib_run.lstrip()))),
             ('browser job RUSTFLAGS for every step', browser, replace(
                 (browser_job_env, browser_job_env.replace('    steps:', '      RUSTFLAGS: "-C debuginfo=1"\n    steps:')))),
         ]
@@ -780,6 +923,141 @@ class InventoryTests(unittest.TestCase):
                 self.assertNotEqual(mutated, texts[name])
                 for guard in guards:
                     self.assertEqual(guard(mutated, name), [], guard.__name__)
+
+    def test_workspace_library_tests_follow_each_os_integration_build(self):
+        import yaml
+        texts = {name: (ci.ROOT / '.github/workflows' / name).read_text() for name in ENGINE_WORKFLOWS}
+        for name, text in texts.items():
+            with self.subTest(workflow=name):
+                self.assertEqual(library_build_order_violations(text, name), [])
+        check = texts['agent_engine_check.yml']
+        jobs = yaml.safe_load(check)['jobs']
+        precompile = 'Compile workspace integration tests (macOS and Linux ARM)'
+        # Every compile step keeps its own budget, and its failure stops the job before later builds.
+        for job, name in [('check', 'Compile workspace integration tests'), ('check', 'Compile workspace library tests'),
+                          ('platform-tests', 'Compile workspace integration tests (Windows)'),
+                          ('platform-tests', 'Compile workspace library tests (Windows)'), ('platform-tests', precompile)]:
+            step = next(step for step in jobs[job]['steps'] if step.get('name') == name)
+            self.assertEqual(step['timeout-minutes'], 120, name)
+            self.assertNotIn('continue-on-error', step)
+        steps = {step.get('name'): step for step in jobs['platform-tests']['steps']}
+        self.assertEqual(steps[precompile]['if'], "${{ !startsWith(matrix.os, 'windows') }}")
+        for name in ['Run workspace library tests (macOS)', 'Run workspace library tests (Linux ARM)',
+                     'Run workspace integration tests (macOS)', 'Run workspace integration tests (Linux ARM)']:
+            self.assertEqual(steps[name]['env'], steps[precompile]['env'], name)
+        # Credit comes from builds of refact-app's tests, which link the plain refact-lsp library.
+        import tomllib
+        app = tomllib.loads((ci.ROOT / 'refact-agent/engine/crates/refact-app/Cargo.toml').read_text())
+        self.assertIn('refact-lsp', app['dependencies'])
+        self.assertTrue(refact_app_tests())
+
+        def replace(before, after):
+            def mutate(text):
+                self.assertEqual(text.count(before), 1, before)
+                return text.replace(before, after)
+            return mutate
+
+        precompile_if = f"name: {precompile}\n        if: ${{{{ !startsWith(matrix.os, 'windows') }}}}\n"
+        precompile_line = "cargo test --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run\n"
+        windows_compile = ("name: Compile workspace integration tests (Windows)\n        if: startsWith(matrix.os, 'windows')\n"
+                           '        timeout-minutes: 120\n        env:\n          RUST_MIN_STACK: "67108864"\n'
+                           '          REFACT_GUI_DIR: ${{ github.workspace }}\\refact-agent\\gui\n'
+                           '          CMAKE_POLICY_DEFAULT_CMP0091: NEW\n          CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded\n'
+                           '        shell: bash\n        run: |\n          export GITHUB_SHA="$REFACT_SOURCE_SHA"\n'
+                           "          cargo test --locked --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run\n")
+
+        def windows_compile_with(before, after):
+            return replace(windows_compile, windows_compile.replace(before, after))
+
+        check_lib = ['check/Compile workspace library tests on ubuntu-22.04', 'check/Run workspace library tests on ubuntu-22.04']
+        windows_lib = ['platform-tests/Compile workspace library tests (Windows) on windows-latest',
+                       'platform-tests/Run workspace library tests (Windows) on windows-latest']
+        macos_lib = ['platform-tests/Run workspace library tests (macOS) on macos-15']
+        arm_lib = ['platform-tests/Run workspace library tests (Linux ARM) on ubuntu-24.04-arm']
+        mutations = [
+            # The orders this guard replaced: each library-test build compiled the plain library itself.
+            ('old check-job order', check_lib,
+             lambda text: move_step(text, 'Compile workspace integration tests', 'Run workspace integration tests')),
+            ('old Windows order', windows_lib,
+             lambda text: move_step(text, 'Compile workspace integration tests (Windows)', 'Run workspace integration tests (Windows)')),
+            ('old Linux ARM order', arm_lib, lambda text: move_step(text, 'Run workspace library tests (Linux ARM)', precompile)),
+            ('macOS library tests without the precompile', macos_lib,
+             lambda text: move_step(text, 'Run workspace library tests (macOS)', precompile)),
+            ('precompile dropped for macOS', macos_lib,
+             replace(precompile_if, precompile_if.replace("${{ !startsWith(matrix.os, 'windows') }}", "startsWith(matrix.os, 'ubuntu')"))),
+            ('precompile dropped for Linux ARM', arm_lib,
+             replace(precompile_if, precompile_if.replace("${{ !startsWith(matrix.os, 'windows') }}", "startsWith(matrix.os, 'macos')"))),
+            ('precompile deleted', macos_lib + arm_lib,
+             lambda text: re.sub(rf'(?ms)^      - name: {re.escape(precompile)}\n.*?(?=^      - )', '', text, count=1)),
+            ('precompile into another target dir', macos_lib + arm_lib,
+             replace(precompile_line, precompile_line.replace(' --no-run', ' --target-dir "$RUNNER_TEMP/x" --no-run'))),
+            ('precompile failure ignored', macos_lib + arm_lib, replace(precompile_line, precompile_line[:-1] + ' || true\n')),
+            ('Windows integration build without REFACT_GUI_DIR', windows_lib,
+             windows_compile_with('          REFACT_GUI_DIR: ${{ github.workspace }}\\refact-agent\\gui\n', '')),
+            # The witness must build refact-app's tests; storage_hygiene is a refact-agents-core test.
+            ("Windows integration build of another crate's test", windows_lib,
+             windows_compile_with("--test '*'", '--test storage_hygiene')),
+            ("macOS and Linux ARM integration build of another crate's test", macos_lib + arm_lib,
+             replace(precompile_line, precompile_line.replace("--test '*'", '--test storage_hygiene'))),
+            ('Windows integration build only echoed', windows_lib,
+             windows_compile_with('          cargo test --locked', '          echo cargo test --locked')),
+            ('check job builds every test target at once', ['check/Compile workspace integration tests on ubuntu-22.04'] + check_lib,
+             replace("cargo test --workspace --profile ci-test --test '*' --no-run\n", 'cargo test --workspace --profile ci-test --no-run\n')),
+        ]
+        for label, expected, mutate in mutations:
+            with self.subTest(mutation=label):
+                mutated = mutate(check)
+                self.assertNotEqual(mutated, check)
+                found = library_build_order_violations(mutated, 'agent_engine_check.yml')
+                self.assertEqual(sorted(violation.split(': ', 1)[0] for violation in found), sorted(expected))
+
+    def test_cargo_invocations_take_cargo_only_as_a_command_word(self):
+        recognised = {
+            'cargo test --workspace': {},
+            'FOO=1 cargo test': {'FOO': '1'},
+            'xvfb-run -a cargo test --workspace --test it': {},
+            'xvfb-run -a -s "-screen 0 1280x1024x24" cargo test': {},
+            'NO_COLOR=1 xvfb-run --auto-servernum cargo test': {'NO_COLOR': '1'},
+            'env FOO=1 cargo test': {'FOO': '1'},
+            'env -u FOO BAR=2 cargo test': {'FOO': None, 'BAR': '2'},
+            'env --unset=FOO cargo test': {'FOO': None},
+            'time cargo test': {},
+            'time -p cargo test': {},
+            'nice -n 10 cargo test': {},
+            'timeout --signal=KILL 2h cargo test': {},
+            'nice timeout -k 5 30m xvfb-run -a cargo test': {},
+            'sudo -E cargo test': {},
+        }
+        for run, env in recognised.items():
+            with self.subTest(run=run):
+                [invocation] = cargo_invocations(run)
+                self.assertEqual((invocation.command, invocation.env), ('test', env))
+        for run in ['echo cargo test --workspace --no-run', 'printf "%s\\n" cargo test', 'grep -c cargo test-output.txt',
+                    'python3 tools/run.py cargo test', 'xvfb-run -a FOO=1 cargo test', 'env -i python3 build.py']:
+            with self.subTest(ignored=run):
+                self.assertEqual(cargo_invocations(run), [])
+        with self.assertRaises(ValueError):
+            cargo_invocations('env -i cargo test')
+        # sudo resets the environment, so its build never shares a key with an unwrapped one.
+        self.assertEqual([command.flags.get('sudo') for command in cargo_invocations('sudo cargo test\ncargo test')],
+                         [[True], None])
+        # A later member of an && chain runs only after the earlier ones succeeded.
+        chains = {
+            "cargo test --test '*' --no-run && cargo test --lib && cargo test --doc": [(), (0,), (0, 1)],
+            "cargo test --test '*' --no-run &&\n  cargo test --lib": [(), (0,)],
+            "cargo test --test '*' --no-run\ncargo test --lib": [(), ()],
+            "cargo test --test '*' --no-run; cargo test --lib": [(), ()],
+            "cargo test --test '*' --no-run || cargo test --test it && cargo test --lib": [(), (), ()],
+            "! cargo test --test '*' --no-run && cargo test --lib": [(), ()],
+            "cargo test --test '*' --no-run | tee log && cargo test --lib": [(), ()],
+            "set -o pipefail\ncargo test --test '*' --no-run | tee log && cargo test --lib": [(), (0,)],
+        }
+        for run, after in chains.items():
+            with self.subTest(chain=run):
+                self.assertEqual([command.after for command in cargo_invocations(run)], after)
+        # Neither is unconditional for later steps: when the first fails, bash skips the second and carries on.
+        self.assertEqual([command.unconditional for command in cargo_invocations("cargo test --test '*' --no-run &&\n  cargo test --lib")],
+                         [False, False])
 
     def test_inventory_contract(self):
         data = ci.load_inventory()

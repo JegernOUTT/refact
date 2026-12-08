@@ -124,6 +124,16 @@ jobs:
           shared-key: ci-test-linux-x64
           cache-bin: false
 
+      # Integration tests compile first, so the plain refact-lsp library (identical in both builds)
+      # compiles on its own; the library-test build then only adds the test harnesses. Compiled
+      # together, that library and refact-lsp's library-test harness exhaust the runner's memory.
+      - name: Compile workspace integration tests
+        timeout-minutes: 120
+        shell: bash
+        run: |
+          export GITHUB_SHA="$REFACT_SOURCE_SHA"
+          cargo test --workspace --profile ci-test --test '*' --no-run
+
       - name: Compile workspace library tests
         timeout-minutes: 120
         shell: bash
@@ -140,13 +150,6 @@ jobs:
           set -o pipefail
           cargo test --workspace --profile ci-test --lib 2>&1 | tee test-output.txt
           python ../../tools/dev/ci_tests.py verify-output test-output.txt
-
-      - name: Compile workspace integration tests
-        timeout-minutes: 120
-        shell: bash
-        run: |
-          export GITHUB_SHA="$REFACT_SOURCE_SHA"
-          cargo test --workspace --profile ci-test --test '*' --no-run
 
       - name: Run workspace integration tests
         env:
@@ -318,6 +321,21 @@ jobs:
           shared-key: ci-test-${{ matrix.target }}-consistent-msvc-crt-v1
           cache-bin: false
 
+      # As in the check job, each OS compiles its integration tests before its library tests, so the
+      # plain refact-lsp library never compiles next to refact-lsp's library-test harness.
+      - name: Compile workspace integration tests (Windows)
+        if: startsWith(matrix.os, 'windows')
+        timeout-minutes: 120
+        env:
+          RUST_MIN_STACK: "67108864"
+          REFACT_GUI_DIR: ${{ github.workspace }}\refact-agent\gui
+          CMAKE_POLICY_DEFAULT_CMP0091: NEW
+          CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
+        shell: bash
+        run: |
+          export GITHUB_SHA="$REFACT_SOURCE_SHA"
+          cargo test --locked --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run
+
       - name: Compile workspace library tests (Windows)
         if: startsWith(matrix.os, 'windows')
         timeout-minutes: 120
@@ -346,6 +364,19 @@ jobs:
           cargo test --workspace --profile ci-test --lib --target ${{ matrix.target }} -- --nocapture --test-threads=1 2>&1 | tee test-output.txt
           python ../../tools/dev/ci_tests.py verify-output test-output.txt
 
+      # The macOS and Linux ARM library tests, integration runs and launcher smoke below reuse this
+      # build; their env must match it.
+      - name: Compile workspace integration tests (macOS and Linux ARM)
+        if: ${{ !startsWith(matrix.os, 'windows') }}
+        timeout-minutes: 120
+        env:
+          RUST_MIN_STACK: "67108864"
+          OPENSSL_STATIC: "1"
+        shell: bash
+        run: |
+          export GITHUB_SHA="$REFACT_SOURCE_SHA"
+          cargo test --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run
+
       - name: Run workspace library tests (macOS)
         if: startsWith(matrix.os, 'macos')
         env:
@@ -369,19 +400,6 @@ jobs:
           set -o pipefail
           cargo test --workspace --profile ci-test --lib --target ${{ matrix.target }} 2>&1 | tee test-output.txt
           python ../../tools/dev/ci_tests.py verify-output test-output.txt
-
-      - name: Compile workspace integration tests (Windows)
-        if: startsWith(matrix.os, 'windows')
-        timeout-minutes: 120
-        env:
-          RUST_MIN_STACK: "67108864"
-          REFACT_GUI_DIR: ${{ github.workspace }}\refact-agent\gui
-          CMAKE_POLICY_DEFAULT_CMP0091: NEW
-          CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
-        shell: bash
-        run: |
-          export GITHUB_SHA="$REFACT_SOURCE_SHA"
-          cargo test --locked --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run
 
       - name: Run workspace integration tests (Windows)
         if: startsWith(matrix.os, 'windows')
@@ -409,16 +427,6 @@ jobs:
           set -o pipefail
           cargo test --workspace --profile ci-test --test '*' --target ${{ matrix.target }} 2>&1 | tee test-output.txt
           python ../../tools/dev/ci_tests.py verify-output test-output.txt
-
-      - name: Compile workspace integration tests (Linux ARM)
-        if: startsWith(matrix.os, 'ubuntu')
-        env:
-          RUST_MIN_STACK: "67108864"
-          OPENSSL_STATIC: "1"
-        shell: bash
-        run: |
-          export GITHUB_SHA="$REFACT_SOURCE_SHA"
-          cargo test --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run
 
       # The launcher is a binary of the integration-test build above, so this cargo test is a
       # no-op; `cargo build` would recompile refact-lsp without dev-dependency features.
