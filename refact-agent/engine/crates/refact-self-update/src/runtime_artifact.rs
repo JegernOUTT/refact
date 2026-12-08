@@ -192,6 +192,22 @@ fn read_tar(bytes: &[u8], name: &str, size: u64) -> ContractResult<Vec<u8>> {
     )?;
     Ok(result)
 }
+pub(crate) fn extract_release_binary(bytes: &[u8], target: &str) -> ContractResult<Vec<u8>> {
+    let limit = 512 * 1024 * 1024;
+    if target.contains("windows") {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+        require(archive.len() == 1, "zip must contain exactly one member")?;
+        let size = archive.by_index(0).map_err(|e| e.to_string())?.size();
+        require(size > 0 && size <= limit, "release executable exceeds size limit")?;
+        read_zip(bytes, "refact.exe", size)
+    } else {
+        let mut archive = tar::Archive::new(flate2::bufread::GzDecoder::new(Cursor::new(bytes)));
+        let size = io(io(archive.entries())?.raw(true).next().ok_or("runtime member missing")?)?.size();
+        require(size > 0 && size <= limit, "release executable exceeds size limit")?;
+        read_tar(bytes, "refact", size)
+    }
+}
+
 fn zip_field<const N: usize>(bytes: &[u8], offset: usize) -> ContractResult<[u8; N]> {
     let end = offset.checked_add(N).ok_or("zip offset overflow")?;
     bytes

@@ -107,6 +107,7 @@ pub struct DaemonState {
     pub daemon_dir: PathBuf,
     cron_pending: Arc<SyncRwLock<HashMap<String, u64>>>,
     pub update_state: Mutex<DaemonUpdateState>,
+    pub(super) engine_update: Mutex<super::engine_update::Approval>,
     pub(crate) runtime_stage_key: Mutex<Option<crate::daemon::runtime_coordinator::StageKey>>,
     pub update_check_cache:
         Mutex<Option<(std::time::Instant, refact_self_update::UpdateCheckInfo)>>,
@@ -322,6 +323,7 @@ impl DaemonState {
 
             cron_pending,
             update_state: Mutex::new(DaemonUpdateState::default()),
+            engine_update: Mutex::new(super::engine_update::Approval::default()),
             runtime_stage_key: Mutex::new(None),
             update_check_cache: Mutex::new(None),
             update_task: Mutex::new(None),

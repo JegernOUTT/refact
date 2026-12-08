@@ -38,6 +38,8 @@ pub mod state;
 pub mod supervisor;
 #[cfg(test)]
 mod test_support;
+pub(crate) mod update_preview;
+mod engine_update;
 pub mod web;
 
 #[cfg(not(test))]
@@ -242,6 +244,7 @@ pub(crate) async fn run_daemon_entry_with_paths(
         paths.daemon_dir_path.clone(),
         actual_addr.port(),
     );
+    state.supervisor.set_daemon_bind(actual_addr.ip().to_string());
     state.load_projects(paths.projects_json_path.clone()).await;
     let mut shutdown_rx = state.shutdown_receiver();
     let server = match server::prepare(listener, state.clone(), actual_addr.port()) {
@@ -252,7 +255,9 @@ pub(crate) async fn run_daemon_entry_with_paths(
         }
     };
     let mut server_task = tokio::spawn(server);
-    let info = state.daemon_info(actual_addr.port(), actual_addr.ip().to_string());
+    let mdns_advertisement = mdns::MdnsAdvertisement::start(&config, actual_addr.ip(), actual_addr.port());
+    let mut info = state.daemon_info(actual_addr.port(), actual_addr.ip().to_string());
+    if mdns_advertisement.is_none() { info.urls.mdns.clear(); }
     if let Err(error) = state::write_daemon_info_atomic(&paths.daemon_json_path, &info).await {
         eprintln!("{error}");
         state.request_shutdown("daemon discovery write failed".to_string());
@@ -276,9 +281,6 @@ pub(crate) async fn run_daemon_entry_with_paths(
             serde_json::json!({"port": actual_addr.port()}),
         )
         .await;
-
-    let mdns_advertisement =
-        mdns::MdnsAdvertisement::start(&config, actual_addr.ip(), actual_addr.port());
 
     let cron_clock_task = cron_clock::spawn(state.clone());
     let idle_task = idle::spawn(state.clone());

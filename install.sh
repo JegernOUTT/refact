@@ -490,8 +490,8 @@ fi
 if [ "$refact_ready" -eq 0 ]; then
     activation_shell=$(basename "${SHELL:-sh}")
     case "$activation_shell" in
-        fish) activation_line="fish_add_path \"\$HOME/.refact/bin\"; refact ui" ;;
-        *) activation_line="export PATH=\"\$HOME/.refact/bin:\$PATH\" && refact ui" ;;
+        fish) activation_line="fish_add_path \"\$HOME/.refact/bin\"; refact --background" ;;
+        *) activation_line="export PATH=\"\$HOME/.refact/bin:\$PATH\" && refact --background" ;;
     esac
     info "Run this in your current terminal:"
     info "  $activation_line"
@@ -503,6 +503,6 @@ if [ "$refact_ready" -eq 0 ]; then
 else
     info "Open Refact with:"
 fi
-info "  refact ui"
+info "  refact --background"
 info "Update Refact with:"
 info "  refact self-update"

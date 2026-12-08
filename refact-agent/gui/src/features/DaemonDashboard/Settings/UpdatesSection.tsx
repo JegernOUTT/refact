@@ -6,11 +6,14 @@ import {
   Badge,
   Button,
   FieldError,
+  FieldText,
   SettingItem,
   Surface,
 } from "../../../components/ui";
 import {
   useGetDaemonUpdateStatusQuery,
+  usePrepareEngineUpdateMutation,
+  useConfirmEngineUpdateMutation,
   useInstallDaemonUpdateMutation,
   useDaemonUpdateOffer,
 } from "../../../services/refact/daemon";
@@ -28,6 +31,113 @@ function errorMessage(error: unknown, fallback: string): string {
     }
   }
   return fallback;
+}
+
+function EngineUpdate({ instance }: { instance: string }) {
+  const [source, setSource] = useState("");
+  const [prepare, preview] = usePrepareEngineUpdateMutation();
+  const [confirm, install] = useConfirmEngineUpdateMutation();
+  const busy = preview.isLoading || install.isLoading;
+  const report =
+    preview.originalArgs?.source === source.trim() ? preview.data : undefined;
+  const candidate = report?.candidate;
+  const installResult = install.data;
+  const approval = report?.approval;
+
+  return (
+    <>
+      <SettingItem
+        title="Install a specific engine"
+        description="Keep the daemon version unchanged. Preview an exact GitHub release or an absolute path on this machine."
+        control={
+          <>
+            <FieldText
+              aria-label="Engine version or local build path"
+              value={source}
+              onChange={(value) => {
+                setSource(value);
+                preview.reset();
+                install.reset();
+              }}
+              disabled={busy}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <Button
+              size="sm"
+              variant="soft"
+              loading={preview.isLoading}
+              disabled={busy || !source.trim()}
+              onClick={() => {
+                install.reset();
+                void prepare({ instance, source: source.trim() });
+              }}
+            >
+              Preview engine
+            </Button>
+          </>
+        }
+      />
+      {candidate && !installResult ? (
+        <SettingItem
+          title={
+            candidate.source === "release"
+              ? `Engine ${candidate.version}${
+                  candidate.prerelease ? " (prerelease)" : ""
+                }`
+              : `Local engine ${candidate.build.version}`
+          }
+          description={
+            candidate.source === "release"
+              ? `Daemon ${report.daemon_version} unchanged. Host: ${
+                  candidate.host_target
+                }. ${candidate.platforms
+                  .map(
+                    ({ target, available }) =>
+                      `${target}: ${available ? "available" : "unavailable"}`,
+                  )
+                  .join("; ")}. Stop managed workers before installing.`
+              : `Daemon ${report.daemon_version} unchanged. Target: ${candidate.build.target}. Commit: ${candidate.build.source_sha}. SHA-256: ${candidate.sha256}. Stop managed workers before installing.`
+          }
+          control={
+            approval ? (
+              <Button
+                size="sm"
+                leftIcon={Download}
+                loading={install.isLoading}
+                disabled={busy || install.originalArgs?.approval === approval}
+                onClick={() => {
+                  void confirm({ instance, approval });
+                }}
+              >
+                Approve and install engine
+              </Button>
+            ) : undefined
+          }
+        />
+      ) : null}
+      {installResult ? (
+        <SettingItem
+          title={`Engine ${installResult.engine.version} selected`}
+          description="The daemon will use this engine for the next worker launch."
+        />
+      ) : null}
+      {report?.blocked ? <FieldError>{report.blocked}</FieldError> : null}
+      {preview.error ? (
+        <FieldError>
+          {errorMessage(preview.error, "Could not preview engine update.")}
+        </FieldError>
+      ) : null}
+      {install.error ? (
+        <FieldError>
+          {errorMessage(
+            install.error,
+            "Engine install failed or its result is unknown. Preview again before retrying.",
+          )}
+        </FieldError>
+      ) : null}
+    </>
+  );
 }
 
 export function UpdatesSection() {
@@ -93,6 +203,9 @@ export function UpdatesSection() {
   return (
     <SettingsGroup title="Updates">
       <Surface className={styles.sectionSurface} variant="glass">
+        {connectedInstance ? (
+          <EngineUpdate key={connectedInstance} instance={connectedInstance} />
+        ) : null}
         <SettingItem
           title="Release channel"
           description="Check the configured daemon release source for a newer version."

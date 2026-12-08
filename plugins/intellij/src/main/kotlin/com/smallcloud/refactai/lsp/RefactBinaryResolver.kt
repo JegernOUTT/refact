@@ -10,6 +10,7 @@ import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
@@ -24,6 +25,7 @@ internal const val REFACT_RELEASE_BASE_URL = "https://github.com/JegernOUTT/refa
 internal const val REFACT_RELEASES_API_URL = "https://api.github.com/repos/JegernOUTT/refact/releases?per_page=100"
 
 private const val INSTALL_LOCK_NAME = ".install.lock"
+private const val OWNER_FILE = ".ide-engine-owner"
 private const val INSTALL_LOCK_RETRY_MS = 100L
 private const val INSTALL_LOCK_TIMEOUT_MS = 120_000L
 private const val INSTALL_LOCK_STALE_MS = 15 * 60_000L
@@ -89,6 +91,7 @@ internal object RefactBinaryResolver {
             return ResolvedRefactBinary(path.toString(), version)
         }
 
+        resolveExternalRefact(options)?.let { return it }
         for (candidate in bundledRefactCandidates(options.bundledDir, options.osName, options.arch)) {
             compatibleRefactBinaryVersion(candidate, options.minVersion, options.versionReader)?.let {
                 return ResolvedRefactBinary(candidate.toString(), it)
@@ -282,6 +285,7 @@ private fun downloadRefactBinary(options: RefactBinaryResolverOptions): Resolved
         options.installLockStaleMs,
         options.installLockNowMs,
     ) {
+        resolveExternalRefact(options)?.let { return@withSharedInstallLock it }
         compatibleRefactBinaryVersion(sharedBinPath, options.minVersion, options.versionReader)
             ?.let { return@withSharedInstallLock ResolvedRefactBinary(sharedBinPath.toString(), it) }
 
@@ -353,9 +357,10 @@ private fun downloadRefactVersionToSharedPath(
         if (!isWindowsOs(options.osName)) {
             options.chmod(extractedBin)
         }
-        promoteSharedBinary(extractedBin, sharedBinPath, options)
-        return compatibleRefactBinaryVersion(sharedBinPath, minAcceptableVersion, options.versionReader)
+        val actual = compatibleRefactBinaryVersion(extractedBin, minAcceptableVersion, options.versionReader)
             ?: throw IOException("downloaded Refact binary is older than $minAcceptableVersion")
+        promoteSharedBinary(extractedBin, sharedBinPath, options)
+        return actual
     } finally {
         deleteRecursively(tmpDir)
     }
@@ -527,13 +532,45 @@ private fun promoteSharedBinary(extractedBin: Path, sharedBinPath: Path, options
         if (!isWindowsOs(options.osName)) {
             options.chmod(tmpTarget)
         }
-        moveReplacingWithAtomicFallback(tmpTarget, sharedBinPath)
-        if (!isWindowsOs(options.osName)) {
-            options.chmod(sharedBinPath)
+        val identity = installIdentity(tmpTarget)
+        if (!Files.notExists(sharedBinPath, NOFOLLOW_LINKS)) {
+            if (!isIdeOwnedRefact(sharedBinPath)) throw IOException("Refusing to replace Refact installed outside the IDE")
+            moveReplacingWithAtomicFallback(tmpTarget, sharedBinPath)
+        } else {
+            Files.createLink(sharedBinPath, tmpTarget)
+        }
+        val receipt = Files.createTempFile(sharedDir, ".ide-engine-owner-", ".tmp")
+        try {
+            Files.writeString(receipt, identity)
+            moveReplacingWithAtomicFallback(receipt, sharedDir.resolve(OWNER_FILE))
+        } finally {
+            Files.deleteIfExists(receipt)
         }
     } finally {
         Files.deleteIfExists(tmpTarget)
     }
+}
+
+private fun installIdentity(path: Path): String {
+    if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) throw IOException("Not a regular Refact binary")
+    return "${Files.size(path)}:${Files.getLastModifiedTime(path, NOFOLLOW_LINKS).toMillis()}:${sha256File(path)}\n"
+}
+
+internal fun isIdeOwnedRefact(path: Path): Boolean = runCatching {
+    val receipt = path.resolveSibling(OWNER_FILE)
+    Files.isRegularFile(receipt, NOFOLLOW_LINKS) && Files.size(receipt) < 128 &&
+        Files.readString(receipt) == installIdentity(path)
+}.getOrDefault(false)
+
+private fun resolveExternalRefact(options: RefactBinaryResolverOptions): ResolvedRefactBinary? {
+    val shared = sharedRefactBinaryPath(options.homeDir, options.osName)
+    for (candidate in systemRefactCandidates(options.pathEnv, options.homeDir, options.osName)) {
+        if (Files.notExists(candidate, NOFOLLOW_LINKS) || candidate == shared && isIdeOwnedRefact(candidate)) continue
+        val version = extractRefactVersion(runCatching { options.versionReader(candidate) }.getOrNull())
+            ?: throw IOException("Cannot read the version of externally installed Refact; refusing to replace it")
+        return ResolvedRefactBinary(candidate.toString(), version)
+    }
+    return null
 }
 
 internal fun moveReplacingWithAtomicFallback(

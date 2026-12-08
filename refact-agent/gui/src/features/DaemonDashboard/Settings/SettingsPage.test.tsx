@@ -329,6 +329,51 @@ describe("DaemonDashboard Settings", () => {
     expect(commands).toEqual([]);
   });
 
+  it("previews an exact engine without installing until the user approves", async () => {
+    const preparations: unknown[] = [];
+    const installs: unknown[] = [];
+    const version = "8.7.1-main-298-86d0dde2";
+    server.use(
+      http.post("*/daemon/v1/update/engine/prepare", async ({ request }) => {
+        preparations.push(await request.json());
+        return HttpResponse.json({
+          daemon_version: "8.9.0",
+          approval: "fixture-approval",
+          blocked: null,
+          candidate: {
+            source: "release",
+            version,
+            prerelease: true,
+            host_target: "x86_64-unknown-linux-gnu",
+            platforms: [
+              { target: "x86_64-unknown-linux-gnu", available: true },
+            ],
+          },
+        });
+      }),
+      http.post("*/daemon/v1/update/engine/confirm", async ({ request }) => {
+        installs.push(await request.json());
+        return HttpResponse.json({ installed: true, engine: { version } });
+      }),
+    );
+    const { user } = renderPage();
+    const input = await screen.findByRole("textbox", {
+      name: "Engine version or local build path",
+    });
+    await user.type(input, version);
+    await user.click(screen.getByRole("button", { name: "Preview engine" }));
+    const approve = await screen.findByRole("button", {
+      name: "Approve and install engine",
+    });
+    expect(preparations).toEqual([{ source: version }]);
+    expect(installs).toEqual([]);
+    expect(screen.getByText(`Engine ${version} (prerelease)`)).toBeVisible();
+    expect(screen.getByText(/Daemon 8\.9\.0 unchanged/)).toBeVisible();
+    await user.click(approve);
+    expect(await screen.findByText(`Engine ${version} selected`)).toBeVisible();
+    expect(installs).toEqual([{ approval: "fixture-approval" }]);
+  });
+
   it("installs once, displays live update phases, and waits for a new daemon instance", async () => {
     const installBodies: unknown[] = [];
     server.use(

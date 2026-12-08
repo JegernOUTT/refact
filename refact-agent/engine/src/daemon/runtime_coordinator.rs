@@ -424,7 +424,7 @@ pub fn directory_security_supported() -> bool {
     cfg!(unix)
 }
 
-fn validate_directory(path: &Path, private: bool) -> Result<()> {
+pub(super) fn validate_directory(path: &Path, private: bool) -> Result<()> {
     if !inspect_ancestors(path)? {
         return Err("directory absent".into());
     }
@@ -446,7 +446,7 @@ fn validate_directory(path: &Path, private: bool) -> Result<()> {
     }
     Ok(())
 }
-fn prepare_directory(path: &Path, private: bool) -> Result<()> {
+pub(super) fn prepare_directory(path: &Path, private: bool) -> Result<()> {
     if inspect_ancestors(path)? {
         return validate_directory(path, private);
     }

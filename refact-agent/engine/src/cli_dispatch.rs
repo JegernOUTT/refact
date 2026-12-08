@@ -7,6 +7,7 @@ use crate::global_context::CommandLine;
 
 #[derive(Debug, Clone)]
 pub enum RefactCliCommand {
+    Foreground,
     Worker(CommandLine),
     Daemon { foreground: bool, port: Option<u16> },
     Run(crate::daemon::run_cmd::RunOptions),
@@ -26,6 +27,7 @@ pub struct CliDispatchError {
 
 #[derive(Debug, Clone)]
 pub enum DispatchResult {
+    Foreground,
     Worker(CommandLine),
     Daemon { foreground: bool, port: Option<u16> },
     Run(crate::daemon::run_cmd::RunOptions),
@@ -67,7 +69,7 @@ where
 {
     let args: Vec<OsString> = iter.into_iter().map(Into::into).collect();
     let Some(subcommand) = args.get(1) else {
-        return parse_control(&[OsString::from("refact"), OsString::from("ui")]);
+        return Ok(RefactCliCommand::Foreground);
     };
     match subcommand.to_string_lossy().as_ref() {
         "--build-info" if args.len() == 2 => {
@@ -77,8 +79,14 @@ where
         "daemon" => parse_daemon(&args),
         "run" => parse_run(&args),
         "self-update" => parse_self_update(&args),
-        "ui" | "ps" | "projects" | "cron" | "restart" | "stop" | "logs" | "events" | "status"
-        | "doctor" | "version" | "runtime" | "uninstall" => parse_control(&args),
+        "--background" | "--status" | "--set-host" => parse_control(&args),
+        flag if flag.starts_with("--set-host=") => {
+            let mut normalized = vec![args[0].clone(), "--set-host".into(), flag[11..].into()];
+            normalized.extend(args.iter().skip(2).cloned());
+            parse_control(&normalized)
+        }
+        "ps" | "projects" | "cron" | "restart" | "stop" | "logs" | "events" | "status"
+        | "doctor" | "version" | "runtime" | "uninstall" | "update" => parse_control(&args),
         "--version" | "-V" => parse_control(&[OsString::from("refact"), OsString::from("version")]),
         "help" | "--help" | "-h" => Ok(RefactCliCommand::Help(help_text())),
         other => Err(if contains_json(args.iter().skip(1)) {
@@ -91,6 +99,7 @@ where
 
 pub fn dispatch(command: RefactCliCommand) -> DispatchResult {
     match command {
+        RefactCliCommand::Foreground => DispatchResult::Foreground,
         RefactCliCommand::Worker(cmdline) => DispatchResult::Worker(cmdline),
         RefactCliCommand::Daemon {
             foreground,
@@ -110,7 +119,7 @@ pub fn dispatch(command: RefactCliCommand) -> DispatchResult {
 }
 
 pub fn help_text() -> &'static str {
-    "refact <SUBCOMMAND> [OPTIONS]\n\nUSAGE:\n    refact                       Open the GUI dashboard\n    refact <SUBCOMMAND> [OPTIONS]\n\nSUBCOMMANDS:\n    ui [<path>] [--json] [--no-open]\n                                Open the dashboard or a project workspace\n    worker [engine flags...]    Run the refact worker engine\n    daemon [--foreground] [--port <N>]\n                                Run the refact daemon\n    run [OPTIONS] <prompt>      Run one headless chat turn through the daemon\n    ps                          List daemon workers\n    projects                    Manage daemon project registry\n    cron                        Manage scheduler jobs\n    restart                     Restart a project worker or daemon\n    stop                        Stop a project worker or daemon\n    uninstall [--apply]         Preview or remove a Linux standalone installation\n    logs                        Print daemon or worker logs\n    events                      Print daemon events\n    status                      Print daemon health\n    doctor                      Diagnose daemon setup\n    version                     Print version and build information\n    runtime <COMMAND>           Observe/select/resolve/stage runtime (never activate)\n    self-update [OPTIONS]       Update this refact binary from GitHub Releases\n\nRUN OPTIONS:\n    --project <path>            Project root (default: cwd)\n    --read-only                 Use the read-only workspace policy\n    --model <model>             Model id\n    --approve deny|ask|auto     Tool approval policy (default: deny)\n    --json                      Emit final JSON instead of streaming text\n    --timeout-secs <N>          Timeout in seconds (default: 600)\n\nAll management commands support --json. Run `refact worker --help` for engine flags."
+    "refact <SUBCOMMAND> [OPTIONS]\n\nUSAGE:\n    refact                       Serve the current folder until stopped\n    refact --background          Start a daemon-managed engine for the current folder\n    refact --status [--json]     Report daemon and worker status\n    refact --set-host=<IP>       Change the daemon HTTP bind and restart active workers\n    refact <SUBCOMMAND> [OPTIONS]\n\nSUBCOMMANDS:\n    worker [engine flags...]    Run the refact worker engine\n    daemon [--foreground] [--port <N>]\n                                Run the refact daemon\n    run [OPTIONS] <prompt>      Run one headless chat turn through the daemon\n    ps                          List daemon workers\n    projects                    Manage daemon project registry\n    cron                        Manage scheduler jobs\n    restart                     Restart a project worker or daemon\n    stop                        Stop a project worker or daemon\n    uninstall [--apply]         Preview or remove a Linux standalone installation\n    logs                        Print daemon or worker logs\n    events                      Print daemon events\n    status                      Print daemon health\n    doctor                      Diagnose daemon setup\n    version                     Print version and build information\n    runtime <COMMAND>           Observe/select/resolve/stage runtime (never activate)\n    update engine <version|local-build-path>\n                                Preview, approve, and install a worker build\n    update <daemon|engine|all> <version|local-build-path> --check\n                                Preview an exact release or local build\n    self-update [OPTIONS]       Update this refact binary from GitHub Releases\n\nRUN OPTIONS:\n    --project <path>            Project root (default: cwd)\n    --read-only                 Use the read-only workspace policy\n    --model <model>             Model id\n    --approve deny|ask|auto     Tool approval policy (default: deny)\n    --json                      Emit final JSON instead of streaming text\n    --timeout-secs <N>          Timeout in seconds (default: 600)\n\nAll management commands support --json. Run `refact worker --help` for engine flags."
 }
 
 pub fn daemon_help_text() -> &'static str {
@@ -276,6 +285,40 @@ fn json_usage_error(message: String) -> CliDispatchError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_preflight_distinguishes_exact_versions_from_paths_and_refuses_implicit_install() {
+        use crate::daemon::cli::CliCommand;
+        use crate::daemon::update_preview::{UpdateSource, UpdateTarget};
+
+        let result = parse_from([
+            "refact", "update", "all", "v8.7.1-main-298-86d0dde2", "--check", "--json",
+        ]).unwrap();
+        let RefactCliCommand::Control(options) = result else { panic!("expected control command") };
+        assert_eq!(options.command, CliCommand::UpdateCheck {
+            target: UpdateTarget::All,
+            source: UpdateSource::Version("8.7.1-main-298-86d0dde2".to_string()),
+            json: true,
+        });
+
+        let result = parse_from(["refact", "update", "engine", "./target/refact-lsp", "--check"]).unwrap();
+        let RefactCliCommand::Control(options) = result else { panic!("expected control command") };
+        assert_eq!(options.command, CliCommand::UpdateCheck {
+            target: UpdateTarget::Engine,
+            source: UpdateSource::Local("./target/refact-lsp".into()),
+            json: false,
+        });
+
+        for args in [
+            vec!["refact", "update", "daemon", "8.9.0", "--json"],
+            vec!["refact", "update", "worker", "8.9.0", "--check", "--json"],
+            vec!["refact", "update", "daemon", "latest", "--check", "--json"],
+        ] {
+            let error = parse_from(args).unwrap_err();
+            assert_eq!(error.exit_code, 2);
+            assert!(error.json);
+        }
+    }
 
     #[test]
     fn runtime_dispatch_help_and_json_usage() {

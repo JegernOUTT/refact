@@ -694,7 +694,7 @@ open class LSPProcessHolder(val project: Project) : Disposable {
                 )) }
                 clearBinaryResolutionFailure()
                 logger.debug("LSP daemon spawn/upgrade $bin ${newConfig.toSafeLogString()}")
-                daemonClient.ensureDaemon(bin, requiredDaemonVersion())
+                daemonClient.ensureDaemon(bin, selectedVersion ?: requiredDaemonVersion())
             } else {
                 clearBinaryResolutionFailure()
                 compatibleSharedBinaryPathOrNull(requiredDaemonVersion())?.let(::registerSharedBinaryPathForTerminal)

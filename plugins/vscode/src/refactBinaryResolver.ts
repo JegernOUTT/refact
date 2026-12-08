@@ -12,6 +12,7 @@ export const REFACT_RELEASE_BASE_URL = "https://github.com/JegernOUTT/refact/rel
 export const REFACT_RELEASES_API_URL = "https://api.github.com/repos/JegernOUTT/refact/releases?per_page=100";
 const USER_AGENT_HEADER = "User-Agent";
 const INSTALL_LOCK_NAME = ".install.lock";
+const OWNER_FILE = ".ide-engine-owner";
 const INSTALL_LOCK_RETRY_MS = 100;
 const INSTALL_LOCK_TIMEOUT_MS = 120000;
 export const INSTALL_LOCK_STALE_MS = 15 * 60000;
@@ -140,6 +141,8 @@ export async function resolveLocalRefactBinaryDetailedOrNull(options: RefactBina
     const minVersion = options.minVersion;
     const platform = options.platform ?? process.platform;
     const homeDir = options.homeDir ?? os.homedir();
+    const external = await resolveExternalRefact(options, platform, homeDir, runVersion);
+    if (external) return external;
     const bundledDir = options.bundledDir?.trim();
     if (bundledDir) {
         const bundledPath = resolveBundledRefactPath(bundledDir);
@@ -246,6 +249,8 @@ async function downloadRefactBinary(options: DownloadRefactOptions): Promise<Res
         options.installLockStaleMs ?? INSTALL_LOCK_STALE_MS,
         options.installLockNowMs ?? Date.now,
         async () => {
+            const external = await resolveExternalRefact(options, options.platform, options.homeDir, options.runVersion);
+            if (external) return external;
             const lockedVersion = await compatibleRefactBinaryVersion(binPath, options.minVersion, options.runVersion);
             if (lockedVersion) {
                 return { binPath, version: lockedVersion };
@@ -323,12 +328,11 @@ async function downloadRefactVersionToSharedPath(
             throw new Error(`downloaded Refact archive did not contain ${binaryName}`);
         }
         await chmod(extractedBin);
-        await promoteBinaryToSharedInstall(extractedBin, binPath, chmod);
-        await chmod(binPath);
-        const actualVersion = await compatibleRefactBinaryVersion(binPath, minAcceptableVersion, options.runVersion);
+        const actualVersion = await compatibleRefactBinaryVersion(extractedBin, minAcceptableVersion, options.runVersion);
         if (!actualVersion) {
             throw new Error(`downloaded Refact binary is older than ${minAcceptableVersion}`);
         }
+        await promoteBinaryToSharedInstall(extractedBin, binPath, chmod);
         return actualVersion;
     } finally {
         await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
@@ -565,10 +569,65 @@ async function promoteBinaryToSharedInstall(
     try {
         await fs.promises.copyFile(extractedBin, tempTarget);
         await chmod(tempTarget);
-        await fs.promises.rename(tempTarget, binPath);
+        const identity = await installIdentity(tempTarget);
+        if (await installationEntry(binPath)) {
+            if (!await isIdeOwnedRefact(binPath)) throw new Error("Refusing to replace Refact installed outside the IDE");
+            await fs.promises.rename(tempTarget, binPath);
+        } else {
+            await fs.promises.link(tempTarget, binPath);
+        }
+        const receipt = path.join(installDir, OWNER_FILE);
+        const pendingReceipt = `${tempTarget}.owner`;
+        try {
+            await fs.promises.writeFile(pendingReceipt, identity, { flag: "wx", mode: 0o600 });
+            await fs.promises.rename(pendingReceipt, receipt);
+        } finally {
+            await fs.promises.rm(pendingReceipt, { force: true });
+        }
     } finally {
         await fs.promises.rm(tempTarget, { force: true }).catch(() => undefined);
     }
+}
+
+async function installationEntry(binPath: string) {
+    try {
+        return await fs.promises.lstat(binPath);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+    }
+}
+
+async function installIdentity(binPath: string): Promise<string> {
+    const stat = await fs.promises.lstat(binPath);
+    if (!stat.isFile()) throw new Error("Not a regular Refact binary");
+    return `${stat.size}:${Math.floor(stat.mtimeMs)}:${await sha256File(binPath)}\n`;
+}
+
+export async function isIdeOwnedRefact(binPath: string): Promise<boolean> {
+    const receipt = path.join(path.dirname(binPath), OWNER_FILE);
+    try {
+        const metadata = await fs.promises.lstat(receipt);
+        return metadata.isFile() && metadata.size < 128
+            && await fs.promises.readFile(receipt, "utf8") === await installIdentity(binPath);
+    } catch {
+        return false;
+    }
+}
+
+async function resolveExternalRefact(
+    options: RefactBinaryResolverOptions, platform: string, homeDir: string,
+    runVersion: (path: string) => Promise<string | undefined>,
+): Promise<ResolvedRefactBinary | undefined> {
+    const shared = sharedRefactBinaryPath(homeDir, platform);
+    for (const binPath of systemRefactCandidates(options.pathEnv ?? process.env.PATH ?? "", homeDir, platform)) {
+        if (!await installationEntry(binPath)) continue;
+        if (binPath === shared && await isIdeOwnedRefact(binPath)) continue;
+        const version = extractRefactVersion(await runVersion(binPath).catch(() => undefined));
+        if (version) return { binPath, version };
+        throw new Error(`Cannot read the version of externally installed Refact at ${binPath}; refusing to replace it`);
+    }
+    return undefined;
 }
 
 async function readRefactVersion(binPath: string): Promise<string | undefined> {

@@ -21,6 +21,8 @@ use std::{future::Future, pin::Pin, time::Duration};
 use crate::public_qualification::{TrustedQualificationPolicy, VerifiedPublicQualification};
 #[path = "public_release_channel.rs"]
 mod channel;
+#[path = "exact_version_release.rs"]
+pub mod exact_version;
 use channel::inventory_url;
 
 const BASE: &str = "https://api.github.com/repos/JegernOUTT/refact";
@@ -359,6 +361,7 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    published_at: Option<String>,
     assets: Vec<Asset>,
 }
 #[derive(Deserialize)]

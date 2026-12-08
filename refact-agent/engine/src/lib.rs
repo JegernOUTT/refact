@@ -196,7 +196,26 @@ fn acquire_startup_workspace_leases(
     }
 }
 
+pub async fn run_foreground_workspace() -> Result<(), String> {
+    let root = std::env::current_dir().map_err(|e| format!("read current directory: {e}"))?;
+    let home = home::home_dir().ok_or("cannot identify the current user home directory")?;
+    let root = crate::privacy::resolve_submitted_workspace_root(&home.join(".cache/refact"), &root)?;
+    let mut cmdline = global_context::CommandLine::from_iter_safe(["refact-lsp"])
+        .map_err(|e| e.to_string())?;
+    cmdline.workspace_folder = root.to_str().ok_or("workspace path is not UTF-8")?.to_owned();
+    cmdline.daemon_auth_token = None;
+    cmdline.mcp_oauth_callback_url = None;
+    run_engine(cmdline, true).await
+}
+
 pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
+    if let Err(error) = run_engine(cmdline, false).await {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+async fn run_engine(cmdline: global_context::CommandLine, foreground_workspace: bool) -> Result<(), String> {
     chat::perf_diagnostics::initialize_from_environment();
 
     unsafe {
@@ -354,25 +373,33 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
 
     let mut background_tasks = start_background_tasks(gcx.clone(), &config_dir).await;
 
-    let should_start_http = cmdline.http_port != 0;
+    let should_start_http = foreground_workspace || cmdline.http_port != 0;
     let should_start_lsp = (cmdline.lsp_port == 0 && cmdline.lsp_stdin_stdout == 1)
         || (cmdline.lsp_port != 0 && cmdline.lsp_stdin_stdout == 0);
 
     let mut main_handle: Option<JoinHandle<()>> = None;
+    let mut http_handle = None;
     if should_start_http {
         event_bus::start(&gcx).await;
-        main_handle = http::start_server(gcx.clone(), ask_shutdown_receiver).await;
+        http_handle = Some(http::start_server(gcx.clone(), ask_shutdown_receiver, foreground_workspace));
     }
     if should_start_lsp {
-        if main_handle.is_none() {
+        if http_handle.is_none() {
             // FIXME: this ignores crate::global_context::block_until_signal , important because now we have a database to corrupt
             main_handle = spawn_lsp_task(gcx.clone(), cmdline.clone()).await;
         } else {
             background_tasks.push_back(spawn_lsp_task(gcx.clone(), cmdline.clone()).await.unwrap())
         }
     }
-    if main_handle.is_some() {
-        let _ = main_handle.unwrap().await;
+    let http_result = match http_handle {
+        Some(handle) => match handle.await {
+            Ok(result) => result,
+            Err(error) => Err(format!("HTTP server task failed: {error}")),
+        },
+        None => Ok(()),
+    };
+    if let Some(handle) = main_handle {
+        let _ = handle.await;
     }
 
     gcx.tool_jobs.scopes.begin_shutdown();
@@ -419,6 +446,7 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
     }
     integrations::sessions::stop_sessions(gcx.clone()).await;
     info!("bb\n");
+    http_result
 }
 
 pub mod python_tool;

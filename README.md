@@ -37,7 +37,7 @@ curl -fsSL https://raw.githubusercontent.com/JegernOUTT/refact/main/install.sh |
 Then run:
 
 ```sh
-refact ui
+refact --background
 ```
 
 The installer links `refact` into a directory that is already on your `PATH` (usually `~/.local/bin`), so this works in the same terminal. If no such directory is available, the installer prints the exact one-line command to activate it.
@@ -53,7 +53,7 @@ irm https://raw.githubusercontent.com/JegernOUTT/refact/main/install.ps1 | iex
 Then run:
 
 ```powershell
-refact ui
+refact --background
 ```
 
 The installer updates both your user `PATH` and the current PowerShell session.
@@ -214,13 +214,13 @@ Refact is BYOK all the way down: hosted frontier APIs, local runtimes, self-host
 
 ## Architecture: resident daemon + thin clients
 
-One `refact` binary becomes the whole control room. Running `refact` (the same as `refact ui`) opens the in-browser GUI and starts or reuses a resident local daemon; the daemon supervises a warm worker per opened project, serves the in-browser GUI, and gives IDE plugins a shared backend instead of asking every client to boot its own engine.
+Run `refact` in a project to serve that folder in the foreground and print its browser URL. Run `refact --background` instead to have the resident daemon supervise the project worker and print its URL.
 
 - The daemon owns the control plane: `/daemon/v1/*` handles status, workers, projects, logs, events, shutdown, and health checks, while `/p/{id}/v1/*` proxies each registered project's worker API.
 - Project workers run the Rust engine surfaces you already expect — Axum HTTP, tower-lsp, chat commands, caps, tools, SSE snapshots, background indexers, provider routing, and exec runtime.
 - Browser GUI, VS Code, and JetBrains are all thin clients to the same resident daemon. The UI you choose changes the shell around the agent, not the sessions, tools, memory, or project state underneath.
 - `refact projects open .` registers the current workspace and starts its worker; `refact ps`, `refact status`, `refact logs`, `refact events`, and `refact doctor` inspect the same local runtime.
-- `refact daemon --foreground` is available for debugging or service supervision, while normal `refact`/`refact ui` usage auto-starts the daemon when needed.
+- `refact daemon --foreground` runs the control process for service supervision; `refact --background` starts it when needed.
 - IDE plugins provide file context and editor actions through LSP, HTTP, and a postMessage bridge; they attach to the daemon-backed project instead of being the only way to run Refact.
 - Local intelligence stays local: CodeGraph source indexing, lexical knowledge search, project memory, Buddy, scheduler, and task-agent worktrees live on your machine and feed the same agent/tool pipeline.
 
@@ -238,17 +238,7 @@ Use the one-line installer at the top of this README, or download a binary manua
 
 Alternatively, use Refact entirely from the terminal — no editor or plugin required. See [Refact without an IDE](docs/refact-without-ide.md) for the full headless, browser, and LAN-access guide.
 
-After installation, open the Refact dashboard:
-
-```sh
-refact ui
-```
-
-That starts or reuses the local daemon and opens the dashboard in your default browser. To open a project's workspace directly, pass its path:
-
-```sh
-refact ui .
-```
+From the project folder, run `refact` and open the printed URL. Stop the foreground engine with Ctrl-C. To leave the engine running, use `refact --background` instead. `refact --status` shows daemon-managed workers, HTTP addresses, and mDNS when available. `refact --set-host=0.0.0.0` enables authenticated LAN access and restarts active daemon-managed workers; their internal listeners stay on loopback.
 
 IDE plugins are optional clients for the same daemon-backed projects:
 
@@ -263,7 +253,7 @@ After installation, configure a provider or local runtime with [BYOK](https://gi
 
 Refact now has one user-facing binary with a resident daemon behind it:
 
-- `refact` and `refact ui` are the primary interactive entrypoints. They open the in-browser GUI and start or reuse the local daemon.
+- `refact` and `refact --background` are the primary interactive entrypoints. They open the in-browser GUI and start or reuse the local daemon.
 - `refact daemon` is the resident control plane. It supervises project workers, logs, events, project registration, health checks, and browser/IDE attachment.
 - The project worker, also called the engine, is the per-project backend. It runs chat, tools, LSP/HTTP, indexing, scheduler work, and SSE streams; normal users usually do not start it directly.
 - The browser GUI, VS Code, and JetBrains all attach to the same daemon-managed project, so they share the same sessions, tools, memory, and project state.
@@ -279,8 +269,8 @@ Most useful day-to-day commands:
 
 | Command | Use it for |
 | --- | --- |
-| `refact` | Open the dashboard in your browser (same as `refact ui`) |
-| `refact ui .` | Open the GUI workspace for an explicit project path |
+| `refact` | Open the dashboard in your browser (same as `refact --background`) |
+| `refact --background .` | Open the GUI workspace for an explicit project path |
 | `refact run --project . "…"` | Run one headless agent turn through the daemon |
 | `refact projects open .` | Register or wake the current project worker |
 | `refact ps` | List daemon-managed workers |
@@ -292,7 +282,7 @@ Most useful day-to-day commands:
 | `refact restart --daemon` | Restart the daemon after config or binary changes |
 | `refact self-update` | Update the installed binary from GitHub Releases |
 
-Use daemon-backed `refact`, `refact ui`, and `refact run` for normal work. Use direct `refact worker` only when you are debugging the low-level engine process itself.
+Use daemon-backed `refact`, `refact --background`, and `refact run` for normal work. Use direct `refact worker` only when you are debugging the low-level engine process itself.
 
 Full guide: [CLI and daemon installation guide](https://github.com/JegernOUTT/refact/wiki/Installation-CLI).
 

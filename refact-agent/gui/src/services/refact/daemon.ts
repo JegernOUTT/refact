@@ -8,6 +8,27 @@ import { useBusProjection } from "./eventBus/store";
 
 const DEFAULT_DAEMON_PORT = 8488;
 
+export type EngineUpdatePreview = {
+  daemon_version: string;
+  approval: string | null;
+  blocked: string | null;
+  candidate:
+    | {
+        source: "release";
+        version: string;
+        prerelease: boolean;
+        host_target: string;
+        platforms: { target: string; available: boolean }[];
+      }
+    | {
+        source: "local";
+        build: { version: string; source_sha: string; target: string };
+        sha256: string;
+      };
+};
+
+type EngineUpdateResult = { installed: boolean; engine: { version: string } };
+
 export type EngineRow = {
   id: string;
   kind: "managed" | "attached";
@@ -483,6 +504,48 @@ export const daemonApi = createApi({
         return { data: result.data as DaemonUpdateCheck };
       },
     }),
+    prepareEngineUpdate: builder.mutation<
+      EngineUpdatePreview,
+      { instance: string; source: string }
+    >({
+      queryFn: async ({ instance, source }, api, _opts, baseQuery) => {
+        const state = api.getState() as RootState;
+        if (selectConnectedDaemonInstance(state) !== instance)
+          return daemonInstanceChanged();
+        const result = await baseQuery({
+          url: `${resolveDaemonBaseUrl(
+            state.config,
+          )}/daemon/v1/update/engine/prepare`,
+          method: "POST",
+          body: { source },
+          timeout: 130_000,
+        });
+        return result.error
+          ? { error: result.error }
+          : { data: result.data as EngineUpdatePreview };
+      },
+    }),
+    confirmEngineUpdate: builder.mutation<
+      EngineUpdateResult,
+      { instance: string; approval: string }
+    >({
+      queryFn: async ({ instance, approval }, api, _opts, baseQuery) => {
+        const state = api.getState() as RootState;
+        if (selectConnectedDaemonInstance(state) !== instance)
+          return daemonInstanceChanged();
+        const result = await baseQuery({
+          url: `${resolveDaemonBaseUrl(
+            state.config,
+          )}/daemon/v1/update/engine/confirm`,
+          method: "POST",
+          body: { approval },
+          timeout: 180_000,
+        });
+        return result.error
+          ? { error: result.error }
+          : { data: result.data as EngineUpdateResult };
+      },
+    }),
     installDaemonUpdate: builder.mutation<
       { started: boolean; target_version: string | null },
       { instance: string; version?: string }
@@ -516,6 +579,8 @@ export const {
   useDetachEngineMutation,
   useBrowseFoldersMutation,
   useForgetProjectMutation,
+  usePrepareEngineUpdateMutation,
+  useConfirmEngineUpdateMutation,
   useInstallDaemonUpdateMutation,
   useLazyCheckDaemonUpdateQuery,
   useOpenProjectMutation,

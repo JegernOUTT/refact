@@ -62,7 +62,7 @@ class RefactBinaryResolverTest {
     }
 
     @Test
-    fun bundledBinaryWinsOverSystemAndDownload() {
+    fun externalBinaryWinsOverBundledAndDownload() {
         val root = Files.createTempDirectory("refact-binary-resolver-bundled-precedence")
         val bundled = root.resolve("plugin").resolve("bin").resolve("dist-x86_64-unknown-linux-gnu").resolve("refact")
         val shared = sharedRefactBinaryPath(root.resolve("home"), "Linux")
@@ -83,7 +83,7 @@ class RefactBinaryResolverTest {
                 )
             )
 
-            assertEquals(bundled.toAbsolutePath().normalize().toString(), resolved)
+            assertEquals(shared.toAbsolutePath().normalize().toString(), resolved)
             assertEquals(0, downloadStarts)
         } finally {
             root.deleteRecursively()
@@ -115,7 +115,7 @@ class RefactBinaryResolverTest {
     }
 
     @Test
-    fun pathBinaryWinsOverDownloadWhenSharedIsOld() {
+    fun oldExternallyInstalledSharedBinaryIsPreserved() {
         val root = Files.createTempDirectory("refact-binary-resolver-path-precedence")
         val shared = sharedRefactBinaryPath(root.resolve("home"), "Linux")
         val pathBinary = root.resolve("path-bin").resolve("refact")
@@ -134,7 +134,8 @@ class RefactBinaryResolverTest {
                 )
             )
 
-            assertEquals(pathBinary.toAbsolutePath().normalize().toString(), resolved)
+            assertEquals(shared.toAbsolutePath().normalize().toString(), resolved)
+            assertEquals("old-binary", Files.readString(shared))
             assertEquals(0, downloadStarts)
         } finally {
             root.deleteRecursively()
@@ -142,7 +143,7 @@ class RefactBinaryResolverTest {
     }
 
     @Test
-    fun sharedBinaryFoundInsideInstallLockDoesNotFireDownloadStart() {
+    fun oldExternalBinaryDoesNotEnterInstallLock() {
         val root = Files.createTempDirectory("refact-binary-resolver-lock-recheck")
         val shared = sharedRefactBinaryPath(root.resolve("home"), "Linux")
         var sharedVersionReads = 0
@@ -163,20 +164,21 @@ class RefactBinaryResolverTest {
 
             assertEquals(shared.toAbsolutePath().normalize().toString(), resolved)
             assertEquals(0, downloadStarts)
-            assertEquals(2, sharedVersionReads)
+            assertEquals(1, sharedVersionReads)
         } finally {
             root.deleteRecursively()
         }
     }
 
     @Test
-    fun downloadsOnlyWhenNoLocalCompatibleBinaryExists() {
+    fun downloadsAnUpgradeWhenExistingBinaryIsIdeOwned() {
         val root = Files.createTempDirectory("refact-binary-resolver-download-only")
         val shared = sharedRefactBinaryPath(root.resolve("home"), "Linux")
         val downloads = mutableListOf<String>()
         val events = mutableListOf<String>()
         try {
             writeBinary(shared, "old-binary")
+            recordIdeInstall(shared)
 
             val resolved = RefactBinaryResolver.resolve(
                 options(
@@ -284,6 +286,7 @@ class RefactBinaryResolverTest {
         val fallbacks = mutableListOf<Pair<String, String>>()
         try {
             writeBinary(shared, "old-binary")
+            recordIdeInstall(shared)
 
             val resolved = RefactBinaryResolver.resolveDetailed(
                 options(
@@ -335,6 +338,7 @@ class RefactBinaryResolverTest {
         val fallbacks = mutableListOf<Pair<String, String>>()
         try {
             writeBinary(shared, "fallback-binary")
+            recordIdeInstall(shared)
 
             val resolved = RefactBinaryResolver.resolveDetailed(
                 options(
@@ -508,6 +512,11 @@ private fun options(
 private fun writeBinary(path: Path, content: String = "binary") {
     Files.createDirectories(path.parent)
     Files.writeString(path, content)
+}
+
+private fun recordIdeInstall(path: Path) {
+    Files.writeString(path.resolveSibling(".ide-engine-owner"),
+        "${Files.size(path)}:${Files.getLastModifiedTime(path).toMillis()}:${sha256(path)}\n")
 }
 
 private fun sha256(filePath: Path): String {

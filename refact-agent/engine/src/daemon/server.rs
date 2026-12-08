@@ -139,6 +139,7 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
         )
         .route("/daemon/v1/doctor", get(crate::daemon::doctor::handle))
         .route("/daemon/v1/settings", post(update_settings))
+        .route("/daemon/v1/host", post(update_host))
         .route("/daemon/v1/restart", post(restart))
         .route("/daemon/v1/update/check", get(update_check))
         .route("/daemon/v1/update/install", post(update_install))
@@ -1294,6 +1295,39 @@ pub(super) fn bus_settings(state: &DaemonState, port: u16) -> SettingsResponse {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateHost {
+    host: IpAddr,
+}
+
+async fn update_host(
+    State((state, _)): State<(Arc<DaemonState>, u16)>,
+    headers: HeaderMap,
+    Json(request): Json<UpdateHost>,
+) -> Response {
+    if !crate::daemon::auth::protected_origin_allowed(&headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error": "untrusted host-change request origin"}))).into_response();
+    }
+    let mut config = state.config.clone();
+    config.bind = request.host.to_string();
+    if !request.host.is_loopback() && !crate::daemon::auth::daemon_lan_auth_ok(&config) {
+        return settings_error("Enabling LAN access requires daemon authentication with a username and password or an explicit token.");
+    }
+    if let Err(error) = crate::daemon::auth::validate_hooks_auth_policy(&config, request.host) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": error}))).into_response();
+    }
+    if config.bind == state.config.bind {
+        return Json(json!({"restarting": false})).into_response();
+    }
+    if let Err(error) = TcpListener::bind(SocketAddr::new(request.host, 0)) {
+        return (StatusCode::BAD_REQUEST, Json(json!({
+            "error": format!("cannot bind daemon to {}: {error}", request.host),
+        }))).into_response();
+    }
+    save_settings_and_relaunch(&state, &config).await
+}
+
 async fn update_settings(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     Json(request): Json<UpdateSettingsRequest>,
@@ -1302,8 +1336,16 @@ async fn update_settings(
         Ok(config) => config,
         Err(error) => return settings_error(error),
     };
+    save_settings_and_relaunch(&state, &config).await
+}
+
+async fn save_settings_and_relaunch(state: &DaemonState, config: &DaemonConfig) -> Response {
+    let update = state.update_state.lock().await;
+    if state.is_shutting_down() || update_phase_active(&update.phase) {
+        return (StatusCode::CONFLICT, Json(json!({"error": "daemon update/shutdown active"}))).into_response();
+    }
     if let Err(error) =
-        crate::daemon::config::save_to_path(&config, &crate::daemon::paths::daemon_config_path())
+        crate::daemon::config::save_to_path(config, &crate::daemon::paths::daemon_config_path())
             .await
     {
         return (
@@ -1312,7 +1354,7 @@ async fn update_settings(
         )
             .into_response();
     }
-    if let Err(error) = spawn_daemon_relaunch(&state) {
+    if let Err(error) = spawn_daemon_relaunch(state) {
         tracing::warn!("settings relaunch failed: {error}");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,

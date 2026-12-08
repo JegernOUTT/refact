@@ -1,5 +1,7 @@
-//! Selection and cache preparation only. No installation, activation, restart or worker drain.
+//! Runtime observation and staging, and explicit engine installation endpoints.
 use super::*;
+#[path = "engine_update_routes.rs"]
+mod engine_update_routes;
 use crate::daemon::runtime_coordinator::{RevisionRequest, RuntimeCoordinator, SelectRequest, StageKey};
 use axum::http::Request;
 use hyper::body::HttpBody;
@@ -16,6 +18,7 @@ pub(super) fn routes() -> Router<RouteState> {
         .route("/daemon/v1/runtime/select", post(runtime_select))
         .route("/daemon/v1/runtime/resolve", post(runtime_resolve))
         .route("/daemon/v1/runtime/stage", post(runtime_stage))
+        .merge(engine_update_routes::routes())
 }
 
 #[derive(Deserialize)]

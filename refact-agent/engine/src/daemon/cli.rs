@@ -15,6 +15,7 @@ use crate::daemon::events::DaemonEvent;
 use crate::daemon::projects::ProjectEntry;
 use crate::daemon::state::{DaemonInfo, WorkerRow};
 use crate::daemon::supervisor::WorkerState;
+use crate::daemon::update_preview::{self, UpdateSource, UpdateTarget};
 use refact_self_update::runtime_selection::{RuntimeSelection, SelectionSpec};
 use crate::daemon::runtime_coordinator::{RevisionRequest, SelectRequest, StageKey};
 
@@ -42,11 +43,16 @@ pub enum CliCommand {
         command: RuntimeCommand,
         json: bool,
     },
-    Ui {
-        path: Option<PathBuf>,
+    UpdateCheck {
+        target: UpdateTarget,
+        source: UpdateSource,
         json: bool,
-        no_open: bool,
     },
+    UpdateEngine {
+        source: UpdateSource,
+    },
+    Background { json: bool },
+    SetHost { host: std::net::IpAddr, json: bool },
     Ps {
         json: bool,
     },
@@ -177,12 +183,15 @@ pub struct CliOptions {
 impl CliOptions {
     fn json_output(&self) -> bool {
         match &self.command {
+            CliCommand::UpdateEngine { .. } => false,
             CliCommand::Runtime {
                 json, ..
-            } => *json,
-            CliCommand::Ui {
-                json, ..
             }
+            | CliCommand::UpdateCheck {
+                json, ..
+            } => *json,
+            CliCommand::Background { json }
+            | CliCommand::SetHost { json, .. }
             | CliCommand::Ps {
                 json,
             }
@@ -299,7 +308,12 @@ pub fn parse_cli_args(args: &[std::ffi::OsString]) -> Result<CliOptions, String>
     }
     let subcommand = args.remove(0);
     let options = match subcommand.as_str() {
-        "ui" => parse_ui(&mut args)?,
+        "--background" => CliOptions { command: CliCommand::Background { json: take_flag(&mut args, "--json")? } },
+        "--set-host" => {
+            let json = take_flag(&mut args, "--json")?;
+            let host = take_one(&mut args, "HTTP bind address")?.parse().map_err(|_| "--set-host requires an IPv4 or IPv6 address")?;
+            CliOptions { command: CliCommand::SetHost { host, json } }
+        }
         "ps" => CliOptions {
             command: CliCommand::Ps {
                 json: take_flag(&mut args, "--json")?,
@@ -307,6 +321,7 @@ pub fn parse_cli_args(args: &[std::ffi::OsString]) -> Result<CliOptions, String>
         },
         "cron" => parse_cron(&mut args)?,
         "runtime" => parse_runtime(&mut args)?,
+        "update" => parse_update_check(&mut args)?,
         "projects" => parse_projects(&mut args)?,
         "restart" => parse_restart_stop(&mut args, true)?,
         "stop" => parse_restart_stop(&mut args, false)?,
@@ -318,7 +333,7 @@ pub fn parse_cli_args(args: &[std::ffi::OsString]) -> Result<CliOptions, String>
         },
         "logs" => parse_logs(&mut args)?,
         "events" => parse_events(&mut args)?,
-        "status" => CliOptions {
+        "status" | "--status" => CliOptions {
             command: CliCommand::Status {
                 json: take_flag(&mut args, "--json")?,
             },
@@ -348,6 +363,25 @@ pub fn parse_cli_args(args: &[std::ffi::OsString]) -> Result<CliOptions, String>
         ));
     }
     Ok(options)
+}
+
+fn parse_update_check(args: &mut Vec<String>) -> Result<CliOptions, String> {
+    let json = take_flag(args, "--json")?;
+    let check = take_flag(args, "--check")?;
+    let target = UpdateTarget::try_from(take_one(args, "update target")?.as_str())?;
+    let source = UpdateSource::try_from(take_one(args, "version or local build path")?)?;
+    if !check {
+        if target != UpdateTarget::Engine {
+            return Err("daemon and all currently require --check; component installation is not available".into());
+        }
+        if json {
+            return Err("engine installation requires interactive approval; use --check for JSON output".into());
+        }
+        return Ok(CliOptions { command: CliCommand::UpdateEngine { source } });
+    }
+    Ok(CliOptions {
+        command: CliCommand::UpdateCheck { target, source, json },
+    })
 }
 
 fn parse_runtime(args: &mut Vec<String>) -> Result<CliOptions, String> {
@@ -445,25 +479,6 @@ fn parse_runtime(args: &mut Vec<String>) -> Result<CliOptions, String> {
         command: CliCommand::Runtime {
             command,
             json,
-        },
-    })
-}
-
-fn parse_ui(args: &mut Vec<String>) -> Result<CliOptions, String> {
-    let json = take_flag(args, "--json")?;
-    let no_open = take_flag(args, "--no-open")?;
-    let path = if args.is_empty() {
-        None
-    } else if args[0].starts_with('-') {
-        return Err(format!("unknown ui option `{}`", args[0]));
-    } else {
-        Some(PathBuf::from(args.remove(0)))
-    };
-    Ok(CliOptions {
-        command: CliCommand::Ui {
-            path,
-            json,
-            no_open,
         },
     })
 }
@@ -787,6 +802,17 @@ pub async fn run_with_io(
 
 async fn run_inner(options: CliOptions, out: &mut dyn Write) -> Result<i32, CliError> {
     match options.command {
+        CliCommand::UpdateEngine { source } => run_engine_update(source, out).await,
+        CliCommand::UpdateCheck { target, source, json: json_output } => {
+            let candidate = update_preview::inspect(source).await.map_err(CliError::runtime)?;
+            let available = candidate.host_available();
+            if !json_output {
+                writeln!(out, "Update preflight only; no download, installation, or restart.")
+                    .map_err(write_error)?;
+            }
+            print_json(out, &json!({"target": target, "host_available": available, "candidate": candidate}))?;
+            Ok(if available { 0 } else { 1 })
+        }
         CliCommand::Runtime {
             command,
             json,
@@ -794,11 +820,8 @@ async fn run_inner(options: CliOptions, out: &mut dyn Write) -> Result<i32, CliE
             let daemon = existing_daemon().await?;
             run_runtime(&daemon, command, json, out).await
         }
-        CliCommand::Ui {
-            path,
-            json,
-            no_open,
-        } => run_ui(path, json, no_open, out).await,
+        CliCommand::Background { json } => run_background(json, out).await,
+        CliCommand::SetHost { host, json } => run_set_host(host, json, out).await,
         CliCommand::Doctor {
             json,
         } => {
@@ -956,6 +979,61 @@ async fn run_runtime(
     }
     print_json(out, &value)?;
     Ok(0)
+}
+
+async fn run_engine_update(source: UpdateSource, out: &mut dyn Write) -> Result<i32, CliError> {
+    use std::io::IsTerminal;
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(CliError::runtime("engine installation requires an interactive terminal; use --check for preflight"));
+    }
+    let source = match source {
+        UpdateSource::Version(version) => version,
+        UpdateSource::Local(path) => std::path::absolute(path).map_err(|e| CliError::runtime(e.to_string()))?
+            .into_os_string().into_string().map_err(|_| CliError::runtime("local build path is not UTF-8"))?,
+    };
+    let daemon = existing_daemon().await?;
+    let base = runtime_loopback_url(&daemon)?;
+    let config = crate::daemon::config::load().await.map_err(|_| CliError::runtime("cannot load daemon authentication configuration"))?;
+    let credentials = runtime_credentials(&config.auth).map_err(|_| CliError::runtime("engine installation requires configured daemon username and password; use --check for offline preflight"))?;
+    let report = engine_post(&base, "prepare", &json!({"source": source}), credentials).await?;
+    print_json(out, &report.get("candidate"))?;
+    let approval = report.get("approval").and_then(Value::as_str).ok_or_else(|| {
+        CliError::runtime(report.get("blocked").and_then(Value::as_str).unwrap_or("engine installation could not be approved"))
+    })?;
+    writeln!(out, "The daemon binary will not change. Managed workers must be stopped first.").map_err(write_error)?;
+    write!(out, "Download if needed and install this engine? [y/N] ").map_err(write_error)?;
+    out.flush().map_err(write_error)?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer).map_err(|e| CliError::runtime(e.to_string()))?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        writeln!(out, "Cancelled; no engine was installed.").map_err(write_error)?;
+        return Ok(0);
+    }
+    let response = engine_post(&base, "confirm", &json!({"approval": approval}), credentials).await?;
+    print_json(out, &response)?;
+    Ok(0)
+}
+
+async fn engine_post(base: &str, action: &str, body: &Value, credentials: (&str, &str)) -> Result<Value, CliError> {
+    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(180)).build()
+        .map_err(|_| CliError::runtime("could not build engine update HTTP client"))?;
+    let request = client.post(format!("{base}/daemon/v1/update/engine/{action}"))
+        .basic_auth(credentials.0, Some(credentials.1)).json(body);
+    let mut response = request.send().await.map_err(|_| CliError::runtime("engine update response unavailable; inspect the daemon before retry"))?;
+    let status = response.status();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| CliError::runtime("engine update response interrupted"))? {
+        if chunk.len() > (64 * 1024usize).saturating_sub(bytes.len()) { return Err(CliError::runtime("engine update response too large")); }
+        bytes.extend_from_slice(&chunk);
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| CliError::runtime(format!("engine update returned HTTP {status} without JSON")))?;
+    if !status.is_success() {
+        let detail = value.get("error").and_then(Value::as_str).unwrap_or("engine update failed");
+        let safe: String = detail.chars().filter(|c| !c.is_control()).take(400).collect();
+        return Err(CliError::runtime(format!("HTTP {status}: {safe}")));
+    }
+    Ok(value)
 }
 
 fn runtime_credentials(auth: &crate::daemon::config::AuthConfig) -> Result<(&str, &str), CliError> {
@@ -1148,48 +1226,19 @@ async fn run_projects(
     Ok(0)
 }
 
-async fn run_ui(
-    path: Option<PathBuf>,
-    json_output: bool,
-    no_open: bool,
-    out: &mut dyn Write,
-) -> Result<i32, CliError> {
+async fn run_background(json_output: bool, out: &mut dyn Write) -> Result<i32, CliError> {
+    let root = std::env::current_dir().map_err(|e| CliError::runtime(format!("read current directory: {e}")))?;
     let daemon = ensure_daemon().await?;
-    let project_id = match path {
-        Some(path) => {
-            let value = open_project(&daemon, &path).await?;
-            Some(
-                value
-                    .get("project_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        CliError::runtime("daemon project open response missing project_id")
-                    })?
-                    .to_string(),
-            )
-        }
-        None => None,
-    };
-    let url = ui_url(
-        daemon.port,
-        project_id.as_deref(),
-        daemon.auth_token.as_deref(),
-    );
+    let project = open_project(&daemon, &root).await?;
+    let project_id = project.get("project_id").and_then(Value::as_str)
+        .ok_or_else(|| CliError::runtime("daemon project open response missing project_id"))?;
+    let url = project_ui_url(&super::chat_client::daemon_base_url(&daemon), project_id, daemon.auth_token.as_deref());
     if json_output {
-        print_json(out, &json!({"url": url}))?;
-        return Ok(0);
+        print_json(out, &json!({"background": true, "project_id": project_id, "url": url}))?;
+    } else {
+        writeln!(out, "Refact is running in the background (managed by the daemon).\nUI: {url}").map_err(write_error)?;
     }
-    writeln!(out, "{url}").map_err(write_error)?;
     out.flush().map_err(write_error)?;
-    if !no_open {
-        if let Err(error) = open_browser(&url) {
-            writeln!(
-                out,
-                "Could not open the browser: {error}. Open the URL above manually."
-            )
-            .map_err(write_error)?;
-        }
-    }
     Ok(0)
 }
 
@@ -1204,11 +1253,8 @@ async fn open_project(daemon: &DaemonInfo, path: &Path) -> Result<Value, CliErro
         .map_err(client_error)
 }
 
-fn ui_url(port: u16, project_id: Option<&str>, auth_token: Option<&str>) -> String {
-    let mut url = match project_id {
-        Some(project_id) => format!("http://127.0.0.1:{port}/p/{}/", path_segment(project_id)),
-        None => format!("http://127.0.0.1:{port}/"),
-    };
+fn project_ui_url(base: &str, project_id: &str, auth_token: Option<&str>) -> String {
+    let mut url = format!("{base}/p/{}/", path_segment(project_id));
     if let Some(token) = auth_token {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair(crate::daemon::auth::DAEMON_AUTH_QUERY, token)
@@ -1217,41 +1263,6 @@ fn ui_url(port: u16, project_id: Option<&str>, auth_token: Option<&str>) -> Stri
         url.push_str(&query);
     }
     url
-}
-
-fn run_browser_command(mut command: std::process::Command) -> Result<(), String> {
-    let status = command.status().map_err(|error| error.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("browser launcher exited with {status}"))
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn open_browser(url: &str) -> Result<(), String> {
-    let mut command = std::process::Command::new("open");
-    command.arg(url);
-    run_browser_command(command)
-}
-
-#[cfg(target_os = "linux")]
-fn open_browser(url: &str) -> Result<(), String> {
-    let mut command = std::process::Command::new("xdg-open");
-    command.arg(url);
-    run_browser_command(command)
-}
-
-#[cfg(windows)]
-fn open_browser(url: &str) -> Result<(), String> {
-    let mut command = std::process::Command::new("cmd");
-    command.args(["/C", "start", "", url]);
-    run_browser_command(command)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn open_browser(_: &str) -> Result<(), String> {
-    Err("browser launch is unsupported on this platform".to_string())
 }
 
 async fn run_cron(
@@ -1677,6 +1688,68 @@ fn event_follow_client() -> &'static reqwest::Client {
     })
 }
 
+async fn run_set_host(host: std::net::IpAddr, json_output: bool, out: &mut dyn Write) -> Result<i32, CliError> {
+    let daemon = ensure_daemon().await?;
+    let (_, workers) = daemon_status(&daemon).await?;
+    let response: Value = client::post_json(&daemon, "/daemon/v1/host", &json!({"host": host}))
+        .await.map_err(client_error)?;
+    let restarting = response.get("restarting").and_then(Value::as_bool)
+        .ok_or_else(|| CliError::runtime("daemon did not report whether it is restarting"))?;
+    let current = if restarting {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+        loop {
+            if let Some(info) = client::read_daemon_json().await.map_err(|e| CliError::runtime(e.to_string()))? {
+                if (info.pid != daemon.pid || info.started_at_ms != daemon.started_at_ms)
+                    && info.bind.parse::<std::net::IpAddr>().ok() == Some(host)
+                    && client::ping_daemon(&info).await.is_alive()
+                {
+                    break info;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(CliError::runtime("daemon did not become healthy on the requested host; inspect refact --status and daemon logs"));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    } else { daemon };
+    let mut failures = Vec::new();
+    if restarting {
+        for worker in workers.iter().filter(|row| matches!(row.state, WorkerState::Starting | WorkerState::Ready)) {
+            if let Err(error) = open_project(&current, &worker.root).await {
+                failures.push(format!("{}: {}", worker.slug, error.message));
+            }
+        }
+    }
+    let (status, rows) = daemon_status(&current).await?;
+    write_status_report(out, &current, &status, &rows, json_output, &failures)?;
+    Ok(if failures.is_empty() { 0 } else { 1 })
+}
+
+fn write_status_report(out: &mut dyn Write, info: &DaemonInfo, status: &DaemonStatus, rows: &[WorkerRow], json_output: bool, failures: &[String]) -> Result<(), CliError> {
+    let base = super::chat_client::daemon_base_url(info);
+    let mdns = (!info.urls.mdns.is_empty()).then_some(info.urls.mdns.as_str());
+    let selected = super::engine_update::selected(&super::paths::daemon_dir()).map_err(CliError::runtime)?;
+    let selected_version = selected.as_ref().map(|(_, selection)| selection.version.as_str());
+    let engine_urls = rows.iter().filter(|row| row.http_port.is_some()).map(|row| {
+        json!({"project_id": row.project_id, "bind": "127.0.0.1", "port": row.http_port,
+            "ui": project_ui_url(&base, &row.project_id, None),
+            "mdns_ui": mdns.map(|url| project_ui_url(url.trim_end_matches('/'), &row.project_id, None))})
+    }).collect::<Vec<_>>();
+    if json_output {
+        return print_json(out, &json!({"reachable":true,"status":status,"bind":info.bind,"ui":format!("{base}/"),
+            "mdns":mdns,"engine_version":selected_version.unwrap_or(&info.version),"workers":rows,"engine_hosts":engine_urls,"restart_errors":failures}));
+    }
+    write_ps(out, status, rows)?;
+    writeln!(out, "HTTP bind: {}\nUI: {base}/\nEngine selection: {}", info.bind, selected_version.unwrap_or(&info.version)).map_err(write_error)?;
+    if let Some(mdns) = mdns { writeln!(out, "mDNS: {mdns}").map_err(write_error)?; }
+    else { writeln!(out, "mDNS: unavailable").map_err(write_error)?; }
+    for row in rows.iter().filter(|row| row.http_port.is_some()) {
+        writeln!(out, "{}: worker 127.0.0.1:{}; UI {}", row.slug, row.http_port.unwrap_or_default(), project_ui_url(&base, &row.project_id, None)).map_err(write_error)?;
+    }
+    for failure in failures { writeln!(out, "Restart failed: {failure}").map_err(write_error)?; }
+    Ok(())
+}
+
 async fn run_status(json_output: bool, out: &mut dyn Write) -> Result<i32, CliError> {
     match client::read_daemon_json().await {
         Ok(None) => {
@@ -1691,17 +1764,8 @@ async fn run_status(json_output: bool, out: &mut dyn Write) -> Result<i32, CliEr
             Ok(1)
         }
         Ok(Some(info)) => match daemon_status(&info).await {
-            Ok((status, _)) => {
-                if json_output {
-                    print_json(out, &json!({"reachable": true, "status": status}))?;
-                } else {
-                    writeln!(
-                        out,
-                        "daemon healthy: pid {}, port {}, version {}, uptime {}s, workers {}",
-                        status.pid, status.port, status.version, status.uptime_secs, status.workers
-                    )
-                    .map_err(write_error)?;
-                }
+            Ok((status, workers)) => {
+                write_status_report(out, &info, &status, &workers, json_output, &[])?;
                 Ok(0)
             }
             Err(error) => {
@@ -2305,13 +2369,15 @@ pub fn runtime_help_text() -> &'static str {
 }
 
 pub fn usage_text() -> &'static str {
-    "refact <SUBCOMMAND> [OPTIONS]\n\nSUBCOMMANDS:\n    ui [<path>] [--json] [--no-open]\n    ps [--json]\n    projects [--json] [open <path>|pin <id|path>|unpin <id|path>|forget <id|path>]\n    cron [--json] <list|add|run|rm|pause|resume> [--project <id|path>]\n    restart [--json] (--daemon|<id|path>)\n    stop [--json] (--daemon|<id|path>)\n    logs [--json] [-f] [--daemon|<id|path>]\n    events [--json] [-f] [--kind <kind>]\n    status [--json]\n    doctor [--json]\n    version [--json]\n    runtime <status|select|resolve|stage|plan> [--json]"
+    "refact <SUBCOMMAND> [OPTIONS]\n\nSUBCOMMANDS:\n    --background [--json]\n    --status [--json]\n    --set-host=<IP> [--json]\n    ps [--json]\n    projects [--json] [open <path>|pin <id|path>|unpin <id|path>|forget <id|path>]\n    cron [--json] <list|add|run|rm|pause|resume> [--project <id|path>]\n    restart [--json] (--daemon|<id|path>)\n    stop [--json] (--daemon|<id|path>)\n    logs [--json] [-f] [--daemon|<id|path>]\n    events [--json] [-f] [--kind <kind>]\n    status [--json]\n    doctor [--json]\n    version [--json]\n    runtime <status|select|resolve|stage|plan> [--json]"
 }
 
 pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
     match subcommand {
-        "ui" => Some("refact ui [<path>] [--json] [--no-open]\n\nOpen the dashboard or a project workspace in the default browser.\n\nOPTIONS:\n    --json                      Emit the URL as JSON without opening a browser\n    --no-open                   Print the URL without opening a browser"),
+        "--background" => Some("refact --background [--json]\n\nStart the current folder under the daemon and print its project UI URL."),
+        "--set-host" => Some("refact --set-host=<IP> [--json]\n\nChange the daemon HTTP bind and reopen its active project workers. LAN access requires daemon authentication."),
         "runtime" => Some(runtime_help_text()),
+        "update" => Some("refact update engine <version|local-build-path>\nrefact update <daemon|engine|all> <version|local-build-path> --check [--json]\n\nEngine installation uses the running local daemon and requires interactive approval and stopped project workers. With --check, only report candidate metadata; no executable is downloaded or installed."),
         "ps" => Some("refact ps [--json]\n\nList daemon workers."),
         "projects" => Some("refact projects [--json] [open <path>|pin <id|path>|unpin <id|path>|forget <id|path>]\n\nManage daemon project registry."),
         "cron" => Some("refact cron [--json] <list|add|run|rm|pause|resume> [--project <id|path>]\n\nManage worker scheduler jobs through the daemon proxy."),
@@ -2320,7 +2386,7 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
         "uninstall" => Some("refact uninstall [--apply] [--json]\n\nPreview removal of the Linux standalone installation in ~/.refact/bin.\n\nOPTIONS:\n    --apply                     Stop the matching local daemon, then remove the binary\n                                and recognized installer PATH entries\n    --json                      Emit JSON output\n\nWithout --apply, no daemon is contacted and no files are changed. Configuration,\ncache, credentials and project data are kept. Package and IDE installs are managed separately."),
         "logs" => Some("refact logs [--json] [-f] [--daemon|<id|path>]\n\nPrint daemon or worker logs.\n\nOPTIONS:\n    --daemon                    Print daemon logs\n    -f, --follow                Follow log output\n    --json                      Emit the current log as JSON; incompatible with follow"),
         "events" => Some("refact events [--json] [-f] [--kind <kind>]\n\nPrint daemon events.\n\nOPTIONS:\n    --kind <kind>               Filter by event kind\n    -f, --follow                Follow event output\n    --json                      Emit events as JSON; incompatible with follow"),
-        "status" => Some("refact status [--json]\n\nPrint daemon health."),
+        "status" | "--status" => Some("refact status [--json]\n\nPrint daemon health."),
         "doctor" => Some("refact doctor [--json]\n\nDiagnose daemon setup."),
         "version" => Some("refact version [--json]\n\nPrint version and build information."),
         _ => None,
@@ -2904,7 +2970,7 @@ mod tests {
     #[test]
     fn ui_url_with_auth_encodes_bootstrap_token() {
         assert_eq!(
-            ui_url(8488, Some("project-id"), Some("secret token&more")),
+            project_ui_url("http://127.0.0.1:8488", "project-id", Some("secret token&more")),
             "http://127.0.0.1:8488/p/project-id/?daemon_token=secret+token%26more"
         );
     }

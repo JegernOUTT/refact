@@ -224,10 +224,11 @@ fn start_mdns_advertisement(port: u16, app_searchable_id: String) -> Option<Mdns
     })
 }
 
-pub async fn start_server(
+pub(crate) fn start_server(
     gcx: Arc<GlobalContext>,
     ask_shutdown_receiver: std::sync::mpsc::Receiver<String>,
-) -> Option<JoinHandle<()>> {
+    foreground_workspace: bool,
+) -> JoinHandle<Result<(), String>> {
     let (port, is_inside_container, http_host) = {
         (
             gcx.cmdline.http_port,
@@ -235,18 +236,9 @@ pub async fn start_server(
             gcx.cmdline.http_host.clone(),
         )
     };
-    if port == 0 {
-        return None;
-    }
     let app_searchable_id = gcx.app_searchable_id.lock().unwrap().clone();
-    Some(tokio::spawn(async move {
-        let addr = match resolve_http_bind_addr(http_host.as_deref(), is_inside_container, port) {
-            Ok(addr) => addr,
-            Err(error) => {
-                error!("server error: {}", error);
-                return;
-            }
-        };
+    tokio::spawn(async move {
+        let addr = resolve_http_bind_addr(http_host.as_deref(), is_inside_container, port)?;
         if !addr.ip().is_loopback() {
             tracing::warn!(
                 "HTTP server is listening on non-loopback address {}; local Refact APIs are reachable from the network if firewall rules allow it",
@@ -259,6 +251,8 @@ pub async fn start_server(
         });
         match builder {
             Ok(builder) => {
+                let addr = builder.local_addr();
+                let port = addr.port();
                 info!("HTTP server listening on {}", addr);
                 let mdns = if should_advertise_mdns(&gcx.cmdline) {
                     start_mdns_advertisement(port, app_searchable_id.clone())
@@ -268,6 +262,11 @@ pub async fn start_server(
                 let app_state = crate::app_state::AppState::from_gcx(gcx.clone()).await;
                 let gui_origins = gui_public_origin_candidates(port);
                 let router = make_refact_http_server(app_state).layer(Extension(gui_origins));
+                if foreground_workspace {
+                    println!("Refact is running in the foreground. Press Ctrl-C to stop.");
+                    println!("UI: http://{addr}/");
+                    std::io::stdout().flush().map_err(|error| format!("print UI address: {error}"))?;
+                }
                 gcx.http_listening.send_replace(true);
                 let gcx_for_shutdown = gcx.clone();
                 let (stop_listener, listener_stopped) = tokio::sync::oneshot::channel();
@@ -321,6 +320,7 @@ pub async fn start_server(
                     error!("server error: {}", e);
                     shutdown.abort();
                     let _ = shutdown.await;
+                    return Err(e);
                 } else {
                     let confirmed = drain_completed.await;
                     match (shutdown.await, confirmed) {
@@ -333,11 +333,10 @@ pub async fn start_server(
                     }
                 }
             }
-            Err(e) => {
-                error!("server error: {}", e);
-            }
+            Err(e) => return Err(e),
         }
-    }))
+        Ok(())
+    })
 }
 
 #[cfg(test)]

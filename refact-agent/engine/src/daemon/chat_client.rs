@@ -305,9 +305,11 @@ pub fn daemon_base_url(info: &DaemonInfo) -> String {
     format!("http://{}:{}", connect_host(&info.bind), info.port)
 }
 
-fn connect_host(bind: &str) -> String {
+pub(super) fn connect_host(bind: &str) -> String {
     match bind {
-        "0.0.0.0" | "::" => "127.0.0.1".to_string(),
+        "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" => "[::1]".to_string(),
+        other if other.parse::<std::net::Ipv6Addr>().is_ok() => format!("[{other}]"),
         other => other.to_string(),
     }
 }

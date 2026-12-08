@@ -179,6 +179,7 @@ pub struct Supervisor {
     daemon_auth_token: Option<String>,
     worker_forward_key: [u8; 32],
     daemon_port: RwLock<u16>,
+    daemon_bind: SyncRwLock<String>,
     cron_pending: Arc<SyncRwLock<HashMap<String, u64>>>,
     reserved_ports: Arc<SyncMutex<HashSet<u16>>>,
     project_liveness: RwLock<HashMap<String, WorkerLiveness>>,
@@ -249,6 +250,7 @@ impl Supervisor {
             daemon_auth_token,
             worker_forward_key: rand::random(),
             daemon_port: RwLock::new(daemon_port),
+            daemon_bind: SyncRwLock::new("127.0.0.1".into()),
             cron_pending,
             reserved_ports: Arc::new(SyncMutex::new(HashSet::new())),
             project_liveness: RwLock::new(HashMap::new()),
@@ -504,6 +506,10 @@ impl Supervisor {
             busy.holder
         );
         info
+    }
+
+    pub(super) fn set_daemon_bind(&self, bind: String) {
+        *self.daemon_bind.write() = bind;
     }
 
     pub async fn set_daemon_port(&self, port: u16) {
@@ -1637,11 +1643,14 @@ impl Supervisor {
         log_path: &Path,
     ) -> Result<tokio::process::Command, String> {
         let mut command = self.worker_command_base()?;
+        let daemon_port = *self.daemon_port.read().await;
+        let daemon_host = super::chat_client::connect_host(&self.daemon_bind.read());
+        let daemon_endpoint = format!("http://{daemon_host}:{daemon_port}");
         command.args(worker_args(
             spec,
             ports,
             nonce,
-            *self.daemon_port.read().await,
+            &daemon_endpoint,
             log_path,
         ));
         command.env(event_bus::BROKER_SECRET_ENV, broker_secret);
@@ -1666,6 +1675,13 @@ impl Supervisor {
             let mut cmd = tokio::process::Command::new(program);
             cmd.args(args);
             return Ok(cmd);
+        }
+        if let Some((path, selection)) = super::engine_update::selected(&self.daemon_dir)? {
+            let mut command = tokio::process::Command::new(path);
+            if !selection.direct {
+                command.arg("worker");
+            }
+            return Ok(command);
         }
         let executable = self
             .worker_executable
@@ -2270,7 +2286,7 @@ fn worker_args(
     spec: &WorkerLaunchSpec,
     ports: PortPair,
     nonce: &str,
-    daemon_port: u16,
+    daemon_endpoint: &str,
     log_path: &Path,
 ) -> Vec<OsString> {
     let mut args = vec![
@@ -2287,7 +2303,7 @@ fn worker_args(
         "--project-id".into(),
         spec.project_id.clone().into(),
         "--daemon-endpoint".into(),
-        format!("http://127.0.0.1:{daemon_port}").into(),
+        daemon_endpoint.into(),
         "--logs-to-file".into(),
         log_path.as_os_str().to_owned(),
     ];
@@ -2634,7 +2650,7 @@ mod tests {
                 lsp_port: 8002,
             },
             "nonce",
-            8000,
+            "http://127.0.0.1:8000",
             Path::new("daemon/logs/test.log"),
         );
         assert!(args.iter().any(|arg| arg == "--ast"));

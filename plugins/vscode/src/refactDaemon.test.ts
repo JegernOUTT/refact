@@ -453,6 +453,7 @@ async function runFallbackVersionResolutionTests() {
         const fallbackShared = path.join(fallbackHome, ".refact", "bin", binaryName);
         fs.mkdirSync(path.dirname(fallbackShared), { recursive: true });
         fs.writeFileSync(fallbackShared, "refact 7.9.0");
+        recordIdeInstall(fallbackShared);
         const fallbackEvents: string[] = [];
         const fallbackDownloads: string[] = [];
         const fallbackResolved = await resolveRefactBinaryDetailed({
@@ -487,6 +488,7 @@ async function runFallbackVersionResolutionTests() {
         const reuseShared = path.join(reuseHome, ".refact", "bin", binaryName);
         fs.mkdirSync(path.dirname(reuseShared), { recursive: true });
         fs.writeFileSync(reuseShared, "refact 8.0.5");
+        recordIdeInstall(reuseShared);
         const reuseDownloads: string[] = [];
         const reuseResolved = await resolveRefactBinaryDetailed({
             minVersion: "8.1.0",
@@ -655,8 +657,8 @@ async function runStandaloneResolutionTests() {
             },
             onDownloadStart: () => { shortcutDownloadStarts++; },
         });
-        assert.strictEqual(bundledPreferred, path.resolve(bundledRefact));
-        assert.deepStrictEqual(bundledVersionChecks, [bundledRefact]);
+        assert.strictEqual(bundledPreferred, homeRefact);
+        assert.deepStrictEqual(bundledVersionChecks, [homeRefact]);
         assert.strictEqual(shortcutDownloadStarts, 0);
 
         const compatibleSharedAlongsideBundle = await resolveCompatibleSharedRefactBinaryOrNull(
@@ -704,12 +706,14 @@ async function runStandaloneResolutionTests() {
             },
             onDownloadStart: () => { shortcutDownloadStarts++; },
         });
-        assert.strictEqual(incompatibleSharedSkipped, pathRefact);
+        assert.strictEqual(incompatibleSharedSkipped, homeRefact);
+        assert.strictEqual(fs.readFileSync(homeRefact, "utf8"), "refact 7.9.0");
         assert.strictEqual(shortcutDownloadStarts, 0);
 
         const downloads: string[] = [];
         const downloadEvents: string[] = [];
-        fs.writeFileSync(pathRefact, "refact 7.9.0");
+        fs.rmSync(pathRefact);
+        recordIdeInstall(homeRefact);
         let downloadStarts = 0;
         const extracted = await resolveRefactBinary({
             minVersion: "8.1.0",
@@ -787,6 +791,7 @@ async function runStandaloneResolutionTests() {
         const lockPath = path.join(path.dirname(lockRefact), ".install.lock");
         fs.mkdirSync(path.dirname(lockRefact), { recursive: true });
         fs.writeFileSync(lockRefact, "refact 7.9.0");
+        recordIdeInstall(lockRefact);
         fs.writeFileSync(lockPath, "held");
         let markPreLockChecksDone: (() => void) | undefined;
         const preLockChecksDone = new Promise<void>(resolve => { markPreLockChecksDone = resolve; });
@@ -880,6 +885,11 @@ async function runStandaloneResolutionTests() {
 
 function sha256FileSync(filePath: string): string {
     return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+function recordIdeInstall(filePath: string) {
+    const stat = fs.statSync(filePath);
+    fs.writeFileSync(path.join(path.dirname(filePath), ".ide-engine-owner"), `${stat.size}:${Math.floor(stat.mtimeMs)}:${sha256FileSync(filePath)}\n`);
 }
 
 async function runArchiveTraversalRejectedTest() {

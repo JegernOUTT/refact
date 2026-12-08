@@ -163,6 +163,9 @@ jobs:
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
           cargo build --bin refact --profile ci-test
 
+      - name: Smoke test the native CLI launcher (Linux x64)
+        run: python3 tests/test_cli_launcher_smoke.py target/ci-test/refact
+
       - name: Run daemon E2E suite
         env:
           RUST_MIN_STACK: "67108864"
@@ -401,6 +404,20 @@ jobs:
           set -o pipefail
           cargo test --workspace --profile ci-test --test '*' --target ${{ matrix.target }} 2>&1 | tee test-output.txt
           python ../../tools/dev/ci_tests.py verify-output test-output.txt
+
+      - name: Smoke test the native CLI launcher
+        timeout-minutes: 45
+        env:
+          OPENSSL_STATIC: "1"
+          CMAKE_POLICY_DEFAULT_CMP0091: NEW
+          CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
+        shell: bash
+        run: |
+          export GITHUB_SHA="$REFACT_SOURCE_SHA"
+          cargo build --locked --profile ci-test --bin refact --target ${{ matrix.target }}
+          suffix=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then suffix=".exe"; fi
+          python tests/test_cli_launcher_smoke.py "target/${{ matrix.target }}/ci-test/refact$suffix"
 
       - name: Run workspace integration tests (Linux ARM)
         if: startsWith(matrix.os, 'ubuntu')
