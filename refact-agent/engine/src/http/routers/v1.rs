@@ -331,6 +331,7 @@ pub fn make_v1_router(app_state: AppState) -> Router<AppState> {
         .merge(shell_policy_routes())
         .merge(bug_report_routes());
 
+    let builder = crate::wiring::http::apply(builder, &app_state);
     let rl = buddy_frontend_error::FrontendErrorRateLimiter::new();
     builder
         .layer(axum::Extension(rl))
