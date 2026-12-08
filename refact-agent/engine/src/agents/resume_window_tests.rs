@@ -379,66 +379,8 @@ async fn reconciled_recovery_is_not_failed_by_a_goal_nudge_while_queued() {
 
 #[serial(test_runner)]
 #[tokio::test]
-async fn parent_message_to_a_queued_recovery_is_delivered_by_that_run() {
-    let fixture = repo_fixture().await;
-    let app = fixture.app.clone();
-    let parent_id = "queued-recovery-mail-parent";
-    install_parent(&fixture, parent_id).await;
-    let child = install_fake_child(FirstRun::DiesMidTool);
-    let (failed, session) = stopped_child(&fixture, parent_id, false).await;
-    assert_eq!(failed.status, BgAgentStatus::Failed);
-
-    let (queued, start) = accept_queued_run(
-        &app,
-        parent_id,
-        &failed,
-        "Inspect the interrupted rebase before continuing.",
-        true,
-    )
-    .await;
-    // The registry owns this delivery; the child session only mirrors it.
-    crate::agents::delivery::deliver_to_agent(
-        app.clone(),
-        &failed.agent_id,
-        PendingDelivery::new(
-            vec![ChatMessage::new(
-                "user".into(),
-                "Parent note for the queued run.".into(),
-            )],
-            PushMode::Append,
-            "test",
-            true,
-        ),
-    )
-    .await
-    .unwrap();
-    assert_eq!(session.lock().await.runner_pending_deliveries.len(), 1);
-    start.send(()).unwrap();
-
-    let done = wait_for_generation_end(&app, &failed.agent_id, queued.run_generation).await;
-    assert_eq!(
-        done.status,
-        BgAgentStatus::Completed,
-        "the accepted recovery must run, not fail: {:?}",
-        done.error
-    );
-    assert!(child
-        .resumed_with
-        .lock()
-        .await
-        .iter()
-        .any(|message| message.content.content_text_only() == "Parent note for the queued run."));
-    assert!(app
-        .agents
-        .pending_deliveries(&failed.agent_id)
-        .await
-        .is_empty());
-}
-
-#[serial(test_runner)]
-#[tokio::test]
 async fn queued_recovery_still_refuses_another_actors_goal_ledger_or_queue_edit() {
-    for edit in ["goal", "ledger", "chat_queue"] {
+    for edit in ["goal", "ledger", "chat_queue", "parent_mail"] {
         let fixture = repo_fixture().await;
         let app = fixture.app.clone();
         let parent_id = "queued-recovery-edit-parent";
@@ -454,7 +396,21 @@ async fn queued_recovery_still_refuses_another_actors_goal_ledger_or_queue_edit(
             true,
         )
         .await;
-        {
+        if edit == "parent_mail" {
+            // Routed to the agent registry and mirrored into the child session.
+            crate::agents::delivery::deliver_to_agent(
+                app.clone(),
+                &failed.agent_id,
+                PendingDelivery::new(
+                    vec![ChatMessage::new("user".into(), "Parent note.".into())],
+                    PushMode::Append,
+                    "test",
+                    true,
+                ),
+            )
+            .await
+            .unwrap();
+        } else {
             let mut live = session.lock().await;
             match edit {
                 "goal" => assert!(live.goal_set_status(GoalStatus::Paused)),

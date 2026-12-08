@@ -688,19 +688,7 @@ async fn recovery_trajectory(
     if let Some(owner) = owner {
         let session = owner.lock().await;
         resume_session_revision(&session)?;
-        let mut trajectory = crate::chat::trajectories::LoadedTrajectory::from_live(&session);
-        // Engine-owned: `runner_pending_deliveries` only mirrors the agent
-        // registry queue for display. The registry stays authoritative and the
-        // queued resume drains it itself, so a message sent to the queued child
-        // must not read as an edit of its trajectory. Deliveries in the chat's
-        // own queue are still compared.
-        trajectory.pending_deliveries.retain(|delivery| {
-            session
-                .pending_deliveries
-                .iter()
-                .any(|own| own.id == delivery.id)
-        });
-        return Ok(trajectory);
+        return Ok(crate::chat::trajectories::LoadedTrajectory::from_live(&session));
     }
     crate::chat::trajectories::load_trajectory_for_recovery(app.gcx.clone(), chat_id)
         .await
