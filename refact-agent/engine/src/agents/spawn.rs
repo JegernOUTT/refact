@@ -688,7 +688,19 @@ async fn recovery_trajectory(
     if let Some(owner) = owner {
         let session = owner.lock().await;
         resume_session_revision(&session)?;
-        return Ok(crate::chat::trajectories::LoadedTrajectory::from_live(&session));
+        let mut trajectory = crate::chat::trajectories::LoadedTrajectory::from_live(&session);
+        // Engine-owned: `runner_pending_deliveries` only mirrors the agent
+        // registry queue for display. The registry stays authoritative and the
+        // queued resume drains it itself, so a message sent to the queued child
+        // must not read as an edit of its trajectory. Deliveries in the chat's
+        // own queue are still compared.
+        trajectory.pending_deliveries.retain(|delivery| {
+            session
+                .pending_deliveries
+                .iter()
+                .any(|own| own.id == delivery.id)
+        });
+        return Ok(trajectory);
     }
     crate::chat::trajectories::load_trajectory_for_recovery(app.gcx.clone(), chat_id)
         .await
@@ -3258,6 +3270,9 @@ async fn resume_agent_for_parent_run_body(
     {
         return Err("max_steps must exceed lifetime usage and stay within the Settings subagent step ceiling; inspect the cap before raising it".into());
     }
+    // Held until the queued run ends, so the idle cleanup cannot close the
+    // session this resume validates now and starts on after admission.
+    let chat_hold = app.agent_executions.hold_chat(&child_chat_id);
     let mut live_session = app.chat.sessions.read().await.get(&child_chat_id).cloned();
     let mut live_revision = if let Some(session) = &live_session {
         let revision = resume_session_revision(&*session.lock().await)?;
@@ -3510,6 +3525,7 @@ async fn resume_agent_for_parent_run_body(
     }
     let registration =
         executions.spawn_owned(task_chat, abort.clone(), notify.clone(), async move {
+            let _chat_hold = chat_hold;
             if !wait_for_acceptance(start_receive, &abort, &notify).await {
                 task_intent.settle().await;
                 app.agent_executions.forget_launch_intent(&child_chat_id);

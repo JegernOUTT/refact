@@ -488,6 +488,7 @@ pub struct ExecutionRegistry {
     path_scopes: Mutex<HashMap<String, crate::agents::path_scope::PathScope>>,
     launch_intents: Mutex<HashMap<String, LaunchIntentSlot>>,
     resume_intents: Mutex<std::collections::HashSet<String>>,
+    held_chats: Mutex<HashMap<String, usize>>,
     pub(crate) board_admission_closed: std::sync::atomic::AtomicBool,
 }
 
@@ -540,6 +541,29 @@ impl Drop for ResumeIntent {
     }
 }
 
+/// Keeps the idle-session cleanup from closing a child chat that an accepted
+/// resume is going to run on. See `ExecutionRegistry::hold_chat`.
+pub struct ChatHold {
+    registry: Arc<ExecutionRegistry>,
+    chat_id: String,
+}
+
+impl Drop for ChatHold {
+    fn drop(&mut self) {
+        let mut held = self
+            .registry
+            .held_chats
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(count) = held.get_mut(&self.chat_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.remove(&self.chat_id);
+            }
+        }
+    }
+}
+
 impl Drop for ExecutionRegistration {
     fn drop(&mut self) {
         let mut runs = self.registry.runs.lock().unwrap_or_else(|e| e.into_inner());
@@ -557,6 +581,32 @@ impl Drop for ExecutionRegistration {
 }
 
 impl ExecutionRegistry {
+    /// A resume validates the child's live session when it is accepted and
+    /// runs on that same session only after admission. Take the hold before
+    /// reading the session and keep it until the queued run ends: the idle
+    /// cleanup checks `chat_held` under the session registry's write lock, so
+    /// it either closed the session before the resume read it (the resume then
+    /// works from the saved trajectory) or leaves it alone.
+    pub fn hold_chat(self: &Arc<Self>, chat_id: &str) -> ChatHold {
+        *self
+            .held_chats
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(chat_id.to_string())
+            .or_default() += 1;
+        ChatHold {
+            registry: self.clone(),
+            chat_id: chat_id.to_string(),
+        }
+    }
+
+    pub fn chat_held(&self, chat_id: &str) -> bool {
+        self.held_chats
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains_key(chat_id)
+    }
+
     pub fn reserve_resume(self: &Arc<Self>, agent_id: &str) -> Result<ResumeIntent, String> {
         let mut intents = self
             .resume_intents

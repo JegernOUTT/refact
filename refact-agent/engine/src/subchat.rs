@@ -34,7 +34,7 @@ use crate::worktrees::types::WorktreeMeta;
 use crate::chat::trajectories::save_trajectory_as;
 use crate::chat::trajectory_ops::sanitize_messages_for_new_thread;
 use crate::stats::event::{canonicalize_mode_for_stats, split_model_provider, LlmCallEvent};
-use crate::worktrees::service::WorktreeService;
+use crate::worktrees::service::{RunnerCheckoutCustody, WorktreeService};
 use crate::worktrees::types::WorktreeReference;
 
 pub(crate) mod background_budget;
@@ -1427,6 +1427,7 @@ async fn register_stateful_subchat_worktree(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
     thread: &ThreadParams,
+    custody: RunnerCheckoutCustody,
 ) -> Result<(), String> {
     let Some(worktree) = thread.worktree.clone() else {
         return Ok(());
@@ -1448,8 +1449,21 @@ async fn register_stateful_subchat_worktree(
             }
         };
 
-    if service.validate_worktree_meta_strict(&worktree).await? != worktree {
+    let (validated, deferred) = service
+        .validate_worktree_meta_for_runner(&worktree, custody)
+        .await?;
+    if validated != worktree {
         return Err("Runner checkout identity changed; retain current scope".into());
+    }
+    if let Some(deferred) = deferred {
+        // A rebase/merge/cherry-pick/revert/bisect stopped half-way detaches
+        // HEAD; that is the child's work in progress, so its progress is kept
+        // and the branch assertion waits for completion.
+        warn!(
+            %chat_id,
+            worktree_id = %worktree.id,
+            "Runner progress saved during an in-progress git operation; branch check deferred to completion: {deferred}"
+        );
     }
     match service.add_reference(&worktree.id, reference).await {
         Ok(view) if view.meta == worktree => Ok(()),
@@ -2118,9 +2132,11 @@ async fn save_through_runner_session(
     config: &SubchatConfig,
     thread: &ThreadParams,
     messages: &[ChatMessage],
+    custody: RunnerCheckoutCustody,
 ) -> Option<Result<(), String>> {
     for attempt in 0..6 {
-        let result = save_through_runner_session_once(app, config, thread, messages).await;
+        let result =
+            save_through_runner_session_once(app, config, thread, messages, custody).await;
         let busy = matches!(&result, Some(Err(error)) if matches!(error.as_str(),
             "Runner session registry busy; retain progress" | "Runner session busy; retain progress" | "Parent checkout transition in progress; retain source and retry"));
         if !busy || attempt == 5 || app.runtime.shutdown_flag.load(Ordering::Acquire) {
@@ -2139,6 +2155,7 @@ async fn save_through_runner_session_once(
     config: &SubchatConfig,
     thread: &ThreadParams,
     messages: &[ChatMessage],
+    custody: RunnerCheckoutCustody,
 ) -> Option<Result<(), String>> {
     if !config.stateful {
         return None;
@@ -2192,7 +2209,7 @@ async fn save_through_runner_session_once(
         }
     }
     if let Err(error) =
-        register_stateful_subchat_worktree(app.gcx.clone(), &thread.id, thread).await
+        register_stateful_subchat_worktree(app.gcx.clone(), &thread.id, thread, custody).await
     {
         return Some(Err(error));
     }
@@ -2259,13 +2276,26 @@ async fn save_through_runner_session_once(
     Some(Ok(()))
 }
 
+/// Saves the runner's progress. A checkout part-way through a git operation
+/// (and so on a detached HEAD) is accepted here; see `RunnerCheckoutCustody`.
 async fn save_subchat_trajectory(
     app: &AppState,
     config: &SubchatConfig,
     thread: &ThreadParams,
     messages: &[ChatMessage],
 ) -> Result<(), String> {
-    save_through_runner_session(app, config, thread, messages)
+    save_subchat_trajectory_with(app, config, thread, messages, RunnerCheckoutCustody::Progress)
+        .await
+}
+
+async fn save_subchat_trajectory_with(
+    app: &AppState,
+    config: &SubchatConfig,
+    thread: &ThreadParams,
+    messages: &[ChatMessage],
+    custody: RunnerCheckoutCustody,
+) -> Result<(), String> {
+    save_through_runner_session(app, config, thread, messages, custody)
         .await
         .expect("stateful runner snapshot requires a live owner")
 }
@@ -2903,11 +2933,19 @@ async fn run_subchat_with_lease_scoped(
 
     if config.stateful {
         let thread = stateful_thread_from_config(&chat_id, &config);
-        if let Err(error) = save_subchat_trajectory(
+        // Finishing is where the checkout must be back on its branch; an
+        // aborted run is not finished work, so it keeps progress custody.
+        let custody = if aborted {
+            RunnerCheckoutCustody::Progress
+        } else {
+            RunnerCheckoutCustody::Completion
+        };
+        if let Err(error) = save_subchat_trajectory_with(
             &app,
             &config,
             &thread,
             &current_messages,
+            custody,
         )
         .await
         {
@@ -10153,6 +10191,133 @@ use crate::chat::trajectories::save_trajectory_as;
             .references
             .iter()
             .any(|reference| reference.chat_id.as_deref() == Some("child-ref-chat")));
+    }
+
+    #[tokio::test]
+    async fn runner_progress_survives_a_rebase_in_progress_but_finishing_needs_the_branch() {
+        use crate::worktrees::service::RunnerCheckoutCustody;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("repo");
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&source).unwrap();
+        init_repo(&source);
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            cache.clone(),
+            crate::test_tmp::scratch_dir("cfg"),
+        )
+        .await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
+        let service = crate::worktrees::service::WorktreeService::new(cache, source).unwrap();
+        let branch = "refact/subagent/rebasing-child";
+        let created = service
+            .create_worktree(crate::worktrees::types::CreateWorktreeRequest {
+                branch: Some(branch.to_string()),
+                chat_id: Some("rebasing-parent".to_string()),
+                kind: Some("chat".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let root = created.worktree.meta.root.clone();
+        let chat_id = "rebasing-child";
+        let mut config = super::test_support::minimal_config(chat_id, "rebasing-parent");
+        config.worktree = Some(created.worktree.meta.clone());
+        config.runner_lease_token = Some("rebasing-runner".into());
+        config.abort_flag = Some(Arc::new(AtomicBool::new(false)));
+        let thread = stateful_thread_from_config(chat_id, &config);
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let mut messages = vec![ChatMessage::new("user".into(), "rewrite the branch".into())];
+        let _runner = super::install_stateful_subchat_session(&app, chat_id, &config, &messages, None)
+            .await
+            .unwrap();
+        let ccx = Arc::new(tokio::sync::Mutex::new(
+            crate::at_commands::at_commands::AtCommandsContext::new(
+                gcx.clone(),
+                4096,
+                1,
+                false,
+                vec![],
+                chat_id.to_string(),
+                None,
+                "model".to_string(),
+                None,
+                None,
+            )
+            .await,
+        ));
+        let progress = new_subchat_progress(Vec::new());
+        for name in ["one", "two"] {
+            fs::write(root.join(format!("{name}.txt")), name).unwrap();
+            run_git(&root, &["add", "."]);
+            run_git(&root, &["commit", "-m", name]);
+        }
+        // Like `git rebase -i` stopped at an `edit` step: HEAD is detached
+        // until the rebase is continued or aborted.
+        let stopped = Command::new("git")
+            .args(["rebase", "--exec", "false", "HEAD~1"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(!stopped.status.success());
+
+        messages.push(ChatMessage::new("assistant".into(), "stopped at the edit".into()));
+        super::persist_subchat_progress(&ccx, &config, &progress, &messages)
+            .await
+            .expect("progress made during a rebase is kept, not refused");
+        let session = app.chat.sessions.read().await.get(chat_id).cloned().unwrap();
+        assert_eq!(session.lock().await.messages.len(), messages.len());
+
+        messages.push(ChatMessage::new("assistant".into(), "all done".into()));
+        let finishing = super::save_subchat_trajectory_with(
+            &app,
+            &config,
+            &thread,
+            &messages,
+            RunnerCheckoutCustody::Completion,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            finishing.contains("detached HEAD")
+                && finishing.contains(branch)
+                && finishing.contains("git rebase --continue")
+                && finishing.contains("git rebase --abort"),
+            "{finishing}"
+        );
+
+        // Without an operation in progress a detached HEAD is still refused.
+        run_git(&root, &["rebase", "--abort"]);
+        run_git(&root, &["checkout", "--detach"]);
+        let refused = super::persist_subchat_progress(&ccx, &config, &progress, &messages)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.starts_with("Runner progress save refused; retained progress and delivery payloads:")
+                && refused.contains("detached HEAD"),
+            "{refused}"
+        );
+        let finishing = super::save_subchat_trajectory_with(
+            &app,
+            &config,
+            &thread,
+            &messages,
+            RunnerCheckoutCustody::Completion,
+        )
+        .await
+        .unwrap_err();
+        assert!(finishing.contains(&format!("Check out '{branch}' again")), "{finishing}");
+
+        run_git(&root, &["checkout", branch]);
+        super::save_subchat_trajectory_with(
+            &app,
+            &config,
+            &thread,
+            &messages,
+            RunnerCheckoutCustody::Completion,
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.lock().await.messages.len(), messages.len());
     }
 
     #[test]

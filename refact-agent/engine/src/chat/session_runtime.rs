@@ -2537,12 +2537,16 @@ async fn cleanup_idle_session(
     chat_id: &str,
     session_arc: Arc<AMutex<ChatSession>>,
 ) -> bool {
+    // An accepted resume holds its child chat until it runs: it validated this
+    // live session and starts on it after admission, however long that takes.
+    let executions = app.agent_executions.clone();
     close_session_when(
         app,
         sessions,
         chat_id,
         session_arc,
         ChatSession::is_idle_for_cleanup,
+        || executions.chat_held(chat_id),
     )
     .await
 }
@@ -2554,7 +2558,17 @@ pub(crate) async fn close_idle_session_now(
     session_arc: Arc<AMutex<ChatSession>>,
     idle: fn(&ChatSession) -> bool,
 ) -> bool {
-    close_session_when(app, sessions, chat_id, session_arc, idle).await
+    close_session_when(app, sessions, chat_id, session_arc, idle, || false).await
+}
+
+/// One pass of the idle-timeout cleanup the scheduler runs for `chat_id`.
+#[cfg(test)]
+pub(crate) async fn cleanup_idle_session_for_test(
+    app: AppState,
+    chat_id: &str,
+    session_arc: Arc<AMutex<ChatSession>>,
+) -> bool {
+    cleanup_idle_session(app.clone(), &app.chat.sessions, chat_id, session_arc).await
 }
 
 pub(super) async fn prepare_keep_work_removal(
@@ -2587,11 +2601,17 @@ pub(super) async fn close_for_keep_work_removal(
     let sessions = &app.chat.sessions;
     let live = sessions.read().await.get(chat_id).cloned();
     if let Some(live) = live {
-        if !remove_session_if_safe(sessions, chat_id, live, |session| {
-            session.project_goal_custody.is_none()
-                && session.is_idle_to_close()
-                && session.turn_depth == 0
-        })
+        if !remove_session_if_safe(
+            sessions,
+            chat_id,
+            live,
+            |session| {
+                session.project_goal_custody.is_none()
+                    && session.is_idle_to_close()
+                    && session.turn_depth == 0
+            },
+            || false,
+        )
         .await
         {
             return Err("The chat is busy or has unsaved changes; stop the run and wait for its save before removing it".into());
@@ -2606,6 +2626,7 @@ async fn close_session_when(
     chat_id: &str,
     session_arc: Arc<AMutex<ChatSession>>,
     idle: fn(&ChatSession) -> bool,
+    held: impl Fn() -> bool,
 ) -> bool {
     if session_arc.lock().await.trajectory_dirty {
         return false;
@@ -2624,7 +2645,7 @@ async fn close_session_when(
             return false;
         }
     };
-    remove_session_if_safe(sessions, chat_id, session_arc, idle).await
+    remove_session_if_safe(sessions, chat_id, session_arc, idle, held).await
 }
 
 #[cfg(test)]
@@ -2638,6 +2659,7 @@ async fn remove_idle_session_if_safe(
         chat_id,
         session_arc,
         ChatSession::is_idle_for_cleanup,
+        || false,
     )
     .await
 }
@@ -2647,6 +2669,7 @@ async fn remove_session_if_safe(
     chat_id: &str,
     session_arc: Arc<AMutex<ChatSession>>,
     idle: fn(&ChatSession) -> bool,
+    held: impl Fn() -> bool,
 ) -> bool {
     const MAX_REMOVAL_STRONG_REFS: usize = 3;
 
@@ -2655,6 +2678,11 @@ async fn remove_session_if_safe(
         .get(chat_id)
         .map_or(false, |current| Arc::ptr_eq(current, &session_arc));
     if !current_matches {
+        return false;
+    }
+    // Checked under the write lock: a holder takes its hold before it reads
+    // the session from this map.
+    if held() {
         return false;
     }
 

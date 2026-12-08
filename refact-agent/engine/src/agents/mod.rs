@@ -25,6 +25,9 @@ mod pause_tests;
 mod spawn_lifecycle_tests;
 
 #[cfg(test)]
+mod resume_window_tests;
+
+#[cfg(test)]
 mod continue_after_merge_tests;
 
 #[cfg(test)]

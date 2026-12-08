@@ -1283,6 +1283,114 @@ pub fn ensure_repo_on_branch(
     }
 }
 
+/// A multi-step git operation a checkout is part-way through. Rebase and
+/// bisect detach HEAD while they run; merge, cherry-pick and revert leave it
+/// detached when they were started from a detached HEAD (for example at a
+/// rebase `edit` stop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitOperation {
+    Rebase,
+    Merge,
+    CherryPick,
+    Revert,
+    Bisect,
+    ApplyMailbox,
+    ApplyMailboxOrRebase,
+}
+
+impl GitOperation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rebase => "rebase",
+            Self::Merge => "merge",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+            Self::Bisect => "bisect",
+            Self::ApplyMailbox => "am",
+            Self::ApplyMailboxOrRebase => "am or rebase",
+        }
+    }
+
+    /// How to leave the operation so that the branch is checked out again.
+    pub fn resolution(self) -> &'static str {
+        match self {
+            Self::Rebase => "finish it with `git rebase --continue` or abandon it with `git rebase --abort`",
+            Self::Merge => "finish it with `git merge --continue` (or a commit) or abandon it with `git merge --abort`",
+            Self::CherryPick => "finish it with `git cherry-pick --continue` or abandon it with `git cherry-pick --abort`",
+            Self::Revert => "finish it with `git revert --continue` or abandon it with `git revert --abort`",
+            Self::Bisect => "end it with `git bisect reset`",
+            Self::ApplyMailbox => "finish it with `git am --continue` or abandon it with `git am --abort`",
+            Self::ApplyMailboxOrRebase => "finish it with `git rebase --continue` or `git am --continue`, or abandon it with the matching `--abort`",
+        }
+    }
+}
+
+/// The operation recorded in this checkout's own git dir (`rebase-merge/`,
+/// `rebase-apply/`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD` or
+/// `BISECT_LOG`; a linked worktree has its own git dir for these).
+pub fn operation_in_progress(repo: &Repository) -> Option<GitOperation> {
+    use git2::RepositoryState as State;
+    match repo.state() {
+        State::Clean => None,
+        State::Merge => Some(GitOperation::Merge),
+        State::Revert | State::RevertSequence => Some(GitOperation::Revert),
+        State::CherryPick | State::CherryPickSequence => Some(GitOperation::CherryPick),
+        State::Bisect => Some(GitOperation::Bisect),
+        State::Rebase | State::RebaseInteractive | State::RebaseMerge => Some(GitOperation::Rebase),
+        State::ApplyMailbox => Some(GitOperation::ApplyMailbox),
+        State::ApplyMailboxOrRebase => Some(GitOperation::ApplyMailboxOrRebase),
+    }
+}
+
+/// Branch custody for saving work in progress. Identical to
+/// `ensure_repo_on_branch`, except that a detached HEAD while a git operation
+/// is in progress is that operation's intermediate state, not a changed
+/// checkout: it is returned as a warning (`Ok(Some(..))`) instead of an error.
+/// A different branch, or a detached HEAD with nothing in progress, is still
+/// refused.
+pub fn ensure_repo_on_branch_or_operation(
+    repo: &Repository,
+    label: &str,
+    expected_branch: &str,
+) -> Result<Option<String>, String> {
+    if current_branch(repo).is_none() {
+        if let Some(operation) = operation_in_progress(repo) {
+            return Ok(Some(format!(
+                "{} is on detached HEAD {} while a {} is in progress; expected branch '{}' must be checked out again before the work is finished",
+                label,
+                head_commit(repo)?,
+                operation.label(),
+                expected_branch
+            )));
+        }
+    }
+    ensure_repo_on_branch(repo, label, expected_branch).map(|()| None)
+}
+
+/// Branch custody for finishing work: exactly `ensure_repo_on_branch`, with a
+/// refusal that says how to get the checkout back onto its branch.
+pub fn ensure_repo_on_branch_to_finish(
+    repo: &Repository,
+    label: &str,
+    expected_branch: &str,
+) -> Result<(), String> {
+    ensure_repo_on_branch(repo, label, expected_branch).map_err(|error| {
+        match (operation_in_progress(repo), current_branch(repo)) {
+            (Some(operation), _) => format!(
+                "{error}. A {} is still in progress: {}, so that '{expected_branch}' is checked out again, then finish.",
+                operation.label(),
+                operation.resolution()
+            ),
+            (None, None) => format!(
+                "{error}. Check out '{expected_branch}' again before finishing, and keep any commits made on the detached HEAD (for example by cherry-picking them onto '{expected_branch}')."
+            ),
+            (None, Some(_)) => format!(
+                "{error}. Switch back to '{expected_branch}' (`git switch {expected_branch}`) before finishing."
+            ),
+        }
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct DirtyWorktreeStash {
     pub original_branch: Option<String>,
@@ -3194,5 +3302,129 @@ mod rollback_tests {
             PathBuf::from("other.txt")
         );
         let _ = before;
+    }
+}
+
+#[cfg(test)]
+mod operation_custody_tests {
+    use super::*;
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        run_git(root, args).unwrap()
+    }
+
+    /// A source checkout on `main` and a linked worktree on `agent`; both
+    /// changed `shared.txt` since they diverged, so merges and picks conflict.
+    fn linked_agent_worktree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        git(&source, &["init"]);
+        git(&source, &["checkout", "-b", "main"]);
+        git(&source, &["config", "core.autocrlf", "false"]);
+        git(&source, &["config", "user.email", "custody@example.test"]);
+        git(&source, &["config", "user.name", "Custody Test"]);
+        std::fs::write(source.join("shared.txt"), "base\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-m", "base"]);
+        git(&source, &["branch", "agent"]);
+        std::fs::write(source.join("shared.txt"), "main\n").unwrap();
+        git(&source, &["commit", "-am", "main"]);
+        let checkout = temp.path().join("agent");
+        git(&source, &["worktree", "add", checkout.to_str().unwrap(), "agent"]);
+        for (file, text) in [("own.txt", "own\n"), ("shared.txt", "agent\n"), ("shared.txt", "agent again\n")] {
+            std::fs::write(checkout.join(file), text).unwrap();
+            git(&checkout, &["add", "."]);
+            git(&checkout, &["commit", "-m", text.trim()]);
+        }
+        (temp, source, checkout)
+    }
+
+    fn state(root: &Path) -> (Option<GitOperation>, Option<String>) {
+        let repo = discover_repo(root).unwrap();
+        (operation_in_progress(&repo), current_branch(&repo))
+    }
+
+    #[test]
+    fn operations_are_read_from_the_linked_worktrees_own_git_dir() {
+        let (_temp, source, checkout) = linked_agent_worktree();
+        assert_eq!(state(&checkout), (None, Some("agent".into())));
+        let cases: [(&[&str], &[&str], GitOperation, bool); 5] = [
+            (&["rebase", "--exec", "false", "HEAD~1"], &["rebase", "--abort"], GitOperation::Rebase, true),
+            (&["merge", "main"], &["merge", "--abort"], GitOperation::Merge, false),
+            (&["cherry-pick", "main"], &["cherry-pick", "--abort"], GitOperation::CherryPick, false),
+            (&["revert", "--no-edit", "HEAD~1"], &["revert", "--abort"], GitOperation::Revert, false),
+            (&["bisect", "start", "HEAD", "HEAD~3"], &["bisect", "reset"], GitOperation::Bisect, true),
+        ];
+        for (start, leave, operation, detaches) in cases {
+            let _ = run_git(&checkout, start);
+            let (found, branch) = state(&checkout);
+            assert_eq!(found, Some(operation), "{start:?}");
+            assert_eq!(branch.is_none(), detaches, "{start:?}");
+            assert_eq!(state(&source), (None, Some("main".into())), "{start:?} is not the source's");
+            git(&checkout, leave);
+            assert_eq!(state(&checkout), (None, Some("agent".into())), "{leave:?}");
+        }
+    }
+
+    #[test]
+    fn progress_custody_defers_only_a_detached_head_inside_an_operation() {
+        let (_temp, _source, checkout) = linked_agent_worktree();
+        let check = |root: &Path| {
+            ensure_repo_on_branch_or_operation(&discover_repo(root).unwrap(), "Source worktree", "agent")
+        };
+        assert_eq!(check(&checkout), Ok(None));
+
+        assert!(run_git(&checkout, &["rebase", "--exec", "false", "HEAD~1"]).is_err());
+        let deferred = check(&checkout).unwrap().expect("deferred while rebasing");
+        assert!(deferred.contains("detached HEAD") && deferred.contains("rebase"), "{deferred}");
+        assert!(deferred.contains("'agent'"), "{deferred}");
+        // A merge or pick started from that detached stop is in progress too.
+        assert!(run_git(&checkout, &["cherry-pick", "main"]).is_err());
+        assert!(check(&checkout).unwrap().is_some());
+        git(&checkout, &["cherry-pick", "--abort"]);
+        git(&checkout, &["rebase", "--abort"]);
+
+        git(&checkout, &["bisect", "start", "HEAD", "HEAD~3"]);
+        assert!(check(&checkout).unwrap().is_some_and(|w| w.contains("bisect")));
+        git(&checkout, &["bisect", "reset"]);
+
+        // On its branch mid-merge there is nothing to defer.
+        assert!(run_git(&checkout, &["merge", "main"]).is_err());
+        assert_eq!(check(&checkout), Ok(None));
+        git(&checkout, &["merge", "--abort"]);
+
+        git(&checkout, &["checkout", "--detach"]);
+        let detached = check(&checkout).unwrap_err();
+        assert!(detached.contains("detached HEAD"), "{detached}");
+        git(&checkout, &["checkout", "-b", "other"]);
+        assert!(run_git(&checkout, &["merge", "main"]).is_err());
+        let other = check(&checkout).unwrap_err();
+        assert!(other.contains("different branch 'other'"), "{other}");
+    }
+
+    #[test]
+    fn finishing_custody_refuses_off_branch_checkouts_with_the_way_back() {
+        let (_temp, _source, checkout) = linked_agent_worktree();
+        let check = |root: &Path| {
+            ensure_repo_on_branch_to_finish(&discover_repo(root).unwrap(), "Source worktree", "agent")
+        };
+        assert_eq!(check(&checkout), Ok(()));
+
+        assert!(run_git(&checkout, &["rebase", "--exec", "false", "HEAD~1"]).is_err());
+        let rebasing = check(&checkout).unwrap_err();
+        assert!(rebasing.starts_with("Source worktree is checked out on detached HEAD"), "{rebasing}");
+        assert!(
+            rebasing.contains("git rebase --continue") && rebasing.contains("git rebase --abort"),
+            "{rebasing}"
+        );
+        git(&checkout, &["rebase", "--abort"]);
+
+        git(&checkout, &["checkout", "--detach"]);
+        let detached = check(&checkout).unwrap_err();
+        assert!(detached.contains("Check out 'agent' again"), "{detached}");
+        git(&checkout, &["checkout", "-b", "other"]);
+        let other = check(&checkout).unwrap_err();
+        assert!(other.contains("different branch 'other'") && other.contains("git switch agent"), "{other}");
     }
 }

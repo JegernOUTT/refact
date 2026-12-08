@@ -372,7 +372,9 @@ pub async fn dispatch_goal_nudge(
     if crate::agents::seal::is_sealed(&app, &chat_id).await {
         return GoalNudgeOutcome::Skipped(GoalNudgeSkip::Sealed);
     }
-    if app.agents.child_chat_paused(&chat_id).await {
+    if crate::agents::seal::run_pending(&app, &chat_id).await
+        || app.agents.child_chat_paused(&chat_id).await
+    {
         return GoalNudgeOutcome::Skipped(GoalNudgeSkip::IntentionallyWaiting);
     }
     match crate::tasks::goal::hydrate_session_task_goal_for_pursuit(app.gcx.clone(), &session_arc)
