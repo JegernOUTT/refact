@@ -452,7 +452,9 @@ export function ReviewDiffEditors({
       publish({
         index: chunkIndex.current,
         count: chunks.length,
-        collapsible: controller.collapsedCount() > 0,
+        collapsible: latest.current.fullFile
+          ? hunksRef.current.collapsible
+          : controller.collapsedCount() > 0,
         ...changedLines(controller, latest.current.contentSide === "base"),
       });
       const request = latest.current.reveal;
@@ -613,7 +615,7 @@ export function ReviewDiffEditors({
           disabled={hunks.index <= 0}
           onClick={() => navigateChunk(-1)}
         >
-          Previous change
+          Previous<span className={styles.hunkNoun}> change</span>
         </Button>
         <span role="status">
           {hunks.count ? hunks.index + 1 : 0} / {hunks.count} changes
@@ -624,7 +626,7 @@ export function ReviewDiffEditors({
           disabled={hunks.index >= hunks.count - 1}
           onClick={() => navigateChunk(1)}
         >
-          Next change
+          Next<span className={styles.hunkNoun}> change</span>
         </Button>
         {hunks.added + hunks.removed > 0 && (
           <span
@@ -641,18 +643,19 @@ export function ReviewDiffEditors({
             </span>
           </span>
         )}
-        {collapseUnchanged && left !== right && (
-          <Button
-            size="sm"
-            variant="ghost"
-            className={styles.diffExpand}
-            disabled={!fullFile && !hunks.collapsible}
-            aria-pressed={fullFile}
-            onClick={toggleFullFile}
-          >
-            {fullFile ? "Collapse unchanged" : "Expand all"}
-          </Button>
-        )}
+        {collapseUnchanged &&
+          left !== right &&
+          (fullFile || hunks.collapsible) && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className={styles.diffExpand}
+              aria-pressed={fullFile}
+              onClick={toggleFullFile}
+            >
+              {fullFile ? "Collapse unchanged" : "Expand all"}
+            </Button>
+          )}
       </div>
       <DiffEditorsHost
         mode={mode}

@@ -1,4 +1,4 @@
-schema_version: 40
+schema_version: 41
 id: review
 title: Review
 description: Investigate a change together in a chat-led annotated Review Canvas

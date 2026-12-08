@@ -2100,10 +2100,10 @@ mod auth_hook_tests {
             let mut held = Vec::new();
             let mut held_continues = 0;
             let (stream, _) = listener.accept().unwrap();
-            stream
+            let mut ws = tungstenite::accept(stream).unwrap();
+            ws.get_ref()
                 .set_read_timeout(Some(Duration::from_millis(20)))
                 .unwrap();
-            let mut ws = tungstenite::accept(stream).unwrap();
             let from_target = |message: Value| {
                 json!({"method": "Target.receivedMessageFromTarget", "params": {
                     "sessionId": "S1", "targetId": "T1", "message": message.to_string()

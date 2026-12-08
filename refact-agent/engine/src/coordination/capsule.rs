@@ -584,9 +584,11 @@ mod tests {
         let caller = super::super::scope::model_caller(&app, "capsule-caller", "trusted/model")
             .await
             .unwrap();
-        let (catalog, _) = super::super::service::context_projection(&app, &caller)
-            .await
-            .unwrap();
+        let catalog = state
+            .observation
+            .as_ref()
+            .and_then(|memo| memo.projection.0.upgrade())
+            .expect("the observed projection stays cached by its app");
         let settings = crate::file_activity::settings();
         let mut terminal = row("terminal", WorkStateTag::Completed, false);
         terminal.updated_at_ms = 1_000;

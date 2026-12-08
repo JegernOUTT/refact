@@ -1061,13 +1061,13 @@ Do not run it again.  ");
     let session = Arc::new(Mutex::new(session));
 
     // An authentication failure must not mark the trajectory converted or rewrite its log.
-    let (calls, failure_server) = super::generation_retry_tests::serve_statuses(
+    let (calls, failure_server) = super::generation_retry_tests::serve_statuses_keeping_listener(
         listener, vec![(401, None, r#"{"error":{"message":"not authorized"}}"#)],
     ).await;
     let failure = tokio::time::timeout(std::time::Duration::from_secs(15),
         migrate_model_contract_if_needed(gcx.clone(), &session)).await.unwrap().unwrap_err();
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{failure}");
-    failure_server.await.unwrap();
+    let listener = failure_server.await.unwrap();
     {
         let locked = session.lock().await;
         assert_eq!(locked.thread.model_contract_version, 0);
@@ -1075,7 +1075,6 @@ Do not run it again.  ");
         assert!(!compression_attempt_active(&locked));
     }
 
-    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
     let success_server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let body = super::generation_retry_tests::read_provider_request(&mut socket).await;

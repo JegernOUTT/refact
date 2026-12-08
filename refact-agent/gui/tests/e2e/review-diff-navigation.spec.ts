@@ -107,24 +107,23 @@ test("long files restore scroll and traverse cross-file and historical comments"
   const host = page
     .getByTestId("review-diff-editors")
     .filter({ visible: true });
-  const rightScroll = () => host.locator(".cm-scroller").last();
+  const shared = () => host.locator(".cm-mergeView");
 
-  await expect
-    .poll(() => rightScroll().evaluate((node) => node.scrollTop))
-    .toBeGreaterThan(800);
+  await expect(host.getByText("97 unchanged lines").first()).toBeVisible();
+  await expect(host.getByRole("deletion").first()).toBeInViewport();
   await files
     .getByRole("button", { name: "src/parse.ts", exact: true })
     .click();
   await expect
-    .poll(() => rightScroll().evaluate((node) => node.scrollTop))
+    .poll(() => shared().evaluate((node) => node.scrollTop))
     .toBeGreaterThan(800);
-  const beforeWheel = await rightScroll().evaluate((node) => node.scrollTop);
-  await rightScroll().hover();
+  const beforeWheel = await shared().evaluate((node) => node.scrollTop);
+  await shared().hover();
   await page.mouse.wheel(0, -700);
   await expect
-    .poll(() => rightScroll().evaluate((node) => node.scrollTop))
+    .poll(() => shared().evaluate((node) => node.scrollTop))
     .toBeLessThan(beforeWheel);
-  const savedTop = await rightScroll().evaluate(
+  const savedTop = await shared().evaluate(
     (node) =>
       new Promise<number>((resolve) => {
         let previous = node.scrollTop;
@@ -140,28 +139,41 @@ test("long files restore scroll and traverse cross-file and historical comments"
       }),
   );
   await files.getByRole("button", { name: "README.md", exact: true }).click();
+  await expect(
+    files.getByRole("button", { name: "README.md", exact: true }),
+  ).toHaveAttribute("aria-current", "true");
+  await expect(host.getByText("97 unchanged lines").first()).toBeVisible();
   await files
     .getByRole("button", { name: "src/parse.ts", exact: true })
     .click();
   await expect
-    .poll(() => rightScroll().evaluate((node) => node.scrollTop))
+    .poll(() => shared().evaluate((node) => node.scrollTop))
     .toBe(savedTop);
   await page.evaluate(() => window.__reviewFixture?.publishTopic());
   await expect
-    .poll(() => rightScroll().evaluate((node) => node.scrollTop))
+    .poll(() => shared().evaluate((node) => node.scrollTop))
     .toBe(savedTop);
-  const settledTops = await host.locator(".cm-scroller").evaluateAll(
-    (nodes) =>
-      new Promise<number[]>((resolve) => {
+  const settled = await host.evaluate(
+    (root) =>
+      new Promise<{ shared: number; panes: number[] }>((resolve) => {
         let frames = 5;
         const measure = () => {
-          if (--frames === 0) resolve(nodes.map((node) => node.scrollTop));
+          if (--frames === 0)
+            resolve({
+              shared:
+                root.querySelector<HTMLElement>(".cm-mergeView")?.scrollTop ??
+                -1,
+              panes: Array.from(
+                root.querySelectorAll<HTMLElement>(".cm-scroller"),
+                (node) => node.scrollTop,
+              ),
+            });
           else requestAnimationFrame(measure);
         };
         requestAnimationFrame(measure);
       }),
   );
-  expect(settledTops).toEqual([savedTop, savedTop]);
+  expect(settled).toEqual({ shared: savedTop, panes: [0, 0] });
   await page
     .getByRole("button", { name: "Next change", exact: true })
     .press("Enter");
@@ -227,53 +239,101 @@ test("split panes share wheel, hunk and discussion scrolling", async ({
   const host = page
     .getByTestId("review-diff-editors")
     .filter({ visible: true });
-  const scrollers = host.locator(".cm-scroller");
-  await expect(scrollers).toHaveCount(2);
-  const tops = () =>
-    scrollers.evaluateAll((nodes) => nodes.map((node) => node.scrollTop));
-  const aligned = async (label: string) => {
+  const panes = host.locator(".cm-scroller");
+  await expect(panes).toHaveCount(2);
+  await page.getByRole("button", { name: "Expand all", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Collapse unchanged", exact: true }),
+  ).toBeVisible();
+  const shared = host.locator(".cm-mergeView");
+  const top = () => shared.evaluate((node) => node.scrollTop);
+  const base = host.getByRole("textbox", { name: /^Base/ });
+  const head = host.getByRole("textbox", { name: /^Head/ });
+  const together = async (label: string) => {
     await expect
-      .poll(async () => {
-        const [left, right] = await tops();
-        return left === right && right > 0;
-      })
-      .toBe(true);
-    console.log(`${label}: ${JSON.stringify(await tops())}`);
+      .poll(() =>
+        panes.evaluateAll((nodes) => nodes.map((node) => node.scrollTop)),
+      )
+      .toEqual([0, 0]);
+    console.log(`${label}: ${await top()}`);
   };
-  await aligned("initial");
-  const beforeRight = await tops();
-  await scrollers.last().hover();
-  await page.mouse.wheel(0, -400);
-  await expect.poll(async () => (await tops())[1]).toBeLessThan(beforeRight[1]);
-  await aligned("right wheel");
-  const beforeLeft = await tops();
-  await scrollers.first().hover();
-  await page.mouse.wheel(0, -400);
-  await expect.poll(async () => (await tops())[0]).toBeLessThan(beforeLeft[0]);
-  await aligned("left wheel");
+  await expect
+    .poll(() =>
+      shared.evaluate((node) => node.scrollHeight > node.clientHeight),
+    )
+    .toBe(true);
+  await shared.evaluate((node) => {
+    node.scrollTop = 0;
+  });
+  await expect.poll(top).toBe(0);
+  await together("expanded");
+  const box = await shared.boundingBox();
+  if (!box) throw new Error("the shared diff scroller has no layout box");
+  await page.mouse.move(box.x + box.width * 0.75, box.y + box.height / 2);
+  await page.mouse.wheel(0, 600);
+  await expect.poll(top).toBeGreaterThan(0);
+  await together("right wheel");
+  const afterRight = await top();
+  await page.mouse.move(box.x + box.width * 0.25, box.y + box.height / 2);
+  await page.mouse.wheel(0, -300);
+  await expect.poll(top).toBeLessThan(afterRight);
+  await expect.poll(top).toBeGreaterThan(0);
+  await together("left wheel");
+  const removed = base.getByRole("deletion").filter({ hasText: "remove" });
+  const added = head.getByRole("insertion").filter({ hasText: "added" });
+  await expect(added).not.toBeInViewport();
   await page.getByRole("button", { name: "Next change", exact: true }).click();
   await expect(
     page.getByRole("group", { name: "Diff hunks" }).getByRole("status"),
   ).toHaveText("2 / 2 changes");
-  await aligned("next change");
+  await expect(removed).toBeInViewport();
+  await expect(added).toBeInViewport();
+  await together("next change");
   await page
     .getByRole("button", { name: "Previous change", exact: true })
     .click();
   await expect(
     page.getByRole("group", { name: "Diff hunks" }).getByRole("status"),
   ).toHaveText("1 / 2 changes");
-  await aligned("previous change");
+  await expect(
+    base.getByRole("deletion").filter({ hasText: "old" }),
+  ).toBeInViewport();
+  await expect(
+    head.getByRole("insertion").filter({ hasText: "new" }),
+  ).toBeInViewport();
+  await together("previous change");
+  await shared.evaluate((node) => {
+    node.scrollTop = 0;
+  });
+  const discussion = page.locator('[data-review-thread-id="readme-comment"]');
+  await expect(discussion.first()).not.toBeInViewport();
   await page.getByRole("button", { name: "Next comment", exact: true }).click();
   await expect(
     page.locator(
       '[data-review-thread-id="readme-comment"][data-active="true"]',
     ),
-  ).toBeVisible();
-  await expect
-    .poll(async () => {
-      const [left, right] = await tops();
-      return left === right;
-    })
-    .toBe(true);
-  console.log(`discussion: ${JSON.stringify(await tops())}`);
+  ).toBeInViewport();
+  await together("discussion");
+});
+
+test("expand and collapse keep keyboard focus on the toggle", async ({
+  page,
+}) => {
+  await page.goto("/tests/e2e/review-canvas.html?diffNavigation=1");
+  await page.getByRole("radio", { name: /^Changes/ }).press("Space");
+  const host = page
+    .getByTestId("review-diff-editors")
+    .filter({ visible: true });
+  await expect(host.getByText("97 unchanged lines").first()).toBeVisible();
+  await page.getByRole("button", { name: "Expand all", exact: true }).focus();
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByRole("button", { name: "Collapse unchanged", exact: true }),
+  ).toBeFocused();
+  await expect(host.getByText("97 unchanged lines")).toHaveCount(0);
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByRole("button", { name: "Expand all", exact: true }),
+  ).toBeFocused();
+  await expect(host.getByText("97 unchanged lines").first()).toBeVisible();
 });

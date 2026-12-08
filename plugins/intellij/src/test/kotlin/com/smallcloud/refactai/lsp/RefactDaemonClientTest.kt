@@ -154,19 +154,18 @@ class RefactDaemonClientTest {
     }
 
     @Test
-    fun binaryResolverDownloadsPinnedArchiveWhenSystemBinariesAreOld() {
+    fun binaryResolverUpgradesOldIdeOwnedSharedBinary() {
         val root = Files.createTempDirectory("refact-binary-resolver-download")
         val pathDir = root.resolve("path-bin")
         val homeDir = root.resolve("home")
-        val pathRefact = pathDir.resolve("refact")
         val homeRefact = sharedRefactBinaryPath(homeDir, "Linux")
         val downloads = mutableListOf<String>()
 
         try {
-            Files.createDirectories(pathRefact.parent)
+            Files.createDirectories(pathDir)
             Files.createDirectories(homeRefact.parent)
-            Files.writeString(pathRefact, "")
             Files.writeString(homeRefact, "")
+            recordIdeInstall(homeRefact)
             val resolved = RefactBinaryResolver.resolve(
                 RefactBinaryResolverOptions(
                     minVersion = "8.1.0",
@@ -1590,6 +1589,13 @@ private fun sha256(path: Path): String {
     val digest = MessageDigest.getInstance("SHA-256")
     digest.update(Files.readAllBytes(path))
     return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+private fun recordIdeInstall(path: Path) {
+    Files.writeString(
+        path.resolveSibling(".ide-engine-owner"),
+        "${Files.size(path)}:${Files.getLastModifiedTime(path).toMillis()}:${sha256(path)}\n",
+    )
 }
 
 private fun tarGzEntry(name: String, data: ByteArray): ByteArray {

@@ -68,33 +68,61 @@ pub(super) async fn serve_statuses(
     listener: tokio::net::TcpListener,
     statuses: Vec<(u16, Option<&'static str>, impl Into<String>)>,
 ) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    let statuses: Vec<_> = statuses
-        .into_iter()
-        .map(|(status, retry, body)| (status, retry, body.into()))
-        .collect();
+    let statuses = owned_statuses(statuses);
     let hits = Arc::new(AtomicUsize::new(0));
     let server_hits = hits.clone();
     let task = tokio::spawn(async move {
-        for (status, retry_after, body) in statuses {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            read_provider_request(&mut socket).await;
-            server_hits.fetch_add(1, Ordering::SeqCst);
-            let (label, content_type) = match status {
-                200 => ("OK", "text/event-stream"),
-                401 => ("Unauthorized", "application/json"),
-                _ => ("Service Unavailable", "application/json"),
-            };
-            let retry = retry_after
-                .map(|value| format!("Retry-After: {value}\r\n"))
-                .unwrap_or_default();
-            let response = format!(
-                "HTTP/1.1 {status} {label}\r\nContent-Type: {content_type}\r\n{retry}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-        }
+        respond_with_statuses(&listener, statuses, &server_hits).await;
     });
     (hits, task)
+}
+
+pub(super) async fn serve_statuses_keeping_listener(
+    listener: tokio::net::TcpListener,
+    statuses: Vec<(u16, Option<&'static str>, impl Into<String>)>,
+) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<tokio::net::TcpListener>) {
+    let statuses = owned_statuses(statuses);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = hits.clone();
+    let task = tokio::spawn(async move {
+        respond_with_statuses(&listener, statuses, &server_hits).await;
+        listener
+    });
+    (hits, task)
+}
+
+fn owned_statuses(
+    statuses: Vec<(u16, Option<&'static str>, impl Into<String>)>,
+) -> Vec<(u16, Option<&'static str>, String)> {
+    statuses
+        .into_iter()
+        .map(|(status, retry, body)| (status, retry, body.into()))
+        .collect()
+}
+
+async fn respond_with_statuses(
+    listener: &tokio::net::TcpListener,
+    statuses: Vec<(u16, Option<&'static str>, String)>,
+    hits: &AtomicUsize,
+) {
+    for (status, retry_after, body) in statuses {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_provider_request(&mut socket).await;
+        hits.fetch_add(1, Ordering::SeqCst);
+        let (label, content_type) = match status {
+            200 => ("OK", "text/event-stream"),
+            401 => ("Unauthorized", "application/json"),
+            _ => ("Service Unavailable", "application/json"),
+        };
+        let retry = retry_after
+            .map(|value| format!("Retry-After: {value}\r\n"))
+            .unwrap_or_default();
+        let response = format!(
+            "HTTP/1.1 {status} {label}\r\nContent-Type: {content_type}\r\n{retry}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
 }
 
 async fn run_generation(

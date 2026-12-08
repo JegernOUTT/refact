@@ -382,6 +382,18 @@
   margin-inline-start: auto;
 }
 
+@container (max-width: 640px) {
+  .hunkNoun {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
 /* GitHub-style presentation: one scroll container, per-side tints. */
 .diffHost :global(.cm-editor .cm-gutters) {
   color: var(--rf-color-muted);

@@ -94,6 +94,7 @@
     var(--rf-bg)
   );
   --rf-diff-collapsed-bg: var(--rf-surface-2);
+
   /* GitHub-style review diff palette: red/green per side, blue context. */
   --rf-diff-gh-add-line: color-mix(
     in oklab,
