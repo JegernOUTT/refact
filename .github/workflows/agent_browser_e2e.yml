@@ -141,11 +141,15 @@ jobs:
           shared-key: ubuntu-browser-e2e-cargo-bundled-whisper-v1
           cache-bin: false
 
+      # Build the browser E2E integration test once: its refact-lsp binary is the benchmark
+      # subject and the suites below reuse the build. `cargo build` (no dev-dependency
+      # features) or `cargo test` without --workspace would recompile refact-lsp.
       - name: Build fresh owned browser benchmark subject (dev)
         shell: bash
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
-          cargo build --locked --bin refact-lsp
+          cargo test --locked --workspace --test it --no-run
+          test -x target/debug/refact-lsp
 
       - name: Test owned browser benchmark cleanup offline
         run: python3 -m pytest -q tests/test_native_browser_benchmark.py
@@ -178,7 +182,7 @@ jobs:
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
           set -o pipefail
-          xvfb-run -a cargo test --test it -- browser_e2e:: --ignored --nocapture --test-threads=1 2>&1 | tee test-output.txt
+          xvfb-run -a cargo test --workspace --test it -- browser_e2e:: --ignored --nocapture --test-threads=1 2>&1 | tee test-output.txt
           python3 ../../tools/dev/ci_tests.py verify-output test-output.txt
 
       - name: Run browser differentiators suite
@@ -188,7 +192,7 @@ jobs:
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
           set -o pipefail
-          xvfb-run -a cargo test --test it -- browser_differentiators:: --ignored --nocapture --test-threads=1 2>&1 | tee test-output.txt
+          xvfb-run -a cargo test --workspace --test it -- browser_differentiators:: --ignored --nocapture --test-threads=1 2>&1 | tee test-output.txt
           python3 ../../tools/dev/ci_tests.py verify-output test-output.txt
 
       - name: Run owned Chrome discovery and network tests

@@ -1,7 +1,9 @@
+import collections
 import contextlib
 import io
 import json
 import os
+import re
 import shlex
 import subprocess
 import tempfile
@@ -10,6 +12,377 @@ import unittest
 from unittest.mock import Mock
 
 import ci_tests as ci
+
+ENGINE_WORKFLOWS = ['agent_engine_check.yml', 'agent_browser_e2e.yml', 'engine_perf.yml']
+# Build-reuse guards for the engine workflows. They statically read run blocks as bash:
+# backslash-newline continuations are joined; simple commands are split at ; & && || | ( ) and
+# keywords; env comes from workflow, job and step `env:`, earlier $GITHUB_ENV/$GITHUB_PATH writes and
+# the run block's own export, unset and assignments.
+# Residual limits, accepted rather than modelled:
+# - shell functions, eval, bash -c/sh -c strings, sourced files, heredocs, and backslash-newline
+#   inside single quotes;
+# - env or PATH changes made by `uses:` actions;
+# - errexit beyond `set -e`, `set +e` and pipefail.
+# Conservative choices, which can only over-report:
+# - bare lower-case assignments are treated as shell locals;
+# - cargo in non-bash steps is never credited as an earlier build;
+# - credit needs the identical `--test` selection.
+# Unsupported `if:` conditions, and unrecognised uses of $GITHUB_ENV/$GITHUB_PATH in a job that runs
+# cargo, raise ValueError rather than being guessed.
+# A binary a step runs straight from target/<profile>/ (optionally under a target triple).
+OWNED_SUBJECT = re.compile(r'target/(?:\$\{\{ matrix\.target \}\}/|[a-z0-9_]+-[a-z0-9_-]+/)?(?:debug|ci-test)/([\w-]+)')
+# Env that only changes how tests run or how output looks; no build script or env!() in the engine graph tracks it.
+RUNTIME_ONLY_ENV = {'RUST_MIN_STACK', 'REFACT_DAEMON_E2E', 'PYTHON3', 'REFACT_BROWSER_E2E',
+                    'CARGO_TERM_COLOR', 'CARGO_TERM_VERBOSE', 'RUST_BACKTRACE', 'NO_COLOR'}
+TARGET_DIR_ENV = ('CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR')
+CARGO_VALUE_FLAGS = {'--profile', '--target', '--target-dir', '--features', '-F', '-p', '--package', '--exclude',
+                     '--test', '--bin', '--example', '--bench', '--manifest-path', '--config', '-Z', '-C', '-j',
+                     '--jobs', '--color', '--message-format'}
+# Flags that change what Cargo builds. '+toolchain' records a `cargo +toolchain` override.
+CARGO_BUILD_FLAGS = ('+toolchain', '--workspace', '--profile', '--release', '--target', '--features', '-F',
+                     '--all-features', '--no-default-features', '--exclude', '--manifest-path', '--config', '-Z', '-C')
+# Owned-subject providers allowed to do their job's first engine build instead of reusing an earlier one.
+INITIAL_PROVIDERS = {('agent_browser_e2e.yml', 'browser-e2e', 'Build fresh owned browser benchmark subject (dev)')}
+ASSIGNMENT = re.compile(r'([A-Za-z_]\w*)=(.*)', re.S)
+SHELL_SEPARATORS = {';', ';;', '&', '&&', '|', '||', '|&', '(', ')'}
+SHELL_OPENERS = {'if', 'while', 'until', 'for', 'case', 'select'}
+SHELL_CLOSERS = {'fi', 'done', 'esac'}
+SHELL_KEYWORDS = SHELL_OPENERS | SHELL_CLOSERS | {'!', '{', '}', 'then', 'else', 'elif', 'do', 'time'}
+GITHUB_FILE = re.compile(r'GITHUB_(?:ENV|PATH)\b')
+CargoCommand = collections.namedtuple('CargoCommand', 'command flags env unconditional')
+Build = collections.namedtuple('Build', 'command flags key unconditional')
+# Suite order of the platform job's launcher smokes, as it was before they reused the integration build.
+PLATFORM_SMOKE_ORDER = [
+    ('Run workspace integration tests (Windows)', 'Smoke test the native CLI launcher (Windows)'),
+    ('Run workspace integration tests (macOS)', 'Smoke test the native CLI launcher (macOS and Linux ARM)'),
+    ('Run workspace library tests (Linux ARM)', 'Compile workspace integration tests (Linux ARM)'),
+    ('Compile workspace integration tests (Linux ARM)', 'Smoke test the native CLI launcher (macOS and Linux ARM)'),
+    ('Smoke test the native CLI launcher (macOS and Linux ARM)', 'Run workspace integration tests (Linux ARM)'),
+]
+
+
+def logical_lines(run):
+    """Lines of a run block with backslash-newline continuations joined, as bash reads them."""
+    lines, pending = [], ''
+    for line in run.splitlines():
+        if (len(line) - len(line.rstrip('\\'))) % 2:
+            pending += line[:-1]
+        else:
+            lines.append(pending + line)
+            pending = ''
+    return lines + [pending] if pending else lines
+
+
+def shell_set(args, pipefail, errexit):
+    """Apply `set` options such as -e, +e, -o pipefail and -eo pipefail to (pipefail, errexit)."""
+    for index, option in enumerate(args):
+        if re.fullmatch(r'[-+][a-zA-Z]+', option):
+            if 'e' in option[1:]:
+                errexit = option[0] == '-'
+            if option.endswith('o') and index + 1 < len(args) and args[index + 1] in ('pipefail', 'errexit'):
+                pipefail, errexit = ((option[0] == '-', errexit) if args[index + 1] == 'pipefail'
+                                     else (pipefail, option[0] == '-'))
+    return pipefail, errexit
+
+
+def shell_commands(run, pipefail=False):
+    """Yield (tokens, unconditional) for each simple command of a bash run block.
+
+    A command is unconditional when its failure stops the step: errexit is on, it is not inside
+    if/while/until/for/case or negated, does not follow && or ||, is not followed by && || or &,
+    and, unless pipefail is set, is not followed by a pipe.
+    """
+    depth, errexit = 0, True
+    for line in logical_lines(run):
+        line = re.sub(r'\$\{\{\s*(.*?)\s*\}\}', lambda m: '${{' + m.group(1).replace(' ', '') + '}}', line)
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        try:
+            tokens = list(lexer)
+        except ValueError:
+            continue
+        previous, current = ';', []
+        for token in tokens + [';']:
+            if token not in SHELL_SEPARATORS:
+                current.append(token)
+                continue
+            negated = False
+            while current and current[0] in SHELL_KEYWORDS:
+                keyword = current.pop(0)
+                depth += (keyword in SHELL_OPENERS) - (keyword in SHELL_CLOSERS)
+                negated |= keyword == '!'
+            if current and current[0] == 'set':
+                pipefail, errexit = shell_set(current[1:], pipefail, errexit)
+            if current:
+                yield current, (errexit and depth == 0 and not negated and previous not in ('&&', '||')
+                                and token not in ('&&', '||', '&') and (pipefail or token not in ('|', '|&')))
+            previous, current = token, []
+
+
+def cargo_flags(args):
+    """Map each cargo flag to its values (True for switches); `-Zname` is recorded as -Z name."""
+    flags, index = {}, 0
+    while index < len(args):
+        token = args[index]
+        name, has_value, value = token.partition('=')
+        if token.startswith('-Z') and len(token) > 2:
+            flags.setdefault('-Z', []).append(token[2:])
+        elif has_value and name in CARGO_VALUE_FLAGS:
+            flags.setdefault(name, []).append(value)
+        elif token in CARGO_VALUE_FLAGS:
+            index += 1
+            flags.setdefault(token, []).append(args[index] if index < len(args) else '')
+        else:
+            flags.setdefault(token, []).append(True)
+        index += 1
+    return flags
+
+
+def cargo_invocations(run, pipefail=False):
+    """Return a CargoCommand for each `cargo test`/`cargo build` command of a bash run block.
+
+    env holds what the run block sets before the command: `export NAME=value`, `unset NAME`
+    (recorded as None), bare upper-case `NAME=value` (lower-case names are shell locals, not
+    environment), and the inline `NAME=value cargo ...` prefix.
+    """
+    invocations, block_env = [], {}
+    for tokens, unconditional in shell_commands(run, pipefail):
+        assignments = [ASSIGNMENT.fullmatch(token) for token in tokens]
+        if tokens[0] == 'export':
+            block_env.update(match.groups() for match in assignments[1:] if match)
+        elif tokens[0] == 'unset':
+            block_env.update((name, None) for name in tokens[1:] if re.fullmatch(r'[A-Za-z_]\w*', name))
+        elif all(assignments):
+            block_env.update(match.groups() for match in assignments if match.group(1).isupper())
+        elif 'cargo' in tokens:
+            start = tokens.index('cargo')
+            env = {**block_env, **dict(match.groups() for match in assignments[:start] if match)}
+            args, global_args = tokens[start + 1:], []
+            while args and args[0].startswith(('+', '-')):  # toolchain override and global flags
+                global_args.append(args.pop(0))
+                if global_args[-1] in CARGO_VALUE_FLAGS and args:
+                    global_args.append(args.pop(0))
+            end = next((i for i, token in enumerate(args) if token == '--' or token.startswith(('<', '>'))), len(args))
+            if 0 < end < len(args) and args[end].startswith(('<', '>')) and args[end - 1].isdigit():
+                end -= 1  # file descriptor of a redirection such as 2>&1
+            if args[:end] and args[0] in ('test', 'build'):
+                flags = cargo_flags([arg for arg in global_args if not arg.startswith('+')] + args[1:end])
+                flags.update({'+toolchain': [arg for arg in global_args if arg.startswith('+')]} if global_args else {})
+                invocations.append(CargoCommand(args[0], flags, env, unconditional))
+    return invocations
+
+
+def printf_output(fmt, values):
+    """bash printf with only %s and %%, or None for other conversions."""
+    if re.search(r'%(?![s%])', fmt):
+        return None
+    output, values = '', list(values)
+    while True:
+        for piece in re.split(r'(%s|%%)', fmt):
+            if piece == '%s':
+                output += values.pop(0) if values else ''
+            else:
+                output += '%' if piece == '%%' else piece.replace('\\n', '\n').replace('\\t', '\t')
+        if not values or '%s' not in fmt:
+            return output
+
+
+def github_file_writes(run):
+    """Return ([(file, line)], unrecognised lines) for $GITHUB_ENV/$GITHUB_PATH writes of a run block.
+
+    Recognised: bash `echo`/`printf ... >> "$GITHUB_ENV"` (printf with %s and %% only) and PowerShell
+    `"NAME=value" >> $env:GITHUB_ENV` or `Add-Content [-Path] $env:GITHUB_ENV [-Value] "NAME=value"`.
+    """
+    writes, unrecognised = [], []
+    for line in logical_lines(run):
+        if not GITHUB_FILE.search(line):
+            continue
+        found = []
+        for tokens, _ in shell_commands(line):
+            redirect = next((i for i, token in enumerate(tokens) if token in ('>', '>>')), None)
+            target = tokens[redirect + 1] if redirect is not None and redirect + 1 < len(tokens) else ''
+            content = None
+            if tokens[0] == 'echo' and GITHUB_FILE.search(target):
+                options = [arg for arg in tokens[1:redirect] if re.fullmatch(r'-[neE]+', arg)]
+                content = ' '.join(tokens[1 + len(options):redirect])
+                content = content.replace('\\n', '\n') if any('e' in option for option in options) else content
+            elif tokens[0] == 'printf' and GITHUB_FILE.search(target) and redirect > 1:
+                content = printf_output(tokens[1], tokens[2:redirect])
+            elif redirect == 1 and target.startswith('$env:GITHUB_'):
+                content = tokens[0]
+            elif tokens[0].lower() == 'add-content':
+                params = [token for token in tokens[1:] if not token.startswith('-')]
+                if len(params) == 2 and params[0].startswith('$env:GITHUB_'):
+                    target, content = params
+            if content is not None:
+                kind = 'GITHUB_PATH' if 'GITHUB_PATH' in target else 'GITHUB_ENV'
+                found.extend((kind, entry) for entry in content.splitlines() if entry)
+        if not found or any(kind == 'GITHUB_ENV' and not ASSIGNMENT.fullmatch(entry) for kind, entry in found):
+            unrecognised.append(line.strip())
+        else:
+            writes.extend(found)
+    return writes, unrecognised
+
+
+def step_runs_on(condition, os_name):
+    """Evaluate the matrix.os step conditions used by the engine workflows; anything else is unsupported."""
+    if condition is None:
+        return True
+    text = str(condition).strip()
+    if text.startswith('${{') and text.endswith('}}'):
+        text = text[3:-2].strip()
+    result = True
+    for term in (part.strip() for part in text.split('&&')):
+        if term == 'success()':
+            continue
+        match = re.fullmatch(r"(!?)\s*startsWith\(matrix\.os, '([\w-]+)'\)", term)
+        if not match:
+            raise ValueError(f'unsupported condition on a build-relevant step: {condition!r}')
+        result = result and os_name.startswith(match.group(2)) != bool(match.group(1))
+    return result
+
+
+def job_oses(job):
+    return [entry['os'] for entry in job.get('strategy', {}).get('matrix', {}).get('include', [])] or [str(job.get('runs-on'))]
+
+
+def string_env(values):
+    return {key: str(value) for key, value in (values or {}).items()}
+
+
+def build_steps(workflow, job, os_name):
+    """Yield (step, run, subjects used, [Build]) for a job's steps on os_name.
+
+    A cargo command's build key combines its package selection, the flags in CARGO_BUILD_FLAGS, its
+    working and target directories, and its env. That env is workflow and job env, then earlier
+    $GITHUB_ENV/$GITHUB_PATH writes, then step env, then the run block's assignments. Unset,
+    runtime-only and target-directory variables are dropped from it.
+    """
+    env = {**string_env(workflow.get('env')), **string_env(job.get('env'))}
+    defaults = [(source.get('defaults') or {}).get('run', {}).get('working-directory') for source in (job, workflow)]
+    runs_cargo = any(cargo_invocations(step.get('run', '')) for step in job.get('steps', []))
+    for step in job.get('steps', []):
+        run = step.get('run', '')
+        bash = step.get('shell') == 'bash' or (step.get('shell') is None and not os_name.startswith('windows'))
+        commands = cargo_invocations(run, pipefail=step.get('shell') == 'bash')
+        used, (writes, unrecognised) = set(OWNED_SUBJECT.findall(run)), github_file_writes(run)
+        if not (commands or used or writes or unrecognised) or not step_runs_on(step.get('if'), os_name):
+            continue
+        if unrecognised and runs_cargo:
+            raise ValueError(f"unrecognised $GITHUB_ENV/$GITHUB_PATH write in {step.get('name')}: {unrecognised[0]}")
+        cwd = step.get('working-directory') or next((path for path in defaults if path), '.')
+        builds = []
+        for command in commands:
+            merged = {**env, **string_env(step.get('env')), **command.env}
+            target_dir = (command.flags.get('--target-dir') or [None])[-1] or next(
+                (merged[name] for name in TARGET_DIR_ENV if merged.get(name) is not None), 'target')
+            build_env = tuple(sorted((key, value) for key, value in merged.items() if value is not None
+                                     and key not in RUNTIME_ONLY_ENV and key not in TARGET_DIR_ENV))
+            packages = tuple(sorted(command.flags.get('-p', []) + command.flags.get('--package', [])))
+            flags = tuple((name, tuple(map(str, command.flags.get(name, [])))) for name in CARGO_BUILD_FLAGS)
+            builds.append(Build(command.command, command.flags, (packages, flags, cwd, target_dir, build_env),
+                                command.unconditional and bash))
+        yield step, run, used, builds
+        for kind, entry in writes:
+            if kind == 'GITHUB_PATH':
+                env['PATH'] = entry + ':' + env.get('PATH', '$PATH')
+            else:
+                env.update([ASSIGNMENT.fullmatch(entry).groups()])
+
+
+def owned_subject_violations(text, workflow_name):
+    """Owned subjects must come from the workspace integration-test build, never a separate `cargo build`.
+
+    `cargo build` drops dev-dependency features, so it recompiles refact-lsp next to the integration
+    build. A provider step runs `cargo test --workspace --test ... --no-run` (a no-op once that build
+    is fresh) and checks the binary with `test -x`. It must follow an earlier step on the same OS that
+    builds the same key and `--test` selection, unless INITIAL_PROVIDERS names it and it is the job's
+    first engine cargo step. Credit comes only from unconditional cargo commands.
+    """
+    import yaml
+    workflow = yaml.safe_load(text)
+    violations = []
+    for job_name, job in workflow['jobs'].items():
+        for os_name in job_oses(job):
+            steps = list(build_steps(workflow, job, os_name))
+            subjects = {name for _, _, used, _ in steps for name in used}
+            provided, built, cargo_seen = set(), set(), False
+            for step, run, used, builds in steps:
+                label = f"{job_name}/{step.get('name', '?')} on {os_name}"
+                for build in builds:
+                    if build.command == 'build':
+                        only_other_targets = any(build.flags.get(name) for name in ('--lib', '--example', '--test', '--bench'))
+                        bins = set(build.flags.get('--bin', [])) or (
+                            set() if only_other_targets and not build.flags.get('--bins') else subjects)
+                        for name in sorted(bins & subjects):
+                            violations.append(f'{label}: cargo build recompiles owned subject {name}')
+                    elif (build.flags.get('--workspace') and build.flags.get('--test') and build.flags.get('--no-run')
+                          and build.unconditional and re.search(r'(?m)^\s*test -x ', run)):
+                        if (workflow_name, job_name, step.get('name')) in INITIAL_PROVIDERS:
+                            if cargo_seen:
+                                violations.append(f'{label}: initial provider is not the first engine cargo step of its job')
+                        elif (build.key, tuple(sorted(build.flags['--test']))) not in built:
+                            violations.append(f'{label}: reuse-only provider would compile the integration build '
+                                              'itself; no earlier unconditional step on this OS builds the same key')
+                        provided |= used
+                built.update((build.key, tuple(sorted(build.flags['--test']))) for build in builds
+                             if build.command == 'test' and build.flags.get('--test') and build.unconditional)
+                cargo_seen |= bool(builds)
+                for name in sorted(used - provided):
+                    violations.append(f'{label}: uses {name} before a workspace integration-test build provides and checks it')
+    for name, job_name, step_name in sorted(INITIAL_PROVIDERS):
+        steps = workflow['jobs'].get(job_name, {}).get('steps', []) if name == workflow_name else None
+        if steps is not None and not any(step.get('name') == step_name for step in steps):
+            violations.append(f'{job_name}/{step_name}: allowlisted initial provider not found')
+    return violations
+
+
+def cargo_resolution_violations(text, workflow_name=None):
+    """Every engine `cargo test` in a job must share one build key per package selection and OS.
+
+    Without --workspace, Cargo unifies features for the root package only. Build scripts track env such as
+    REFACT_GUI_DIR, OPENSSL_STATIC, PATH and GITHUB_SHA. A changed key recompiles refact-lsp.
+    """
+    import yaml
+    workflow = yaml.safe_load(text)
+    violations = []
+    for job_name, job in workflow['jobs'].items():
+        for os_name in job_oses(job):
+            groups = {}
+            for step, _, _, builds in build_steps(workflow, job, os_name):
+                label = f"{job_name}/{step.get('name', '?')} on {os_name}"
+                for build in builds:
+                    if build.command != 'test':
+                        continue
+                    if not build.key[0] and not build.flags.get('--workspace'):
+                        violations.append(f'{label}: engine cargo test without --workspace')
+                    first = groups.setdefault(build.key[0], (build.key[1:], label))
+                    if first[0] != build.key[1:]:
+                        violations.append(f'{label}: cargo build key (flags, directories or env) differs from {first[1]}')
+    return violations
+
+
+def platform_smoke_order_violations(text, workflow_name='agent_engine_check.yml'):
+    """The per-OS launcher smokes keep the platform job's suite order (see PLATFORM_SMOKE_ORDER)."""
+    import yaml
+    if workflow_name != 'agent_engine_check.yml':
+        return []
+    names = [step.get('name') for step in yaml.safe_load(text)['jobs'].get('platform-tests', {}).get('steps', [])]
+    violations = []
+    for first, then in PLATFORM_SMOKE_ORDER:
+        missing = [name for name in (first, then) if name not in names]
+        violations.extend(f'missing step: {name}' for name in missing)
+        if not missing and names.index(first) > names.index(then):
+            violations.append(f'{then} must follow {first}')
+    return violations
+
+
+def move_step(text, name, above):
+    """Return workflow text with the step named `name` moved directly above the step named `above`."""
+    blocks = re.split(r'(?m)^(?=      - )', text)
+    block = blocks.pop(next(i for i, block in enumerate(blocks) if block.startswith(f'      - name: {name}\n')))
+    blocks.insert(next(i for i, block in enumerate(blocks) if block.startswith(f'      - name: {above}\n')), block)
+    return ''.join(blocks)
 
 
 class InventoryTests(unittest.TestCase):
@@ -189,12 +562,19 @@ class InventoryTests(unittest.TestCase):
         workflow = yaml.safe_load((ci.ROOT / entry['source']).read_text())
         self.assertEqual(workflow['jobs']['check']['runs-on'], 'ubuntu-22.04')
         steps = workflow['jobs']['check']['steps']
+        compile_step = next(step for step in steps if step.get('name') == 'Compile workspace integration tests')
         build = next(step for step in steps if step.get('name') == 'Build refact daemon binary')
         run = next(step for step in steps if step.get('name') == 'Run daemon E2E suite')
+        self.assertLess(steps.index(compile_step), steps.index(build))
         self.assertLess(steps.index(build), steps.index(run))
-        self.assertIn('cargo build --bin refact --profile ci-test', build['run'])
+        self.assertIn("cargo test --workspace --profile ci-test --test '*' --no-run", compile_step['run'])
+        # The daemon binary is the integration build's own artifact: a no-op unless it is stale.
+        self.assertEqual(build['run'], 'export GITHUB_SHA="$REFACT_SOURCE_SHA"\n'
+                         "cargo test --locked --workspace --profile ci-test --test '*' --no-run\n"
+                         'test -x target/ci-test/refact\n')
+        self.assertIn('--workspace', daemon_command)
         self.assertIn('set -o pipefail', run['run'])
-        self.assertIn('REFACT_DAEMON_E2E=1 PYTHON3=python3 cargo test --profile ci-test --test it -- '
+        self.assertIn('REFACT_DAEMON_E2E=1 PYTHON3=python3 cargo test --workspace --profile ci-test --test it -- '
                       'daemon_e2e:: --ignored --nocapture --test-threads=1 2>&1 | tee daemon-output.txt\n'
                       'python ../../tools/dev/ci_tests.py verify-daemon-e2e daemon-output.txt\n', run['run'])
         for step in [build, run]:
@@ -221,6 +601,185 @@ class InventoryTests(unittest.TestCase):
                                                    'browser_windows_roadmap_qualification.ps1']):
                     expected = '$env:GITHUB_SHA = $env:REFACT_SOURCE_SHA' if 'shell: pwsh' in step else 'export GITHUB_SHA="$REFACT_SOURCE_SHA"'
                     self.assertEqual(block.splitlines()[1].strip(), expected)
+
+    def test_owned_subjects_reuse_the_workspace_integration_build(self):
+        for name in ENGINE_WORKFLOWS:
+            with self.subTest(workflow=name):
+                self.assertEqual(owned_subject_violations((ci.ROOT / '.github/workflows' / name).read_text(), name), [])
+
+    def test_engine_cargo_tests_share_one_workspace_resolution_per_job(self):
+        import yaml
+        workflows = {}
+        for name in ENGINE_WORKFLOWS:
+            text = (ci.ROOT / '.github/workflows' / name).read_text()
+            workflows[name] = yaml.safe_load(text)
+            with self.subTest(workflow=name):
+                self.assertEqual(cargo_resolution_violations(text, name), [])
+        # Daemon and browser suites run the `it` integration test with the resolution that built their subjects.
+        for name, job, step_name in [('agent_engine_check.yml', 'check', 'Run daemon E2E suite'),
+                                     ('agent_browser_e2e.yml', 'browser-e2e', 'Build fresh owned browser benchmark subject (dev)'),
+                                     ('agent_browser_e2e.yml', 'browser-e2e', 'Run browser E2E suite'),
+                                     ('agent_browser_e2e.yml', 'browser-e2e', 'Run browser differentiators suite')]:
+            step = next(s for s in workflows[name]['jobs'][job]['steps'] if s.get('name') == step_name)
+            [invocation] = cargo_invocations(step['run'])
+            self.assertEqual((invocation.command, invocation.flags.get('--test'), invocation.flags.get('--workspace')),
+                             ('test', ['it'], [True]), step_name)
+
+    def test_platform_cli_launcher_smoke_reuses_each_os_integration_build(self):
+        import yaml
+        text = (ci.ROOT / '.github/workflows/agent_engine_check.yml').read_text()
+        # Linux ARM compiles its integration tests before the smoke so the smoke stays a bounded
+        # no-op there too, while the suites keep their order.
+        self.assertEqual(platform_smoke_order_violations(text), [])
+        job = yaml.safe_load(text)['jobs']['platform-tests']
+        for os_name in job_oses(job):
+            smokes = [step for step in job['steps'] if step.get('name', '').startswith('Smoke test the native CLI launcher')
+                      and step_runs_on(step.get('if'), os_name)]
+            self.assertEqual(len(smokes), 1, os_name)
+            self.assertEqual(smokes[0]['timeout-minutes'], 45)
+            self.assertNotIn('continue-on-error', smokes[0])
+            self.assertTrue(smokes[0]['run'].endswith('test -x "$binary"\n'
+                                                      'python tests/test_cli_launcher_smoke.py "$binary"\n'), os_name)
+
+    def test_build_reuse_guards_reject_redundant_engine_rebuilds(self):
+        texts = {name: (ci.ROOT / '.github/workflows' / name).read_text() for name in ENGINE_WORKFLOWS}
+        check, browser = 'agent_engine_check.yml', 'agent_browser_e2e.yml'
+
+        def replace(*pairs):
+            def mutate(text):
+                for before, after in pairs:
+                    self.assertEqual(text.count(before), 1, before)
+                    text = text.replace(before, after)
+                return text
+            return mutate
+
+        arm_compile = 'Compile workspace integration tests (Linux ARM)'
+        arm_line = "cargo test --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run\n"
+        arm_env = f"name: {arm_compile}\n        if: startsWith(matrix.os, 'ubuntu')\n        env:\n"
+        windows_smoke = 'Smoke test the native CLI launcher (Windows)'
+        windows_env = (f"name: {windows_smoke}\n        if: startsWith(matrix.os, 'windows')\n"
+                       "        timeout-minutes: 45\n        env:\n")
+        browser_e2e = ('export GITHUB_SHA="$REFACT_SOURCE_SHA"\n          set -o pipefail\n'
+                       '          xvfb-run -a cargo test --workspace --test it -- browser_e2e::')
+        differentiators = '          xvfb-run -a cargo test --workspace --test it -- browser_differentiators::'
+        browser_job_env = '    env:\n      CARGO_BUILD_JOBS: "2"\n    steps:\n'
+        benchmark = '          set -o pipefail\n          evidence="$GITHUB_WORKSPACE/.refact/verification/'
+        unix_smoke = ("cargo test --locked --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run\n"
+                      '          binary="target/${{ matrix.target }}/ci-test/refact"\n')
+        mutations = [
+            ('daemon binary from cargo build', owned_subject_violations, check, replace((
+                "cargo test --locked --workspace --profile ci-test --test '*' --no-run\n          test -x target/ci-test/refact\n",
+                'cargo build --bin refact --profile ci-test\n'))),
+            ('tool-job subject from cargo build', owned_subject_violations, check, replace((
+                "cargo test --locked --workspace --profile ci-test --test '*' --no-run\n          test -x target/ci-test/refact-lsp\n",
+                'cargo build --locked --bin refact-lsp --profile ci-test\n'))),
+            ('smoke without test -x', owned_subject_violations, check,
+             replace(('ci-test/refact"\n          test -x "$binary"\n', 'ci-test/refact"\n'))),
+            ('benchmark subject from cargo build', owned_subject_violations, browser,
+             replace(('cargo test --locked --workspace --test it --no-run\n', 'cargo build --locked --bin refact-lsp\n'))),
+            # Reuse-only providers: the ARM smoke would compile the cold integration build under its timeout.
+            ('ARM precompile runs on macOS instead', owned_subject_violations, check,
+             replace((arm_env, arm_env.replace("'ubuntu'", "'macos'")))),
+            ('ARM precompile deleted', owned_subject_violations, check,
+             lambda text: re.sub(rf'(?ms)^      - name: {re.escape(arm_compile)}\n.*?(?=^      - )', '', text, count=1)),
+            ('ARM precompile into another target dir', owned_subject_violations, check,
+             replace((arm_line, arm_line.replace(' --no-run', ' --target-dir "$RUNNER_TEMP/x" --no-run')))),
+            ('ARM precompile with CARGO_TARGET_DIR', owned_subject_violations, check,
+             replace((arm_env, arm_env + '          CARGO_TARGET_DIR: target-arm\n'))),
+            ('ARM precompile on another toolchain', owned_subject_violations, check,
+             replace((arm_line, arm_line.replace('cargo test', 'cargo +nightly test')))),
+            ('ARM precompile with --config', owned_subject_violations, check,
+             replace((arm_line, arm_line.replace(' --no-run', " --config 'profile.ci-test.debug=1' --no-run")))),
+            ('ARM precompile with -Z', owned_subject_violations, check,
+             replace((arm_line, arm_line.replace('cargo test', 'cargo -Zunstable-options test')))),
+            ('ARM precompile with --manifest-path', owned_subject_violations, check,
+             replace((arm_line, arm_line.replace(' --no-run', ' --manifest-path crates/refact-app/Cargo.toml --no-run')))),
+            ('ARM precompile only if the launcher is missing', owned_subject_violations, check, replace((
+                arm_line, 'if [[ ! -x target/${{ matrix.target }}/ci-test/refact ]]; then ' + arm_line[:-1] + '; fi\n'))),
+            ('ARM precompile inside a multi-line if', owned_subject_violations, check, replace((
+                arm_line, 'if [[ -n "$CI" ]]; then\n            ' + arm_line + '          fi\n'))),
+            ('ARM precompile behind &&', owned_subject_violations, check,
+             replace((arm_line, '[[ -n "$CI" ]] && ' + arm_line))),
+            ('ARM precompile failure ignored', owned_subject_violations, check,
+             replace((arm_line, arm_line[:-1] + ' || true\n'))),
+            ('Windows smoke above the Windows integration build', owned_subject_violations, check,
+             lambda text: move_step(text, windows_smoke, 'Compile workspace integration tests (Windows)')),
+            ('daemon binary above the integration build', owned_subject_violations, check,
+             lambda text: move_step(text, 'Build refact daemon binary', 'Compile workspace integration tests')),
+            ('initial provider renamed', owned_subject_violations, browser, replace((
+                'name: Build fresh owned browser benchmark subject (dev)\n', 'name: Build owned browser benchmark subject\n'))),
+            ('initial provider after another engine cargo step', owned_subject_violations, browser,
+             lambda text: move_step(text, 'Run owned Chrome discovery and network tests',
+                                    'Build fresh owned browser benchmark subject (dev)')),
+            ('Windows smoke writes RUSTFLAGS through PowerShell', owned_subject_violations, check, replace((
+                f'      - name: {windows_smoke}\n',
+                "      - name: Inject RUSTFLAGS\n        if: startsWith(matrix.os, 'windows')\n        shell: pwsh\n"
+                "        run: '\"RUSTFLAGS=-C debuginfo=1\" >> $env:GITHUB_ENV'\n\n" + f'      - name: {windows_smoke}\n'))),
+            ('benchmark appends an env file to GITHUB_ENV', owned_subject_violations, browser,
+             replace((benchmark, '          cat ci.env >> "$GITHUB_ENV"\n' + benchmark))),
+            # Directly above the Windows run step the smoke is still a no-op after the Windows compile
+            # step (like the ARM layout), but it would reorder the suites.
+            ('Windows smoke above the Windows integration run', platform_smoke_order_violations, check,
+             lambda text: move_step(text, windows_smoke, 'Run workspace integration tests (Windows)')),
+            ('daemon E2E without --workspace', cargo_resolution_violations, check, replace((
+                'PYTHON3=python3 cargo test --workspace --profile ci-test --test it',
+                'PYTHON3=python3 cargo test --profile ci-test --test it'))),
+            ('Windows smoke without REFACT_GUI_DIR', cargo_resolution_violations, check, replace((
+                windows_env + '          REFACT_GUI_DIR: ${{ github.workspace }}\\refact-agent\\gui\n', windows_env))),
+            ('Windows smoke with OPENSSL_STATIC', cargo_resolution_violations, check,
+             replace((windows_env, windows_env + '          OPENSSL_STATIC: "1"\n'))),
+            ('unix smoke unsets OPENSSL_STATIC', cargo_resolution_violations, check,
+             replace((unix_smoke, 'unset OPENSSL_STATIC\n          ' + unix_smoke))),
+            ('browser E2E without --workspace', cargo_resolution_violations, browser, replace((
+                'cargo test --workspace --test it -- browser_e2e::', 'cargo test --test it -- browser_e2e::'))),
+            ('browser differentiators on another profile', cargo_resolution_violations, browser, replace((
+                'cargo test --workspace --test it -- browser_differentiators::',
+                'cargo test --workspace --profile ci-test --test it -- browser_differentiators::'))),
+            ('browser E2E exports RUSTFLAGS', cargo_resolution_violations, browser, replace((
+                browser_e2e, browser_e2e.replace('set -o pipefail', 'export RUSTFLAGS="-C debuginfo=1"\n          set -o pipefail')))),
+            ('browser E2E assigns RUSTFLAGS', cargo_resolution_violations, browser, replace((
+                browser_e2e, browser_e2e.replace('set -o pipefail', 'RUSTFLAGS="-C debuginfo=1"\n          set -o pipefail')))),
+            ('browser differentiators continue a RUSTFLAGS line', cargo_resolution_violations, browser, replace((
+                differentiators, '          RUSTFLAGS="-C debuginfo=1" \\\n' + differentiators))),
+            ('browser job RUSTFLAGS unset by one suite', cargo_resolution_violations, browser, replace(
+                (browser_job_env, browser_job_env.replace('    steps:', '      RUSTFLAGS: "-C debuginfo=1"\n    steps:')),
+                (browser_e2e, browser_e2e.replace('set -o pipefail', 'unset RUSTFLAGS\n          set -o pipefail')))),
+            ('benchmark writes RUSTFLAGS to GITHUB_ENV', cargo_resolution_violations, browser,
+             replace((benchmark, '          echo "RUSTFLAGS=-C debuginfo=1" >> "$GITHUB_ENV"\n' + benchmark))),
+            ('benchmark printf writes RUSTFLAGS to GITHUB_ENV', cargo_resolution_violations, browser,
+             replace((benchmark, '          printf \'RUSTFLAGS=%s\\n\' "-C debuginfo=1" >> "$GITHUB_ENV"\n' + benchmark))),
+            ('benchmark prepends to GITHUB_PATH', cargo_resolution_violations, browser,
+             replace((benchmark, '          echo "$HOME/.local/bin" >> "$GITHUB_PATH"\n' + benchmark))),
+        ]
+        guards = (owned_subject_violations, cargo_resolution_violations, platform_smoke_order_violations)
+        for label, guard, name, mutate in mutations:
+            with self.subTest(mutation=label):
+                mutated = mutate(texts[name])
+                self.assertNotEqual(mutated, texts[name])
+                self.assertEqual(guard(texts[name], name), [])
+                try:
+                    found = guard(mutated, name)
+                except ValueError as error:  # unsupported shapes fail loudly
+                    found = [str(error)]
+                self.assertNotEqual(found, [])
+        # Diagnostics-only env, a `success() &&` condition and env every step shares are not rebuilds.
+        accepted = [
+            ('Windows smoke with diagnostics env', check, replace(
+                (windows_env, windows_env + '          CARGO_TERM_COLOR: always\n          RUST_BACKTRACE: "1"\n'))),
+            ('browser E2E with NO_COLOR', browser,
+             replace((browser_e2e, browser_e2e.replace('xvfb-run -a cargo', 'NO_COLOR=1 xvfb-run -a cargo')))),
+            ('ARM precompile after success()', check, replace((
+                arm_env, arm_env.replace("if: startsWith(matrix.os, 'ubuntu')",
+                                         "if: ${{ success() && startsWith(matrix.os, 'ubuntu') }}")))),
+            ('browser job RUSTFLAGS for every step', browser, replace(
+                (browser_job_env, browser_job_env.replace('    steps:', '      RUSTFLAGS: "-C debuginfo=1"\n    steps:')))),
+        ]
+        for label, name, mutate in accepted:
+            with self.subTest(accepted=label):
+                mutated = mutate(texts[name])
+                self.assertNotEqual(mutated, texts[name])
+                for guard in guards:
+                    self.assertEqual(guard(mutated, name), [], guard.__name__)
 
     def test_inventory_contract(self):
         data = ci.load_inventory()
@@ -285,13 +844,15 @@ class InventoryTests(unittest.TestCase):
             '--actions', '24', '--transport', 'readiness_mio', '--output',
             '../../.refact/verification/owned-browser-benchmark/details.json'])
         self.assertEqual(entry['commands'], [
-            ['cargo', 'build', '--locked', '--bin', 'refact-lsp'],
+            ['cargo', 'test', '--locked', '--workspace', '--test', 'it', '--no-run'],
             ['python3', '-m', 'pytest', '-q', 'tests/test_native_browser_benchmark.py']])
         workflow = (ci.ROOT / entry['source']).read_text()
         steps = re.split(r'(?m)^      - ', workflow)[1:]
         build = next(s for s in steps if s.startswith('name: Build fresh owned browser benchmark'))
         benchmark = next(s for s in steps if s.startswith('name: Run required owned browser benchmark'))
-        self.assertIn('cargo build --locked --bin refact-lsp\n', build)
+        # The subject is the binary of the browser E2E integration build that the suites reuse.
+        self.assertIn('cargo test --locked --workspace --test it --no-run\n'
+                      '          test -x target/debug/refact-lsp\n', build)
         self.assertNotIn('--profile', build)
         self.assertLess(workflow.index(build), workflow.index(benchmark))
         self.assertIn('binary="$PWD/target/debug/refact-lsp"', benchmark)
@@ -341,8 +902,11 @@ class InventoryTests(unittest.TestCase):
         steps = workflow['jobs']['check']['steps']
         build = next(step for step in steps if step.get('name') == 'Build owned tool-job fixture subject')
         chat = next(step for step in steps if step.get('name') == 'Run required owned chat session suites')
-        self.assertIn('export GITHUB_SHA="$REFACT_SOURCE_SHA"', build['run'])
-        self.assertIn('cargo build --locked --bin refact-lsp --profile ci-test', build['run'])
+        self.assertEqual(build['run'], 'export GITHUB_SHA="$REFACT_SOURCE_SHA"\n'
+                         "cargo test --locked --workspace --profile ci-test --test '*' --no-run\n"
+                         'test -x target/ci-test/refact-lsp\n')
+        self.assertEqual(entries['tool-jobs-owned-stub']['commands'][0],
+                         ['cargo', 'test', '--locked', '--workspace', '--profile', 'ci-test', '--test', '*', '--no-run'])
         self.assertLess(steps.index(build), steps.index(chat))
         self.assertEqual(chat['run'], 'binary="$PWD/target/ci-test/refact-lsp"\n'
                          'python3 tests/owned_chat_sessions.py --binary "$binary" '

@@ -292,15 +292,19 @@
         ],
         [
           "cargo",
-          "build",
-          "--bin",
-          "refact",
+          "test",
+          "--locked",
+          "--workspace",
           "--profile",
-          "ci-test"
+          "ci-test",
+          "--test",
+          "*",
+          "--no-run"
         ],
         [
           "cargo",
           "test",
+          "--workspace",
           "--profile",
           "ci-test",
           "--test",
@@ -338,6 +342,7 @@
       "command": [
         "cargo",
         "test",
+        "--workspace",
         "--test",
         "it",
         "--",
@@ -360,6 +365,7 @@
         [
           "cargo",
           "test",
+          "--workspace",
           "--test",
           "it",
           "--",
@@ -370,6 +376,7 @@
         [
           "cargo",
           "test",
+          "--workspace",
           "--test",
           "it",
           "--",
@@ -598,12 +605,14 @@
       "commands": [
         [
           "cargo",
-          "build",
+          "test",
           "--locked",
-          "--bin",
-          "refact-lsp",
+          "--workspace",
           "--profile",
-          "ci-test"
+          "ci-test",
+          "--test",
+          "*",
+          "--no-run"
         ],
         [
           "python3",
@@ -1229,7 +1238,7 @@
         "../../.refact/verification/owned-browser-benchmark/details.json"
       ],
       "commands": [
-        ["cargo", "build", "--locked", "--bin", "refact-lsp"],
+        ["cargo", "test", "--locked", "--workspace", "--test", "it", "--no-run"],
         ["python3", "-m", "pytest", "-q", "tests/test_native_browser_benchmark.py"]
       ],
       "required": true,

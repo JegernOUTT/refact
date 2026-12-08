@@ -158,10 +158,14 @@ jobs:
           cargo test --workspace --profile ci-test --test '*' 2>&1 | tee test-output.txt
           python ../../tools/dev/ci_tests.py verify-output test-output.txt
 
+      # Owned subjects are binaries of the integration-test build above. `cargo build` (no
+      # dev-dependency features) or `cargo test` without --workspace resolves features
+      # differently and recompiles refact-lsp; this reuses the build, rebuilding only if stale.
       - name: Build refact daemon binary
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
-          cargo build --bin refact --profile ci-test
+          cargo test --locked --workspace --profile ci-test --test '*' --no-run
+          test -x target/ci-test/refact
 
       - name: Smoke test the native CLI launcher (Linux x64)
         run: python3 tests/test_cli_launcher_smoke.py target/ci-test/refact
@@ -173,13 +177,14 @@ jobs:
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
           set -o pipefail
-          REFACT_DAEMON_E2E=1 PYTHON3=python3 cargo test --profile ci-test --test it -- daemon_e2e:: --ignored --nocapture --test-threads=1 2>&1 | tee daemon-output.txt
+          REFACT_DAEMON_E2E=1 PYTHON3=python3 cargo test --workspace --profile ci-test --test it -- daemon_e2e:: --ignored --nocapture --test-threads=1 2>&1 | tee daemon-output.txt
           python ../../tools/dev/ci_tests.py verify-daemon-e2e daemon-output.txt
 
       - name: Build owned tool-job fixture subject
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
-          cargo build --locked --bin refact-lsp --profile ci-test
+          cargo test --locked --workspace --profile ci-test --test '*' --no-run
+          test -x target/ci-test/refact-lsp
 
       - uses: actions/setup-python@v5
         with:
@@ -405,19 +410,46 @@ jobs:
           cargo test --workspace --profile ci-test --test '*' --target ${{ matrix.target }} 2>&1 | tee test-output.txt
           python ../../tools/dev/ci_tests.py verify-output test-output.txt
 
-      - name: Smoke test the native CLI launcher
+      - name: Compile workspace integration tests (Linux ARM)
+        if: startsWith(matrix.os, 'ubuntu')
+        env:
+          RUST_MIN_STACK: "67108864"
+          OPENSSL_STATIC: "1"
+        shell: bash
+        run: |
+          export GITHUB_SHA="$REFACT_SOURCE_SHA"
+          cargo test --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run
+
+      # The launcher is a binary of the integration-test build above, so this cargo test is a
+      # no-op; `cargo build` would recompile refact-lsp without dev-dependency features.
+      # Env must match that build's: build scripts track REFACT_GUI_DIR and OPENSSL_STATIC.
+      - name: Smoke test the native CLI launcher (Windows)
+        if: startsWith(matrix.os, 'windows')
         timeout-minutes: 45
         env:
-          OPENSSL_STATIC: "1"
+          REFACT_GUI_DIR: ${{ github.workspace }}\refact-agent\gui
           CMAKE_POLICY_DEFAULT_CMP0091: NEW
           CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
         shell: bash
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
-          cargo build --locked --profile ci-test --bin refact --target ${{ matrix.target }}
-          suffix=""
-          if [[ "$RUNNER_OS" == "Windows" ]]; then suffix=".exe"; fi
-          python tests/test_cli_launcher_smoke.py "target/${{ matrix.target }}/ci-test/refact$suffix"
+          cargo test --locked --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run
+          binary="target/${{ matrix.target }}/ci-test/refact.exe"
+          test -x "$binary"
+          python tests/test_cli_launcher_smoke.py "$binary"
+
+      - name: Smoke test the native CLI launcher (macOS and Linux ARM)
+        if: ${{ !startsWith(matrix.os, 'windows') }}
+        timeout-minutes: 45
+        env:
+          OPENSSL_STATIC: "1"
+        shell: bash
+        run: |
+          export GITHUB_SHA="$REFACT_SOURCE_SHA"
+          cargo test --locked --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run
+          binary="target/${{ matrix.target }}/ci-test/refact"
+          test -x "$binary"
+          python tests/test_cli_launcher_smoke.py "$binary"
 
       - name: Run workspace integration tests (Linux ARM)
         if: startsWith(matrix.os, 'ubuntu')
