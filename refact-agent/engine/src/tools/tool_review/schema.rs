@@ -34,6 +34,7 @@ pub fn spec(kind: ReviewToolKind) -> (&'static str, &'static str, Value) {
                             "branch": text("Local ref of this PR's head, e.g. `origin/feature-x`."),
                             "head": text("Exact commit, when it is not the branch tip."),
                             "base": text("Commit this PR starts from. Required for the first entry; later entries default to the previous entry's head."),
+                            "title": text("Pull request title, shown in the stack navigator. Pass it whenever known, e.g. from `gh pr view --json title`."),
                         }),
                         &["branch"],
                     )},

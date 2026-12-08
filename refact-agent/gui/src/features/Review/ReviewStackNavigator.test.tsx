@@ -1,5 +1,5 @@
-import { screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { screen, within } from "@testing-library/react";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { render } from "../../utils/test-utils";
 import { server } from "../../utils/mockServer";
@@ -13,6 +13,7 @@ import {
   type StackMember,
 } from "../../services/refact/review";
 import { serveReviewBus, stopReviewBus } from "./reviewTestBus";
+import { readableBranch } from "./labels";
 import { ReviewStackNavigator } from "./ReviewStackNavigator";
 
 function member(id: string, parent: string | null = null): StackMember {
@@ -133,7 +134,13 @@ describe("Review stack DTO guards", () => {
 });
 
 describe("ReviewStackNavigator", () => {
-  it("shows a captured stack by position and offers no stack comparison", async () => {
+  const list = () => screen.getByRole("list", { name: "Stack pull requests" });
+  const current = () =>
+    within(list())
+      .getAllByRole("button")
+      .find((button) => button.getAttribute("aria-current") === "true");
+
+  it("shows a captured stack by position and offers no stack comparison", () => {
     const stack = manifest();
     stack.members[1].reason = "entry:recorded_comparisons:history";
     stack.members[1].declared_base_ref = "saved-base";
@@ -142,7 +149,7 @@ describe("ReviewStackNavigator", () => {
       repository: "acme/widgets",
       number: 12,
     };
-    const { user } = render(
+    render(
       <ReviewStackNavigator
         stack={stack}
         selectedMemberId="b"
@@ -156,12 +163,10 @@ describe("ReviewStackNavigator", () => {
       "title",
       expect.stringContaining("Base: saved-base (base)\nHead: head"),
     );
-    expect(screen.getByRole("combobox")).toHaveTextContent("#12 branch-b");
-    screen.getByRole("combobox").focus();
-    await user.keyboard("{Enter}");
-    expect(
-      screen.getByRole("option", { name: /branch-b.*saved-base/ }),
-    ).toBeInTheDocument();
+    expect(current()).toHaveAccessibleName(
+      /^#12 branch-b, branch-b, saved base saved-base/,
+    );
+    expect(within(list()).getAllByRole("button")).toHaveLength(3);
   });
 
   it("browses forks without activating execution or making API requests", async () => {
@@ -187,15 +192,27 @@ describe("ReviewStackNavigator", () => {
     expect(
       screen.getByLabelText("Current execution member: branch-a"),
     ).toBeInTheDocument();
-    screen.getByRole("combobox", { name: "Browse stack branch" }).focus();
-    await user.keyboard("{Enter}");
-    const b = screen.getByRole("option", { name: /branch-b.*branch-a/ });
-    const c = screen.getByRole("option", { name: /branch-c.*branch-a/ });
-    expect(b.style.getPropertyValue("--stack-depth")).toBe("1");
-    expect(c.style.getPropertyValue("--stack-depth")).toBe("1");
+    expect(
+      screen.getByRole("button", {
+        name: /branch-a.*current execution member/,
+      }),
+    ).toBeEnabled();
+    const b = screen.getByRole("button", { name: /branch-b.*parent branch-a/ });
+    const c = screen.getByRole("button", { name: /branch-c.*parent branch-a/ });
+    expect(b.closest("li")?.style.getPropertyValue("--stack-depth")).toBe("0");
+    expect(c.closest("li")?.style.getPropertyValue("--stack-depth")).toBe("1");
     await user.click(c);
     expect(onSelect).toHaveBeenCalledWith("c");
-    expect(screen.getByRole("combobox")).toHaveTextContent("branch-b");
+    expect(current()).toBe(b);
+    await user.click(screen.getByRole("button", { name: "Next pull request" }));
+    expect(onSelect).toHaveBeenLastCalledWith("c");
+    await user.click(
+      screen.getByRole("button", { name: "Previous pull request" }),
+    );
+    expect(onSelect).toHaveBeenLastCalledWith("a");
+    b.focus();
+    await user.keyboard("{ArrowDown}");
+    expect(c).toHaveFocus();
     expect(
       screen.getByRole("radio", { name: "Parent-relative" }),
     ).toBeEnabled();
@@ -219,17 +236,18 @@ describe("ReviewStackNavigator", () => {
       />,
     );
     expect(screen.getByRole("radio", { name: "Whole stack" })).toBeDisabled();
-    screen.getByRole("combobox").focus();
-    await user.keyboard("{Enter}");
-    const outside = screen.getByRole("option", {
+    const outside = screen.getByRole("button", {
       name: /branch-b.*outside selected scope/,
     });
-    expect(outside).toHaveAttribute("aria-disabled", "true");
+    expect(outside).toBeDisabled();
     expect(outside).toHaveAttribute(
       "title",
       expect.stringContaining("outside selected scope"),
     );
-    await user.keyboard("{Escape}");
+    expect(
+      screen.getByRole("button", { name: "Next pull request" }),
+    ).toBeDisabled();
+    await user.click(outside);
     stack.scope_choice.scope = "whole";
     stack.members[1].state = "unauthorized";
     stack.members[2].state = "removed";
@@ -242,14 +260,157 @@ describe("ReviewStackNavigator", () => {
         onComparisonChange={vi.fn()}
       />,
     );
-    screen.getByRole("combobox").focus();
-    await user.keyboard("{Enter}");
     expect(
-      screen.getByRole("option", { name: /branch-b.*unauthorized/ }),
-    ).toHaveAttribute("aria-disabled", "true");
+      screen.getByRole("button", { name: /branch-b.*unauthorized/ }),
+    ).toBeDisabled();
     expect(
-      screen.getByRole("option", { name: /branch-c.*Historical · removed/ }),
-    ).toHaveAttribute("aria-disabled", "true");
+      screen.getByRole("button", { name: /branch-c.*Historical · removed/ }),
+    ).toBeDisabled();
     expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("names pull requests by title and reads Graphite branch names", () => {
+    const stack = manifest();
+    stack.title = "Parser hardening";
+    stack.members[0].title = "Teach the parser to skip comments";
+    stack.members[0].pr_identity = {
+      host: "github.com",
+      repository: "acme/widgets",
+      number: 7,
+    };
+    stack.members[1].branch_ref = "12-03-lsm_use_a_job_s_service_token";
+    stack.members[2].branch_ref = "origin/feature/plain-name";
+    render(
+      <ReviewStackNavigator
+        stack={stack}
+        selectedMemberId="a"
+        onSelect={vi.fn()}
+        comparison="parent"
+        onComparisonChange={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Parser hardening")).toBeInTheDocument();
+    expect(current()).toHaveAccessibleName(
+      /^#7 Teach the parser to skip comments, branch-a, parent main/,
+    );
+    expect(
+      within(list()).getByText("lsm use a job s service token"),
+    ).toBeInTheDocument();
+    expect(within(list()).getByText("feature/plain-name")).toBeInTheDocument();
+    expect(readableBranch("main")).toBe("main");
+    expect(readableBranch("12-03-hotfix")).toBe("12-03-hotfix");
+  });
+
+  it("keeps a linear stack flat and indents only forks", () => {
+    const stack = manifest();
+    stack.members = [member("a"), member("b", "a"), member("c", "b")];
+    const { rerender } = render(
+      <ReviewStackNavigator
+        stack={stack}
+        selectedMemberId="a"
+        onSelect={vi.fn()}
+        comparison="parent"
+        onComparisonChange={vi.fn()}
+      />,
+    );
+    const depths = () =>
+      within(list())
+        .getAllByRole("listitem")
+        .map((item) => item.style.getPropertyValue("--stack-depth"));
+    expect(depths()).toEqual(["0", "0", "0"]);
+    stack.members = [
+      member("a"),
+      member("b", "a"),
+      member("c", "a"),
+      member("d", "c"),
+    ];
+    rerender(
+      <ReviewStackNavigator
+        stack={{ ...stack }}
+        selectedMemberId="a"
+        onSelect={vi.fn()}
+        comparison="parent"
+        onComparisonChange={vi.fn()}
+      />,
+    );
+    expect(depths()).toEqual(["0", "0", "1", "1"]);
+  });
+
+  it("collapses the list but keeps the current pull request in view", async () => {
+    window.localStorage.removeItem("refact.review.stackListOpen");
+    const stack = manifest();
+    stack.members[1].title = "Report parser errors";
+    const { user, unmount } = render(
+      <ReviewStackNavigator
+        stack={stack}
+        selectedMemberId="b"
+        onSelect={vi.fn()}
+        comparison="parent"
+        onComparisonChange={vi.fn()}
+      />,
+    );
+    const hide = screen.getByRole("button", { name: "Hide pull requests" });
+    expect(hide).toHaveAttribute("aria-controls", list().id);
+    await user.click(hide);
+    expect(
+      screen.queryByRole("list", { name: "Stack pull requests" }),
+    ).toBeNull();
+    expect(screen.getByText("Report parser errors")).toBeInTheDocument();
+    const show = screen.getByRole("button", { name: "Show pull requests" });
+    expect(show).toHaveAttribute("aria-expanded", "false");
+    expect(show).not.toHaveAttribute("aria-controls");
+    unmount();
+    render(
+      <ReviewStackNavigator
+        stack={stack}
+        selectedMemberId="b"
+        onSelect={vi.fn()}
+        comparison="parent"
+        onComparisonChange={vi.fn()}
+      />,
+    );
+    expect(
+      screen.queryByRole("list", { name: "Stack pull requests" }),
+    ).toBeNull();
+    window.localStorage.removeItem("refact.review.stackListOpen");
+  });
+
+  it("scrolls a long list, not the page, to keep the current pull request visible", () => {
+    const stack = manifest();
+    stack.members = Array.from({ length: 40 }, (_, index) =>
+      member(`m${index}`, index ? `m${index - 1}` : null),
+    );
+    const box = (top: number, height: number) =>
+      DOMRect.fromRect({ x: 0, y: top, width: 0, height });
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect");
+    const layout = rect.getMockImplementation();
+    rect.mockImplementation(function (this: HTMLElement) {
+      if (this.tagName === "OL") return box(100, 300);
+      const ol = this.closest("ol");
+      const li = this.closest("li");
+      if (!ol || !li || this.getAttribute("aria-current") !== "true")
+        return box(0, 0);
+      const index = Array.from(ol.children).indexOf(li);
+      return box(100 + index * 30 - ol.scrollTop, 30);
+    });
+    onTestFinished(() => {
+      if (layout) rect.mockImplementation(layout);
+    });
+    const props = {
+      stack,
+      onSelect: vi.fn(),
+      comparison: "parent" as const,
+      onComparisonChange: vi.fn(),
+    };
+    const { rerender } = render(
+      <ReviewStackNavigator {...props} selectedMemberId="m30" />,
+    );
+    expect(list().scrollTop).toBe(630);
+    rerender(<ReviewStackNavigator {...props} selectedMemberId="m31" />);
+    expect(list().scrollTop).toBe(660);
+    rerender(<ReviewStackNavigator {...props} selectedMemberId="m2" />);
+    expect(list().scrollTop).toBe(60);
+    rerender(<ReviewStackNavigator {...props} selectedMemberId="m4" />);
+    expect(list().scrollTop).toBe(60);
   });
 });

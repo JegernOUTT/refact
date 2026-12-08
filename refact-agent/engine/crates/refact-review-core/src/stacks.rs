@@ -127,6 +127,13 @@ fn validate_manifest(m: &StackManifest) -> Result<()> {
                 return Err(invalid("duplicate/invalid PR identity"));
             }
         }
+        if member
+            .title
+            .as_deref()
+            .is_some_and(|title| !crate::valid_stack_member_title(title))
+        {
+            return Err(invalid("invalid stack member title"));
+        }
         if let Some(id) = &member.review_id {
             if !reviews.insert(id) {
                 return Err(invalid("duplicate member review"));

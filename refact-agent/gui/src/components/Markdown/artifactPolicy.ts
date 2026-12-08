@@ -1,5 +1,7 @@
 import { wrapArtifactHtml } from "./renderUtils";
 
+export const REVIEW_PAGE_MAX_HEIGHT = 60_000;
+
 export const REVIEW_ARTIFACT_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; media-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; navigate-to 'none'";
 
@@ -99,7 +101,7 @@ refact-slot { display: block; margin: var(--rf-space-3) 0; }
 .rf-insert-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rf-insert-actions { display: flex; flex: none; gap: var(--rf-space-2); }
 .rf-insert-actions button { min-height: 0; padding: 0 var(--rf-space-2); font-size: 0.95em; }
-.rf-insert-body { overflow: auto; max-height: 28em; font-family: var(--rf-font-mono); font-size: 0.85em; line-height: 1.55; }
+.rf-insert-body { overflow-x: auto; overflow-y: hidden; font-family: var(--rf-font-mono); font-size: 0.85em; line-height: 1.55; }
 .rf-line { display: flex; min-width: max-content; white-space: pre; }
 .rf-line-n { flex: none; min-width: 4ch; padding: 0 var(--rf-space-2); text-align: right; color: var(--rf-color-muted); user-select: none; }
 .rf-line-t { flex: auto; padding-right: var(--rf-space-3); }
@@ -111,6 +113,10 @@ refact-slot { display: block; margin: var(--rf-space-3) 0; }
 .rf-tok-s { color: var(--rf-color-success); }
 .rf-tok-n { color: var(--rf-color-warning); }
 .rf-tok-c { color: var(--rf-color-muted); font-style: italic; }
+`;
+  if (page)
+    style.textContent += `html { overflow-y: hidden !important; }
+@media (min-height: ${REVIEW_PAGE_MAX_HEIGHT}px) { html { overflow-y: auto !important; } }
 `;
   doc.head.append(style);
   const bridge = doc.createElement("script");
@@ -151,16 +157,12 @@ refact-slot { display: block; margin: var(--rf-space-3) 0; }
       });
       return set;
     }
-    function paint(slot, scroll) {
+    function paint(slot) {
       var set = wanted(slot.getAttribute('data-highlight'));
-      var first = null;
       slot.querySelectorAll('.rf-line').forEach(function(line) {
         var on = line.getAttribute('data-kind') !== 'del' && set[Number(line.getAttribute('data-n'))] === true;
         line.setAttribute('data-hl', String(on));
-        if (on && !first) first = line;
       });
-      var body = slot.querySelector('.rf-insert-body');
-      if (scroll && first && body) body.scrollTop = Math.max(0, first.offsetTop - body.offsetTop - body.clientHeight / 3);
     }
     function find(id) {
       var found = [];
@@ -174,7 +176,7 @@ refact-slot { display: block; margin: var(--rf-space-3) 0; }
       highlight: function(id, lines) {
         find(String(id)).forEach(function(slot) {
           slot.setAttribute('data-highlight', String(lines == null ? '' : lines).slice(0, 512));
-          paint(slot, true);
+          paint(slot);
         });
       }
     });
@@ -245,7 +247,7 @@ refact-slot { display: block; margin: var(--rf-space-3) 0; }
         }
         box.append(head, body);
         slot.append(box);
-        paint(slot, false);
+        paint(slot);
       });
     }
     window.addEventListener('message', function(event) {
@@ -280,7 +282,7 @@ refact-slot { display: block; margin: var(--rf-space-3) 0; }
   // policy also governs self-navigation of the authored child frame.
   const inner = JSON.stringify(html).replace(/</g, "\\u003c");
   const relayChannel = JSON.stringify(channel).replace(/</g, "\\u003c");
-  return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${REVIEW_ARTIFACT_CSP}"><style>html,body{margin:0;background:transparent}iframe{display:block;width:100%;border:0}</style></head><body><iframe sandbox="allow-scripts" referrerpolicy="no-referrer" title="Authored review page"></iframe><script>(function(){
+  return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${REVIEW_ARTIFACT_CSP}"><style>html,body{margin:0;overflow:hidden;background:transparent}iframe{display:block;width:100%;border:0}</style></head><body><iframe sandbox="allow-scripts" referrerpolicy="no-referrer" title="Authored review page"></iframe><script>(function(){
     var channel=${relayChannel};
     var frame=document.querySelector('iframe');
     var pending={};
@@ -290,7 +292,7 @@ refact-slot { display: block; margin: var(--rf-space-3) 0; }
       if(!d || d.channel!==channel) return;
       if(event.source===parent){ if(d.type!=='refact-review-theme' && d.type!=='refact-review-page-data') return; pending[d.type]=d; frame.contentWindow.postMessage(d,'*'); return; }
       if(event.source!==frame.contentWindow) return;
-      if(d.type==='refact-artifact-resize' && typeof d.height==='number' && Number.isFinite(d.height)) frame.style.height=Math.max(1,Math.min(100000,d.height))+'px';
+      if(d.type==='refact-artifact-resize' && typeof d.height==='number' && Number.isFinite(d.height)) frame.style.height=Math.max(1,Math.min(${REVIEW_PAGE_MAX_HEIGHT},d.height))+'px';
       if(['refact-artifact-resize','refact-artifact-error','refact-review-block-action'].indexOf(d.type)!==-1) parent.postMessage(d,'*');
     });
     frame.srcdoc=${inner};

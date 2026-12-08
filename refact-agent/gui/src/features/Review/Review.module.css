@@ -363,36 +363,164 @@
   overflow: hidden;
 }
 
-.diffHost :global(.cm-mergeView) {
-  overflow: hidden;
+.diffStats {
+  display: inline-flex;
+  gap: var(--rf-space-1);
+  font-family: var(--rf-font-mono);
+  font-weight: var(--rf-weight-medium);
 }
 
-.diffHost :global(.cm-mergeViewEditors),
-.diffHost :global(.cm-mergeViewEditor),
-.diffHost :global(.cm-mergeViewEditor > .cm-editor) {
-  height: 100%;
-  min-height: 0;
+.diffAdded {
+  color: var(--rf-color-success);
 }
 
-.diffHost :global(.cm-mergeViewEditor) {
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
+.diffRemoved {
+  color: var(--rf-color-danger);
 }
 
-.diffHost :global(.cm-mergeViewEditor .cm-editor) {
-  flex: 1 1 0;
-  min-height: 0;
-  max-height: 100%;
+.diffExpand {
+  margin-inline-start: auto;
 }
 
-.diffHost :global(.cm-scroller) {
-  overflow: auto;
+/* GitHub-style presentation: one scroll container, per-side tints. */
+.diffHost :global(.cm-editor .cm-gutters) {
+  color: var(--rf-color-muted);
 }
 
-.deletedOnly :global(.cm-changedLine),
-.deletedOnly :global(.cm-changedText) {
-  background-color: var(--rf-diff-deleted-bg);
+.diffHost :global(.cm-editor .cm-line),
+.diffHost :global(.cm-editor .cm-deletedChunk .cm-deletedLine) {
+  padding: 0 var(--rf-space-3) 0 var(--rf-space-1);
+}
+
+.diffHost :global(.cm-editor .cm-line.rf-gh-line-add) {
+  background-color: var(--rf-diff-gh-add-line);
+}
+
+.diffHost :global(.cm-editor .cm-line.rf-gh-line-del),
+.diffHost :global(.cm-editor .cm-deletedChunk) {
+  background-color: var(--rf-diff-gh-del-line);
+}
+
+.diffHost :global(.cm-editor .cm-deletedChunk) {
+  padding-left: 0;
+}
+
+.diffHost :global(.cm-editor .cm-line.rf-gh-line-add .cm-changedText) {
+  border-radius: var(--rf-space-2xs);
+  background: var(--rf-diff-gh-add-word);
+}
+
+.diffHost :global(.cm-editor .cm-line.rf-gh-line-del .cm-changedText),
+.diffHost :global(.cm-editor .cm-deletedChunk .cm-deletedLine .cm-deletedText) {
+  border-radius: var(--rf-space-2xs);
+  background: var(--rf-diff-gh-del-word);
+}
+
+.diffHost :global(.cm-editor .cm-gutterElement.rf-gh-gutter-add) {
+  background-color: var(--rf-diff-gh-add-num);
+  color: var(--rf-color-fg);
+}
+
+.diffHost :global(.cm-editor .cm-gutterElement.rf-gh-gutter-del) {
+  background-color: var(--rf-diff-gh-del-num);
+  color: var(--rf-color-fg);
+}
+
+.diffHost :global(.cm-editor .rf-gh-signs .cm-gutterElement.rf-gh-gutter-add),
+.diffHost
+  :global(
+    .cm-editor .rf-review-comment-gutter .cm-gutterElement.rf-gh-gutter-add
+  ) {
+  background-color: var(--rf-diff-gh-add-line);
+}
+
+.diffHost :global(.cm-editor .rf-gh-signs .cm-gutterElement.rf-gh-gutter-del),
+.diffHost
+  :global(
+    .cm-editor .rf-review-comment-gutter .cm-gutterElement.rf-gh-gutter-del
+  ) {
+  background-color: var(--rf-diff-gh-del-line);
+}
+
+.diffHost :global(.cm-editor .cm-gutterElement.rf-gh-gutter-hunk) {
+  background-color: var(--rf-diff-gh-hunk-num);
+}
+
+.diffHost :global(.cm-editor .rf-gh-old-numbers .cm-gutterElement) {
+  padding: 0 var(--rf-space-3);
+  text-align: right;
+}
+
+.diffHost :global(.cm-editor .rf-gh-signs .cm-gutterElement) {
+  padding-inline-start: var(--rf-space-1);
+  color: var(--rf-color-fg);
+  user-select: none;
+}
+
+.diffHost :global(.rf-gh-sign-add::before) {
+  content: "+";
+}
+
+.diffHost :global(.rf-gh-sign-del::before) {
+  content: "\2212";
+}
+
+.diffHost :global(.cm-editor .cm-collapsedLines) {
+  padding: var(--rf-space-1) var(--rf-space-3);
+  border: none;
+  background: var(--rf-diff-gh-hunk-bg);
+  color: var(--rf-color-muted);
+  font-family: var(--rf-font-mono);
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+  cursor: pointer;
+}
+
+.diffHost :global(.cm-editor .cm-collapsedLines::before) {
+  content: "\2195";
+  margin-inline-end: var(--rf-space-2);
+}
+
+.diffHost :global(.cm-editor .cm-collapsedLines::after) {
+  content: none;
+}
+
+.diffHost :global(.cm-editor .cm-collapsedLines:hover) {
+  background: var(--rf-diff-gh-hunk-num);
+  color: var(--rf-color-accent);
+}
+
+.diffHost :global(.cm-editor .cm-mergeSpacer) {
+  background: var(--rf-diff-gh-empty);
+}
+
+.deletedOnly :global(.cm-editor .cm-line.rf-gh-line-add) {
+  background-color: var(--rf-diff-gh-del-line);
+}
+
+.deletedOnly :global(.cm-editor .cm-gutterElement.rf-gh-gutter-add) {
+  background-color: var(--rf-diff-gh-del-num);
+}
+
+.deletedOnly
+  :global(.cm-editor .rf-gh-signs .cm-gutterElement.rf-gh-gutter-add),
+.deletedOnly
+  :global(
+    .cm-editor .rf-review-comment-gutter .cm-gutterElement.rf-gh-gutter-add
+  ) {
+  background-color: var(--rf-diff-gh-del-line);
+}
+
+.deletedOnly :global(.rf-gh-sign-add::before) {
+  content: "\2212";
+}
+
+.deletedOnly :global(.rf-gh-old-numbers) {
+  display: none;
+}
+
+.deletedOnly :global(.cm-editor .cm-line .cm-changedText) {
+  background: none;
 }
 
 .diffHost :global(.rf-review-inline-mount) {

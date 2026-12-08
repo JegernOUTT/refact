@@ -12,7 +12,6 @@ import {
   type ReviewStackCumulative,
 } from "../../services/refact/review";
 import { ReviewCanvas, StackHeaderContext } from "./ReviewCanvas";
-import { ReviewHeader } from "./ReviewHeader";
 import {
   ReviewAuthorityContext,
   ReviewCacheOwnerContext,
@@ -377,56 +376,55 @@ export function ReviewStackSurface({
     (member) => member.reason?.startsWith("entry:recorded_comparisons:"),
   );
   const effectiveComparison = recorded ? "parent" : comparison;
-  const stackControls = (
-    <div className={styles.navigation}>
-      <ReviewStackNavigator
-        stack={stack}
-        selectedMemberId={memberId}
-        activeReviewId={review?.id}
-        onSelect={(id) => {
-          setVisitedMembers((ids) =>
-            Array.from(new Set([...ids, memberId ?? id, id])),
-          );
-          setChosenMember(id);
-          setComparison("parent");
-        }}
-        comparison={effectiveComparison}
-        onComparisonChange={(value) =>
-          setComparison(
-            !recorded && stack.scope_choice.scope === "whole"
-              ? value
-              : "parent",
-          )
-        }
-      />
-      {!recorded && (
-        <Tooltip>
-          <Tooltip.Trigger asChild>
-            <IconButton
-              icon={RefreshCw}
-              aria-label="Refresh stack refs"
-              size="sm"
-              variant="ghost"
-              disabled={stale || refreshState.isLoading}
-              title="Refresh local stack refs"
-              loading={refreshState.isLoading}
-              onClick={() => {
-                if (stale || !stackPin()) return;
-                void refresh({
-                  chatId,
-                  expected_revision: stack.revision,
-                  request_key: newRequestKey(),
-                });
-              }}
-            />
-          </Tooltip.Trigger>
-          <Tooltip.Content>Refresh local stack refs</Tooltip.Content>
-        </Tooltip>
-      )}
-    </div>
+  const refreshControl = !recorded && (
+    <Tooltip>
+      <Tooltip.Trigger asChild>
+        <IconButton
+          icon={RefreshCw}
+          aria-label="Refresh stack refs"
+          size="sm"
+          variant="ghost"
+          disabled={stale || refreshState.isLoading}
+          title="Refresh local stack refs"
+          loading={refreshState.isLoading}
+          onClick={() => {
+            if (stale || !stackPin()) return;
+            void refresh({
+              chatId,
+              expected_revision: stack.revision,
+              request_key: newRequestKey(),
+            });
+          }}
+        />
+      </Tooltip.Trigger>
+      <Tooltip.Content>Refresh local stack refs</Tooltip.Content>
+    </Tooltip>
   );
-  const status = stack.scope_choice.scope === "single" && (
-    <span>Only this PR is in scope</span>
+  const stackNavigator = (
+    <ReviewStackNavigator
+      stack={stack}
+      selectedMemberId={memberId}
+      activeReviewId={review?.id}
+      onSelect={(id) => {
+        setVisitedMembers((ids) =>
+          Array.from(new Set([...ids, memberId ?? id, id])),
+        );
+        setChosenMember(id);
+        setComparison("parent");
+      }}
+      comparison={effectiveComparison}
+      onComparisonChange={(value) =>
+        setComparison(
+          !recorded && stack.scope_choice.scope === "whole" ? value : "parent",
+        )
+      }
+      actions={refreshControl}
+      status={
+        stack.scope_choice.scope === "single"
+          ? "Only this PR is in scope"
+          : undefined
+      }
+    />
   );
   return (
     <ReviewAuthorityContext.Provider value={stackPin}>
@@ -435,11 +433,7 @@ export function ReviewStackSurface({
           value={{ controls: null, status: null, pending: pendingNavigation }}
         >
           <div className={styles.surface}>
-            <ReviewHeader
-              stackControls={stackControls}
-              identity="Stack review"
-              status={status}
-            />
+            {stackNavigator}
             {refreshState.error && (
               <p className={styles.notice} role="alert">
                 {reviewErrorMessage(refreshState.error)}

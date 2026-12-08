@@ -17,7 +17,8 @@ Work in parallel and publish as you go. Never hold the workspace back until ever
    Fetch missing refs without touching the user's checkout, and give network commands such
    as `git fetch` a `timeout` of 120 seconds or more. If the PR belongs to a stack, list
    every PR of the stack and review the whole stack: do not ask which scope the user wants.
-   Then call review_open once, with `base` and `head`, or with `stack` bottom to top.
+   Then call review_open once, with `base` and `head`, or with `stack` bottom to top,
+   giving every stack entry its PR `title` so the stack navigator can show it.
 2. Orient at once. Right after review_open returns, write the first tour page from what you
    already know: the PR description and the list of changed files. State the intended behavior
    (mark it inferred when neither the PR nor a linked issue says it) and the evidence the author

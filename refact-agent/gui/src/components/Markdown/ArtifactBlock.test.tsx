@@ -5,7 +5,12 @@ import { render } from "../../utils/test-utils";
 import { Markdown } from "./Markdown";
 import { ArtifactBlock } from "./ArtifactBlock";
 import { ArtifactPolicyProvider } from "./ArtifactPolicyContext";
-import { reviewArtifactHtml, reviewThemePayload } from "./artifactPolicy";
+import { runInNewContext } from "node:vm";
+import {
+  REVIEW_PAGE_MAX_HEIGHT,
+  reviewArtifactHtml,
+  reviewThemePayload,
+} from "./artifactPolicy";
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -214,6 +219,103 @@ describe("Review artifact policy", () => {
     await act(() => vi.advanceTimersByTime(50));
     expect(frame.style.height).toBe("5000px");
     vi.useRealTimers();
+  });
+
+  it("grows a tour page frame for any content growth and ignores small shrinks", async () => {
+    render(
+      <ArtifactPolicyProvider
+        value={{
+          mode: "review-seamless",
+          page: { previews: [], onAction: () => undefined },
+        }}
+      >
+        <ArtifactBlock code="<p>growing page</p>" />
+      </ArtifactPolicyProvider>,
+    );
+    const frame = await screen.findByTitle<HTMLIFrameElement>("Tour visual");
+    const channel = /var channel="([^"]+)"/.exec(frame.srcdoc)?.[1];
+    const resize = async (height: number) => {
+      fireEvent(
+        window,
+        new MessageEvent("message", {
+          source: frame.contentWindow,
+          data: { type: "refact-artifact-resize", height, channel },
+        }),
+      );
+      await act(() => vi.advanceTimersByTime(50));
+    };
+    vi.useFakeTimers();
+    try {
+      await resize(5000);
+      expect(frame.style.height).toBe("5000px");
+      await resize(5003);
+      expect(frame.style.height).toBe("5003px");
+      await resize(5001);
+      expect(frame.style.height).toBe("5003px");
+      await resize(4900);
+      expect(frame.style.height).toBe("4900px");
+      await resize(REVIEW_PAGE_MAX_HEIGHT + 10_000);
+      expect(frame.style.height).toBe(`${REVIEW_PAGE_MAX_HEIGHT}px`);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps every tour page document from scrolling inside its frame", () => {
+    const relay = reviewArtifactHtml("<p>page</p>", "channel", false, true);
+    expect(relay).toContain("html,body{margin:0;overflow:hidden;");
+    const inner = JSON.parse(
+      /frame\.srcdoc=("(?:[^"\\]|\\.)*");/.exec(relay)?.[1] ?? "null",
+    ) as string | null;
+    expect(inner).toContain("html { overflow-y: hidden !important; }");
+    expect(inner).toContain(
+      `@media (min-height: ${REVIEW_PAGE_MAX_HEIGHT}px) { html { overflow-y: auto !important; } }`,
+    );
+    expect(inner).toContain(
+      ".rf-insert-body { overflow-x: auto; overflow-y: hidden;",
+    );
+    expect(inner).not.toMatch(/\.rf-insert-body \{[^}]*max-height/);
+    expect(reviewArtifactHtml("<p>visual</p>")).not.toContain(
+      "overflow-y: hidden !important",
+    );
+  });
+
+  it("sizes the authored page frame no taller than the outer page frame", () => {
+    const relay = reviewArtifactHtml("<p>page</p>", "channel", false, true);
+    const script = /<script>([\s\S]*)<\/script><\/body>/.exec(relay)?.[1];
+    if (!script) throw new Error("relay script missing");
+    const child = { postMessage: vi.fn() };
+    const frame = {
+      style: { height: "" },
+      contentWindow: child,
+      addEventListener: vi.fn(),
+      srcdoc: "",
+    };
+    const forwarded = vi.fn();
+    let receive: (event: { source: unknown; data: unknown }) => void = () =>
+      undefined;
+    runInNewContext(script, {
+      document: { querySelector: () => frame },
+      window: {
+        addEventListener: (_: string, listener: typeof receive) => {
+          receive = listener;
+        },
+      },
+      parent: { postMessage: forwarded },
+    });
+    const resize = (height: number) =>
+      receive({
+        source: child,
+        data: { type: "refact-artifact-resize", height, channel: "channel" },
+      });
+    resize(1234);
+    expect(frame.style.height).toBe("1234px");
+    resize(REVIEW_PAGE_MAX_HEIGHT + 10_000);
+    expect(frame.style.height).toBe(`${REVIEW_PAGE_MAX_HEIGHT}px`);
+    expect(forwarded).toHaveBeenLastCalledWith(
+      expect.objectContaining({ height: REVIEW_PAGE_MAX_HEIGHT + 10_000 }),
+      "*",
+    );
   });
 
   it("bounds finite heights and ignores invalid or unbound resize messages", async () => {

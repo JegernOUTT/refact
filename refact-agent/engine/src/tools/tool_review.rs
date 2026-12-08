@@ -177,6 +177,7 @@ async fn open_review(ccx: &authoring::Ccx, call_id: &str, args: &Args) -> Done {
             branch: entry["branch"].as_str().unwrap_or_default().to_string(),
             head: entry["head"].as_str().map(str::to_string),
             base: entry["base"].as_str().map(str::to_string),
+            title: entry["title"].as_str().map(str::to_string),
         })
         .collect();
     let (review, value) = open::open(
@@ -469,7 +470,7 @@ mod tests {
         let error = schema::validate(
             "review_open",
             &schema,
-            &json!({"action":"SECRET","base":7,"stack":[{"pr":0,"head":"x"}]}),
+            &json!({"action":"SECRET","base":7,"stack":[{"pr":0,"head":"x","title":5}]}),
         )
         .unwrap_err();
         for expected in [
@@ -479,6 +480,7 @@ mod tests {
             "`base` must be of type string",
             "`stack[0].branch` is required",
             "`stack[0].pr` must be at least 1",
+            "`stack[0].title` must be of type string",
         ] {
             assert!(error.contains(expected), "{expected}: {error}");
         }

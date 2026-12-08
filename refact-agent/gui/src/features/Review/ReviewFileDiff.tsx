@@ -45,6 +45,7 @@ export type ReviewFileDiffProps = {
   reveal: RevealRequest | null;
   inlineHosts?: { left: InlineHost[]; right: InlineHost[] };
   preferSingleSided?: boolean;
+  collapseUnchanged?: boolean;
   onCommentLine?: (pane: PaneId, line: number) => void;
   onLineCounts?: (counts: { left: number; right: number }) => void;
   onSelection: (pane: PaneId, range: LineRange | null) => void;
@@ -152,6 +153,7 @@ export function ReviewFileDiff({
   reveal,
   inlineHosts,
   preferSingleSided = false,
+  collapseUnchanged = true,
   onCommentLine,
   onLineCounts,
   onSelection,
@@ -222,6 +224,7 @@ export function ReviewFileDiff({
         baseOnly ? (_pane, range) => onSelection("left", range) : onSelection
       }
       contentSide={baseOnly ? "base" : undefined}
+      collapseUnchanged={collapseUnchanged}
     />
   );
 }

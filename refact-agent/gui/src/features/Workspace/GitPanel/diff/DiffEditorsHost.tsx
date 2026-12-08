@@ -9,6 +9,7 @@ import {
   type DiffEditorsController,
   type DiffMode,
 } from "./diffEditors";
+import type { DiffPresentation } from "./githubPresentation";
 import styles from "./GitDiffViewer.module.css";
 
 export type DiffEditorsHostProps = {
@@ -21,6 +22,7 @@ export type DiffEditorsHostProps = {
   rightLabel: string;
   onController: (controller: DiffEditorsController | null) => void;
   extensions?: DiffEditorsConfig["extensions"];
+  presentation?: DiffPresentation;
   className?: string;
   testId?: string;
 };
@@ -40,6 +42,7 @@ export function DiffEditorsHost({
   rightLabel,
   onController,
   extensions,
+  presentation = "default",
   className,
   testId = "git-diff-editors",
 }: DiffEditorsHostProps) {
@@ -72,6 +75,7 @@ export function DiffEditorsHost({
       leftLabel: latest.current.leftLabel,
       rightLabel: latest.current.rightLabel,
       extensions,
+      presentation,
     });
     controllerRef.current = controller;
     latest.current.onController(controller);
@@ -80,7 +84,15 @@ export function DiffEditorsHost({
       latest.current.onController(null);
       controller.destroy();
     };
-  }, [collapseUnchanged, left, mode, right, languagePath, extensions]);
+  }, [
+    collapseUnchanged,
+    left,
+    mode,
+    right,
+    languagePath,
+    extensions,
+    presentation,
+  ]);
 
   useEffect(() => {
     controllerRef.current?.setDark(isDark);
@@ -102,7 +114,11 @@ export function DiffEditorsHost({
   return (
     <div
       ref={hostRef}
-      className={classNames(styles.host, className)}
+      className={classNames(
+        styles.host,
+        presentation === "default" && styles.jetbrains,
+        className,
+      )}
       data-testid={testId}
     />
   );

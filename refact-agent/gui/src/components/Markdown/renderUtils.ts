@@ -231,25 +231,45 @@ html[data-refact-theme="light"]:not([data-artifact-styled]) { color-scheme: ligh
   const resizeScript = `<script data-refact-artifact>
 (function() {
   var lastH = 0;
+  var lastViewport = 0;
   var timer = null;
-  function sendHeight() {
-    var h = Math.max(
+  function measure() {
+    return Math.max(
       document.body.scrollHeight,
       document.body.offsetHeight,
       document.documentElement.scrollHeight,
       document.documentElement.offsetHeight
-    );
-    if (Math.abs(h - lastH) > ${MIN_HEIGHT_DELTA}) {
+    ) + Math.max(0, window.innerHeight - document.documentElement.clientHeight);
+  }
+  function sendHeight() {
+    var h = measure();
+    if (h > lastH || lastH - h > ${MIN_HEIGHT_DELTA}) {
       lastH = h;
+      lastViewport = window.innerHeight;
       window.parent.postMessage({ type: 'refact-artifact-resize', height: h }, '*');
     }
   }
+  var coupled = 0;
+  window.addEventListener('resize', function() {
+    var grew = window.innerHeight - lastViewport;
+    lastViewport = window.innerHeight;
+    var h = measure();
+    if (grew <= 0 || h <= lastH) {
+      coupled = 0;
+      return;
+    }
+    coupled = Math.abs(h - lastH - grew) <= 1 ? coupled + 1 : 0;
+    if (h - lastH <= ${MIN_HEIGHT_DELTA} || coupled > 1) lastH = h;
+  });
   if (typeof ResizeObserver !== 'undefined') {
-    new ResizeObserver(function() {
+    var observer = new ResizeObserver(function() {
       clearTimeout(timer);
       timer = setTimeout(sendHeight, ${RESIZE_DEBOUNCE_MS});
-    }).observe(document.body);
+    });
+    observer.observe(document.body);
+    observer.observe(document.documentElement);
   }
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(sendHeight);
   window.addEventListener('load', sendHeight);
   setTimeout(sendHeight, 100);
   setTimeout(sendHeight, 500);

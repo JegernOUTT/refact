@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 import { describe, expect, test } from "vitest";
 import {
   clampPan,
@@ -210,6 +211,133 @@ describe("stripExternalRefs", () => {
 
     expect(out).not.toContain("evil.example");
     expect(out).toContain("url(#ok)");
+  });
+});
+
+describe("artifact resize reporting", () => {
+  function startResizeReporter() {
+    const out = wrapArtifactHtml("<p>x</p>");
+    const script = Array.from(
+      out.matchAll(/<script data-refact-artifact>([\s\S]*?)<\/script>/g),
+      (match) => match[1],
+    ).find((body) => body.includes("refact-artifact-resize"));
+    if (!script) throw new Error("resize script missing");
+    const size = { content: 400, horizontalBar: 0 };
+    const posted: number[] = [];
+    const observers: (() => void)[] = [];
+    const listeners = new Map<string, () => void>();
+    const fakeWindow = {
+      innerHeight: 300,
+      parent: {
+        postMessage: (data: { height: number }) => posted.push(data.height),
+      },
+      addEventListener: (type: string, listener: () => void) =>
+        listeners.set(type, listener),
+    };
+    const fakeDocument = {
+      body: {
+        get scrollHeight() {
+          return size.content;
+        },
+        offsetHeight: 0,
+      },
+      documentElement: {
+        get scrollHeight() {
+          return size.content;
+        },
+        offsetHeight: 0,
+        get clientHeight() {
+          return fakeWindow.innerHeight - size.horizontalBar;
+        },
+      },
+    };
+    class FakeResizeObserver {
+      constructor(callback: () => void) {
+        observers.push(callback);
+      }
+      observe() {
+        return undefined;
+      }
+    }
+    runInNewContext(script, {
+      window: fakeWindow,
+      document: fakeDocument,
+      ResizeObserver: FakeResizeObserver,
+      setTimeout: (callback: () => void) => {
+        callback();
+        return 0;
+      },
+      clearTimeout: () => undefined,
+    });
+    const relayout = (content: number, horizontalBar = 0) => {
+      size.content = content;
+      size.horizontalBar = horizontalBar;
+      observers.forEach((callback) => callback());
+    };
+    const resizeFrame = (height: number, content: number) => {
+      fakeWindow.innerHeight = height;
+      size.content = content;
+      listeners.get("resize")?.();
+      observers.forEach((callback) => callback());
+    };
+    return { posted, relayout, resizeFrame };
+  }
+
+  test("reports every growth so the frame never scrolls itself", () => {
+    const { posted, relayout } = startResizeReporter();
+    expect(posted).toEqual([400]);
+    relayout(403);
+    expect(posted).toEqual([400, 403]);
+    relayout(404);
+    expect(posted).toEqual([400, 403, 404]);
+  });
+
+  test("ignores small shrinks but reports large ones", () => {
+    const { posted, relayout } = startResizeReporter();
+    relayout(398);
+    expect(posted).toEqual([400]);
+    relayout(380);
+    expect(posted).toEqual([400, 380]);
+  });
+
+  test("includes a horizontal scrollbar in the reported height", () => {
+    const { posted, relayout } = startResizeReporter();
+    relayout(400, 15);
+    expect(posted).toEqual([400, 415]);
+  });
+
+  test("does not chase small growth that follows its own frame height", () => {
+    const { posted, relayout, resizeFrame } = startResizeReporter();
+    resizeFrame(400, 403);
+    resizeFrame(400, 403);
+    expect(posted).toEqual([400]);
+    relayout(443);
+    expect(posted).toEqual([400, 443]);
+    resizeFrame(443, 446);
+    expect(posted).toEqual([400, 443]);
+  });
+
+  test("stops chasing content that keeps growing with its own frame", () => {
+    const { posted, resizeFrame } = startResizeReporter();
+    resizeFrame(400, 448);
+    resizeFrame(448, 496);
+    resizeFrame(496, 544);
+    resizeFrame(496, 544);
+    expect(posted).toEqual([400, 448, 496]);
+  });
+
+  test("still reports one large growth that matches a frame resize", () => {
+    const { posted, resizeFrame } = startResizeReporter();
+    resizeFrame(400, 500);
+    resizeFrame(500, 500);
+    resizeFrame(500, 600);
+    expect(posted).toEqual([400, 500, 600]);
+  });
+
+  test("reports small growth when only the frame width changed", () => {
+    const { posted, resizeFrame } = startResizeReporter();
+    resizeFrame(300, 403);
+    expect(posted).toEqual([400, 403]);
   });
 });
 

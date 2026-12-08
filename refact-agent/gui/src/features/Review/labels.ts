@@ -5,11 +5,28 @@ import type {
   Disposition,
   RunStatus,
   Severity,
+  StackMember,
 } from "../../services/refact/review";
 import { humanizeIdentifier } from "../../utils/displayNames";
 import type { FileStatus } from "./model";
 
 export const label = humanizeIdentifier;
+
+export function readableBranch(branchRef: string) {
+  const name = branchRef.replace(
+    /^(refs\/heads\/|refs\/remotes\/[^/]+\/|origin\/)/,
+    "",
+  );
+  const graphite = /^\d{2}-\d{2}-(.+)$/.exec(name);
+  if (!graphite?.[1].includes("_")) return name;
+  const words = graphite[1].replace(/_+/g, " ").trim();
+  return words ? words : name;
+}
+
+export function memberTitle(member: StackMember) {
+  const title = member.title?.trim();
+  return title ? title : readableBranch(member.branch_ref);
+}
 
 export const SEVERITY_TONE: Record<Severity, BadgeTone> = {
   info: "muted",

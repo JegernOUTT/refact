@@ -316,12 +316,22 @@ function NativeBlock({ review, block }: { review: Review; block: RichBlock }) {
           ]),
         });
       view.requestMeasure({
-        read: (current) =>
-          current.lineBlockAt(
-            current.state.doc.line(anchor.position.start_line).from,
-          ).top,
-        write: (top, current) => {
-          if (!disposed) current.scrollDOM.scrollTop = top;
+        read: (current) => {
+          const scroller =
+            current.dom.closest<HTMLElement>(".cm-mergeView") ??
+            current.scrollDOM;
+          const line = current.state.doc.line(anchor.position.start_line);
+          return {
+            scroller,
+            top:
+              current.documentTop -
+              scroller.getBoundingClientRect().top +
+              scroller.scrollTop +
+              current.lineBlockAt(line.from).top,
+          };
+        },
+        write: ({ scroller, top }) => {
+          if (!disposed) scroller.scrollTop = top;
         },
       });
     };
@@ -492,6 +502,7 @@ function NativeBlock({ review, block }: { review: Review; block: RichBlock }) {
             activeObjectId={null}
             reveal={null}
             autoRevealFirstChange={false}
+            collapseUnchanged={false}
             inlineHosts={discussions.inlineHosts}
             onLineCounts={(value) =>
               setCounts((current) =>

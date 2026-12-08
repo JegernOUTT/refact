@@ -47,6 +47,7 @@ fn fixture() -> (tempfile::TempDir, ReviewStore, StackManifest) {
                 id,
                 branch_ref: format!("branch-{i}"),
                 pr_identity: None,
+                title: None,
                 parent_member_id: None,
                 declared_base_ref: oid.clone(),
                 resolved_base_oid: Some(oid.clone()),

@@ -28,6 +28,7 @@ fn discovery(repository: &str) -> StackManifest {
                 id: format!("00000000-0000-4000-8000-{n:012}"),
                 branch_ref: format!("missing-peer-{n}"),
                 pr_identity: None,
+                title: None,
                 parent_member_id: if n == 2 {
                     Some("00000000-0000-4000-8000-000000000001".into())
                 } else {

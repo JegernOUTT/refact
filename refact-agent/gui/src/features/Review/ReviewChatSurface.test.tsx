@@ -661,7 +661,7 @@ describe("ReviewChatSurface", () => {
       }),
     );
     mounts = 0;
-    const { user } = render(
+    render(
       <ReviewChatSurface chatId="chat-1">
         <ChatProbe />
       </ReviewChatSurface>,
@@ -671,7 +671,7 @@ describe("ReviewChatSurface", () => {
     fireEvent.change(composer, { target: { value: "draft in progress" } });
     composer.focus();
     expect(
-      screen.queryByRole("combobox", { name: "Browse stack branch" }),
+      screen.queryByRole("list", { name: "Stack pull requests" }),
     ).toBeNull();
     state.stack = manifest;
     state.review = twoCandidateReview();
@@ -682,13 +682,14 @@ describe("ReviewChatSurface", () => {
     expect(composer).toHaveFocus();
     expect(composer).toHaveValue("draft in progress");
 
-    await user.click(
-      screen.getByRole("combobox", { name: "Browse stack branch" }),
-    );
-    const options = await screen.findAllByRole("option");
-    expect(options).toHaveLength(15);
-    options.forEach((option, index) => {
-      expect(option).toHaveTextContent(`branch-${index}`);
+    const members = within(
+      screen.getByRole("list", { name: "Stack pull requests" }),
+    ).getAllByRole("button");
+    expect(members).toHaveLength(15);
+    members.forEach((member, index) => {
+      expect(member).toHaveAccessibleName(
+        new RegExp(`^branch-${index}, branch-${index},`),
+      );
     });
     expect(mutations).toEqual([]);
   });
@@ -1147,7 +1148,7 @@ describe("ReviewChatSurface", () => {
       ).not.toBeInTheDocument();
     });
     expect(
-      screen.queryByRole("combobox", { name: "Browse stack branch" }),
+      screen.queryByRole("list", { name: "Stack pull requests" }),
     ).not.toBeInTheDocument();
     expect(screen.queryByText(/Stack unavailable.*revoked/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Retry stack" })).toBeNull();
@@ -1173,8 +1174,10 @@ describe("ReviewChatSurface", () => {
     expect(canvas()).toBe(branchCanvas);
     expect(canvas()).toHaveAttribute("data-read-only", "false");
     expect(
-      screen.getByRole("combobox", { name: "Browse stack branch" }),
-    ).toHaveTextContent(/^branch$/);
+      within(screen.getByRole("list", { name: "Stack pull requests" }))
+        .getAllByRole("button")
+        .find((button) => button.getAttribute("aria-current") === "true"),
+    ).toHaveAccessibleName(/^branch, branch,/);
   });
 
   it("retains a loaded file but waits for freshness before loading an uncached file", async () => {

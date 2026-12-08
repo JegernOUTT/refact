@@ -52,6 +52,8 @@ pub struct StackMember {
     pub id: String,
     pub branch_ref: String,
     pub pr_identity: Option<PrIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub parent_member_id: Option<String>,
     pub declared_base_ref: String,
     pub resolved_base_oid: Option<String>,

@@ -1,68 +1,181 @@
 .root {
   display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-height: 40%;
+  flex-shrink: 0;
+  border-bottom: var(--rf-hairline) solid var(--rf-border);
+}
+
+.header {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--rf-space-2);
+  gap: var(--rf-space-1) var(--rf-space-2);
   min-width: 0;
-  flex-wrap: nowrap;
-  padding: var(--rf-space-1) 0;
+  padding: var(--rf-space-2) var(--rf-space-3);
 }
 
-.trigger {
+.title {
+  flex: 0 1 auto;
   min-width: 0;
-  max-width: 16rem;
-}
-
-.trigger > span,
-.branch,
-.metadata,
-.parent {
+  max-width: 48ch;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.member {
-  display: flex;
-  align-items: center;
-  gap: var(--rf-space-2);
-  min-width: 0;
-  max-width: 450px;
-}
-
-.branch {
-  min-width: 0;
+  font-weight: var(--rf-weight-medium);
 }
 
 .metadata,
-.parent,
+.status,
 .state {
   color: var(--rf-color-muted);
   font-size: var(--rf-text-1);
   line-height: var(--rf-line-1);
 }
 
-.metadata {
+.metadata,
+.status {
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
-.parent {
-  max-width: 150px;
+.collapsedSelection {
+  display: inline-flex;
+  flex: 1 1 12ch;
+  align-items: baseline;
+  gap: var(--rf-space-1);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.state {
-  max-width: 200px;
-  white-space: normal;
+.actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--rf-space-1);
+  margin-inline-start: auto;
 }
 
 .execution {
+  flex-shrink: 0;
   color: var(--rf-color-accent);
   font-size: var(--rf-text-1);
   line-height: var(--rf-line-1);
-  flex-shrink: 0;
+}
+
+.list {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  max-height: min(40vh, 24rem);
+  margin: 0;
+  padding: 0 var(--rf-space-2) var(--rf-space-2);
+  overflow-y: auto;
+  list-style: none;
 }
 
 .item {
-  padding-inline-start: calc(
-    var(--rf-space-3) + var(--stack-depth, 0) * var(--rf-space-4)
+  position: relative;
+  min-width: 0;
+  padding-inline-start: calc(var(--stack-depth, 0) * var(--rf-space-4));
+}
+
+.member {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--rf-space-2);
+  width: 100%;
+  min-width: 0;
+  padding: var(--rf-space-1) var(--rf-space-2);
+  border: var(--rf-hairline) solid transparent;
+  border-radius: var(--rf-radius-ctl);
+  background: transparent;
+  color: var(--rf-color-fg);
+  font: inherit;
+  font-size: var(--rf-text-2);
+  line-height: var(--rf-line-2);
+  text-align: start;
+  cursor: pointer;
+}
+
+.member:hover:not(:disabled) {
+  background: var(--rf-surface-2);
+}
+
+.member:focus-visible {
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: var(--rf-focus-ring-offset-inset);
+}
+
+.member[data-selected="true"] {
+  border-color: var(--rf-selected-border);
+  background: var(--rf-selected-bg);
+}
+
+.member:disabled {
+  color: var(--rf-color-muted);
+  cursor: not-allowed;
+}
+
+.node {
+  position: relative;
+  box-sizing: border-box;
+  flex: none;
+  width: var(--rf-space-2);
+  height: var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-color-muted);
+  border-radius: 50%;
+  background: var(--rf-bg);
+}
+
+.item:not(:last-child) .node::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  width: var(--rf-hairline);
+  height: calc(
+    var(--rf-line-2) + 2 * var(--rf-space-1) + 2 * var(--rf-hairline) -
+      var(--rf-space-2)
   );
+  background: var(--rf-border);
+  transform: translateX(-50%);
+}
+
+.member[data-selected="true"] .node {
+  border-color: var(--rf-color-accent);
+  background: var(--rf-color-accent);
+}
+
+.number {
+  flex: none;
+  min-width: 5ch;
+  color: var(--rf-color-muted);
+  font-family: var(--rf-font-mono);
+  font-size: var(--rf-text-1);
+}
+
+.name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.member[data-selected="true"] .name {
+  font-weight: var(--rf-weight-medium);
+}
+
+.state {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

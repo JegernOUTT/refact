@@ -166,12 +166,15 @@ function mount(review: typeof a | null = a) {
   bus.start(result.store);
   return result;
 }
+const stackList = () =>
+  screen.findByRole("list", { name: "Stack pull requests" });
+const currentMember = () =>
+  within(screen.getByRole("list", { name: "Stack pull requests" }))
+    .getAllByRole("button")
+    .find((button) => button.getAttribute("aria-current") === "true");
 async function choose(user: ReturnType<typeof render>["user"], id: string) {
   await user.click(
-    screen.getByRole("combobox", { name: "Browse stack branch" }),
-  );
-  await user.click(
-    await screen.findByRole("option", {
+    within(await stackList()).getByRole("button", {
       name: id === "a" ? /branch-a.*main/ : /branch-b/,
     }),
   );
@@ -254,7 +257,7 @@ describe("ReviewStackSurface integration", () => {
             ),
         );
       mount();
-      await screen.findByRole("combobox", { name: "Browse stack branch" });
+      await stackList();
       expect(requested()).toBe(false);
       fireEvent(
         window,
@@ -279,9 +282,7 @@ describe("ReviewStackSurface integration", () => {
       ).toHaveTextContent(
         `v${version} · ${version === 2 ? "latest" : "historical"}`,
       );
-      expect(
-        screen.getByRole("combobox", { name: "Browse stack branch" }),
-      ).toHaveTextContent("branch-b");
+      expect(currentMember()).toHaveTextContent("branch-b");
       expect(
         calls.filter((call) => /context|activate/.test(call.path)),
       ).toEqual([]);
@@ -297,9 +298,7 @@ describe("ReviewStackSurface integration", () => {
     };
     const { calls } = setup(history);
     const { user } = mount();
-    const branch = await screen.findByRole("combobox", {
-      name: "Browse stack branch",
-    });
+    await stackList();
     await user.click(await screen.findByRole("radio", { name: /^Changes/ }));
     await screen.findByLabelText(/^Head/);
     expect(screen.queryByRole("radio", { name: "Whole stack" })).toBeNull();
@@ -307,7 +306,7 @@ describe("ReviewStackSurface integration", () => {
       screen.queryByRole("button", { name: "Refresh stack refs" }),
     ).toBeNull();
     await choose(user, "b");
-    await waitFor(() => expect(branch).toHaveTextContent("branch-b"));
+    await waitFor(() => expect(currentMember()).toHaveTextContent("branch-b"));
     const chat = screen.getByLabelText("Chat composer");
     await user.click(chat);
     expect(chat).toHaveFocus();
@@ -323,7 +322,7 @@ describe("ReviewStackSurface integration", () => {
   it("retains a pending comment and exact retry identity across browse without activating execution", async () => {
     const { calls, comments } = setup();
     const { user } = mount();
-    await screen.findByRole("combobox", { name: "Browse stack branch" });
+    await stackList();
     await user.click(
       await screen.findByRole("radio", { name: /^Changes/, checked: false }),
     );
@@ -364,7 +363,7 @@ describe("ReviewStackSurface integration", () => {
   it("pins cumulative requests to the stack revision and offers no comment or anchor controls", async () => {
     const { calls } = setup();
     const { user } = mount();
-    await screen.findByRole("combobox", { name: "Browse stack branch" });
+    await stackList();
     await user.click(await screen.findByRole("radio", { name: /^Changes/ }));
     await screen.findByLabelText(/^Head/);
     expect(
@@ -402,19 +401,15 @@ describe("ReviewStackSurface integration", () => {
     const { user } = mount(null);
     await user.click(await screen.findByRole("radio", { name: /^Changes/ }));
     await screen.findByLabelText(/^Head/);
-    expect(
-      screen.getByRole("combobox", { name: "Browse stack branch" }),
-    ).toHaveTextContent("branch-a");
+    expect(currentMember()).toHaveTextContent("branch-a");
     expect(calls.filter((c) => /context|activate/.test(c.path))).toEqual([]);
   });
 
   it("retires a member marked unauthorized without retiring healthy siblings", async () => {
     const { calls, publishManifest } = setup();
     const { user } = mount();
-    const browse = await screen.findByRole("combobox", {
-      name: "Browse stack branch",
-    });
-    expect(browse).toHaveTextContent("branch-a");
+    await stackList();
+    expect(currentMember()).toHaveTextContent("branch-a");
     const canvas = () => screen.findByRole("region", { name: "Review canvas" });
     const visibleHead = async () =>
       within(await canvas()).findByLabelText(/^Head/);
@@ -464,7 +459,7 @@ describe("ReviewStackSurface integration", () => {
   it("clears revoked member data and actions", async () => {
     const state = setup();
     const { user } = mount();
-    await screen.findByRole("combobox", { name: "Browse stack branch" });
+    await stackList();
     await user.click(screen.getByRole("radio", { name: /^Changes/ }));
     await screen.findByLabelText(/^Head/);
     bus.revoke(a.id);

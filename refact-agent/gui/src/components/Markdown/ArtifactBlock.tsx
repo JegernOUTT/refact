@@ -35,6 +35,7 @@ import classNames from "classnames";
 import { QuestionArtifactContext } from "./questionArtifactContext";
 import { ArtifactPolicyContext } from "./ArtifactPolicyContext";
 import {
+  REVIEW_PAGE_MAX_HEIGHT,
   REVIEW_THEME_TOKENS,
   reviewArtifactHtml,
   reviewThemePayload,
@@ -55,7 +56,6 @@ export interface ArtifactBlockProps {
 }
 
 const MAX_ERROR_MESSAGE_LENGTH = 500;
-const MAX_REVIEW_PAGE_HEIGHT = 60_000;
 const MAX_ERROR_REPORTS_PER_MOUNT = 3;
 const HEIGHT_CACHE_LIMIT = 50;
 const BLOB_URL_REVOKE_DELAY_MS = 60_000;
@@ -96,7 +96,7 @@ const _ArtifactBlock: React.FC<ArtifactBlockProps> = ({
   const isPage = !!policy?.page;
   // A tour page is the document itself: it flows at full height in one scroll.
   const heightCapRef = useRef(MAX_IFRAME_HEIGHT);
-  heightCapRef.current = isPage ? MAX_REVIEW_PAGE_HEIGHT : MAX_IFRAME_HEIGHT;
+  heightCapRef.current = isPage ? REVIEW_PAGE_MAX_HEIGHT : MAX_IFRAME_HEIGHT;
   const revealAnchorRef = useRef(policy?.onRevealAnchor);
   revealAnchorRef.current = policy?.onRevealAnchor;
   const revealAnchorCountRef = useRef(policy?.revealAnchorCount);
@@ -229,8 +229,8 @@ const _ArtifactBlock: React.FC<ArtifactBlockProps> = ({
         const h = Number(data.height);
         if (!Number.isFinite(h) || !(h > 0)) return;
         // Coalesce resize bursts to one application per frame, always keeping
-        // the latest value, and apply hysteresis on the *clamped* height so
-        // content taller than the cap cannot oscillate the iframe.
+        // the latest value. Growth always applies so the frame never scrolls
+        // itself; small shrinks of the *clamped* height are ignored.
         pendingHeightRef.current = h;
         if (rafRef.current === null) {
           rafRef.current = requestAnimationFrame(() => {
@@ -240,10 +240,12 @@ const _ArtifactBlock: React.FC<ArtifactBlockProps> = ({
             if (pending === null) return;
             const next = Math.max(
               1,
-              Math.min(Math.round(pending), heightCapRef.current),
+              Math.min(Math.ceil(pending), heightCapRef.current),
             );
+            const last = lastAppliedHeightRef.current;
             if (
-              Math.abs(next - lastAppliedHeightRef.current) <= MIN_HEIGHT_DELTA
+              next === last ||
+              (next < last && last - next <= MIN_HEIGHT_DELTA)
             ) {
               return;
             }

@@ -650,6 +650,53 @@ describe("ReviewRichBlocks", () => {
       expect(container.querySelectorAll(".cm-editor")[index]).toBe(editor);
     });
   });
+  it("scrolls a split diff block to its authored anchor without scrolling the panes", async () => {
+    const lines = (last: string) =>
+      Array.from({ length: 80 }, (_, i) =>
+        i === 1 ? last : `line ${i + 1}`,
+      ).join("\n") + "\n";
+    server.use(
+      http.get("*/v1/reviews/r1/files", () =>
+        HttpResponse.json({
+          path: "src/a.ts",
+          base: bytes(lines("before")),
+          head: bytes(lines("after")),
+          diff: "",
+        }),
+      ),
+    );
+    const a = anchor("c1", "src/a.ts", "head", 70);
+    const { user, container } = render(
+      <ReviewRichBlocks
+        review={makeReview()}
+        body=""
+        bindingKey="r1:c1"
+        blocks={[
+          {
+            id: "diff",
+            revision: 1,
+            content: {
+              kind: "diff",
+              candidate_id: "c1",
+              path: "src/a.ts",
+              anchors: [a],
+            },
+          },
+        ]}
+      />,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Load interactive block" }),
+    );
+    await waitFor(() =>
+      expect(container.querySelectorAll(".cm-editor")).toHaveLength(2),
+    );
+    const merge = container.querySelector<HTMLElement>(".cm-mergeView");
+    if (!merge) throw new Error("Expected a split diff");
+    await waitFor(() => expect(merge.scrollTop).toBeGreaterThan(0));
+    for (const editor of container.querySelectorAll<HTMLElement>(".cm-editor"))
+      expect(EditorView.findFromDOM(editor)?.scrollDOM.scrollTop).toBe(0);
+  });
   it("separates consulted and supporting sources from executed evidence and unknown IDs", async () => {
     const review = makeReview({
       evidence: [

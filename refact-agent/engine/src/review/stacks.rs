@@ -400,7 +400,15 @@ pub async fn refresh(
     request_key: String,
     expected_revision: u64,
 ) -> std::result::Result<StackManifest, String> {
-    refresh_internal(app, chat, request_key, Some(expected_revision), None).await
+    refresh_internal(
+        app,
+        chat,
+        request_key,
+        Some(expected_revision),
+        None,
+        Vec::new(),
+    )
+    .await
 }
 
 pub(super) fn validate_open_comparisons(
@@ -449,8 +457,38 @@ pub(super) async fn refresh_on_open(
     chat: &str,
     request_key: String,
     comparisons: Vec<(String, Option<String>, Option<String>)>,
+    titles: Vec<Option<String>>,
 ) -> std::result::Result<StackManifest, String> {
-    refresh_internal(app, chat, request_key, None, Some(comparisons)).await
+    refresh_internal(app, chat, request_key, None, Some(comparisons), titles).await
+}
+
+fn with_titles(mut manifest: StackManifest, titles: &[Option<String>]) -> StackManifest {
+    for (member, title) in manifest.members.iter_mut().zip(titles) {
+        if title.is_some() {
+            member.title = title.clone();
+        }
+    }
+    manifest
+}
+
+pub(super) async fn retitle(
+    app: &AppState,
+    chat: &str,
+    manifest: StackManifest,
+    titles: Vec<Option<String>>,
+    request_key: String,
+) -> std::result::Result<StackManifest, String> {
+    let next = with_titles(manifest.clone(), &titles);
+    if next == manifest {
+        return Ok(manifest);
+    }
+    let root = super::service::trusted_root(app, chat).await?;
+    let revision = manifest.revision;
+    super::service::with_store(root, move |store| {
+        store.update_stack(next, revision, &request_key)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 async fn refresh_internal(
@@ -459,6 +497,7 @@ async fn refresh_internal(
     request_key: String,
     expected_revision: Option<u64>,
     comparisons: Option<Vec<(String, Option<String>, Option<String>)>>,
+    titles: Vec<Option<String>>,
 ) -> std::result::Result<StackManifest, String> {
     let mut manifest = get(app, chat).await?.ok_or("Stack not found")?;
     let original = manifest.clone();
@@ -589,7 +628,7 @@ async fn refresh_internal(
             return Ok(manifest);
         }
         store.publish_stack_refresh(
-            manifest,
+            with_titles(manifest, &titles),
             expected_revision,
             &request_key,
             candidates,
@@ -816,6 +855,7 @@ mod tests {
                     id: first.clone(),
                     branch_ref: heads[1].to_string(),
                     pr_identity: None,
+                    title: None,
                     parent_member_id: None,
                     declared_base_ref: heads[0].to_string(),
                     resolved_base_oid: None,
@@ -828,6 +868,7 @@ mod tests {
                     id: second.clone(),
                     branch_ref: heads[2].to_string(),
                     pr_identity: None,
+                    title: None,
                     parent_member_id: Some(first.clone()),
                     declared_base_ref: heads[1].to_string(),
                     resolved_base_oid: None,

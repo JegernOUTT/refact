@@ -13,6 +13,30 @@ pub struct StackEntry {
     pub branch: String,
     pub head: Option<String>,
     pub base: Option<String>,
+    pub title: Option<String>,
+}
+
+fn stack_titles(entries: &[StackEntry]) -> Outcome<Vec<Option<String>>> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let title = entry
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty());
+            match title {
+                Some(title) if !refact_review_core::valid_stack_member_title(title) => {
+                    Err(format!(
+                        "`stack[{index}].title` must be one line of at most {} characters",
+                        refact_review_core::MAX_STACK_MEMBER_TITLE_CHARS
+                    ))
+                }
+                title => Ok(title.map(str::to_string)),
+            }
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -55,7 +79,11 @@ struct Resolved {
     origin: Option<String>,
 }
 
-fn resolve(repository: PathBuf, entries: Vec<StackEntry>) -> Outcome<Resolved> {
+fn resolve(
+    repository: PathBuf,
+    entries: Vec<StackEntry>,
+    titles: Vec<Option<String>>,
+) -> Outcome<Resolved> {
     let repo = git2::Repository::open(&repository)
         .map_err(|error| format!("`repository` is not a Git repository: {}", error.message()))?;
     let commit = |reference: &str, field: String| {
@@ -69,7 +97,7 @@ fn resolve(repository: PathBuf, entries: Vec<StackEntry>) -> Outcome<Resolved> {
             })
     };
     let mut members: Vec<stack_entry::OpenMember> = Vec::new();
-    for (index, entry) in entries.into_iter().enumerate() {
+    for (index, (entry, title)) in entries.into_iter().zip(titles).enumerate() {
         let head_ref = entry.head.as_deref().unwrap_or(&entry.branch);
         let head = commit(head_ref, format!("stack[{index}].head"))?;
         let base = match (&entry.base, members.last()) {
@@ -93,6 +121,7 @@ fn resolve(repository: PathBuf, entries: Vec<StackEntry>) -> Outcome<Resolved> {
             key,
             branch_ref: entry.branch,
             pr: entry.pr,
+            title,
             base_oid: base,
             head_oid: head,
             branch_is_head: live,
@@ -116,6 +145,7 @@ async fn stack_receipt(
 ) -> Outcome<context::ContextReceipt> {
     let (app, chat) = owner(ccx).await?;
     let entries = input.stack;
+    let titles = stack_titles(&entries)?;
     let branches: Vec<String> = entries.iter().map(|entry| entry.branch.clone()).collect();
     let existing = stacks::get(&app, &chat).await?;
     let manifest = match existing {
@@ -132,7 +162,7 @@ async fn stack_receipt(
                     stack.members.iter().map(member_label).collect::<Vec<_>>().join(", ")
                 ));
             }
-            if stack_entry::is_historical(&stack) {
+            let current = if stack_entry::is_historical(&stack) {
                 let pinned = stack.clone();
                 tokio::task::spawn_blocking(move || {
                     let repo = git2::Repository::open(&pinned.repository)
@@ -156,13 +186,22 @@ async fn stack_receipt(
                         .into_iter()
                         .map(|entry| (entry.branch, entry.base, entry.head))
                         .collect(),
+                    titles.clone(),
                 )
                 .await?
-            }
+            };
+            stacks::retitle(
+                &app,
+                &chat,
+                current,
+                titles,
+                format!("open-stack-title:{call_id}"),
+            )
+            .await?
         }
         None => {
             let path = PathBuf::from(&repository);
-            let resolved = tokio::task::spawn_blocking(move || resolve(path, entries))
+            let resolved = tokio::task::spawn_blocking(move || resolve(path, entries, titles))
                 .await
                 .map_err(|error| error.to_string())??;
             let identity = input
@@ -397,12 +436,14 @@ mod tests {
                     branch: "first".into(),
                     head: None,
                     base: Some(base.to_string()),
+                    title: Some(" Prepare the first change ".into()),
                 },
                 StackEntry {
                     pr: None,
                     branch: "second".into(),
                     head: None,
                     base: (scenario == 3).then(|| base.to_string()),
+                    title: None,
                 },
             ],
             focus: Some("second".into()),
@@ -414,6 +455,11 @@ mod tests {
             .unwrap();
         let store = ReviewStore::open(&root).unwrap();
         let initial = stacks::get(&app, "owner").await.unwrap().unwrap();
+        assert_eq!(
+            initial.members[0].title.as_deref(),
+            Some("Prepare the first change")
+        );
+        assert_eq!(initial.members[1].title, None);
         let bottom = store
             .stack_review_for_member(&initial.id, &initial.members[0].id)
             .unwrap()
@@ -450,6 +496,24 @@ mod tests {
                 assert_eq!(stacks::get(&app, "owner").await.unwrap().unwrap(), initial);
                 assert_eq!(store.load(&top.id).unwrap(), top);
             }
+            for _ in 0..2 {
+                let mut titled = input();
+                titled.stack[1].title = Some("Record the second change".into());
+                stack_receipt(&ccx, titled, repository.clone(), "recorded-title")
+                    .await
+                    .unwrap();
+            }
+            let retitled = stacks::get(&app, "owner").await.unwrap().unwrap();
+            assert_eq!(retitled.revision, initial.revision + 1);
+            assert_eq!(
+                retitled.members[1].title.as_deref(),
+                Some("Record the second change")
+            );
+            let mut expected = retitled.clone();
+            expected.revision = initial.revision;
+            expected.members[1].title = None;
+            assert_eq!(expected, initial);
+            assert_eq!(store.load(&top.id).unwrap(), top);
             return;
         }
         if scenario == 1 {
@@ -569,6 +633,51 @@ mod tests {
         );
         assert_eq!(store.load(&top.id).unwrap(), current);
         assert_eq!(store.load(&bottom.id).unwrap(), bottom);
+        let mut titled = input();
+        titled.stack[1].title = Some("Finish the second change".into());
+        stack_receipt(&ccx, titled, repository.clone(), "titled")
+            .await
+            .unwrap();
+        let retitled = stacks::get(&app, "owner").await.unwrap().unwrap();
+        assert_eq!(
+            retitled.members[0].title.as_deref(),
+            Some("Prepare the first change")
+        );
+        assert_eq!(
+            retitled.members[1].title.as_deref(),
+            Some("Finish the second change")
+        );
+        assert!(retitled.revision > refreshed.revision);
+        assert_eq!(store.load(&top.id).unwrap(), current);
+        let mut retried = input();
+        retried.stack[1].title = Some("Finish the second change".into());
+        stack_receipt(&ccx, retried, repository.clone(), "titled")
+            .await
+            .unwrap();
+        assert_eq!(stacks::get(&app, "owner").await.unwrap().unwrap(), retitled);
+        let mut invalid = input();
+        invalid.stack[0].title = Some("x".repeat(301));
+        let error = stack_receipt(&ccx, invalid, repository.clone(), "invalid-title")
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("stack[0].title"), "{error}");
+        assert_eq!(stacks::get(&app, "owner").await.unwrap().unwrap(), retitled);
+        let moved = commit(Some(updated), "moved");
+        repo.reference("refs/heads/second", moved, true, "move")
+            .unwrap();
+        let mut renamed = input();
+        renamed.stack[1].title = Some("Ship the second change".into());
+        stack_receipt(&ccx, renamed, repository.clone(), "moved-and-renamed")
+            .await
+            .unwrap();
+        let both = stacks::get(&app, "owner").await.unwrap().unwrap();
+        assert_eq!(both.revision, retitled.revision + 1);
+        assert_eq!(both.members[1].head_oid, Some(moved.to_string()));
+        assert_eq!(
+            both.members[1].title.as_deref(),
+            Some("Ship the second change")
+        );
         let mut reordered = input();
         reordered.stack.reverse();
         let error = stack_receipt(&ccx, reordered, repository, "reordered")

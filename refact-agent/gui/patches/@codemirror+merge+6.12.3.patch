@@ -1,0 +1,72 @@
+diff --git a/node_modules/@codemirror/merge/dist/index.cjs b/node_modules/@codemirror/merge/dist/index.cjs
+index 0c60fa7..f4330da 100644
+--- a/node_modules/@codemirror/merge/dist/index.cjs
++++ b/node_modules/@codemirror/merge/dist/index.cjs
+@@ -507,7 +507,9 @@ unchanged ranges, and aligning changes to word boundaries when
+ appropriate.
+ */
+ function presentableDiff(a, b, config) {
+-    return makePresentable(diff(a, b, config), a, b);
++    let changes = diff(a, b, config);
++    // An override returns changes that are already meant for presentation.
++    return config && config.override ? changes : makePresentable(changes, a, b);
+ }
+ 
+ const mergeConfig = state.Facet.define({
+@@ -673,6 +675,10 @@ function fromLine(fromA, fromB, a, b) {
+ }
+ function toLine(toA, toB, a, b) {
+     let lineA = a.lineAt(toA), lineB = b.lineAt(toB);
++    // At the end of both documents nothing follows, so an empty last line
++    // (after a final newline, or of an empty document) is not part of the chunk.
++    if (toA == a.length && toB == b.length)
++        return [lineA.from == toA ? toA : lineA.to + 1, lineB.from == toB ? toB : lineB.to + 1];
+     return lineA.from == toA && lineB.from == toB ? [toA, toB] : [lineA.to + 1, lineB.to + 1];
+ }
+ function toChunks(changes, a, b, offA, offB, precise) {
+@@ -685,7 +691,8 @@ function toChunks(changes, a, b, offA, offB, precise) {
+         while (i < changes.length - 1) {
+             let next = changes[i + 1];
+             let [nextA, nextB] = fromLine(next.fromA + offA, next.fromB + offB, a, b);
+-            if (nextA > toA + 1 && nextB > toB + 1)
++            // Any unchanged text, even a single empty line, separates chunks.
++            if (nextA > toA && nextB > toB)
+                 break;
+             chunk.push(next.offset(-fromA + offA, -fromB + offB));
+             [toA, toB] = toLine(next.toA + offA, next.toB + offB, a, b);
+diff --git a/node_modules/@codemirror/merge/dist/index.js b/node_modules/@codemirror/merge/dist/index.js
+index 5edbe0a..f5df8a2 100644
+--- a/node_modules/@codemirror/merge/dist/index.js
++++ b/node_modules/@codemirror/merge/dist/index.js
+@@ -505,7 +505,9 @@ unchanged ranges, and aligning changes to word boundaries when
+ appropriate.
+ */
+ function presentableDiff(a, b, config) {
+-    return makePresentable(diff(a, b, config), a, b);
++    let changes = diff(a, b, config);
++    // An override returns changes that are already meant for presentation.
++    return config && config.override ? changes : makePresentable(changes, a, b);
+ }
+ 
+ const mergeConfig = /*@__PURE__*/Facet.define({
+@@ -671,6 +673,10 @@ function fromLine(fromA, fromB, a, b) {
+ }
+ function toLine(toA, toB, a, b) {
+     let lineA = a.lineAt(toA), lineB = b.lineAt(toB);
++    // At the end of both documents nothing follows, so an empty last line
++    // (after a final newline, or of an empty document) is not part of the chunk.
++    if (toA == a.length && toB == b.length)
++        return [lineA.from == toA ? toA : lineA.to + 1, lineB.from == toB ? toB : lineB.to + 1];
+     return lineA.from == toA && lineB.from == toB ? [toA, toB] : [lineA.to + 1, lineB.to + 1];
+ }
+ function toChunks(changes, a, b, offA, offB, precise) {
+@@ -683,7 +689,8 @@ function toChunks(changes, a, b, offA, offB, precise) {
+         while (i < changes.length - 1) {
+             let next = changes[i + 1];
+             let [nextA, nextB] = fromLine(next.fromA + offA, next.fromB + offB, a, b);
+-            if (nextA > toA + 1 && nextB > toB + 1)
++            // Any unchanged text, even a single empty line, separates chunks.
++            if (nextA > toA && nextB > toB)
+                 break;
+             chunk.push(next.offset(-fromA + offA, -fromB + offB));
+             [toA, toB] = toLine(next.toA + offA, next.toB + offB, a, b);

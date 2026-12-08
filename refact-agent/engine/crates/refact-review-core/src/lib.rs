@@ -57,6 +57,15 @@ pub fn content_hash(bytes: &[u8]) -> String {
 pub const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CANDIDATE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_FILES: usize = 20_000;
+pub const MAX_STACK_MEMBER_TITLE_CHARS: usize = 300;
+pub fn valid_stack_member_title(title: &str) -> bool {
+    !title.trim().is_empty()
+        && title.trim() == title
+        && title.chars().count() <= MAX_STACK_MEMBER_TITLE_CHARS
+        && !title
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
 pub(crate) fn invalid(s: &str) -> Error {
     Error::Invalid(s.to_owned())
 }

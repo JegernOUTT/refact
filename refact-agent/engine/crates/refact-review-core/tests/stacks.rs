@@ -281,6 +281,7 @@ fn manifest() -> StackManifest {
                 id: id.clone(),
                 branch_ref: format!("branch-{n}"),
                 pr_identity: None,
+                title: None,
                 parent_member_id: (n > 0).then(|| ids[0].clone()),
                 declared_base_ref: if n == 0 {
                     "main".into()
@@ -707,4 +708,56 @@ fn cached_member_and_active_replays_preserve_original_response_without_rewriting
     );
     assert_eq!(store.load(&original.id).unwrap(), current);
     assert_eq!(store.get_for_chat("chat").unwrap(), Some(current));
+}
+
+#[test]
+fn member_titles_persist_update_and_reject_invalid_text() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ReviewStore::open(root.path()).unwrap();
+    let mut titled = manifest();
+    titled.members[0].title = Some("Teach the parser to skip comments".into());
+    store.create_stack(titled, "create").unwrap();
+    let mut m = store.get_stack_for_chat("chat").unwrap().unwrap();
+    assert_eq!(
+        m.members[0].title.as_deref(),
+        Some("Teach the parser to skip comments")
+    );
+    assert_eq!(m.members[1].title, None);
+    m.members[1].title = Some("Report parser errors".into());
+    let m = store
+        .update_stack(m.clone(), m.revision, "retitle")
+        .unwrap();
+    assert_eq!(m.members[1].title.as_deref(), Some("Report parser errors"));
+    let too_long = "x".repeat(MAX_STACK_MEMBER_TITLE_CHARS + 1);
+    for (index, invalid) in [
+        "",
+        " padded ",
+        "two\nlines",
+        "two\u{2028}lines",
+        too_long.as_str(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut bad = m.clone();
+        bad.members[2].title = Some(invalid.to_string());
+        assert!(
+            matches!(
+                store.update_stack(bad, m.revision, &format!("bad-{index}")),
+                Err(Error::Invalid(_))
+            ),
+            "{invalid:?}"
+        );
+    }
+    drop(store);
+    let store = ReviewStore::open(root.path()).unwrap();
+    assert_eq!(store.get_stack_for_chat("chat").unwrap(), Some(m));
+}
+
+#[test]
+fn untitled_members_keep_the_previous_wire_shape() {
+    let value = serde_json::to_value(&manifest().members[0]).unwrap();
+    assert!(value.get("title").is_none(), "{value}");
+    let member: StackMember = serde_json::from_value(value).unwrap();
+    assert_eq!(member.title, None);
 }

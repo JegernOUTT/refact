@@ -28,6 +28,17 @@ import {
 import type { RangeSet } from "@codemirror/state";
 
 import { createEditorTheme } from "../../FilesPanel/codeMirrorTheme";
+import {
+  collapsedRanges,
+  expandAll,
+  expandLines,
+  githubDiffClasses,
+  githubDiffSigns,
+  githubOldLineNumbers,
+  type DiffPresentation,
+  type LineSpan,
+} from "./githubPresentation";
+import { lineDiffConfig } from "./lineDiff";
 
 export type DiffMode = "side-by-side" | "unified";
 
@@ -144,6 +155,7 @@ export type DiffEditorsConfig = {
   rightLabel: string;
   onFocusSide?: (side: DiffEditorSide) => void;
   extensions?: { a?: Extension; b?: Extension };
+  presentation?: DiffPresentation;
 };
 
 export type DiffEditorsController = {
@@ -159,6 +171,10 @@ export type DiffEditorsController = {
   scrollElement: () => HTMLElement;
   destroy: () => void;
   views: () => { a: EditorView | null; b: EditorView };
+  /** Expands collapsed unchanged context overlapping the given line spans. */
+  expandLines: (side: DiffEditorSide, spans: Iterable<LineSpan>) => void;
+  expandAll: () => void;
+  collapsedCount: () => number;
 };
 
 const COLLAPSE_CONFIG = { margin: 3, minSize: 4 };
@@ -170,8 +186,11 @@ function sideExtensions(
   language: Compartment,
   config: DiffEditorsConfig,
 ): Extension[] {
+  const github = config.presentation === "github";
+  const unified = config.mode === "unified";
   return [
     EditorState.readOnly.of(true),
+    github && unified ? githubOldLineNumbers : [],
     lineNumbers(),
     highlightSpecialChars(),
     drawSelection(),
@@ -184,8 +203,9 @@ function sideExtensions(
         return false;
       },
     }),
-    diffClassesField,
+    github ? githubDiffClasses(unified) : diffClassesField,
     side === "a" ? config.extensions?.a ?? [] : config.extensions?.b ?? [],
+    github ? githubDiffSigns(unified) : [],
   ];
 }
 
@@ -241,6 +261,7 @@ export function createDiffEditors(
             gutter: false,
             highlightChanges: true,
             syntaxHighlightDeletions: true,
+            diffConfig: lineDiffConfig,
             collapseUnchanged: config.collapseUnchanged
               ? COLLAPSE_CONFIG
               : undefined,
@@ -265,6 +286,9 @@ export function createDiffEditors(
       scrollElement: () => view.scrollDOM,
       destroy: () => view.destroy(),
       views: () => ({ a: null, b: view }),
+      expandLines: (side, spans) => expandLines(view, spans, side === "a"),
+      expandAll: () => expandAll([view]),
+      collapsedCount: () => collapsedRanges(view).length,
     };
   }
 
@@ -293,6 +317,7 @@ export function createDiffEditors(
     gutter: false,
     highlightChanges: true,
     collapseUnchanged: config.collapseUnchanged ? COLLAPSE_CONFIG : undefined,
+    diffConfig: lineDiffConfig,
   });
   const activeView = () => (activeSide === "a" ? merge.a : merge.b);
 
@@ -327,5 +352,9 @@ export function createDiffEditors(
     scrollElement: () => merge.dom,
     destroy: () => merge.destroy(),
     views: () => ({ a: merge.a, b: merge.b }),
+    expandLines: (side, spans) =>
+      expandLines(side === "a" ? merge.a : merge.b, spans),
+    expandAll: () => expandAll([merge.a, merge.b]),
+    collapsedCount: () => collapsedRanges(merge.b).length,
   };
 }

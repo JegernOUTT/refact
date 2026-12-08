@@ -1086,6 +1086,7 @@ pub(crate) mod tests {
                 id: member_id.clone(),
                 branch_ref: "refs/heads/stack-member".into(),
                 pr_identity: None,
+                title: None,
                 parent_member_id: None,
                 declared_base_ref: oid.to_string(),
                 resolved_base_oid: Some(oid.to_string()),

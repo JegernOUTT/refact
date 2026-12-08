@@ -310,6 +310,7 @@ const stackMemberSchema = z.object({
       number: revisionSchema,
     })
     .nullable(),
+  title: z.string().nullish(),
   parent_member_id: z.string().nullable(),
   declared_base_ref: z.string(),
   resolved_base_oid: z.string().nullable(),

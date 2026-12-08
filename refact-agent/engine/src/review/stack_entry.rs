@@ -16,6 +16,8 @@ pub struct DiscoveryMember {
     pub key: String,
     pub branch_ref: String,
     pub pr_identity: Option<PrIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub parent: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -145,6 +147,14 @@ fn discovery(
                 errors.push(format!("members[{i}].pr_identity invalid or duplicate"));
             }
         }
+        if m.title
+            .as_deref()
+            .is_some_and(|title| !valid_stack_member_title(title))
+        {
+            errors.push(format!(
+                "members[{i}].title must be one trimmed line of at most {MAX_STACK_MEMBER_TITLE_CHARS} characters"
+            ));
+        }
         if m.parent.as_ref().is_some_and(|p| !ids.contains_key(p)) {
             errors.push(format!(
                 "members[{i}].parent must name an earlier member key"
@@ -189,6 +199,7 @@ fn discovery(
                 id: ids[&m.key].clone(),
                 branch_ref: m.branch_ref,
                 pr_identity: m.pr_identity,
+                title: m.title,
                 parent_member_id: m.parent.map(|p| ids[&p].clone()),
                 declared_base_ref: String::new(),
                 resolved_base_oid: None,
@@ -386,6 +397,7 @@ pub struct OpenMember {
     pub key: String,
     pub branch_ref: String,
     pub pr: Option<u64>,
+    pub title: Option<String>,
     pub base_oid: String,
     pub head_oid: String,
     pub branch_is_head: bool,
@@ -447,6 +459,7 @@ pub async fn open_whole(
             parent: parent.replace(member.key.clone()),
             key: member.key,
             branch_ref: member.branch_ref,
+            title: member.title,
         })
         .collect();
     let manifest = discovery(

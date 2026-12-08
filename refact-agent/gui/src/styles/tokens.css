@@ -94,6 +94,48 @@
     var(--rf-bg)
   );
   --rf-diff-collapsed-bg: var(--rf-surface-2);
+  /* GitHub-style review diff palette: red/green per side, blue context. */
+  --rf-diff-gh-add-line: color-mix(
+    in oklab,
+    var(--rf-color-success) 15%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-add-num: color-mix(
+    in oklab,
+    var(--rf-color-success) 30%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-add-word: color-mix(
+    in oklab,
+    var(--rf-color-success) 42%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-del-line: color-mix(
+    in oklab,
+    var(--rf-color-danger) 15%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-del-num: color-mix(
+    in oklab,
+    var(--rf-color-danger) 30%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-del-word: color-mix(
+    in oklab,
+    var(--rf-color-danger) 42%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-hunk-bg: color-mix(
+    in oklab,
+    var(--rf-color-accent) 10%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-hunk-num: color-mix(
+    in oklab,
+    var(--rf-color-accent) 22%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-empty: var(--rf-surface-1);
   --rf-chart-1: #7f93d8;
   --rf-chart-2: #5fae8b;
   --rf-chart-3: #cda04e;
@@ -432,6 +474,47 @@
     var(--rf-bg)
   );
   --rf-diff-collapsed-bg: var(--rf-surface-2);
+  --rf-diff-gh-add-line: color-mix(
+    in oklab,
+    var(--rf-color-success) 12%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-add-num: color-mix(
+    in oklab,
+    var(--rf-color-success) 24%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-add-word: color-mix(
+    in oklab,
+    var(--rf-color-success) 34%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-del-line: color-mix(
+    in oklab,
+    var(--rf-color-danger) 10%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-del-num: color-mix(
+    in oklab,
+    var(--rf-color-danger) 20%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-del-word: color-mix(
+    in oklab,
+    var(--rf-color-danger) 30%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-hunk-bg: color-mix(
+    in oklab,
+    var(--rf-color-accent) 9%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-hunk-num: color-mix(
+    in oklab,
+    var(--rf-color-accent) 20%,
+    var(--rf-bg)
+  );
+  --rf-diff-gh-empty: var(--rf-surface-1);
   --rf-color-accent-soft: rgba(0, 106, 220, 0.12);
   --rf-selected-bg: rgba(0, 106, 220, 0.1);
   --rf-selected-border: rgba(0, 106, 220, 0.7);

@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { getChunks } from "@codemirror/merge";
+import { getChunks, getOriginalDoc } from "@codemirror/merge";
 import { Button } from "../../../components/ui";
 import { EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 
 import { DiffEditorsHost } from "../../Workspace/GitPanel/diff/DiffEditorsHost";
+import {
+  chunkLines,
+  type LineSpan,
+} from "../../Workspace/GitPanel/diff/githubPresentation";
 import {
   type DiffEditorsController,
   type DiffMode,
@@ -34,11 +38,22 @@ export type RevealRequest = {
 export type DiffPosition = {
   a?: ReturnType<EditorView["scrollSnapshot"]>;
   b: ReturnType<EditorView["scrollSnapshot"]>;
-  topA?: number;
   topB: number;
   chunk: number;
   revealToken?: number;
 };
+
+const MANUAL_SCROLL_EVENTS = ["wheel", "pointerdown", "touchstart"] as const;
+const MANUAL_SCROLL_KEYS = new Set([
+  "ArrowUp",
+  "ArrowDown",
+  "PageUp",
+  "PageDown",
+  "Home",
+  "End",
+  " ",
+]);
+const FULL_FILE_KEY = "\u0000full";
 
 // cm-content follows the longest unwrapped line, not the visible pane. Keep
 // discussion layout independent of that width without changing code scrolling.
@@ -79,6 +94,77 @@ const inlinePaneSize = ViewPlugin.fromClass(
   },
 );
 
+type HunkState = {
+  index: number;
+  count: number;
+  added: number;
+  removed: number;
+  collapsible: boolean;
+};
+
+const sameHunkState = (a: HunkState, b: HunkState) =>
+  a.index === b.index &&
+  a.count === b.count &&
+  a.added === b.added &&
+  a.removed === b.removed &&
+  a.collapsible === b.collapsible;
+
+function changedLines(controller: DiffEditorsController, baseOnly: boolean) {
+  const { a, b } = controller.views();
+  const docA = a ? a.state.doc : getOriginalDoc(b.state);
+  const docB = b.state.doc;
+  const count = (range: [number, number] | null) =>
+    range ? range[1] - range[0] + 1 : 0;
+  let added = 0;
+  let removed = 0;
+  for (const chunk of getChunks(b.state)?.chunks ?? []) {
+    added += count(chunkLines(docB, chunk.fromB, chunk.toB));
+    removed += count(chunkLines(docA, chunk.fromA, chunk.toA));
+  }
+  return baseOnly ? { added: removed, removed: added } : { added, removed };
+}
+
+type ReadingAnchor = {
+  path: string;
+  line: number;
+  offset: number;
+  chunk: number;
+};
+
+/** The new-side line block at the top of the viewport, and how far into it. */
+function readingAnchor(
+  controller: DiffEditorsController,
+  path: string,
+  chunk: number,
+): ReadingAnchor {
+  const { b } = controller.views();
+  const top = Math.max(
+    0,
+    controller.scrollElement().getBoundingClientRect().top - b.documentTop,
+  );
+  const block = b.lineBlockAtHeight(top);
+  return {
+    path,
+    line: b.state.doc.lineAt(block.from).number,
+    offset: Math.min(Math.max(0, top - block.top), block.height),
+    chunk,
+  };
+}
+
+const lineCount = (count: number) =>
+  `${count} ${count === 1 ? "line" : "lines"}`;
+
+const pinnedSpans = (
+  highlights: LineHighlight[],
+  hosts: InlineHost[],
+): LineSpan[] => [
+  ...hosts.map((host) => ({ from: host.endLine, to: host.endLine })),
+  ...highlights.map((highlight) => ({
+    from: highlight.startLine,
+    to: highlight.endLine,
+  })),
+];
+
 export type ReviewDiffEditorsProps = {
   navigationKey?: string;
   positions?: Map<string, DiffPosition>;
@@ -94,6 +180,7 @@ export type ReviewDiffEditorsProps = {
   inlineHosts?: { left: InlineHost[]; right: InlineHost[] };
   onCommentLine?: (pane: PaneId, line: number) => void;
   contentSide?: "base";
+  collapseUnchanged?: boolean;
   onSelection: (pane: PaneId, range: LineRange | null) => void;
 };
 
@@ -112,10 +199,28 @@ export function ReviewDiffEditors({
   inlineHosts,
   onCommentLine,
   contentSide,
+  collapseUnchanged = true,
   onSelection,
 }: ReviewDiffEditorsProps) {
-  const [chunkState, setChunkState] = useState({ index: -1, count: 0 });
+  const [fullFile, setFullFile] = useState(false);
+  const collapse = collapseUnchanged && !fullFile && left !== right;
+  const [hunks, setHunks] = useState<HunkState>({
+    index: -1,
+    count: 0,
+    added: 0,
+    removed: 0,
+    collapsible: false,
+  });
+  const hunksRef = useRef(hunks);
+  const publish = useCallback((next: Partial<HunkState>) => {
+    const merged = { ...hunksRef.current, ...next };
+    if (sameHunkState(merged, hunksRef.current)) return;
+    hunksRef.current = merged;
+    setHunks(merged);
+  }, []);
   const chunkIndex = useRef(-1);
+  const pendingAnchor = useRef<ReadingAnchor | null>(null);
+  const restoredAnchor = useRef<ReadingAnchor | null>(null);
   const binding = useRef<{
     key: string;
     positions?: Map<string, DiffPosition>;
@@ -123,7 +228,11 @@ export function ReviewDiffEditors({
   }>();
   const controllerRef = useRef<DiffEditorsController | null>(null);
   const cancelRestore = useRef<(() => void) | null>(null);
+  const detachScroller = useRef<(() => void) | null>(null);
+  const restoreEcho = useRef<number | null>(null);
+  const manualScroll = useRef(false);
   const latest = useRef({
+    path,
     navigationKey,
     positions,
     onSelection,
@@ -131,8 +240,11 @@ export function ReviewDiffEditors({
     reveal,
     inlineHosts,
     onCommentLine,
+    contentSide,
+    fullFile,
   });
   latest.current = {
+    path,
     navigationKey,
     positions,
     onSelection,
@@ -140,17 +252,19 @@ export function ReviewDiffEditors({
     reveal,
     inlineHosts,
     onCommentLine,
+    contentSide,
+    fullFile,
   };
   const savePosition = () => {
-    const views = controllerRef.current?.views();
+    const controller = controllerRef.current;
     const current = binding.current;
-    if (!views || !current || cancelRestore.current) return;
+    if (!controller || !current || cancelRestore.current) return;
+    const views = controller.views();
     current.positions?.delete(current.key);
     current.positions?.set(current.key, {
       a: views.a?.scrollSnapshot(),
       b: views.b.scrollSnapshot(),
-      topA: views.a?.scrollDOM.scrollTop,
-      topB: views.b.scrollDOM.scrollTop,
+      topB: controller.scrollElement().scrollTop,
       chunk: chunkIndex.current,
       revealToken: current.revealToken,
     });
@@ -159,75 +273,47 @@ export function ReviewDiffEditors({
       if (oldest !== undefined) current.positions.delete(oldest);
     }
   };
-  const manualScroll = useRef(false);
+  const saveLatest = useRef(savePosition);
+  saveLatest.current = savePosition;
   const startManualScroll = () => {
     cancelRestore.current?.();
-    mirroredScroll.current = new WeakMap();
+    restoreEcho.current = null;
     manualScroll.current = true;
+    restoredAnchor.current = null;
   };
-  const mirroredScroll = useRef(new WeakMap<EditorView, number>());
-  const trackScroll = (view: EditorView, side: "a" | "b") => {
-    if (cancelRestore.current) return;
-    const top = view.scrollDOM.scrollTop;
-    const mirrored = mirroredScroll.current.get(view) === top;
-    mirroredScroll.current.delete(view);
-    if (mirrored) return;
-    const views = controllerRef.current?.views();
-    const other = side === "a" ? views?.b : views?.a;
-    if (other && other.scrollDOM.scrollTop !== top) {
-      const before = other.scrollDOM.scrollTop;
-      other.scrollDOM.scrollTop = top;
-      const applied = other.scrollDOM.scrollTop;
-      if (applied !== before) mirroredScroll.current.set(other, applied);
+  const trackScroll = () => {
+    const controller = controllerRef.current;
+    if (cancelRestore.current !== null || !controller) return;
+    if (restoreEcho.current !== null) {
+      const echo = restoreEcho.current === controller.scrollElement().scrollTop;
+      restoreEcho.current = null;
+      if (echo) return;
     }
-    const chunks = getChunks(view.state)?.chunks ?? [];
-    if (chunks.length && manualScroll.current) {
-      const top = view.lineBlockAtHeight(
-        view.scrollDOM.scrollTop + view.scrollDOM.clientHeight / 2,
-      ).from;
-      let index = 0;
-      for (let i = 0; i < chunks.length; i++) {
-        if ((side === "a" ? chunks[i].fromA : chunks[i].fromB) <= top)
-          index = i;
+    if (manualScroll.current) {
+      const { b } = controller.views();
+      const chunks = getChunks(b.state)?.chunks ?? [];
+      if (chunks.length) {
+        const scroller = controller.scrollElement();
+        const middle = b.lineBlockAtHeight(
+          scroller.scrollTop + scroller.clientHeight / 2,
+        ).from;
+        let index = 0;
+        while (index + 1 < chunks.length && chunks[index + 1].fromB <= middle)
+          index++;
+        chunkIndex.current = index;
+        publish({ index, count: chunks.length });
       }
-      chunkIndex.current = index;
-      setChunkState({ index, count: chunks.length });
     }
     saveLatest.current();
   };
   const trackLatest = useRef(trackScroll);
   trackLatest.current = trackScroll;
-  const saveLatest = useRef(savePosition);
-  saveLatest.current = savePosition;
+  const manualLatest = useRef(startManualScroll);
+  manualLatest.current = startManualScroll;
+
   const extensions = useMemo(
     () => ({
       a: [
-        EditorView.domEventHandlers({
-          wheel: () => {
-            startManualScroll();
-          },
-          pointerdown: () => {
-            startManualScroll();
-          },
-          touchstart: () => {
-            startManualScroll();
-          },
-          keydown: (event) => {
-            if (
-              [
-                "ArrowUp",
-                "ArrowDown",
-                "PageUp",
-                "PageDown",
-                "Home",
-                "End",
-                " ",
-              ].includes(event.key)
-            )
-              startManualScroll();
-          },
-          scroll: (_event, view) => trackLatest.current(view, "a"),
-        }),
         inlinePaneSize,
         inlineDiscussionExtension(
           (line) => latest.current.onCommentLine?.("left", line),
@@ -237,32 +323,6 @@ export function ReviewDiffEditors({
         ),
       ],
       b: [
-        EditorView.domEventHandlers({
-          wheel: () => {
-            startManualScroll();
-          },
-          pointerdown: () => {
-            startManualScroll();
-          },
-          touchstart: () => {
-            startManualScroll();
-          },
-          keydown: (event) => {
-            if (
-              [
-                "ArrowUp",
-                "ArrowDown",
-                "PageUp",
-                "PageDown",
-                "Home",
-                "End",
-                " ",
-              ].includes(event.key)
-            )
-              startManualScroll();
-          },
-          scroll: (_event, view) => trackLatest.current(view, "b"),
-        }),
         inlinePaneSize,
         inlineDiscussionExtension(
           (line) => latest.current.onCommentLine?.("right", line),
@@ -274,37 +334,80 @@ export function ReviewDiffEditors({
     }),
     [],
   );
-  const applyReveal = useCallback((request: RevealRequest) => {
-    cancelRestore.current?.();
-    manualScroll.current = false;
-    const views = controllerRef.current?.views();
-    if (!views) return;
-    if (binding.current) binding.current.revealToken = request.token;
-    const view = request.pane === "left" ? views.a : views.b;
-    if (view) {
+
+  const expandPinned = useCallback((controller: DiffEditorsController) => {
+    const { highlights: lines, inlineHosts: hosts } = latest.current;
+    controller.expandLines("a", pinnedSpans(lines.left, hosts?.left ?? []));
+    controller.expandLines("b", pinnedSpans(lines.right, hosts?.right ?? []));
+  }, []);
+
+  const revealChunk = useCallback(
+    (controller: DiffEditorsController, index: number) => {
+      const views = controller.views();
+      const chunks = getChunks(views.b.state)?.chunks ?? [];
+      if (!chunks.length) return;
+      const bounded = Math.max(0, Math.min(chunks.length - 1, index));
+      chunkIndex.current = bounded;
+      publish({ index: bounded, count: chunks.length });
+      const chunk = chunks[bounded];
+      for (const [view, offset] of [
+        [views.a, chunk.fromA],
+        [views.b, chunk.fromB],
+      ] as const) {
+        if (view)
+          revealLine(
+            view,
+            view.state.doc.lineAt(Math.min(offset, view.state.doc.length))
+              .number,
+          );
+      }
+    },
+    [publish],
+  );
+
+  const applyReveal = useCallback(
+    (request: RevealRequest) => {
+      cancelRestore.current?.();
+      manualScroll.current = false;
+      restoredAnchor.current = null;
+      const controller = controllerRef.current;
+      if (!controller) return;
+      const views = controller.views();
+      if (binding.current) binding.current.revealToken = request.token;
+      const side = request.pane === "left" ? "a" : "b";
+      const view = side === "a" ? views.a : views.b;
+      if (!view) return;
+      controller.expandLines(side, [{ from: request.line, to: request.line }]);
       const chunks = getChunks(view.state)?.chunks ?? [];
       const position = view.state.doc.line(
         Math.max(1, Math.min(request.line, view.state.doc.lines)),
       ).from;
       let index = 0;
       chunks.forEach((chunk, i) => {
-        if ((request.pane === "left" ? chunk.fromA : chunk.fromB) <= position)
-          index = i;
+        if ((side === "a" ? chunk.fromA : chunk.fromB) <= position) index = i;
       });
       chunkIndex.current = chunks.length ? index : -1;
-      setChunkState({ index: chunkIndex.current, count: chunks.length });
+      publish({ index: chunkIndex.current, count: chunks.length });
       revealLine(view, request.line);
-    }
-  }, []);
+    },
+    [publish],
+  );
+
   const onController = useCallback(
     (controller: DiffEditorsController | null) => {
       const previous = controllerRef.current;
       if (previous && binding.current && previous.views().b.dom.isConnected)
         saveLatest.current();
       cancelRestore.current?.();
+      detachScroller.current?.();
+      detachScroller.current = null;
+      restoreEcho.current = null;
       controllerRef.current = controller;
       if (!controller) return;
-      const key = latest.current.navigationKey ?? "";
+      const key =
+        (latest.current.navigationKey ?? "") +
+        (latest.current.fullFile ? FULL_FILE_KEY : "");
+      const consumed = binding.current?.revealToken;
       binding.current = {
         key,
         positions: latest.current.positions,
@@ -312,73 +415,130 @@ export function ReviewDiffEditors({
       };
       const cached = latest.current.positions?.get(key);
       const views = controller.views();
+      const scroller = controller.scrollElement();
+      const onScroll = () => trackLatest.current();
+      const onManual = () => manualLatest.current();
+      const onKey = (event: KeyboardEvent) => {
+        if (MANUAL_SCROLL_KEYS.has(event.key)) manualLatest.current();
+      };
+      scroller.addEventListener("scroll", onScroll, { passive: true });
+      scroller.addEventListener("keydown", onKey, true);
+      for (const type of MANUAL_SCROLL_EVENTS)
+        scroller.addEventListener(type, onManual, {
+          capture: true,
+          passive: true,
+        });
+      detachScroller.current = () => {
+        scroller.removeEventListener("scroll", onScroll);
+        scroller.removeEventListener("keydown", onKey, true);
+        for (const type of MANUAL_SCROLL_EVENTS)
+          scroller.removeEventListener(type, onManual, true);
+      };
       const chunks = getChunks(views.b.state)?.chunks ?? [];
-      chunkIndex.current = cached?.chunk ?? (chunks.length ? 0 : -1);
-      setChunkState({ index: chunkIndex.current, count: chunks.length });
+      const anchor =
+        pendingAnchor.current?.path === latest.current.path
+          ? pendingAnchor.current
+          : null;
+      pendingAnchor.current = null;
+      restoredAnchor.current = null;
+      chunkIndex.current =
+        anchor?.chunk ?? cached?.chunk ?? (chunks.length ? 0 : -1);
       if (views.a) applyHighlights(views.a, latest.current.highlights.left);
       applyHighlights(views.b, latest.current.highlights.right);
       if (views.a)
         applyInlineHosts(views.a, latest.current.inlineHosts?.left ?? []);
       applyInlineHosts(views.b, latest.current.inlineHosts?.right ?? []);
+      expandPinned(controller);
+      publish({
+        index: chunkIndex.current,
+        count: chunks.length,
+        collapsible: controller.collapsedCount() > 0,
+        ...changedLines(controller, latest.current.contentSide === "base"),
+      });
       const request = latest.current.reveal;
-      if (request && request.token !== cached?.revealToken) {
-        applyReveal(request);
-      } else if (cached) {
-        if (views.a && cached.a) views.a.dispatch({ effects: cached.a });
-        views.b.dispatch({ effects: cached.b });
+      const panes = [views.a, views.b].filter(
+        (view): view is EditorView => !!view,
+      );
+      // Re-applies a scroll target every frame until layout settles (heights
+      // get measured, split spacers appear) or the reader takes over.
+      const settle = (target: () => number) => {
         let frame = 0;
         let remaining = 12;
         let stable = 0;
         let geometry = "";
-        const panes = [views.a, views.b].filter(
-          (view): view is EditorView => !!view,
-        );
         const interrupt = () => {
           cancel();
-          mirroredScroll.current = new WeakMap();
+          restoreEcho.current = null;
           manualScroll.current = true;
         };
         const cancel = () => {
           cancelAnimationFrame(frame);
-          for (const view of panes)
-            for (const type of ["wheel", "pointerdown", "touchstart"])
-              view.scrollDOM.removeEventListener(type, interrupt, true);
+          for (const type of MANUAL_SCROLL_EVENTS)
+            scroller.removeEventListener(type, interrupt, true);
           cancelRestore.current = null;
         };
-        for (const view of panes)
-          for (const type of ["wheel", "pointerdown", "touchstart"])
-            view.scrollDOM.addEventListener(type, interrupt, true);
+        for (const type of MANUAL_SCROLL_EVENTS)
+          scroller.addEventListener(type, interrupt, true);
         cancelRestore.current = cancel;
         const restore = () => {
           if (cancelRestore.current !== cancel) return;
-          for (const view of panes) view.lineBlockAtHeight(cached.topB);
-          const measured = panes
-            .map((view) =>
-              [
-                view.contentHeight,
-                view.scrollDOM.clientHeight,
-                view.scrollDOM.clientWidth,
-              ].join(":"),
-            )
-            .join(";");
-          const aligned = panes.every(
-            (view) => view.scrollDOM.scrollTop === cached.topB,
-          );
+          const top = target();
+          const measured = [
+            ...panes.map((view) => view.contentHeight),
+            scroller.clientHeight,
+            scroller.clientWidth,
+          ].join(":");
+          const aligned = scroller.scrollTop === top;
           stable = aligned && measured === geometry ? stable + 1 : 0;
           geometry = measured;
-          for (const view of panes) {
-            const before = view.scrollDOM.scrollTop;
-            view.scrollDOM.scrollTop = cached.topB;
-            if (view.scrollDOM.scrollTop !== before)
-              mirroredScroll.current.set(view, view.scrollDOM.scrollTop);
-            view.requestMeasure();
-          }
+          const before = scroller.scrollTop;
+          scroller.scrollTop = top;
+          if (scroller.scrollTop !== before)
+            restoreEcho.current = scroller.scrollTop;
           if (stable >= 2 || --remaining === 0) {
             cancel();
             if (stable >= 2) saveLatest.current();
-          } else frame = requestAnimationFrame(restore);
+            return;
+          }
+          for (const view of panes) view.requestMeasure();
+          frame = requestAnimationFrame(restore);
         };
         frame = requestAnimationFrame(restore);
+      };
+      if (anchor && (!request || request.token === consumed)) {
+        restoredAnchor.current = anchor;
+        if (anchor.line > 1 || anchor.offset > 0) {
+          const { b } = views;
+          const pos = b.state.doc.line(
+            Math.min(anchor.line, b.state.doc.lines),
+          ).from;
+          b.dispatch({
+            effects: EditorView.scrollIntoView(pos, {
+              y: "start",
+              yMargin: 0,
+            }),
+          });
+          let base: number | null = null;
+          settle(() => {
+            base ??=
+              b.documentTop -
+              scroller.getBoundingClientRect().top +
+              scroller.scrollTop;
+            return Math.max(
+              0,
+              Math.round(base + b.lineBlockAt(pos).top + anchor.offset),
+            );
+          });
+        }
+      } else if (request && request.token !== cached?.revealToken) {
+        applyReveal(request);
+      } else if (cached) {
+        if (views.a && cached.a) views.a.dispatch({ effects: cached.a });
+        views.b.dispatch({ effects: cached.b });
+        settle(() => {
+          for (const view of panes) view.lineBlockAtHeight(cached.topB);
+          return cached.topB;
+        });
       } else if (chunks.length && autoRevealFirstChange) {
         const chunk = chunks[0];
         for (const [view, offset] of [
@@ -394,22 +554,26 @@ export function ReviewDiffEditors({
         }
       }
     },
-    [applyReveal, autoRevealFirstChange],
+    [applyReveal, autoRevealFirstChange, expandPinned, publish],
   );
 
   useEffect(() => {
-    const views = controllerRef.current?.views();
-    if (!views) return;
+    const controller = controllerRef.current;
+    if (!controller) return;
+    const views = controller.views();
     if (views.a) applyHighlights(views.a, highlights.left);
     applyHighlights(views.b, highlights.right);
-  }, [highlights]);
+    expandPinned(controller);
+  }, [highlights, expandPinned]);
 
   useEffect(() => {
-    const views = controllerRef.current?.views();
-    if (!views) return;
+    const controller = controllerRef.current;
+    if (!controller) return;
+    const views = controller.views();
     if (views.a) applyInlineHosts(views.a, inlineHosts?.left ?? []);
     applyInlineHosts(views.b, inlineHosts?.right ?? []);
-  }, [inlineHosts]);
+    expandPinned(controller);
+  }, [inlineHosts, expandPinned]);
 
   useEffect(() => {
     manualScroll.current = false;
@@ -422,28 +586,22 @@ export function ReviewDiffEditors({
   const navigateChunk = (direction: number) => {
     cancelRestore.current?.();
     manualScroll.current = false;
-    const views = controllerRef.current?.views();
-    if (!views) return;
-    const chunks = getChunks(views.b.state)?.chunks ?? [];
-    if (!chunks.length) return;
-    const index = Math.max(
-      0,
-      Math.min(chunks.length - 1, chunkIndex.current + direction),
-    );
-    chunkIndex.current = index;
+    restoredAnchor.current = null;
+    const controller = controllerRef.current;
+    if (!controller) return;
+    const count = getChunks(controller.views().b.state)?.chunks.length ?? 0;
+    if (!count) return;
+    revealChunk(controller, chunkIndex.current + direction);
     saveLatest.current();
-    setChunkState({ index, count: chunks.length });
-    const chunk = chunks[index];
-    for (const [view, offset] of [
-      [views.a, chunk.fromA],
-      [views.b, chunk.fromB],
-    ] as const) {
-      if (view)
-        revealLine(
-          view,
-          view.state.doc.lineAt(Math.min(offset, view.state.doc.length)).number,
-        );
-    }
+  };
+
+  const toggleFullFile = () => {
+    const controller = controllerRef.current;
+    if (controller)
+      pendingAnchor.current = restoredAnchor.current
+        ? { ...restoredAnchor.current, chunk: chunkIndex.current }
+        : readingAnchor(controller, path, chunkIndex.current);
+    setFullFile((value) => !value);
   };
 
   return (
@@ -452,23 +610,49 @@ export function ReviewDiffEditors({
         <Button
           size="sm"
           variant="ghost"
-          disabled={chunkState.index <= 0}
+          disabled={hunks.index <= 0}
           onClick={() => navigateChunk(-1)}
         >
           Previous change
         </Button>
         <span role="status">
-          {chunkState.count ? chunkState.index + 1 : 0} / {chunkState.count}{" "}
-          changes
+          {hunks.count ? hunks.index + 1 : 0} / {hunks.count} changes
         </span>
         <Button
           size="sm"
           variant="ghost"
-          disabled={chunkState.index >= chunkState.count - 1}
+          disabled={hunks.index >= hunks.count - 1}
           onClick={() => navigateChunk(1)}
         >
           Next change
         </Button>
+        {hunks.added + hunks.removed > 0 && (
+          <span
+            className={styles.diffStats}
+            aria-label={`${lineCount(hunks.added)} added, ${lineCount(
+              hunks.removed,
+            )} removed`}
+          >
+            <span className={styles.diffAdded} aria-hidden="true">
+              +{hunks.added}
+            </span>
+            <span className={styles.diffRemoved} aria-hidden="true">
+              −{hunks.removed}
+            </span>
+          </span>
+        )}
+        {collapseUnchanged && left !== right && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className={styles.diffExpand}
+            disabled={!fullFile && !hunks.collapsible}
+            aria-pressed={fullFile}
+            onClick={toggleFullFile}
+          >
+            {fullFile ? "Collapse unchanged" : "Expand all"}
+          </Button>
+        )}
       </div>
       <DiffEditorsHost
         mode={mode}
@@ -477,7 +661,8 @@ export function ReviewDiffEditors({
         languagePath={path}
         leftLabel={leftLabel}
         rightLabel={rightLabel}
-        collapseUnchanged={false}
+        collapseUnchanged={collapse}
+        presentation="github"
         extensions={extensions}
         onController={onController}
         className={

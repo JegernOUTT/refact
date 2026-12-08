@@ -206,65 +206,66 @@
   border-left: 1px solid var(--rf-border);
 }
 
-.host :global(.cm-editor .cm-line.rf-diff-inserted) {
+.jetbrains :global(.cm-editor .cm-line.rf-diff-inserted) {
   background: var(--rf-diff-inserted-bg);
 }
 
-.host :global(.cm-editor .cm-line.rf-diff-deleted) {
+.jetbrains :global(.cm-editor .cm-line.rf-diff-deleted) {
   background: var(--rf-diff-deleted-bg);
 }
 
-.host :global(.cm-editor .cm-line.rf-diff-modified) {
+.jetbrains :global(.cm-editor .cm-line.rf-diff-modified) {
   background: var(--rf-diff-modified-bg);
 }
 
-.host :global(.cm-editor .cm-line.rf-diff-inserted .cm-changedText),
-.host :global(.cm-editor .cm-line.rf-diff-deleted .cm-changedText) {
+.jetbrains :global(.cm-editor .cm-line.rf-diff-inserted .cm-changedText),
+.jetbrains :global(.cm-editor .cm-line.rf-diff-deleted .cm-changedText) {
   background: none;
 }
 
-.host :global(.cm-editor .cm-line.rf-diff-modified .cm-changedText) {
+.jetbrains :global(.cm-editor .cm-line.rf-diff-modified .cm-changedText) {
   border-radius: var(--rf-space-2xs);
   background: var(--rf-diff-modified-inline);
 }
 
-.host :global(.cm-editor .cm-gutterElement.rf-diff-gutter-inserted) {
+.jetbrains :global(.cm-editor .cm-gutterElement.rf-diff-gutter-inserted) {
   background: var(--rf-diff-inserted-bg);
   box-shadow: inset var(--rf-space-2xs) 0 0 var(--rf-diff-inserted-marker);
 }
 
-.host :global(.cm-editor .cm-gutterElement.rf-diff-gutter-deleted) {
+.jetbrains :global(.cm-editor .cm-gutterElement.rf-diff-gutter-deleted) {
   background: var(--rf-diff-deleted-bg);
   box-shadow: inset var(--rf-space-2xs) 0 0 var(--rf-diff-deleted-marker);
 }
 
-.host :global(.cm-editor .cm-gutterElement.rf-diff-gutter-modified) {
+.jetbrains :global(.cm-editor .cm-gutterElement.rf-diff-gutter-modified) {
   background: var(--rf-diff-modified-bg);
   box-shadow: inset var(--rf-space-2xs) 0 0 var(--rf-diff-modified-marker);
 }
 
 /* Unified mode: deleted lines are rendered as a block widget before the
    new lines; tint it blue when it belongs to a modified chunk. */
-.host :global(.cm-editor .cm-deletedChunk) {
+.jetbrains :global(.cm-editor .cm-deletedChunk) {
   padding-left: 0;
   background: var(--rf-diff-deleted-bg);
   box-shadow: inset var(--rf-space-2xs) 0 0 var(--rf-diff-deleted-marker);
 }
 
-.host :global(.cm-editor .cm-deletedChunk:has(+ .cm-line.rf-diff-modified)) {
+.jetbrains
+  :global(.cm-editor .cm-deletedChunk:has(+ .cm-line.rf-diff-modified)) {
   background: var(--rf-diff-modified-bg);
   box-shadow: inset var(--rf-space-2xs) 0 0 var(--rf-diff-modified-marker);
 }
 
-.host :global(.cm-editor .cm-deletedChunk .cm-deletedLine) {
+.jetbrains :global(.cm-editor .cm-deletedChunk .cm-deletedLine) {
   padding: 0 var(--rf-space-2) 0 var(--rf-space-1);
 }
 
-.host :global(.cm-editor .cm-deletedChunk .cm-deletedText) {
+.jetbrains :global(.cm-editor .cm-deletedChunk .cm-deletedText) {
   background: none;
 }
 
-.host
+.jetbrains
   :global(
     .cm-editor .cm-deletedChunk:has(+ .cm-line.rf-diff-modified) .cm-deletedText
   ) {
@@ -272,7 +273,7 @@
   background: var(--rf-diff-deleted-inline);
 }
 
-.host :global(.cm-editor .cm-mergeSpacer) {
+.jetbrains :global(.cm-editor .cm-mergeSpacer) {
   background: repeating-linear-gradient(
     -45deg,
     transparent 0 var(--rf-space-1),
@@ -280,7 +281,7 @@
   );
 }
 
-.host :global(.cm-editor .cm-collapsedLines) {
+.jetbrains :global(.cm-editor .cm-collapsedLines) {
   padding: var(--rf-space-1) var(--rf-space-3);
   border-block: 1px solid var(--rf-border);
   color: var(--rf-color-muted);
@@ -289,12 +290,12 @@
   font-size: var(--rf-text-1);
 }
 
-.host :global(.cm-editor .cm-collapsedLines::before),
-.host :global(.cm-editor .cm-collapsedLines::after) {
+.jetbrains :global(.cm-editor .cm-collapsedLines::before),
+.jetbrains :global(.cm-editor .cm-collapsedLines::after) {
   content: none;
 }
 
-.host :global(.cm-editor .cm-collapsedLines:hover) {
+.jetbrains :global(.cm-editor .cm-collapsedLines:hover) {
   color: var(--rf-color-fg);
 }
 
