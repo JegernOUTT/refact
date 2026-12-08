@@ -218,7 +218,7 @@ fn task_card_from_mapping(
     }
 }
 
-pub(crate) fn add_knowledge_frontmatter_to_index(
+pub fn add_knowledge_frontmatter_to_index(
     index: &mut KnowledgeIndex,
     path: PathBuf,
     frontmatter: &KnowledgeFrontmatter,

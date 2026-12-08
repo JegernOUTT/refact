@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use std::pin::Pin;
 use std::process::Command;
 use std::sync::Arc;
@@ -111,7 +111,7 @@ pub(crate) async fn drain_spawn_owners(close_admission: bool) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 type TestRunner = Arc<
     dyn Fn(
             Arc<GlobalContext>,
@@ -123,14 +123,14 @@ type TestRunner = Arc<
         + Sync,
 >;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static TEST_RUNNER: std::sync::OnceLock<std::sync::Mutex<Option<TestRunner>>> =
     std::sync::OnceLock::new();
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub struct TestRunnerGuard;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for TestRunnerGuard {
     fn drop(&mut self) {
         if let Some(runner) = TEST_RUNNER.get() {
@@ -139,7 +139,16 @@ impl Drop for TestRunnerGuard {
     }
 }
 
-#[cfg(test)]
+/// Whether a launch asks for the synthetic `test_spawn` subagent, which tests launch without a
+/// configured role, settings or approval prompts. It exists only in test mode: in core's own
+/// tests, or in a `test-support` build after `test_mode::activate()`. Anywhere else `test_spawn`
+/// is an unknown config like any other.
+#[cfg(any(test, feature = "test-support"))]
+fn synthetic_test_config(config_name: &str) -> bool {
+    config_name == "test_spawn" && crate::test_mode::active()
+}
+
+#[cfg(any(test, feature = "test-support"))]
 pub fn install_test_runner(runner: TestRunner) -> TestRunnerGuard {
     *TEST_RUNNER
         .get_or_init(|| std::sync::Mutex::new(None))
@@ -890,9 +899,9 @@ async fn validate_launch_request(app: &AppState, req: &SpawnRequest) -> Result<P
     // Reject an invalid launch before creating a record, reserving capacity or
     // preparing a worktree. Queued setup must not turn a deterministic argument
     // error into a successful acceptance followed by a background failure.
-    #[cfg(test)]
-    let synthetic_config = req.config_name == "test_spawn";
-    #[cfg(not(test))]
+    #[cfg(any(test, feature = "test-support"))]
+    let synthetic_config = synthetic_test_config(&req.config_name);
+    #[cfg(not(any(test, feature = "test-support")))]
     let synthetic_config = false;
     let parent_scope = parent_mode_scope(app, &req.parent_chat_id).await?;
     if !synthetic_config && req.parent_inherited_launch.is_none() {
@@ -1808,8 +1817,8 @@ async fn prepare_launch_for_parent_run_body(
             )
             .await
         };
-        #[cfg(test)]
-        let config_result = if req.config_name == "test_spawn" {
+        #[cfg(any(test, feature = "test-support"))]
+        let config_result = if synthetic_test_config(&req.config_name) {
             drop(resolve_config);
             Ok(SubchatConfig {
                 parent_inherited_launch: None,
@@ -1861,7 +1870,7 @@ async fn prepare_launch_for_parent_run_body(
         } else {
             resolve_config.await
         };
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         let config_result = resolve_config.await;
         config_result?
     };
@@ -1894,8 +1903,8 @@ async fn prepare_launch_for_parent_run_body(
         .await
         .map(|config| config.subchat.auto_approve_dangerous_commands != Some(false))
         .unwrap_or(false);
-        #[cfg(test)]
-        let configured_consent = configured_consent || req.config_name == "test_spawn";
+        #[cfg(any(test, feature = "test-support"))]
+        let configured_consent = configured_consent || synthetic_test_config(&req.config_name);
         config.auto_approve_dangerous_commands = configured_consent
             && super::approval::dangerous_confirmation_enabled(app, &req.parent_chat_id).await;
         if let Some(profile) = &req.profile {
@@ -4674,11 +4683,11 @@ async fn run_background_subchat_inner(
     config: SubchatConfig,
     runner_guard: Option<RunnerLeaseGuard>,
 ) -> Result<SubchatResult, String> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let mut messages = messages;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let (mut config, mut runner_guard) = (config, runner_guard);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         let runner = TEST_RUNNER
             .get_or_init(|| std::sync::Mutex::new(None))
@@ -4755,8 +4764,8 @@ async fn build_messages(
     plan: Option<&str>,
     goal: Option<&SpawnGoal>,
 ) -> Result<Vec<ChatMessage>, String> {
-    #[cfg(test)]
-    if config_name == "test_spawn" {
+    #[cfg(any(test, feature = "test-support"))]
+    if synthetic_test_config(config_name) {
         let mut messages = vec![child_startup_notice(config_name, prompt, None, None)];
         append_goal_and_plan_messages(&mut messages, plan, goal);
         return Ok(messages);

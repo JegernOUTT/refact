@@ -64,7 +64,7 @@ impl StampedSource {
     }
 }
 
-pub(crate) async fn read_bounded(
+pub async fn read_bounded(
     path: &Path,
     root: &Path,
     cap: usize,

@@ -3722,7 +3722,7 @@ mod tests {
             .unwrap()
             .worktree
             .meta;
-        let mut card = crate::tools::tool_spawn_ab::tests::test_card();
+        let mut card = crate::tasks::test_fixtures::test_card();
         card.column = "doing".into();
         card.assignee = Some("restore-agent".into());
         card.agent_chat_id = Some(chat_id.clone());
@@ -3798,7 +3798,7 @@ mod tests {
             ),
         );
         let mut session = ChatSession::new(chat_id.clone());
-        session.thread = crate::tools::tool_task_spawn_agent::build_agent_thread_params(
+        session.thread = crate::tools::task_tool_helpers::build_agent_thread_params(
             &chat_id,
             "Restore gate",
             "test/restore-gate",
@@ -4176,7 +4176,7 @@ mod tests {
             crate::tasks::storage::update_board_atomic(app.gcx.clone(), &task_id, |board| {
                 match update {
                     "unrelated" => {
-                        let mut other_card = crate::tools::tool_spawn_ab::tests::test_card();
+                        let mut other_card = crate::tasks::test_fixtures::test_card();
                         other_card.id = "T-2".into();
                         board.cards.push(other_card);
                     }
@@ -6431,7 +6431,7 @@ mod tests {
             .unwrap()
             .worktree
             .meta;
-        let mut card = crate::tools::tool_spawn_ab::tests::test_card();
+        let mut card = crate::tasks::test_fixtures::test_card();
         card.column = "doing".into();
         card.assignee = Some("scope-agent".into());
         card.agent_chat_id = Some(chat_id.clone());
@@ -6475,7 +6475,7 @@ mod tests {
         crate::tasks::admission::wait_for_permit(&chat_id)
             .await
             .unwrap();
-        let thread = crate::tools::tool_task_spawn_agent::build_agent_thread_params(
+        let thread = crate::tools::task_tool_helpers::build_agent_thread_params(
             &chat_id,
             "Managed scope",
             "test/model",

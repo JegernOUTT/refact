@@ -177,7 +177,8 @@ Chat clients use the commands API plus `/v1/chats/subscribe` SSE events rather t
 | `src/chat/trajectory_ops.rs` | Handoff and trajectory selection helpers for model-switch, handoff preview/apply, and plan carry-over |
 | `src/llm/` | Provider wire-format adapters and streaming conversions |
 | `src/providers/` | Provider implementations and registry |
-| `src/tools/` | Built-in tools and file-edit/search/codegraph/task/agent tool implementations |
+| `src/tools/` | Tool catalog (`tools_list`, `tools_description`) and the builtin tools core still owns (file edit, cat/glob, shell/process, codegraph, apps, goals, task memory and documents, agent spawn/merge/lifecycle, waits, review); `src/wiring/tools.rs` is the seam the other builtin tools register through |
+| `crates/refact-tools/` | The other builtin tool implementations and the builtin tool factory; binaries call `refact_tools::install()` before the engine starts |
 | `src/codegraph/` | CodeGraph startup, persistent DB path, background indexing, and status helpers |
 | `src/indexing_routing.rs` | Routes source files to CodeGraph while excluding memory-plane paths |
 | `crates/refact-codegraph/` | SQLite graph store, FTS retrieval, facade, analytics, and graph tools support |

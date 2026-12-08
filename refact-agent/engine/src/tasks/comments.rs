@@ -7,11 +7,11 @@ use crate::global_context::GlobalContext;
 use crate::tasks::storage;
 use crate::tasks::types::{CardComment, TaskBoard};
 
-pub(crate) const COMMENT_CAP: usize = 500;
+pub const COMMENT_CAP: usize = 500;
 pub(crate) const COMMENT_BODY_MAX_CHARS: usize = 4000;
 
 #[derive(Clone)]
-pub(crate) struct CreateCardComment {
+pub struct CreateCardComment {
     pub card_id: String,
     pub body: String,
     pub author_role: String,
@@ -56,7 +56,7 @@ pub(crate) fn add_comment_to_board(
     Ok(comment)
 }
 
-pub(crate) async fn create_card_comment(
+pub async fn create_card_comment(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     request: CreateCardComment,

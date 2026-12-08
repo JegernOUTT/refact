@@ -10,8 +10,9 @@ use crate::call_validation::ChatMessage;
 
 #[tokio::test]
 async fn board_tool_loop_relays_exact_command_and_executes_only_after_parent_decision() {
-    // `board_fixture` is core's: install the runtime this test runs Python with.
-    crate::install();
+    // `board_fixture` is core's: install the runtime this test runs Python with and the builtin
+    // tools its catalog needs.
+    crate::install_for_tests();
     let mut fixture = board_fixture().await;
     fixture.app.python_tool = Arc::new(crate::python_tool::PythonToolRuntime {
         registry: crate::python_tool::registry::KernelRegistry::new(

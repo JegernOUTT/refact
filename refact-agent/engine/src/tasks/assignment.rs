@@ -230,7 +230,7 @@ fn assignment_path(task_dir: &Path, card_id: &str) -> Result<PathBuf, String> {
         .join(format!("{card_id}.json")))
 }
 
-pub(crate) fn require_no_dispatch_record(
+pub fn require_no_dispatch_record(
     task_dir: &Path,
     card_id: &str,
 ) -> Result<(), &'static str> {

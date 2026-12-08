@@ -663,7 +663,7 @@ impl MemoryAccessContext {
         }
     }
 
-    pub(crate) async fn audit_supervisor_grant(
+    pub async fn audit_supervisor_grant(
         &self,
         surface: &str,
         path: &Path,

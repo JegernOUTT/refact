@@ -55,7 +55,7 @@ pub(crate) use generation::prepare_project_work_context;
 pub(crate) use generation::maybe_recover_after_length_stop;
 pub use generation::start_generation;
 pub(crate) mod draft_settings;
-pub(crate) mod evidence;
+pub mod evidence;
 pub(crate) mod evidence_cache;
 pub(crate) mod evidence_revision;
 #[cfg(test)]
@@ -72,10 +72,9 @@ pub(crate) use handlers::instant_settings::{provider_committed_modes, scoped_cac
 #[cfg(test)]
 pub(crate) use handlers::instant_settings::{
     published_caps as test_published_caps, enqueue_live_test_send, enqueue_test_send,
-    install_test_send_caps,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use handlers::instant_settings::{queued_user_message, test_command_request};
+pub use handlers::instant_settings::{install_test_send_caps, queued_user_message, test_command_request};
 pub mod history_limit;
 mod image_artifacts;
 mod image_dispatch;
@@ -108,7 +107,7 @@ pub(crate) mod retry_policy;
 pub(crate) mod send_events;
 mod session;
 pub mod worktree_lifecycle;
-pub(crate) use session::goal_snapshot_from_messages;
+pub use session::goal_snapshot_from_messages;
 pub use session::NativeMutationGuard;
 pub use session::{keyed_start_marker, keyed_start_of};
 pub(crate) use session::CommittedScope;
@@ -139,7 +138,7 @@ mod verifier_diff;
 mod verifier_false_fail_tests;
 #[cfg(test)]
 mod verifier_infra_tests;
-pub(crate) mod verify_cmd;
+pub mod verify_cmd;
 #[cfg(test)]
 mod verify_command_boundary_tests;
 #[cfg(test)]

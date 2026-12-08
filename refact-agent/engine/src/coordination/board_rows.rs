@@ -6,7 +6,7 @@ use crate::tasks::types::{AbVariantInfo, BoardCard, TaskBoard};
 use super::types::{Disclosure, Freshness, WorkKindTag, WorkMetadata, WorkRow, WorkStateTag};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct BoardProvenance {
+pub struct BoardProvenance {
     pub digest: String,
     pub complete: bool,
     #[serde(default)]
@@ -37,7 +37,7 @@ pub(crate) fn board_digest(board: &TaskBoard) -> Option<String> {
         .map(|body| crate::file_activity::digest_of(&body))
 }
 
-pub(crate) fn write_provenance(
+pub fn write_provenance(
     board: &TaskBoard,
     previous: Option<(&TaskBoard, &BoardProvenance)>,
 ) -> BoardProvenance {

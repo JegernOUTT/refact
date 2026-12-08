@@ -1382,7 +1382,7 @@ async fn interrupted_child_resumes_same_history_without_replaying_unknown_tools(
 #[tokio::test]
 async fn twelve_runs_across_both_runtimes_admit_four_queue_eight_and_rotate_roots() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use crate::tools::tool_spawn_ab::tests::{await_started, task_meta, test_card, RecordingFacade};
+    use crate::tasks::test_fixtures::{await_started, task_meta, test_card, RecordingFacade};
     use crate::tools::tool_spawn_ab::{dispatch_ab_variants, AbVariantSpec, QueuedAbVariant};
     let mut fixture = repo_fixture().await;
     fixture

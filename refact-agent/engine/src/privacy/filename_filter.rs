@@ -128,7 +128,7 @@ impl MatchingInputs {
 
 /// The committed rules for decisions that are not about one path, such as MCP access. A project
 /// whose rules could not be loaded leaves them unknown, so they are refused.
-pub(crate) fn policy(gcx: &GlobalContext) -> Result<Arc<PrivacyPolicy>, String> {
+pub fn policy(gcx: &GlobalContext) -> Result<Arc<PrivacyPolicy>, String> {
     committed(gcx)?.access_policy().cloned()
 }
 
@@ -512,7 +512,7 @@ pub(crate) fn context_file_paths(messages: &[ChatMessage]) -> impl Iterator<Item
         .map(|file| Path::new(&file.file_name))
 }
 
-pub(crate) fn check_path(
+pub fn check_path(
     gcx: &SharedGlobalContext,
     model: &str,
     path: &Path,

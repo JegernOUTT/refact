@@ -10,7 +10,7 @@ use crate::chat::types::TaskMeta;
 use crate::global_context::{GlobalContext, try_load_caps_quickly_if_not_present};
 use crate::tasks::storage;
 
-pub(crate) fn required_string(args: &HashMap<String, Value>, key: &str) -> Result<String, String> {
+pub fn required_string(args: &HashMap<String, Value>, key: &str) -> Result<String, String> {
     args.get(key)
         .and_then(|value| value.as_str())
         .map(str::trim)
@@ -20,7 +20,7 @@ pub(crate) fn required_string(args: &HashMap<String, Value>, key: &str) -> Resul
 }
 
 #[allow(dead_code)]
-pub(crate) fn optional_string(args: &HashMap<String, Value>, key: &str) -> Option<String> {
+pub fn optional_string(args: &HashMap<String, Value>, key: &str) -> Option<String> {
     args.get(key)
         .and_then(|value| value.as_str())
         .map(str::trim)
@@ -28,7 +28,7 @@ pub(crate) fn optional_string(args: &HashMap<String, Value>, key: &str) -> Optio
         .map(str::to_string)
 }
 
-pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
+pub fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
     }
@@ -39,7 +39,7 @@ pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
     format!("{}…", s.chars().take(take).collect::<String>())
 }
 
-pub(crate) fn human_age_at(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
+pub fn human_age_at(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let seconds = now.signed_duration_since(ts).num_seconds().max(0);
     if seconds == 0 {
         "now".to_string()
@@ -54,11 +54,11 @@ pub(crate) fn human_age_at(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
-pub(crate) fn human_age(ts: DateTime<Utc>) -> String {
+pub fn human_age(ts: DateTime<Utc>) -> String {
     human_age_at(ts, Utc::now())
 }
 
-pub(crate) fn matches_assigned_worker(
+pub fn matches_assigned_worker(
     thread: &refact_chat_api::ThreadParams,
     task_id: &str,
     card_id: &str,
@@ -74,7 +74,7 @@ pub(crate) fn matches_assigned_worker(
         })
 }
 
-pub(crate) async fn require_bound_planner_task(
+pub async fn require_bound_planner_task(
     ccx: &Arc<AMutex<AtCommandsContext>>,
     args: &HashMap<String, Value>,
 ) -> Result<String, String> {
@@ -304,6 +304,100 @@ pub(crate) async fn wait_for_agent_stop(
                 CANCEL_AGENT_STOP_TIMEOUT.as_secs()
             )
         })?
+}
+
+pub async fn resolve_agent_model(
+    gcx: Arc<GlobalContext>,
+    current_model: &str,
+) -> Result<String, String> {
+    let caps = try_load_caps_quickly_if_not_present(gcx, 0)
+        .await
+        .map_err(|e| format!("Failed to load caps for model resolution: {}", e))?;
+
+    let task_planner_model = caps.defaults.task_planner_agent_model.trim();
+    if !task_planner_model.is_empty() {
+        return Ok(task_planner_model.to_string());
+    }
+
+    if !current_model.is_empty() {
+        return Ok(current_model.to_string());
+    }
+
+    let default_model = &caps.defaults.chat_default_model;
+    if !default_model.is_empty() {
+        return Ok(default_model.clone());
+    }
+
+    Err(
+        "No model available: task_planner_agent_model, current_model, and global default are all empty"
+            .to_string(),
+    )
+}
+
+pub fn build_agent_thread_params(
+    agent_chat_id: &str,
+    card_title: &str,
+    model: &str,
+    task_id: &str,
+    agent_id: &str,
+    card_id: &str,
+    planner_chat_id: &str,
+    worktree: crate::worktrees::types::WorktreeMeta,
+) -> refact_chat_api::ThreadParams {
+    refact_chat_api::ThreadParams {
+        recovery_policy: None,
+        generation_baseline: None,
+        admission_scope: None,
+        id: agent_chat_id.to_string(),
+        title: format!("Agent: {}", card_title),
+        model: model.to_string(),
+        mode: "task_agent".to_string(),
+        tool_use: "agent".to_string(),
+        boost_reasoning: Some(false),
+        context_tokens_cap: None,
+        auto_compression_cap: None,
+        auto_compression_cap_pending: true,
+        include_project_info: true,
+        is_title_generated: true,
+        auto_approve_editing_tools: true,
+        auto_approve_dangerous_commands: false,
+        autonomous_no_confirm: false,
+        task_meta: Some(TaskMeta {
+            task_id: task_id.to_string(),
+            role: "agents".to_string(),
+            agent_id: Some(agent_id.to_string()),
+            card_id: Some(card_id.to_string()),
+            planner_chat_id: Some(planner_chat_id.to_string()),
+        }),
+        worktree: Some(worktree),
+        parent_id: Some(planner_chat_id.to_string()),
+        link_type: Some("task_agent".to_string()),
+        root_chat_id: Some(planner_chat_id.to_string()),
+        reasoning_effort: None,
+        thinking_budget: None,
+        temperature: None,
+        frequency_penalty: None,
+        max_tokens: None,
+        parallel_tool_calls: None,
+        previous_response_id: None,
+        sent_provider_history: None,
+        codex_developer_instructions: true,
+        browser_meta: None,
+        active_skill: None,
+        active_skills: None,
+        skills_status: None,
+        auto_enrichment_enabled: None,
+        code_mode_enabled: Some(true),
+        allow_mcp_tools: true,
+        allow_skills_tools: true,
+        model_contract_version: refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION,
+        buddy_meta: None,
+        auto_compact_enabled: None,
+        frozen_request_prefix: None,
+        claude_code_identity: None,
+        reactive_compact_attempts: None,
+        app_workspace: None,
+    }
 }
 
 #[cfg(test)]

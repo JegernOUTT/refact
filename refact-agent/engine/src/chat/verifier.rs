@@ -1273,7 +1273,7 @@ pub async fn schedule_card_verifier_after_finish(
     .await;
 }
 
-pub(crate) async fn verify_card_as_planner(
+pub async fn verify_card_as_planner(
     ccx: Arc<tokio::sync::Mutex<AtCommandsContext>>,
     request: VerifyCardRequest,
 ) -> Result<VerifierReport, String> {
@@ -2283,59 +2283,31 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
     text.chars().skip(len - max_chars).collect()
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use crate::chat::evidence::{gate_outcome_for_verdicts, specs_from_card, EvidenceVerdict};
-    use crate::tasks::types::{FinalReport, ScopeGuardMode, TaskBoard, TaskMeta, TaskStatus};
+/// Fixture helpers shared by this module's tests and the tests of crates above core.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use std::path::Path;
+    use std::sync::Arc;
 
-    fn run_in_isolated_verifier_process(test_name: &str) -> bool {
-        const MARKER: &str = "REFACT_TEST_VERIFIER_REPORT_PROCESS";
-        if std::env::var(MARKER).ok().as_deref() == Some(test_name) {
-            return false;
+    use crate::app_state::AppState;
+    use crate::at_commands::at_commands::AtCommandsContext;
+    use crate::global_context::GlobalContext;
+    use crate::tasks::storage;
+
+    pub fn init_repo(root: &Path) {
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.com"],
+        ] {
+            crate::worktrees::git::run_git(root, &args).unwrap();
         }
-        let output = tempfile::NamedTempFile::new().expect("create isolated verifier output");
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
-            .env(MARKER, test_name)
-            .stdout(output.as_file().try_clone().unwrap())
-            .stderr(output.as_file().try_clone().unwrap())
-            .spawn()
-            .expect("spawn isolated verifier test");
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        loop {
-            let status = match child.try_wait() {
-                Ok(status) => status,
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("poll isolated verifier test failed: {error}");
-                }
-            };
-            if let Some(status) = status {
-                let output =
-                    fs::read_to_string(output.path()).expect("read isolated verifier test");
-                assert!(
-                    status.success(),
-                    "isolated verifier test failed: {status}\n{output}"
-                );
-                assert!(
-                    output.contains("running 1 test")
-                        && output.contains("1 passed; 0 failed; 0 ignored;"),
-                    "isolated verifier test must run exactly one non-ignored test: {output}"
-                );
-                return true;
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("isolated verifier test exceeded 60 seconds: {test_name}");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        std::fs::write(root.join("tracked"), "base").unwrap();
+        crate::worktrees::git::run_git(root, &["add", "tracked"]).unwrap();
+        crate::worktrees::git::run_git(root, &["commit", "-m", "base"]).unwrap();
     }
 
-    pub(crate) async fn register_candidate(
+    pub async fn register_candidate(
         gcx: Arc<GlobalContext>,
         task_id: &str,
         card_id: &str,
@@ -2392,7 +2364,7 @@ pub(crate) mod tests {
         parent.thread.model = model.into();
         parent.work_project_root = Some(source);
         let mut child = ChatSession::new("worker-chat".into());
-        child.thread = crate::tools::tool_task_spawn_agent::build_agent_thread_params(
+        child.thread = crate::tools::task_tool_helpers::build_agent_thread_params(
             "worker-chat",
             "Verifier fixture",
             model,
@@ -2455,19 +2427,61 @@ pub(crate) mod tests {
             .await,
         ))
     }
+}
 
-    pub(crate) fn init_repo(root: &Path) {
-        for args in [
-            vec!["init", "-b", "main"],
-            vec!["config", "user.name", "Test"],
-            vec!["config", "user.email", "test@example.com"],
-        ] {
-            crate::worktrees::git::run_git(root, &args).unwrap();
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::chat::evidence::{gate_outcome_for_verdicts, specs_from_card, EvidenceVerdict};
+    use crate::tasks::types::{FinalReport, ScopeGuardMode, TaskBoard, TaskMeta, TaskStatus};
+
+    fn run_in_isolated_verifier_process(test_name: &str) -> bool {
+        const MARKER: &str = "REFACT_TEST_VERIFIER_REPORT_PROCESS";
+        if std::env::var(MARKER).ok().as_deref() == Some(test_name) {
+            return false;
         }
-        std::fs::write(root.join("tracked"), "base").unwrap();
-        crate::worktrees::git::run_git(root, &["add", "tracked"]).unwrap();
-        crate::worktrees::git::run_git(root, &["commit", "-m", "base"]).unwrap();
+        let output = tempfile::NamedTempFile::new().expect("create isolated verifier output");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .env(MARKER, test_name)
+            .stdout(output.as_file().try_clone().unwrap())
+            .stderr(output.as_file().try_clone().unwrap())
+            .spawn()
+            .expect("spawn isolated verifier test");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let status = match child.try_wait() {
+                Ok(status) => status,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("poll isolated verifier test failed: {error}");
+                }
+            };
+            if let Some(status) = status {
+                let output =
+                    fs::read_to_string(output.path()).expect("read isolated verifier test");
+                assert!(
+                    status.success(),
+                    "isolated verifier test failed: {status}\n{output}"
+                );
+                assert!(
+                    output.contains("running 1 test")
+                        && output.contains("1 passed; 0 failed; 0 ignored;"),
+                    "isolated verifier test must run exactly one non-ignored test: {output}"
+                );
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("isolated verifier test exceeded 60 seconds: {test_name}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
+
+    pub(crate) use super::test_support::{init_repo, register_candidate};
 
     fn card(instructions: &str) -> BoardCard {
         BoardCard {

@@ -225,7 +225,7 @@ impl Attempt {
         self.chat_id == other.chat_id && Arc::ptr_eq(&self.token, &other.token)
     }
 
-    pub(crate) fn is_current(&self) -> bool {
+    pub fn is_current(&self) -> bool {
         global()
             .holders()
             .get(&self.chat_id)
@@ -245,7 +245,7 @@ impl Attempt {
         })
     }
 
-    pub(crate) async fn cancel_setup_and_wait(
+    pub async fn cancel_setup_and_wait(
         &self,
         timeout: std::time::Duration,
     ) -> Result<(), String> {

@@ -224,7 +224,7 @@ def run(engine, args):
                       source_hashes_scope='observed at run time, not compiled-source proof; see external build/prebuild pins',
                        source_hashes={}, requested_actions_per_sample=args.actions,
                       config=dict(headless=True, chromium_sandbox=True, gpu='disabled', viewport='1280x720', transport_requested=args.transport, transport_observed='unverified'))
-        source_paths = ['crates/refact-browser/src', 'vendor/headless_chrome/src/browser/transport', 'src/integrations/browser_controller.rs', 'src/tools/tool_chrome.rs']
+        source_paths = ['crates/refact-browser/src', 'vendor/headless_chrome/src/browser/transport', 'src/integrations/browser_controller.rs', 'src/tools/tool_chrome.rs', 'crates/refact-tools/src/tools/tool_chrome.rs']
         for source in source_paths:
             path = Path(__file__).resolve().parents[1] / source
             assert path.exists(), path

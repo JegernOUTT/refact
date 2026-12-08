@@ -11,7 +11,7 @@ use super::types::{Freshness, WorkRow};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum BoardIndexFailure {
+pub enum BoardIndexFailure {
     Read,
     Parse,
     UnsafePath,
@@ -207,7 +207,7 @@ impl WorkBoardIndex {
         }
     }
 
-    pub(crate) fn publish(&self, task_dir: &Path, board: Option<(&TaskBoard, &BoardProvenance)>) {
+    pub fn publish(&self, task_dir: &Path, board: Option<(&TaskBoard, &BoardProvenance)>) {
         if let Some(root) = project_root(task_dir) {
             self.publish_at_generation(root, task_dir, board, None);
         }

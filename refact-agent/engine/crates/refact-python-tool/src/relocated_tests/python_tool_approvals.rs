@@ -82,8 +82,9 @@ async fn approved_child_diagnostics(app: &AppState) -> String {
 #[tokio::test]
 async fn foreground_child_script_with_nested_approval_completes() {
     use crate::tools::tools_description::Tool;
-    // Core's approval fixture: install the runtime the child's Python runs on.
-    crate::install();
+    // Core's approval fixture: install the runtime the child's Python runs on and the builtin
+    // tools its catalog needs.
+    crate::install_for_tests();
     let mut fixture = crate::agents::approval::tests::fixture().await;
     fixture.app.python_tool = Arc::new(PythonToolRuntime {
         registry: crate::python_tool::registry::KernelRegistry::new(crate::python_tool::registry::WorkerBackend::InThread),
@@ -182,8 +183,9 @@ fn python_extra(messages: &[crate::call_validation::ContextEnum]) -> serde_json:
 }
 
 async fn python_fixture() -> crate::agents::approval::tests::Fixture {
-    // Core's approval fixture: install the runtime the child's Python runs on.
-    crate::install();
+    // Core's approval fixture: install the runtime the child's Python runs on and the builtin
+    // tools its catalog needs.
+    crate::install_for_tests();
     let mut fixture = crate::agents::approval::tests::fixture().await;
     fixture.app.python_tool = Arc::new(PythonToolRuntime {
         registry: crate::python_tool::registry::KernelRegistry::new(crate::python_tool::registry::WorkerBackend::InThread),

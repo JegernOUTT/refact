@@ -219,7 +219,7 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
 
 async fn run_engine(cmdline: global_context::CommandLine, foreground_workspace: bool) -> Result<(), String> {
     // Before anything touches the user's directories: an engine without its Python tool
-    // runtime must not start.
+    // runtime or its builtin tools must not start.
     wiring::require_installed()?;
     chat::perf_diagnostics::initialize_from_environment();
 

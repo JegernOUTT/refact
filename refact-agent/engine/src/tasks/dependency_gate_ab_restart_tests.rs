@@ -4,16 +4,16 @@ use serde_json::{json, Value};
 
 use crate::tasks::storage;
 use crate::tasks::types::BoardCard;
-use crate::tools::tool_spawn_ab::tests::{setup_repo_task, RecordingFacade};
+use crate::tasks::test_fixtures::{setup_repo_task, RecordingFacade};
 use crate::tools::tools_description::Tool;
 
 fn cards(dependency_column: &str, dependent_column: &str) -> Vec<BoardCard> {
-    let mut dependency = crate::tools::tool_spawn_ab::tests::test_card();
+    let mut dependency = crate::tasks::test_fixtures::test_card();
     dependency.id = "A".to_string();
     dependency.title = "Dependency A".to_string();
     dependency.column = dependency_column.to_string();
 
-    let mut dependent = crate::tools::tool_spawn_ab::tests::test_card();
+    let mut dependent = crate::tasks::test_fixtures::test_card();
     dependent.id = "B".to_string();
     dependent.title = "Dependent B".to_string();
     dependent.column = dependent_column.to_string();

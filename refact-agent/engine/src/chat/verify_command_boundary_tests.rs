@@ -229,30 +229,6 @@ async fn set_goal_with_unacceptable_verify_command_is_refused_and_installs_nothi
 }
 
 #[tokio::test]
-async fn subagent_goal_with_unacceptable_verify_command_is_refused_before_spawn() {
-    let (_dir, app, ccx, session) = context().await;
-    let args = HashMap::from([
-        ("task".into(), json!("Ship")),
-        ("expected_result".into(), json!("Done")),
-        ("worktree".into(), json!("isolated")),
-        (
-            "goal".into(),
-            json!({"content":"Ship", "criteria":[criterion("git log -1 --name-only --format= | grep -qx tmp/smoke/s2.txt")]}),
-        ),
-    ]);
-    let error = tool(&app, "subagent")
-        .await
-        .tool_execute(ccx, &"call".into(), &args)
-        .await
-        .unwrap_err();
-    assert!(error.contains("shell operators"), "{error}");
-    assert!(app.agents.list_all().await.is_empty());
-    assert_eq!(app.work_scheduler.snapshot().outstanding, 0);
-    assert_eq!(app.chat.sessions.read().await.len(), 1);
-    assert!(session.lock().await.messages.is_empty());
-}
-
-#[tokio::test]
 async fn update_goal_appends_the_note_and_warns_about_an_unverifiable_criterion() {
     let (_dir, app, ccx, session) = context().await;
     let mut goal =

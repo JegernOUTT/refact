@@ -49,9 +49,10 @@ members = [
     "crates/refact-self-update",
     "crates/refact-privacy",
     "crates/refact-python-tool",
+    "crates/refact-tools",
     "crates/refact-app",
 ]
-default-members = [".", "crates/refact-python-tool", "crates/refact-app"]
+default-members = [".", "crates/refact-python-tool", "crates/refact-tools", "crates/refact-app"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -262,13 +263,6 @@ build = "build.rs"
 [lib]
 name = "refact_lsp"
 path = "src/lib.rs"
-
-[[bin]]
-name = "concurrent_chat_bench"
-path = "tools/concurrent_chat_bench.rs"
-test = false
-bench = false
-required-features = ["bench"]
 
 [[test]]
 name = "gui_artifact"

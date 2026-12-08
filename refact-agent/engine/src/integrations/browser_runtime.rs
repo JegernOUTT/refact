@@ -48,7 +48,7 @@ pub fn get_browser_profile_dir(gcx_cache_dir: &PathBuf, thread_id: &str) -> Path
     gcx_cache_dir.join("browser_profiles").join(thread_id)
 }
 
-pub(crate) fn validate_legacy_profile_args(args: &[String]) -> Result<(), String> {
+pub fn validate_legacy_profile_args(args: &[String]) -> Result<(), String> {
     if args.iter().any(|arg| {
         let arg = arg.trim().split('=').next().unwrap_or_default();
         let Some(switch) = arg

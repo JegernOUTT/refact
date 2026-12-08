@@ -3069,7 +3069,7 @@ mod tests {
 
     #[tokio::test]
     async fn worker_restore_rejects_cold_invalid_worker_backings() {
-        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (gcx, _temp, root) = crate::tasks::test_fixtures::setup_repo_task().await;
         let app = AppState::from_gcx(gcx).await;
         let dir = root.join(".refact/tasks/task-1/trajectories/agents/old-agent");
         tokio::fs::create_dir_all(&dir).await.unwrap();
@@ -3104,7 +3104,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn worker_restore_refuses_unsafe_leaf_without_following_it() {
-        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (gcx, _temp, root) = crate::tasks::test_fixtures::setup_repo_task().await;
         let app = AppState::from_gcx(gcx).await;
         let dir = root.join(".refact/tasks/task-1/trajectories/agents/old-agent");
         tokio::fs::create_dir_all(&dir).await.unwrap();
@@ -3124,7 +3124,7 @@ mod tests {
 
     #[tokio::test]
     async fn worker_restore_rejects_same_chat_with_forged_team_agent() {
-        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (gcx, _temp, root) = crate::tasks::test_fixtures::setup_repo_task().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         let id = "team-member-worker";
         crate::tasks::storage::update_board_atomic(gcx, "task-1", |board| {
@@ -3163,7 +3163,7 @@ mod tests {
 
     #[tokio::test]
     async fn worker_restore_missing_reserved_backing_never_creates_ordinary_chat() {
-        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (gcx, _temp, root) = crate::tasks::test_fixtures::setup_repo_task().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         let current = "agent-T-1-missing";
         let retired = "agent-T-1-retired-missing";
@@ -3200,7 +3200,7 @@ mod tests {
 
     #[tokio::test]
     async fn worker_restore_fresh_lookup_refuses_late_corrupt_worker_backing() {
-        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (gcx, _temp, root) = crate::tasks::test_fixtures::setup_repo_task().await;
         let app = AppState::from_gcx(gcx).await;
         let id = "late-corrupt-worker";
         let dir = root.join(".refact/tasks/task-1/trajectories/agents/old");
@@ -3251,7 +3251,7 @@ mod tests {
 
     #[tokio::test]
     async fn worker_restore_refuses_staged_bytes_after_persisted_custody_rebind() {
-        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (gcx, _temp, root) = crate::tasks::test_fixtures::setup_repo_task().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         let id = "worker-rebind-race";
         crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
@@ -3290,7 +3290,7 @@ mod tests {
     #[tokio::test]
     async fn worker_restore_registered_native_child_keeps_cold_reopen() {
         use crate::agents::types::{BgAgentKind, CreateAgentRequest};
-        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (gcx, _temp, root) = crate::tasks::test_fixtures::setup_repo_task().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         let id = "registered-native-child";
         let parent = "board-parent";
@@ -3322,7 +3322,7 @@ mod tests {
 
     #[tokio::test]
     async fn worker_restore_live_open_and_send_refuse_committed_replacement() {
-        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (gcx, _temp, root) = crate::tasks::test_fixtures::setup_repo_task().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         let chat_id = "old-live-worker";
         let select_worker = |chat: &'static str| {
@@ -3421,7 +3421,7 @@ mod tests {
 
     #[tokio::test]
     async fn worker_restore_refuses_changed_bytes_and_serializes_backing_writer() {
-        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (gcx, _temp, root) = crate::tasks::test_fixtures::setup_repo_task().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         let id = "pinned-worker";
         crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
@@ -3493,7 +3493,7 @@ mod tests {
 
     #[tokio::test]
     async fn worker_restore_send_staging_does_not_hold_board_lock() {
-        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (gcx, _temp, root) = crate::tasks::test_fixtures::setup_repo_task().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         let id = "pending-reload-worker";
         let task = "task-1";
@@ -3564,13 +3564,13 @@ mod tests {
 
     #[tokio::test]
     async fn worker_restore_authenticates_historical_card_from_board_not_trajectory() {
-        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (gcx, _temp, root) = crate::tasks::test_fixtures::setup_repo_task().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         let id = "old-historical-worker";
         let initial_path = root.join(".refact/tasks/task-1/board.yaml");
         assert!(!tokio::fs::read_to_string(&initial_path).await.unwrap().contains("retired_workers:"));
         crate::tasks::storage::update_board_atomic(gcx.clone(), "task-1", |board| {
-            let mut other = crate::tools::tool_spawn_ab::tests::test_card();
+            let mut other = crate::tasks::test_fixtures::test_card();
             other.id = "T-other".into();
             other.agent_chat_id = None;
             other.assignee = None;
@@ -3631,7 +3631,7 @@ mod tests {
 
     #[tokio::test]
     async fn worker_restore_rechecks_board_before_replacing_owner_and_writer() {
-        let (gcx, _temp, root) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (gcx, _temp, root) = crate::tasks::test_fixtures::setup_repo_task().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         let id = "historical-worker";
         let meta = TaskMeta {

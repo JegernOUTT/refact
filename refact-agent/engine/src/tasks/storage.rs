@@ -646,7 +646,7 @@ impl PlannerProof {
 }
 
 #[derive(Clone)]
-pub(crate) struct TaskDirectoryBinding {
+pub struct TaskDirectoryBinding {
     task_id: String,
     task_dir: PathBuf,
     source_root: PathBuf,
@@ -857,7 +857,7 @@ impl TaskDirectoryBinding {
         Ok(binding)
     }
 
-    pub(crate) async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
+    pub async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
         BOUND_TASK
             .scope(
                 BoundTaskAccess {
@@ -890,11 +890,11 @@ impl TaskDirectoryBinding {
         &self.task_id
     }
 
-    pub(crate) fn task_dir(&self) -> &Path {
+    pub fn task_dir(&self) -> &Path {
         &self.task_dir
     }
 
-    pub(crate) fn source_root(&self) -> &Path {
+    pub fn source_root(&self) -> &Path {
         &self.source_root
     }
 
@@ -1231,7 +1231,7 @@ async fn check_regular_directory(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) async fn require_regular_task_file(path: &Path) -> Result<(), String> {
+pub async fn require_regular_task_file(path: &Path) -> Result<(), String> {
     check_regular_task_file(path).await.map_err(|error| error.to_string())
 }
 
@@ -1611,7 +1611,7 @@ pub(crate) async fn load_board_unlocked(
     read_board_from_dir(&gcx, &task_dir).await
 }
 
-pub(crate) async fn load_board_locked(
+pub async fn load_board_locked(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     guard: &BoardLockGuard,
@@ -2306,7 +2306,7 @@ pub(crate) async fn commit_recovered_owner(
     Ok(recovered)
 }
 
-pub(crate) async fn locked_task_dir(
+pub async fn locked_task_dir(
     gcx: Arc<GlobalContext>,
     task_id: &str,
 ) -> Result<(PathBuf, BoardLockGuard), String> {
@@ -2790,7 +2790,7 @@ fn next_card_attempt_generation(existing: &TaskBoard) -> Result<u64, String> {
         .ok_or_else(|| "Task board generation exhausted".into())
 }
 
-pub(crate) async fn bound_planner_binding(
+pub async fn bound_planner_binding(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     principal: &str,
@@ -3086,7 +3086,7 @@ where
     .await
 }
 
-pub(crate) async fn update_board_atomic_as_bound_planner<F, T>(
+pub async fn update_board_atomic_as_bound_planner<F, T>(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     principal: &str,
@@ -3099,7 +3099,7 @@ where
     update_board_atomic_with_planner_binding(gcx, &binding, principal, None, updater).await
 }
 
-pub(crate) async fn update_board_atomic_with_planner_binding<F, T>(
+pub async fn update_board_atomic_with_planner_binding<F, T>(
     gcx: Arc<GlobalContext>,
     binding: &TaskDirectoryBinding,
     principal: &str,
@@ -3492,20 +3492,20 @@ pub async fn discover_board_authority(
 }
 
 #[derive(Debug, serde::Serialize)]
-pub(crate) struct DiscoveredClaim {
+pub struct DiscoveredClaim {
     pub claimant_chat_id: String,
     pub claimed_at: String,
 }
 
 #[derive(Debug, serde::Serialize)]
-pub(crate) struct DiscoveredOverride {
+pub struct DiscoveredOverride {
     pub overridden_by: String,
     pub overridden_at: String,
     pub unsatisfied: Vec<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
-pub(crate) struct ModelBoardAuthority {
+pub struct ModelBoardAuthority {
     pub task_id: String,
     pub rev: u64,
     pub owner_chat_id: Option<String>,
@@ -3515,7 +3515,7 @@ pub(crate) struct ModelBoardAuthority {
     pub dependency_overrides: std::collections::BTreeMap<String, DiscoveredOverride>,
 }
 
-pub(crate) async fn discover_model_cards(
+pub async fn discover_model_cards(
     gcx: &Arc<GlobalContext>,
     caller: &crate::coordination::scope::WorkCaller,
 ) -> Result<(Vec<DiscoveredCard>, bool), WorkError> {
@@ -3564,7 +3564,7 @@ pub(crate) async fn discover_model_cards(
     Ok((cards, degraded))
 }
 
-pub(crate) async fn discover_model_authority(
+pub async fn discover_model_authority(
     gcx: &Arc<GlobalContext>,
     caller: &crate::coordination::scope::WorkCaller,
     task_id: &str,
@@ -3887,12 +3887,12 @@ pub fn get_task_trajectory_dir(task_dir: &Path, role: &str, agent_id: Option<&st
 }
 
 #[derive(Debug)]
-pub(crate) enum TaskChatCreateError {
+pub enum TaskChatCreateError {
     Board(String),
     Trajectory(String),
 }
 
-pub(crate) async fn create_task_chat(
+pub async fn create_task_chat(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     mode: &str,
@@ -4221,7 +4221,7 @@ mod tests {
             });
         }
         before.rev = 4097;
-        let mut card = crate::tools::tool_spawn_ab::tests::test_card();
+        let mut card = crate::tasks::test_fixtures::test_card();
         card.agent_chat_id = Some("latest".into());
         card.assignee = Some("latest-agent".into());
         before.cards.push(card);

@@ -96,13 +96,13 @@ pub(crate) struct ProcessStartOutput {
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
-pub(crate) struct ProcessChunkOutput {
+pub struct ProcessChunkOutput {
     pub stream: String,
     pub text: String,
     pub seq: u64,
 }
 
-pub(crate) fn output_chunks(chunks: &[ExecOutputChunk]) -> Vec<ProcessChunkOutput> {
+pub fn output_chunks(chunks: &[ExecOutputChunk]) -> Vec<ProcessChunkOutput> {
     chunks
         .iter()
         .map(|chunk| ProcessChunkOutput {
@@ -129,7 +129,7 @@ pub(crate) struct ProcessReadOutput {
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
-pub(crate) struct ProcessListEntry {
+pub struct ProcessListEntry {
     pub process_id: String,
     pub status: String,
     pub description: String,
@@ -138,7 +138,7 @@ pub(crate) struct ProcessListEntry {
     pub exit_code: Option<i32>,
 }
 
-pub(crate) fn output_process(snapshot: &ExecProcessSnapshot) -> ProcessListEntry {
+pub fn output_process(snapshot: &ExecProcessSnapshot) -> ProcessListEntry {
     ProcessListEntry {
         process_id: snapshot.meta.process_id.as_str().into(),
         status: status_label(&snapshot.status).into(),
@@ -170,7 +170,7 @@ enum ShellServiceOutput {
     Kill(ProcessKillOutput),
 }
 
-pub(crate) fn attach_output(
+pub fn attach_output(
     extra: &mut serde_json::Map<String, Value>,
     output: impl serde::Serialize,
 ) {
@@ -1654,7 +1654,7 @@ fn stream_label(stream: ProcessStreamSelection) -> &'static str {
     }
 }
 
-pub(super) fn status_label(status: &ExecStatus) -> &'static str {
+pub fn status_label(status: &ExecStatus) -> &'static str {
     match status {
         ExecStatus::Starting => "starting",
         ExecStatus::Running => "running",
@@ -1689,7 +1689,7 @@ fn tool_failed_for_status(status: &ExecStatus) -> Option<bool> {
     }
 }
 
-pub(super) fn process_value(snapshot: &ExecProcessSnapshot) -> Value {
+pub fn process_value(snapshot: &ExecProcessSnapshot) -> Value {
     let cwd = snapshot
         .meta
         .cwd
@@ -1755,7 +1755,7 @@ fn exec_extra(
     extra
 }
 
-pub(super) fn read_value(read: &ExecReadResult) -> Value {
+pub fn read_value(read: &ExecReadResult) -> Value {
     json!({
         "process_id": read.process_id.as_str(),
         "found": read.found,
@@ -3241,7 +3241,7 @@ mod tests {
             parent.thread.model = "model".into();
             parent.work_project_root = Some(source.clone());
             let mut child = ChatSession::new("worker-chat".into());
-            child.thread = crate::tools::tool_task_spawn_agent::build_agent_thread_params(
+            child.thread = crate::tools::task_tool_helpers::build_agent_thread_params(
                 "worker-chat",
                 "Checkout",
                 "model",
@@ -3317,7 +3317,7 @@ mod tests {
             let worktree = creator.lock().await.thread.worktree.clone().unwrap();
             let chat = format!("retained-cache-{}", uuid::Uuid::new_v4());
             let agent = format!("retained-agent-{chat}");
-            let thread = crate::tools::tool_task_spawn_agent::build_agent_thread_params(
+            let thread = crate::tools::task_tool_helpers::build_agent_thread_params(
                 &chat,
                 "Retained checkout",
                 "model",

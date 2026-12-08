@@ -58,6 +58,8 @@ uuid.workspace = true
 [dev-dependencies]
 refact-lsp = { path = "../..", default-features = false, features = ["test-support"] }
 refact-llm = { path = "../refact-llm" }
+# The builtin tools, which every catalog these tests build needs (`install_for_tests`).
+refact-tools = { path = "../refact-tools", default-features = false }
 axum.workspace = true
 git2.workspace = true
 serial_test = "3"

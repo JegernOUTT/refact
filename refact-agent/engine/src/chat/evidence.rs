@@ -919,7 +919,7 @@ pub(crate) fn unverifiable_goal_criteria(
         .collect()
 }
 
-pub(crate) fn validate_goal_verify_commands(
+pub fn validate_goal_verify_commands(
     criteria: &[GoalCriterion],
     policy: &VerifyCommandPolicy,
 ) -> Result<(), String> {

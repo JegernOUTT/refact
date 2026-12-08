@@ -364,7 +364,7 @@ pub(crate) fn provider_scope_binding(
 
 /// `chat_mode_scope` for a step on behalf of the first of `chats` that is live, such as a
 /// subagent its caller launches.
-pub(crate) fn mode_scope_of_chats<'a>(
+pub fn mode_scope_of_chats<'a>(
     gcx: &GlobalContext,
     chats: impl IntoIterator<Item = &'a str>,
     worktree: Option<&WorktreeMeta>,

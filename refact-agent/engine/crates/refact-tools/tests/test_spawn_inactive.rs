@@ -1,0 +1,85 @@
+//! With core's `test-support` compiled in but test mode never switched on, the synthetic
+//! `test_spawn` subagent does not exist: a launch that names it is refused like any unknown config,
+//! as in a release build. This binary never calls `refact_lsp::test_mode::activate()` and builds no
+//! test context (which would), so it sees what an engine started by an end-to-end test sees.
+
+use std::sync::Arc;
+
+use refact_lsp::agents::spawn::{
+    spawn_background_agent, NotifyParent, SpawnRequest, SpawnWorktreeMode,
+};
+use refact_lsp::agents::types::BgAgentKind;
+use refact_lsp::app_state::AppState;
+use refact_lsp::chat::types::ChatSession;
+use refact_lsp::global_context::{create_global_context, CommandLine};
+
+const PARENT: &str = "test-spawn-inactive-parent";
+
+fn request(config_name: &str) -> SpawnRequest {
+    SpawnRequest {
+        parent_inherited_launch: None,
+        native_supervision_guard: None,
+        kind: BgAgentKind::Subagent,
+        parent_chat_id: PARENT.to_string(),
+        parent_root_chat_id: Some(PARENT.to_string()),
+        parent_tool_call_id: None,
+        config_name: config_name.to_string(),
+        title: "Inactive test mode".to_string(),
+        prompt: "Report the launch".to_string(),
+        initial_context_messages: Vec::new(),
+        history_source_model: None,
+        custom_instructions: None,
+        tools: None,
+        target_files: Vec::new(),
+        max_steps: 10,
+        model: "openai/gpt-4o".to_string(),
+        model_type: None,
+        context_tokens_cap: None,
+        goal: None,
+        plan: None,
+        deliverable: None,
+        profile: None,
+        worktree_mode: SpawnWorktreeMode::Inherit,
+        parent_subchat_tx: None,
+        parent_worktree: None,
+        parent_task_meta: None,
+        subchat_depth: 0,
+        notify_parent: NotifyParent::Silent,
+        completion_push: Default::default(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_activation_test_spawn_is_an_unknown_config() {
+    // An engine like the binary's, with a parent chat that may launch subagents.
+    refact_tools::install();
+    let work = tempfile::tempdir().unwrap();
+    let cmdline = CommandLine::from_iter_safe(["test-spawn-inactive", "--no-scheduler"]).unwrap();
+    let (gcx, _shutdown) = create_global_context(
+        work.path().join("cache"),
+        work.path().join("config"),
+        cmdline,
+    )
+    .await
+    .unwrap();
+    let app = AppState::from_gcx(gcx).await;
+    let mut parent = ChatSession::new(PARENT.to_string());
+    parent.thread.mode = "agent".into();
+    parent.thread.model = "openai/gpt-4o".into();
+    app.chat
+        .sessions
+        .write()
+        .await
+        .insert(PARENT.to_string(), Arc::new(tokio::sync::Mutex::new(parent)));
+    assert!(!refact_lsp::test_mode::active());
+
+    // `test_spawn` is refused exactly like a config that does not exist.
+    for config_name in ["test_spawn", "no_such_subagent"] {
+        let error = spawn_background_agent(app.clone(), request(config_name))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("launching {config_name} must be refused"));
+        assert_eq!(error, format!("subagent config '{config_name}' not found"));
+    }
+    assert!(app.agents.list_all().await.is_empty());
+}

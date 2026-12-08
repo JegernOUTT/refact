@@ -9,7 +9,7 @@ use crate::call_validation::ContextEnum;
 use crate::global_context::GlobalContext;
 use crate::tasks::storage;
 use crate::tasks::types::{BoardCard, TaskBoard};
-use crate::tools::tool_spawn_ab::tests::{setup_repo_task, test_card, RecordingFacade};
+use crate::tasks::test_fixtures::{setup_repo_task, test_card, RecordingFacade};
 use crate::tools::tool_spawn_ab::ToolSpawnAb;
 use crate::tools::tool_task_spawn_agent::{scoped_worktree_gate, ToolTaskSpawnAgent};
 use crate::tools::tools_description::Tool;
@@ -278,7 +278,7 @@ async fn dependent_card_warns_and_still_spawns() {
     git(&fixture.source, &["branch", "-f", "launch-base", "main"]);
     assert_eq!(git(&fixture.source, &["rev-parse", "launch-base"]), main);
     permit.release();
-    crate::tools::tool_spawn_ab::tests::await_started(&facade, 1).await;
+    crate::tasks::test_fixtures::await_started(&facade, 1).await;
     let thread = facade.threads.lock().unwrap()[0].clone();
     let worktree = thread.worktree.as_ref().unwrap();
     assert_eq!(worktree.base_commit.as_deref(), Some(included.trim()));
