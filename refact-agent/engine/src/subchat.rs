@@ -4529,6 +4529,8 @@ pub(crate) async fn execute_pending_tool_calls(
         thread.admission_scope = Some(scope.to_admission());
     }
     let catalog = crate::tools::tools_list::chat_execution_catalog(&app, &thread, Some(model_id)).await;
+    let tool_calls =
+        crate::chat::tools::resolve_tool_call_aliases_with_catalog(tool_calls, catalog.as_ref());
     let supports_tools = crate::tools::tools_list::provider_model_supports_tools(&app, model_id).await;
     let (commands, saved_ceiling) = crate::tools::tools_list::provider_tool_ceiling(&app, &chat_id).await;
     let ceiling = saved_ceiling.as_ref().map_or_else(
@@ -7562,6 +7564,79 @@ use crate::chat::trajectories::save_trajectory_as;
         }
         while let Ok(event) = progress_rx.try_recv() {
             assert!(!matches!(event, SubchatProgress::ToolStarted { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_code_prefixed_calls_are_checked_under_their_internal_names() {
+        let ccx = abort_test_ccx().await;
+        let mut assistant = ChatMessage::new("assistant".into(), "".into());
+        assistant.tool_calls = Some(
+            [
+                (
+                    "t_python",
+                    r#"{"code":"print(1)","run_in_background":true}"#,
+                ),
+                ("t_worktree_create", "{}"),
+                ("t_merge_worktree", "{}"),
+                ("t_shell", "{}"),
+            ]
+            .into_iter()
+            .map(|(name, arguments)| {
+                serde_json::from_value(serde_json::json!({
+                    "id": name, "type": "function", "function": {"name": name, "arguments": arguments}
+                }))
+                .unwrap()
+            })
+            .collect(),
+        );
+        let result = super::execute_pending_tool_calls(
+            ccx,
+            "model",
+            "agent",
+            vec![assistant],
+            &ToolsPolicy::None,
+            0,
+            super::AUXILIARY_TEXT_STEPS,
+            true,
+            None,
+            false,
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let results: Vec<_> = result
+            .iter()
+            .filter(|message| message.role == "tool")
+            .collect();
+        assert_eq!(results.len(), 4);
+        let python = results
+            .iter()
+            .find(|message| message.tool_call_id == "t_python")
+            .unwrap();
+        assert_eq!(python.tool_failed, Some(true));
+        assert_eq!(
+            python.content.content_text_only(),
+            "This subchat only supports foreground Python computation"
+        );
+        for (id, internal, error) in [
+            ("t_worktree_create", "worktree_create", "tool_unavailable"),
+            ("t_merge_worktree", "worktree_merge", "tool_unavailable"),
+            ("t_shell", "shell", "tool_does_not_exist"),
+        ] {
+            let result = results
+                .iter()
+                .find(|message| message.tool_call_id == id)
+                .unwrap();
+            assert_eq!(result.tool_failed, Some(true), "{id}");
+            assert_eq!(result.extra["error_kind"], error, "{id}");
+            let text = result.content.content_text_only();
+            assert!(
+                text.contains(&format!("\"tool\":\"{internal}\"")),
+                "{id}: {text}"
+            );
         }
     }
 

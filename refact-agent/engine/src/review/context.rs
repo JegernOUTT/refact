@@ -728,7 +728,8 @@ pub async fn set_context(
         s.emit(ChatEvent::ThreadUpdated {
             params: serde_json::json!({"worktree":worktree}),
         });
-        s.add_message(crate::chat::queue::worktree_activation_message(&worktree));
+        s.queue_post_tool_side_effect(crate::chat::queue::worktree_activation_message(&worktree));
+        s.drain_post_tool_side_effects();
         s.increment_version();
         s.touch();
     }

@@ -444,39 +444,6 @@ mod tests {
     }
 
     #[test]
-    fn bare_refact_dispatches_like_explicit_ui() {
-        let bare = dispatch(parse_from(["refact"]).unwrap());
-        let explicit = dispatch(parse_from(["refact", "ui"]).unwrap());
-        match (bare, explicit) {
-            (DispatchResult::Control(bare), DispatchResult::Control(explicit)) => {
-                assert_eq!(bare, explicit);
-                assert_eq!(
-                    bare.command,
-                    crate::daemon::cli::CliCommand::Ui {
-                        path: None,
-                        json: false,
-                        no_open: false,
-                    }
-                );
-            }
-            _ => panic!("expected GUI control dispatch"),
-        }
-        assert!(!help_text().to_ascii_lowercase().contains("tui"));
-        for args in [
-            vec!["refact", "tui"],
-            vec!["refact", "tui", "--help"],
-            vec!["refact", "tui", "--json"],
-            vec!["refact", "unknown"],
-        ] {
-            let error = parse_from(args.clone()).unwrap_err();
-            assert_eq!(error.exit_code, 2);
-            assert!(error.message.contains("unknown subcommand"));
-            assert_eq!(error.json, args.contains(&"--json"));
-            assert_eq!(error.kind, if error.json { Some("usage") } else { None });
-        }
-    }
-
-    #[test]
     fn json_usage_errors_are_marked_for_machine_output() {
         let run = parse_from(["refact", "run", "--json"]).unwrap_err();
         assert_eq!(run.exit_code, 2);

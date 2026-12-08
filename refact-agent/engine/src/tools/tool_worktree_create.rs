@@ -170,7 +170,8 @@ impl Tool for ToolWorktreeCreate {
                     params: json!({"worktree":worktree}),
                 });
                 let activation = crate::chat::queue::worktree_activation_message(&worktree);
-                session.add_message(activation);
+                session.queue_post_tool_side_effect(activation);
+                session.drain_post_tool_side_effects();
                 session.increment_version();
                 session.touch();
             }
@@ -241,6 +242,62 @@ mod tests {
         .await;
         let service = WorktreeService::new(cache, source).unwrap();
         (temp, Arc::new(Mutex::new(context)), session, service)
+    }
+
+    #[tokio::test]
+    async fn worktree_notice_waits_until_its_tool_batch_is_answered() {
+        let (_temp, context, session, _service) = fixture().await;
+        let call = |id: &str, name: &str| crate::call_validation::ChatToolCall {
+            id: id.into(),
+            index: None,
+            function: crate::call_validation::ChatToolFunction {
+                name: name.into(),
+                arguments: "{}".into(),
+            },
+            tool_type: "function".into(),
+            extra_content: None,
+            started_at_ms: None,
+            completed_at_ms: None,
+        };
+        let assistant_index = {
+            let mut session = session.lock().await;
+            let mut assistant = ChatMessage::new("assistant".into(), String::new());
+            assistant.tool_calls = Some(vec![
+                call("goal", "set_goal"),
+                call("create", "worktree_create"),
+            ]);
+            session.add_message(assistant);
+            session.messages.len() - 1
+        };
+        let (_, results) = ToolWorktreeCreate
+            .tool_execute(context.clone(), &"create".into(), &HashMap::new())
+            .await
+            .unwrap();
+        let mut session = session.lock().await;
+        assert_eq!(session.messages.len(), assistant_index + 1);
+        session.add_message(ChatMessage {
+            role: "tool".into(),
+            tool_call_id: "goal".into(),
+            content: ChatContent::SimpleText("{}".into()),
+            ..Default::default()
+        });
+        for result in results {
+            let ContextEnum::ChatMessage(result) = result else {
+                panic!("tool result missing")
+            };
+            session.add_message(result);
+        }
+        session.drain_post_tool_side_effects();
+        let (answered, _) =
+            crate::chat::delivery::tool_window_tail(&session.messages, assistant_index);
+        assert!(
+            answered.contains("goal") && answered.contains("create"),
+            "{answered:?}"
+        );
+        assert_eq!(
+            session.messages.last().unwrap().tool_call_id,
+            "worktree_enabled"
+        );
     }
 
     #[tokio::test]
