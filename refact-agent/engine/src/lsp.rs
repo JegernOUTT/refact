@@ -95,7 +95,7 @@ pub(crate) fn workspace_roots_changed(current: &[PathBuf], next: &[PathBuf]) -> 
 }
 
 fn workspace_lease_root(gcx: &Arc<GlobalContext>, root: &PathBuf) -> PathBuf {
-    crate::daemon::lock::normalize_workspace_roots(
+    crate::host::lock::normalize_workspace_roots(
         gcx.cache_dir.as_path(),
         std::slice::from_ref(root),
     )
@@ -188,7 +188,7 @@ fn acquire_workspace_leases_blocking(
             outcome.accepted.push(root.clone());
             continue;
         }
-        match crate::daemon::lock::try_acquire_workspace_lease(&key, &info) {
+        match crate::host::lock::try_acquire_workspace_lease(&key, &info) {
             Ok(lease) => {
                 leases.insert(lease);
                 outcome.newly_acquired.push(key);
@@ -203,12 +203,12 @@ fn acquire_workspace_leases_blocking(
             Err(error) => {
                 tracing::error!("{error}; refusing to serve this workspace folder");
                 let reason = match &error {
-                    crate::daemon::lock::WorkspaceLeaseError::Busy(conflict) => {
+                    crate::host::lock::WorkspaceLeaseError::Busy(conflict) => {
                         WorkspaceRootRejection::Busy {
                             holder: conflict.holder_description(),
                         }
                     }
-                    crate::daemon::lock::WorkspaceLeaseError::Io {
+                    crate::host::lock::WorkspaceLeaseError::Io {
                         error, ..
                     } => WorkspaceRootRejection::LeaseUnavailable {
                         error: error.to_string(),
@@ -964,8 +964,8 @@ mod tests {
     impl LspLocksDirGuard {
         fn set() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let previous = std::env::var_os(crate::daemon::lock::ENGINE_LOCKS_DIR_ENV);
-            std::env::set_var(crate::daemon::lock::ENGINE_LOCKS_DIR_ENV, dir.path());
+            let previous = std::env::var_os(crate::host::lock::ENGINE_LOCKS_DIR_ENV);
+            std::env::set_var(crate::host::lock::ENGINE_LOCKS_DIR_ENV, dir.path());
             Self {
                 previous,
                 _dir: dir,
@@ -976,8 +976,8 @@ mod tests {
     impl Drop for LspLocksDirGuard {
         fn drop(&mut self) {
             match self.previous.take() {
-                Some(value) => std::env::set_var(crate::daemon::lock::ENGINE_LOCKS_DIR_ENV, value),
-                None => std::env::remove_var(crate::daemon::lock::ENGINE_LOCKS_DIR_ENV),
+                Some(value) => std::env::set_var(crate::host::lock::ENGINE_LOCKS_DIR_ENV, value),
+                None => std::env::remove_var(crate::host::lock::ENGINE_LOCKS_DIR_ENV),
             }
         }
     }
@@ -1043,9 +1043,9 @@ mod tests {
         let busy = tempfile::tempdir().unwrap();
         let free_root = crate::files_correction::canonical_path(free.path().to_string_lossy());
         let busy_root = crate::files_correction::canonical_path(busy.path().to_string_lossy());
-        let blocker = crate::daemon::lock::try_acquire_workspace_lease(
+        let blocker = crate::host::lock::try_acquire_workspace_lease(
             &workspace_lease_root(&gcx, &busy_root),
-            &crate::daemon::lock::WorkspaceLeaseInfo::for_current_process(9101, 9102, "refact-lsp"),
+            &crate::host::lock::WorkspaceLeaseInfo::for_current_process(9101, 9102, "refact-lsp"),
         )
         .unwrap();
 
@@ -1078,9 +1078,9 @@ mod tests {
         let gcx = make_lease_test_gcx(true).await;
         let busy = tempfile::tempdir().unwrap();
         let busy_root = crate::files_correction::canonical_path(busy.path().to_string_lossy());
-        let blocker = crate::daemon::lock::try_acquire_workspace_lease(
+        let blocker = crate::host::lock::try_acquire_workspace_lease(
             &workspace_lease_root(&gcx, &busy_root),
-            &crate::daemon::lock::WorkspaceLeaseInfo::for_current_process(9301, 9302, "refact-lsp"),
+            &crate::host::lock::WorkspaceLeaseInfo::for_current_process(9301, 9302, "refact-lsp"),
         )
         .unwrap();
 
@@ -1106,7 +1106,7 @@ mod tests {
         assert_eq!(outcome.accepted, vec![free_root.clone()]);
         assert!(outcome.rejected.is_empty());
         assert!(
-            crate::daemon::lock::probe_workspace_lease(&workspace_lease_root(&gcx, &free_root))
+            crate::host::lock::probe_workspace_lease(&workspace_lease_root(&gcx, &free_root))
                 .is_some(),
             "the lease must actually be held"
         );
@@ -1117,7 +1117,7 @@ mod tests {
 
         release_workspace_leases(&gcx, std::slice::from_ref(&free_root));
         assert!(
-            crate::daemon::lock::probe_workspace_lease(&workspace_lease_root(&gcx, &free_root))
+            crate::host::lock::probe_workspace_lease(&workspace_lease_root(&gcx, &free_root))
                 .is_none()
         );
     }

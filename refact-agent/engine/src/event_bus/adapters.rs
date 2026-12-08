@@ -99,7 +99,7 @@ fn in_project(session: &ChatSession, project_dirs: &[std::path::PathBuf]) -> boo
     }
 }
 
-pub(crate) fn start(app: AppState) {
+pub fn start(app: AppState) {
     {
         let state = app.gcx.event_bus_notifications.lock();
         let _ = app.gcx.event_bus.replace(

@@ -231,7 +231,7 @@ impl OperatorStore {
             .map_err(|_| OperatorStoreError::CorruptSchema("invalid retained supervision budget"))
     }
 
-    pub(crate) fn read_document_policy_snapshot(
+    pub fn read_document_policy_snapshot(
         root: &Path,
         identity: &ProjectIdentity,
     ) -> Result<(super::operator_observability::PolicySnapshot, usize), OperatorStoreError> {
@@ -532,7 +532,7 @@ impl OperatorStore {
         self.put_document_inner(namespace, id, value, revision, None, false, false, true)
     }
 
-    pub(crate) fn reserve_native_documents(
+    pub fn reserve_native_documents(
         &mut self,
         producer: &str,
         id: &str,
@@ -543,7 +543,7 @@ impl OperatorStore {
 
     /// Only a native producer holding the exact reservation can consume its credit.
     /// Unlike the final terminal write, this does not release sibling slots.
-    pub(crate) fn put_reserved_document<T: Serialize + DeserializeOwned + Clone>(
+    pub fn put_reserved_document<T: Serialize + DeserializeOwned + Clone>(
         &mut self,
         producer: &str,
         producer_id: &str,

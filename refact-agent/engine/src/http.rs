@@ -44,7 +44,7 @@ pub(crate) fn resolve_http_bind_addr(
     Ok(SocketAddr::new(ip, port))
 }
 
-pub(crate) const MDNS_SERVICE_TYPE: &str = "_refact-lsp._tcp.local.";
+pub const MDNS_SERVICE_TYPE: &str = "_refact-lsp._tcp.local.";
 
 #[derive(Clone, Debug, Default)]
 pub struct GuiPublicOriginCandidates {
@@ -103,7 +103,7 @@ pub(crate) fn local_lan_ipv4_hosts() -> Vec<Ipv4Addr> {
     preferred
 }
 
-pub(crate) fn gui_public_origin_candidates(port: u16) -> GuiPublicOriginCandidates {
+pub fn gui_public_origin_candidates(port: u16) -> GuiPublicOriginCandidates {
     let mut origins = Vec::new();
     for ip in local_lan_ipv4_hosts() {
         origins.push(format!("http://{ip}:{port}"));
@@ -117,7 +117,7 @@ pub(crate) fn gui_public_origin_candidates(port: u16) -> GuiPublicOriginCandidat
     }
 }
 
-pub(crate) fn local_mdns_host_name() -> String {
+pub fn local_mdns_host_name() -> String {
     let hostname = hostname::get()
         .ok()
         .and_then(|value| value.into_string().ok())
@@ -127,7 +127,7 @@ pub(crate) fn local_mdns_host_name() -> String {
     format!("{hostname}.local.")
 }
 
-pub(crate) fn local_mdns_browser_host() -> String {
+pub fn local_mdns_browser_host() -> String {
     local_mdns_host_name().trim_end_matches('.').to_string()
 }
 

@@ -145,7 +145,7 @@ fn live<'a>(
                 .map(|(id, s)| (id.clone(), s.clone()))
                 .collect()
         };
-        let now = crate::daemon::state::now_ms();
+        let now = crate::host::clock::now_ms();
         let mut rows = Vec::new();
         let mut generating = 0;
         for (id, session) in loaded {

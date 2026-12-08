@@ -67,7 +67,7 @@ cargo build
 cargo run -- --http-port 8001 --lsp-port 8002 --logs-stderr --workspace-folder ../..
 ```
 
-Useful current engine flags are defined in `refact-agent/engine/src/global_context.rs` and wired through `refact-agent/engine/src/main.rs`/`src/lib.rs`:
+Useful current engine flags are defined in `refact-agent/engine/src/global_context.rs` and wired through `refact-agent/engine/crates/refact-app/src/main.rs`/`src/lib.rs`:
 
 - `--http-port 8001` starts the local HTTP API used by the GUI and IDE integrations.
 - `--lsp-port 8002` starts a TCP LSP server; use `--lsp-stdin-stdout 1` for stdio LSP mode instead.

@@ -3033,7 +3033,7 @@ fn with_trajectory_index_file_lock<T>(
     operation: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     let lock_path = dir.join(format!(".{TRAJECTORY_INDEX_FILE}.lock"));
-    let lock = crate::daemon::lock::open_lock(&lock_path).map_err(|error| {
+    let lock = crate::host::lock::open_lock(&lock_path).map_err(|error| {
         format!(
             "Failed to open trajectory index lock {:?}: {error}",
             lock_path
@@ -3048,17 +3048,17 @@ fn with_trajectory_index_file_lock<T>(
     };
     let deadline = Instant::now() + timeout;
     loop {
-        match crate::daemon::lock::try_lock(&mut lock) {
+        match crate::host::lock::try_lock(&mut lock) {
             Ok(_guard) => {
                 finish_coordinator_span(lock_wait_span, PerfOutcome::Success, None);
                 return operation();
             }
             Err(error)
-                if crate::daemon::lock::is_already_locked(&error) && Instant::now() < deadline =>
+                if crate::host::lock::is_already_locked(&error) && Instant::now() < deadline =>
             {
                 std::thread::sleep(retry);
             }
-            Err(error) if crate::daemon::lock::is_already_locked(&error) => {
+            Err(error) if crate::host::lock::is_already_locked(&error) => {
                 finish_coordinator_span(lock_wait_span, PerfOutcome::Failure, None);
                 return Err(format!(
                     "Timed out waiting for trajectory index lock {:?}",
@@ -6410,9 +6410,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("trajectories");
         let path = write_trajectory(&dir, "chat-1", "One", "agent").await;
-        let blocker = crate::daemon::lock::open_lock(&dir.join(".index.json.lock")).unwrap();
+        let blocker = crate::host::lock::open_lock(&dir.join(".index.json.lock")).unwrap();
         let mut blocker = blocker;
-        let blocker_guard = crate::daemon::lock::try_lock(&mut blocker).unwrap();
+        let blocker_guard = crate::host::lock::try_lock(&mut blocker).unwrap();
         let coordinator = TrajectoryIndexCoordinator::with_timing(
             Duration::from_millis(25),
             Duration::from_millis(5),
@@ -6859,9 +6859,9 @@ mod tests {
             .await
             .unwrap();
 
-        let blocker = crate::daemon::lock::open_lock(&dir.join(".index.json.lock")).unwrap();
+        let blocker = crate::host::lock::open_lock(&dir.join(".index.json.lock")).unwrap();
         let mut blocker = blocker;
-        let _guard = crate::daemon::lock::try_lock(&mut blocker).unwrap();
+        let _guard = crate::host::lock::try_lock(&mut blocker).unwrap();
         let fast = TrajectoryIndexCoordinator::with_timing(
             Duration::from_millis(25),
             Duration::from_millis(5),
@@ -7757,8 +7757,8 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let blocker = tokio::task::spawn_blocking(move || {
             let mut lock =
-                crate::daemon::lock::open_lock(&lock_dir.join(".index.json.lock")).unwrap();
-            let _guard = crate::daemon::lock::try_lock(&mut lock).unwrap();
+                crate::host::lock::open_lock(&lock_dir.join(".index.json.lock")).unwrap();
+            let _guard = crate::host::lock::try_lock(&mut lock).unwrap();
             ready_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });

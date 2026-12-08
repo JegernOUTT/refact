@@ -442,7 +442,7 @@ fn resources<'a>(
     Box::pin(async move {
         let pid = std::process::id();
         let sample = tokio::task::spawn_blocking(move || {
-            crate::daemon::resources::worker_resources(&[pid]).remove(&pid)
+            crate::host::resources::worker_resources(&[pid]).remove(&pid)
         })
         .await
         .map_err(failed)?

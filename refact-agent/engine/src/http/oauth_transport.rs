@@ -15,7 +15,7 @@ pub(crate) fn require_secure_exchange(headers: &HeaderMap) -> Result<(), Scratch
 }
 
 fn is_secure_browser_origin(value: &str) -> bool {
-    if crate::daemon::auth::origin_is_trusted_ide_webview(value) {
+    if crate::host::auth_tokens::origin_is_trusted_ide_webview(value) {
         return true;
     }
     let Ok(url) = url::Url::parse(value) else {

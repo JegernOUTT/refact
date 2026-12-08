@@ -12,6 +12,8 @@ import sys
 NIGHTLY = "nightly-2026-11-04"
 ENGINE = Path(__file__).resolve().parents[2] / "refact-agent" / "engine"
 MIN_MEMORY = 48 * 1024**3
+# The refact-lsp binary lives in the refact-app crate; the refact-lsp package is the library.
+BINARY_PACKAGE = "refact-app"
 
 
 def positive(value: str) -> int:
@@ -110,7 +112,8 @@ def plan(args, environ):
     if not target.is_relative_to(ENGINE.resolve()):
         raise ValueError("target directory resolves outside this checkout's engine")
     command = ["cargo"] + ([f"+{toolchain}"] if toolchain else [])
-    command += ["rustc" if experimental else args.mode, "-p", args.package]
+    package = BINARY_PACKAGE if args.mode == "build" else args.package
+    command += ["rustc" if experimental else args.mode, "-p", package]
     command += ["--bin", "refact-lsp"] if args.mode == "build" else ["--lib"]
     command += ["--locked", "--jobs", str(args.jobs), "--target-dir", str(target)]
     if args.offline:

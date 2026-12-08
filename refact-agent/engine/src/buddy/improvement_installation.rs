@@ -106,7 +106,7 @@ pub fn validate_spec(
     }
     Ok(())
 }
-pub(crate) fn daemon_grant(grant: &ExactActionGrant, id: &str) -> bool {
+pub fn daemon_grant(grant: &ExactActionGrant, id: &str) -> bool {
     use refact_buddy_core::operator_types::NativeSourceKind;
     grant.recovery_execution_id.is_none()
         && grant.native_rights.is_none()
@@ -640,7 +640,7 @@ type CanaryOutput = (
 );
 #[cfg(target_os = "linux")]
 #[async_trait::async_trait]
-pub(crate) trait CanaryExecutor: Send + Sync {
+pub trait CanaryExecutor: Send + Sync {
     fn runtime_snapshot(
         &self,
         bytes: &[u8],
@@ -908,7 +908,7 @@ impl DaemonInstallationAdapter {
 /// Native observation changes only an already durable restart intent. A pathname
 /// digest, old generation, or the candidate digest after recovery is insufficient.
 #[cfg(target_os = "linux")]
-pub(crate) fn reconcile_running(
+pub fn reconcile_running(
     record: &mut InstallationRecord,
     generation: &str,
     kernel_digest: &str,
@@ -936,7 +936,7 @@ pub(crate) fn reconcile_running(
 
 /// Only constructed by the daemon after its native drain fence and user auth.
 #[cfg(target_os = "linux")]
-pub(crate) struct DaemonInstallationAdapter {
+pub struct DaemonInstallationAdapter {
     pub registry: std::sync::Arc<dyn CanaryExecutor>,
     pub shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub runtime: crate::buddy::outcome_runtime::OutcomeRuntime,
@@ -1087,8 +1087,8 @@ impl crate::buddy::resources::AsyncResourceAdapter for DaemonInstallationAdapter
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) mod tests {
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+pub mod tests {
     use super::*;
     fn contract() -> serde_json::Value {
         serde_json::from_str(include_str!(
@@ -1096,7 +1096,7 @@ pub(crate) mod tests {
         ))
         .unwrap()
     }
-    pub(crate) async fn seed(
+    pub async fn seed(
         runtime: &crate::buddy::outcome_runtime::OutcomeRuntime,
         target: &std::path::Path,
     ) -> (InstallationDraft, ActionSpec) {

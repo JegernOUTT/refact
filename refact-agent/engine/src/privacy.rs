@@ -19,8 +19,8 @@ pub mod classification_cache;
 pub mod destinations;
 pub(crate) mod filename_filter;
 pub mod records;
-#[cfg(test)]
-pub(crate) mod scope_refusal_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod scope_refusal_tests;
 
 pub use refact_core::privacy_types::{FilePrivacyLevel, FilePrivacySettings, PrivacySettings};
 pub use refact_privacy::{PolicyLoad, PrivacyPolicy};
@@ -290,7 +290,7 @@ fn managed_worktree_roots(cache_dir: &Path) -> [PathBuf; 3] {
 
 /// Resolve a submitted workspace root without letting a managed spelling enroll an ordinary
 /// project. Do this before storing only the canonical path in the workspace root set.
-pub(crate) fn resolve_submitted_workspace_root(
+pub fn resolve_submitted_workspace_root(
     cache_dir: &Path,
     submitted: &Path,
 ) -> Result<PathBuf, String> {
@@ -301,7 +301,7 @@ pub(crate) fn resolve_submitted_workspace_root(
 
 /// For callers that already require strict filesystem resolution. Validate the very same
 /// resolved path the caller will use, rather than resolving an admitted spelling again.
-pub(crate) fn check_submitted_workspace_root(
+pub fn check_submitted_workspace_root(
     cache_dir: &Path,
     submitted: &Path,
     resolved: &Path,
@@ -812,7 +812,7 @@ pub(crate) fn publish_test_scope(
     FilenameSnapshot::publish(gcx, &load, &scope);
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn publish_test_filename_inputs(gcx: &GlobalContext) {
     let scope = PolicyWorkspace::capture(gcx).unwrap();
     let load = gcx.privacy_policy_load.read().unwrap();

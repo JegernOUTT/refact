@@ -224,7 +224,7 @@ impl Views {
     pub fn check(&mut self, id: Uuid, token: Option<&str>) -> Result<View, String> {
         self.prune();
         let view = self.entries.get(&id).ok_or("view expired or unavailable")?;
-        if !token.is_some_and(|t| crate::daemon::auth::token_matches(t, &view.token)) {
+        if !token.is_some_and(|t| crate::host::auth_tokens::token_matches(t, &view.token)) {
             return Err("invalid view credential".into());
         }
         Ok(view.clone())

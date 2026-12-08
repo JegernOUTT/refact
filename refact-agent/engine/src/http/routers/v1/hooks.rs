@@ -9,7 +9,7 @@ use crate::app_state::AppState;
 use crate::chat::get_or_create_session_with_trajectory;
 use crate::chat::internal_roles::{event, EventSubkind};
 use crate::custom_error::ScratchError;
-use crate::daemon::auth::token_matches;
+use crate::host::auth_tokens::token_matches;
 use crate::scheduler::{
     active_durable_cron_store, delivery_from_value, push_from_value, session_cron_store, Action,
     AgentTarget, CronRunner, CronStore, Delivery, Job, Trigger,
@@ -108,7 +108,7 @@ fn authorize_worker_hook(app: &AppState, headers: &HeaderMap) -> Result<(), Scra
     let Some(expected) = app.gcx.cmdline.daemon_auth_token.as_deref() else {
         return Ok(());
     };
-    let actual = crate::daemon::auth::bearer_token_from_headers(headers);
+    let actual = crate::host::auth_tokens::bearer_token_from_headers(headers);
     if actual
         .map(|actual| token_matches(actual, expected))
         .unwrap_or(false)

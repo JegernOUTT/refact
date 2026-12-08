@@ -121,7 +121,7 @@ fn principal(
         return Ok((Principal::new("observation".into()), Access::Observation));
     }
     if peer.is_some_and(|a| a.ip().is_loopback())
-        && crate::daemon::auth::bearer_token_from_headers(headers)
+        && crate::host::auth_tokens::bearer_token_from_headers(headers)
             .is_some_and(event_bus::broker_authorized)
     {
         return Ok((

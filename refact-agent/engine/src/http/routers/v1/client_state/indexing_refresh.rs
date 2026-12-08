@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use crate::app_state::AppState;
 
 const ROUTE: &str = "/indexing/refresh";
-pub(crate) const INDEXING_REFRESH_PATH: &str = "/v1/indexing/refresh";
+pub const INDEXING_REFRESH_PATH: &str = "/v1/indexing/refresh";
 const COOLDOWN: Duration = Duration::from_secs(2);
 
 #[derive(Default)]

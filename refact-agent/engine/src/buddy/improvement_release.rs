@@ -373,13 +373,13 @@ pub fn record_running(
     Ok(record)
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod tests {
     use super::*;
     /// Independent evaluation is fixture evidence, not a compiler/IDE certification.
     /// All candidate/proof checks and archive inspection/private staging remain real.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn evaluated_package(
+    pub async fn evaluated_package(
         runtime: &crate::buddy::outcome_runtime::OutcomeRuntime,
         target: HostTarget,
         version: &str,
@@ -703,7 +703,7 @@ pub(crate) mod tests {
         (draft, bytes)
     }
     #[cfg(target_os = "linux")]
-    pub(crate) fn package_manifest(
+    pub fn package_manifest(
         store: &OperatorStore,
         candidate: &improvement::CandidateRecord,
     ) -> String {

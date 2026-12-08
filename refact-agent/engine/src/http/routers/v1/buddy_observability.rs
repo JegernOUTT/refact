@@ -74,7 +74,7 @@ pub(crate) fn preview_policy_control(
     )
 }
 
-pub(crate) fn preview_policy_control_from_snapshot(
+pub fn preview_policy_control_from_snapshot(
     before: PolicySnapshot,
     current_charge: usize,
     project: ProjectIdentity,
@@ -112,7 +112,7 @@ pub(crate) fn preview_policy_control_from_snapshot(
 
 /// Called only after the daemon's separate Basic-user check and stopped-worker
 /// fence. The worker bearer route deliberately cannot call this mutation helper.
-pub(crate) fn confirm_policy_control(
+pub fn confirm_policy_control(
     store: &mut OperatorStore,
     project: &ProjectIdentity,
     worker: &WorkerIdentity,

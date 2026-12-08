@@ -221,9 +221,9 @@ pub fn authenticated_operator_request(
         .as_deref()
         .filter(|token| !token.is_empty())
         .ok_or("Authenticated operator transport is unavailable")?;
-    let actual = crate::daemon::auth::bearer_token_from_headers(headers)
+    let actual = crate::host::auth_tokens::bearer_token_from_headers(headers)
         .ok_or("Operator authorization required")?;
-    if !crate::daemon::auth::token_matches(actual, expected) {
+    if !crate::host::auth_tokens::token_matches(actual, expected) {
         return Err("Operator authorization required".into());
     }
     Ok(authenticated_operator_identity())

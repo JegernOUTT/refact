@@ -167,7 +167,7 @@ os.execv(sys.argv[1], sys.argv[1:])
             output.write('\n[dependencies]\nshadow-rs = ' + toml_value(self.runtime_shadow) + '\n[profile.ci-test]\ninherits = "dev"\ndebug = false\n')
         shutil.copyfile(ENGINE / "Cargo.lock", self.engine / "Cargo.lock")
         (self.engine / "build.rs").write_bytes(self.script)
-        for relative in ["build_support/runtime_version.rs", "build_support/gui_artifact.rs", "build_support/gui_artifact/trusted_controller.rs", "assets/chat/index.html", "src/daemon/web_picker.html"]:
+        for relative in ["build_support/runtime_version.rs", "build_support/gui_artifact.rs", "build_support/gui_artifact/trusted_controller.rs", "assets/chat/index.html"]:
             target = self.engine / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ENGINE / relative, target)

@@ -342,11 +342,11 @@ impl Default for EngineGlobalConfig {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static TEST_TEMP_DIRS: std::sync::OnceLock<std::sync::Mutex<Vec<PathBuf>>> =
     std::sync::OnceLock::new();
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn test_temp_dir_is_safe(path: &std::path::Path) -> bool {
     let Ok(path) = path.canonicalize() else {
         return false;
@@ -357,7 +357,7 @@ fn test_temp_dir_is_safe(path: &std::path::Path) -> bool {
     path != process_root && path.starts_with(process_root)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 extern "C" fn remove_test_temp_dirs_at_exit() {
     let Some(dirs) = TEST_TEMP_DIRS.get() else {
         return;
@@ -370,7 +370,7 @@ extern "C" fn remove_test_temp_dirs_at_exit() {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn register_test_temp_dir(path: &std::path::Path) -> bool {
     if !test_temp_dir_is_safe(path) {
         return false;
@@ -524,7 +524,7 @@ pub struct GlobalContext {
     pub(crate) mcp_events: crate::integrations::mcp::event_state::McpEventState,
     pub(crate) hook_catalog: crate::ext::hooks_catalog::HookCatalog,
     pub(crate) provider_oauth_attempts: crate::event_bus::provider_state::OAuthAttempts,
-    pub(crate) event_bus_instance_id: String,
+    pub event_bus_instance_id: String,
     pub(crate) draft_settings: crate::chat::draft_settings::DraftReceipts,
     pub(crate) event_bus_started: AtomicBool,
     pub(crate) http_listening: tokio::sync::watch::Sender<bool>,
@@ -616,7 +616,7 @@ pub struct GlobalContext {
     pub terminal_security_config: TerminalSecurityConfig,
     /// Exclusive per-workspace leases held for the whole engine lifetime; dropping the context
     /// closes the lock descriptors and lets another engine take over the workspace.
-    pub workspace_leases: Arc<StdMutex<crate::daemon::lock::WorkspaceLeaseSet>>,
+    pub workspace_leases: Arc<StdMutex<crate::host::lock::WorkspaceLeaseSet>>,
     pub(crate) lsp_workspace_lease_changes: AMutex<()>,
 }
 
@@ -1811,7 +1811,7 @@ pub async fn create_global_context(
     Ok((gcx, ask_shutdown_receiver))
 }
 
-#[cfg(any(test, feature = "bench"))]
+#[cfg(any(test, feature = "bench", feature = "test-support"))]
 pub mod tests {
     use super::*;
     #[cfg(test)]
@@ -2137,6 +2137,7 @@ pub mod tests {
         assert!(cfg.hooks.trusted_projects.is_empty());
     }
 
+    #[cfg(test)]
     #[tokio::test]
     #[serial_test::serial(runtime_settings)]
     async fn cli_workspace_returns_with_its_privacy_already_published() {
@@ -2163,6 +2164,7 @@ pub mod tests {
             "CLI root was visible without its privacy policy: {result:?}");
     }
 
+    #[cfg(test)]
     #[tokio::test]
     #[serial_test::serial(runtime_settings)]
     async fn two_engines_share_one_cache_dir() {
@@ -2557,8 +2559,13 @@ pub mod tests {
             task_monitor_changed: Default::default(),
             notification_events_tx: Some(tokio::sync::broadcast::channel(256).0),
             chat_sessions: crate::chat::create_sessions_map(),
+            #[cfg(test)]
             trajectory_index_coordinator: Arc::new(
                 crate::chat::trajectory_index::TrajectoryIndexCoordinator::new_with_local_listing_counters(),
+            ),
+            #[cfg(not(test))]
+            trajectory_index_coordinator: Arc::new(
+                crate::chat::trajectory_index::TrajectoryIndexCoordinator::new(),
             ),
             performance_telemetry: crate::chat::perf_diagnostics::process_telemetry(),
             voice_service: crate::voice::VoiceService::new(),

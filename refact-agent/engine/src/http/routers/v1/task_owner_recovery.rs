@@ -79,7 +79,7 @@ async fn authenticate(
     storage::validate_task_id(task).map_err(|_| forbidden())?;
     let cmdline = &app.gcx.cmdline;
     let receipt = headers
-        .get(crate::daemon::proxy::RECOVERY_OPERATOR_HEADER)
+        .get(crate::host::worker_forward::RECOVERY_OPERATOR_HEADER)
         .and_then(|header| header.to_str().ok())
         .and_then(|receipt| uuid::Uuid::parse_str(receipt).ok())
         .ok_or_else(forbidden)?;
@@ -93,7 +93,7 @@ async fn authenticate(
     daemon.set_path("/daemon/v1/internal/board-owner-recovery/operator");
     daemon.set_query(None);
     daemon.set_fragment(None);
-    let check = crate::daemon::proxy::RecoveryOperatorCheck {
+    let check = crate::host::worker_forward::RecoveryOperatorCheck {
         receipt,
         project: cmdline.project_id.clone(),
         operation: format!("{method} /v1/tasks/{task}/board/{suffix}"),

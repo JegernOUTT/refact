@@ -1036,7 +1036,7 @@ impl CronRunner {
             .insert(task.id.clone(), now + INVALID_TARGET_DEFER_MS);
     }
 
-    fn scheduled_fire_at_ms(&self, task: &Job, now: u64) -> Option<u64> {
+    pub fn scheduled_fire_at_ms(&self, task: &Job, now: u64) -> Option<u64> {
         if task.trigger_at_ms.is_none() && task.is_paused() {
             return None;
         }
@@ -1813,7 +1813,7 @@ fn auto_expired_notice_message(task: &Job) -> ChatMessage {
     )
 }
 
-pub(crate) fn scheduled_fire_at_ms(
+pub fn scheduled_fire_at_ms(
     task: &Job,
     now: u64,
     jitter_cfg: &JitterConfig,

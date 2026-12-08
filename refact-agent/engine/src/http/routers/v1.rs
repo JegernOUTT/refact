@@ -138,7 +138,7 @@ pub mod caps;
 pub(crate) mod chat_activity;
 pub mod chat_based_handlers;
 mod chat_modes;
-pub(crate) mod client_state;
+pub mod client_state;
 mod code_edit;
 pub mod code_intel;
 pub mod code_lens;

@@ -48,7 +48,9 @@ members = [
     "crates/refact-review-core",
     "crates/refact-self-update",
     "crates/refact-privacy",
+    "crates/refact-app",
 ]
+default-members = [".", "crates/refact-app"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -261,46 +263,18 @@ name = "refact_lsp"
 path = "src/lib.rs"
 
 [[bin]]
-name = "refact-lsp"
-path = "src/main.rs"
-test = false
-bench = false
-
-[[bin]]
-name = "mcp_echo_server"
-path = "src/bin/mcp_echo_server.rs"
-
-[[bin]]
 name = "concurrent_chat_bench"
 path = "tools/concurrent_chat_bench.rs"
 test = false
 bench = false
 required-features = ["bench"]
 
-[[bin]]
-name = "refact"
-path = "src/bin/refact.rs"
-test = false
-bench = false
-
-[[test]]
-name = "it"
-path = "tests/it/main.rs"
-
-[[test]]
-name = "daemon_proxy"
-path = "tests/it/daemon_proxy.rs"
-test = true
-
-[[test]]
-name = "daemon_supervisor"
-path = "tests/it/daemon_supervisor.rs"
-
 [[test]]
 name = "gui_artifact"
 path = "build_support/gui_artifact_tests.rs"
 
 [features]
+test-support = []
 default = ["voice"]
 voice = ["refact-voice/voice"]
 bench = []
@@ -456,7 +430,6 @@ tracing-appender = "0.2.3"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tree-sitter.workspace = true
 tree-sitter-bash.workspace = true
-unicode-width.workspace = true
 # SSE event decoding for the legacy MCP HTTP+SSE client transport (same crate rmcp uses internally).
 sse-stream = "0.2"
 url.workspace = true

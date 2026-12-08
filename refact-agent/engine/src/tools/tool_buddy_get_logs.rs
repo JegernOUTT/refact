@@ -185,7 +185,7 @@ pub fn is_log_candidate(name: &str) -> bool {
     lower.ends_with(".log")
         || lower.contains("refact")
         || lower.starts_with("rustbinary")
-        || crate::daemon::paths::is_project_worker_log_name(&lower)
+        || crate::host::paths::is_project_worker_log_name(&lower)
 }
 
 fn dir_has_log_candidate(dir: &std::path::Path) -> bool {
@@ -220,7 +220,7 @@ fn dir_has_worker_log(dir: &std::path::Path) -> bool {
                     .map(|name| {
                         let lower = name.to_ascii_lowercase();
                         lower.starts_with("worker-") && lower.ends_with(".log")
-                            || crate::daemon::paths::is_project_worker_log_name(&lower)
+                            || crate::host::paths::is_project_worker_log_name(&lower)
                     })
                     .unwrap_or(false)
         })
@@ -233,7 +233,7 @@ fn log_tier(path: &std::path::Path) -> u8 {
         .and_then(|name| name.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let is_owned_worker_log = crate::daemon::paths::is_project_worker_log_name(&name);
+    let is_owned_worker_log = crate::host::paths::is_project_worker_log_name(&name);
     if name.starts_with("worker-") || (is_owned_worker_log && name.ends_with(".log")) {
         4
     } else if is_owned_worker_log {
@@ -377,7 +377,7 @@ mod tests {
         let classic = cache.path().join("logs");
         let daemon = cache.path().join("daemon");
         let logs = daemon.join("logs");
-        let active = crate::daemon::paths::project_worker_log_path(&daemon, "id", cache.path());
+        let active = crate::host::paths::project_worker_log_path(&daemon, "id", cache.path());
         let rotation = logs.join(format!(
             "{}.1",
             active.file_name().unwrap().to_str().unwrap()

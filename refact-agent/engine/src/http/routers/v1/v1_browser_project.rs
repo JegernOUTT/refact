@@ -54,7 +54,7 @@ pub(crate) mod frames;
 mod input_activity_tests;
 #[cfg(test)]
 mod route_guard_tests;
-pub(crate) mod shell;
+pub mod shell;
 mod status_cache;
 #[cfg(test)]
 mod tool_viewport_tests;

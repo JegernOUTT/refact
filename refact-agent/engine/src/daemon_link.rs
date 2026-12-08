@@ -291,7 +291,7 @@ async fn publish_supervision_projection(
         else {
             return Err("Buddy project root is not open in this workspace".into());
         };
-        let report = crate::daemon::buddy_reconciliation::WorkerProjection {
+        let report = crate::host::worker_projection::WorkerProjection {
             project_id: gcx.cmdline.project_id.clone(),
             canonical_root,
             pid: std::process::id(),

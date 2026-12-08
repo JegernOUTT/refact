@@ -59,7 +59,7 @@ fn guard(headers: &HeaderMap, token: Option<&str>) -> Result<(), StatusCode> {
             .get("x-refact-observation-token")
             .and_then(|v| v.to_str().ok())
             .filter(|_| headers.get_all("x-refact-observation-token").iter().count() == 1)
-            .is_some_and(|value| crate::daemon::auth::token_matches(value, token))
+            .is_some_and(|value| crate::host::auth_tokens::token_matches(value, token))
         {
             return Err(StatusCode::UNAUTHORIZED);
         }
@@ -153,7 +153,7 @@ pub async fn live(
         }
         sessions.values().cloned().collect::<Vec<_>>()
     };
-    let now = crate::daemon::state::now_ms();
+    let now = crate::host::clock::now_ms();
     let mut chats = Vec::new();
     for session in loaded {
         let session = session

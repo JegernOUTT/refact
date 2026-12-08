@@ -35,7 +35,6 @@ fn main() {
     for path in [
         "build_support",
         "assets/chat/index.html",
-        "src/daemon/web_picker.html",
     ] {
         println!("cargo:rerun-if-changed={path}");
     }

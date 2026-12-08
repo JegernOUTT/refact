@@ -46,8 +46,10 @@ crates/
   refact-git-intel/          — churn, coupling, blame, provenance, change-risk signals
   refact-python-catalog/     — effective tool catalog to Python bindings and type descriptions
   refact-python-kernel/      — Monty worker, framed protocol, HostFs, client and snapshots
+  refact-app/                — binaries (refact-lsp, refact, mcp_echo_server), daemon, CLI dispatch and the Rust `tests/it` harness; depends on refact-lsp
 src/
-  main.rs              — entry point, CLI (--http-port, --lsp-stdin-stdout, etc.)
+  lib.rs               — refact-lsp library root: worker startup (`run_with_cmdline`), CLI flags wiring
+  host/                — host utilities shared by the worker and the daemon (locks, paths, logging, auth tokens, worker-forward headers)
   global_context.rs    — SharedGlobalContext, command-line flags, shared CodeGraph handles
   lsp.rs               — tower-lsp LanguageServer impl
   http/routers/v1/     — 50+ endpoint modules including CodeGraph and RagStatus status/search routes
@@ -69,12 +71,10 @@ src/
   postprocessing/      — token-aware truncation and context-file prioritization
   agentic/             — commit messages, agentic edit flows
   buddy/               — Buddy agent runtime (actor, jobs, observers, chat_reactions, diagnostics)
-  daemon/              — headless daemon (CLI, client, auth, config, chat client)
   exec/                — unified exec runtime (PTY, spawn, registry, spill)
   scheduler/           — cron expression, delivery, exec actions, jitter
   ext/                 — extensions marketplace, hooks runner, competitor import
   at_commands/         — `@`-prefixed IDE commands (file, search, ast_definition, knowledge)
-  bin/refact.rs        — alternate entry point
 ```
 
 See [the staged crate-split plan](docs/crate-split-plan.md) for the target engine DAG, port boundaries, and migration sequence.
@@ -1051,7 +1051,7 @@ All foreground, background, service, and PTY exec spawns apply `EXEC_ENV_DEFAULT
 ## Testing
 
 - Follow `../../docs/rust-test-policy.md` for behavioral oracles, deterministic fixtures and critical-contract review. Obtain independent code review and execute affected tests, build and formatting checks; do not treat skipped feature/platform scenarios as validated.
-- **Integration tests in `tests/`**: live HTTP+SSE Python suites plus the Rust `tests/it` harness (daemon proxy/supervisor suites remain separate binaries because their process-global environment mutation is isolated with `serial_test`). Python helpers include `fake_worker.py` and `lsp_connect.py`; 7 `test_chat_session_*.py` files cover the chat session flow.
+- **Integration tests in `tests/`**: live HTTP+SSE Python suites plus the Rust `crates/refact-app/tests/it` harness (daemon proxy/supervisor suites remain separate binaries because their process-global environment mutation is isolated with `serial_test`). Python helpers include `fake_worker.py` and `lsp_connect.py`; 7 `test_chat_session_*.py` files cover the chat session flow.
 - **Rust unit tests**: `src/chat/tests.rs`, CodeGraph/parser tests, 50+ modules. `cargo test --lib`.
 - **Test data**: `tests/emergency_frog_situation/` — themed frog simulations for parsing edge cases.
 

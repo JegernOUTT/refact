@@ -14,7 +14,7 @@ use axum::{routing::get, Router};
 use crate::app_state::AppState;
 
 pub(crate) use hub::{ClientStateHub, Section, SectionUpdate};
-pub(crate) use indexing_refresh::INDEXING_REFRESH_PATH;
+pub use indexing_refresh::INDEXING_REFRESH_PATH;
 
 pub(crate) fn indexing_refresh_router() -> Router<AppState> {
     indexing_refresh::router()

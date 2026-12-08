@@ -17,7 +17,7 @@ mod downloads;
 pub(in crate::http::routers::v1) mod events;
 mod favicon;
 mod find;
-pub(crate) mod guard;
+pub mod guard;
 mod history;
 mod tab_target;
 mod uploads;

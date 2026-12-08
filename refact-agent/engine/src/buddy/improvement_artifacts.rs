@@ -339,7 +339,7 @@ pub struct GuiOwnerBinding {
     pub required_owner: String,
 }
 #[cfg(target_os = "linux")]
-pub(crate) fn gui_owner_binding(
+pub fn gui_owner_binding(
     store: &crate::buddy::operator_store::OperatorStore,
     gui: &super::CandidateRecord,
     owner: &super::CandidateRecord,

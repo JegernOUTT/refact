@@ -533,7 +533,7 @@ class InventoryTests(unittest.TestCase):
 
     def test_daemon_e2e_registration_requires_owned_runner(self):
         import re
-        directory = ci.ROOT / 'refact-agent/engine/tests/it'
+        directory = ci.ROOT / 'refact-agent/engine/crates/refact-app/tests/it'
         source = (directory / 'daemon_e2e.rs').read_text()
         modules = re.findall(r'^#\[path = "([^"\n]+)"\]\nmod (\w+);', source, re.MULTILINE)
         sources = [('', source)] + [(name + '::', (directory / path).read_text()) for path, name in modules]
@@ -1075,7 +1075,7 @@ class InventoryTests(unittest.TestCase):
         for source, manifest_relative, repository_path, container_path in [
             ('refact-agent/engine/crates/refact-self-update/src/public_release.rs', True,
              'tools/dev/ci_test_inventory.json', '/tools/dev/ci_test_inventory.json'),
-            ('refact-agent/engine/src/daemon/runtime_coordinator.rs', False,
+            ('refact-agent/engine/crates/refact-app/src/daemon/runtime_coordinator.rs', False,
              'packaging/runtime-compatibility.json', '/packaging/runtime-compatibility.json'),
         ]:
             text = (ci.ROOT / source).read_text()
@@ -1086,7 +1086,7 @@ class InventoryTests(unittest.TestCase):
                 host = os.path.normpath(str(ci.ROOT / 'refact-agent/engine/crates/refact-self-update') + relative)
             else:
                 relative = re.search(r'include_bytes!\(\s*"([^"]+)"', text).group(1)
-                base = Path('/project/src/daemon')
+                base = Path('/project/crates/refact-app/src/daemon')
                 resolved = os.path.normpath(base / relative)
                 host = os.path.normpath(ci.ROOT / source / '..' / relative)
             self.assertEqual(resolved, container_path)

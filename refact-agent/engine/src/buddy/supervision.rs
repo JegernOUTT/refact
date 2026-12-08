@@ -1794,7 +1794,7 @@ pub(crate) async fn reconcile_active(
 /// goal body, question answer, tool consent, or replayable command.
 pub(crate) async fn daemon_references(
     runtime: &OutcomeRuntime,
-) -> Result<Vec<crate::daemon::buddy_reconciliation::SupervisionRef>, String> {
+) -> Result<Vec<crate::host::worker_projection::SupervisionRef>, String> {
     let links = runtime
         .with_store(|store| {
             store.list_documents::<SupervisionLink>(LINKS, None, authority::MAX_MANDATES)
@@ -1815,7 +1815,7 @@ pub(crate) async fn daemon_references(
         {
             continue;
         }
-        refs.push(crate::daemon::buddy_reconciliation::SupervisionRef {
+        refs.push(crate::host::worker_projection::SupervisionRef {
             mandate_id: link.mandate_id,
             owner_epoch: link.owner_epoch,
             chat_id: link.chat_id,
@@ -1830,7 +1830,7 @@ pub(crate) async fn daemon_references(
 /// are rechecked in this worker; no durable reference is treated as a grant.
 pub(crate) async fn daemon_projection(
     app: &AppState,
-) -> Result<Vec<crate::daemon::buddy_reconciliation::SupervisionRef>, String> {
+) -> Result<Vec<crate::host::worker_projection::SupervisionRef>, String> {
     let runtime = super::operator_runtime::runtime(
         app,
         super::operator_runtime::OperatorCapability::Supervision,

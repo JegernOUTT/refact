@@ -28,11 +28,11 @@ class RustDevTests(unittest.TestCase):
         self.assertIn("unvalidated", warnings[0])
         self.assertNotIn("--", command)
         default_build = dev.plan(dev.arguments(["--mode", "build"]), {})
-        self.assertEqual(default_build[0][:6], ["cargo", "build", "-p", "refact-lsp", "--bin", "refact-lsp"])
+        self.assertEqual(default_build[0][:6], ["cargo", "build", "-p", "refact-app", "--bin", "refact-lsp"])
         self.assertIsNone(default_build[4])
         self.assertFalse(default_build[3])
         build = dev.plan(dev.arguments(["--mode", "build", "--toolchain", "stable", "--online"]), {})[0]
-        self.assertEqual(build[:7], ["cargo", "+stable", "build", "-p", "refact-lsp", "--bin", "refact-lsp"])
+        self.assertEqual(build[:7], ["cargo", "+stable", "build", "-p", "refact-app", "--bin", "refact-lsp"])
         self.assertNotIn("--offline", build)
 
     @patch.object(dev, "available_memory", return_value=dev.MIN_MEMORY)

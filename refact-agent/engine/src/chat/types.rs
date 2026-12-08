@@ -394,7 +394,7 @@ pub struct ChatSession {
     pub(crate) observations: super::observations::Observations,
     pub(crate) task_monitor_changed: Option<Arc<Notify>>,
     /// Trusted creation/restoration project; not request-editable thread metadata.
-    pub(crate) work_project_root: Option<std::path::PathBuf>,
+    pub work_project_root: Option<std::path::PathBuf>,
     pub(crate) restored_planner_path: Option<std::path::PathBuf>,
     /// The first preamble skipped project memories while the index was busy.
     pub(crate) memories_deferred: bool,

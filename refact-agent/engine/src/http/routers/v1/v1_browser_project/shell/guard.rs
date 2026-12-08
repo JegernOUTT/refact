@@ -8,9 +8,9 @@ use axum::middleware::Next;
 use axum::response::Response;
 
 use crate::app_state::AppState;
-use crate::daemon::{
-    auth::{origin_is_trusted_ide_webview, token_matches},
-    proxy::{worker_forward_token_from_env, WORKER_FORWARD_HEADER},
+use crate::host::{
+    auth_tokens::{origin_is_trusted_ide_webview, token_matches},
+    worker_forward::{worker_forward_token_from_env, WORKER_FORWARD_HEADER},
 };
 
 const FETCH_SITE: &str = "sec-fetch-site";
@@ -133,7 +133,7 @@ fn require_trusted_caller(
     Ok(())
 }
 
-pub(crate) fn daemon_host_trusted(
+pub fn daemon_host_trusted(
     headers: &HeaderMap,
     listener: IpAddr,
     authenticated: impl FnOnce() -> bool,

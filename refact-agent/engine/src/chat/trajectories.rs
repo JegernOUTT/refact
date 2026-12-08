@@ -13007,8 +13007,8 @@ mod tests {
         tokio::fs::write(&index_path, "{not an index")
             .await
             .unwrap();
-        let mut lock = crate::daemon::lock::open_lock(&dir.join(".index.json.lock")).unwrap();
-        let held = crate::daemon::lock::try_lock(&mut lock).unwrap();
+        let mut lock = crate::host::lock::open_lock(&dir.join(".index.json.lock")).unwrap();
+        let held = crate::host::lock::try_lock(&mut lock).unwrap();
         let before = listing_calls_for(
             &app,
             trajectory_index::TrajectoryIndexListingCaller::ChatPathLookup,
@@ -13055,8 +13055,8 @@ mod tests {
         tokio::fs::write(&index_path, "{not an index")
             .await
             .unwrap();
-        let mut lock = crate::daemon::lock::open_lock(&dir.join(".index.json.lock")).unwrap();
-        let held = crate::daemon::lock::try_lock(&mut lock).unwrap();
+        let mut lock = crate::host::lock::open_lock(&dir.join(".index.json.lock")).unwrap();
+        let held = crate::host::lock::try_lock(&mut lock).unwrap();
         let before = listing_calls_for(
             &app,
             trajectory_index::TrajectoryIndexListingCaller::ChatPathLookup,

@@ -119,9 +119,9 @@ pub struct BugReportBundleFile {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ResolvedLogSource {
+pub struct ResolvedLogSource {
     pub(crate) source: &'static str,
-    pub(crate) path: PathBuf,
+    pub path: PathBuf,
     pub(crate) exists: bool,
 }
 
@@ -163,7 +163,7 @@ async fn newest_log_candidate_in_dir(dir: &Path) -> Option<PathBuf> {
     files.into_iter().next().map(|(path, _, _)| path)
 }
 
-pub(crate) async fn resolve_engine_log(logs_to_file: &Path, cache_dir: &Path) -> ResolvedLogSource {
+pub async fn resolve_engine_log(logs_to_file: &Path, cache_dir: &Path) -> ResolvedLogSource {
     if !logs_to_file.as_os_str().is_empty() {
         let exists = tokio::fs::metadata(logs_to_file)
             .await
@@ -192,7 +192,7 @@ pub(crate) async fn resolve_engine_log(logs_to_file: &Path, cache_dir: &Path) ->
 }
 
 pub(crate) async fn resolve_daemon_log() -> ResolvedLogSource {
-    let path = crate::daemon::paths::daemon_log_path();
+    let path = crate::host::paths::daemon_log_path();
     let exists = tokio::fs::metadata(&path)
         .await
         .map(|meta| meta.is_file())
@@ -276,7 +276,7 @@ fn build_context_response_from_parts(
     }
 }
 
-pub(crate) async fn read_redacted_lines(
+pub async fn read_redacted_lines(
     source: &ResolvedLogSource,
     tail: usize,
 ) -> (bool, Vec<String>, Option<String>) {

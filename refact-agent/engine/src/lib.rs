@@ -60,10 +60,9 @@ pub mod background_tasks;
 pub mod buddy;
 pub mod cache_maintenance;
 pub mod caps;
-pub mod cli_dispatch;
-pub mod daemon;
+pub mod host;
 pub mod daemon_link;
-mod event_bus;
+pub mod event_bus;
 pub mod global_context;
 pub mod indexing_utils;
 pub mod json_utils;
@@ -136,23 +135,23 @@ pub mod tasks;
 pub mod trajectory_memos;
 pub mod voice;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_paths;
 
-#[cfg(any(test, feature = "bench"))]
+#[cfg(any(test, feature = "bench", feature = "test-support"))]
 pub mod test_tmp;
 
 const EXEC_SHUTDOWN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn workspace_lease_info_for(
     cmdline: &global_context::CommandLine,
-) -> daemon::lock::WorkspaceLeaseInfo {
+) -> crate::host::lock::WorkspaceLeaseInfo {
     let command = if cmdline.project_id.is_empty() {
         "refact-lsp"
     } else {
         "refact worker"
     };
-    daemon::lock::WorkspaceLeaseInfo::for_current_process(
+    crate::host::lock::WorkspaceLeaseInfo::for_current_process(
         cmdline.http_port,
         cmdline.lsp_port,
         command,
@@ -162,15 +161,15 @@ pub fn workspace_lease_info_for(
 fn acquire_startup_workspace_leases(
     cache_dir: &std::path::Path,
     cmdline: &global_context::CommandLine,
-) -> daemon::lock::WorkspaceLeaseSet {
+) -> crate::host::lock::WorkspaceLeaseSet {
     if cmdline.workspace_folder.is_empty() {
-        return daemon::lock::WorkspaceLeaseSet::default();
+        return crate::host::lock::WorkspaceLeaseSet::default();
     }
-    let roots = daemon::lock::normalize_workspace_roots(
+    let roots = crate::host::lock::normalize_workspace_roots(
         cache_dir,
         &[canonical_path(cmdline.workspace_folder.clone())],
     );
-    match daemon::lock::acquire_workspace_leases(&roots, &workspace_lease_info_for(cmdline)) {
+    match crate::host::lock::acquire_workspace_leases(&roots, &workspace_lease_info_for(cmdline)) {
         Ok(leases) => leases,
         Err(error) => {
             if cmdline.allow_shared_workspace {
@@ -179,7 +178,7 @@ fn acquire_startup_workspace_leases(
                     "continuing anyway because --allow-shared-workspace was passed; both engines \
                      will index and write the same workspace state"
                 );
-                return daemon::lock::WorkspaceLeaseSet::default();
+                return crate::host::lock::WorkspaceLeaseSet::default();
             }
             eprintln!("{error}");
             eprintln!(
@@ -189,7 +188,7 @@ fn acquire_startup_workspace_leases(
             let code = if cmdline.project_id.is_empty() {
                 1
             } else {
-                daemon::lock::WORKSPACE_BUSY_EXIT_CODE
+                crate::host::lock::WORKSPACE_BUSY_EXIT_CODE
             };
             std::process::exit(code);
         }
@@ -258,7 +257,7 @@ async fn run_engine(cmdline: global_context::CommandLine, foreground_workspace: 
         writer_is_stderr = true;
         tracing_appender::non_blocking(std::io::stderr())
     } else if !cmdline.logs_to_file.as_os_str().is_empty() {
-        daemon::non_blocking_bounded_log_writer(&cmdline.logs_to_file)
+        crate::host::logging::non_blocking_bounded_log_writer(&cmdline.logs_to_file)
     } else {
         let _ = write!(std::io::stderr(), "This rust binary keeps logs as files, rotated daily. Try\ntail -f {}/logs/\nor use --logs-stderr for debugging. Any errors will duplicate here in stderr.\n\n", cache_dir.display());
         tracing_appender::non_blocking(
@@ -273,7 +272,7 @@ async fn run_engine(cmdline: global_context::CommandLine, foreground_workspace: 
     let my_layer = nicer_logs::CustomLayer::new(
         logs_writer.clone(),
         writer_is_stderr,
-        if daemon::rust_log_is_set() {
+        if crate::host::logging::rust_log_is_set() {
             Level::TRACE
         } else if cmdline.verbose {
             Level::DEBUG
@@ -283,7 +282,7 @@ async fn run_engine(cmdline: global_context::CommandLine, foreground_workspace: 
         Level::ERROR,
         cmdline.lsp_stdin_stdout == 0,
     )
-    .with_filter(daemon::log_env_filter_with_default_level(
+    .with_filter(crate::host::logging::log_env_filter_with_default_level(
         if cmdline.verbose { "debug" } else { "info" },
     ));
     let _tracing = tracing_subscriber::registry().with(my_layer).init();

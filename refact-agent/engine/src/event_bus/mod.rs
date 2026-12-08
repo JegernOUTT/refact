@@ -9,14 +9,14 @@ use sha2::{Digest, Sha256};
 
 use crate::global_context::{CommandLine, GlobalContext};
 
-pub(crate) mod adapters;
+pub mod adapters;
 pub(crate) mod agent_rosters;
 pub(crate) mod apps_topics;
 pub(crate) mod browser_topics;
 pub(crate) mod buddy;
 pub(crate) mod device;
 pub(crate) mod exec_topics;
-pub(crate) mod hub;
+pub mod hub;
 pub(crate) mod insight_topics;
 pub(crate) mod keyed;
 pub(crate) mod metadata;
@@ -30,11 +30,23 @@ pub(crate) mod voice_topics;
 pub(crate) mod work_topics;
 pub(crate) mod workspace_topics;
 
-pub(crate) const BROKER_SECRET_ENV: &str = "REFACT_DAEMON_BROKER_SECRET";
-#[cfg(test)]
-pub(crate) const TEST_BROKER_SECRET: &str =
+pub const BROKER_SECRET_ENV: &str = "REFACT_DAEMON_BROKER_SECRET";
+#[cfg(any(test, feature = "test-support"))]
+pub const TEST_BROKER_SECRET: &str =
     "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
 static BROKER_SECRET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Test hook for in-process brokers in other crates: pins the broker secret to
+/// `TEST_BROKER_SECRET`. Panics if the secret was already captured from the environment.
+#[cfg(feature = "test-support")]
+pub fn install_test_broker_secret() {
+    let installed = BROKER_SECRET.get_or_init(|| Some(TEST_BROKER_SECRET.to_owned()));
+    assert_eq!(
+        installed.as_deref(),
+        Some(TEST_BROKER_SECRET),
+        "broker secret was captured before the test hook ran"
+    );
+}
 
 #[cfg(not(test))]
 fn read_broker_secret() -> Option<String> {
@@ -62,7 +74,7 @@ pub(crate) fn broker_authorized(bearer: &str) -> bool {
     BROKER_SECRET
         .get()
         .and_then(Option::as_deref)
-        .is_some_and(|secret| crate::daemon::auth::token_matches(bearer, secret))
+        .is_some_and(|secret| crate::host::auth_tokens::token_matches(bearer, secret))
 }
 
 pub(crate) fn instance_id(cmdline: &CommandLine) -> String {
@@ -108,7 +120,7 @@ pub(crate) fn chat_key(gcx: &GlobalContext, topic: Topic, chat_id: &str) -> Topi
     }
 }
 
-pub(crate) fn validate_project_key(key: &TopicKey, expected: &str) -> Result<(), ErrorCode> {
+pub fn validate_project_key(key: &TopicKey, expected: &str) -> Result<(), ErrorCode> {
     use Topic::*;
     let Scope::Project {
         project_id,

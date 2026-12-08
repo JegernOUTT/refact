@@ -169,7 +169,8 @@ Chat clients use the commands API plus `/v1/chats/subscribe` SSE events rather t
 
 | Path | Notes |
 | --- | --- |
-| `src/main.rs` | Process startup, HTTP/LSP selection, background tasks |
+| `crates/refact-app/src/main.rs` | `refact-lsp` binary entry; the worker startup itself is `run_with_cmdline` in `src/lib.rs` |
+| `crates/refact-app/src/daemon/` | Headless daemon, CLI client and supervisor (binary `refact`) |
 | `src/global_context.rs` | Shared state, CLI options, provider loading, workspace initialization |
 | `src/http/routers/v1/` | HTTP route handlers |
 | `src/chat/` | Chat sessions, queues, streaming, tools, trajectories, history limits |

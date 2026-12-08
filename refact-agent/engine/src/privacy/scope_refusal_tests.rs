@@ -8,7 +8,7 @@ use super::filename_filter::{self, PathCheckError};
 use super::*;
 
 #[cfg(any(unix, windows))]
-pub(crate) fn link_workspace_dir(target: &Path, link: &Path) {
+pub fn link_workspace_dir(target: &Path, link: &Path) {
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).unwrap();
@@ -237,6 +237,7 @@ async fn corrupt_project_policy_is_admitted_and_refuses_only_that_project() {
     assert!(status.config_error.is_none(), "{:?}", status.config_error);
 }
 
+#[cfg(test)]
 #[tokio::test]
 #[serial_test::serial(runtime_settings)]
 async fn cli_startup_with_a_corrupt_policy_starts_and_refuses_its_scope() {
@@ -325,6 +326,7 @@ async fn http_workspace_admission_rejects_managed_alias_without_loading_ordinary
 }
 
 #[cfg(any(unix, windows))]
+#[cfg(test)]
 #[tokio::test]
 #[serial_test::serial(runtime_settings)]
 async fn cli_workspace_startup_rejects_managed_alias_before_publishing_ordinary_policy() {

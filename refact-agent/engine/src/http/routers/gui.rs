@@ -18,10 +18,10 @@ use crate::http::GuiPublicOriginCandidates;
 #[derive(RustEmbed)]
 #[folder = "assets/chat/"]
 #[exclude = "*.map"]
-pub(crate) struct ChatGuiAsset;
+pub struct ChatGuiAsset;
 
-pub(crate) const INDEX_PATH: &str = "index.html";
-pub(crate) const ASSET_PREFIX: &str = "dist/chat/";
+pub const INDEX_PATH: &str = "index.html";
+pub const ASSET_PREFIX: &str = "dist/chat/";
 const CACHE_CONTROL: &str = "no-cache";
 const MIN_GZIP_BYTES: usize = 1024;
 const ORIGIN_CANDIDATES_PLACEHOLDER: &str =
@@ -44,7 +44,7 @@ pub async fn handle_gui_index(
     }
 }
 
-pub(crate) fn inject_gui_origin_candidates(
+pub fn inject_gui_origin_candidates(
     body: Cow<'static, [u8]>,
     candidates: &GuiPublicOriginCandidates,
 ) -> Cow<'static, [u8]> {
@@ -86,7 +86,7 @@ pub async fn handle_gui_asset(
     }
 }
 
-pub(crate) fn embedded_asset_response(
+pub fn embedded_asset_response(
     embedded_path: &str,
     asset: EmbeddedFile,
     request_headers: &HeaderMap,
@@ -217,7 +217,7 @@ pub(crate) fn content_type_for_path(path: &str) -> &'static str {
     }
 }
 
-pub(crate) fn asset_response(
+pub fn asset_response(
     path: &str,
     body: Cow<'static, [u8]>,
     status: StatusCode,
@@ -225,11 +225,11 @@ pub(crate) fn asset_response(
     response_with_body(status, content_type_for_path(path), body)
 }
 
-pub(crate) fn html_response(status: StatusCode, body: Cow<'static, [u8]>) -> Response<BoxBody> {
+pub fn html_response(status: StatusCode, body: Cow<'static, [u8]>) -> Response<BoxBody> {
     response_with_body(status, "text/html; charset=utf-8", body)
 }
 
-pub(crate) fn text_response(status: StatusCode, body: String) -> Response<BoxBody> {
+pub fn text_response(status: StatusCode, body: String) -> Response<BoxBody> {
     response_with_body(
         status,
         "text/plain; charset=utf-8",
@@ -264,7 +264,7 @@ fn response_with_bytes(
     response
 }
 
-pub(crate) fn missing_gui_index_html() -> &'static str {
+pub fn missing_gui_index_html() -> &'static str {
     r#"<!doctype html>
 <html lang="en">
   <head>

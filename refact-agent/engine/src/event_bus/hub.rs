@@ -23,24 +23,24 @@ const CHUNK_BYTES: usize = 180 * 1024;
 const MAX_CONTROL_QUEUE: usize = MAX_PENDING_BYTES / MAX_RECORD_BYTES;
 const FRAME_OVERHEAD: usize = 2048;
 const MAX_PAYLOAD_DEPTH: usize = 96;
-pub(crate) const BROKER_MAX_TOPICS: usize = 2048;
-pub(crate) const BROKER_MAX_CONTROL_BYTES: usize = 2 * 1024 * 1024;
+pub const BROKER_MAX_TOPICS: usize = 2048;
+pub const BROKER_MAX_CONTROL_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum Partition {
+pub enum Partition {
     Daemon,
     Project,
     Principal(String),
 }
 
 #[derive(Clone)]
-pub(crate) struct Principal {
+pub struct Principal {
     id: String,
     browser_topics_allowed: bool,
 }
 
 impl Principal {
-    pub(crate) fn new(id: String) -> Self {
+    pub fn new(id: String) -> Self {
         Self {
             id,
             browser_topics_allowed: true,
@@ -79,7 +79,7 @@ impl Limits {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum PublishError {
+pub enum PublishError {
     Encode,
     Capacity,
     InvalidRemoteRecord,
@@ -89,7 +89,7 @@ pub(crate) enum PublishError {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Lane(Partition, TopicKey);
 
-pub(crate) fn is_log(key: &TopicKey) -> bool {
+pub fn is_log(key: &TopicKey) -> bool {
     matches!(key.topic, Topic::DaemonLogs | Topic::ProjectLogs)
 }
 
@@ -430,7 +430,7 @@ struct State {
 
 type DeliveryGuard = Box<dyn Fn(&TopicKey) -> bool + Send + Sync>;
 
-pub(crate) struct Hub {
+pub struct Hub {
     state: Mutex<State>,
     changes: watch::Sender<u64>,
     interests: watch::Sender<u64>,
@@ -476,13 +476,13 @@ impl Drop for StateWrite<'_> {
     }
 }
 
-pub(crate) enum LogSnapshot {
+pub enum LogSnapshot {
     Stale,
     Ready,
     Unavailable { retry_after: Option<u64> },
 }
 
-pub(crate) struct Connection {
+pub struct Connection {
     hub: Arc<Hub>,
     id: String,
     changes: watch::Receiver<u64>,
@@ -509,7 +509,7 @@ enum Update {
 }
 
 impl Hub {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             state: Mutex::new(State {
                 absent_epoch: epoch(),
@@ -544,7 +544,7 @@ impl Hub {
         }
     }
 
-    pub(crate) fn open(
+    pub fn open(
         self: &Arc<Self>,
         principal: Principal,
         identity: Identity,
@@ -614,7 +614,7 @@ impl Hub {
         })
     }
 
-    pub(crate) fn commit(
+    pub fn commit(
         &self,
         principal: &Principal,
         request: ControlRequest,
@@ -623,7 +623,7 @@ impl Hub {
         self.commit_with_fresh_snapshots(principal, request, authorize, |_| false)
     }
 
-    pub(crate) fn commit_with_fresh_snapshots(
+    pub fn commit_with_fresh_snapshots(
         &self,
         principal: &Principal,
         request: ControlRequest,
@@ -649,7 +649,7 @@ impl Hub {
         result
     }
 
-    pub(crate) fn ack(&self, principal: &Principal, ack: &AckRequest) -> Result<(), ErrorCode> {
+    pub fn ack(&self, principal: &Principal, ack: &AckRequest) -> Result<(), ErrorCode> {
         let browser = is_browser_topic(ack.topic);
         if browser && !principal.browser_topics_allowed {
             return Err(ErrorCode::Unauthorized);
@@ -762,7 +762,7 @@ impl Hub {
         wake(&self.interests);
     }
 
-    pub(crate) fn revoke_key(&self, key: &TopicKey) {
+    pub fn revoke_key(&self, key: &TopicKey) {
         let mut state = self.write();
         let mut released = Vec::new();
         let State {
@@ -803,7 +803,7 @@ impl Hub {
         wake(&self.interests);
     }
 
-    pub(crate) fn revoke_project(&self, project: &str) {
+    pub fn revoke_project(&self, project: &str) {
         let matches = |key: &TopicKey| matches!(&key.scope, Scope::Project { project_id, .. } if project_id == project);
         let mut state = self.write();
         let mut released = Vec::new();
@@ -838,7 +838,7 @@ impl Hub {
         wake(&self.interests);
     }
 
-    pub(crate) fn topic_error(&self, key: &TopicKey, code: ErrorCode) {
+    pub fn topic_error(&self, key: &TopicKey, code: ErrorCode) {
         let mut state = self.write();
         let mut released = Vec::new();
         let State {
@@ -861,7 +861,7 @@ impl Hub {
         }
     }
 
-    pub(crate) fn interests(&self) -> Vec<(Partition, TopicKey)> {
+    pub fn interests(&self) -> Vec<(Partition, TopicKey)> {
         self.state
             .lock()
             .watched
@@ -870,7 +870,7 @@ impl Hub {
             .collect()
     }
 
-    pub(crate) fn demand(&self, partition: &Partition, key: &TopicKey) -> Option<u64> {
+    pub fn demand(&self, partition: &Partition, key: &TopicKey) -> Option<u64> {
         let lane = Lane(partition.clone(), key.clone());
         self.state
             .lock()
@@ -879,7 +879,7 @@ impl Hub {
             .map(|watch| watch.demand)
     }
 
-    pub(crate) fn log_demands(&self) -> Vec<((Partition, TopicKey), u64)> {
+    pub fn log_demands(&self) -> Vec<((Partition, TopicKey), u64)> {
         self.state
             .lock()
             .watched
@@ -889,15 +889,15 @@ impl Hub {
             .collect()
     }
 
-    pub(crate) fn capacity_changes(&self) -> watch::Receiver<u64> {
+    pub fn capacity_changes(&self) -> watch::Receiver<u64> {
         self.capacity.subscribe()
     }
 
-    pub(crate) fn needs_checkpoint(&self, partition: &Partition, key: &TopicKey) -> bool {
+    pub fn needs_checkpoint(&self, partition: &Partition, key: &TopicKey) -> bool {
         self.checkpoint_needed(partition, key, false)
     }
 
-    pub(crate) fn needs_upstream_checkpoint(&self, partition: &Partition, key: &TopicKey) -> bool {
+    pub fn needs_upstream_checkpoint(&self, partition: &Partition, key: &TopicKey) -> bool {
         self.checkpoint_needed(partition, key, true)
     }
 
@@ -915,7 +915,7 @@ impl Hub {
                 .is_some_and(|watch| watch.waiting > 0)
     }
 
-    pub(crate) fn finish_remote_checkpoint(&self, partition: &Partition, key: &TopicKey) {
+    pub fn finish_remote_checkpoint(&self, partition: &Partition, key: &TopicKey) {
         let lane = Lane(partition.clone(), key.clone());
         let mut state = self.state.lock();
         let changed = state.release_waiting_snapshot(&lane);
@@ -925,11 +925,11 @@ impl Hub {
         }
     }
 
-    pub(crate) fn interest_changes(&self) -> watch::Receiver<u64> {
+    pub fn interest_changes(&self) -> watch::Receiver<u64> {
         self.interests.subscribe()
     }
 
-    pub(crate) fn cursor(&self, partition: &Partition, key: &TopicKey) -> Option<Cursor> {
+    pub fn cursor(&self, partition: &Partition, key: &TopicKey) -> Option<Cursor> {
         let state = self.state.lock();
         state
             .topics
@@ -937,7 +937,7 @@ impl Hub {
             .map(|s| s.cursor.clone())
     }
 
-    pub(crate) fn replace(
+    pub fn replace(
         &self,
         partition: Partition,
         key: TopicKey,
@@ -970,7 +970,7 @@ impl Hub {
         Ok(())
     }
 
-    pub(crate) fn complete_log_snapshot(
+    pub fn complete_log_snapshot(
         &self,
         partition: Partition,
         key: TopicKey,
@@ -1085,7 +1085,7 @@ impl Hub {
         Ok(())
     }
 
-    pub(crate) fn forget(&self, partition: Partition, key: &TopicKey) {
+    pub fn forget(&self, partition: Partition, key: &TopicKey) {
         let mut state = self.write();
         let lane = Lane(partition, key.clone());
         state.remove(&lane);
@@ -1121,7 +1121,7 @@ impl Hub {
         wake(&self.changes);
     }
 
-    pub(crate) fn invalidate_project_sources(&self, project: &str, reason: GapReason) {
+    pub fn invalidate_project_sources(&self, project: &str, reason: GapReason) {
         let mut state = self.write();
         let matches = |lane: &Lane| {
             !matches!(lane.1.topic, Topic::WorkerHealth | Topic::ProjectLogs)
@@ -1143,14 +1143,14 @@ impl Hub {
         wake(&self.changes);
     }
 
-    pub(crate) fn invalidate(&self, partition: Partition, key: TopicKey, reason: GapReason) {
+    pub fn invalidate(&self, partition: Partition, key: TopicKey, reason: GapReason) {
         let mut state = self.write();
         state.mark_gap(Lane(partition, key), reason);
         drop(state);
         wake(&self.changes);
     }
 
-    pub(crate) fn ingest(
+    pub fn ingest(
         &self,
         partition: Partition,
         record: DataEnvelope,
@@ -1351,7 +1351,7 @@ fn latest_only(key: &TopicKey) -> bool {
     key.topic == Topic::BrowserFrame
 }
 
-pub(crate) fn wire_id(s: &str, max: usize) -> bool {
+pub fn wire_id(s: &str, max: usize) -> bool {
     !s.is_empty()
         && s.len() <= max
         && s.bytes().all(|b| {
@@ -1907,7 +1907,7 @@ impl Outgoing {
         .ok()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn into_wire(self) -> WireRecord {
         let payload = match &self.payload {
             OutgoingPayload::Json(value) => value.clone(),
@@ -2177,15 +2177,15 @@ impl Connection {
         self.hub.shutdown_receiver()
     }
 
-    pub(crate) async fn next_line(&mut self) -> Option<String> {
+    pub async fn next_line(&mut self) -> Option<String> {
         match self.next_item().await? {
             Item::Record(record) => serde_json::to_string(&record).ok(),
             Item::Frame(frame) => frame.into_line(),
         }
     }
 
-    #[cfg(test)]
-    pub(crate) async fn next(&mut self) -> Option<WireRecord> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn next(&mut self) -> Option<WireRecord> {
         Some(match self.next_item().await? {
             Item::Record(record) => record,
             Item::Frame(frame) => frame.into_wire(),

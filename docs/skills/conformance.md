@@ -96,7 +96,7 @@ Use a committed checkout; record SHA and whether the engine is API-only. Run wit
 cd refact-agent/engine
 cargo test --offline --locked --profile ci-test -p refact-skills -p refact-python-catalog -p refact-yaml-configs
 RUST_MIN_STACK=33554432 REFACT_SKIP_GUI_BUILD=1 cargo test --offline --locked --profile ci-test -p refact-lsp --lib -- --test-threads=1 skill_ skills compression continuation fresh_chat legacy_policy_resume checkout_roots_use_local_config_and_preserve_precedence v1_router_routes_each_domain_and_keeps_shared_layers
-RUST_MIN_STACK=33554432 REFACT_SKIP_GUI_BUILD=1 REFACT_DAEMON_E2E=1 cargo test --offline --locked --profile ci-test -p refact-lsp --test it -- --ignored --test-threads=1 daemon_serve daemon_skill
+RUST_MIN_STACK=33554432 REFACT_SKIP_GUI_BUILD=1 REFACT_DAEMON_E2E=1 cargo test --offline --locked --profile ci-test -p refact-app --test it -- --ignored --test-threads=1 daemon_serve daemon_skill
 cd ../gui
 npm ci --offline --no-audit --no-fund
 npm run types
@@ -154,7 +154,7 @@ Fixture code: `dbccc11d4c27576d991c3215460890ffdb519083` (no production changes)
 
 ```sh
 RUST_MIN_STACK=33554432 REFACT_SKIP_GUI_BUILD=1 REFACT_DAEMON_E2E=1 \
-  cargo test --offline --locked --profile ci-test -j 6 -p refact-lsp --test it -- \
+  cargo test --offline --locked --profile ci-test -j 6 -p refact-app --test it -- \
   --ignored --test-threads=1 --nocapture daemon_skill_search_and_code_mode_tool_lifecycle
 ```
 
@@ -174,7 +174,7 @@ Source revision `8bd5ff34be343a96a49046c76036bf4d0a672290`, Linux API-only daemo
 
 ```sh
 RUST_MIN_STACK=33554432 REFACT_SKIP_GUI_BUILD=1 REFACT_DAEMON_E2E=1 \
-  python3 ../../tools/dev/offline_exec.py -- cargo test --offline --locked --profile ci-test -j 2 -p refact-lsp --test it -- \
+  python3 ../../tools/dev/offline_exec.py -- cargo test --offline --locked --profile ci-test -j 2 -p refact-app --test it -- \
   --ignored --test-threads=1 --nocapture daemon_skill_typed_workflows
 ```
 
@@ -188,7 +188,7 @@ Tested `b655f515cd157b9de234472c986147195b229570`, Linux API-only; the daemon an
 
 ```sh
 RUST_MIN_STACK=33554432 REFACT_SKIP_GUI_BUILD=1 REFACT_DAEMON_E2E=1 \
-  python3 ../../tools/dev/offline_exec.py -- cargo test --offline --locked --profile ci-test -j 2 -p refact-lsp --test it -- \
+  python3 ../../tools/dev/offline_exec.py -- cargo test --offline --locked --profile ci-test -j 2 -p refact-app --test it -- \
   --ignored --test-threads=1 --nocapture daemon_serve daemon_skill
 ```
 
@@ -222,7 +222,7 @@ Tested fixture `4e761e2a59ffaa2560e0955bfd4238e7b6dddad4` on Linux with the API-
 
 ```sh
 RUST_MIN_STACK=33554432 REFACT_SKIP_GUI_BUILD=1 REFACT_DAEMON_E2E=1 \
-  python3 ../../tools/dev/offline_exec.py -- cargo test --offline --locked --profile ci-test -j 2 -p refact-lsp --test it -- \
+  python3 ../../tools/dev/offline_exec.py -- cargo test --offline --locked --profile ci-test -j 2 -p refact-app --test it -- \
   --ignored --test-threads=1 --nocapture daemon_skill_search_and_code_mode_tool_lifecycle
 ```
 

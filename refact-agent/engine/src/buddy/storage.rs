@@ -58,9 +58,9 @@ fn with_memory_ops_lock<T>(
     lock_path: &Path,
     body: impl FnOnce(&MemoryOpsLock) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut lock = crate::daemon::lock::open_lock(lock_path)
+    let mut lock = crate::host::lock::open_lock(lock_path)
         .map_err(|err| format!("Failed to open memory ops lock {:?}: {}", lock_path, err))?;
-    let guard = crate::daemon::lock::lock_blocking(&mut lock)
+    let guard = crate::host::lock::lock_blocking(&mut lock)
         .map_err(|err| format!("Failed to lock memory ops queue {:?}: {}", lock_path, err))?;
     let result = body(&MemoryOpsLock(()));
     drop(guard);
