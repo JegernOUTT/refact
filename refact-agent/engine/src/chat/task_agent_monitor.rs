@@ -2256,7 +2256,7 @@ pub(crate) mod tests {
             response.status()
         }
 
-        let (gcx, _temp, _source) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (gcx, _temp, _source) = crate::tasks::test_fixtures::setup_repo_task().await;
         storage::update_board_atomic(gcx.clone(), "task-1", |board| {
             board.try_transfer_owner("planner", crate::agents::approval::now_ms())
                 .map_err(|error| error.to_string())

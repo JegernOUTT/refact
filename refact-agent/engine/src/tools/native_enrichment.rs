@@ -12,7 +12,7 @@ use crate::worktrees::scope::ExecutionScope;
 
 const MAX_REFERENCES: usize = 32;
 
-pub(crate) fn workspace_roots(
+pub fn workspace_roots(
     gcx: &GlobalContext,
     execution_scope: Option<&ExecutionScope>,
 ) -> Vec<PathBuf> {
@@ -36,14 +36,14 @@ pub(crate) fn workspace_roots(
     roots
 }
 
-pub(crate) struct NativeReferences {
+pub struct NativeReferences {
     references: Vec<ToolEnrichmentReference>,
     seen: HashSet<(ToolEnrichmentKind, String, Option<usize>, Option<usize>)>,
     truncated: bool,
 }
 
 impl NativeReferences {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             references: Vec::new(),
             seen: HashSet::new(),
@@ -51,11 +51,11 @@ impl NativeReferences {
         }
     }
 
-    pub(crate) fn mark_truncated(&mut self) {
+    pub fn mark_truncated(&mut self) {
         self.truncated = true;
     }
 
-    pub(crate) fn add_query(&mut self, query: &str, count: usize, status: &str, source: &str) {
+    pub fn add_query(&mut self, query: &str, count: usize, status: &str, source: &str) {
         let mut reference = native_reference(ToolEnrichmentKind::Query, query);
         reference.count = (count > 0).then_some(count);
         reference.status = Some(status.to_string());
@@ -63,14 +63,14 @@ impl NativeReferences {
         self.push(reference);
     }
 
-    pub(crate) fn add_symbol(&mut self, symbol: &str, status: &str, source: &str) {
+    pub fn add_symbol(&mut self, symbol: &str, status: &str, source: &str) {
         let mut reference = native_reference(ToolEnrichmentKind::Symbol, symbol);
         reference.status = Some(status.to_string());
         reference.source = Some(source.to_string());
         self.push(reference);
     }
 
-    pub(crate) fn add_artifact(
+    pub fn add_artifact(
         &mut self,
         id: &str,
         label: Option<String>,
@@ -85,7 +85,7 @@ impl NativeReferences {
         self.push(reference);
     }
 
-    pub(crate) fn add_path(
+    pub fn add_path(
         &mut self,
         path: &Path,
         roots: &[PathBuf],
@@ -108,7 +108,7 @@ impl NativeReferences {
         self.push(reference);
     }
 
-    pub(crate) fn add_context_file(
+    pub fn add_context_file(
         &mut self,
         file: &ContextFile,
         roots: &[PathBuf],
@@ -129,7 +129,7 @@ impl NativeReferences {
         }
     }
 
-    pub(crate) fn attach(self, message: &mut ChatMessage) {
+    pub fn attach(self, message: &mut ChatMessage) {
         if self.references.is_empty() {
             return;
         }

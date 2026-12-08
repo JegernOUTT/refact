@@ -111,7 +111,7 @@ async fn context(
     )
 }
 
-pub(super) fn require_top_level_root(ccx: &AtCommandsContext) -> Result<String, String> {
+pub fn require_top_level_root(ccx: &AtCommandsContext) -> Result<String, String> {
     if ccx.background_agent_id.is_none() && ccx.root_chat_id == ccx.chat_id {
         Ok(ccx.root_chat_id.clone())
     } else {

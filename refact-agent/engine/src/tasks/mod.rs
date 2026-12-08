@@ -2,7 +2,7 @@ pub mod admission;
 pub mod assignment;
 pub mod board_lock;
 pub mod comments;
-pub(crate) mod custody;
+pub mod custody;
 pub mod events;
 pub mod goal;
 pub mod index;
@@ -11,6 +11,8 @@ pub mod overlap_order;
 pub mod storage;
 pub mod types;
 pub mod waves;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fixtures;
 
 #[cfg(test)]
 pub(crate) mod board_pause_tests;

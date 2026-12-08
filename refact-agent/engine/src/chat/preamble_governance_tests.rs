@@ -1224,7 +1224,7 @@ async fn assert_live_task_custody_rebind_at(point: Point, provider_name: &str) {
     let _admission = EndAttempt(admission::current_attempt(&chat).unwrap());
     admission::wait_for_permit(&chat).await.unwrap();
 
-    let mut card = crate::tools::tool_spawn_ab::tests::test_card();
+    let mut card = crate::tasks::test_fixtures::test_card();
     let card_id = card.id.clone();
     let checkout = WorktreeService::new(app.paths.cache_dir.clone(), workspace.clone())
         .unwrap()
@@ -1259,7 +1259,7 @@ async fn assert_live_task_custody_rebind_at(point: Point, provider_name: &str) {
 
     let mut live = ChatSession::new(chat.clone());
     live.work_project_root = Some(workspace);
-    live.thread = crate::tools::tool_task_spawn_agent::build_agent_thread_params(
+    live.thread = crate::tools::task_tool_helpers::build_agent_thread_params(
         &chat,
         "Custody transfer",
         &provider.model_id,

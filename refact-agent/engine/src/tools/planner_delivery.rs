@@ -21,15 +21,15 @@ use crate::tasks::types::{BoardCard, StatusUpdate};
 use refact_core::chat_types::{DeliveryOutcome, PendingDelivery, PushMode};
 use refact_runtime_api::{ChatSessionFacade, SessionState};
 
-pub(crate) fn push_mode_schema() -> Value {
+pub fn push_mode_schema() -> Value {
     PushMode::schema()
 }
 
-pub(crate) fn parse_push_mode(args: &HashMap<String, Value>) -> Result<PushMode, String> {
+pub fn parse_push_mode(args: &HashMap<String, Value>) -> Result<PushMode, String> {
     PushMode::from_args(args)
 }
 
-pub(crate) fn push_mode_label(push: PushMode) -> &'static str {
+pub fn push_mode_label(push: PushMode) -> &'static str {
     match push {
         PushMode::Preempt => "preempt",
         PushMode::Append => "append",
@@ -56,12 +56,12 @@ pub(crate) fn delivery(
 
 /// Attach a caller-chosen stable id so the delivery layer can drop a repeat of
 /// the same logical message (a retried planner_reply, for example).
-pub(crate) fn with_dedupe_id(mut delivery: PendingDelivery, id: String) -> PendingDelivery {
+pub fn with_dedupe_id(mut delivery: PendingDelivery, id: String) -> PendingDelivery {
     delivery.id = id;
     delivery
 }
 
-pub(crate) fn single_message_delivery(
+pub fn single_message_delivery(
     content: String,
     push: PushMode,
     source: &str,
@@ -71,7 +71,7 @@ pub(crate) fn single_message_delivery(
 }
 
 #[derive(Clone)]
-pub(crate) struct CardTarget {
+pub struct CardTarget {
     pub card_id: String,
     pub title: String,
     pub chat_id: String,
@@ -89,7 +89,7 @@ impl CardTarget {
 
 /// What must still be true about the card at delivery time.
 #[derive(Clone, Copy)]
-pub(crate) struct CardGuard {
+pub struct CardGuard {
     /// Require the card to still be in the `doing` column.
     pub require_doing: bool,
     /// Probe the session first and report "no live session" instead of
@@ -116,7 +116,7 @@ impl CardGuard {
 /// Honest per-card result. `Skipped`/`NoLiveSession`/`Failed` all mean the
 /// message did NOT reach the agent; only `Delivered` may be reported as success
 /// and it still distinguishes a fresh delivery from a deduped repeat.
-pub(crate) enum DeliveryReport {
+pub enum DeliveryReport {
     Delivered {
         outcome: DeliveryOutcome,
         prior_state: Option<SessionState>,
@@ -322,7 +322,7 @@ async fn card_is_stale(
 
 /// Revalidate the card, optionally probe for a live session, revalidate once
 /// more to close the window opened by that probe, then deliver.
-pub(crate) async fn deliver_to_card(
+pub async fn deliver_to_card(
     gcx: Arc<GlobalContext>,
     facade: Arc<dyn ChatSessionFacade>,
     task_id: &str,
@@ -450,7 +450,7 @@ const CARD_SKIP_PREFIX: &str = "planner_delivery_skip:";
 /// Append a status update only while the card still matches the target,
 /// reserving it for this send. `Ok(Some(reason))` means the card moved on and
 /// nothing was written.
-pub(crate) async fn reserve_card_status(
+pub async fn reserve_card_status(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     target: &CardTarget,
@@ -493,7 +493,7 @@ pub(crate) async fn reserve_card_status(
 /// Append a follow-up status update (delivered / failed) for a card that is
 /// still bound to the same agent chat. Silently does nothing when the card has
 /// since been rebound, so late writes never land on a different agent's card.
-pub(crate) async fn record_card_status(
+pub async fn record_card_status(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     target: &CardTarget,
@@ -519,7 +519,7 @@ pub(crate) async fn record_card_status(
     .map(|_| ())
 }
 
-pub(crate) fn truncate_chars(value: &str, max_chars: usize) -> String {
+pub fn truncate_chars(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
 }
 

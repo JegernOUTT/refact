@@ -262,7 +262,7 @@ fn canonical_path_from_file_uri_for_notification(handler: &str, uri: &Url) -> Op
     path
 }
 
-pub(crate) fn add_workspace_root_to_set(folders: &mut Vec<PathBuf>, resolved: PathBuf) -> bool {
+pub fn add_workspace_root_to_set(folders: &mut Vec<PathBuf>, resolved: PathBuf) -> bool {
     let before = canonical_workspace_roots(folders);
     let mut next = before.clone();
     next.push(resolved);

@@ -4512,7 +4512,7 @@ pub async fn execute_request_with_runtime_validated(
     execute_request_with_project_chat(runtime_arc, request, image_policy, gcx, None).await
 }
 
-pub(crate) async fn execute_named_request(
+pub async fn execute_named_request(
     named: &crate::integrations::browser_runtime::named_sessions::NamedRuntime,
     request: BrowserActionRequest,
     image_policy: &ImagePolicy,
@@ -4559,7 +4559,7 @@ pub(crate) async fn execute_request_with_project_chat(
     .await
 }
 
-pub(crate) async fn execute_request_for_chat(
+pub async fn execute_request_for_chat(
     runtime_arc: Arc<AMutex<BrowserRuntime>>,
     request: BrowserActionRequest,
     image_policy: &ImagePolicy,

@@ -160,7 +160,7 @@ impl State {
     }
 }
 
-pub(crate) struct ClientStateHub {
+pub struct ClientStateHub {
     state: Mutex<State>,
     /// `State::workspace_generation`, stored inside the same critical section so hot paths can
     /// read it without the hub lock.
@@ -309,7 +309,7 @@ impl ClientStateHub {
         self.replace(section, None);
     }
 
-    pub(crate) fn workspace_generation(&self) -> u64 {
+    pub fn workspace_generation(&self) -> u64 {
         self.state.lock().workspace_generation
     }
 

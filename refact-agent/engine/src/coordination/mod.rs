@@ -3,9 +3,9 @@
 
 #[cfg(test)]
 mod agent_wait_authorization_tests;
-pub(crate) mod board_bootstrap;
+pub mod board_bootstrap;
 pub mod board_index;
-pub(crate) mod board_rows;
+pub mod board_rows;
 pub(crate) mod bounds;
 pub mod broadcast;
 pub mod capsule;

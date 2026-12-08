@@ -835,7 +835,7 @@ fn concern_is_infrastructure_only(concern: &str, infrastructure_commands: &[&str
             .any(|command| concern.strip_prefix("Verification command failed: ") == Some(*command))
 }
 
-pub(crate) fn ensure_verifier_allows_merge(
+pub fn ensure_verifier_allows_merge(
     card: &crate::tasks::types::BoardCard,
     _force: bool,
 ) -> Result<Option<String>, String> {

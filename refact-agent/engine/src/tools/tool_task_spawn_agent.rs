@@ -15,13 +15,14 @@ use crate::chat::trajectories::resolve_task_planner_controller_chat_id;
 use crate::tasks::assignment::{self, Assignment};
 use crate::tasks::storage;
 use crate::tasks::types::{BoardCard, StatusUpdate};
-use crate::global_context::{GlobalContext, try_load_caps_quickly_if_not_present};
+use crate::global_context::GlobalContext;
 use crate::tasks::types::TaskMeta as StoredTaskMeta;
 use crate::worktrees::git;
 use crate::worktrees::service::WorktreeService;
 use refact_chat_api::{ChatCommand, TaskMeta, ThreadParams};
 use crate::worktrees::types::{CreateWorktreeRequest, WorktreeMeta};
 use refact_runtime_api::CreateSessionRequest;
+pub(crate) use crate::tools::task_tool_helpers::{build_agent_thread_params, resolve_agent_model};
 
 const FILES_TO_OPEN_PER_FILE_LIMIT: usize = 256 * 1024;
 const FILES_TO_OPEN_TOTAL_LIMIT: usize = 1024 * 1024;
@@ -59,34 +60,6 @@ async fn get_task_id(
     }
     storage::infer_task_id_from_chat_id(&ccx_lock.chat_id)
         .ok_or_else(|| "Missing 'task_id' (and chat is not bound to a task)".to_string())
-}
-
-pub(crate) async fn resolve_agent_model(
-    gcx: Arc<GlobalContext>,
-    current_model: &str,
-) -> Result<String, String> {
-    let caps = try_load_caps_quickly_if_not_present(gcx, 0)
-        .await
-        .map_err(|e| format!("Failed to load caps for model resolution: {}", e))?;
-
-    let task_planner_model = caps.defaults.task_planner_agent_model.trim();
-    if !task_planner_model.is_empty() {
-        return Ok(task_planner_model.to_string());
-    }
-
-    if !current_model.is_empty() {
-        return Ok(current_model.to_string());
-    }
-
-    let default_model = &caps.defaults.chat_default_model;
-    if !default_model.is_empty() {
-        return Ok(default_model.clone());
-    }
-
-    Err(
-        "No model available: task_planner_agent_model, current_model, and global default are all empty"
-            .to_string(),
-    )
 }
 
 #[derive(Debug)]
@@ -1335,72 +1308,6 @@ impl FirstLaunchWorkerSettings {
             thread.allow_mcp_tools = mcp;
             thread.allow_skills_tools = skills;
         }
-    }
-}
-
-pub(crate) fn build_agent_thread_params(
-    agent_chat_id: &str,
-    card_title: &str,
-    model: &str,
-    task_id: &str,
-    agent_id: &str,
-    card_id: &str,
-    planner_chat_id: &str,
-    worktree: WorktreeMeta,
-) -> ThreadParams {
-    ThreadParams {
-        recovery_policy: None,
-        generation_baseline: None,
-        admission_scope: None,
-        id: agent_chat_id.to_string(),
-        title: format!("Agent: {}", card_title),
-        model: model.to_string(),
-        mode: "task_agent".to_string(),
-        tool_use: "agent".to_string(),
-        boost_reasoning: Some(false),
-        context_tokens_cap: None,
-        auto_compression_cap: None,
-        auto_compression_cap_pending: true,
-        include_project_info: true,
-        is_title_generated: true,
-        auto_approve_editing_tools: true,
-        auto_approve_dangerous_commands: false,
-        autonomous_no_confirm: false,
-        task_meta: Some(TaskMeta {
-            task_id: task_id.to_string(),
-            role: "agents".to_string(),
-            agent_id: Some(agent_id.to_string()),
-            card_id: Some(card_id.to_string()),
-            planner_chat_id: Some(planner_chat_id.to_string()),
-        }),
-        worktree: Some(worktree),
-        parent_id: Some(planner_chat_id.to_string()),
-        link_type: Some("task_agent".to_string()),
-        root_chat_id: Some(planner_chat_id.to_string()),
-        reasoning_effort: None,
-        thinking_budget: None,
-        temperature: None,
-        frequency_penalty: None,
-        max_tokens: None,
-        parallel_tool_calls: None,
-        previous_response_id: None,
-        sent_provider_history: None,
-        codex_developer_instructions: true,
-        browser_meta: None,
-        active_skill: None,
-        active_skills: None,
-        skills_status: None,
-        auto_enrichment_enabled: None,
-        code_mode_enabled: Some(true),
-        allow_mcp_tools: true,
-        allow_skills_tools: true,
-        model_contract_version: refact_chat_api::CURRENT_MODEL_CONTRACT_VERSION,
-        buddy_meta: None,
-        auto_compact_enabled: None,
-        frozen_request_prefix: None,
-        claude_code_identity: None,
-        reactive_compact_attempts: None,
-        app_workspace: None,
     }
 }
 

@@ -14,7 +14,7 @@ const MIN_SNOOZE_MINUTES: u64 = 1;
 const MAX_SNOOZE_MINUTES: u64 = 24 * 60;
 
 #[derive(Clone, Default)]
-pub(crate) struct GoalPauseReceipt(Arc<Mutex<Option<(u32, Option<u64>)>>>);
+pub struct GoalPauseReceipt(Arc<Mutex<Option<(u32, Option<u64>)>>>);
 
 impl GoalPauseReceipt {
     pub(crate) fn matches(&self, session: &ChatSession) -> bool {

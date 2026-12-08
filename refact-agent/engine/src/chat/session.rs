@@ -347,7 +347,7 @@ fn goal_budget_has_hard_limits(budget: &GoalBudget) -> bool {
         || budget.no_progress_turns.is_some_and(|limit| limit > 0)
 }
 
-pub(crate) fn goal_snapshot_from_messages(
+pub fn goal_snapshot_from_messages(
     messages: &[ChatMessage],
     existing: Option<&GoalSnapshot>,
 ) -> Option<GoalSnapshot> {

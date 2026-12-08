@@ -531,7 +531,7 @@ pub struct GlobalContext {
     pub(crate) event_bus_notifications:
         parking_lot::Mutex<crate::event_bus::projections::Notifications>,
     pub(crate) event_bus_buddy: crate::event_bus::buddy::BuddyBusTasks,
-    pub(crate) client_state: Arc<crate::http::routers::v1::client_state::ClientStateHub>,
+    pub client_state: Arc<crate::http::routers::v1::client_state::ClientStateHub>,
     pub client_state_refresh: Arc<crate::http::routers::v1::client_state::MetadataRefresh>,
     pub cache_dir: PathBuf,
     pub config_dir: PathBuf,
@@ -1951,7 +1951,7 @@ pub mod tests {
         let _legacy_writer = gcx.caps_state.clone().write_owned().await;
         let mut reader = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             use crate::tools::task_tool_helpers::preflight_agent_model;
-            use crate::tools::tool_task_spawn_agent::resolve_agent_model;
+            use crate::tools::task_tool_helpers::resolve_agent_model;
 
             let model = resolve_agent_model(gcx.clone(), "test/first").await.unwrap();
             preflight_agent_model(gcx.clone(), &model).await.unwrap();

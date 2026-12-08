@@ -20,7 +20,7 @@ const COMMAND_HINTS: &[&str] = &[
     "cmp", "jq", "wc", "head", "tail",
 ];
 
-pub(crate) const VERIFY_COMMAND_DESCRIPTION: &str = "Optional recognised executable verification command with valid quoting and no shell operators except a leading `cd <dir> &&`, subject to policy acceptance; a failing or unrun command blocks goal completion. Agent-proposed commands must be read-only and use paths inside the worktree.";
+pub const VERIFY_COMMAND_DESCRIPTION: &str = "Optional recognised executable verification command with valid quoting and no shell operators except a leading `cd <dir> &&`, subject to policy acceptance; a failing or unrun command blocks goal completion. Agent-proposed commands must be read-only and use paths inside the worktree.";
 
 const SHELL_OPERATOR_REASON: &str = "shell operators (`|`, `>`, `;`, `&&` except a leading `cd <dir> &&`) are not supported in verify_command; use a single command";
 
@@ -37,13 +37,13 @@ const PROSE_TOKENS: &[&str] = &[
 ];
 
 #[derive(Clone, Debug)]
-pub(crate) struct VerifyCommandPolicy {
+pub struct VerifyCommandPolicy {
     deny: Vec<String>,
     mode: ApprovalMode,
 }
 
 impl VerifyCommandPolicy {
-    pub(crate) async fn load(gcx: Arc<GlobalContext>) -> Self {
+    pub async fn load(gcx: Arc<GlobalContext>) -> Self {
         Self::from_shell_policy(&crate::tools::shell_gate::load_policy(gcx).await)
     }
 

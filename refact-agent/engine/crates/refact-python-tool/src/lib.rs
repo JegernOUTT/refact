@@ -28,13 +28,14 @@ pub mod tools {
 pub(crate) mod global_context {
     pub(crate) use refact_lsp::global_context::*;
 
-    /// Core's test contexts, with the Python tool runtime installed and test mode on first.
+    /// Core's test contexts, with the Python tool runtime and the builtin tools installed and test
+    /// mode on first.
     #[cfg(test)]
     pub(crate) mod tests {
         pub(crate) use refact_lsp::global_context::tests::*;
 
         pub(crate) async fn make_test_gcx() -> std::sync::Arc<super::GlobalContext> {
-            crate::install();
+            crate::install_for_tests();
             refact_lsp::test_mode::activate();
             refact_lsp::global_context::tests::make_test_gcx().await
         }
@@ -43,7 +44,7 @@ pub(crate) mod global_context {
             cache_dir: std::path::PathBuf,
             config_dir: std::path::PathBuf,
         ) -> std::sync::Arc<super::GlobalContext> {
-            crate::install();
+            crate::install_for_tests();
             refact_lsp::test_mode::activate();
             refact_lsp::global_context::tests::make_test_gcx_with_dirs(cache_dir, config_dir).await
         }
@@ -84,14 +85,25 @@ pub fn install() {
     refact_lsp::wiring::python::install(&Runtime);
 }
 
+/// What the engines in this crate's tests need from a binary: this crate's runtime and the builtin
+/// tools, without which core cannot build a tool catalog.
+#[cfg(test)]
+pub(crate) fn install_for_tests() {
+    install();
+    refact_tools::install();
+}
+
 #[cfg(test)]
 mod install_tests {
     #[test]
     fn install_satisfies_the_startup_check_and_is_idempotent() {
         super::install();
         super::install();
-        assert_eq!(refact_lsp::wiring::require_installed(), Ok(()));
+        assert_eq!(refact_lsp::wiring::python::require_installed(), Ok(()));
         assert!(refact_lsp::wiring::python::hooks().is_some());
+        // The engine's startup check also needs the builtin tools, which every binary installs.
+        refact_tools::install();
+        assert_eq!(refact_lsp::wiring::require_installed(), Ok(()));
     }
 
     #[test]

@@ -357,7 +357,7 @@ impl NativeSpawnGuard {
 /// Process-local owner fence. Cloning it transfers no new mandate and never
 /// extends the shared absolute deadline. Only the spawn owner may end it.
 #[derive(Clone)]
-pub(crate) struct NativeJobFence {
+pub struct NativeJobFence {
     guard: NativeSpawnGuard,
     child: String,
     ended: std::sync::Arc<std::sync::atomic::AtomicBool>,

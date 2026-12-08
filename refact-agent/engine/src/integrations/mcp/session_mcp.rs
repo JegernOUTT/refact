@@ -1476,7 +1476,7 @@ pub async fn mcp_session_wait_startup_bounded(
 }
 
 impl SessionMCP {
-    pub(crate) fn native(config_path: &str, launched_cfg: serde_json::Value) -> Self {
+    pub fn native(config_path: &str, launched_cfg: serde_json::Value) -> Self {
         let mut session = Self::detached(config_path);
         session.launched_cfg = launched_cfg;
         session.connection_status = MCPConnectionStatus::Connecting;
@@ -1562,7 +1562,7 @@ impl SessionMCP {
         self.lifecycle_epoch
     }
 
-    pub(crate) fn set_status(
+    pub fn set_status(
         &mut self,
         epoch: u64,
         connection: Option<MCPConnectionStatus>,

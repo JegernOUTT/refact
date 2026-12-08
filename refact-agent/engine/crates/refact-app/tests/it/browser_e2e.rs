@@ -647,8 +647,10 @@ async fn navigated_fixture_context_contains_screenshot_image() {
         "--no-scheduler",
     ])
     .unwrap();
-    // An in-process engine, like the binary: install the Python tool runtime first.
+    // An in-process engine, like the binary: install the Python tool runtime and the builtin
+    // tools first.
     refact_python_tool::install();
+    refact_tools::install();
     let (gcx, _) = refact_lsp::global_context::create_global_context(
         cache_dir.path().to_path_buf(),
         config_dir.path().to_path_buf(),
@@ -856,8 +858,10 @@ async fn dead_cdp_preflight_requires_current_generation_acknowledgement() {
         "--no-scheduler",
     ])
     .unwrap();
-    // An in-process engine, like the binary: install the Python tool runtime first.
+    // An in-process engine, like the binary: install the Python tool runtime and the builtin
+    // tools first.
     refact_python_tool::install();
+    refact_tools::install();
     let (gcx, _) = refact_lsp::global_context::create_global_context(
         cache_dir.path().to_path_buf(),
         config_dir.path().to_path_buf(),
@@ -6469,8 +6473,10 @@ async fn design_tool_context(case: BrowserCase, chat_id: &str) -> DesignToolCase
         "--no-scheduler",
     ])
     .unwrap();
-    // An in-process engine, like the binary: install the Python tool runtime first.
+    // An in-process engine, like the binary: install the Python tool runtime and the builtin
+    // tools first.
     refact_python_tool::install();
+    refact_tools::install();
     let (gcx, _) = refact_lsp::global_context::create_global_context(
         cache_dir.path().to_path_buf(),
         config_dir.path().to_path_buf(),
@@ -6551,7 +6557,7 @@ async fn design_tools_drive_element_states_through_the_shared_browser_session() 
     let case = design_tool_context(case, "design-states-e2e").await;
     let ccx = case.ccx.clone();
 
-    let mut probe = refact_lsp::tools::design_tools::ToolUiProbe {
+    let mut probe = refact_tools::tools::design_tools::ToolUiProbe {
         config_path: "builtin".to_string(),
     };
     let (_, messages) = refact_lsp::tools::tools_description::Tool::tool_execute(
@@ -6612,7 +6618,7 @@ async fn design_tools_scope_the_aria_snapshot_and_compose_with_refs() {
     let case = design_tool_context(case, "design-snapshot-e2e").await;
     let ccx = case.ccx.clone();
 
-    let mut mark = refact_lsp::tools::design_tools::ToolMarkElements {
+    let mut mark = refact_tools::tools::design_tools::ToolMarkElements {
         config_path: "builtin".to_string(),
     };
     let (_, messages) = refact_lsp::tools::tools_description::Tool::tool_execute(
@@ -6648,7 +6654,7 @@ async fn design_tools_scope_the_aria_snapshot_and_compose_with_refs() {
         .as_str()
         .expect("ref string")
         .to_string();
-    let mut probe = refact_lsp::tools::design_tools::ToolUiProbe {
+    let mut probe = refact_tools::tools::design_tools::ToolUiProbe {
         config_path: "builtin".to_string(),
     };
     let (_, messages) = refact_lsp::tools::tools_description::Tool::tool_execute(
@@ -6681,7 +6687,7 @@ async fn visual_diff_pins_css_pixel_geometry_across_dpr_changes() {
     let case = design_tool_context(case, "visual-diff-geometry-e2e").await;
     case.set_viewport(800, 600, 2.0).await;
     let ccx = case.ccx.clone();
-    let mut diff = refact_lsp::tools::design_tools::ToolVisualDiff {
+    let mut diff = refact_tools::tools::design_tools::ToolVisualDiff {
         config_path: "builtin".to_string(),
     };
 
@@ -6772,7 +6778,7 @@ async fn visual_diff_pins_css_pixel_geometry_across_dpr_changes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
 async fn contrast_audit_composites_real_computed_styles() {
-    use refact_lsp::tools::design_tools::{
+    use refact_tools::tools::design_tools::{
         measure_contrast_sample, ContrastSampleOutcome, RawContrastSample,
         CONTRAST_AUDIT_EXPRESSION,
     };

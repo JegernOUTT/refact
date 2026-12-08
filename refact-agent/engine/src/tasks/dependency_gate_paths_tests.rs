@@ -182,7 +182,7 @@ async fn http_move_to_terminal_columns_is_never_gated() {
 
 #[tokio::test]
 async fn spawn_agent_refuses_card_with_unmet_dependency_before_side_effects() {
-    use crate::tools::tool_spawn_ab::tests::{setup_repo_task, RecordingFacade};
+    use crate::tasks::test_fixtures::{setup_repo_task, RecordingFacade};
     use crate::tools::tools_description::Tool;
 
     let (gcx, _temp, _source) = setup_repo_task().await;

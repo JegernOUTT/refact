@@ -614,7 +614,7 @@ impl ToolsPolicy {
         }
     }
 
-    pub(crate) fn allows_tool(&self, tool_name: &str) -> bool {
+    pub fn allows_tool(&self, tool_name: &str) -> bool {
         match self {
             ToolsPolicy::All => true,
             ToolsPolicy::None => false,
@@ -695,9 +695,9 @@ pub struct SubchatConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_inherited_launch: Option<ThreadParams>,
     #[serde(skip)]
-    pub(crate) runner_lease_token: Option<String>,
+    pub runner_lease_token: Option<String>,
     #[serde(skip)]
-    pub(crate) native_job_fence: Option<crate::buddy::supervision_authority::NativeJobFence>,
+    pub native_job_fence: Option<crate::buddy::supervision_authority::NativeJobFence>,
     pub tool_name: String,
     pub history_source_model: Option<String>,
     pub stateful: bool,
@@ -732,7 +732,7 @@ pub struct SubchatConfig {
     #[serde(skip)]
     pub abort_flag: Option<Arc<AtomicBool>>,
     #[serde(skip)]
-    pub(crate) abort_token: Option<tokio_util::sync::CancellationToken>,
+    pub abort_token: Option<tokio_util::sync::CancellationToken>,
     pub soft_abort: bool,
     pub activity_stamp: Option<Arc<AtomicU64>>,
     pub background_agent_id: Option<String>,
@@ -2597,7 +2597,7 @@ pub mod test_support {
     }
 }
 
-pub(crate) fn prepare_child_history(
+pub fn prepare_child_history(
     messages: &[ChatMessage],
     config: &SubchatConfig,
 ) -> Vec<ChatMessage> {
@@ -7513,8 +7513,8 @@ use crate::chat::trajectories::save_trajectory_as;
 
     #[tokio::test]
     async fn detached_trace_uses_the_accepted_task_source_after_workspace_reorder() {
-        let (gcx, _root, source) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
-        let (_foreign_gcx, _foreign_root, foreign) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (gcx, _root, source) = crate::tasks::test_fixtures::setup_repo_task().await;
+        let (_foreign_gcx, _foreign_root, foreign) = crate::tasks::test_fixtures::setup_repo_task().await;
         let binding = crate::tasks::storage::TaskDirectoryBinding::capture(gcx.clone(), &source, "task-1")
             .await.unwrap();
         let app = AppState::from_gcx(gcx.clone()).await;

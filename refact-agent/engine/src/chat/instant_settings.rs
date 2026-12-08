@@ -1689,8 +1689,8 @@ pub(super) fn ack_locked(session: &mut ChatSession, request_id: String) {
 }
 
 /// Installs a loopback-only fixture model as the default chat model unless caps already exist.
-#[cfg(test)]
-pub(crate) async fn install_test_send_caps(app: &AppState) -> String {
+#[cfg(any(test, feature = "test-support"))]
+pub async fn install_test_send_caps(app: &AppState) -> String {
     if let Some(caps) = app.gcx.caps_state.read().await.caps.clone() {
         if let Ok(model) = crate::caps::resolve_chat_model(caps, "") {
             return model.base.id.clone();

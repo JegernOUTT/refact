@@ -1,7 +1,7 @@
 pub(crate) const NOTICE_COMPLETION: &str = "agents.completion";
 pub(crate) const NOTICE_PROGRESS: &str = "agents.progress";
 pub(crate) const NOTICE_NOTICE: &str = "agents.notice";
-pub(crate) const NOTICE_SPAWN: &str = "agents.spawn";
+pub const NOTICE_SPAWN: &str = "agents.spawn";
 pub(crate) const NOTICE_SIBLING: &str = "agents.sibling";
 #[cfg(test)]
 pub(crate) const NOTICE_ERROR: &str = "agents.error";

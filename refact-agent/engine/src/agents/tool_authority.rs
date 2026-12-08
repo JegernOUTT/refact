@@ -1,4 +1,4 @@
-pub(crate) const SUBAGENT_FORCE_TOOLS: &[&str] = &[
+pub const SUBAGENT_FORCE_TOOLS: &[&str] = &[
     "python",
     "progress_report",
     "agents_overview",
@@ -184,7 +184,7 @@ pub(crate) async fn current_ceiling(
     Ok(ceiling)
 }
 
-pub(crate) async fn child_launch_ceiling(
+pub async fn child_launch_ceiling(
     app: &AppState,
     parent_id: &str,
     model: &str,
@@ -203,7 +203,7 @@ pub(crate) async fn child_launch_ceiling(
     Ok(ToolsPolicy::Only(tools))
 }
 
-pub(crate) fn add_subagent_minimum(tools: &mut Vec<String>) {
+pub fn add_subagent_minimum(tools: &mut Vec<String>) {
     for name in SUBAGENT_FORCE_TOOLS {
         if !tools.iter().any(|tool| tool == name) {
             tools.push((*name).into());
@@ -212,7 +212,7 @@ pub(crate) fn add_subagent_minimum(tools: &mut Vec<String>) {
     tools.sort();
 }
 
-pub(crate) async fn freeze(
+pub async fn freeze(
     app: &AppState,
     parent_id: &str,
     model: &str,

@@ -2108,8 +2108,10 @@ mod tests {
 
     async fn broker() -> Broker {
         refact_lsp::event_bus::install_test_broker_secret();
-        // A worker engine, like the binary: install the Python tool runtime first.
+        // A worker engine, like the binary: install the Python tool runtime and the builtin
+        // tools first.
         refact_python_tool::install();
+        refact_tools::install();
         let dir = tempfile::tempdir().unwrap();
         let nonce = "broker-test-nonce";
         let mut gcx = refact_lsp::global_context::tests::make_test_gcx_with_dirs(

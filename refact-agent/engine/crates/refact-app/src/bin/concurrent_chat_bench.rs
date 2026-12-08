@@ -1,6 +1,8 @@
 use refact_lsp::chat::perf_harness::{self, BenchmarkOptions, HarnessMode};
 
 fn main() {
+    refact_python_tool::install();
+    refact_tools::install();
     let mode = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [flag] if flag == "--quick" => HarnessMode::Quick,
         [flag] if flag == "--soak" => HarnessMode::Soak,

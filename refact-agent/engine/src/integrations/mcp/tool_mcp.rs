@@ -27,7 +27,7 @@ use super::session_mcp::{
 };
 
 /// MCP structuredContent is already the server's output contract payload.
-pub(crate) fn attach_structured_content(
+pub fn attach_structured_content(
     message: &mut ChatMessage,
     content: Option<serde_json::Value>,
 ) {

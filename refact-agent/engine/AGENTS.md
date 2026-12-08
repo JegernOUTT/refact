@@ -46,7 +46,8 @@ crates/
   refact-git-intel/          — churn, coupling, blame, provenance, change-risk signals
   refact-python-catalog/     — effective tool catalog to Python bindings and type descriptions
   refact-python-kernel/      — Monty worker, framed protocol, HostFs, client and snapshots
-  refact-app/                — binaries (refact-lsp, refact, mcp_echo_server), daemon, CLI dispatch and the Rust `tests/it` harness; depends on refact-lsp
+  refact-tools/              — builtin tool implementations (tree/search/AST, web/browser/design, subagent, knowledge and trajectory search, task board, agent inspection, team, metrics and disagreements, MCP management) and the builtin tool factory; depends on refact-lsp, registered by `refact_tools::install()`
+  refact-app/                — binaries (refact-lsp, refact, mcp_echo_server, concurrent_chat_bench), daemon, CLI dispatch and the Rust `tests/it` harness; depends on refact-lsp, refact-python-tool and refact-tools
 src/
   lib.rs               — refact-lsp library root: worker startup (`run_with_cmdline`), CLI flags wiring
   host/                — host utilities shared by the worker and the daemon (locks, paths, logging, auth tokens, worker-forward headers)
@@ -476,7 +477,7 @@ Adding a function or an area:
 
 #### Structured tool outputs
 
-`ToolDesc.output_schema` declares a tool's structured payload, emitted in `extra["tool_output"]` beside the unchanged text contract; `execute_tools` strips it unless the caller asks for structured output. To add one: declare the schema, emit matching JSON on every result path, and add fixtures to `src/tools/output_contracts/{read,edit,exec,codegraph,agents_mcp}_tests.rs` (or a new module). `run_tool_for_contract` runs through the real pipeline; `assert_output_matches_schema` validates every payload and rejects payloads without a schema. Also assert the unchanged text and meaningful values.
+`ToolDesc.output_schema` declares a tool's structured payload, emitted in `extra["tool_output"]` beside the unchanged text contract; `execute_tools` strips it unless the caller asks for structured output. To add one: declare the schema, emit matching JSON on every result path, and add fixtures to `crates/refact-tools/src/tools/output_contracts/{read,edit,exec,codegraph,agents_mcp}_tests.rs` (or a new module). `run_tool_for_contract` runs through the real pipeline; `assert_output_matches_schema` validates every payload and rejects payloads without a schema. Also assert the unchanged text and meaningful values.
 
 #### Legacy, testing and known limits
 

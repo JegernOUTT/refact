@@ -1,15 +1,15 @@
 use super::*;
 pub(crate) use refact_lsp::tools::tool_python::tests::{call, warm_malformed_workspace};
 
-// Core's Python fixtures, with this crate's runtime installed first.
+// Core's Python fixtures, with this crate's runtime and the builtin tools installed first.
 pub(crate) async fn fixture() -> (tempfile::TempDir, AppState, Arc<AMutex<AtCommandsContext>>) {
-    crate::install();
+    crate::install_for_tests();
     refact_lsp::tools::tool_python::tests::fixture().await
 }
 async fn fixture_with_secrets_file(
     secrets_file: Option<&str>,
 ) -> (tempfile::TempDir, AppState, Arc<AMutex<AtCommandsContext>>) {
-    crate::install();
+    crate::install_for_tests();
     refact_lsp::tools::tool_python::tests::fixture_with_secrets_file(secrets_file).await
 }
 async fn fixture_in(
@@ -17,14 +17,14 @@ async fn fixture_in(
     cache: std::path::PathBuf,
     secrets_file: Option<&str>,
 ) -> (tempfile::TempDir, AppState, Arc<AMutex<AtCommandsContext>>) {
-    crate::install();
+    crate::install_for_tests();
     refact_lsp::tools::tool_python::tests::fixture_in(dir, cache, secrets_file).await
 }
 pub(crate) async fn execute(
     app: AppState,
     calls: &[crate::call_validation::ChatToolCall],
 ) -> Vec<ChatMessage> {
-    crate::install();
+    crate::install_for_tests();
     refact_lsp::tools::tool_python::tests::execute(app, calls).await
 }
 #[tokio::test]

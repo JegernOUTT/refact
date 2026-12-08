@@ -1,0 +1,66 @@
+[package]
+name = "refact-tools"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "refact_tools"
+path = "src/lib.rs"
+
+[features]
+default = ["voice"]
+voice = ["refact-lsp/voice"]
+bench = ["refact-lsp/bench"]
+perf-tests = ["refact-lsp/perf-tests"]
+
+[dependencies]
+refact-lsp = { path = "../..", default-features = false }
+refact-agents-core = { path = "../refact-agents-core" }
+refact-at-web = { path = "../refact-at-web" }
+refact-browser = { path = "../refact-browser" }
+refact-chat-api = { path = "../refact-chat-api" }
+refact-codegraph = { path = "../refact-codegraph" }
+refact-core = { path = "../refact-core" }
+refact-integrations = { path = "../refact-integrations" }
+refact-postprocessing = { path = "../refact-postprocessing" }
+refact-privacy = { path = "../refact-privacy" }
+refact-runtime-api = { path = "../refact-runtime-api" }
+refact-scheduler-core = { path = "../refact-scheduler-core" }
+refact-tool-api = { path = "../refact-tool-api" }
+refact-work-core = { path = "../refact-work-core" }
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+dunce.workspace = true
+futures.workspace = true
+git2.workspace = true
+glob.workspace = true
+headless_chrome.workspace = true
+image.workspace = true
+itertools.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+resvg = { version = "0.44.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7.12", features = ["compat", "rt"] }
+tracing.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+refact-lsp = { path = "../..", default-features = false, features = ["test-support"] }
+refact-llm = { path = "../refact-llm" }
+# Same pinned rev as refact-lsp's dependency.
+rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "e81f92432dd8411ee5f021707e998c4a08e68b12", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
+axum.workspace = true
+hex.workspace = true
+hyper.workspace = true
+insta = "1.34"
+rusqlite.workspace = true
+serial_test = "3"
+sha2.workspace = true
+tempfile.workspace = true

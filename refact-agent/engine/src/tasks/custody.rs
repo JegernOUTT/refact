@@ -61,7 +61,7 @@ pub(crate) fn is_saved_legacy_owner_candidate(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum PlannerOwnerState {
+pub enum PlannerOwnerState {
     Unowned,
     Available,
     Missing,
@@ -115,7 +115,7 @@ pub(crate) async fn is_recovery_target(
     Ok(tokio::fs::read(&path).await.map_err(|e| e.to_string())? == chat_id.as_bytes())
 }
 
-pub(crate) async fn saved_task_planner_state(
+pub async fn saved_task_planner_state(
     task_dir: &Path,
     task_id: &str,
     chat_id: &str,
@@ -186,7 +186,7 @@ pub(crate) fn is_saved_planner_identity(
             .is_ok_and(|meta| meta.task_id == task_id && is_standalone_planner(chat_id, &meta))
 }
 
-pub(crate) async fn planner_owner_state(
+pub async fn planner_owner_state(
     gcx: &Arc<GlobalContext>,
     task_dir: &Path,
     task_id: &str,
@@ -609,7 +609,7 @@ pub(crate) enum WorkerBindingError {
     Unavailable(String),
 }
 
-pub(crate) async fn rebind_task_agents(
+pub async fn rebind_task_agents(
     gcx: Arc<GlobalContext>,
     task_id: &str,
 ) -> Result<usize, String> {

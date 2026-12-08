@@ -14,7 +14,7 @@ pub(crate) struct WaitOutput {
     pub detail: Value,
 }
 
-pub(crate) fn attach_wait_output(kind: &str, messages: &mut [ContextEnum]) {
+pub fn attach_wait_output(kind: &str, messages: &mut [ContextEnum]) {
     for context in messages {
         let ContextEnum::ChatMessage(message) = context else {
             continue;

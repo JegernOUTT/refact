@@ -26,27 +26,27 @@ impl ToolTaskCheckAgents {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct AgentStatus {
-    pub(crate) card_id: String,
-    pub(crate) variant_key: Option<String>,
-    pub(crate) card_title: String,
-    pub(crate) agent_chat_id: String,
-    pub(crate) column: String,
-    pub(crate) priority: String,
-    pub(crate) session_state: Option<SessionState>,
-    pub(crate) last_status_update: Option<String>,
-    pub(crate) last_activity_at: Option<DateTime<Utc>>,
-    pub(crate) started_at: Option<DateTime<Utc>>,
-    pub(crate) paused_at: Option<String>,
-    pub(crate) paused_by: Option<String>,
-    pub(crate) final_report: Option<String>,
-    pub(crate) last_tool_name: Option<String>,
-    pub(crate) attention: Option<CardAttention>,
-    pub(crate) change_seq: u64,
+pub struct AgentStatus {
+    pub card_id: String,
+    pub variant_key: Option<String>,
+    pub card_title: String,
+    pub agent_chat_id: String,
+    pub column: String,
+    pub priority: String,
+    pub session_state: Option<SessionState>,
+    pub last_status_update: Option<String>,
+    pub last_activity_at: Option<DateTime<Utc>>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub paused_at: Option<String>,
+    pub paused_by: Option<String>,
+    pub final_report: Option<String>,
+    pub last_tool_name: Option<String>,
+    pub attention: Option<CardAttention>,
+    pub change_seq: u64,
 }
 
 impl AgentStatus {
-    pub(crate) fn status_id(&self) -> String {
+    pub fn status_id(&self) -> String {
         self.variant_key
             .as_deref()
             .map(|variant| format!("{}/{}", self.card_id, variant))
@@ -74,7 +74,7 @@ pub(crate) enum AgentReportFormat {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum AgentStateKind {
+pub enum AgentStateKind {
     Running,
     Queued,
     Parked,
@@ -392,7 +392,7 @@ fn parse_i64(args: &HashMap<String, Value>, key: &str) -> Result<Option<i64>, St
     Ok(Some(n))
 }
 
-pub(crate) async fn get_agent_statuses(
+pub async fn get_agent_statuses(
     gcx: Arc<crate::global_context::GlobalContext>,
     chat_facade: Arc<dyn ChatSessionFacade>,
     task_id: &str,
@@ -633,7 +633,7 @@ fn latest_timestamp(
     times.into_iter().flatten().max()
 }
 
-pub(crate) fn classify_agent_status(status: &AgentStatus, now: DateTime<Utc>) -> AgentStateKind {
+pub fn classify_agent_status(status: &AgentStatus, now: DateTime<Utc>) -> AgentStateKind {
     match status.column.as_str() {
         "done" => AgentStateKind::Done,
         "failed" | "regressed" => AgentStateKind::Failed,
@@ -1033,7 +1033,7 @@ fn format_attention(attention: &CardAttention) -> String {
     )
 }
 
-pub(crate) fn format_card_pause(status: &AgentStatus) -> String {
+pub fn format_card_pause(status: &AgentStatus) -> String {
     let mut text = String::from("paused");
     if let Some(by) = &status.paused_by {
         text.push_str(&format!(" by {}", by));

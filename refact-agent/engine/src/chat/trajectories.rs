@@ -2221,7 +2221,7 @@ pub(crate) fn ensure_frozen_prefix_for_exposure(
     }
 }
 
-pub(crate) fn parse_stored_messages(
+pub fn parse_stored_messages(
     value: serde_json::Value,
 ) -> Result<Vec<ChatMessage>, serde_json::Error> {
     // Reconstruction payloads deliberately remain opaque extras for archive browsing.
@@ -4614,7 +4614,7 @@ fn task_meta_is_planner_for_task(task_meta: Option<&TaskMeta>, task_id: &str) ->
     task_meta.is_some_and(|meta| meta.role == "planner" && meta.task_id == task_id)
 }
 
-pub(crate) async fn chat_id_is_planner_for_task(
+pub async fn chat_id_is_planner_for_task(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
     task_id: &str,
@@ -4834,8 +4834,8 @@ pub(crate) const INITIAL_PLANNER_CREATION_KEY: &str = "initial_planner_creation"
 pub(crate) const NON_OWNING_PLANNER_CREATION: &str = "additional";
 pub(crate) const PLANNER_BOOTSTRAP_CREATION: &str = "bootstrap";
 
-#[cfg(test)]
-pub(crate) async fn save_initial_task_chat_trajectory(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn save_initial_task_chat_trajectory(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     chat_id: &str,
@@ -23289,9 +23289,9 @@ mod tests {
 
     #[tokio::test]
     async fn bound_task_snapshot_persists_to_original_project_after_workspace_reorder() {
-        let (gcx, _temp, source) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (gcx, _temp, source) = crate::tasks::test_fixtures::setup_repo_task().await;
         let (foreign_gcx, _foreign_temp, foreign_source) =
-            crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+            crate::tasks::test_fixtures::setup_repo_task().await;
         let chat_id = format!("bound-queued-trajectory-{}", Uuid::new_v4());
         let relative = Path::new(".refact/tasks/task-1/trajectories/agents/accepted-agent")
             .join(format!("{chat_id}.json"));

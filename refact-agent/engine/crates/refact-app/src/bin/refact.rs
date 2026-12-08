@@ -1,6 +1,7 @@
 fn main() {
     refact_lsp::self_exec::run_if_requested();
     refact_python_tool::install();
+    refact_tools::install();
     let command = refact_app::cli_dispatch::parse_from_env().unwrap_or_else(|error| error.exit());
     match refact_app::cli_dispatch::dispatch(command) {
         refact_app::cli_dispatch::DispatchResult::Foreground => {

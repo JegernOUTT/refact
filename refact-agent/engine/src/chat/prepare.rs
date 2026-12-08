@@ -1,4 +1,4 @@
-pub(crate) fn is_preamble_conversation_start(message: &ChatMessage) -> bool {
+pub fn is_preamble_conversation_start(message: &ChatMessage) -> bool {
     message.role == "user"
         || message.role == "assistant"
         || message.role == crate::chat::internal_roles::EVENT_ROLE
