@@ -762,6 +762,15 @@ pub async fn get_or_create_session_with_trajectory(
     sessions: &SessionsMap,
     chat_id: &str,
 ) -> Result<Arc<AMutex<ChatSession>>, SessionOpenError> {
+    use futures::FutureExt;
+    get_or_create_session_with_trajectory_body(app, sessions, chat_id).boxed().await
+}
+
+async fn get_or_create_session_with_trajectory_body(
+    app: AppState,
+    sessions: &SessionsMap,
+    chat_id: &str,
+) -> Result<Arc<AMutex<ChatSession>>, SessionOpenError> {
     Box::pin(get_or_create_session(
         app,
         sessions,

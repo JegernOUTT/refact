@@ -1763,6 +1763,16 @@ pub(crate) async fn queue_compression_first_reply(
     parent_id: &str,
     expected_scope: &crate::yaml_configs::mode_scope::ModeScope,
 ) -> Result<(), String> {
+    use futures::FutureExt;
+    queue_compression_first_reply_body(app, child_id, parent_id, expected_scope).boxed().await
+}
+
+async fn queue_compression_first_reply_body(
+    app: AppState,
+    child_id: &str,
+    parent_id: &str,
+    expected_scope: &crate::yaml_configs::mode_scope::ModeScope,
+) -> Result<(), String> {
     let child = super::get_or_create_session_with_trajectory(
         app.clone(), &app.chat.sessions, child_id,
     ).await.map_err(|error| error.to_string())?;

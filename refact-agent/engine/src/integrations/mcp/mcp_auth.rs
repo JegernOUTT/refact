@@ -367,6 +367,15 @@ pub async fn probe_mcp_auth(
     headers: &HashMap<String, String>,
     auth: &MCPAuthSettings,
 ) -> Result<MCPAuthProbeResult, String> {
+    use futures::FutureExt;
+    probe_mcp_auth_body(url, headers, auth).boxed().await
+}
+
+async fn probe_mcp_auth_body(
+    url: &str,
+    headers: &HashMap<String, String>,
+    auth: &MCPAuthSettings,
+) -> Result<MCPAuthProbeResult, String> {
     let (status, www_authenticate) = raw_mcp_auth_probe(url, headers, auth).await?;
     let needs_auth = is_auth_challenge(status);
     let mut result = MCPAuthProbeResult {

@@ -113,6 +113,25 @@ pub async fn generate_commit_message_by_diff_with_abort(
     abort_flag: Option<Arc<AtomicBool>>,
     parent_chat_id: Option<&str>,
 ) -> Result<String, String> {
+    use futures::FutureExt;
+    generate_commit_message_by_diff_with_abort_body(
+        gcx,
+        diff,
+        commit_message_prompt,
+        abort_flag,
+        parent_chat_id,
+    )
+    .boxed()
+    .await
+}
+
+async fn generate_commit_message_by_diff_with_abort_body(
+    gcx: Arc<GlobalContext>,
+    diff: &String,
+    commit_message_prompt: &Option<String>,
+    abort_flag: Option<Arc<AtomicBool>>,
+    parent_chat_id: Option<&str>,
+) -> Result<String, String> {
     if diff.is_empty() {
         return Err("The provided diff is empty".to_string());
     }

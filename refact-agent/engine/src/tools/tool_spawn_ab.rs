@@ -376,7 +376,36 @@ fn queued_variant_is_current(card: &BoardCard, key: &str, chat_id: &str) -> bool
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_queued_ab_variant(
+    app: crate::app_state::AppState,
+    source: AcceptedAgentSource,
+    task_meta: crate::tasks::types::TaskMeta,
+    planner_chat_id: String,
+    card: BoardCard,
+    dependency_context: String,
+    key: &'static str,
+    queued: QueuedAbVariant,
+    initial_settings: FirstLaunchWorkerSettings,
+) -> Result<(), String> {
+    use futures::FutureExt;
+    run_queued_ab_variant_body(
+        app,
+        source,
+        task_meta,
+        planner_chat_id,
+        card,
+        dependency_context,
+        key,
+        queued,
+        initial_settings,
+    )
+    .boxed()
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_queued_ab_variant_body(
     app: crate::app_state::AppState,
     source: AcceptedAgentSource,
     task_meta: crate::tasks::types::TaskMeta,
@@ -499,7 +528,38 @@ async fn mark_ab_setup_failed(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_ab_variants(
+    app: crate::app_state::AppState,
+    task_meta: crate::tasks::types::TaskMeta,
+    planner_chat_id: String,
+    root_chat_id: &str,
+    source: AcceptedAgentSource,
+    card: BoardCard,
+    dependency_context: String,
+    a: QueuedAbVariant,
+    b: QueuedAbVariant,
+    depth: usize,
+) -> Result<AbVariants, String> {
+    use futures::FutureExt;
+    dispatch_ab_variants_body(
+        app,
+        task_meta,
+        planner_chat_id,
+        root_chat_id,
+        source,
+        card,
+        dependency_context,
+        a,
+        b,
+        depth,
+    )
+    .boxed()
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_ab_variants_body(
     app: crate::app_state::AppState,
     task_meta: crate::tasks::types::TaskMeta,
     planner_chat_id: String,

@@ -1661,6 +1661,14 @@ pub async fn run_goal_verification(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
 ) -> Result<GoalVerifierReply, String> {
+    use futures::FutureExt;
+    run_goal_verification_body(app, session_arc).boxed().await
+}
+
+async fn run_goal_verification_body(
+    app: AppState,
+    session_arc: Arc<AMutex<ChatSession>>,
+) -> Result<GoalVerifierReply, String> {
     if adopted_goal_not_running(&session_arc).await {
         return Err("durable adopted goal verification is not enabled".into());
     }

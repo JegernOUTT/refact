@@ -1094,6 +1094,14 @@ pub async fn spawn_background_agent(
     app: AppState,
     req: SpawnRequest,
 ) -> Result<SpawnHandle, String> {
+    use futures::FutureExt;
+    spawn_background_agent_body(app, req).boxed().await
+}
+
+async fn spawn_background_agent_body(
+    app: AppState,
+    req: SpawnRequest,
+) -> Result<SpawnHandle, String> {
     let (parent_run, parent_abort) = launch_parent_state(&app, &req.parent_chat_id).await?;
     if let Some(guard) = &req.native_supervision_guard {
         guard.validate_request(&req)?;
@@ -1160,7 +1168,36 @@ fn launch_stopping(app: &AppState) -> bool {
             .load(Ordering::Acquire)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn accept_prepared_launch(
+    app: AppState,
+    req: SpawnRequest,
+    prepared: PreparedLaunch,
+    launch_payload: refact_agents_core::storage::AcceptedLaunchPayload,
+    launch_digest: String,
+    project_root: PathBuf,
+    child_uuid: Uuid,
+    child_chat_id: String,
+    start_receive: oneshot::Receiver<()>,
+) -> Result<SpawnHandle, String> {
+    use futures::FutureExt;
+    accept_prepared_launch_body(
+        app,
+        req,
+        prepared,
+        launch_payload,
+        launch_digest,
+        project_root,
+        child_uuid,
+        child_chat_id,
+        start_receive,
+    )
+    .boxed()
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn accept_prepared_launch_body(
     app: AppState,
     req: SpawnRequest,
     prepared: PreparedLaunch,
@@ -1595,6 +1632,34 @@ async fn prepare_launch(
 }
 
 async fn prepare_launch_for_parent_run(
+    app: &AppState,
+    req: &SpawnRequest,
+    child_chat_id: &str,
+    project_root: PathBuf,
+    parent_state: (
+        Option<refact_agents_core::registry::ParentRun>,
+        Arc<AtomicBool>,
+    ),
+) -> Result<
+    (
+        PreparedLaunch,
+        refact_agents_core::storage::AcceptedLaunchPayload,
+    ),
+    String,
+> {
+    use futures::FutureExt;
+    prepare_launch_for_parent_run_body(
+        app,
+        req,
+        child_chat_id,
+        project_root,
+        parent_state,
+    )
+    .boxed()
+    .await
+}
+
+async fn prepare_launch_for_parent_run_body(
     app: &AppState,
     req: &SpawnRequest,
     child_chat_id: &str,
@@ -3075,7 +3140,39 @@ pub(super) async fn resume_agent_inner(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resume_agent_for_parent_run(
+    app: AppState,
+    parent_chat_id: &str,
+    agent_id: &str,
+    raised_max_steps: Option<usize>,
+    expected_change_seq: u64,
+    instruction: Option<String>,
+    reconcile_incomplete: bool,
+    start_receive: oneshot::Receiver<()>,
+    parent_state: (
+        Option<refact_agents_core::registry::ParentRun>,
+        Arc<AtomicBool>,
+    ),
+) -> Result<BackgroundAgent, String> {
+    use futures::FutureExt;
+    resume_agent_for_parent_run_body(
+        app,
+        parent_chat_id,
+        agent_id,
+        raised_max_steps,
+        expected_change_seq,
+        instruction,
+        reconcile_incomplete,
+        start_receive,
+        parent_state,
+    )
+    .boxed()
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resume_agent_for_parent_run_body(
     app: AppState,
     parent_chat_id: &str,
     agent_id: &str,
@@ -4343,7 +4440,36 @@ fn install_agent_progress(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_spawned_agent(
+    app: AppState,
+    req: SpawnRequest,
+    config: crate::subchat::SubchatConfig,
+    messages: Vec<ChatMessage>,
+    agent_id: String,
+    child_chat_id: String,
+    abort_flag: Arc<AtomicBool>,
+    spawned_worktree: Option<SpawnedWorktree>,
+    parent_run: Option<refact_agents_core::registry::ParentRun>,
+) -> BackgroundAgent {
+    use futures::FutureExt;
+    run_spawned_agent_body(
+        app,
+        req,
+        config,
+        messages,
+        agent_id,
+        child_chat_id,
+        abort_flag,
+        spawned_worktree,
+        parent_run,
+    )
+    .boxed()
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_spawned_agent_body(
     app: AppState,
     req: SpawnRequest,
     mut config: crate::subchat::SubchatConfig,

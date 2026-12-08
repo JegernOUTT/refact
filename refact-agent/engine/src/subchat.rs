@@ -2608,6 +2608,16 @@ pub async fn run_subchat(
 
 pub(crate) async fn run_subchat_with_lease(
     gcx: Arc<GlobalContext>,
+    messages: Vec<ChatMessage>,
+    config: SubchatConfig,
+    runner_guard: Option<RunnerLeaseGuard>,
+) -> Result<SubchatResult, String> {
+    use futures::FutureExt;
+    run_subchat_with_lease_body(gcx, messages, config, runner_guard).boxed().await
+}
+
+async fn run_subchat_with_lease_body(
+    gcx: Arc<GlobalContext>,
     mut messages: Vec<ChatMessage>,
     config: SubchatConfig,
     runner_guard: Option<RunnerLeaseGuard>,
@@ -3197,6 +3207,25 @@ pub async fn run_subchat_once(
 }
 
 pub async fn run_subchat_once_with_abort(
+    gcx: Arc<GlobalContext>,
+    tool_name: &str,
+    messages: Vec<ChatMessage>,
+    abort_flag: Option<Arc<AtomicBool>>,
+    trace_parent: TraceParent,
+) -> Result<SubchatResult, String> {
+    use futures::FutureExt;
+    run_subchat_once_with_abort_body(
+        gcx,
+        tool_name,
+        messages,
+        abort_flag,
+        trace_parent,
+    )
+    .boxed()
+    .await
+}
+
+async fn run_subchat_once_with_abort_body(
     gcx: Arc<GlobalContext>,
     tool_name: &str,
     messages: Vec<ChatMessage>,

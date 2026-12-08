@@ -134,6 +134,14 @@ pub(crate) async fn preflight_agent_model(
     gcx: Arc<GlobalContext>,
     model_name: &str,
 ) -> Result<(), String> {
+    use futures::FutureExt;
+    preflight_agent_model_body(gcx, model_name).boxed().await
+}
+
+async fn preflight_agent_model_body(
+    gcx: Arc<GlobalContext>,
+    model_name: &str,
+) -> Result<(), String> {
     let caps = try_load_caps_quickly_if_not_present(gcx, 0)
         .await
         .map_err(|e| format!("Cannot spawn agent: failed to check model availability: {e}"))?;

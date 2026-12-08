@@ -24,6 +24,13 @@ use super::types::Freshness;
 pub async fn start_background_presence(
     app: &crate::app_state::AppState,
 ) -> Option<PresenceService> {
+    use futures::FutureExt;
+    start_background_presence_body(app).boxed().await
+}
+
+async fn start_background_presence_body(
+    app: &crate::app_state::AppState,
+) -> Option<PresenceService> {
     let project_root = crate::files_correction::get_project_dirs(app.gcx.clone())
         .await
         .into_iter()

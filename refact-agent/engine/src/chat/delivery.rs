@@ -184,6 +184,17 @@ async fn deliver_to_chat_internal(
     target: DeliveryTarget<'_>,
     admit: Option<&DeliveryAdmission>,
 ) -> Result<DeliveryReceipt, String> {
+    use futures::FutureExt;
+    deliver_to_chat_internal_body(app, chat_id, delivery, target, admit).boxed().await
+}
+
+async fn deliver_to_chat_internal_body(
+    app: AppState,
+    chat_id: &str,
+    delivery: PendingDelivery,
+    target: DeliveryTarget<'_>,
+    admit: Option<&DeliveryAdmission>,
+) -> Result<DeliveryReceipt, String> {
     if delivery.runner_recipient.is_some() {
         return Err("runner recipient is assigned at admission".into());
     }

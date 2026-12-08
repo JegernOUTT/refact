@@ -457,6 +457,15 @@ pub async fn gate_tool_call(
     command: String,
     args: &HashMap<String, Value>,
 ) -> Result<MatchConfirmDeny, String> {
+    use futures::FutureExt;
+    gate_tool_call_body(ccx, command, args).boxed().await
+}
+
+async fn gate_tool_call_body(
+    ccx: Arc<AMutex<AtCommandsContext>>,
+    command: String,
+    args: &HashMap<String, Value>,
+) -> Result<MatchConfirmDeny, String> {
     let (gcx, execution_scope, chat_id) = {
         let ccx_lock = ccx.lock().await;
         (

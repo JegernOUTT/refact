@@ -1277,6 +1277,14 @@ pub(crate) async fn verify_card_as_planner(
     ccx: Arc<tokio::sync::Mutex<AtCommandsContext>>,
     request: VerifyCardRequest,
 ) -> Result<VerifierReport, String> {
+    use futures::FutureExt;
+    verify_card_as_planner_body(ccx, request).boxed().await
+}
+
+async fn verify_card_as_planner_body(
+    ccx: Arc<tokio::sync::Mutex<AtCommandsContext>>,
+    request: VerifyCardRequest,
+) -> Result<VerifierReport, String> {
     let gcx = ccx.lock().await.app.gcx.clone();
     verify_card(gcx, request, VerifierActor::Planner(ccx)).await
 }

@@ -820,6 +820,16 @@ fn default_autonomous_activity(
 pub(crate) async fn execute_autonomous_spec(
     gcx: AppState,
     ctx: &BuddyJobContext,
+    spec: AutonomousBuddyChatSpec,
+    cooldown_seconds: u64,
+) -> BuddyJobResult {
+    use futures::FutureExt;
+    execute_autonomous_spec_body(gcx, ctx, spec, cooldown_seconds).boxed().await
+}
+
+async fn execute_autonomous_spec_body(
+    gcx: AppState,
+    ctx: &BuddyJobContext,
     mut spec: AutonomousBuddyChatSpec,
     cooldown_seconds: u64,
 ) -> BuddyJobResult {
@@ -3643,6 +3653,16 @@ async fn signal_already_known(gcx: &AppState, memory_key: &str) -> Option<std::p
 }
 
 async fn execute_built_autonomous_job(
+    gcx: AppState,
+    ctx: &BuddyJobContext,
+    definition: AutonomousJobDefinition,
+    spec: AutonomousBuddyChatSpec,
+) -> BuddyJobResult {
+    use futures::FutureExt;
+    execute_built_autonomous_job_body(gcx, ctx, definition, spec).boxed().await
+}
+
+async fn execute_built_autonomous_job_body(
     gcx: AppState,
     ctx: &BuddyJobContext,
     definition: AutonomousJobDefinition,

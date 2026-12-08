@@ -4030,6 +4030,11 @@ async fn run_buddy_maintenance(gcx: AppState, context: &BuddyBackgroundContext) 
 }
 
 pub async fn buddy_background_task(gcx: AppState) {
+    use futures::FutureExt;
+    buddy_background_task_body(gcx).boxed().await
+}
+
+async fn buddy_background_task_body(gcx: AppState) {
     let Some(context) = initialize_buddy_background(gcx.clone()).await else {
         return;
     };

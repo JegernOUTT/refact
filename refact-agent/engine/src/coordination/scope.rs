@@ -49,6 +49,15 @@ pub async fn model_caller(
     chat_id: &str,
     model_id: &str,
 ) -> Result<WorkCaller, WorkError> {
+    use futures::FutureExt;
+    model_caller_body(app, chat_id, model_id).boxed().await
+}
+
+async fn model_caller_body(
+    app: &AppState,
+    chat_id: &str,
+    model_id: &str,
+) -> Result<WorkCaller, WorkError> {
     let session = app
         .chat
         .sessions

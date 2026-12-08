@@ -774,6 +774,13 @@ pub async fn reconcile_at_path(
 pub async fn start_background_reconciliation(
     app: &crate::app_state::AppState,
 ) -> Option<ReconciliationService> {
+    use futures::FutureExt;
+    start_background_reconciliation_body(app).boxed().await
+}
+
+async fn start_background_reconciliation_body(
+    app: &crate::app_state::AppState,
+) -> Option<ReconciliationService> {
     let project_root = crate::files_correction::get_project_dirs(app.gcx.clone())
         .await
         .into_iter()
