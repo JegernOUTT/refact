@@ -1,22 +1,5 @@
 use serde_json::Value;
-pub fn cut(text: &str, cap: usize) -> String {
-    let count = text.chars().count();
-    if count <= cap {
-        return text.into();
-    }
-    let mut keep = cap;
-    loop {
-        let marker = format!("... {} more chars", count - keep);
-        let next = cap.saturating_sub(marker.chars().count());
-        if next >= keep {
-            return format!("{}{}", text.chars().take(keep).collect::<String>(), marker)
-                .chars()
-                .take(cap)
-                .collect();
-        }
-        keep = next;
-    }
-}
+pub use refact_lsp::python_tool::render::cut;
 fn cut_title(text: &str, cap: usize) -> Option<String> {
     if text.is_empty() {
         return None;

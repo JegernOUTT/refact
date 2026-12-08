@@ -1,21 +1,21 @@
-pub(crate) mod alias;
+pub mod alias;
 pub mod app_context;
 pub mod app_workspace;
-pub(crate) mod history_revisions;
-pub(crate) mod mail;
+pub mod history_revisions;
+pub mod mail;
 pub mod browser_context;
 pub(crate) mod browser_decisions;
 pub mod cache_diagnostics;
 pub mod cache_guard;
-#[cfg(test)]
-pub(crate) mod cache_stability_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod cache_stability_tests;
 pub mod cloud_token_count;
 #[cfg(test)]
 mod compaction_hook_tests;
 #[cfg(test)]
 mod compression_vocabulary_tests;
 pub mod config;
-pub(crate) mod content;
+pub mod content;
 pub mod context_rebuild;
 #[cfg(test)]
 mod context_rebuild_recovery_tests;
@@ -25,10 +25,11 @@ mod generation;
 mod instant_enrichment;
 mod instant_progress;
 pub(crate) use generation::{
-    compute_code_mode_status, effective_generation_model, request_tool_availability_notice,
+    compute_code_mode_status, request_tool_availability_notice,
     tool_catalog_intent_for_thread,
     ProviderGovernance,
 };
+pub use generation::effective_generation_model;
 pub mod live_diagnostics;
 pub(crate) use generation::{
     length_stop_continue_instruction, normalize_stop_reason, LengthStopKind, NormalizedStopReason,
@@ -51,7 +52,8 @@ mod planner_pause_load_race_tests;
 #[cfg(test)]
 pub(crate) use generation::prepare_project_work_context;
 #[cfg(test)]
-pub(crate) use generation::{maybe_recover_after_length_stop, start_generation};
+pub(crate) use generation::maybe_recover_after_length_stop;
+pub use generation::start_generation;
 pub(crate) mod draft_settings;
 pub(crate) mod evidence;
 pub(crate) mod evidence_cache;
@@ -59,9 +61,9 @@ pub(crate) mod evidence_revision;
 #[cfg(test)]
 mod goal_checkpoint_snapshot_tests;
 pub(crate) mod goal_completion;
-pub(crate) mod goal_execution;
+pub mod goal_execution;
 pub mod goal_monitor;
-pub(crate) mod goal_retention;
+pub mod goal_retention;
 pub mod goal_role;
 pub mod goal_verifier;
 pub mod goal_wait;
@@ -70,8 +72,10 @@ pub(crate) use handlers::instant_settings::{provider_committed_modes, scoped_cac
 #[cfg(test)]
 pub(crate) use handlers::instant_settings::{
     published_caps as test_published_caps, enqueue_live_test_send, enqueue_test_send,
-    install_test_send_caps, queued_user_message, test_command_request,
+    install_test_send_caps,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use handlers::instant_settings::{queued_user_message, test_command_request};
 pub mod history_limit;
 mod image_artifacts;
 mod image_dispatch;
@@ -97,18 +101,18 @@ pub mod prompt_snippets;
 pub mod prompts;
 #[cfg(test)]
 pub(crate) mod questions_closure_tests;
-pub(crate) mod queue;
+pub mod queue;
 pub(crate) mod refusal_followup;
 mod request_timing;
 pub(crate) mod retry_policy;
 pub(crate) mod send_events;
 mod session;
-pub(crate) mod worktree_lifecycle;
+pub mod worktree_lifecycle;
 pub(crate) use session::goal_snapshot_from_messages;
-pub(crate) use session::NativeMutationGuard;
-pub(crate) use session::{keyed_start_marker, keyed_start_of};
+pub use session::NativeMutationGuard;
+pub use session::{keyed_start_marker, keyed_start_of};
 pub(crate) use session::CommittedScope;
-pub(crate) use handlers::{abort_run_locked, cancel_queued_locked, cancel_recovery_for_goal_stop};
+pub use handlers::{abort_run_locked, cancel_queued_locked, cancel_recovery_for_goal_stop};
 pub mod session_runtime;
 pub mod stream_core;
 pub mod summarization;
@@ -171,6 +175,6 @@ pub use app_workspace::{get_app_workspace, set_app_workspace};
 pub use goal_monitor::start_goal_monitor;
 pub use task_agent_monitor::start_agent_monitor;
 
-pub(crate) mod recovery;
+pub mod recovery;
 
 mod observations;

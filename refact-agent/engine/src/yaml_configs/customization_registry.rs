@@ -732,7 +732,7 @@ async fn add_missing_shipped_defaults(config_dir: &Path, global: &mut ProjectReg
 
 /// One disk load per cache miss: an invalidation during the load leaves its result
 /// unpublished instead of loading again. Shipped defaults are installed at startup, not here.
-pub(crate) async fn get_project_registry_for_root(
+pub async fn get_project_registry_for_root(
     gcx: Arc<GlobalContext>,
     project_root: Option<PathBuf>,
     validate: bool,
@@ -794,7 +794,7 @@ pub async fn invalidate_all_registry_caches(gcx: Arc<GlobalContext>) {
     invalidate_customization_caches(&gcx, true);
 }
 
-pub(crate) fn invalidate_customization_caches(gcx: &GlobalContext, modes_changed: bool) {
+pub fn invalidate_customization_caches(gcx: &GlobalContext, modes_changed: bool) {
     let mut cache = gcx
         .project_registry_cache
         .write()
@@ -881,23 +881,32 @@ pub fn map_legacy_mode_to_id(mode: &str) -> &str {
     }
 }
 
+/// Publish fixture policy before exercising paths that never wait for a cold registry.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn commit_project_registry(gcx: &Arc<GlobalContext>, root: &Path) {
+    use crate::yaml_configs::mode_scope::{committed_registry, ModeScope};
+    get_project_registry_for_root(gcx.clone(), Some(root.to_path_buf()), false)
+        .await
+        .expect("load fixture project registry");
+    let scope = ModeScope::Project(root.to_path_buf());
+    assert!(
+        committed_registry(gcx, &scope).await.is_some(),
+        "fixture registry was not committed for {scope:?}"
+    );
+}
+
+/// The fixtures under the path core's own tests use them by.
+#[cfg(all(feature = "test-support", not(test)))]
+pub mod tests {
+    pub use super::commit_project_registry;
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::yaml_configs::mode_scope::{committed_registry, ModeScope};
     use std::collections::HashMap;
 
-    /// Publish fixture policy before exercising paths that never wait for a cold registry.
-    pub(crate) async fn commit_project_registry(gcx: &Arc<GlobalContext>, root: &Path) {
-        get_project_registry_for_root(gcx.clone(), Some(root.to_path_buf()), false)
-            .await
-            .expect("load fixture project registry");
-        let scope = ModeScope::Project(root.to_path_buf());
-        assert!(
-            committed_registry(gcx, &scope).await.is_some(),
-            "fixture registry was not committed for {scope:?}"
-        );
-    }
+    pub(crate) use super::commit_project_registry;
 
     type PublicationHook = Box<dyn FnOnce(&GlobalContext, &Path)>;
     thread_local! {

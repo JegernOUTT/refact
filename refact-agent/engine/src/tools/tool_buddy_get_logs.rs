@@ -34,7 +34,7 @@ static REDACT_PATTERNS: LazyLock<[regex::Regex; 4]> = LazyLock::new(|| {
     .map(|pattern| regex::Regex::new(pattern).expect("valid log redaction regex"))
 });
 
-pub(crate) fn redact_sensitive(line: &str) -> String {
+pub fn redact_sensitive(line: &str) -> String {
     // Use the shared Buddy secret redactor first (covers ghp_/glpat-/Authorization/password/
     // aws keys/etc.), then apply the local log-specific patterns on top so nothing regresses.
     let mut result = crate::buddy::actor::redact_sensitive(line);

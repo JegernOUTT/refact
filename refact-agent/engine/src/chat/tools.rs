@@ -154,17 +154,17 @@ fn make_runtime_event(
 
 #[derive(Default)]
 pub struct ExecuteToolsOptions {
-    pub(crate) structured_output: bool,
-    pub(crate) wait_until_terminal: bool,
+    pub structured_output: bool,
+    pub wait_until_terminal: bool,
     pub subchat_tool_parameters: Option<IndexMap<String, SubchatParameters>>,
     pub postprocess_settings: Option<PostprocessSettings>,
     pub allowed_tools: Vec<String>,
     pub catalog: Option<Arc<ToolCatalogSnapshot>>,
     pub turn_tool_pool: Option<TurnToolPool>,
-    pub(crate) execution_context: Option<Arc<AMutex<AtCommandsContext>>>,
+    pub execution_context: Option<Arc<AMutex<AtCommandsContext>>>,
     /// The persisted assistant making this batch, not a message from the prepared prompt.
-    pub(crate) assistant_message_id: Option<String>,
-    pub(crate) goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
+    pub assistant_message_id: Option<String>,
+    pub goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
     /// Present only for authority-supervised native subchats. The gate is
     /// checked immediately before every native tool invocation, rather than
     /// only before the enclosing tool turn.
@@ -173,9 +173,9 @@ pub struct ExecuteToolsOptions {
     pub native_abort: Option<Arc<AtomicBool>>,
     /// Tool results go to a script, not to the model: skip the model-context truncation of
     /// tool text. Set only by the python dispatcher, whose envelope cap bounds the size.
-    pub(crate) results_for_script: bool,
-    pub(crate) direct_result: Option<Arc<GuiDirectResult>>,
-    pub(crate) goal_pause_receipt: Option<crate::tools::tool_goal_pursuit_controls::GoalPauseReceipt>,
+    pub results_for_script: bool,
+    pub direct_result: Option<Arc<GuiDirectResult>>,
+    pub goal_pause_receipt: Option<crate::tools::tool_goal_pursuit_controls::GoalPauseReceipt>,
 }
 
 // The persisted session turn is authoritative, even if the provider prompt predates it.
@@ -256,7 +256,7 @@ pub(crate) fn workspace_scope_keys(
 
 /// Every rule that forces a person's answer: no auto-approve flag, mode rule or permit covers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ForcedAsk {
+pub enum ForcedAsk {
     ProtectedConfig,
     HumanAutomation,
     BoardReviewPolicy,
@@ -281,7 +281,7 @@ impl ForcedAsk {
         ForcedAsk::SkillInstallation,
     ];
 
-    pub(crate) fn rule(self) -> &'static str {
+    pub fn rule(self) -> &'static str {
         match self {
             ForcedAsk::ProtectedConfig => PROTECTED_CONFIG_APPROVAL,
             ForcedAsk::HumanAutomation => {
@@ -592,11 +592,11 @@ const EDITING_TOOLS: &[&str] = &[
     "mv",
 ];
 
-pub(crate) fn is_editing_tool(tool_name: &str) -> bool {
+pub fn is_editing_tool(tool_name: &str) -> bool {
     EDITING_TOOLS.contains(&tool_name)
 }
 
-pub(crate) fn is_file_mutation_tool(tool_name: &str) -> bool {
+pub fn is_file_mutation_tool(tool_name: &str) -> bool {
     is_editing_tool(tool_name) || tool_name == "rm"
 }
 
@@ -611,7 +611,7 @@ fn is_tool_result_truncation_exempt(tool_name: &str) -> bool {
     TOOL_RESULT_TRUNCATION_EXEMPT_TOOLS.contains(&tool_name)
 }
 
-pub(crate) fn should_auto_approve_confirmation(thread: &ThreadParams, tool_name: &str) -> bool {
+pub fn should_auto_approve_confirmation(thread: &ThreadParams, tool_name: &str) -> bool {
     if tool_name == "manage_mcp" {
         return false;
     }
@@ -630,7 +630,7 @@ pub(crate) fn should_auto_approve_confirmation(thread: &ThreadParams, tool_name:
     thread.auto_approve_editing_tools && is_editing_tool(tool_name)
 }
 
-pub(crate) fn authorized_by_command_allowlist(
+pub fn authorized_by_command_allowlist(
     allowed_tools: &[String],
     requested_name: &str,
     resolved_name: &str,
@@ -643,7 +643,7 @@ pub(crate) fn authorized_by_command_allowlist(
         .any(|name| name == requested_name || name == resolved_name)
 }
 
-pub(crate) const PROTECTED_CONFIG_APPROVAL: &str =
+pub const PROTECTED_CONFIG_APPROVAL: &str =
     "Protected configuration changes require confirmation";
 
 #[cfg(test)]
@@ -2074,107 +2074,6 @@ pub(super) mod tests {
         (outcome, sink, session)
     }
 
-    #[tokio::test]
-    async fn preempt_at_inline_python_merge_keeps_the_closed_call_closed() {
-        use crate::tools::tool_python::tests::{call, fixture, with_tools};
-        use refact_chat_api::{DeliveryOutcome, PendingDelivery, PushMode};
-        use std::time::Duration;
-        use tokio_util::task::AbortOnDropHandle;
-
-        const CHAT: &str = "python-test";
-        const OLD: &str = "inline-python";
-        let (_dir, app, _) = fixture().await;
-        let app = with_tools(app);
-        let session = app.chat.sessions.read().await[CHAT].clone();
-        {
-            let mut locked = session.lock().await;
-            locked.thread.model = "model".into();
-            locked.add_message(ChatMessage {
-                role: "assistant".into(),
-                tool_calls: Some(vec![call(OLD, "42", false)]),
-                ..Default::default()
-            });
-        }
-        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let execution = AbortOnDropHandle::new(tokio::spawn(BEFORE_TOOL_RESULTS_MERGE.scope(
-            (entered.clone(), release.clone()),
-            {
-                let app = app.clone();
-                let session = session.clone();
-                async move { process_tool_calls_once(app, session, "agent", Some("model")).await }
-            },
-        )));
-        tokio::time::timeout(Duration::from_secs(10), entered.notified())
-            .await
-            .expect("the inline result did not reach the merge boundary");
-        let jobs = app.runtime.tool_jobs.list(Some(CHAT));
-        let [(job, true)] = jobs.as_slice() else {
-            panic!("the real Python invocation must be terminal and inspectable before preempt");
-        };
-        assert_eq!(job.status, crate::tool_jobs::JobStatus::Succeeded);
-        let preempted_messages = {
-            let mut locked = session.lock().await;
-            let prefix_len = locked.messages.len();
-            let original_messages = serde_json::to_value(&locked.messages).unwrap();
-            assert!(locked
-                .messages
-                .iter()
-                .any(|message| message.role == "assistant"
-                    && message
-                        .tool_calls
-                        .iter()
-                        .flatten()
-                        .any(|call| call.id == OLD)));
-            assert_eq!(
-                locked
-                    .enqueue_delivery(PendingDelivery::new(
-                        vec![ChatMessage::new("user".into(), "urgent".into())],
-                        PushMode::Preempt,
-                        "engine.chats.send",
-                        true,
-                    ))
-                    .unwrap(),
-                DeliveryOutcome::Delivered,
-            );
-            assert_eq!(
-                serde_json::to_value(&locked.messages[..prefix_len]).unwrap(),
-                original_messages,
-                "preempt changed the original assistant call"
-            );
-            let results: Vec<_> = locked
-                .messages
-                .iter()
-                .filter(|message| message.tool_call_id == OLD)
-                .collect();
-            let [result] = results.as_slice() else {
-                panic!("expected one cancellation result before releasing the late Python result");
-            };
-            assert_eq!(result.role, "tool");
-            assert_eq!(result.tool_failed, Some(true));
-            assert_eq!(
-                result.content.content_text_only(),
-                "Tool call cancelled by interruption."
-            );
-            assert!(!locked.has_pending_tool_result_window());
-            serde_json::to_value(&locked.messages).unwrap()
-        };
-        release.notify_one();
-        let outcome = tokio::time::timeout(Duration::from_secs(10), execution)
-            .await
-            .unwrap()
-            .unwrap();
-        let locked = session.lock().await;
-        assert_eq!(
-            serde_json::to_value(&locked.messages).unwrap(),
-            preempted_messages,
-            "the late Python result changed the closed transcript"
-        );
-        assert!(matches!(outcome, ToolStepOutcome::Stop));
-        drop(locked);
-        assert!(app.runtime.tool_jobs.background_terminal_refs().is_empty());
-        app.runtime.tool_jobs.shutdown().await;
-        app.python_tool.registry.shutdown_all().await;
-    }
 
     fn recorded_components(sink: &MemoryPerfSink) -> Vec<&'static str> {
         sink.events().iter().map(|event| event.component).collect()
@@ -5107,7 +5006,7 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
         perf_diagnostics::span(PerfComponent::ToolSessionMergeEvents, None, None);
     let chat_id = session_arc.lock().await.chat_id.clone();
     let sealed = crate::agents::seal::is_sealed(&app, &chat_id).await;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Ok((entered, release)) = BEFORE_TOOL_RESULTS_MERGE.try_with(Clone::clone) {
         entered.notify_one();
         release.notified().await;
@@ -5247,9 +5146,12 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+tokio::task_local! {
+    pub static BEFORE_TOOL_RESULTS_MERGE: (Arc<Notify>, Arc<Notify>);
+}
 #[cfg(test)]
 tokio::task_local! {
-    pub(crate) static BEFORE_TOOL_RESULTS_MERGE: (Arc<Notify>, Arc<Notify>);
     static DURABLE_TOOL_BOUNDARY: (DurableToolBoundary, Arc<Notify>, Arc<Notify>);
     static TEST_PRE_TOOL_VERDICT: Option<ControlVerdict>;
     static TEST_POST_TOOL_HOOK_RUNS: Arc<std::sync::atomic::AtomicUsize>;
@@ -5322,7 +5224,7 @@ fn format_openai_server_tool_result(tc: &ChatToolCall) -> String {
     out
 }
 
-pub(crate) fn compute_final_action(
+pub fn compute_final_action(
     tool_result: &MatchConfirmDenyResult,
     mode_action: Option<&str>,
     is_auto_approved: bool,
@@ -5437,7 +5339,7 @@ pub(crate) async fn check_tools_confirmation_with_pool(
 
 /// Same check as `check_tools_confirmation_with_pool`, also returning the ids of calls
 /// that would have asked if the thread's auto-approve flags were off.
-pub(crate) async fn check_tools_confirmation_reporting_auto(
+pub async fn check_tools_confirmation_reporting_auto(
     app: AppState,
     tool_calls: &[crate::call_validation::ChatToolCall],
     messages: &[ChatMessage],
@@ -6302,10 +6204,20 @@ fn strip_tool_output(messages: &mut [ChatMessage], structured_output: bool) {
     }
 }
 
-pub(crate) struct GuiDirectResult {
-    pub(crate) message: std::sync::OnceLock<ChatMessage>,
-    #[cfg(test)]
-    pub(crate) passes: Arc<std::sync::atomic::AtomicUsize>,
+#[derive(Default)]
+pub struct GuiDirectResult {
+    pub message: std::sync::OnceLock<ChatMessage>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub passes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl GuiDirectResult {
+    /// Counts the capture passes in `passes` (tests).
+    pub fn with_capture_counter(mut self, passes: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        self.passes = passes;
+        self
+    }
 }
 
 #[derive(Clone)]
@@ -6330,7 +6242,7 @@ impl DirectResultCapture {
         if self.result.message.get().is_some() || !messages.iter().any(matches) {
             return;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.result.passes.fetch_add(1, Ordering::Relaxed);
         let mut messages = messages.to_vec();
         strip_tool_output(&mut messages, false);

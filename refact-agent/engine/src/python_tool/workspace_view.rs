@@ -104,7 +104,7 @@ pub async fn workspace_view(app: &AppState, chat_id: &str) -> Result<WorkspaceVi
     workspace_view_with_policy(app, chat_id, ProjectSettingsRead::Strict).await
 }
 
-pub(crate) async fn workspace_view_with_policy(
+pub async fn workspace_view_with_policy(
     app: &AppState,
     chat_id: &str,
     policy: ProjectSettingsRead<'_>,

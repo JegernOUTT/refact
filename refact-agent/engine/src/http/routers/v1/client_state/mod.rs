@@ -1,7 +1,7 @@
 mod hub;
 mod indexing_refresh;
 mod projection;
-pub(crate) mod refresh;
+pub mod refresh;
 
 use std::time::Duration;
 

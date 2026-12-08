@@ -132,7 +132,7 @@ pub(crate) fn policy(gcx: &GlobalContext) -> Result<Arc<PrivacyPolicy>, String> 
     committed(gcx)?.access_policy().cloned()
 }
 
-pub(crate) fn is_enabled(gcx: &GlobalContext) -> bool {
+pub fn is_enabled(gcx: &GlobalContext) -> bool {
     committed(gcx).map_or(true, |snapshot| {
         snapshot.policy.filename_filter_enabled()
             || snapshot.inputs.refusals.iter().any(|refusal| refusal.always)
@@ -140,7 +140,7 @@ pub(crate) fn is_enabled(gcx: &GlobalContext) -> bool {
 }
 
 #[derive(Debug)]
-pub(crate) enum PathCheckError {
+pub enum PathCheckError {
     Denied(String),
     Unavailable(String),
     /// Under a root whose governing rules are unknown or unverified: withheld like a denial,
@@ -177,7 +177,7 @@ impl From<PathCheckError> for crate::chat::stream_core::LlmStreamError {
     }
 }
 
-pub(crate) fn check_paths<'a>(
+pub fn check_paths<'a>(
     gcx: &SharedGlobalContext,
     destination: &Destination,
     paths: impl IntoIterator<Item = &'a Path>,
@@ -228,7 +228,7 @@ pub(crate) fn catalog_revision(gcx: &GlobalContext) -> u64 {
     gcx.filename_privacy.published.load().as_ref().map_or(0, |snapshot| snapshot.catalog_revision)
 }
 
-pub(crate) fn committed(gcx: &GlobalContext) -> Result<Arc<FilenameSnapshot>, String> {
+pub fn committed(gcx: &GlobalContext) -> Result<Arc<FilenameSnapshot>, String> {
     let snapshot = snapshot(gcx).map_err(String::from)?;
     if snapshot.error {
         return Err(POLICY_UNAVAILABLE.into());
@@ -241,8 +241,8 @@ fn policy_unavailable() -> PathCheckError {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct FilenameSnapshot {
-    pub(crate) policy: Arc<PrivacyPolicy>,
+pub struct FilenameSnapshot {
+    pub policy: Arc<PrivacyPolicy>,
     legacy: Arc<super::PrivacySettings>,
     error: bool,
     pathless_error: Option<String>,
@@ -350,7 +350,7 @@ impl FilenameSnapshot {
         gcx.filename_privacy.published.store(Some(previous));
     }
 
-    pub(crate) fn same_matching_inputs(&self, other: &Self) -> bool {
+    pub fn same_matching_inputs(&self, other: &Self) -> bool {
         self.inputs == other.inputs && self.considered == other.considered
     }
 
@@ -358,7 +358,7 @@ impl FilenameSnapshot {
         &self.legacy
     }
 
-    pub(crate) fn roots(&self) -> &[PathBuf] {
+    pub fn roots(&self) -> &[PathBuf] {
         &self.inputs.roots
     }
 
@@ -366,7 +366,7 @@ impl FilenameSnapshot {
         &self.inputs.workspaces
     }
 
-    pub(crate) fn mappings(&self) -> &WorktreePathMappings {
+    pub fn mappings(&self) -> &WorktreePathMappings {
         &self.inputs.mappings
     }
 
@@ -388,7 +388,7 @@ impl FilenameSnapshot {
     }
 
     /// The lexical and canonical managed worktree directories.
-    pub(crate) fn registry_roots(&self) -> &[PathBuf] {
+    pub fn registry_roots(&self) -> &[PathBuf] {
         &self.inputs.registry_roots
     }
 
@@ -413,7 +413,7 @@ impl FilenameSnapshot {
 
     /// The active refusals, each with the verified checkouts inside it that keep their own
     /// decision, as the audit evaluates them.
-    pub(crate) fn active_refusals(&self) -> Vec<refact_python_kernel::protocol::RefusedRoots> {
+    pub fn active_refusals(&self) -> Vec<refact_python_kernel::protocol::RefusedRoots> {
         let enabled = self.policy.filename_filter_enabled();
         self.inputs.refusals.iter()
             .filter(|refusal| refusal.always || enabled)
@@ -447,7 +447,7 @@ impl FilenameSnapshot {
         Ok(())
     }
 
-    pub(crate) fn audit<'a>(
+    pub fn audit<'a>(
         &self,
         gcx: &SharedGlobalContext,
         destination: &Destination,

@@ -164,7 +164,7 @@ fn policy_response(
     }
 }
 
-pub(crate) async fn collect_destinations(
+pub async fn collect_destinations(
     app: &AppState,
     policy: &PrivacyPolicy,
 ) -> Vec<Destination> {
@@ -242,7 +242,7 @@ fn policy_fingerprint(policy: &PrivacyPolicy) -> u64 {
     hasher.finish()
 }
 
-pub(crate) fn live_match_counts(
+pub fn live_match_counts(
     app: &AppState,
     policy: &PrivacyPolicy,
 ) -> Result<BTreeMap<String, usize>, ScratchError> {

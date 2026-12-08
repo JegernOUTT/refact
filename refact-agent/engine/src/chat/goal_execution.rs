@@ -10,7 +10,7 @@ use super::types::ChatSession;
 
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) struct GoalExecution {
+pub struct GoalExecution {
     pub(super) authority: Arc<GoalRunAuthority>,
     pub(super) owner: Weak<Mutex<ChatSession>>,
     pub(super) origin: Arc<AtomicBool>,
@@ -19,7 +19,7 @@ pub(crate) struct GoalExecution {
 }
 
 impl GoalExecution {
-    pub(crate) fn capture(
+    pub fn capture(
         authority: Arc<GoalRunAuthority>,
         owner: &Arc<Mutex<ChatSession>>,
         live: &ChatSession,
@@ -37,7 +37,7 @@ impl GoalExecution {
         self.id
     }
 
-    pub(crate) async fn with_live<T>(
+    pub async fn with_live<T>(
         &self,
         app: &AppState,
         apply: impl FnOnce(&mut ChatSession) -> T,
@@ -99,7 +99,7 @@ impl GoalExecution {
 
     /// Apply non-publishing cleanup to this execution's exact registered session.
     /// Cleanup may run after durable revocation, but never across an origin change.
-    pub(crate) async fn with_owner_cleanup<T>(
+    pub async fn with_owner_cleanup<T>(
         &self,
         app: &AppState,
         apply: impl FnOnce(&mut ChatSession) -> T,

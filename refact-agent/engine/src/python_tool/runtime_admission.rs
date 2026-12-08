@@ -3,7 +3,7 @@ use crate::worktrees::scope::ExecutionScope;
 use crate::yaml_configs::mode_scope::provider_scope_binding;
 use refact_chat_api::ThreadParams;
 
-pub(crate) async fn require_provider_runtime(
+pub async fn require_provider_runtime(
     app: &AppState,
     thread: &ThreadParams,
     supports_tools: bool,
@@ -11,7 +11,7 @@ pub(crate) async fn require_provider_runtime(
     require_provider_runtime_in_scope(app, thread, supports_tools, None).await
 }
 
-pub(crate) async fn require_provider_runtime_in_scope(
+pub async fn require_provider_runtime_in_scope(
     app: &AppState,
     thread: &ThreadParams,
     supports_tools: bool,
@@ -28,7 +28,7 @@ pub(crate) async fn require_provider_runtime_in_scope(
         .await
 }
 
-pub(crate) async fn python_execution_project(
+pub async fn python_execution_project(
     app: &AppState,
     thread: &ThreadParams,
     execution_scope: Option<ExecutionScope>,

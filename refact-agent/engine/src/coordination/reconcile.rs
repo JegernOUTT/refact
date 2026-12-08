@@ -236,16 +236,16 @@ pub struct LaunchProtocol {
     access: ProjectAccess,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
     /// Parks a durable authority check before it reaches the store.
-    pub(crate) static GOAL_AUTHORITY_CHECK_GATE: (
+    pub static GOAL_AUTHORITY_CHECK_GATE: (
         Arc<tokio::sync::Notify>,
         Arc<tokio::sync::Notify>,
     );
 }
 
-pub(crate) struct GoalRunAuthority {
+pub struct GoalRunAuthority {
     store: Arc<CoordinationStore>,
     access: ProjectAccess,
     permit: GoalRunPermit,
@@ -266,7 +266,7 @@ impl GoalRunAuthority {
     }
 
     pub(crate) async fn validate(&self) -> Result<(), GoalWorkError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Ok((entered, release)) = GOAL_AUTHORITY_CHECK_GATE.try_with(Clone::clone) {
             entered.notify_one();
             release.notified().await;

@@ -21,9 +21,9 @@ pub struct SettingsScopeQuery {
 #[serde(deny_unknown_fields)]
 pub struct IndexingSettingsConfig {
     #[serde(default)]
-    pub(crate) blocklist: Vec<String>,
+    pub blocklist: Vec<String>,
     #[serde(default)]
-    pub(crate) additional_indexing_dirs: Vec<String>,
+    pub additional_indexing_dirs: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -235,7 +235,7 @@ fn validate_additional_dirs(scope: &str, entries: &[String]) -> Result<(), Scrat
     Ok(())
 }
 
-pub(crate) fn normalize_config(
+pub fn normalize_config(
     scope: &str,
     mut config: IndexingSettingsConfig,
 ) -> Result<IndexingSettingsConfig, ScratchError> {
@@ -313,7 +313,7 @@ pub async fn handle_v1_indexing_settings_get(
 }
 
 /// `scope` is `global` or `project` (the first workspace folder).
-pub(crate) async fn indexing_settings_load(
+pub async fn indexing_settings_load(
     app: &AppState,
     scope: &str,
 ) -> Result<Json<IndexingSettingsResponse>, ScratchError> {
@@ -350,7 +350,7 @@ pub(crate) async fn indexing_settings_projection(
 }
 
 /// Validates and writes the indexing settings of `scope`, reloads the blocklist and re-indexes.
-pub(crate) async fn indexing_settings_save(
+pub async fn indexing_settings_save(
     app: &AppState,
     scope: &str,
     config: IndexingSettingsConfig,
@@ -388,7 +388,7 @@ pub async fn handle_v1_indexing_settings_post(
 }
 
 /// `skills.auto_trigger` of the first project; `index_only` when no project or file exists.
-pub(crate) async fn skills_auto_trigger(
+pub async fn skills_auto_trigger(
     app: &AppState,
 ) -> Result<SkillsAutoTriggerSetting, String> {
     let Some(root) = crate::files_correction::get_project_dirs(app.gcx.clone())
@@ -405,7 +405,7 @@ pub(crate) async fn skills_auto_trigger(
 }
 
 /// Writes `skills.auto_trigger` of the first project, as the skills settings route does.
-pub(crate) async fn save_skills_auto_trigger(app: &AppState, value: &str) -> Result<(), String> {
+pub async fn save_skills_auto_trigger(app: &AppState, value: &str) -> Result<(), String> {
     let settings: SkillsSettings =
         serde_json::from_value(serde_json::json!({ "auto_trigger": value }))
             .map_err(|e| e.to_string())?;
@@ -508,17 +508,17 @@ pub struct TrajectorySettingsResponse {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct TrajectorySettingField {
-    pub(crate) name: String,
-    pub(crate) value_type: &'static str,
-    pub(crate) minimum: Option<u64>,
-    pub(crate) maximum: Option<u64>,
+pub struct TrajectorySettingField {
+    pub name: String,
+    pub value_type: &'static str,
+    pub minimum: Option<u64>,
+    pub maximum: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) allowed: Option<&'static [&'static str]>,
-    pub(crate) apply_mode: &'static str,
+    pub allowed: Option<&'static [&'static str]>,
+    pub apply_mode: &'static str,
 }
 
-pub(crate) fn trajectory_settings_fields() -> Vec<TrajectorySettingField> {
+pub fn trajectory_settings_fields() -> Vec<TrajectorySettingField> {
     let live_usize = |name: &str, minimum, maximum| TrajectorySettingField {
         name: name.to_string(),
         value_type: "integer",
@@ -688,7 +688,7 @@ pub async fn handle_v1_trajectory_settings_post(
         })?
         .into_config();
     crate::runtime_settings::validate(&settings).map_err(bad_request)?;
-    let _engine_changes = crate::python_tool::engine_fns::ENGINE_CHANGE_LOCK
+    let _engine_changes = crate::python_tool::ENGINE_CHANGE_LOCK
         .lock()
         .await;
     let path = persist_trajectory_settings(&app, &settings).await?;
@@ -696,7 +696,7 @@ pub async fn handle_v1_trajectory_settings_post(
 }
 
 /// Merges validated settings into the persisted file and installs them live.
-pub(crate) async fn persist_trajectory_settings(
+pub async fn persist_trajectory_settings(
     app: &AppState,
     settings: &crate::runtime_settings::TrajectoryRuntimeSettings,
 ) -> Result<PathBuf, ScratchError> {
@@ -807,7 +807,7 @@ pub async fn handle_v1_coordination_settings_post(
     let scope = requested_scope(&query)?;
     let body: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|error| bad_request(format!("invalid coordination settings: {error}")))?;
-    let _engine_changes = crate::python_tool::engine_fns::ENGINE_CHANGE_LOCK
+    let _engine_changes = crate::python_tool::ENGINE_CHANGE_LOCK
         .lock()
         .await;
     let config = body.get("config").unwrap_or(&body).clone();
@@ -847,7 +847,7 @@ pub async fn handle_v1_coordination_settings_post(
 }
 
 /// Writes an already validated sparse project override.
-pub(crate) async fn persist_project_coordination(
+pub async fn persist_project_coordination(
     root: &Path,
     overrides: &crate::runtime_settings::CoordinationOverride,
 ) -> Result<(), ScratchError> {

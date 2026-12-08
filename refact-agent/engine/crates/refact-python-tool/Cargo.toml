@@ -1,0 +1,65 @@
+[package]
+name = "refact-python-tool"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "refact_python_tool"
+path = "src/lib.rs"
+
+[features]
+default = ["voice"]
+voice = ["refact-lsp/voice"]
+bench = ["refact-lsp/bench"]
+perf-tests = ["refact-lsp/perf-tests"]
+
+[dependencies]
+refact-lsp = { path = "../..", default-features = false }
+refact-chat-api = { path = "../refact-chat-api" }
+refact-chat-history = { path = "../refact-chat-history" }
+refact-core = { path = "../refact-core" }
+refact-exec = { path = "../refact-exec" }
+refact-git = { path = "../refact-git" }
+refact-postprocessing = { path = "../refact-postprocessing" }
+refact-privacy = { path = "../refact-privacy" }
+refact-providers = { path = "../refact-providers" }
+refact-python-catalog = { path = "../refact-python-catalog" }
+refact-python-kernel = { path = "../refact-python-kernel" }
+refact-runtime-api = { path = "../refact-runtime-api" }
+refact-skills = { path = "../refact-skills" }
+refact-tool-api = { path = "../refact-tool-api" }
+refact-work-core = { path = "../refact-work-core" }
+refact-worktrees = { path = "../refact-worktrees" }
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+dunce.workspace = true
+futures.workspace = true
+glob.workspace = true
+hex.workspace = true
+home.workspace = true
+hyper.workspace = true
+indexmap.workspace = true
+libc.workspace = true
+rand.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+shell-words.workspace = true
+strsim = "0.11.1"
+tokio.workspace = true
+tokio-util = { version = "0.7.12", features = ["compat", "rt"] }
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+refact-lsp = { path = "../..", default-features = false, features = ["test-support"] }
+refact-llm = { path = "../refact-llm" }
+axum.workspace = true
+git2.workspace = true
+serial_test = "3"
+tempfile.workspace = true
+zip.workspace = true

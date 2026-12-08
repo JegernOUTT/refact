@@ -1098,7 +1098,7 @@ async fn create_ordinary_chat(
     Ok((chat_id, revision))
 }
 
-pub(crate) async fn create_fresh_session_with_params(
+pub async fn create_fresh_session_with_params(
     app: AppState,
     sessions: &SessionsMap,
     chat_id: &str,
@@ -1254,7 +1254,7 @@ pub struct RestoreTasks {
 
 /// A chat a delete holds from its last check to its unlink: while it is held, opening the chat
 /// (a viewer, a command, a restore or a branch from it) is refused.
-pub(crate) struct DeleteReservation {
+pub struct DeleteReservation {
     sessions: SessionsMap,
     chat_id: String,
 }
@@ -1271,7 +1271,7 @@ impl Drop for DeleteReservation {
 }
 
 /// `None` when another delete holds the chat already.
-pub(crate) fn reserve_for_delete(
+pub fn reserve_for_delete(
     sessions: &SessionsMap,
     chat_id: &str,
 ) -> Option<DeleteReservation> {
@@ -2393,7 +2393,7 @@ pub async fn try_restore_session_if_trajectory_exists(
 /// Restores a saved chat only from the exact file `pin` saw when a change was planned. Before
 /// insertion, the file must still match and include any journaled prompt. A chat already open
 /// is left to the caller's own checks.
-pub(crate) async fn restore_session_if_unchanged(
+pub async fn restore_session_if_unchanged(
     app: AppState,
     sessions: &SessionsMap,
     chat_id: &str,

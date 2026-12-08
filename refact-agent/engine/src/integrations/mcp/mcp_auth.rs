@@ -95,7 +95,7 @@ pub struct MCPOAuthTokens {
     pub resource_metadata_url: Option<String>,
 }
 
-pub(crate) async fn load_private_tokens(
+pub async fn load_private_tokens(
     host_root: &std::path::Path,
     config_path: &str,
 ) -> Result<Option<MCPOAuthTokens>, String> {
@@ -103,7 +103,7 @@ pub(crate) async fn load_private_tokens(
     super::oauth_token_store::load(host_root, &path).await.map_err(|e| format!("Cannot read private MCP OAuth credentials: {e}"))
 }
 
-pub(crate) async fn save_private_tokens(
+pub async fn save_private_tokens(
     host_root: &std::path::Path,
     config_path: &str,
     tokens: &MCPOAuthTokens,

@@ -234,7 +234,7 @@ fn event_matches(event: &LlmCallEvent, params: &StatsEventsQuery) -> bool {
         .is_some_and(|success| event.success != success)
 }
 
-pub(crate) fn scan_events_newest_first<F>(
+pub fn scan_events_newest_first<F>(
     stats_dirs: &[PathBuf],
     params: &StatsEventsQuery,
     target: usize,
@@ -283,7 +283,7 @@ pub async fn handle_v1_stats_llm_summary(
     json_response(llm_summary_body(app.gcx.clone(), params).await?)
 }
 
-pub(crate) async fn llm_summary_body(
+pub async fn llm_summary_body(
     gcx: std::sync::Arc<crate::global_context::GlobalContext>,
     params: StatsQuery,
 ) -> Result<String, ScratchError> {

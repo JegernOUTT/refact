@@ -105,6 +105,8 @@ impl Engine {
             let cache = dirs.path().join("cache");
             refact_lsp::yaml_configs::create_configs::yaml_configs_for_startup(&config, &cache, &cmd)
                 .await.expect("bootstrap worker configuration before publishing CLI roots");
+            // An in-process engine, like the binary: install the Python tool runtime first.
+            refact_python_tool::install();
             let (gcx, _) = create_global_context(cache, config, cmd).await.unwrap();
             refact_lsp::privacy::initialize_privacy(gcx.clone()).await.unwrap();
             assert!(gcx.privacy_policy_load.read().unwrap().error.is_none());

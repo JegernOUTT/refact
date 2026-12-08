@@ -5,7 +5,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 pub(crate) type CodexWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[derive(Default)]
-pub(crate) struct OpenAICodexWebSocketSession {
+pub struct OpenAICodexWebSocketSession {
     pub worker: Option<super::stream_core::CodexWebSocketWorker>,
 }
 

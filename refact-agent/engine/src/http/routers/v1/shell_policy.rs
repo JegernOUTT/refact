@@ -134,7 +134,7 @@ fn effective_catalogue(policy: &ShellGatePolicy) -> Vec<CatalogueEntry> {
         .collect()
 }
 
-pub(crate) fn response_from_policy(policy: ShellGatePolicy) -> PolicyResponse {
+pub fn response_from_policy(policy: ShellGatePolicy) -> PolicyResponse {
     PolicyResponse {
         mode: policy.mode.clone(),
         deny: policy.deny.clone(),
@@ -151,7 +151,7 @@ pub async fn handle_v1_shell_policy_get(State(app): State<AppState>) -> axum::Js
     axum::Json(response_from_policy(load_policy(app.gcx.clone()).await))
 }
 
-pub(crate) fn parse_mode(value: &str) -> Result<ApprovalMode, String> {
+pub fn parse_mode(value: &str) -> Result<ApprovalMode, String> {
     match value {
         "strict" => Ok(ApprovalMode::Strict),
         "balanced" => Ok(ApprovalMode::Balanced),
@@ -161,7 +161,7 @@ pub(crate) fn parse_mode(value: &str) -> Result<ApprovalMode, String> {
     }
 }
 
-pub(crate) fn parse_authority(value: &str) -> Result<ShellLlmAuthority, String> {
+pub fn parse_authority(value: &str) -> Result<ShellLlmAuthority, String> {
     match value {
         "ask_only" => Ok(ShellLlmAuthority::AskOnly),
         "ask_and_allow" => Ok(ShellLlmAuthority::AskAndAllow),
@@ -169,7 +169,7 @@ pub(crate) fn parse_authority(value: &str) -> Result<ShellLlmAuthority, String> 
     }
 }
 
-pub(crate) fn parse_on_failure(value: &str) -> Result<ShellLlmOnFailure, String> {
+pub fn parse_on_failure(value: &str) -> Result<ShellLlmOnFailure, String> {
     match value {
         "pass" => Ok(ShellLlmOnFailure::Pass),
         "ask" => Ok(ShellLlmOnFailure::Ask),
@@ -234,7 +234,7 @@ pub async fn handle_v1_shell_policy_test(
 }
 
 /// Dry run of a command against this project's shell policy (no LLM validation, no audit line).
-pub(crate) async fn shell_policy_test(app: &AppState, command: &str) -> serde_json::Value {
+pub async fn shell_policy_test(app: &AppState, command: &str) -> serde_json::Value {
     let policy = load_policy(app.gcx.clone()).await;
     let workspace_roots = get_unscoped_project_dirs(app.gcx.clone()).await;
     let outcome = evaluate(

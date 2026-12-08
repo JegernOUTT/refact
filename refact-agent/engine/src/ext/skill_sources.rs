@@ -22,7 +22,7 @@ use url::Url;
 use crate::app_state::AppState;
 use super::{extensions_marketplace as market, skill_catalogs};
 
-pub(crate) struct SourceContext<'a> {
+pub struct SourceContext<'a> {
     pub app: &'a AppState,
     pub project: &'a Path,
     /// Set only after a person explicitly approved this exact source operation.
@@ -31,7 +31,7 @@ pub(crate) struct SourceContext<'a> {
     pub model: Option<&'a str>,
 }
 
-pub(crate) struct SourceInput {
+pub struct SourceInput {
     pub source: PackSource,
     pub catalog_id: Option<String>,
     pub version: Option<String>,
@@ -45,7 +45,7 @@ struct ClawHubVersion {
     version: String,
 }
 
-pub(crate) async fn parse(app: &AppState, request: SourceRequest) -> Result<SourceInput, E> {
+pub async fn parse(app: &AppState, request: SourceRequest) -> Result<SourceInput, E> {
     if !request.source.starts_with("sk1_") {
         return Ok(SourceInput {
             source: request.parse()?,
@@ -125,7 +125,7 @@ pub(crate) async fn resolve_request(
     .map_err(|e| e.to_string())
 }
 
-pub(crate) struct ResolvedSource {
+pub struct ResolvedSource {
     pub packs: Vec<ResolvedPack>,
     pub locator: PackSource,
     pub catalog_id: Option<String>,
@@ -138,7 +138,7 @@ pub(crate) struct ResolvedSource {
 
 /// Transport-resolved, engine-owned inputs to durable provenance; no credentials.
 #[derive(Clone)]
-pub(crate) struct InstallOrigin {
+pub struct InstallOrigin {
     locator: PackSource,
     catalog_id: Option<String>,
     clawhub: Option<(String, String, String)>,
@@ -970,7 +970,7 @@ fn configured_marketplace_root(
 
 /// Emit query/configured source identifiers but never body, params or previews.
 #[derive(Serialize)]
-pub(crate) struct MarketplaceLead {
+pub struct MarketplaceLead {
     pub catalog_id: String,
     pub source_id: String,
     pub name: String,
@@ -979,7 +979,7 @@ pub(crate) struct MarketplaceLead {
     pub verification: &'static str,
 }
 
-pub(crate) async fn cached_marketplace_leads(
+pub async fn cached_marketplace_leads(
     app: &AppState,
     query: &str,
 ) -> (Vec<MarketplaceLead>, BTreeMap<String, E>) {

@@ -12,7 +12,7 @@ use crate::ext::slash_expand::expand_slash_command;
 use refact_buddy_core::user_action::UserAction;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum QueueCommandOutcome {
+pub enum QueueCommandOutcome {
     Continue,
     AppendedWithoutDispatch,
     Finished,
@@ -121,7 +121,7 @@ fn companion_command_allowed(command: &ChatCommand) -> bool {
 
 /// Latches who starts the turn this command starts (A2); whether a turn may raise engine change
 /// cards is decided from this latch, never from the transcript.
-pub(crate) fn latch_turn_origin(session: &mut ChatSession, request: &CommandRequest) {
+pub fn latch_turn_origin(session: &mut ChatSession, request: &CommandRequest) {
     latch_command_turn_origin(session, &request.client_request_id, &request.command);
 }
 
@@ -241,8 +241,8 @@ mod companion_command_gate_tests {
     }
 }
 
-#[cfg(test)]
-pub(super) async fn handle_queue_command(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn handle_queue_command(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
     request: CommandRequest,
@@ -1687,9 +1687,11 @@ async fn handle_patch_messages(
 ) -> QueueCommandOutcome {
     {
         let mut session = context.session_arc.lock().await;
-        if let Err(reason) =
-            crate::python_tool::engine_fns::apply_queued_patch(&mut session, &patch)
-        {
+        let applied = match crate::wiring::python::hooks() {
+            Some(runtime) => runtime.apply_queued_patch(&mut session, &patch),
+            None => Err(crate::wiring::python::PYTHON_TOOL_NOT_INSTALLED.to_string()),
+        };
+        if let Err(reason) = applied {
             let error = format!("chat.patch was not applied: {reason}");
             session.append_error_message_deduped(&error);
             reject_guard(&mut session, &context.request_id, error);

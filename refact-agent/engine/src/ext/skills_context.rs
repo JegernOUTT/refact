@@ -32,7 +32,7 @@ pub struct SkillsConfig {
     pub workflows: std::collections::BTreeMap<String, Vec<String>>,
 }
 
-pub(crate) async fn load_skills_config(
+pub async fn load_skills_config(
     app: &AppState,
     projects: &[std::path::PathBuf],
 ) -> SkillsConfig {

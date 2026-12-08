@@ -1642,7 +1642,7 @@ impl SessionMCP {
         self.subscribe_native_status()
     }
 
-    pub(crate) fn detached(config_path: &str) -> Self {
+    pub fn detached(config_path: &str) -> Self {
         let debug_name = config_path;
         SessionMCP {
             debug_name: debug_name.to_string(),

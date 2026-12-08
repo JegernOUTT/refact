@@ -63,14 +63,14 @@ const MAX_INTERACTION_BYTES: usize = 64 * 1024;
 #[derive(Default)]
 pub(super) struct PendingInteractions(Mutex<HashMap<String, PendingInteraction>>);
 
-pub(crate) struct InteractionReceiver {
+pub struct InteractionReceiver {
     gcx: Weak<GlobalContext>,
     id: String,
     rx: oneshot::Receiver<MCPInteractionResponse>,
 }
 
 impl InteractionReceiver {
-    pub(crate) async fn receive(
+    pub async fn receive(
         mut self,
     ) -> Result<MCPInteractionResponse, oneshot::error::RecvError> {
         (&mut self.rx).await
@@ -157,7 +157,7 @@ pub fn server_name_from_config_path(config_path: &str) -> String {
     stem
 }
 
-pub(crate) async fn create_mcp_interaction(
+pub async fn create_mcp_interaction(
     gcx: &Arc<GlobalContext>,
     config_path: &str,
     kind: MCPInteractionKind,
@@ -201,7 +201,7 @@ pub(crate) async fn create_mcp_interaction(
     .flatten()
 }
 
-pub(crate) async fn respond_mcp_interaction(
+pub async fn respond_mcp_interaction(
     gcx: &GlobalContext,
     id: &str,
     response: MCPInteractionResponse,
@@ -246,7 +246,7 @@ pub(crate) fn mcp_interaction_detail(gcx: &GlobalContext, id: &str) -> Option<MC
     .flatten()
 }
 
-pub(crate) async fn list_mcp_interactions(gcx: &GlobalContext) -> Vec<MCPInteractionInfo> {
+pub async fn list_mcp_interactions(gcx: &GlobalContext) -> Vec<MCPInteractionInfo> {
     let now = now_ms();
     let mut infos: Vec<_> = gcx
         .mcp_events
@@ -262,7 +262,7 @@ pub(crate) async fn list_mcp_interactions(gcx: &GlobalContext) -> Vec<MCPInterac
     infos
 }
 
-pub(crate) fn cancel_mcp_interactions_for_config(gcx: &GlobalContext, config_path: &str) {
+pub fn cancel_mcp_interactions_for_config(gcx: &GlobalContext, config_path: &str) {
     let mut pending = gcx.mcp_events.interactions.0.lock();
     let previous = pending.len();
     pending.retain(|_, entry| entry.info.config_path != config_path);

@@ -74,7 +74,7 @@ pub(super) struct GoalDestination<'a> {
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub(crate) enum AdoptionReceipt {
+pub enum AdoptionReceipt {
     Adopted { custody: GoalWorkCustody },
     CommittedReadbackBlocked { detail: &'static str },
 }
@@ -248,7 +248,7 @@ fn check_adoption_readback(
     })
 }
 
-pub(crate) fn adoption_target(
+pub fn adoption_target(
     request: &refact_chat_api::send::AdoptGoalWorkRequest,
 ) -> Result<(WorkKey, GoalWorkRevision), String> {
     goal_work_target(
@@ -279,7 +279,7 @@ pub(crate) fn goal_work_target(
     ))
 }
 
-pub(crate) async fn adopt_for_saved_receiver(
+pub async fn adopt_for_saved_receiver(
     app: &AppState,
     receiver: &Arc<tokio::sync::Mutex<ChatSession>>,
     authorized_root: &Path,
@@ -301,7 +301,7 @@ pub(crate) async fn adopt_for_saved_receiver(
 
 /// Hands goal work from `from`, the chat directing it, to a saved receiver in one durable step.
 /// The receiver holds a paused working copy until it is resumed; `from` no longer directs it.
-pub(crate) async fn transfer_to_saved_receiver(
+pub async fn transfer_to_saved_receiver(
     app: &AppState,
     receiver: &Arc<tokio::sync::Mutex<ChatSession>>,
     authorized_root: &Path,
@@ -573,7 +573,7 @@ fn event_attempt(event: &refact_chat_api::GoalEvent) -> Option<u64> {
 
 /// Attempts recorded as interrupted whose effects no controller has reconciled yet, oldest first.
 /// They are reported on every resume until a `reconciled` fact closes them.
-pub(crate) fn unreconciled_attempts(ledger: &[GoalLedgerEntry]) -> Vec<u64> {
+pub fn unreconciled_attempts(ledger: &[GoalLedgerEntry]) -> Vec<u64> {
     let mut open = Vec::new();
     for entry in ledger {
         let GoalLedgerOp::EventPushed {
@@ -739,12 +739,12 @@ pub(super) async fn read_saved_receiver_goal(
 
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub(crate) enum DurableStopReceipt {
+pub enum DurableStopReceipt {
     Stopped { custody: GoalWorkCustody },
     CommittedReadbackBlocked { detail: &'static str },
 }
 
-pub(crate) async fn stop_saved_receiver_goal(
+pub async fn stop_saved_receiver_goal(
     app: &AppState,
     chat_id: &str,
     authorized_root: &Path,
@@ -1072,7 +1072,7 @@ fn install_working_copy(
 /// receiver's in-memory copy, decides whether they are still current. Once started, the resume
 /// runs to completion even if the caller goes away, so it never strands a live attempt without
 /// its working copy.
-pub(crate) async fn resume_saved_receiver_goal(
+pub async fn resume_saved_receiver_goal(
     app: &AppState,
     receiver: &Arc<tokio::sync::Mutex<ChatSession>>,
     authorized_root: &Path,
@@ -1362,7 +1362,7 @@ pub(crate) async fn commit_adopted_goal(
 }
 
 /// Settle the live attempt once its turn has ended and the goal is no longer pursued.
-pub(crate) async fn settle_finished_adopted_run(
+pub async fn settle_finished_adopted_run(
     session_arc: &Arc<tokio::sync::Mutex<ChatSession>>,
 ) {
     let owner = {
@@ -2062,7 +2062,7 @@ pub(crate) fn store_path(root: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub(crate) async fn open_store(root: &Path) -> Result<(CoordinationStore, ProjectAccess), String> {
+pub async fn open_store(root: &Path) -> Result<(CoordinationStore, ProjectAccess), String> {
     let settings = crate::runtime_settings::coordination_for_project(root).await?;
     let path = store_path(root)?;
     let store = CoordinationStore::open(&path, &settings)
@@ -2154,8 +2154,8 @@ pub(crate) async fn install_working_copy_for_test(
 
 /// Retains the goal of the saved chat `chat_id` as unassigned project work, as removing that chat
 /// while keeping its work does.
-#[cfg(test)]
-pub(crate) async fn retain_saved_goal_for_test(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn retain_saved_goal_for_test(
     app: &AppState,
     chat_id: &str,
 ) -> (PathBuf, WorkKey) {
@@ -2356,7 +2356,7 @@ pub(super) async fn controller_custody(
 
 /// The goal work `session` directs, as a work ID: its adopted work, or the key its own goal is
 /// retained under when the chat goes away. `None` when it directs no goal work.
-pub(crate) fn session_work_id(session: &ChatSession) -> Option<String> {
+pub fn session_work_id(session: &ChatSession) -> Option<String> {
     if let Some(custody) = &session.project_goal_custody {
         return Some(format!("goal:{}", custody.key.id));
     }
@@ -2370,7 +2370,7 @@ pub(crate) fn session_work_id(session: &ChatSession) -> Option<String> {
 
 /// The goal work `chat_id` directs now, re-checked against the project's store: a chat that lost
 /// custody no longer directs the work, even if it still holds a copy of the goal.
-pub(crate) async fn directed_work(
+pub async fn directed_work(
     app: &AppState,
     root: &Path,
     chat_id: &str,
@@ -2389,7 +2389,7 @@ pub(crate) async fn directed_work(
 
 /// The goal work a chat's own goal is retained under, from its thread, transcript and goal, as
 /// for a saved chat that is not loaded.
-pub(crate) fn own_goal_work_id(
+pub fn own_goal_work_id(
     chat_id: &str,
     thread: &super::types::ThreadParams,
     messages: &[ChatMessage],
@@ -2401,7 +2401,7 @@ pub(crate) fn own_goal_work_id(
 /// Whether `chat_id` directs the goal work `work_id` now. Once the work is in the project's store
 /// the store decides; before that, only the chat whose own work it is (`own_work`) does, so a work
 /// ID that merely names a chat proves nothing.
-pub(crate) async fn directs_work(
+pub async fn directs_work(
     root: &Path,
     work_id: &str,
     chat_id: &str,
@@ -2419,7 +2419,7 @@ pub(crate) async fn directs_work(
 
 /// The goal ledger kept in a durable work record. A record without one has an empty ledger; one
 /// that cannot be read is an error, never an empty ledger.
-pub(crate) fn durable_ledger(work: &GoalWork) -> Result<Vec<GoalLedgerEntry>, String> {
+pub fn durable_ledger(work: &GoalWork) -> Result<Vec<GoalLedgerEntry>, String> {
     match work.state.get("ledger") {
         None | Some(serde_json::Value::Null) => Ok(Vec::new()),
         Some(ledger) => serde_json::from_value(ledger.clone())
@@ -2429,7 +2429,7 @@ pub(crate) fn durable_ledger(work: &GoalWork) -> Result<Vec<GoalLedgerEntry>, St
 
 /// The durable record of the goal work `work_id` (`goal:<id>`), read without opening the store.
 /// `None` when the work is not in the project's store.
-pub(crate) async fn read_work(root: &Path, work_id: &str) -> Result<Option<GoalWork>, String> {
+pub async fn read_work(root: &Path, work_id: &str) -> Result<Option<GoalWork>, String> {
     let id = work_id
         .strip_prefix("goal:")
         .filter(|id| !id.trim().is_empty() && id.len() <= 512 && !id.chars().any(char::is_control))
@@ -2491,7 +2491,7 @@ pub(crate) async fn handed_off_working_copy(
 
 /// Who directs the goal work `work_id` now. Once the work is in the project's store, the store
 /// decides (`None` when it is unassigned); before that, the chat that owns the goal does.
-pub(crate) async fn work_controller(root: &Path, work_id: &str) -> Result<Option<String>, String> {
+pub async fn work_controller(root: &Path, work_id: &str) -> Result<Option<String>, String> {
     let id = work_id
         .strip_prefix("goal:")
         .filter(|id| !id.trim().is_empty() && id.len() <= 512 && !id.chars().any(char::is_control))

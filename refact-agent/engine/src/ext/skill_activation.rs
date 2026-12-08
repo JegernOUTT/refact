@@ -29,7 +29,7 @@ const MAX_ARGUMENT_BYTES: usize = 8192;
 const MAX_INSTRUCTION_BYTES: usize = 96 * 1024;
 
 #[derive(Debug, Clone)]
-pub(crate) struct Activation {
+pub struct Activation {
     pub pin: ActiveSkill,
     pub companion_dir: Option<PathBuf>,
     pub(crate) raw_sha256: [u8; 32],
@@ -46,7 +46,7 @@ pub(crate) struct Activation {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct SkillSettings {
+pub struct SkillSettings {
     allowed: Vec<String>,
     denied: Vec<String>,
     pub requested_model: Option<String>,
@@ -245,7 +245,7 @@ impl StartupWorkflow {
     }
 }
 
-pub(crate) async fn activate(
+pub async fn activate(
     roots: &SkillRoots,
     id: &str,
     origin: Origin,
@@ -555,14 +555,14 @@ impl Activation {
         })
     }
 
-    pub(crate) fn requires_invocation(&self) -> bool {
+    pub fn requires_invocation(&self) -> bool {
         self.remote.is_none()
             && (self.fork_agent.is_some()
                 || self.settings.requested_model.is_some()
                 || self.settings.requested_effort.is_some())
     }
 
-    pub(crate) fn same_binding(&self, other: &Self) -> bool {
+    pub fn same_binding(&self, other: &Self) -> bool {
         self.pin == other.pin && self.temporary_snapshot == other.temporary_snapshot
             && match (&self.remote, &other.remote) {
                 (Some(old), Some(new)) => old.same_binding(new),
@@ -572,7 +572,7 @@ impl Activation {
     }
 }
 
-pub(crate) async fn resolve_chat_pin(
+pub async fn resolve_chat_pin(
     app: &AppState,
     session: &Arc<Mutex<ChatSession>>,
     pin: &ActiveSkill,
@@ -604,7 +604,7 @@ pub(crate) async fn resolve_chat_pin(
     Ok(active)
 }
 
-pub(crate) async fn skill_projects(
+pub async fn skill_projects(
     app: &AppState,
     thread: &refact_chat_api::ThreadParams,
     scope: Option<&ExecutionScope>,
@@ -642,7 +642,7 @@ pub(super) async fn retain_in_flight_for_update(app: &AppState, root: &Path) {
     }
 }
 
-pub(crate) async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<ChatSession>>) {
+pub async fn refresh_chat_skills(app: &AppState, session: &Arc<Mutex<ChatSession>>) {
     refresh_chat_skills_with_startup(app, session, None).await;
 }
 
@@ -1022,7 +1022,7 @@ pub(crate) async fn refresh_chat_skills_for_generation(
 }
 
 /// Share local catalog accounting between ordinary refresh and installer discovery-only refresh.
-pub(crate) fn local_catalog(
+pub fn local_catalog(
     resolution: &refact_skills::SkillResolution,
 ) -> (String, Vec<String>, Vec<String>) {
     let mut eligible: Vec<_> = resolution
@@ -1113,7 +1113,7 @@ pub(crate) fn is_private_snapshot_update(message: &ChatMessage) -> bool {
 
 /// Return a new message only when the effective snapshot differs from the last
 /// one in the active history. Never rewrite a prefix already sent to a provider.
-pub(crate) fn next_skill_update(
+pub fn next_skill_update(
     messages: &[ChatMessage],
     active: &[Activation],
     index: Option<&str>,

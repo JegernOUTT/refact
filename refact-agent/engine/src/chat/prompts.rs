@@ -26,11 +26,11 @@ use crate::yaml_configs::mode_scope::{committed_mode_config, ModeScope};
 const BUDDY_PERSONALITY_MARKER: &str = "%BUDDY_PERSONALITY%";
 const BUDDY_PULSE_MARKER: &str = "buddy_project_memory_pulse";
 
-pub(crate) const BASE_SYSTEM_PROMPT: &str = include_str!("base_system_prompt.md");
+pub const BASE_SYSTEM_PROMPT: &str = include_str!("base_system_prompt.md");
 pub(crate) const TOOL_AVAILABILITY_MARKER: &str = "refact_tool_availability";
 const RUNTIME_CONTEXT_MARKER: &str = "refact_runtime_context";
 
-pub(crate) fn base_system_message() -> ChatMessage {
+pub fn base_system_message() -> ChatMessage {
     ChatMessage::new("system".into(), BASE_SYSTEM_PROMPT.into())
 }
 
@@ -107,7 +107,7 @@ fn buddy_persona_cache() -> &'static AMutex<HashMap<(Option<PathBuf>, String, St
     BUDDY_PERSONA_CACHE.get_or_init(|| AMutex::new(HashMap::new()))
 }
 
-pub(crate) fn mode_unavailable_reason(mode_id: &str) -> String {
+pub fn mode_unavailable_reason(mode_id: &str) -> String {
     format!(
         "Mode '{mode_id}' is unavailable: its definition was removed or cannot be loaded. \
          Choose another mode for this chat and try again."

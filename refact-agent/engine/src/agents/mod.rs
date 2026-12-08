@@ -14,7 +14,7 @@ pub mod progress_monitor;
 pub mod push;
 pub mod seal;
 pub mod spawn;
-pub(crate) mod tool_authority;
+pub mod tool_authority;
 
 pub use refact_agents_core::{registry, storage, types};
 
@@ -42,8 +42,6 @@ mod seal_wake_tests;
 #[cfg(test)]
 mod seal_lookup_tests;
 
-#[cfg(test)]
-mod hygiene_tool_exposure_tests;
 
 #[cfg(test)]
 mod launch_intent_spawn_tests;

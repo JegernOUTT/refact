@@ -410,7 +410,7 @@ impl ChatSession {
     }
 
     /// The live thread with the running turn's pinned ordinary settings applied.
-    pub(crate) fn effective_thread(&self) -> ThreadParams {
+    pub fn effective_thread(&self) -> ThreadParams {
         let mut thread = self.thread.clone();
         if let Some(pinned) = self.settings.lock().unwrap().turn_settings.clone() {
             pinned.apply(&mut thread);
@@ -1727,8 +1727,8 @@ pub(crate) async fn install_test_send_caps(app: &AppState) -> String {
 }
 
 /// A queued Send placeholder for tests; it is runnable only through `enqueue_*_test_send`.
-#[cfg(test)]
-pub(crate) fn queued_user_message(
+#[cfg(any(test, feature = "test-support"))]
+pub fn queued_user_message(
     request_id: &str,
     fields: Value,
 ) -> crate::chat::types::CommandRequest {
@@ -1768,8 +1768,8 @@ pub(crate) fn queued_user_message(
 }
 
 /// Builds a queued command for tests from its wire-shaped JSON, including the queued Send placeholder.
-#[cfg(test)]
-pub(crate) fn test_command_request(
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_command_request(
     request_id: &str,
     command: Value,
 ) -> crate::chat::types::CommandRequest {

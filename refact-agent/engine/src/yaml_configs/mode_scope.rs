@@ -25,7 +25,7 @@ pub(crate) const CHAT_SCOPE_UNAVAILABLE: &str =
 /// The trusted scope a chat's modes resolve in.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", content = "root", rename_all = "snake_case")]
-pub(crate) enum ModeScope {
+pub enum ModeScope {
     /// No workspace: global modes only.
     Global,
     /// Global modes merged with one project's modes. The root is canonical.
@@ -50,13 +50,13 @@ impl ModeScope {
     }
 
     /// Detached subchats have no live owner to consult again after invocation capture.
-    pub(crate) fn for_detached_chat(gcx: &GlobalContext, worktree: Option<&WorktreeMeta>) -> Self {
+    pub fn for_detached_chat(gcx: &GlobalContext, worktree: Option<&WorktreeMeta>) -> Self {
         Self::for_chat(gcx, None, worktree, None)
     }
 
     /// The scope a new chat is admitted in: the root of the committed fresh-chat modes of the
     /// current workspace, or that workspace's project before any are committed.
-    pub(crate) fn for_new_chat(gcx: &GlobalContext) -> Self {
+    pub fn for_new_chat(gcx: &GlobalContext) -> Self {
         let (root, committed) = committed_fresh_modes(gcx);
         Self::from_fresh_chat_modes(root, committed)
     }
@@ -111,14 +111,14 @@ impl ModeScope {
         recorded.map(Self::from_admission)
     }
 
-    pub(crate) fn root(&self) -> Option<&Path> {
+    pub fn root(&self) -> Option<&Path> {
         match self {
             Self::Global => None,
             Self::Project(root) => Some(root),
         }
     }
 
-    pub(crate) fn to_admission(&self) -> AdmissionScope {
+    pub fn to_admission(&self) -> AdmissionScope {
         match self {
             Self::Global => AdmissionScope::Global,
             Self::Project(root) => AdmissionScope::Project {
@@ -143,7 +143,7 @@ impl ModeScope {
         }
     }
 
-    pub(crate) fn from_catalog(scope: &refact_runtime_api::CatalogModeScope) -> Self {
+    pub fn from_catalog(scope: &refact_runtime_api::CatalogModeScope) -> Self {
         match scope {
             refact_runtime_api::CatalogModeScope::Global => Self::Global,
             refact_runtime_api::CatalogModeScope::Project(root) => Self::Project(root.clone()),
@@ -154,10 +154,10 @@ impl ModeScope {
 /// What a chat's mode scope resolves from: its worktree, else its project root, else the scope
 /// it was admitted in. Copied under the chat's lock and resolved outside it.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct ScopeBinding {
-    pub(crate) worktree: Option<WorktreeMeta>,
-    pub(crate) project_root: Option<PathBuf>,
-    pub(crate) admitted: Option<ModeScope>,
+pub struct ScopeBinding {
+    pub worktree: Option<WorktreeMeta>,
+    pub project_root: Option<PathBuf>,
+    pub admitted: Option<ModeScope>,
 }
 
 /// A chat's scope binding as the session store's readers see it without the chat's lock. Each
@@ -228,7 +228,7 @@ impl ToolRecoveryBinding {
 
 
 impl ScopeBinding {
-    pub(crate) fn of(session: &ChatSession) -> Self {
+    pub fn of(session: &ChatSession) -> Self {
         Self {
             worktree: session.thread.worktree.clone(),
             project_root: session.work_project_root.clone(),
@@ -241,7 +241,7 @@ impl ScopeBinding {
     }
 
     /// Filesystem work: call outside locks. A chat not yet admitted resolves as a new chat.
-    pub(crate) fn resolve(&self, gcx: &GlobalContext) -> ModeScope {
+    pub fn resolve(&self, gcx: &GlobalContext) -> ModeScope {
         ModeScope::for_chat(
             gcx, self.project_root.as_deref(), self.worktree.as_ref(), self.admitted.as_ref(),
         )
@@ -297,7 +297,7 @@ fn fresh_modes_for_folders(
 }
 
 /// The current fresh-chat publication when it governs `scope`, also while a republish is pending.
-pub(crate) fn captured_fresh_modes(gcx: &Arc<GlobalContext>, scope: &ModeScope) -> Option<Arc<FreshChatModes>> {
+pub fn captured_fresh_modes(gcx: &Arc<GlobalContext>, scope: &ModeScope) -> Option<Arc<FreshChatModes>> {
     super::customization_registry::committed_modes_in_scope(gcx).filter(|modes| modes_govern_scope(modes, scope))
 }
 
@@ -334,7 +334,7 @@ fn registered_project(gcx: &GlobalContext, worktree: &WorktreeMeta) -> PathBuf {
 
 /// Resolve an existing binding without waiting for the owner's mutable session.
 /// New-chat callers may choose a fresh scope only when no owner exists.
-pub(crate) fn chat_mode_scope(gcx: &GlobalContext, thread: &ThreadParams) -> Option<ModeScope> {
+pub fn chat_mode_scope(gcx: &GlobalContext, thread: &ThreadParams) -> Option<ModeScope> {
     if let Some(scope) = thread.admission_scope.as_ref() {
         return Some(ModeScope::from_admission(scope));
     }
@@ -399,7 +399,7 @@ fn scope_binding_of_chats<'a>(
 /// The committed definition of a chat's mode in its scope. The published fresh-chat modes
 /// govern their own root, also while a republish is pending; any other scope uses its committed
 /// modes. `None` refuses the turn: another mode or scope is never substituted.
-pub(crate) async fn committed_mode_config(
+pub async fn committed_mode_config(
     gcx: &Arc<GlobalContext>,
     scope: &ModeScope,
     mode_id: &str,
@@ -416,7 +416,7 @@ pub(crate) async fn committed_mode_config(
 /// The committed customization registry of a scope (modes, overrides, subagents, ...). It never
 /// waits for a rebuild: the published registry, else the last committed one while a single
 /// background load replaces it. A cold scope starts one load and returns `None`.
-pub(crate) async fn committed_registry(
+pub async fn committed_registry(
     gcx: &Arc<GlobalContext>,
     scope: &ModeScope,
 ) -> Option<Arc<ProjectRegistry>> {
@@ -517,7 +517,7 @@ impl CommittedModes {
 /// scope starts that load and returns no policy. A read or load older than a commit evicted
 /// since never re-enters, and every newly committed registry advances the tool-catalog key.
 #[derive(Default)]
-pub(crate) struct CommittedRegistries {
+pub struct CommittedRegistries {
     sequence: AtomicU64,
     scopes: Mutex<HashMap<ModeScope, Committed>>,
     /// Per scope, the newest sequence committed before its eviction. Taken after `scopes`.
@@ -526,7 +526,7 @@ pub(crate) struct CommittedRegistries {
 
 impl CommittedRegistries {
     /// The committed policy publication for this scope, without starting loads.
-    pub(crate) fn publication(&self, scope: &ModeScope) -> Option<u64> {
+    pub fn publication(&self, scope: &ModeScope) -> Option<u64> {
         self.scopes().get(scope).map(Committed::sequence).filter(|sequence| *sequence != 0)
     }
 
@@ -802,8 +802,8 @@ impl CommittedRegistries {
     }
 
     /// Waits for background loads started so far.
-    #[cfg(test)]
-    pub(crate) async fn settle(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn settle(&self) {
         let tasks = self
             .scopes()
             .values_mut()

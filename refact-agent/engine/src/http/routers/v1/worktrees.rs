@@ -169,7 +169,7 @@ async fn resolve_source_root(
     }
 }
 
-pub(crate) async fn service_for_request(
+pub async fn service_for_request(
     app: &AppState,
     requested: Option<String>,
 ) -> Result<WorktreeService, (StatusCode, Json<Value>)> {

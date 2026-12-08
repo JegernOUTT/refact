@@ -63,7 +63,7 @@ fn normalized_config_path(path: PathBuf) -> PathBuf {
     absolute
 }
 
-pub(crate) fn protected_config_locations(gcx: &GlobalContext, root: &Path) -> Vec<PathBuf> {
+pub fn protected_config_locations(gcx: &GlobalContext, root: &Path) -> Vec<PathBuf> {
     let mut roots = vec![root.to_path_buf()];
     roots.extend(
         gcx.documents_state

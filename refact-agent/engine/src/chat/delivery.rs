@@ -65,7 +65,7 @@ pub(crate) fn pending_tool_call_ids(
         .collect()
 }
 
-pub(crate) fn delivery_tail(delivery: &PendingDelivery) -> Vec<refact_core::chat_types::ChatMessage> {
+pub fn delivery_tail(delivery: &PendingDelivery) -> Vec<refact_core::chat_types::ChatMessage> {
     let mut messages = delivery.stamp_messages();
     for message in &mut messages {
         super::tools::redact_tool_message_urls(message);
@@ -84,8 +84,8 @@ tokio::task_local! {
 
 /// Barriers after a delivery to the named chat is stored and before the lock that accepts it:
 /// `(chat id, entered, release)`; each is passed once.
-#[cfg(test)]
-pub(crate) static ACCEPT_GATE: std::sync::Mutex<
+#[cfg(any(test, feature = "test-support"))]
+pub static ACCEPT_GATE: std::sync::Mutex<
     Vec<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 > = std::sync::Mutex::new(Vec::new());
 
@@ -162,7 +162,7 @@ pub(crate) type DeliveryAdmission = dyn Fn(&ChatSession) -> Result<(), String> +
 
 /// Like [`deliver_to_chat_with_receipt`], but `admit` decides under the session lock that
 /// accepts the delivery; a refused delivery is recorded as failed and never retried.
-pub(crate) async fn deliver_to_chat_admitted(
+pub async fn deliver_to_chat_admitted(
     app: AppState,
     chat_id: &str,
     delivery: PendingDelivery,
@@ -278,7 +278,7 @@ async fn deliver_to_chat_internal_body(
     let delivery_id = delivery.id.clone();
     let causal_event = crate::coordination::causal::delivery_event(chat_id, &delivery);
     let audit_delivery = delivery.clone();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         let gate = {
             let mut gates = ACCEPT_GATE.lock().unwrap();
@@ -469,7 +469,7 @@ fn wake_cancelled_deferred_job(app: &AppState, chat_id: &str) {
 
 /// Cancels a pending delivery of an open chat under its lock once `admit` passed there; unlike
 /// `update_pending_delivery_in_chat` it never routes to a background runner.
-pub(crate) async fn cancel_pending_delivery_admitted(
+pub async fn cancel_pending_delivery_admitted(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
     delivery_id: &str,

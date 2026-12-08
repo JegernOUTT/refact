@@ -280,7 +280,7 @@ pub(crate) struct PlannerPause {
 
 /// Private, single-use continuation. A receipt is progress metadata, never authority.
 /// Preparation must re-admit the same nonce against fresh Review scope and policy.
-pub(crate) struct ReviewReadinessContinuation {
+pub struct ReviewReadinessContinuation {
     pub turn_nonce: String,
     pub receipt: crate::tool_jobs::JobReceipt,
     pub command: ActiveCommandContext,
@@ -305,28 +305,28 @@ pub(crate) enum WorkerRestoreAuthority {
 pub struct ChatSession {
     pub(crate) worker_restore_authority: WorkerRestoreAuthority,
     pub(crate) settings: std::sync::Mutex<super::handlers::instant_settings::SettingsState>,
-    #[cfg(test)]
-    pub(crate) test_queue_capacity: Option<usize>,
-    pub(crate) review_readiness_pending: Option<ReviewReadinessContinuation>,
-    pub(crate) review_readiness_resume_nonce: Option<String>,
-    pub(crate) verifier_readiness_pending:
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_queue_capacity: Option<usize>,
+    pub review_readiness_pending: Option<ReviewReadinessContinuation>,
+    pub review_readiness_resume_nonce: Option<String>,
+    pub verifier_readiness_pending:
         Option<super::goal_verifier::VerifierReadinessContinuation>,
-    pub(crate) verifier_readiness_resume_nonce: Option<String>,
+    pub verifier_readiness_resume_nonce: Option<String>,
     pub(crate) delivery_save_id: uuid::Uuid,
     pub(crate) instant_enrichment_epoch: u64,
     pub(crate) instant_enrichment_results: VecDeque<(
         super::instant_enrichment::InstantEnrichmentTicket,
         super::instant_enrichment::InstantEnrichmentResult,
     )>,
-    pub(crate) native_commands_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    pub native_commands_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// Commands the queue processor has taken off the queue and not finished handling.
-    pub(crate) commands_taken: usize,
+    pub commands_taken: usize,
     // A selected goal wake yields to a queued command until it enters preparation.
     pub(super) goal_wake_awaiting_preparation: bool,
     /// Who started the current turn, latched when it started; `None` until a turn starts.
-    pub(crate) turn_origin: Option<refact_chat_history::history_gates::TurnOrigin>,
-    pub(crate) goal_wake_turn: bool,
-    pub(crate) runner_lease: Option<(String, Arc<AtomicBool>)>,
+    pub turn_origin: Option<refact_chat_history::history_gates::TurnOrigin>,
+    pub goal_wake_turn: bool,
+    pub runner_lease: Option<(String, Arc<AtomicBool>)>,
     pub(crate) runner_message_digest: Option<[u8; 32]>,
     pub recovery_policy_source: refact_core::recovery::RecoveryPolicySource,
     pub recovery_notify: Arc<Notify>,
@@ -345,8 +345,8 @@ pub struct ChatSession {
     pub(crate) task_goal_messages: Option<Vec<ChatMessage>>,
     pub(crate) task_goal_partial_write: Option<Arc<crate::tasks::goal::TaskGoalPartialWrite>>,
     pub(super) project_goal_custody: Option<refact_work_core::store::goals::GoalWorkCustody>,
-    pub(crate) project_goal_run: Option<crate::coordination::launch_intents::GoalRunOwner>,
-    pub(crate) project_goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
+    pub project_goal_run: Option<crate::coordination::launch_intents::GoalRunOwner>,
+    pub project_goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
     pub goal: Option<GoalSnapshot>,
     pub goal_active: bool,
     pub goal_status: Option<GoalStatus>,
@@ -400,7 +400,7 @@ pub struct ChatSession {
     pub(crate) memories_deferred: bool,
     pub(super) fresh_client_chat: bool,
     /// The mode scope this chat was admitted in when it is bound to no project root or worktree.
-    pub(crate) admission_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
+    pub admission_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
     /// See `refact_chat_api::EmptyPromptGovernance`.
     pub(crate) empty_prompt_governance: Option<refact_chat_api::EmptyPromptGovernance>,
     /// This chat's scope binding as the session store's readers see it without the chat's lock.
@@ -473,19 +473,19 @@ pub struct ChatSession {
     pub delivery_wake_sources: HashSet<&'static str>,
     pub(super) landed_goal_wake: Option<refact_core::chat_types::GoalWakeOrigin>,
     pub active_command: ActiveCommandContext,
-    pub(crate) pending_skill_invocation: Option<(crate::ext::skill_activation::Activation, String)>,
+    pub pending_skill_invocation: Option<(crate::ext::skill_activation::Activation, String)>,
     pub(crate) skill_invocation: Option<crate::ext::skill_activation::Activation>,
     pub(crate) background_skill_fork: Option<tokio::task::JoinHandle<()>>,
     pub(crate) scheduled_skill_job: Option<(String, String)>,
-    pub(crate) temporary_skills: crate::ext::temporary_skills::SessionCache,
-    pub(crate) active_skill_instances: Vec<crate::ext::skill_activation::Activation>,
+    pub temporary_skills: crate::ext::temporary_skills::SessionCache,
+    pub active_skill_instances: Vec<crate::ext::skill_activation::Activation>,
     pub skills_available_count: usize,
-    pub(crate) skill_model_index: String,
-    pub(crate) skill_load_diagnostics: crate::ext::skill_load_diagnostics::LiveDiagnostics,
+    pub skill_model_index: String,
+    pub skill_load_diagnostics: crate::ext::skill_load_diagnostics::LiveDiagnostics,
     pub(crate) mcp_skill_index_servers: Vec<String>,
     pub skills_included: Vec<String>,
     pub post_turn_task_handles: Vec<tokio::task::JoinHandle<()>>,
-    pub(crate) openai_codex_websocket: super::openai_codex_ws::OpenAICodexWebSocketSession,
+    pub openai_codex_websocket: super::openai_codex_ws::OpenAICodexWebSocketSession,
     pub suppress_auto_enrichment_for_next_turn: bool,
     pub(crate) enrichment_identities: HashSet<String>,
     pub wake_up_at: Option<chrono::DateTime<chrono::Utc>>,

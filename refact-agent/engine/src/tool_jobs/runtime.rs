@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::call_validation::{ChatMessage, ContextFile};
 
 #[derive(Clone, Debug)]
-pub(crate) struct ScopedJobAuthorization {
+pub struct ScopedJobAuthorization {
     pub(crate) owner: std::sync::Weak<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
     pub(crate) binding: crate::yaml_configs::mode_scope::ScopeBinding,
     pub(crate) scope: crate::yaml_configs::mode_scope::ModeScope,
@@ -34,7 +34,7 @@ impl Eq for ScopedJobAuthorization {}
 pub struct JobBinding {
     /// Backend-only authority captured before execution. Never accepted from a receipt.
     #[serde(skip)]
-    pub(crate) scoped_authorization: Option<ScopedJobAuthorization>,
+    pub scoped_authorization: Option<ScopedJobAuthorization>,
     /// Backend-only canonical domains; never serialize execution roots to clients.
     #[serde(skip)]
     pub scope_keys: Vec<super::ScopeKey>,
@@ -272,7 +272,7 @@ struct State {
 }
 
 pub struct JobRuntime {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     test_inline_budget: std::sync::Mutex<Option<Option<Duration>>>,
     pub scopes: Arc<super::ScopeCoordinator>,
     namespace: std::path::PathBuf,
@@ -375,7 +375,7 @@ impl JobRuntime {
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(event_capacity.max(1));
         Arc::new(Self {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             test_inline_budget: std::sync::Mutex::new(None),
             scopes: Arc::new(super::ScopeCoordinator::default()),
             namespace,
@@ -657,8 +657,8 @@ impl JobRuntime {
     /// Moves ONE invocation into runtime ownership before polling it. The inline
     /// timeout borrows only its completion receiver; it cannot drop/recreate work.
     /// `work` must retain its validated execution lease until it settles.
-    #[cfg(test)]
-    pub(crate) fn set_test_inline_budget(&self, budget: Option<Duration>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_inline_budget(&self, budget: Option<Duration>) {
         *self.test_inline_budget.lock().unwrap() = Some(budget);
     }
 
@@ -673,13 +673,13 @@ impl JobRuntime {
         F: Future<Output = (JobStatus, JobResult)> + Send + 'static,
         Make: FnOnce(Arc<AtomicBool>) -> F,
     {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let budget = self
             .test_inline_budget
             .lock()
             .unwrap()
             .unwrap_or(Some(budget));
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         let budget = Some(budget);
         self.submit_owned(binding, budget, false, false, None, None, |flag, _| make(flag))
             .await
@@ -698,13 +698,13 @@ impl JobRuntime {
         F: Future<Output = (JobStatus, JobResult)> + Send + 'static,
         Make: FnOnce(Arc<AtomicBool>, CancellationToken) -> F,
     {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let budget = self
             .test_inline_budget
             .lock()
             .unwrap()
             .unwrap_or(Some(budget));
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         let budget = Some(budget);
         self.submit_owned(
             binding,
@@ -732,8 +732,8 @@ impl JobRuntime {
         self.submit_owned(binding, None, false, true, Some((abort, shutdown)), None, make).await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn submit_background<F, Make>(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn submit_background<F, Make>(
         self: &Arc<Self>,
         binding: JobBinding,
         make: Make,
@@ -1144,7 +1144,7 @@ impl JobRuntime {
             .map(Self::terminal_ref)
     }
 
-    pub(crate) fn background_terminal_refs(&self) -> Vec<TerminalRef> {
+    pub fn background_terminal_refs(&self) -> Vec<TerminalRef> {
         self.pending_background_terminals(None)
     }
 

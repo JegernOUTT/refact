@@ -3050,7 +3050,7 @@ fn generation_chat_label(thread: &ThreadParams) -> String {
 }
 
 use super::handlers::instant_settings::{self, ProviderScope, SETTINGS_DISPATCH_REFUSED};
-pub(crate) fn effective_generation_model<'a>(
+pub fn effective_generation_model<'a>(
     stored: &'a str,
     model_override: Option<&'a str>,
 ) -> &'a str {

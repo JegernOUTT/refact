@@ -936,7 +936,7 @@ pub async fn handle_v1_customization_delete(
 }
 
 /// The file `DELETE /v1/customization/:kind/:id?scope=` removes, its scope and the project root.
-pub(crate) async fn customization_delete_target(
+pub async fn customization_delete_target(
     gcx: Arc<GlobalContext>,
     kind: &str,
     id: &str,
@@ -980,7 +980,7 @@ pub(crate) async fn customization_delete_target(
 }
 
 /// Removes one customization file, invalidates the registry caches and reports registry errors.
-pub(crate) async fn delete_customization_file(
+pub async fn delete_customization_file(
     gcx: Arc<GlobalContext>,
     file_path: &std::path::Path,
     scope: ConfigScope,

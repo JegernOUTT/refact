@@ -1,3 +1,6 @@
+// Also compiled under `test-support` for `prepare_request`; the tests themselves are `cfg(test)`.
+#![cfg_attr(not(test), allow(dead_code, unused_imports))]
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -210,7 +213,7 @@ fn claude_code_settings(model_name: &str) -> AdapterSettings {
     }
 }
 
-pub(crate) async fn prepare_request(
+pub async fn prepare_request(
     gcx: Arc<GlobalContext>,
     model_id: &str,
     messages: Vec<ChatMessage>,

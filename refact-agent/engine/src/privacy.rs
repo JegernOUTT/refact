@@ -17,7 +17,7 @@ use crate::global_context::GlobalContext;
 
 pub mod classification_cache;
 pub mod destinations;
-pub(crate) mod filename_filter;
+pub mod filename_filter;
 pub mod records;
 #[cfg(any(test, feature = "test-support"))]
 pub mod scope_refusal_tests;
@@ -38,11 +38,11 @@ tokio::task_local! {
 /// changed the policy or its error. It is published inside every commit's write section, so a
 /// reader that never takes the policy lock still sees each committed denial and replacement.
 #[derive(Default)]
-pub(crate) struct PrivacyCommit(std::sync::atomic::AtomicU64);
+pub struct PrivacyCommit(std::sync::atomic::AtomicU64);
 
 impl PrivacyCommit {
     /// The committed state, or `None` while a committed load error stands. Never waits.
-    pub(crate) fn current(&self) -> Option<u64> {
+    pub fn current(&self) -> Option<u64> {
         let state = self.0.load(std::sync::atomic::Ordering::SeqCst);
         (state & 1 == 0).then_some(state)
     }
@@ -182,7 +182,7 @@ pub async fn initialize_privacy(gcx: Arc<GlobalContext>) -> Result<(), String> {
     reload_policy_for_projection(&gcx, None).await.map(|_| ())
 }
 
-pub(crate) async fn reload_privacy(gcx: Arc<GlobalContext>) -> Result<Arc<PrivacySettings>, String> {
+pub async fn reload_privacy(gcx: Arc<GlobalContext>) -> Result<Arc<PrivacySettings>, String> {
     reload_policy_for_projection(&gcx, Some(Duration::from_secs(10))).await
 }
 
@@ -555,7 +555,7 @@ impl PolicyWorkspace {
     }
 }
 
-pub(crate) async fn change_workspace_roots(
+pub async fn change_workspace_roots(
     gcx: &Arc<GlobalContext>,
     change: impl Fn(&mut Vec<PathBuf>) -> bool,
 ) -> Result<bool, String> {
@@ -796,8 +796,8 @@ fn publish_policy_load(
 
 /// Publish the committed load with these roots and mappings, as if its project files were
 /// `project_paths`, for tests of states between publications.
-#[cfg(test)]
-pub(crate) fn publish_test_scope(
+#[cfg(any(test, feature = "test-support"))]
+pub fn publish_test_scope(
     gcx: &GlobalContext,
     roots: Vec<PathBuf>,
     mappings: Vec<crate::files_correction::RegisteredWorktreePathMapping>,
@@ -980,7 +980,7 @@ thread_local! {
     pub(crate) static LEGACY_PRIVACY_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-pub(crate) struct LegacyPrivacyMatcher {
+pub struct LegacyPrivacyMatcher {
     policy: Result<refact_privacy::CompiledPolicy, String>,
     read_credentials_path: Option<PathBuf>,
     user_read_rules_disabled: bool,
@@ -1001,12 +1001,12 @@ fn check_builtin_read_path(credentials_path: &Path, path: &Path) -> Result<(), S
     Ok(())
 }
 
-pub(crate) fn check_builtin_read_privacy(gcx: &GlobalContext, path: &Path) -> Result<(), String> {
+pub fn check_builtin_read_privacy(gcx: &GlobalContext, path: &Path) -> Result<(), String> {
     check_builtin_read_path(&gcx.config_dir.join("secrets.yaml"), path)
 }
 
 impl LegacyPrivacyMatcher {
-    pub(crate) fn new(privacy_settings: &PrivacySettings) -> Self {
+    pub fn new(privacy_settings: &PrivacySettings) -> Self {
         #[cfg(test)]
         LEGACY_PRIVACY_COMPILE_COUNT.with(|count| count.set(count.get() + 1));
         Self {
@@ -1072,7 +1072,7 @@ impl LegacyPrivacyMatcher {
         self.check(path, &minimum)
     }
 
-    pub(crate) fn check_for_read_preparation(&self, path: &Path) -> Result<(), String> {
+    pub fn check_for_read_preparation(&self, path: &Path) -> Result<(), String> {
         self.check_for_read(path, FilePrivacyLevel::OnlySendToServersIControl)
     }
 }

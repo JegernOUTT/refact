@@ -978,7 +978,7 @@ pub(super) fn retain_in_snapshot(message: &ChatMessage) -> bool {
     message.role != "assistant" || has_displayable_assistant_content(message)
 }
 
-pub(crate) fn trajectory_snapshot_from_session(session: &ChatSession) -> TrajectorySnapshot {
+pub fn trajectory_snapshot_from_session(session: &ChatSession) -> TrajectorySnapshot {
     trajectory_snapshot_with(session, &session.thread, &session.messages)
 }
 
@@ -2398,7 +2398,7 @@ async fn trajectory_candidate_paths(gcx: Arc<GlobalContext>, chat_id: &str) -> V
 /// the chat ambiguous to delete.
 /// The size of the largest file that could hold `chat_id`, from file metadata only, so that an
 /// oversized chat can be refused before any copy of it is read and parsed.
-pub(crate) async fn largest_trajectory_candidate(gcx: Arc<GlobalContext>, chat_id: &str) -> u64 {
+pub async fn largest_trajectory_candidate(gcx: Arc<GlobalContext>, chat_id: &str) -> u64 {
     let mut paths = trajectory_candidate_paths(gcx.clone(), chat_id).await;
     paths.extend(nested_chat_folder_candidate_paths(gcx, chat_id).await);
     let mut largest = 0;
@@ -2410,7 +2410,7 @@ pub(crate) async fn largest_trajectory_candidate(gcx: Arc<GlobalContext>, chat_i
     largest
 }
 
-pub(crate) async fn trajectory_copy_count(gcx: Arc<GlobalContext>, chat_id: &str) -> usize {
+pub async fn trajectory_copy_count(gcx: Arc<GlobalContext>, chat_id: &str) -> usize {
     let mut paths = trajectory_candidate_paths(gcx.clone(), chat_id).await;
     paths.extend(nested_chat_folder_candidate_paths(gcx, chat_id).await);
     let mut files: Vec<PathBuf> = Vec::new();
@@ -2616,7 +2616,7 @@ async fn first_normal_trajectory_candidate(
 }
 
 /// Whether a saved chat with exactly this ID exists.
-pub(crate) async fn trajectory_file_exists(gcx: Arc<GlobalContext>, chat_id: &str) -> bool {
+pub async fn trajectory_file_exists(gcx: Arc<GlobalContext>, chat_id: &str) -> bool {
     find_trajectory_file(gcx, chat_id).await.is_some()
 }
 
@@ -2763,7 +2763,7 @@ async fn find_validated_trajectory_path_for_source(
 }
 
 tokio::task_local! {
-    pub(crate) static SUBCHAT_TRACE_THREAD: Option<ThreadParams>;
+    pub static SUBCHAT_TRACE_THREAD: Option<ThreadParams>;
 }
 
 pub(crate) fn subchat_trace_thread(chat_id: &str) -> Option<ThreadParams> {
@@ -5364,14 +5364,14 @@ async fn trajectory_stamp_matches(path: &Path, expected: &TrajectoryFileStamp) -
 
 /// A backing file pin for explicit operations on a saved trajectory.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct TrajectoryDiskPin {
+pub struct TrajectoryDiskPin {
     path: Option<PathBuf>,
     stamp: Option<TrajectoryFileStamp>,
 }
 
 impl TrajectoryDiskPin {
     /// Plain text for plan states: the path and the file's size, time and identity.
-    pub(crate) fn fingerprint(&self) -> String {
+    pub fn fingerprint(&self) -> String {
         let mut text = self
             .path
             .as_ref()
@@ -5399,7 +5399,7 @@ impl TrajectoryDiskPin {
     }
 }
 
-pub(crate) async fn trajectory_disk_pin_at(path: Option<PathBuf>) -> TrajectoryDiskPin {
+pub async fn trajectory_disk_pin_at(path: Option<PathBuf>) -> TrajectoryDiskPin {
     let stamp = match &path {
         Some(path) => trajectory_file_stamp(path).await,
         None => None,
@@ -5481,12 +5481,12 @@ fn cache_written_trajectory_metadata(
     Some((stamp, metadata))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static TEST_MESSAGE_SERIALIZATION_FAILURE_ID: std::sync::OnceLock<
     std::sync::Mutex<Option<String>>,
 > = std::sync::OnceLock::new();
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn test_message_serialization_should_fail(message: &ChatMessage) -> bool {
     TEST_MESSAGE_SERIALIZATION_FAILURE_ID
         .get_or_init(|| std::sync::Mutex::new(None))
@@ -5498,7 +5498,7 @@ fn test_message_serialization_should_fail(message: &ChatMessage) -> bool {
 }
 
 fn encode_live_snapshot_message(message: &ChatMessage) -> serde_json::Result<serde_json::Value> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if test_message_serialization_should_fail(message) {
         return Err(serde::ser::Error::custom(
             "test trajectory serialization failure",
@@ -5507,8 +5507,8 @@ fn encode_live_snapshot_message(message: &ChatMessage) -> serde_json::Result<ser
     serde_json::to_value(message)
 }
 
-#[cfg(test)]
-pub(crate) fn set_test_message_serialization_failure(message_id: Option<String>) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_test_message_serialization_failure(message_id: Option<String>) {
     *TEST_MESSAGE_SERIALIZATION_FAILURE_ID
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()
@@ -5695,7 +5695,7 @@ async fn serialize_trajectory_snapshot_messages(
             .iter()
             .enumerate()
             .map(|(index, message)| {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 if test_message_serialization_should_fail(message) {
                     return Err(format!(
                         "Failed to serialize trajectory message at index {index} (id {}, role {}): test failure",
@@ -5796,8 +5796,8 @@ pub(crate) fn test_snapshot_prepared_hooks(
 
 /// Barriers of a checked delete right after it deleted the chat's Python workspace, by chat id:
 /// `(deleted, release)`.
-#[cfg(test)]
-pub(crate) fn test_workspace_deleted_hooks(
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_workspace_deleted_hooks(
 ) -> &'static StdMutex<std::collections::HashMap<String, (Arc<Notify>, Arc<Notify>)>> {
     static HOOKS: OnceLock<
         StdMutex<std::collections::HashMap<String, (Arc<Notify>, Arc<Notify>)>>,
@@ -6960,8 +6960,8 @@ fn register_live_writer(
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) async fn hold_live_writer_for_test(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn hold_live_writer_for_test(
     app: &AppState,
     chat_id: &str,
 ) -> (std::fs::File, PathBuf) {
@@ -6972,8 +6972,8 @@ pub(crate) async fn hold_live_writer_for_test(
     (lock, path)
 }
 
-#[cfg(test)]
-pub(crate) async fn bind_saved_live_writer_for_test(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn bind_saved_live_writer_for_test(
     app: &AppState,
     session: &Arc<AMutex<ChatSession>>,
 ) {
@@ -6989,8 +6989,8 @@ pub(crate) async fn bind_saved_live_writer_for_test(
     bind_live_writer(app, session).await.unwrap();
 }
 
-#[cfg(test)]
-pub(crate) async fn wait_live_writer_conflict_for_test(session: &Arc<AMutex<ChatSession>>) {
+#[cfg(any(test, feature = "test-support"))]
+pub async fn wait_live_writer_conflict_for_test(session: &Arc<AMutex<ChatSession>>) {
     use refact_runtime_api::event_bus::payload::{ChatPersistenceFailure, ChatPersistenceState};
     let mut status = session
         .lock()
@@ -7013,8 +7013,8 @@ pub(crate) async fn wait_live_writer_conflict_for_test(session: &Arc<AMutex<Chat
     .unwrap();
 }
 
-#[cfg(test)]
-pub(crate) async fn wait_live_writer_for_test(app: &AppState, session: &Arc<AMutex<ChatSession>>) {
+#[cfg(any(test, feature = "test-support"))]
+pub async fn wait_live_writer_for_test(app: &AppState, session: &Arc<AMutex<ChatSession>>) {
     bind_live_writer(app, session).await.unwrap();
     let (mut status, target) = {
         let session = session.lock().await;
@@ -7129,7 +7129,7 @@ pub(super) async fn observe_landed_reply_snapshot(
     matches!(result, Ok(Ok(state)) if state.saved_version.is_some_and(|saved| saved >= target))
 }
 
-pub(crate) fn live_trajectory_is_saved(session: &ChatSession) -> bool {
+pub fn live_trajectory_is_saved(session: &ChatSession) -> bool {
     session.persistence_source.as_ref().is_some_and(|source| {
         source
             .status()
@@ -7138,8 +7138,8 @@ pub(crate) fn live_trajectory_is_saved(session: &ChatSession) -> bool {
     })
 }
 
-#[cfg(test)]
-pub(crate) async fn wait_live_writer_failure_for_test(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn wait_live_writer_failure_for_test(
     app: &AppState,
     session: &Arc<AMutex<ChatSession>>,
 ) -> refact_runtime_api::event_bus::payload::ChatPersistenceFailure {
@@ -11691,7 +11691,7 @@ pub async fn handle_v1_trajectories_delete(
 
 /// Deletes a saved trajectory, its Python workspace and its index entry; true when another
 /// copy of the trajectory (for example in a task directory) remains and was announced instead.
-pub(crate) async fn delete_trajectory(app: &AppState, id: &str) -> Result<bool, ScratchError> {
+pub async fn delete_trajectory(app: &AppState, id: &str) -> Result<bool, ScratchError> {
     let _reservation = super::session_runtime::reserve_for_delete(&app.chat.sessions, id)
         .ok_or_else(|| {
             ScratchError::new(
@@ -11708,7 +11708,7 @@ pub(crate) async fn delete_trajectory(app: &AppState, id: &str) -> Result<bool, 
 /// `delete_trajectory` bound to the file a delete checked: nothing is deleted unless the file is
 /// still exactly the one `pin` saw, and the file is checked again before it is unlinked. An error
 /// says with its flag whether the Python workspace was already deleted, at least in part.
-pub(crate) async fn delete_trajectory_at(
+pub async fn delete_trajectory_at(
     app: &AppState,
     id: &str,
     pin: &TrajectoryDiskPin,
@@ -11970,7 +11970,7 @@ async fn delete_trajectory_checked(
         })?;
     }
     if let Some(pin) = pin {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             let hook = test_workspace_deleted_hooks().lock().unwrap().remove(&id);
             if let Some((deleted, release)) = hook {

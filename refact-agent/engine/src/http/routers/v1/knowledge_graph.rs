@@ -116,13 +116,13 @@ pub(crate) struct KgStatsJson {
 }
 
 #[derive(Serialize)]
-pub(crate) struct KnowledgeGraphJson {
+pub struct KnowledgeGraphJson {
     nodes: Vec<KgNodeJson>,
     edges: Vec<KgEdgeJson>,
     stats: KgStatsJson,
 }
 
-pub(crate) async fn knowledge_graph_json(
+pub async fn knowledge_graph_json(
     gcx: std::sync::Arc<crate::global_context::GlobalContext>,
     include_content: bool,
 ) -> KnowledgeGraphJson {

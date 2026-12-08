@@ -25,13 +25,13 @@ const MANIFEST: &str = "state.json";
 /// The one pending manifest name of the layout before per-attempt names; still recovered.
 const PENDING_MANIFEST: &str = "state.json.new";
 fn legacy_fault_pending(dir: &Path) -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         return SAVE_FAULTS.lock().unwrap().iter().any(|(path, step)| {
             path == dir && matches!(step.as_str(), "manifest_written" | "manifest_write_cut")
         });
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     { let _ = dir; false }
 }
 
@@ -197,8 +197,8 @@ impl ForkOutcome {
 
 /// Test-only crash points of the save routine: an armed step stops the routine there and
 /// leaves the files as a crash at that step would.
-pub(crate) fn interrupted(dir: &Path, step: &str) -> bool {
-    #[cfg(test)]
+pub fn interrupted(dir: &Path, step: &str) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
     {
         let mut armed = SAVE_FAULTS.lock().unwrap();
         if let Some(i) = armed.iter().position(|(d, s)| d == dir && s == step) {
@@ -209,10 +209,10 @@ pub(crate) fn interrupted(dir: &Path, step: &str) -> bool {
     let _ = (dir, step);
     false
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static SAVE_FAULTS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
-#[cfg(test)]
-pub(crate) fn arm_save_fault(dir: &Path, step: &str) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn arm_save_fault(dir: &Path, step: &str) {
     SAVE_FAULTS
         .lock()
         .unwrap()
@@ -220,8 +220,8 @@ pub(crate) fn arm_save_fault(dir: &Path, step: &str) {
 }
 
 /// Test-only pause points: an armed step waits there until the test releases it.
-pub(crate) async fn pause_point(dir: &Path, step: &str) {
-    #[cfg(test)]
+pub async fn pause_point(dir: &Path, step: &str) {
+    #[cfg(any(test, feature = "test-support"))]
     {
         let armed = {
             let mut armed = PAUSES.lock().unwrap();
@@ -237,27 +237,27 @@ pub(crate) async fn pause_point(dir: &Path, step: &str) {
     }
     let _ = (dir, step);
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Default)]
-pub(crate) struct Pause {
+pub struct Pause {
     reached: std::sync::Arc<tokio::sync::Notify>,
     release: std::sync::Arc<tokio::sync::Notify>,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Pause {
-    pub(crate) async fn reached(&self) {
+    pub async fn reached(&self) {
         tokio::time::timeout(std::time::Duration::from_secs(30), self.reached.notified())
             .await
             .expect("pause point not reached");
     }
-    pub(crate) fn release(&self) {
+    pub fn release(&self) {
         self.release.notify_one();
     }
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static PAUSES: Mutex<Vec<(PathBuf, String, Pause)>> = Mutex::new(Vec::new());
-#[cfg(test)]
-pub(crate) fn arm_pause(dir: &Path, step: &str) -> Pause {
+#[cfg(any(test, feature = "test-support"))]
+pub fn arm_pause(dir: &Path, step: &str) -> Pause {
     let pause = Pause::default();
     PAUSES
         .lock()
@@ -267,8 +267,8 @@ pub(crate) fn arm_pause(dir: &Path, step: &str) -> Pause {
 }
 
 /// Test-only pause points in synchronous code: the calling thread itself waits.
-pub(crate) fn blocking_pause_point(dir: &Path, step: &str) {
-    #[cfg(test)]
+pub fn blocking_pause_point(dir: &Path, step: &str) {
+    #[cfg(any(test, feature = "test-support"))]
     {
         let armed = {
             let mut armed = BLOCKING_PAUSES.lock().unwrap();
@@ -284,33 +284,33 @@ pub(crate) fn blocking_pause_point(dir: &Path, step: &str) {
     }
     let _ = (dir, step);
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 type BlockingPauseEntry = (
     PathBuf,
     String,
     std::sync::mpsc::Sender<()>,
     std::sync::mpsc::Receiver<()>,
 );
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static BLOCKING_PAUSES: Mutex<Vec<BlockingPauseEntry>> = Mutex::new(Vec::new());
-#[cfg(test)]
-pub(crate) struct BlockingPause {
+#[cfg(any(test, feature = "test-support"))]
+pub struct BlockingPause {
     reached: std::sync::mpsc::Receiver<()>,
     release: std::sync::mpsc::Sender<()>,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl BlockingPause {
-    pub(crate) fn reached(&self) {
+    pub fn reached(&self) {
         self.reached
             .recv_timeout(std::time::Duration::from_secs(30))
             .expect("pause point not reached");
     }
-    pub(crate) fn release(&self) {
+    pub fn release(&self) {
         let _ = self.release.send(());
     }
 }
-#[cfg(test)]
-pub(crate) fn arm_blocking_pause(dir: &Path, step: &str) -> BlockingPause {
+#[cfg(any(test, feature = "test-support"))]
+pub fn arm_blocking_pause(dir: &Path, step: &str) -> BlockingPause {
     let (reached_tx, reached) = std::sync::mpsc::channel();
     let (release, release_rx) = std::sync::mpsc::channel();
     BLOCKING_PAUSES.lock().unwrap().push((
@@ -330,7 +330,7 @@ impl PythonWorkspace {
         Self::for_chat_with_policy(app, chat_id, ProjectSettingsRead::Strict).await
     }
 
-    pub(crate) async fn for_chat_with_policy(
+    pub async fn for_chat_with_policy(
         app: &AppState,
         chat_id: &str,
         policy: ProjectSettingsRead<'_>,
@@ -344,7 +344,7 @@ impl PythonWorkspace {
         Self::existing_with_policy(app, chat_id, ProjectSettingsRead::Strict).await
     }
 
-    pub(crate) async fn existing_with_policy(
+    pub async fn existing_with_policy(
         app: &AppState,
         chat_id: &str,
         policy: ProjectSettingsRead<'_>,
@@ -431,7 +431,7 @@ impl PythonWorkspace {
         Ok(workspace)
     }
 
-    pub(crate) fn from_trajectory(path: &Path, chat_id: &str, key_path: PathBuf) -> Self {
+    pub fn from_trajectory(path: &Path, chat_id: &str, key_path: PathBuf) -> Self {
         Self {
             dir: path
                 .parent()
@@ -485,7 +485,7 @@ impl PythonWorkspace {
     pub fn runs_dir(&self) -> PathBuf {
         self.dir.join("runs")
     }
-    pub(crate) fn has_active_run_output(&self) -> bool {
+    pub fn has_active_run_output(&self) -> bool {
         active_run_start(&self.runs_dir()).is_some()
     }
     pub fn run_dir(&self, run_id: &str) -> PathBuf {
@@ -780,7 +780,7 @@ impl PythonWorkspace {
     /// The manifest is written under a name of its own, made durable, then renamed over the
     /// current one; a pending manifest of another attempt is never written over.
     async fn publish_manifest(&self, meta: &StateMeta, current: &(impl Fn() -> bool + Sync)) -> Result<bool, String> {
-        let extension = if cfg!(test) && legacy_fault_pending(&self.dir) { "new" } else { "staging" };
+        let extension = if cfg!(any(test, feature = "test-support")) && legacy_fault_pending(&self.dir) { "new" } else { "staging" };
         let pending = self.dir.join(format!("{MANIFEST}.{}.{extension}", uuid::Uuid::new_v4().simple()));
         let data = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
         if interrupted(&self.dir, "manifest_write_cut") {
@@ -1175,7 +1175,7 @@ async fn write_new_file(path: &Path, data: &[u8]) -> Result<(), String> {
     file.sync_all().await.map_err(|e| e.to_string())
 }
 
-pub(crate) async fn artifact_path_checked(root: &Path, target: &Path) -> Result<(), String> {
+pub async fn artifact_path_checked(root: &Path, target: &Path) -> Result<(), String> {
     let relative = target
         .strip_prefix(root)
         .map_err(|_| "Artifact path is outside artifacts directory")?;
@@ -1254,7 +1254,7 @@ pub async fn parent_artifacts_dir(app: &AppState, chat_id: &str) -> Option<PathB
     parent_artifacts_with_policy(app, chat_id, ProjectSettingsRead::Strict).await
 }
 
-pub(crate) async fn parent_artifacts_with_policy(
+pub async fn parent_artifacts_with_policy(
     app: &AppState,
     chat_id: &str,
     policy: ProjectSettingsRead<'_>,
@@ -1665,7 +1665,7 @@ async fn read_run_metadata(path: &Path) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-pub(crate) async fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
+pub async fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
     let result = async {
         use tokio::io::AsyncWriteExt;

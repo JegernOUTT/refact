@@ -1626,7 +1626,7 @@ pub async fn install_marketplace_item(
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-pub(crate) enum StageSkillRequest {
+pub enum StageSkillRequest {
     Source {
         source: String,
         git_ref: Option<String>,
@@ -1642,21 +1642,21 @@ pub(crate) enum StageSkillRequest {
 }
 
 #[derive(Serialize)]
-pub(crate) struct StageSkillResponse {
+pub struct StageSkillResponse {
     pub stage_id: uuid::Uuid,
     pub review: super::skill_review::SnapshotReview,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ApproveSkillRequest {
+pub struct ApproveSkillRequest {
     pub stage_id: uuid::Uuid,
     pub digest: String,
 }
 
 /// The review endpoint only reads the selected source and destination. In particular it does
 /// not create the install root, refresh a marketplace checkout, or run any prerequisite.
-pub(crate) async fn stage_skill(
+pub async fn stage_skill(
     app: AppState,
     req: StageSkillRequest,
 ) -> Result<StageSkillResponse, String> {
@@ -1717,7 +1717,7 @@ pub(crate) async fn stage_skill(
 }
 
 /// Stage selected immutable bytes, not a URL. Shared with Code Mode and temporary promotion.
-pub(crate) async fn prepare_resolved_install(
+pub async fn prepare_resolved_install(
     app: &AppState,
     project: &Path,
     scope: &str,
@@ -1861,7 +1861,7 @@ fn substitute_skill_params(text: &str, params: &HashMap<String, String>) -> Resu
     Ok(output)
 }
 
-pub(crate) async fn approve_skill(
+pub async fn approve_skill(
     app: AppState,
     req: ApproveSkillRequest,
 ) -> Result<InstallMarketplaceItemResponse, String> {
@@ -1884,7 +1884,7 @@ async fn commit_skill(
 
 /// Consumers must obtain human approval of this exact reviewed snapshot before calling.
 /// Dropping the request cannot cancel a publication in progress.
-pub(crate) async fn promote_skill(
+pub async fn promote_skill(
     app: &AppState,
     stage: super::skill_review::StagedInstall,
 ) -> Result<InstallMarketplaceItemResponse, String> {

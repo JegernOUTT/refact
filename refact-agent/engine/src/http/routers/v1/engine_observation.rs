@@ -92,7 +92,7 @@ pub async fn identity(
     }))
 }
 
-pub(crate) fn project(session: &crate::chat::types::ChatSession, now: u64) -> Option<LiveChat> {
+pub fn project(session: &crate::chat::types::ChatSession, now: u64) -> Option<LiveChat> {
     if session.closed {
         return None;
     }

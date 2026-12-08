@@ -82,7 +82,7 @@ pub struct ScopeChangeGuard {
 }
 
 impl ScopeCoordinator {
-    pub(crate) async fn shutdown_requested(&self) {
+    pub async fn shutdown_requested(&self) {
         self.shutdown.cancelled().await;
     }
 

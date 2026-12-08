@@ -176,7 +176,7 @@ pub async fn handle_refresh_tools(
     }))
 }
 
-pub(crate) async fn refresh_session_tools(
+pub async fn refresh_session_tools(
     gcx: Arc<GlobalContext>,
     session_arc: Arc<tokio::sync::Mutex<ChatSession>>,
     expected_version: Option<u64>,

@@ -26,7 +26,7 @@ pub struct LaunchIntent {
 
 /// Owns one claimed ordinary-goal attempt for the lifetime of its live session.
 /// Dropping it stops renewal but leaves the intent unsettled for reconciliation.
-pub(crate) struct GoalRunOwner {
+pub struct GoalRunOwner {
     intent: Option<LaunchIntent>,
     authority: Arc<GoalRunAuthority>,
     commits: Arc<Mutex<()>>,
@@ -353,8 +353,8 @@ impl LaunchIntent {
 
     /// Prepare a goal attempt for an already authorized controller. This never dispatches
     /// a turn or claims that the preceding attempt's effects have settled.
-    #[cfg(test)]
-    pub(crate) async fn claim_for_goal(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn claim_for_goal(
         leases: Arc<LeaseManager>,
         run: RunKey,
         revision: GoalWorkRevision,

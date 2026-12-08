@@ -42,7 +42,7 @@ pub struct AtCommandsContext {
     pub task_meta: Option<TaskMeta>,
     pub execution_scope: Option<ExecutionScope>,
     /// Scope captured when a detached subchat was admitted, independent of active workspace.
-    pub(crate) subchat_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
+    pub subchat_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
     native_edit_scope: Option<crate::buddy::supervision_authority::NativeEditScope>,
     native_edit_required: bool,
     pub(crate) native_job_fence: Option<crate::buddy::supervision_authority::NativeJobFence>,
@@ -50,7 +50,7 @@ pub struct AtCommandsContext {
     pub subchat_depth: usize,
     pub tool_access_bypass: bool,
     pub background_agent_id: Option<String>,
-    pub(crate) child_tool_ceiling: Option<crate::subchat::ToolsPolicy>,
+    pub child_tool_ceiling: Option<crate::subchat::ToolsPolicy>,
     // An unregistered history owner for a continuing, in-memory subchat.
     pub(crate) local_subchat_history: Option<Arc<AMutex<crate::chat::types::ChatSession>>>,
     pub(crate) runner_delivery_lease: Option<String>,
@@ -268,7 +268,7 @@ impl AtCommandsContext {
     /// Transfer one invocation into an independent context without consulting live
     /// ambient defaults. Approval capabilities move, never clone. The caller must
     /// hold the lifecycle execution lease while freezing and throughout execution.
-    pub(crate) fn freeze_tool_job(
+    pub fn freeze_tool_job(
         &mut self,
         tool_call_id: &str,
         abort_flag: Arc<AtomicBool>,
@@ -322,7 +322,7 @@ impl AtCommandsContext {
         })
     }
 
-    pub(crate) fn requires_native_edit_scope(&self) -> bool {
+    pub fn requires_native_edit_scope(&self) -> bool {
         self.native_edit_required
     }
 

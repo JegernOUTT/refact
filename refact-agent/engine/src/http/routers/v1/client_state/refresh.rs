@@ -15,16 +15,16 @@ use crate::global_context::{
 };
 use crate::yaml_configs::customization_types::ProjectRegistry;
 
-pub(crate) struct FreshChatModes {
-    pub(crate) registry: Arc<ProjectRegistry>,
-    pub(crate) policy_id: u64,
+pub struct FreshChatModes {
+    pub registry: Arc<ProjectRegistry>,
+    pub policy_id: u64,
     pub(crate) storage_root: PathBuf,
     pub(crate) has_workspace: bool,
     pub(crate) effective_project_root: Option<PathBuf>,
 }
 
 #[derive(Default)]
-pub(crate) struct MetadataRefresh {
+pub struct MetadataRefresh {
     caps: RefreshSection,
     full_discovery_generation: AtomicU64,
     legacy_caps: RefreshSection,
@@ -135,7 +135,7 @@ impl RefreshSection {
 }
 
 impl MetadataRefresh {
-    pub(crate) fn provider_files_changed(&self) {
+    pub fn provider_files_changed(&self) {
         self.provider_files.update();
     }
 
@@ -149,8 +149,8 @@ impl MetadataRefresh {
         self.legacy_modes_loads.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
-    pub(crate) fn fresh_chat_modes(&self) -> Option<Result<Arc<FreshChatModes>, String>> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fresh_chat_modes(&self) -> Option<Result<Arc<FreshChatModes>, String>> {
         self.fresh_chat_modes.read().as_ref().map(|entry| entry.modes.clone())
     }
 
@@ -165,7 +165,7 @@ impl MetadataRefresh {
             .map(|entry| entry.modes.clone())
     }
 
-    pub(crate) fn committed_chat_modes(
+    pub fn committed_chat_modes(
         &self,
         root: Option<&PathBuf>,
     ) -> Option<Arc<FreshChatModes>> {
@@ -228,8 +228,8 @@ impl MetadataRefresh {
             .map(|(_, _, error)| error.clone())
     }
 
-    #[cfg(test)]
-    pub(crate) fn modes_publication_pending(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn modes_publication_pending(&self) -> bool {
         let current = self.modes.current();
         self.fresh_chat_modes
             .read()
@@ -244,7 +244,7 @@ impl MetadataRefresh {
         self.legacy_caps.update();
     }
 
-    pub(crate) fn caps_changed(&self) {
+    pub fn caps_changed(&self) {
         self.invalidate_caps(true);
     }
 
@@ -271,7 +271,7 @@ impl MetadataRefresh {
         )
     }
 
-    pub(crate) fn modes_changed(&self) {
+    pub fn modes_changed(&self) {
         self.modes.update();
     }
 
@@ -311,7 +311,7 @@ impl MetadataRefresh {
         self.caps_revisions.subscribe()
     }
 
-    pub(crate) fn caps_generation(&self) -> u64 {
+    pub fn caps_generation(&self) -> u64 {
         self.caps.current()
     }
 
@@ -600,12 +600,12 @@ async fn refresh_modes(gcx: &Arc<GlobalContext>) {
     }
 }
 
-pub(crate) async fn publish_startup_modes(gcx: &Arc<GlobalContext>) {
+pub async fn publish_startup_modes(gcx: &Arc<GlobalContext>) {
     publish_modes(gcx, gcx.client_state_refresh.modes.current()).await;
 }
 
-#[cfg(test)]
-pub(crate) use publish_startup_modes as publish_current_modes_for_test;
+#[cfg(any(test, feature = "test-support"))]
+pub use publish_startup_modes as publish_current_modes_for_test;
 
 /// Changes after this probe are observed by the next operation or publication.
 pub(crate) fn effective_fresh_chat_root(gcx: &GlobalContext, folders: &[PathBuf]) -> Option<PathBuf> {

@@ -616,9 +616,9 @@ pub async fn invalidate_hooks_cache() {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 /// Every test that configures hooks or asserts hook activity must use `#[serial_test::serial(permission_decision_hooks)]` and call this first.
-pub(crate) fn clear_hook_cache_for_tests() {
+pub fn clear_hook_cache_for_tests() {
     if let Some(cache) = HOOKS_CACHE.get() {
         if let Ok(mut guard) = cache.try_write() {
             *guard = None;
@@ -1091,7 +1091,7 @@ async fn apply_privacy_filter(app: &AppState, payload: &mut HookPayload) {
 /// run inside the tests (prompt hooks skip it the same way).
 async fn hook_ext_dirs(app: AppState) -> ExtDirs {
     let mut dirs = get_ext_dirs(app).await;
-    if cfg!(test) {
+    if crate::test_mode::active() {
         let home = home::home_dir().map(|home| home.join(".claude"));
         dirs.global_dirs.retain(|dir| Some(dir) != home.as_ref());
     }
@@ -1227,7 +1227,7 @@ struct PromptHookFile {
 
 const MAX_COMMITTED_HOOK_FILES: usize = 256;
 
-pub(crate) struct PromptHookMetadataCache {
+pub struct PromptHookMetadataCache {
     entries: Mutex<(u64, HashMap<Option<PathBuf>, Arc<PromptHookMetadata>>)>,
     /// The hooks each config path last committed, with the order of the observation that
     /// committed them; kept across invalidations.
@@ -1239,7 +1239,7 @@ pub(crate) struct PromptHookMetadataCache {
 impl Default for PromptHookMetadataCache {
     fn default() -> Self {
         // Tests never read the developer's home; they inject a global dir when they need one.
-        let home = home::home_dir().filter(|_| !cfg!(test));
+        let home = home::home_dir().filter(|_| !crate::test_mode::active());
         Self {
             entries: Mutex::default(),
             committed: Mutex::default(),
@@ -1250,7 +1250,7 @@ impl Default for PromptHookMetadataCache {
 }
 
 impl PromptHookMetadataCache {
-    pub(crate) fn global_claude(&self) -> Option<PathBuf> {
+    pub fn global_claude(&self) -> Option<PathBuf> {
         self.global_claude
             .lock()
             .unwrap_or_else(|e| e.into_inner())

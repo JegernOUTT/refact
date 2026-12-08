@@ -22,7 +22,7 @@ static SNAPSHOT_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_ne
 pub(crate) const SKILL_PREFIX: &str = "temporary:";
 
 #[derive(Default)]
-pub(crate) struct SessionCache {
+pub struct SessionCache {
     active: Vec<Snapshot>,
     pending: Option<Prepared>,
     next_invocation: Option<ActiveSkill>,
@@ -32,11 +32,11 @@ pub(crate) struct SessionCache {
 }
 
 impl SessionCache {
-    pub(crate) fn workspace_search_nonce(&self) -> Uuid {
+    pub fn workspace_search_nonce(&self) -> Uuid {
         *self.workspace_search_nonce.get_or_init(Uuid::new_v4)
     }
 
-    pub(crate) fn remember_candidate(&mut self, project: &Path, id: &str, request: &SourceRequest) {
+    pub fn remember_candidate(&mut self, project: &Path, id: &str, request: &SourceRequest) {
         self.candidates
             .retain(|(at, _, key, _)| at.elapsed() < REVIEW_LIFETIME && key != id);
         if self.candidates.len() >= 64 {
@@ -50,7 +50,7 @@ impl SessionCache {
         ));
     }
 
-    pub(crate) fn candidate(&self, project: &Path, id: &str) -> Option<SourceRequest> {
+    pub fn candidate(&self, project: &Path, id: &str) -> Option<SourceRequest> {
         self.candidates
             .iter()
             .find(|(at, root, key, _)| {
@@ -63,7 +63,7 @@ impl SessionCache {
         self.next_invocation.take()
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.pending = None;
         self.next_invocation = None;
         self.save_review = None;
@@ -95,14 +95,14 @@ impl Drop for Snapshot {
     }
 }
 
-pub(crate) struct Prepared {
+pub struct Prepared {
     snapshot: Snapshot,
     activation: skill_activation::Activation,
     pub review: skill_review::SnapshotReview,
     review_deadline: Instant,
 }
 
-pub(crate) fn scope_project(
+pub fn scope_project(
     scope: Option<&ExecutionScope>,
     pinned_project: Option<&Path>,
 ) -> Result<PathBuf, String> {
@@ -118,7 +118,7 @@ pub(crate) fn scope_project(
     dunce::canonicalize(project).map_err(|_| "Skill project is unavailable".into())
 }
 
-pub(crate) async fn chat_project(
+pub async fn chat_project(
     session: &Arc<Mutex<ChatSession>>,
     scope: Option<&ExecutionScope>,
 ) -> Result<PathBuf, String> {
@@ -129,7 +129,7 @@ pub(crate) async fn chat_project(
     scope_project(scope, live.work_project_root.as_deref())
 }
 
-pub(crate) async fn prepare(
+pub async fn prepare(
     pack: ResolvedPack,
     source: skill_sources::InstallOrigin,
     scope: Option<ExecutionScope>,
@@ -270,7 +270,7 @@ impl Snapshot {
 }
 
 #[derive(Serialize)]
-pub(crate) struct SnapshotView {
+pub struct SnapshotView {
     pub snapshot_id: Uuid,
     pub name: String,
     pub revision: String,
@@ -281,7 +281,7 @@ pub(crate) struct SnapshotView {
     pub tools_authorized: bool,
 }
 
-pub(crate) async fn enable(
+pub async fn enable(
     live_session: &Arc<Mutex<ChatSession>>,
     project: &Path,
     prepared: Prepared,
@@ -489,13 +489,13 @@ pub(crate) struct EnableRequest {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Approval {
+pub struct Approval {
     stage_id: Uuid,
     digest: String,
 }
 
 #[derive(Serialize)]
-pub(crate) struct ReviewResponse {
+pub struct ReviewResponse {
     stage_id: Uuid,
     review: skill_review::SnapshotReview,
 }
@@ -621,7 +621,7 @@ pub(crate) async fn enable_for_user(
     enable(&session, &project, prepared).await
 }
 
-pub(crate) async fn list_for_user(app: &AppState, chat: &str) -> Result<Vec<SnapshotView>, String> {
+pub async fn list_for_user(app: &AppState, chat: &str) -> Result<Vec<SnapshotView>, String> {
     let (session, _, project) = target(app, chat).await?;
     let pins = {
         let live = session.lock().await;
@@ -659,7 +659,7 @@ fn exact<'a>(
         .ok_or_else(|| "Snapshot is not active in this chat and project".into())
 }
 
-pub(crate) async fn stage_save(
+pub async fn stage_save(
     app: &AppState,
     chat: &str,
     req: Approval,
@@ -712,7 +712,7 @@ pub(crate) async fn stage_save(
     })
 }
 
-pub(crate) async fn save(
+pub async fn save(
     app: &AppState,
     chat: &str,
     req: Approval,
@@ -807,7 +807,7 @@ fn make_grant(
     })
 }
 
-pub(crate) async fn authorize_tools(
+pub async fn authorize_tools(
     app: &AppState,
     chat: &str,
     req: Approval,

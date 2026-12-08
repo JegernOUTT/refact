@@ -829,8 +829,8 @@ pub(crate) fn forget_oauth_flows_for_config(gcx: &GlobalContext, path: &str) {
     gcx.mcp_events.flows.lock().retain(|_, flow| flow.config_path != path);
 }
 
-#[cfg(test)]
-pub(crate) fn admit_test_mcp_paths(gcx: &GlobalContext, paths: &[&str]) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn admit_test_mcp_paths(gcx: &GlobalContext, paths: &[&str]) {
     assert!(apply_configured_oauth(
         gcx,
         configured_oauth_revision(gcx),

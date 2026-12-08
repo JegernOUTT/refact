@@ -30,7 +30,7 @@ const RESOURCE_TOPICS: [Topic; 5] = [
 ];
 
 #[derive(Default)]
-pub(crate) struct Cache(parking_lot::RwLock<Access>);
+pub struct Cache(parking_lot::RwLock<Access>);
 
 #[derive(Default)]
 struct Access {

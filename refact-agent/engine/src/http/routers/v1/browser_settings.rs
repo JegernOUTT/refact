@@ -234,7 +234,7 @@ impl BrowserSettings {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         if self.lifecycle.idle_timeout_secs == 0 {
             return Err("lifecycle.idle_timeout_secs must be at least 1".to_string());
         }
@@ -614,7 +614,7 @@ pub async fn handle_v1_browser_settings_post(
 }
 
 /// Validates, writes and publishes browser settings for the next browser launch.
-pub(crate) async fn save_browser_settings(
+pub async fn save_browser_settings(
     config_dir: &Path,
     settings: &BrowserSettings,
 ) -> Result<(), ScratchError> {

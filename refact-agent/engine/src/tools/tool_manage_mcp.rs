@@ -155,7 +155,7 @@ pub(crate) fn identity(record: &IntegrationRecord) -> Option<(&str, &str)> {
     )
 }
 
-pub(crate) fn scope(record: &IntegrationRecord) -> &str {
+pub fn scope(record: &IntegrationRecord) -> &str {
     if record.project_path.is_empty() {
         "global"
     } else {
@@ -163,14 +163,14 @@ pub(crate) fn scope(record: &IntegrationRecord) -> &str {
     }
 }
 
-pub(crate) async fn read_raw(path: &str) -> Result<Value, String> {
+pub async fn read_raw(path: &str) -> Result<Value, String> {
     let text = tokio::fs::read_to_string(path)
         .await
         .map_err(|_| "Cannot read MCP config".to_string())?;
     serde_yaml::from_str(&text).map_err(|_| "Invalid MCP config YAML".into())
 }
 
-pub(crate) fn merge_settings(existing: &mut Value, patch: &Value, secret: bool) {
+pub fn merge_settings(existing: &mut Value, patch: &Value, secret: bool) {
     if let (Some(dst), Some(src)) = (existing.as_object_mut(), patch.as_object()) {
         for (key, value) in src {
             let secret = secret || redaction::is_tool_secret_field(key);
@@ -184,7 +184,7 @@ pub(crate) fn merge_settings(existing: &mut Value, patch: &Value, secret: bool) 
     }
 }
 
-pub(crate) fn collect_sensitive(value: &Value, secret: bool, values: &mut Vec<String>) {
+pub fn collect_sensitive(value: &Value, secret: bool, values: &mut Vec<String>) {
     match value {
         Value::Object(map) => {
             for (key, value) in map {
@@ -205,7 +205,7 @@ pub(crate) fn collect_sensitive(value: &Value, secret: bool, values: &mut Vec<St
     }
 }
 
-pub(crate) fn substitutions(raw: &Value, substituted: &Value, values: &mut Vec<String>) {
+pub fn substitutions(raw: &Value, substituted: &Value, values: &mut Vec<String>) {
     match raw {
         Value::Object(map) => {
             for (k, v) in map {
@@ -226,7 +226,7 @@ pub(crate) fn substitutions(raw: &Value, substituted: &Value, values: &mut Vec<S
     }
 }
 
-pub(crate) fn sanitize(value: &mut Value, sensitive: &[String]) {
+pub fn sanitize(value: &mut Value, sensitive: &[String]) {
     redaction::redact_tool_secrets(value);
     fn walk(value: &mut Value, sensitive: &[String]) {
         match value {
@@ -249,7 +249,7 @@ pub(crate) fn sanitize(value: &mut Value, sensitive: &[String]) {
     walk(value, sensitive);
 }
 
-pub(crate) async fn entry(
+pub async fn entry(
     gcx: Arc<GlobalContext>,
     record: &IntegrationRecord,
     details: bool,
@@ -382,7 +382,7 @@ async fn allowed(gcx: Arc<GlobalContext>, model: &str, path: &str) -> Result<(),
     }
 }
 
-pub(crate) fn resolve<'a>(
+pub fn resolve<'a>(
     records: &'a [IntegrationRecord],
     name: &str,
     requested_scope: Option<&str>,
@@ -409,7 +409,7 @@ pub(crate) fn resolve<'a>(
 }
 
 /// Installed MCP configs, deduplicated by path, that the model's provider may use.
-pub(crate) async fn mcp_records_for_model(
+pub async fn mcp_records_for_model(
     gcx: Arc<GlobalContext>,
     model: &str,
 ) -> Vec<IntegrationRecord> {

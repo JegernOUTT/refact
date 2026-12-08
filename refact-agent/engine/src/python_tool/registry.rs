@@ -201,14 +201,14 @@ impl KernelRegistry {
             run_writers: Arc::new(tokio::sync::Semaphore::new(32)),
         }))
     }
-    pub(crate) fn workspace_changes(&self) -> &super::approvals::WorkspaceChanges {
+    pub fn workspace_changes(&self) -> &super::approvals::WorkspaceChanges {
         &self.0.changes
     }
-    pub(crate) fn workspace_changed(&self, chat_id: &str) {
+    pub fn workspace_changed(&self, chat_id: &str) {
         let _ = self.workspace_changes().0.send(chat_id.into());
     }
 
-    pub(crate) fn run_publication_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    pub fn run_publication_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.0.run_writers.clone().try_acquire_owned().ok()
     }
 
@@ -225,8 +225,8 @@ impl KernelRegistry {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) async fn wait_for_state_publication(&self, chat_id: &str) -> &'static str {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn wait_for_state_publication(&self, chat_id: &str) -> &'static str {
         let slot = self.0.slots.lock().unwrap().get(chat_id).cloned().unwrap();
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
@@ -243,12 +243,12 @@ impl KernelRegistry {
     pub fn worker_start_failure(&self) -> Option<String> {
         self.0.worker_start_failure.lock().unwrap().clone()
     }
-    #[cfg(test)]
-    pub(crate) fn record_worker_start_failure_for_test(&self, _reason: &str) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_worker_start_failure_for_test(&self, _reason: &str) {
         *self.0.worker_start_failure.lock().unwrap() = Some(ENGINE_CHANGED.into());
     }
-    #[cfg(test)]
-    pub(crate) fn record_chat_worker_start_failure_for_test(&self, chat_id: &str, _reason: &str) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_chat_worker_start_failure_for_test(&self, chat_id: &str, _reason: &str) {
         let ticket = self.reserve_turn(chat_id, "test-start-failure");
         *ticket.slot.start_failure.lock().unwrap() =
             Some((Instant::now(), CHAT_WORKER_NOT_READY.into()));
@@ -408,7 +408,7 @@ impl KernelRegistry {
         self.reserve(chat_id, tool_call_id, false).0
     }
 
-    pub(crate) fn reserve_recovery(
+    pub fn reserve_recovery(
         &self,
         chat_id: &str,
         tool_call_id: &str,
@@ -542,8 +542,8 @@ impl KernelRegistry {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) async fn lose_worker_for_test(&self, chat: &str) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn lose_worker_for_test(&self, chat: &str) {
         let slot = self.0.slots.lock().unwrap().get(chat).cloned().unwrap();
         if let Some(client) = slot.session.lock().await.client.as_mut() {
             let _ = client.kill().await;
@@ -702,11 +702,11 @@ impl Drop for SessionLease {
     }
 }
 impl SessionLease {
-    pub(crate) fn recovery_waiting(&self) -> bool {
+    pub fn recovery_waiting(&self) -> bool {
         self.slot.queue.lock().unwrap().waiting.front().is_some_and(|turn| turn.recovery)
     }
 
-    pub(crate) async fn stop_worker_for_recovery(&mut self) -> Result<(), String> {
+    pub async fn stop_worker_for_recovery(&mut self) -> Result<(), String> {
         let session = self.session.as_mut().unwrap();
         if let Some(client) = session.client.as_mut() {
             client.kill().await.map_err(|error| error.to_string())?;
@@ -786,7 +786,7 @@ impl SessionLease {
         self.ensure_ready_with_policy(app, restart, root, ProjectSettingsRead::Strict).await
     }
 
-    pub(crate) async fn ensure_ready_with_policy(
+    pub async fn ensure_ready_with_policy(
         &mut self,
         app: &AppState,
         restart: bool,
@@ -875,7 +875,7 @@ impl SessionLease {
         self.registry.workspace_changed(&self.chat_id);
         Ok(start)
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn persist(
         &mut self,
         _app: &AppState,
@@ -885,7 +885,7 @@ impl SessionLease {
         s.last_run_id = run_id.into();
         persist_session(s, &self.slot).await
     }
-    pub(crate) async fn capture_state(&mut self, run_id: &str) -> Result<PersistOutcome, String> {
+    pub async fn capture_state(&mut self, run_id: &str) -> Result<PersistOutcome, String> {
         let session = self.session.as_mut().unwrap();
         if session.keep_saved {
             retire(session, &self.slot).await;
@@ -937,7 +937,7 @@ impl SessionLease {
     }
 }
 async fn recycle_worker(session: &mut Session, slot: &Slot) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(workspace) = &session.workspace {
         pause_point(workspace.dir(), "idle_recycle").await;
     }
@@ -1319,7 +1319,7 @@ async fn retire(s: &mut Session, slot: &Slot) {
 /// A save that fails or gets no answer in time retires the worker, so a late answer can never
 /// be read as the reply to a later command, and removes the generation it was writing; the next
 /// start loads the last published state. A worker that started empty is never saved.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 async fn persist_session(s: &mut Session, slot: &Slot) -> Result<PersistOutcome, String> {
     if s.keep_saved {
         retire(s, slot).await;
@@ -1337,7 +1337,7 @@ async fn persist_session(s: &mut Session, slot: &Slot) -> Result<PersistOutcome,
     }
     saved
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 async fn save(
     s: &mut Session,
     slot: &Slot,
@@ -1351,7 +1351,7 @@ async fn save(
         })
         .await
         .map_err(|e| e.to_string())?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pause_point(workspace.dir(), "snapshot_requested").await;
     let estimate = [s.last_bytes, client.rss_bytes()]
         .into_iter()
@@ -1540,7 +1540,7 @@ async fn publish_states(registry: KernelRegistry, slot: Arc<Slot>, chat_id: Stri
             && slot.state_publication.lock().unwrap().latest == Some(generation);
         let result = async {
             if !current() { return Ok(false); }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             pause_point(workspace.dir(), "state_publication").await;
             if !current() { return Ok(false); }
             workspace.write_capture(&candidate, &data).await?;

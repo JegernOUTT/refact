@@ -2940,7 +2940,7 @@ pub async fn create_board(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn save_board(
     gcx: Arc<GlobalContext>,
     task_id: &str,

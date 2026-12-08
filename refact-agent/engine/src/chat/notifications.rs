@@ -30,7 +30,7 @@ const SEALED_PROCESS_KILL_TIMEOUT: Duration = Duration::from_secs(2);
 /// instructions engine-owned; provider responses may contain credentials or untrusted text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum RecoveryCode {
+pub enum RecoveryCode {
     PreambleUnavailable,
     ModeUnavailable,
     CatalogUnavailable,
@@ -44,7 +44,7 @@ pub(crate) enum RecoveryCode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum DeliveryState {
+pub enum DeliveryState {
     NoWork,
     KnownUnsent,
     PossiblyDelivered,
@@ -52,12 +52,12 @@ pub(crate) enum DeliveryState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ChatRecoveryStatus {
+pub struct ChatRecoveryStatus {
     pub(crate) revision: u64,
     pub(crate) settings_revision: String,
     pub(crate) notice_id: Option<String>,
-    pub(crate) code: Option<RecoveryCode>,
-    pub(crate) delivery_state: DeliveryState,
+    pub code: Option<RecoveryCode>,
+    pub delivery_state: DeliveryState,
     pub(crate) safe_retry: bool,
     pub(crate) action_message_id: Option<String>,
     pub(crate) project_root: Option<std::path::PathBuf>,

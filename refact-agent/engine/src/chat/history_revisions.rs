@@ -14,7 +14,7 @@ const MAX_REVISIONS: usize = 20;
 const EXTENSION: &str = "revision";
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct HistoryRevision {
+pub struct HistoryRevision {
     pub id: String,
     pub chat_id: String,
     pub created_at_ms: u64,
@@ -24,7 +24,7 @@ pub(crate) struct HistoryRevision {
 }
 
 #[derive(Serialize)]
-pub(crate) struct RevisionSummary {
+pub struct RevisionSummary {
     pub id: String,
     pub created_at_ms: u64,
     pub operation: String,
@@ -45,7 +45,7 @@ fn valid_id(id: &str) -> bool {
 
 /// Keeps `messages` as a revision of `chat_id` before `operation` replaces them. A chat that
 /// was never saved has nowhere to keep a revision, so it records none.
-pub(crate) async fn record(
+pub async fn record(
     trajectory: Option<&Path>,
     chat_id: &str,
     operation: &str,
@@ -126,7 +126,7 @@ pub(crate) async fn delete_all(trajectory: &Path) -> Result<(), String> {
 }
 
 /// The revisions kept for a chat, newest first.
-pub(crate) async fn list(trajectory: &Path) -> Vec<RevisionSummary> {
+pub async fn list(trajectory: &Path) -> Vec<RevisionSummary> {
     let mut rows = Vec::new();
     for (_, path) in revision_files(&folder(trajectory)).await.into_iter().rev() {
         let Ok(bytes) = tokio::fs::read(&path).await else {
@@ -146,7 +146,7 @@ pub(crate) async fn list(trajectory: &Path) -> Vec<RevisionSummary> {
 }
 
 /// One kept revision of the chat whose saved file is `trajectory`.
-pub(crate) async fn load(trajectory: &Path, id: &str) -> Result<HistoryRevision, String> {
+pub async fn load(trajectory: &Path, id: &str) -> Result<HistoryRevision, String> {
     if !valid_id(id) {
         return Err("invalid revision id".into());
     }

@@ -45,17 +45,17 @@ pub struct ApprovalBroker {
     pub(crate) pending: Mutex<HashMap<String, Pending>>,
     decisions: AsyncMutex<()>,
     child_runs: Mutex<HashMap<(String, String), CancellationToken>>,
-    pub(crate) run_permits: Arc<Mutex<HashSet<(String, String)>>>,
+    pub run_permits: Arc<Mutex<HashSet<(String, String)>>>,
 }
 
-pub(crate) struct Run {
+pub struct Run {
     id: uuid::Uuid,
     run_id: String,
     token: CancellationToken,
     deadline: Option<tokio::time::Instant>,
 }
 
-pub(crate) struct WorkspaceChanges(pub broadcast::Sender<String>);
+pub struct WorkspaceChanges(pub broadcast::Sender<String>);
 
 impl Default for WorkspaceChanges {
     fn default() -> Self {
@@ -66,14 +66,14 @@ impl Default for WorkspaceChanges {
 #[derive(Default)]
 pub struct PythonToolRuntime {
     pub registry: super::registry::KernelRegistry,
-    pub(crate) task_bus: crate::event_bus::task_state::Cache,
-    pub(crate) task_goal_changes: WorkspaceChanges,
+    pub task_bus: crate::event_bus::task_state::Cache,
+    pub task_goal_changes: WorkspaceChanges,
     pub approvals: ApprovalBroker,
-    pub(crate) skill_tool_grants: super::skill_tools::SkillToolGrants,
+    pub skill_tool_grants: super::skill_tools::SkillToolGrants,
     pub tickets: Mutex<HashMap<(String, String), super::registry::TurnTicket>>,
     pub detached: Mutex<HashMap<(String, String), String>>,
     pub nested_parents: Mutex<HashMap<(String, String), String>>,
-    pub(crate) runs: Arc<Mutex<HashMap<(String, String), Run>>>,
+    pub runs: Arc<Mutex<HashMap<(String, String), Run>>>,
 }
 
 pub struct RunGuard {
@@ -128,7 +128,7 @@ impl PythonToolRuntime {
         self.register_run_with_token(chat_id, tool_call_id, run_id, CancellationToken::new())
     }
 
-    pub(crate) fn register_run_with_token(
+    pub fn register_run_with_token(
         &self,
         chat_id: &str,
         tool_call_id: &str,
@@ -622,7 +622,7 @@ mod preview_tests {
 }
 
 /// Keep previews valid JSON; full arguments remain private to the broker.
-pub(crate) fn args_preview(text: &str, cap: usize, value_cap: usize) -> String {
+pub fn args_preview(text: &str, cap: usize, value_cap: usize) -> String {
     let Ok(serde_json::Value::Object(args)) = serde_json::from_str(text) else {
         return "{}".into();
     };

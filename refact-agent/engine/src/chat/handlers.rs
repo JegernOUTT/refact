@@ -861,7 +861,7 @@ pub async fn handle_v1_chat_app_workspace(
 }
 
 /// A pause or stop of the goal also cancels a waiting or attempting recovery, which could revive it.
-pub(crate) fn cancel_recovery_for_goal_stop(session: &mut ChatSession) {
+pub fn cancel_recovery_for_goal_stop(session: &mut ChatSession) {
     if !(session.runtime.recovery.as_ref().is_some_and(|r| {
         matches!(
             r.state,
@@ -902,7 +902,7 @@ pub(crate) fn abort_chat_locked(session: &mut ChatSession, request_id: &str) -> 
 
 /// Stops only the current run of a locked chat: its goal pursuit and assignments stay as they
 /// are. True when the trajectory must be saved after the lock is released.
-pub(crate) fn abort_run_locked(session: &mut ChatSession, request_id: &str) -> bool {
+pub fn abort_run_locked(session: &mut ChatSession, request_id: &str) -> bool {
     let run = session.current_run();
     session.apply_run_abort();
     let should_save_trajectory = session.trajectory_dirty;
@@ -916,7 +916,7 @@ pub(crate) fn abort_run_locked(session: &mut ChatSession, request_id: &str) -> b
 }
 
 /// Removes one queued command, as the cancel-queued route does; false when it was not queued.
-pub(crate) fn cancel_queued_locked(
+pub fn cancel_queued_locked(
     session: &mut ChatSession,
     chat_id: &str,
     client_request_id: &str,

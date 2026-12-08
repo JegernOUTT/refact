@@ -37,7 +37,7 @@ fn json_response(
         })
 }
 
-pub(crate) async fn invalidate_caps(gcx: Arc<GlobalContext>) {
+pub async fn invalidate_caps(gcx: Arc<GlobalContext>) {
     gcx.client_state_refresh.caps_changed();
     crate::event_bus::metadata::changed(&gcx);
 }
@@ -82,9 +82,9 @@ fn html_escape(s: &str) -> String {
 }
 
 #[derive(Clone)]
-pub(crate) struct HttpProviderIdentity {
-    pub(crate) instance_id: String,
-    pub(crate) base_provider: String,
+pub struct HttpProviderIdentity {
+    pub instance_id: String,
+    pub base_provider: String,
     display_name: String,
 }
 
@@ -208,7 +208,7 @@ async fn resolve_config_identity(
     })
 }
 
-pub(crate) async fn resolve_provider_identity(
+pub async fn resolve_provider_identity(
     gcx: &Arc<GlobalContext>,
     instance_id: &str,
 ) -> Result<HttpProviderIdentity, ScratchError> {
@@ -315,7 +315,7 @@ async fn identity_for_model_management(
     })
 }
 
-pub(crate) async fn ensure_provider_for_model_management(
+pub async fn ensure_provider_for_model_management(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
 ) -> Result<(), ScratchError> {
@@ -638,7 +638,7 @@ fn provider_from_yaml(
 }
 
 #[derive(Serialize)]
-pub(crate) struct ProviderListItem {
+pub struct ProviderListItem {
     pub(crate) name: String,
     pub(crate) base_provider: String,
     display_name: String,
@@ -663,7 +663,7 @@ pub async fn handle_v1_providers_list(
     json_response(StatusCode::OK, &response)
 }
 
-pub(crate) async fn providers_list(gcx: Arc<GlobalContext>) -> Vec<ProviderListItem> {
+pub async fn providers_list(gcx: Arc<GlobalContext>) -> Vec<ProviderListItem> {
     provider_list_from_registry(&*gcx.providers.read().await)
 }
 
@@ -737,7 +737,7 @@ struct LegacyProviderRuntimeOutput {
 }
 
 #[derive(Serialize)]
-pub(crate) struct ProviderDetailResponse {
+pub struct ProviderDetailResponse {
     name: String,
     revision: Option<u64>,
     base_provider: String,
@@ -782,7 +782,7 @@ pub async fn handle_v1_provider_get(
 }
 
 /// Provider settings with each provider's own secret masking; no token refresh.
-pub(crate) async fn provider_detail(
+pub async fn provider_detail(
     gcx: Arc<GlobalContext>,
     name: &str,
 ) -> Result<ProviderDetailResponse, ScratchError> {
@@ -908,7 +908,7 @@ pub async fn handle_v1_provider_update(
 }
 
 /// The update path of `POST /v1/providers/:name`: merge, validate, write, reload and invalidate.
-pub(crate) async fn update_provider_settings(
+pub async fn update_provider_settings(
     gcx: Arc<GlobalContext>,
     name: &str,
     settings: serde_yaml::Value,
@@ -1555,10 +1555,10 @@ pub async fn handle_v1_models(
 
 #[derive(Serialize)]
 pub struct AvailableModelsResponse {
-    pub(crate) models: Vec<AvailableModel>,
-    pub(crate) source: String,
+    pub models: Vec<AvailableModel>,
+    pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) error: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1587,7 +1587,7 @@ pub async fn handle_v1_provider_available_models(
     json_response(StatusCode::OK, &response)
 }
 
-pub(crate) async fn provider_available_models(
+pub async fn provider_available_models(
     gcx: Arc<GlobalContext>,
     name: &str,
 ) -> Result<AvailableModelsResponse, ScratchError> {
@@ -1909,7 +1909,7 @@ async fn google_gemini_health(
 }
 
 /// Health of a provider whose base supports it (OpenRouter, Google Gemini); `None` otherwise.
-pub(crate) async fn provider_health(
+pub async fn provider_health(
     gcx: Arc<GlobalContext>,
     name: &str,
 ) -> Result<Option<Value>, ScratchError> {
@@ -1978,7 +1978,7 @@ async fn update_model_enabled_state(
 
 /// Enables or disables one model of a provider, persists it (rolling back in memory on failure),
 /// reloads the provider and invalidates caps.
-pub(crate) async fn set_provider_model_enabled(
+pub async fn set_provider_model_enabled(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
     model_id: &str,
@@ -2131,7 +2131,7 @@ pub async fn handle_v1_provider_add_custom_model(
 
 /// Adds or replaces a custom model of a provider with rollback on persistence failure;
 /// returns the previous config when one was replaced.
-pub(crate) async fn add_provider_custom_model(
+pub async fn add_provider_custom_model(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
     model_id: &str,
@@ -2235,7 +2235,7 @@ async fn handle_v1_provider_remove_custom_model_impl(
 }
 
 /// Removes a custom model of a provider with rollback on persistence failure.
-pub(crate) async fn remove_provider_custom_model(
+pub async fn remove_provider_custom_model(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
     model_id: &str,
@@ -2750,7 +2750,7 @@ struct GitHubCopilotOAuthStartRequest {
     deployment_type: Option<String>,
 }
 
-pub(crate) async fn oauth_base_provider_for_instance(
+pub async fn oauth_base_provider_for_instance(
     gcx: &Arc<GlobalContext>,
     provider_name: &str,
 ) -> Result<String, ScratchError> {
@@ -3513,7 +3513,7 @@ pub async fn handle_v1_provider_oauth_logout(
 }
 
 /// Whether the provider as saved on disk holds credentials; `None` when it has no file.
-pub(crate) async fn provider_file_has_credentials(
+pub async fn provider_file_has_credentials(
     gcx: &Arc<GlobalContext>,
     name: &str,
 ) -> Result<Option<bool>, ScratchError> {
@@ -3526,7 +3526,7 @@ pub(crate) async fn provider_file_has_credentials(
 
 /// Signs a provider out by clearing its stored OAuth tokens (no pending GUI sign-in involved).
 /// False when a Claude cloud backend had no tokens to clear and only its sign-in was cancelled.
-pub(crate) async fn provider_sign_out(
+pub async fn provider_sign_out(
     gcx: &Arc<GlobalContext>,
     name: &str,
     base_provider: &str,
@@ -4901,7 +4901,7 @@ fn quota_details_json(value: impl Serialize) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|error| error.to_string())
 }
 
-pub(crate) async fn provider_quota_cached(
+pub async fn provider_quota_cached(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
     base_provider: &str,
@@ -5086,8 +5086,8 @@ where
     snapshot
 }
 
-#[cfg(test)]
-pub(crate) async fn seed_provider_quota(gcx: &Arc<GlobalContext>, snapshot: ProviderQuotaSnapshot) {
+#[cfg(any(test, feature = "test-support"))]
+pub async fn seed_provider_quota(gcx: &Arc<GlobalContext>, snapshot: ProviderQuotaSnapshot) {
     let file = read_quota_provider_file(gcx, &snapshot.provider_name)
         .await
         .unwrap();
@@ -5155,7 +5155,7 @@ pub async fn handle_v1_provider_quotas(
 }
 
 /// Quota snapshots of every listed provider, eight at a time.
-pub(crate) async fn provider_quotas(
+pub async fn provider_quotas(
     gcx: Arc<GlobalContext>,
     refresh: bool,
 ) -> Result<Vec<ProviderQuotaSnapshot>, ScratchError> {
@@ -5222,7 +5222,7 @@ pub async fn handle_v1_provider_usage(
 }
 
 /// `{"data": ...}` or `{"error": ...}` of a provider's subscription usage.
-pub(crate) async fn provider_usage(
+pub async fn provider_usage(
     gcx: Arc<GlobalContext>,
     name: &str,
     query: super::litellm_http::UsageQuery,

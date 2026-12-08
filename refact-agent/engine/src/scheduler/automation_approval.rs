@@ -13,7 +13,7 @@ use crate::{
     chat::types::ChatSession,
 };
 
-pub(crate) const HUMAN_AUTOMATION_APPROVAL: &str = "exact human automation approval required";
+pub const HUMAN_AUTOMATION_APPROVAL: &str = "exact human automation approval required";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

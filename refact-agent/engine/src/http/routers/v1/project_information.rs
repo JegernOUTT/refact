@@ -120,7 +120,7 @@ pub async fn handle_v1_project_information_preview(
 }
 
 /// The project information blocks new chats would get under `config`.
-pub(crate) async fn project_information_preview(
+pub async fn project_information_preview(
     app: &AppState,
     config: &ProjectInformationConfig,
 ) -> ProjectInformationPreviewResponse {

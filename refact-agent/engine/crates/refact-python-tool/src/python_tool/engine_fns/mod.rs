@@ -44,8 +44,9 @@ mod tests;
 mod tools;
 
 pub use dispatch::EngineRunState;
-pub(crate) use dispatch::APPLY as ENGINE_CHANGE_LOCK;
 pub(crate) use chat::apply_queued_patch;
+#[cfg(test)]
+pub(crate) use crate::python_tool::ENGINE_CHANGE_LOCK;
 pub(crate) use dispatch::{failed_envelope, fit_for_script};
 
 /// Key under which the kernel passes the positional function name of `engine("area.fn", ...)`;

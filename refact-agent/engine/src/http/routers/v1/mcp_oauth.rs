@@ -599,7 +599,7 @@ pub struct McpOAuthLogoutRequest {
 }
 
 /// Removes stored OAuth tokens of an MCP session (or signs a managed gateway out) and reconnects.
-pub(crate) async fn mcp_oauth_logout(
+pub async fn mcp_oauth_logout(
     gcx: Arc<GlobalContext>,
     config_path: &str,
 ) -> Result<(), ScratchError> {
@@ -678,7 +678,7 @@ pub async fn handle_v1_mcp_oauth_cancel(
 }
 
 #[derive(Serialize)]
-pub(crate) struct McpOAuthStatusResponse {
+pub struct McpOAuthStatusResponse {
     auth_type: String,
     authenticated: bool,
     expires_at: i64,
@@ -688,7 +688,7 @@ pub(crate) struct McpOAuthStatusResponse {
     suggested_scopes: Vec<String>,
 }
 
-pub(crate) async fn mcp_oauth_status(
+pub async fn mcp_oauth_status(
     gcx: &Arc<GlobalContext>,
     config_path: &str,
 ) -> Result<McpOAuthStatusResponse, ScratchError> {

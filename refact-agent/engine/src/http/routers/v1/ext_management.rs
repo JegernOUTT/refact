@@ -323,14 +323,14 @@ fn validate_name(name: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-pub(crate) async fn write_file_atomic(
+pub async fn write_file_atomic(
     path: &std::path::Path,
     content: &str,
 ) -> std::io::Result<()> {
     crate::ext::operator_service::write_file_atomic(path, content).await
 }
 
-pub(crate) async fn resolve_scope_dir(
+pub async fn resolve_scope_dir(
     gcx: Arc<GlobalContext>,
     scope: Option<&str>,
     require_local: bool,
@@ -362,7 +362,7 @@ pub(crate) async fn resolve_scope_dir(
     }
 }
 
-pub(crate) fn make_scope_ext_dirs(base_dir: PathBuf, scope: &str) -> ExtDirs {
+pub fn make_scope_ext_dirs(base_dir: PathBuf, scope: &str) -> ExtDirs {
     if scope == "global" {
         ExtDirs {
             global_dirs: vec![base_dir],
@@ -403,7 +403,7 @@ impl From<&HookConfig> for HookConfigFlat {
     }
 }
 
-pub(crate) fn hooks_to_yaml_string(
+pub fn hooks_to_yaml_string(
     hooks: &[HookConfigFlat],
 ) -> std::result::Result<String, String> {
     use serde_yaml::Value;
@@ -688,7 +688,7 @@ pub async fn handle_v1_ext_registry(
 }
 
 /// Resolved skills and extension commands/hooks from the current workspace.
-pub(crate) async fn ext_registry(app: AppState) -> ExtRegistryResponse {
+pub async fn ext_registry(app: AppState) -> ExtRegistryResponse {
     let ext_dirs = get_ext_dirs(app.clone()).await;
 
     let roots = get_skill_roots(app.clone(), None).await;

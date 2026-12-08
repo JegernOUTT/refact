@@ -164,7 +164,7 @@ fn resolver_reason(code: SkillErrorCode) -> (&'static str, &'static str) {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Rejection(Status, &'static str, &'static str);
+pub struct Rejection(Status, &'static str, &'static str);
 
 impl Rejection {
     pub(super) const NOT_FOUND: Self = Self(
@@ -327,7 +327,7 @@ pub(super) fn requirements(skill: &SkillFull) -> Result<(), Rejection> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Binding {
+pub struct Binding {
     scope: Option<ExecutionScope>,
     model: String,
     mode: String,
@@ -335,7 +335,7 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
-    pub(crate) fn of(thread: &ThreadParams) -> Self {
+    pub fn of(thread: &ThreadParams) -> Self {
         Self {
             scope: ExecutionScope::from_thread(thread),
             model: thread.model.clone(),
@@ -350,15 +350,15 @@ impl Binding {
 }
 
 #[derive(Default)]
-pub(crate) struct LiveDiagnostics {
+pub struct LiveDiagnostics {
     binding: Option<Binding>,
     attempts: VecDeque<(String, Origin, Rejection)>,
-    pub(crate) catalog: NoticeFacts,
+    pub catalog: NoticeFacts,
     provider: Option<ProviderObservation>,
 }
 
 impl LiveDiagnostics {
-    pub(crate) fn bind(&mut self, binding: Binding) {
+    pub fn bind(&mut self, binding: Binding) {
         if self.binding.as_ref() != Some(&binding) {
             *self = Self {
                 binding: Some(binding),
@@ -392,9 +392,9 @@ impl LiveDiagnostics {
 
 /// Metadata attached to the generated snapshot; adapters do not serialize it as prompt text.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct NoticeFacts {
-    pub(crate) offered: Vec<String>,
-    pub(crate) omitted: Vec<String>,
+pub struct NoticeFacts {
+    pub offered: Vec<String>,
+    pub omitted: Vec<String>,
     pub(crate) active: Vec<String>,
 }
 
@@ -522,18 +522,18 @@ impl ProviderObservation {
 }
 
 #[derive(Serialize)]
-pub(crate) struct Report {
+pub struct Report {
     diagnostics: Vec<Row>,
     truncated: bool,
 }
 
 #[derive(Debug)]
-pub(crate) enum ReadError {
+pub enum ReadError {
     InvalidId,
     Stale,
 }
 
-pub(crate) async fn explain(
+pub async fn explain(
     app: &AppState,
     session: &Arc<Mutex<ChatSession>>,
     expected_scope: Option<&ExecutionScope>,

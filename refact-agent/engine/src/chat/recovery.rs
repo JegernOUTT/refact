@@ -98,7 +98,7 @@ const SETTINGS_NOTICE_ATTEMPT: &str = "settings_notice_attempt";
 /// awaits its settings: the session incarnation, its enrichment epoch (which a stop, restore
 /// or truncation advances) and its prompt. The notice is shown only while all three hold.
 #[derive(Clone)]
-pub(crate) struct SettingsNoticeOwner {
+pub struct SettingsNoticeOwner {
     chat: String,
     attempt: Option<std::sync::Arc<super::goal_execution::GoalExecution>>,
     session: uuid::Uuid,
@@ -107,7 +107,7 @@ pub(crate) struct SettingsNoticeOwner {
 }
 
 impl SettingsNoticeOwner {
-    pub(crate) fn capture(session: &ChatSession) -> Self {
+    pub fn capture(session: &ChatSession) -> Self {
         Self {
             chat: session.chat_id.clone(),
             attempt: None,
@@ -118,7 +118,7 @@ impl SettingsNoticeOwner {
     }
 
     /// The owner of the current turn of `chat_id`, when that chat is open.
-    pub(crate) async fn of_chat(app: &crate::app_state::AppState, chat_id: &str) -> Option<Self> {
+    pub async fn of_chat(app: &crate::app_state::AppState, chat_id: &str) -> Option<Self> {
         let session = app.chat.sessions.read().await.get(chat_id).cloned()?;
         let session = session.lock().await;
         Some(Self::capture(&session))
@@ -126,7 +126,7 @@ impl SettingsNoticeOwner {
 
     /// Nested and detached calls inherit the outer invocation's admission identity, not the
     /// goal execution (if any) that happens to occupy the chat when the fallback is reported.
-    pub(crate) fn in_attempt(
+    pub fn in_attempt(
         mut self,
         attempt: Option<std::sync::Arc<super::goal_execution::GoalExecution>>,
     ) -> Self {
@@ -151,7 +151,7 @@ impl SettingsNoticeOwner {
 /// Shows a settings fallback notice in the turn that owns it. The fallback was logged where it
 /// happened, so a notice without a live owner (none could be captured, the chat closed, or its
 /// turn passed, stopped or was restored) is dropped.
-pub(crate) async fn notify_settings_fallback(
+pub async fn notify_settings_fallback(
     app: &crate::app_state::AppState,
     chat_id: &str,
     owner: Option<SettingsNoticeOwner>,
@@ -177,7 +177,7 @@ pub(crate) async fn notify_settings_fallback(
 /// that waits for a boundary names its attempt; the drain rechecks in memory only that the
 /// attempt still holds the chat, so a revocation only the durable store has recorded by then
 /// can still let this UI-only notice land.
-pub(crate) async fn notify_settings_fallback_in(
+pub async fn notify_settings_fallback_in(
     app: &crate::app_state::AppState,
     attempt: &super::goal_execution::GoalExecution,
     owner: Option<SettingsNoticeOwner>,
@@ -268,7 +268,7 @@ pub(crate) fn claim_side_effect(
     owned && held
 }
 
-pub(crate) fn is_settings_notice(message: &crate::call_validation::ChatMessage) -> bool {
+pub fn is_settings_notice(message: &crate::call_validation::ChatMessage) -> bool {
     message
         .extra
         .get("event")

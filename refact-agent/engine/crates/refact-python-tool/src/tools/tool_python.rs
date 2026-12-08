@@ -13,35 +13,17 @@ use crate::{
     at_commands::at_commands::AtCommandsContext,
     call_validation::{ChatMessage, ChatContent, ContextEnum},
     python_tool::{CallSink, NestedDispatcher, NestedDispatchConfig, ProjectSettingsRead, workspace::PythonWorkspace},
-    tools::tools_description::{Tool, ToolDesc},
+    tools::tools_description::Tool,
 };
 
-#[derive(Default)]
-pub struct ToolPython {
-    pub description: String,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RecoveryAction {
-    HardRestart,
-}
-
-impl RecoveryAction {
-    fn from_args(args: &HashMap<String, Value>) -> Option<Self> {
-        match args.get("action").and_then(Value::as_str) {
-            Some("hard_restart") => Some(Self::HardRestart),
-            _ => None,
-        }
-    }
-}
-
-pub(crate) fn is_recovery_call(call: &crate::call_validation::ChatToolCall) -> bool {
-    call.function.name == "python" && has_recovery_action(call)
-}
-
-pub(crate) fn has_recovery_action(call: &crate::call_validation::ChatToolCall) -> bool {
-    call.function.parse_args().ok().and_then(|args| RecoveryAction::from_args(&args)).is_some()
-}
+pub(crate) use refact_lsp::tools::tool_python::{
+    mode_confirm_rules, prompt_tool_names_in_scope, script_mode_confirm_rules, RecoveryAction,
+    ToolPython, DETACH, INVOCATION,
+};
+#[cfg(test)]
+use refact_lsp::tools::tool_python::{prompt_thread, Invocation};
+#[cfg(test)]
+use crate::tools::tools_description::ToolDesc;
 
 async fn recover_python(
     app: &AppState,
@@ -92,19 +74,6 @@ async fn recover_python(
     lease.remember_reset_reason(Some("hard restart requested".into()));
     lease.remember_restored(false);
     Ok(())
-}
-#[derive(Clone)]
-pub(crate) struct Invocation {
-    pub app: AppState,
-    pub catalog: Arc<refact_runtime_api::ToolCatalogSnapshot>,
-    pub pool: Option<refact_runtime_api::TurnToolPool>,
-    pub mode: String,
-    pub foreground: bool,
-    pub(crate) goal_execution: Option<Arc<crate::chat::goal_execution::GoalExecution>>,
-}
-tokio::task_local! {
-    pub(crate) static INVOCATION: Invocation;
-    pub(crate) static DETACH: tokio_util::sync::CancellationToken;
 }
 
 struct Progress {
@@ -273,9 +242,21 @@ impl Drop for RunCleanup {
         }
     }
 }
+/// Running a call of core's [`ToolPython`]: [`crate::install`] makes core forward
+/// `Tool::tool_execute` here.
 #[async_trait]
-impl Tool for ToolPython {
-    async fn tool_execute(
+pub(crate) trait ExecutePython {
+    async fn execute_python(
+        &mut self,
+        ccx: Arc<AMutex<AtCommandsContext>>,
+        id: &String,
+        args: &HashMap<String, Value>,
+    ) -> Result<(bool, Vec<ContextEnum>), String>;
+}
+
+#[async_trait]
+impl ExecutePython for ToolPython {
+    async fn execute_python(
         &mut self,
         ccx: Arc<AMutex<AtCommandsContext>>,
         id: &String,
@@ -1538,26 +1519,6 @@ impl Tool for ToolPython {
         }
         Ok((false, vec![ContextEnum::ChatMessage(message)]))
     }
-    fn tool_description(&self) -> ToolDesc {
-        ToolDesc {
-            name: "python".into(),
-            display_name: "Python".into(),
-            description: if self.description.is_empty() {
-                crate::python_tool::catalog_binding::INTRO.into()
-            } else {
-                self.description.clone()
-            },
-            allow_parallel: true,
-            experimental: false,
-            source: refact_tool_api::ToolSource {
-                source_type: refact_tool_api::ToolSourceType::Builtin,
-                config_path: String::new(),
-            },
-            input_schema: json!({"type":"object","additionalProperties":false,"properties":{"action":{"type":"string","enum":["hard_restart"],"description":"Use without code, description, restart, or run_in_background. Replaces the current chat worker and clears variables. Artifacts are kept."},"code":{"type":"string","minLength":1,"description":"Required unless action is set. Python 3 (Monty subset). Top-level await allowed. The last expression's value is returned."},"description":{"type":"string","description":"What this script does, in one short sentence. The user sees it as the title of the run."},"restart":{"type":"boolean","default":false,"description":"Discard this chat's Python variables first. Files are kept."},"run_in_background":{"type":"boolean","default":false,"description":"Return a job receipt now; the result arrives later in this chat."}}}),
-            output_schema: None,
-            annotations: None,
-        }
-    }
 }
 pub(crate) fn engine_shutting_down(app: &AppState) -> bool {
     app.gcx.shutdown_flag.load(Ordering::Acquire) || app.runtime.tool_jobs.scopes.is_shutdown()
@@ -2058,34 +2019,6 @@ async fn has_task_edit_scope(app: &AppState, task: Option<&refact_chat_api::Task
         )
 }
 
-/// The committed rules of the chat's mode in its scope, resolved without waiting. `None` when the
-/// mode or the chat's scope is unavailable: callers fail closed.
-pub(crate) async fn mode_confirm_rules(
-    app: &AppState,
-    thread: &refact_chat_api::ThreadParams,
-    mode: &str,
-    model: Option<&str>,
-) -> Option<Vec<crate::yaml_configs::customization_types::ToolConfirmRule>> {
-    use crate::yaml_configs::mode_scope::{chat_mode_scope, committed_mode_config};
-    let scope = chat_mode_scope(&app.gcx, thread)?;
-    committed_mode_config(&app.gcx, &scope, mode, model)
-        .await
-        .map(|config| config.tool_confirm.rules)
-}
-
-async fn script_mode_confirm_rules(
-    app: &AppState,
-    thread: &refact_chat_api::ThreadParams,
-) -> Option<Vec<crate::yaml_configs::customization_types::ToolConfirmRule>> {
-    mode_confirm_rules(
-        app,
-        thread,
-        &thread.mode,
-        (!thread.model.is_empty()).then_some(thread.model.as_str()),
-    )
-    .await
-}
-
 fn script_write_policy(
     names: &std::collections::HashSet<String>,
     rules: &[crate::yaml_configs::customization_types::ToolConfirmRule],
@@ -2174,79 +2107,6 @@ fn configure_script_writes(
     });
     rules.write_policy = Some(policy);
     rules.write_scope = Some(scope);
-}
-
-/// The chat's thread for prompt text, read without waiting: a chat whose lock is busy gets its
-/// mode's defaults. Turn preparation passes its own thread instead.
-pub(crate) async fn prompt_thread(
-    app: &AppState,
-    chat_id: &str,
-    mode: &str,
-) -> refact_chat_api::ThreadParams {
-    let live = match app.chat.sessions.committed_session(chat_id) {
-        Some(session) => {
-            let thread = session
-                .try_lock()
-                .ok()
-                .map(|session| session.thread.clone());
-            thread
-        }
-        None => None,
-    };
-    if let Some(mut thread) = live {
-        thread.mode = mode.into();
-        return thread;
-    }
-    let mut thread = refact_chat_api::ThreadParams {
-        id: chat_id.into(),
-        mode: mode.into(),
-        ..Default::default()
-    };
-    crate::chat::trajectories::apply_mode_defaults_to_thread(
-        app.gcx.clone(),
-        &mut thread,
-        false,
-        false,
-    )
-    .await;
-    thread
-}
-
-pub(crate) async fn prompt_tool_names(
-    app: &AppState,
-    names: &std::collections::HashSet<String>,
-    thread: &refact_chat_api::ThreadParams,
-) -> std::collections::HashSet<String> {
-    prompt_tool_names_in_scope(app, names, thread, None).await
-}
-
-pub(crate) async fn prompt_tool_names_in_scope(
-    app: &AppState,
-    names: &std::collections::HashSet<String>,
-    thread: &refact_chat_api::ThreadParams,
-    scope: Option<&crate::yaml_configs::mode_scope::ModeScope>,
-) -> std::collections::HashSet<String> {
-    let rules = match scope {
-        Some(scope) => {
-            let model = (!thread.model.is_empty()).then_some(thread.model.as_str());
-            crate::yaml_configs::mode_scope::committed_mode_config(&app.gcx, scope, &thread.mode, model)
-                .await
-                .map(|config| config.tool_confirm.rules)
-        }
-        None => script_mode_confirm_rules(app, thread).await,
-    };
-    let Some(rules) = rules else {
-        return Default::default();
-    };
-    names
-        .iter()
-        .filter(|name| {
-            crate::yaml_configs::customization_registry::match_tool_confirm_action(&rules, name)
-                .as_deref()
-                != Some("deny")
-        })
-        .cloned()
-        .collect()
 }
 
 fn native_platform() -> refact_python_kernel::hostfs::Platform {

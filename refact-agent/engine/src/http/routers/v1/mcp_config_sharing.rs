@@ -112,7 +112,7 @@ pub async fn handle_v1_mcp_export(
 }
 
 /// Global MCP configs (`config_dir/integrations.d`), filtered by name when `names` is not empty.
-pub(crate) async fn export_bundle(
+pub async fn export_bundle(
     gcx: &crate::global_context::GlobalContext,
     names: &[String],
     include_secrets: bool,

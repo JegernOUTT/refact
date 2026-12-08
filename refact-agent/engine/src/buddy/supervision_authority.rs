@@ -598,8 +598,8 @@ impl NativeSnapshotScope {
 /// Test-only: register a live engineering grant bound to `chat_id` with an
 /// exact isolated root and target set, mirroring what `bind_edit_scope` does
 /// during a real supervised spawn. Returns the mandate id for invalidation.
-#[cfg(test)]
-pub(crate) fn bind_test_engineering_scope(
+#[cfg(any(test, feature = "test-support"))]
+pub fn bind_test_engineering_scope(
     chat_id: &str,
     worktree_root: &Path,
     target_files: Vec<String>,

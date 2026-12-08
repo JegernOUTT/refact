@@ -198,7 +198,7 @@ pub async fn tool_access_policy(gcx: Arc<GlobalContext>) -> Result<Arc<refact_pr
     crate::privacy::filename_filter::policy(&gcx)
 }
 
-pub(crate) fn is_mcp_tool(desc: &ToolDesc) -> bool {
+pub fn is_mcp_tool(desc: &ToolDesc) -> bool {
     desc.name.starts_with("mcp") && matches!(desc.source.source_type, ToolSourceType::Integration)
 }
 
@@ -1020,7 +1020,7 @@ pub(crate) fn provider_tool_descriptions(supports_tools: bool) -> &'static [Tool
     })
 }
 
-pub(crate) fn provider_tool_specs(supports_tools: bool) -> Vec<serde_json::Value> {
+pub fn provider_tool_specs(supports_tools: bool) -> Vec<serde_json::Value> {
     provider_tool_descriptions(supports_tools)
         .iter()
         .cloned()
@@ -2828,7 +2828,7 @@ pub async fn get_available_tool_groups(gcx: Arc<GlobalContext>) -> Vec<ToolGroup
 }
 
 /// Registered tool groups and, for tools left out, why they are gated.
-pub(crate) async fn tool_groups_with_gating(
+pub async fn tool_groups_with_gating(
     gcx: Arc<GlobalContext>,
 ) -> (Vec<ToolGroup>, HashMap<String, ToolGating>) {
     let availability = ToolAvailability::from_gcx(gcx.clone()).await;
@@ -2883,7 +2883,7 @@ pub async fn get_available_tools(gcx: Arc<GlobalContext>) -> Vec<Box<dyn Tool + 
 
 type DescribedTool = (ToolGroupCategory, ToolDesc, Box<dyn Tool + Send>);
 
-pub(crate) async fn chat_has_parent_agent(app: &crate::app_state::AppState, chat_id: &str) -> bool {
+pub async fn chat_has_parent_agent(app: &crate::app_state::AppState, chat_id: &str) -> bool {
     // The chat's cached answer is read without waiting for its lock; a busy chat asks the
     // agents registry, which the cache only memoizes.
     let cached = app
@@ -2904,7 +2904,7 @@ pub(crate) async fn chat_has_parent_agent(app: &crate::app_state::AppState, chat
         .await
 }
 
-pub(crate) fn filter_chat_tools(tools: &mut Vec<ToolDesc>, has_parent: bool) {
+pub fn filter_chat_tools(tools: &mut Vec<ToolDesc>, has_parent: bool) {
     tools.retain(|tool| has_parent || tool.name != "progress_report");
 }
 
@@ -2920,7 +2920,7 @@ pub(crate) async fn python_engine_hidden(app: &crate::app_state::AppState, chat_
 
 /// `python_engine_hidden` for a turn whose command allowance is pinned: never takes the chat's
 /// lock.
-pub(crate) async fn python_engine_hidden_with(
+pub async fn python_engine_hidden_with(
     app: &crate::app_state::AppState,
     chat_id: &str,
     allowed_tools: &[String],
@@ -2937,7 +2937,7 @@ pub(crate) async fn python_engine_hidden_with(
     }
 }
 
-pub(crate) async fn filter_tool_catalog_for_chat(
+pub async fn filter_tool_catalog_for_chat(
     app: &crate::app_state::AppState,
     chat_id: &str,
     catalog: Arc<refact_runtime_api::ToolCatalogSnapshot>,
@@ -3007,7 +3007,7 @@ pub(crate) async fn filter_tool_catalog_for_chat_with(
     Arc::new(filtered)
 }
 
-pub(crate) async fn provider_model_supports_tools(
+pub async fn provider_model_supports_tools(
     app: &crate::app_state::AppState,
     model: &str,
 ) -> bool {
@@ -3095,7 +3095,7 @@ pub(crate) async fn chat_execution_catalog_in_scope(
     filter_tool_catalog_for_chat(app, &thread.id, catalog).await
 }
 
-pub(crate) async fn project_provider_tools<'a>(
+pub async fn project_provider_tools<'a>(
     app: &crate::app_state::AppState,
     thread: &refact_chat_api::ThreadParams,
     supports_tools: bool,
@@ -3197,7 +3197,7 @@ fn code_mode_status_for_availability(
     }
 }
 
-pub(crate) async fn provider_tool_ceiling(
+pub async fn provider_tool_ceiling(
     app: &crate::app_state::AppState,
     chat_id: &str,
 ) -> (Vec<String>, Option<crate::subchat::ToolsPolicy>) {
@@ -3240,7 +3240,7 @@ pub(crate) fn provider_tools_restricted(authority: &ProviderToolCeiling) -> bool
         || authority.1.as_ref().is_some_and(|policy| !matches!(policy, crate::subchat::ToolsPolicy::All))
 }
 
-pub(crate) fn provider_tool_allowed(
+pub fn provider_tool_allowed(
     authority: &(Vec<String>, Option<crate::subchat::ToolsPolicy>),
     name: &str,
 ) -> bool {

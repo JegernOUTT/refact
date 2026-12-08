@@ -126,17 +126,17 @@ pub struct ResolvedLogSource {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct BugReportBundleInput {
-    pub(crate) dest_dir: PathBuf,
-    pub(crate) context: BugReportContextResponse,
-    pub(crate) engine_log: ResolvedLogSource,
-    pub(crate) daemon_log: ResolvedLogSource,
-    pub(crate) redact: bool,
-    pub(crate) webui_lines: Option<Vec<String>>,
-    pub(crate) ide_lines: Option<Vec<String>>,
+pub struct BugReportBundleInput {
+    pub dest_dir: PathBuf,
+    pub context: BugReportContextResponse,
+    pub engine_log: ResolvedLogSource,
+    pub daemon_log: ResolvedLogSource,
+    pub redact: bool,
+    pub webui_lines: Option<Vec<String>>,
+    pub ide_lines: Option<Vec<String>>,
 }
 
-pub(crate) fn clamp_tail_lines(tail: Option<usize>) -> usize {
+pub fn clamp_tail_lines(tail: Option<usize>) -> usize {
     tail.unwrap_or(DEFAULT_TAIL_LINES).clamp(1, MAX_TAIL_LINES)
 }
 
@@ -191,7 +191,7 @@ pub async fn resolve_engine_log(logs_to_file: &Path, cache_dir: &Path) -> Resolv
     }
 }
 
-pub(crate) async fn resolve_daemon_log() -> ResolvedLogSource {
+pub async fn resolve_daemon_log() -> ResolvedLogSource {
     let path = crate::host::paths::daemon_log_path();
     let exists = tokio::fs::metadata(&path)
         .await
@@ -204,7 +204,7 @@ pub(crate) async fn resolve_daemon_log() -> ResolvedLogSource {
     }
 }
 
-pub(crate) async fn resolve_log_source(
+pub async fn resolve_log_source(
     source: &str,
     logs_to_file: &Path,
     cache_dir: &Path,
@@ -219,7 +219,7 @@ pub(crate) async fn resolve_log_source(
     }
 }
 
-pub(crate) async fn build_context_response(app: &AppState) -> BugReportContextResponse {
+pub async fn build_context_response(app: &AppState) -> BugReportContextResponse {
     let gcx = app.gcx.clone();
     let http_port = gcx.cmdline.http_port;
     let cache_dir = gcx.cache_dir.clone();
@@ -284,7 +284,7 @@ pub async fn read_redacted_lines(
     (exists, lines, error)
 }
 
-pub(crate) async fn read_filtered_redacted_lines(
+pub async fn read_filtered_redacted_lines(
     source: &ResolvedLogSource,
     tail: usize,
     allows: impl Fn(&str) -> bool,
@@ -499,7 +499,7 @@ pub(crate) async fn scan_recent_errors(
     scan_filtered_recent_errors(sources, cap, |_| true).await.0
 }
 
-pub(crate) async fn scan_filtered_recent_errors(
+pub async fn scan_filtered_recent_errors(
     sources: &[ResolvedLogSource],
     cap: usize,
     allows: impl Fn(&str) -> bool,
@@ -658,7 +658,7 @@ fn maybe_redact(text: String, redact: bool) -> String {
     }
 }
 
-pub(crate) async fn build_bug_report_bundle(
+pub async fn build_bug_report_bundle(
     input: BugReportBundleInput,
 ) -> Result<BugReportBundleResponse, ScratchError> {
     tokio::fs::create_dir_all(&input.dest_dir)

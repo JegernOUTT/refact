@@ -1,17 +1,15 @@
 //! Execution substrate for the dedicated Code Mode bridge. Not a registered native Tool.
 mod bridge;
 mod discovery;
-mod error;
-mod grants;
-mod inventory;
 mod runner;
 mod workspace_search;
 #[cfg(all(test, unix))]
 mod tests;
 
-pub(crate) use bridge::{identity, is_skill_helper, is_skill_only_name, Authority, RunSkillTools};
-pub(crate) use inventory::{ActiveSkillRevision, SkillToolGrant};
-pub(crate) use grants::SkillToolGrants;
+// The grants and per-run binding are core's; dispatch, discovery and the runner are here.
+pub(crate) use refact_lsp::python_tool::skill_tools::{
+    identity, inventory, is_skill_helper, is_skill_only_name, Authority, Live, RunSkillTools,
+};
 use inventory::AuthorizedSkillTools;
 
 use refact_chat_api::{ActiveSkill, PythonCallApproval, ThreadParams};
@@ -25,7 +23,7 @@ use crate::yaml_configs::customization_registry::{
     get_mode_config, map_legacy_mode_to_id, match_tool_confirm_action,
 };
 
-pub(crate) use error::SkillToolError;
+pub(crate) use refact_lsp::python_tool::skill_tools::SkillToolError;
 
 /// Callable inside `python_tool` only. IDs and arguments are the
 /// only model-controlled fields; `call_id` is allocated by the bridge.

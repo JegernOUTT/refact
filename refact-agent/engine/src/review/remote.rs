@@ -30,7 +30,7 @@ pub struct Gh {
 
 impl Gh {
     async fn run(&self, method: &str, path: &str, body: Option<Value>) -> Outcome<Value> {
-        if cfg!(test) {
+        if crate::test_mode::active() {
             return Err("gh is never started from tests".into());
         }
         let mut command = tokio::process::Command::new("gh");

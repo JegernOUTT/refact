@@ -10,8 +10,10 @@ use crate::chat::types::{ChatSession, TaskMeta};
 use crate::python_tool::registry::{KernelRegistry, WorkerBackend};
 use crate::python_tool::PythonToolRuntime;
 use crate::tasks::storage;
-use crate::tools::merge_agent_target_checkout_tests::{git, Fixture, TARGET};
 use crate::worktrees::types::CreateWorktreeRequest;
+#[path = "tool_python_planner_fixture.rs"]
+mod merge_fixture;
+use merge_fixture::{git, Fixture, TARGET};
 
 #[tokio::test]
 #[serial_test::serial(runtime_settings, coordination_metrics)]

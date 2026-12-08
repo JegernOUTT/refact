@@ -320,7 +320,7 @@ pub async fn forget(file_key: Option<&str>) -> Result<usize, StoreError> {
 
 /// Recorded observations of one logical file, or of the whole project when `file_key` is
 /// `None`; `None` when no provenance store is configured.
-pub(crate) async fn count(file_key: Option<&str>) -> Result<Option<usize>, StoreError> {
+pub async fn count(file_key: Option<&str>) -> Result<Option<usize>, StoreError> {
     let Some(sink) = sink() else {
         return Ok(None);
     };
@@ -465,8 +465,8 @@ pub async fn file_provenance_background_task(app: AppState, shutdown: Arc<Atomic
     }
 }
 
-#[cfg(test)]
-pub(crate) fn reset_for_tests() {
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_for_tests() {
     uninstall_sink();
     discard_pending();
     UNRECORDED.store(0, Ordering::Relaxed);

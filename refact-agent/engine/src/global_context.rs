@@ -387,8 +387,8 @@ fn register_test_temp_dir(path: &std::path::Path) -> bool {
     true
 }
 
-pub(crate) struct PublishedChatCaps {
-    pub(crate) caps: Arc<CodeAssistantCaps>,
+pub struct PublishedChatCaps {
+    pub caps: Arc<CodeAssistantCaps>,
     pub(crate) raw_project_root: Option<PathBuf>,
     global_defaults: crate::caps::RootNeutralDefaults,
     project_defaults: Arc<crate::caps::ProjectDefaults>,
@@ -396,7 +396,7 @@ pub(crate) struct PublishedChatCaps {
         HashMap<Option<PathBuf>, Arc<tokio::sync::OnceCell<Arc<crate::caps::ProjectDefaults>>>>,
     >,
     project_caps: parking_lot::Mutex<HashMap<Option<PathBuf>, Arc<CodeAssistantCaps>>>,
-    pub(crate) provider_revisions: Arc<HashMap<String, u64>>,
+    pub provider_revisions: Arc<HashMap<String, u64>>,
     /// Each published chat model's dispatch authority, digested at publication.
     pub(crate) model_authorities: Arc<HashMap<String, refact_providers::ModelAuthority>>,
     /// Per instance, the whole provider settings the caps were projected from.
@@ -506,7 +506,7 @@ impl Discovery {
 
 pub struct GlobalContext {
     pub shutdown_flag: Arc<AtomicBool>,
-    pub(crate) shutdown: CancellationToken,
+    pub shutdown: CancellationToken,
     pub(crate) goal_report_archives: crate::chat::goal_completion::ReportArchives,
     pub lsp_tcp_client_count: Arc<AtomicUsize>,
     pub exec_registry: Arc<ExecRegistry>,
@@ -532,11 +532,11 @@ pub struct GlobalContext {
         parking_lot::Mutex<crate::event_bus::projections::Notifications>,
     pub(crate) event_bus_buddy: crate::event_bus::buddy::BuddyBusTasks,
     pub(crate) client_state: Arc<crate::http::routers::v1::client_state::ClientStateHub>,
-    pub(crate) client_state_refresh: Arc<crate::http::routers::v1::client_state::MetadataRefresh>,
+    pub client_state_refresh: Arc<crate::http::routers::v1::client_state::MetadataRefresh>,
     pub cache_dir: PathBuf,
     pub config_dir: PathBuf,
     pub caps_state: Arc<ARwLock<CapsState>>,
-    pub(crate) published_chat_caps: arc_swap::ArcSwapOption<PublishedChatCaps>,
+    pub published_chat_caps: arc_swap::ArcSwapOption<PublishedChatCaps>,
     chat_caps_publication: parking_lot::RwLock<()>,
     startup_chat_caps: AMutex<()>,
     pub caps_config_probe: Arc<StdMutex<Option<CapsConfigProbe>>>,
@@ -549,8 +549,8 @@ pub struct GlobalContext {
     pub at_commands_preview_cache: Arc<AMutex<AtCommandsPreviewCache>>,
     pub privacy_settings: Arc<StdRwLock<Arc<PrivacySettings>>>,
     pub privacy_policy_load: Arc<StdRwLock<refact_privacy::PolicyLoad>>,
-    pub(crate) privacy_policy_io: AMutex<u64>,
-    pub(crate) privacy_commit: crate::privacy::PrivacyCommit,
+    pub privacy_policy_io: AMutex<u64>,
+    pub privacy_commit: crate::privacy::PrivacyCommit,
     pub privacy_classification: crate::privacy::classification_cache::ClassificationCache,
     pub(crate) filename_privacy: crate::privacy::filename_filter::FilenameCache,
     pub file_index: Arc<crate::file_index::FileIndex>,
@@ -611,8 +611,8 @@ pub struct GlobalContext {
     pub scheduler_config: SchedulerConfig,
     pub hooks_config: HooksConfig,
     pub(crate) preamble_cache: crate::chat::preamble_cache::PreambleCache,
-    pub(crate) committed_registries: crate::yaml_configs::mode_scope::CommittedRegistries,
-    pub(crate) prompt_hook_metadata: Arc<crate::ext::hooks_runner::PromptHookMetadataCache>,
+    pub committed_registries: crate::yaml_configs::mode_scope::CommittedRegistries,
+    pub prompt_hook_metadata: Arc<crate::ext::hooks_runner::PromptHookMetadataCache>,
     pub terminal_security_config: TerminalSecurityConfig,
     /// Exclusive per-workspace leases held for the whole engine lifetime; dropping the context
     /// closes the lock descriptors and lets another engine take over the workspace.
@@ -631,7 +631,7 @@ impl GlobalContext {
         }).as_ref().cloned()
     }
 
-    pub(crate) fn request_shutdown(&self) {
+    pub fn request_shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
         self.shutdown.cancel();
     }
@@ -1027,7 +1027,7 @@ impl GlobalContext {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct CapsConfigProbe {
-    pub(crate) generation: u64,
+    pub generation: u64,
     full_discovery_generation: u64,
     provider_revision: u64,
     project_root: Option<PathBuf>,
@@ -1272,7 +1272,7 @@ fn caps_refresh_due(
         }
 }
 
-pub(crate) async fn refresh_caps_if_needed(
+pub async fn refresh_caps_if_needed(
     gcx: &Arc<GlobalContext>,
     max_age_seconds: u64,
 ) -> Result<Arc<CodeAssistantCaps>, ScratchError> {
@@ -1817,8 +1817,7 @@ pub mod tests {
     #[cfg(test)]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[cfg(test)]
-    pub(crate) async fn install_stamped_caps(
+    pub async fn install_stamped_caps(
         gcx: &Arc<GlobalContext>,
         caps: Arc<CodeAssistantCaps>,
         loaded_at: u64,
@@ -2421,6 +2420,9 @@ pub mod tests {
         cache_dir: PathBuf,
         config_dir: PathBuf,
     ) -> Arc<GlobalContext> {
+        // Before anything below reads it: a test context runs production code in test mode.
+        #[cfg(any(test, feature = "test-support"))]
+        crate::test_mode::activate();
         let (ask_shutdown_sender, _) = std::sync::mpsc::channel::<String>();
 
         let _ = std::fs::create_dir_all(&cache_dir);

@@ -34,13 +34,13 @@ pub struct PerformanceTelemetryResponse {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct RolloutSwitches {
+pub struct RolloutSwitches {
     trajectory_index_coordinator_enabled: bool,
     trajectory_watcher_self_write_enabled: bool,
     tool_catalog_snapshots_enabled: bool,
 }
 
-pub(crate) fn rollout_switches() -> RolloutSwitches {
+pub fn rollout_switches() -> RolloutSwitches {
     RolloutSwitches {
         trajectory_index_coordinator_enabled:
             crate::chat::trajectory_index::trajectory_index_coordinator_rollout_enabled(),

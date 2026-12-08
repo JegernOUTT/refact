@@ -38,12 +38,13 @@ path = "tests/it/daemon_supervisor.rs"
 
 [features]
 default = ["voice"]
-voice = ["refact-lsp/voice"]
-bench = ["refact-lsp/bench"]
-perf-tests = ["refact-lsp/perf-tests"]
+voice = ["refact-lsp/voice", "refact-python-tool/voice"]
+bench = ["refact-lsp/bench", "refact-python-tool/bench"]
+perf-tests = ["refact-lsp/perf-tests", "refact-python-tool/perf-tests"]
 
 [dependencies]
 refact-lsp = { path = "../..", default-features = false }
+refact-python-tool = { path = "../refact-python-tool", default-features = false }
 async-stream = "0.3.5"
 axum.workspace = true
 base64.workspace = true

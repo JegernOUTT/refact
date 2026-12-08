@@ -11,14 +11,14 @@ const MAX_CLOSED: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum MailKind {
+pub enum MailKind {
     Request,
     Assignment,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum MailStatus {
+pub enum MailStatus {
     Open,
     Accepted,
     Replied,
@@ -28,13 +28,13 @@ pub(crate) enum MailStatus {
 }
 
 impl MailStatus {
-    pub(crate) fn is_open(self) -> bool {
+    pub fn is_open(self) -> bool {
         matches!(self, MailStatus::Open | MailStatus::Accepted)
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct MailRecord {
+pub struct MailRecord {
     pub id: String,
     pub kind: MailKind,
     pub from_chat: String,
@@ -56,7 +56,7 @@ pub(crate) struct MailRecord {
 
 /// Which side of a request or assignment a goal work is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WorkSide {
+pub enum WorkSide {
     Sender,
     Recipient,
 }
@@ -153,7 +153,7 @@ async fn change<T>(
     Ok(result)
 }
 
-pub(crate) async fn create(
+pub async fn create(
     root: &Path,
     kind: MailKind,
     from_chat: &str,
@@ -196,7 +196,7 @@ pub(crate) async fn create(
 }
 
 /// Moves a record to `status` when `allowed` accepts its current state and the caller.
-pub(crate) async fn transition(
+pub async fn transition(
     root: &Path,
     id: &str,
     status: MailStatus,
@@ -220,7 +220,7 @@ pub(crate) async fn transition(
     .await
 }
 
-pub(crate) async fn get(root: &Path, id: &str) -> Result<Option<MailRecord>, String> {
+pub async fn get(root: &Path, id: &str) -> Result<Option<MailRecord>, String> {
     Ok(read(&registry_path(root))
         .await?
         .records
@@ -236,7 +236,7 @@ pub(crate) async fn all(root: &Path) -> Result<Vec<MailRecord>, String> {
 }
 
 /// Records addressed to or sent for the goal work `work`, newest first.
-pub(crate) async fn for_work(root: &Path, work: &str) -> Result<Vec<MailRecord>, String> {
+pub async fn for_work(root: &Path, work: &str) -> Result<Vec<MailRecord>, String> {
     let mut records = read(&registry_path(root))
         .await?
         .records
@@ -250,7 +250,7 @@ pub(crate) async fn for_work(root: &Path, work: &str) -> Result<Vec<MailRecord>,
 }
 
 /// Records sent by or to `chat`, newest first.
-pub(crate) async fn involving(root: &Path, chat: &str) -> Result<Vec<MailRecord>, String> {
+pub async fn involving(root: &Path, chat: &str) -> Result<Vec<MailRecord>, String> {
     let mut records = read(&registry_path(root))
         .await?
         .records

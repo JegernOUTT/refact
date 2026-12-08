@@ -29,9 +29,11 @@ use crate::worktrees::service::WorktreeService;
 use crate::worktrees::types::{WorktreeMeta, WorktreeReference};
 
 #[path = "command_handlers.rs"]
-mod command_handlers;
+pub mod command_handlers;
 #[cfg(test)]
-pub(crate) use command_handlers::{latch_turn_origin, BrowserSnapshotFixture, BROWSER_SNAPSHOT_FIXTURE};
+pub(crate) use command_handlers::{BrowserSnapshotFixture, BROWSER_SNAPSHOT_FIXTURE};
+#[cfg(any(test, feature = "test-support"))]
+pub use command_handlers::latch_turn_origin;
 
 /// Runs one command through the queue dispatcher; `true` when it finished.
 #[cfg(test)]
@@ -1124,7 +1126,7 @@ fn goal_queued_for_install(session: &ChatSession) -> bool {
         .any(|message| message.role == internal_roles::GOAL_ROLE)
 }
 
-pub(crate) fn ensure_set_goal_allowed(session: &ChatSession) -> Result<(), String> {
+pub fn ensure_set_goal_allowed(session: &ChatSession) -> Result<(), String> {
     if session.project_goal_custody.is_some() {
         return Err("this chat already controls a durable goal; recover that work instead of installing another goal".into());
     }
@@ -1160,7 +1162,7 @@ pub(crate) fn foreign_goal_owner_hint(session: &ChatSession) -> Option<String> {
         .filter(|id| !id.is_empty() && *id != session.chat_id)
 }
 
-pub(crate) fn unowned_goal_error(session: &ChatSession, action: &str) -> String {
+pub fn unowned_goal_error(session: &ChatSession, action: &str) -> String {
     let owner = foreign_goal_owner_hint(session)
         .map(|id| format!(" (owned by chat `{id}`; {action} it there)"))
         .unwrap_or_default();
@@ -1405,7 +1407,7 @@ fn handle_update_goal_command(
     Ok(result)
 }
 
-pub(crate) fn validate_goal_control(session: &ChatSession, action: &str) -> Result<(), String> {
+pub fn validate_goal_control(session: &ChatSession, action: &str) -> Result<(), String> {
     if session.project_goal_custody.is_some()
         && session.project_goal_run.is_none()
         && action.trim().eq_ignore_ascii_case("resume")
@@ -1977,13 +1979,13 @@ impl GoalWakePin {
     }
 }
 
-struct SelectedCommand {
-    command: Option<CommandRequest>,
+pub struct SelectedCommand {
+    pub command: Option<CommandRequest>,
     goal_wake: Option<GoalWakePin>,
     waiter: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
 }
 
-async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<SelectedCommand> {
+pub async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<SelectedCommand> {
     let mut session = session_arc.lock().await;
 
     if session.closed {
@@ -2221,14 +2223,17 @@ pub(super) async fn take_test_command(
 }
 
 /// Test barrier in the gap after the processor took a command and before its handler runs.
-#[cfg(test)]
-pub(crate) static COMMAND_TAKEN_GATE: std::sync::Mutex<
+#[cfg(any(test, feature = "test-support"))]
+pub static COMMAND_TAKEN_GATE: std::sync::Mutex<
     Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 > = std::sync::Mutex::new(None);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
     pub(crate) static SCOPED_COMMAND_TAKEN_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+#[cfg(test)]
+tokio::task_local! {
     pub(crate) static SELECTED_GOAL_WAKE_WAITS: tokio::sync::mpsc::UnboundedSender<GoalWakeWait>;
 }
 
@@ -2240,7 +2245,7 @@ pub(crate) enum GoalWakeWait {
     Transition,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 async fn command_taken_gate(session_arc: &Arc<AMutex<ChatSession>>) {
     if let Ok((entered, resume)) = SCOPED_COMMAND_TAKEN_GATE.try_with(Clone::clone) {
         entered.notify_one();
@@ -2352,8 +2357,10 @@ async fn process_command_queue_inner(
             continue;
         };
         guard.active_request_id = Some(request.client_request_id.clone());
-        #[cfg(test)]
-        command_taken_gate(&session_arc).await;
+        #[cfg(any(test, feature = "test-support"))]
+        if crate::test_mode::active() {
+            command_taken_gate(&session_arc).await;
+        }
 
         let (turn_id, timing) = loop {
             let wake_custody = match goal_wake.as_ref() {
@@ -2690,7 +2697,7 @@ fn sanitize_message_for_branch(msg: &ChatMessage) -> ChatMessage {
     }
 }
 
-pub(crate) fn is_allowed_for_branch(msg: &ChatMessage) -> bool {
+pub fn is_allowed_for_branch(msg: &ChatMessage) -> bool {
     matches!(
         msg.role.as_str(),
         "user"
@@ -3508,154 +3515,6 @@ mod tests {
         assert!(target.project_goal_custody.is_some());
     }
 
-    #[tokio::test]
-    #[serial_test::serial(coordination_metrics, runtime_settings)]
-    async fn python_goal_snooze_ends_only_successful_goal_wake_turns() {
-        use super::super::generation_retry_tests::{generation_fixture_with_tools, serve_statuses};
-        use super::super::goal_monitor::{
-            try_apply_goal_nudge, GoalNudgeConfig, GoalNudgeOutcome, GoalNudgeTrigger,
-        };
-        use std::sync::atomic::Ordering;
-
-        for (automatic, valid_pause, nested_failure, expected_sends) in [
-            (true, true, false, 1),
-            (false, true, false, 2),
-            (true, false, false, 2),
-            (true, true, true, 2),
-        ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let (mut app, session) =
-                generation_fixture_with_tools(listener.local_addr().unwrap(), true).await;
-            let project = tempfile::tempdir().unwrap();
-            let root = dunce::canonicalize(project.path()).unwrap();
-            *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
-            crate::yaml_configs::customization_registry::tests::commit_project_registry(
-                &app.gcx, &root,
-            )
-            .await;
-            let caps = app
-                .gcx
-                .published_chat_caps
-                .load_full()
-                .unwrap()
-                .caps
-                .clone();
-            crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
-            session.lock().await.work_project_root = Some(root);
-            app.python_tool = Arc::new(crate::python_tool::PythonToolRuntime {
-                registry: crate::python_tool::registry::KernelRegistry::new(
-                    crate::python_tool::registry::WorkerBackend::InThread,
-                ),
-                ..Default::default()
-            });
-            let now = super::epoch_ms_now();
-            let until = if valid_pause { now + 300_000 } else { 0 };
-            let mut code = format!(
-                "await pause(target={{'kind': 'goal'}}, until_ms={until}, push='when_idle')"
-            );
-            if nested_failure {
-                code.push_str("\nawait pause(target={'kind': 'goal'}, until_ms=0)");
-            }
-            let tool_args = json!({"code": code});
-            let chunk = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-snooze","type":"function","function":{"name":"python","arguments":tool_args.to_string()}}]},"finish_reason":"tool_calls"}]});
-            let script = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-            let (hits, provider) = serve_statuses(
-                listener,
-                vec![
-                    (200, None, script),
-                    (200, None, concat!(
-                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking\"},\"finish_reason\":\"stop\"}]}\n\n",
-                        "data: [DONE]\n\n",
-                    ).to_owned()),
-                ],
-            )
-            .await;
-            let _provider = tokio_util::task::AbortOnDropHandle::new(provider);
-            {
-                let mut session = session.lock().await;
-                session.thread.mode = "agent".into();
-                session.thread.code_mode_enabled = Some(true);
-                session.install_goal("agent", "monitor the build", true, Default::default());
-                if automatic {
-                    assert!(matches!(
-                        try_apply_goal_nudge(
-                            &mut session,
-                            GoalNudgeTrigger::InlineTurnEnd,
-                            now,
-                            std::time::Instant::now(),
-                            GoalNudgeConfig::default(),
-                            None,
-                        ),
-                        GoalNudgeOutcome::Nudged(_)
-                    ));
-                } else {
-                    session.enqueue_command(make_request(ChatCommand::Regenerate {}));
-                }
-            }
-            let request = select_next_command(&session)
-                .await
-                .unwrap()
-                .command
-                .unwrap();
-            tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                command_handlers::handle_queue_command(app, session.clone(), request),
-            )
-            .await
-            .expect("the turn should finish");
-            let session = session.lock().await;
-            let result = session
-                .messages
-                .iter()
-                .find(|message| message.role == "tool" && message.tool_call_id == "call-snooze")
-                .expect("the provider tool call must receive a result");
-            let result_text = result.content.content_text_only();
-            assert_eq!(
-                session.goal.as_ref().unwrap().snoozed_until_ms,
-                valid_pause.then_some(until),
-                "{result_text}"
-            );
-            assert_eq!(
-                hits.load(Ordering::SeqCst),
-                expected_sends,
-                "automatic={automatic}, valid_pause={valid_pause}, goal_wake={}: {result_text}",
-                session.goal_wake_turn
-            );
-            if nested_failure {
-                let calls = result.extra["python"]["calls"].as_array().unwrap();
-                assert_eq!(result.tool_failed, Some(false));
-                assert_eq!(calls[0]["status"], "ok");
-                assert_eq!(calls[1]["status"], "failed");
-            }
-            if expected_sends == 1 {
-                assert_eq!(session.runtime.state, SessionState::Idle);
-                assert!(session.runtime.error.is_none());
-                assert!(session.runtime.recovery.is_none());
-                assert!(session
-                    .messages
-                    .iter()
-                    .all(|message| message.role != "error"));
-                assert!(session
-                    .messages
-                    .iter()
-                    .any(|message| message.role == "event"
-                        && message
-                            .content
-                            .content_text_only()
-                            .contains("Goal pursuit snoozed")));
-            } else {
-                assert_eq!(session.runtime.state, SessionState::Error);
-                assert!(session
-                    .messages
-                    .iter()
-                    .any(|message| message.role == "error"
-                        && message
-                            .content
-                            .content_text_only()
-                            .contains("without a usable response")));
-            }
-        }
-    }
 
     #[test]
     fn errors_retain_all_extra_through_restore_and_branch() {

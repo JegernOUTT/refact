@@ -5,7 +5,7 @@
 mod error;
 #[path = "../../../src/python_tool/skill_tools/inventory.rs"]
 mod inventory;
-#[path = "../../../src/python_tool/skill_tools/runner.rs"]
+#[path = "../../refact-python-tool/src/python_tool/skill_tools/runner.rs"]
 mod runner;
 
 use error::SkillToolError;

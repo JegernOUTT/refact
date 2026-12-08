@@ -28,7 +28,7 @@ fn registry_path(root: &Path) -> PathBuf {
 }
 
 /// Whether a chat reference is spelled like an alias rather than a chat ID.
-pub(crate) fn looks_like_alias(value: &str) -> bool {
+pub fn looks_like_alias(value: &str) -> bool {
     let Some((word, number)) = value.split_once('-') else {
         return false;
     };
@@ -109,7 +109,7 @@ async fn lock_registry(path: &Path) -> Result<std::fs::File, String> {
 }
 
 /// Aliases for chats of the project at `root`, assigning and recording any missing ones.
-pub(crate) async fn aliases_for(
+pub async fn aliases_for(
     root: &Path,
     chat_ids: &[String],
 ) -> Result<HashMap<String, String>, String> {
@@ -148,7 +148,7 @@ pub(crate) async fn aliases_for(
 }
 
 /// The alias of one chat of the project at `root`, assigned on first use.
-pub(crate) async fn alias_for(root: &Path, chat_id: &str) -> Result<String, String> {
+pub async fn alias_for(root: &Path, chat_id: &str) -> Result<String, String> {
     aliases_for(root, &[chat_id.to_owned()])
         .await?
         .remove(chat_id)
@@ -156,7 +156,7 @@ pub(crate) async fn alias_for(root: &Path, chat_id: &str) -> Result<String, Stri
 }
 
 /// The chat ID an alias names in the project at `root`, if it was ever assigned.
-pub(crate) async fn resolve(root: &Path, alias: &str) -> Option<String> {
+pub async fn resolve(root: &Path, alias: &str) -> Option<String> {
     read(&registry_path(root))
         .await
         .ok()?

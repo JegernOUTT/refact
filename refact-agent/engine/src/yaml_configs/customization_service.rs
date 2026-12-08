@@ -103,7 +103,7 @@ pub(crate) fn validate_kind(kind: &str) -> std::result::Result<&str, String> {
     }
 }
 
-pub(crate) fn validate_id(id: &str) -> std::result::Result<(), String> {
+pub fn validate_id(id: &str) -> std::result::Result<(), String> {
     if id.is_empty() {
         return Err("id cannot be empty".to_string());
     }
@@ -123,7 +123,7 @@ pub(crate) fn validate_id(id: &str) -> std::result::Result<(), String> {
 
 const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 100;
 
-pub(crate) fn validate_config(
+pub fn validate_config(
     kind: &str,
     config: &serde_json::Value,
     expected_id: &str,

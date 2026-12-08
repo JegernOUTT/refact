@@ -31,7 +31,7 @@ pub async fn handle_v1_setup_status(
     Ok(axum::Json(setup_status(app.gcx.clone()).await))
 }
 
-pub(crate) async fn setup_status(
+pub async fn setup_status(
     gcx: std::sync::Arc<crate::global_context::GlobalContext>,
 ) -> SetupStatusResponse {
     let project_dirs = get_project_dirs(gcx).await;

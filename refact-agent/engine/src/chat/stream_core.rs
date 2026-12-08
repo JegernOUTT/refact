@@ -2099,7 +2099,7 @@ impl OpenAICodexWebSocketSession {
     }
 }
 
-pub(crate) async fn clear_unbound_openai_codex_websocket_session(chat_id: &str) {
+pub async fn clear_unbound_openai_codex_websocket_session(chat_id: &str) {
     OPENAI_CODEX_UNBOUND_WEBSOCKET_SESSIONS
         .lock()
         .await

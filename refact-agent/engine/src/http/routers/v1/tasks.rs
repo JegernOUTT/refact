@@ -725,7 +725,7 @@ pub async fn handle_update_task_status(
 }
 
 #[derive(Default)]
-pub(crate) struct TaskMetaPatch {
+pub struct TaskMetaPatch {
     pub status: Option<TaskStatus>,
     pub name: Option<String>,
     pub base_branch: Option<String>,
@@ -734,7 +734,7 @@ pub(crate) struct TaskMetaPatch {
 }
 
 /// Applies a patch to a task's meta, saves it, emits the update and the Buddy events of a status change.
-pub(crate) async fn update_task_meta(
+pub async fn update_task_meta(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     patch: TaskMetaPatch,

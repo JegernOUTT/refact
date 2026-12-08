@@ -308,10 +308,13 @@ impl NestedDispatcher {
             Ok((call, messages, thread)) => {
                 let direct_result =
                     can_capture_gui_native_result(&call, &self.native_bytes).then(|| {
-                        Arc::new(GuiDirectResult {
-                            message: Default::default(),
+                        Arc::new({
+                            // Core's capture counter exists whenever core is built for tests.
+                            let result = GuiDirectResult::default();
                             #[cfg(test)]
-                            passes: self.native_capture_passes.clone(),
+                            let result =
+                                result.with_capture_counter(self.native_capture_passes.clone());
+                            result
                         })
                     });
                 let mut outcome = self
@@ -1022,39 +1025,7 @@ async fn retained_output(
     Some((output, read.total_bytes_appended))
 }
 
-/// Whether the chat may dispatch `tool`: registered in its tool set, inside the command's
-/// allowed tools, the live child ceiling and a background agent's saved tools. Nested calls
-/// and the read-only rule of script writes share it.
-pub(crate) async fn authorize_tool(
-    ccx: &Arc<AMutex<AtCommandsContext>>,
-    tool_catalog: Option<&ToolCatalogSnapshot>,
-    allowed_tools: &[String],
-    tool: &str,
-) -> Result<(), String> {
-    if tool_catalog
-        .is_some_and(|catalog| !catalog.index.tools.iter().any(|entry| entry.name == tool))
-    {
-        return Err("tool is outside chat tool set".into());
-    }
-    if !allowed_tools.is_empty()
-        && !allowed_tools.iter().any(|name| {
-            crate::agents::tool_authority::canonical(name)
-                == crate::agents::tool_authority::canonical(tool)
-        })
-    {
-        return Err("tool is outside allowed tools".into());
-    }
-    if ccx
-        .lock()
-        .await
-        .child_tool_ceiling
-        .as_ref()
-        .is_some_and(|ceiling| !crate::agents::tool_authority::allows_dispatch(ceiling, tool))
-    {
-        return Err("outside accepted child tool authority".into());
-    }
-    crate::agents::tool_authority::ensure_context_tool(ccx, tool).await
-}
+pub(crate) use crate::agents::tool_authority::authorize_tool;
 
 fn validate(schema: &Value, args: &Value) -> Result<(), (&'static str, String, bool)> {
     refact_tool_api::schema_validate::validate(schema, args).map_err(|errors| {

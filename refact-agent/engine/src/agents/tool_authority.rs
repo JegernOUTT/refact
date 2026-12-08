@@ -13,7 +13,7 @@ use crate::subchat::ToolsPolicy;
 use crate::tools::tools_list::{get_tools_for_mode_in_scope, ToolCatalogIntent};
 use crate::yaml_configs::mode_scope::{ModeScope, ScopeBinding};
 
-pub(crate) fn canonical(name: &str) -> String {
+pub fn canonical(name: &str) -> String {
     let name = name.trim();
     let resolved = crate::llm::adapters::claude_code_compat::cc_normalize_internal_tool_name(name);
     if resolved == "grep" {
@@ -250,7 +250,7 @@ pub(crate) fn allows_dispatch(policy: &ToolsPolicy, tool_name: &str) -> bool {
         && matches!(policy, ToolsPolicy::Only(names) if names.iter().any(|name| name.starts_with("mcp_") && !matches!(name.as_str(), "mcp_call" | "mcp_tool_search")))
 }
 
-pub(crate) async fn ensure_skill_tool(app: &AppState, chat_id: &str, name: &str) -> Result<(), String> {
+pub async fn ensure_skill_tool(app: &AppState, chat_id: &str, name: &str) -> Result<(), String> {
     if name == refact_python_catalog::PYTHON_TOOL_NAME {
         // Python is the native interpreter, not a grant for its host bindings.
         return Ok(());
@@ -302,6 +302,40 @@ pub(crate) async fn ensure_context_tool(
     } else {
         Err("tool is outside accepted child authority".into())
     }
+}
+
+/// Whether the chat may dispatch `tool`: registered in its tool set, inside the command's
+/// allowed tools, the live child ceiling and a background agent's saved tools. Nested calls
+/// and the read-only rule of script writes share it.
+pub async fn authorize_tool(
+    ccx: &std::sync::Arc<tokio::sync::Mutex<crate::at_commands::at_commands::AtCommandsContext>>,
+    tool_catalog: Option<&refact_runtime_api::ToolCatalogSnapshot>,
+    allowed_tools: &[String],
+    tool: &str,
+) -> Result<(), String> {
+    if tool_catalog
+        .is_some_and(|catalog| !catalog.index.tools.iter().any(|entry| entry.name == tool))
+    {
+        return Err("tool is outside chat tool set".into());
+    }
+    if !allowed_tools.is_empty()
+        && !allowed_tools.iter().any(|name| {
+            crate::agents::tool_authority::canonical(name)
+                == crate::agents::tool_authority::canonical(tool)
+        })
+    {
+        return Err("tool is outside allowed tools".into());
+    }
+    if ccx
+        .lock()
+        .await
+        .child_tool_ceiling
+        .as_ref()
+        .is_some_and(|ceiling| !crate::agents::tool_authority::allows_dispatch(ceiling, tool))
+    {
+        return Err("outside accepted child tool authority".into());
+    }
+    crate::agents::tool_authority::ensure_context_tool(ccx, tool).await
 }
 
 #[cfg(test)]

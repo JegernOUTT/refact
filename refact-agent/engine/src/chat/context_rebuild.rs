@@ -113,7 +113,7 @@ pub struct ManualCompressionApplyResult {
     pub reason: Option<String>,
 }
 
-pub(crate) fn compression_attempt_active(session: &ChatSession) -> bool {
+pub fn compression_attempt_active(session: &ChatSession) -> bool {
     session.active_compression_attempt.is_some()
         || session.is_compressing
         || session.runtime.is_compressing
@@ -175,7 +175,7 @@ pub(crate) struct AbandonedCall {
     pub assistant_message_id: String,
 }
 
-pub(crate) fn live_tool_call_ids(session: &ChatSession) -> std::collections::HashSet<String> {
+pub fn live_tool_call_ids(session: &ChatSession) -> std::collections::HashSet<String> {
     let mut ids: std::collections::HashSet<String> = session
         .runtime
         .pause_reasons
@@ -224,7 +224,7 @@ pub(crate) fn live_tool_call_ids(session: &ChatSession) -> std::collections::Has
     ids
 }
 
-pub(crate) fn explicit_context_ready(session: &ChatSession) -> bool {
+pub fn explicit_context_ready(session: &ChatSession) -> bool {
     session.runtime.state != SessionState::Generating && context_stream_idle(session)
 }
 

@@ -13,7 +13,7 @@ use refact_skills::{
 use serde::Serialize;
 
 #[derive(Clone, Serialize)]
-pub(crate) struct SnapshotReview {
+pub struct SnapshotReview {
     #[serde(flatten)]
     pub report: ReviewReport,
     pub origin: String,
@@ -178,16 +178,16 @@ pub(crate) fn tree_descriptors(tree: &SourceTree) -> Vec<StagedFile<'_>> {
         .collect()
 }
 
-pub(crate) fn activation_preview(snapshot: &SnapshotReview) -> Result<String, String> {
+pub fn activation_preview(snapshot: &SnapshotReview) -> Result<String, String> {
     let instruction = "Enable for this chat only. This adds untrusted instructions. No files are installed and no tools or permissions are granted. The reviewed invocation settings can apply on a normal chat turn. Host checks are observations, not sandbox guarantees.\n\n";
     approval_preview(snapshot, instruction)
 }
 
-pub(crate) fn update_preview(snapshot: &SnapshotReview) -> Result<String, String> {
+pub fn update_preview(snapshot: &SnapshotReview) -> Result<String, String> {
     approval_preview(snapshot, "Replace the entire installed skill with the exact staged upstream revision. Local edits and paths absent upstream are removed. This does not activate the skill, run scripts or hooks, or authorize tools.\n\n")
 }
 
-pub(crate) fn install_preview(snapshot: &SnapshotReview) -> Result<String, String> {
+pub fn install_preview(snapshot: &SnapshotReview) -> Result<String, String> {
     approval_preview(snapshot, "Install these exact files at the reviewed destination. This does not activate the skill, run scripts or hooks, or authorize runtime tools. A replacement removes obsolete files.\n\n")
 }
 
@@ -360,7 +360,7 @@ pub(crate) struct InstallStages {
     pub(crate) activation_boundary: tokio::sync::Mutex<()>,
 }
 
-pub(crate) struct StagedInstall {
+pub struct StagedInstall {
     pub pack: ResolvedPack,
     pub digest: String,
     pub scope: String,

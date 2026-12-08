@@ -2120,7 +2120,7 @@ pub struct EnrichmentItem {
 const ENRICHMENT_SUBAGENT_ID: &str = "memory_enrichment_rewrite";
 
 /// The subchat configuration of the wand rewrite; its `model` is where the query is sent.
-pub(crate) async fn enrichment_config(
+pub async fn enrichment_config(
     gcx: Arc<GlobalContext>,
 ) -> Result<crate::subchat::SubchatConfig, String> {
     resolve_subchat_config(

@@ -12,16 +12,16 @@ use tokio_util::sync::CancellationToken;
 
 use super::SkillToolError as Error;
 
-pub(crate) const MANIFEST_FILE: &str = "tools.json";
+pub const MANIFEST_FILE: &str = "tools.json";
 const SKILL_FILE: &str = "SKILL.md";
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_SKILL_BYTES: usize = 100 * 1024;
-pub(crate) type Revision = [u8; 32];
+pub type Revision = [u8; 32];
 
 /// Trusted integration input, never a wire/model-supplied argument. The engine pins the
 /// selected winner (not a shadowed candidate) in its chat and effective checkout.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ActiveSkillRevision {
+pub struct ActiveSkillRevision {
     pub chat_id: String,
     pub checkout: Option<PathBuf>,
     pub skill_id: String,
@@ -32,29 +32,29 @@ pub(crate) struct ActiveSkillRevision {
 /// A separate, explicitly authorized record from the host trust store. Do not derive one
 /// automatically from discovery, installed status, current on-disk bytes, or skill claims.
 #[derive(Clone, Debug)]
-pub(crate) struct SkillToolGrant {
+pub struct SkillToolGrant {
     pub active: ActiveSkillRevision,
     pub manifest_sha256: Revision,
     /// Exact set of manifest entrypoint paths, sharing a digest if tools use one file.
     pub entrypoints: BTreeMap<String, Revision>,
 }
 
-pub(crate) struct AuthorizedSkillTools {
-    pub(super) active: ActiveSkillRevision,
+pub struct AuthorizedSkillTools {
+    pub active: ActiveSkillRevision,
     grant: SkillToolGrant,
-    pub(super) valid_until: CancellationToken,
+    pub valid_until: CancellationToken,
     tools: BTreeMap<String, BoundTool>,
 }
 
-pub(super) struct BoundTool {
-    pub(super) declaration: SkillToolDeclaration,
-    pub(super) source: Arc<str>,
+pub struct BoundTool {
+    pub declaration: SkillToolDeclaration,
+    pub source: Arc<str>,
 }
 
 impl AuthorizedSkillTools {
     /// `valid_until` is owned by the activation authority. Cancel it when this activation,
     /// trust grant, or scope is revoked. Binding is all-or-nothing; no partial inventory.
-    pub(crate) async fn bind(
+    pub async fn bind(
         active: ActiveSkillRevision,
         grant: SkillToolGrant,
         valid_until: CancellationToken,
@@ -80,13 +80,13 @@ impl AuthorizedSkillTools {
         })
     }
 
-    pub(crate) fn inventory(&self) -> impl Iterator<Item = (&str, &SkillToolDeclaration)> {
+    pub fn inventory(&self) -> impl Iterator<Item = (&str, &SkillToolDeclaration)> {
         self.tools.iter().filter_map(|(id, tool)| {
             (!self.valid_until.is_cancelled()).then_some((id.as_str(), &tool.declaration))
         })
     }
 
-    pub(super) fn paths(&self) -> Vec<PathBuf> {
+    pub fn paths(&self) -> Vec<PathBuf> {
         [SKILL_FILE, MANIFEST_FILE]
             .into_iter()
             .chain(self.grant.entrypoints.keys().map(String::as_str))
@@ -94,29 +94,29 @@ impl AuthorizedSkillTools {
             .collect()
     }
 
-    pub(super) fn manifest_revision(&self) -> Revision {
+    pub fn manifest_revision(&self) -> Revision {
         self.grant.manifest_sha256
     }
 
-    pub(super) fn entrypoint_revision(&self, entrypoint: &str) -> Revision {
+    pub fn entrypoint_revision(&self, entrypoint: &str) -> Revision {
         // A BoundTool only exists when this exact entrypoint is pinned.
         self.grant.entrypoints[entrypoint]
     }
 
-    pub(super) fn resolve(&self, id: &str) -> Result<&BoundTool, Error> {
+    pub fn resolve(&self, id: &str) -> Result<&BoundTool, Error> {
         if self.valid_until.is_cancelled() {
             return Err(Error::Stale);
         }
         self.tools.get(id).ok_or(Error::UnknownTool)
     }
 
-    pub(super) async fn check_files(&self) -> Result<(), Error> {
+    pub async fn check_files(&self) -> Result<(), Error> {
         blocking_verify(self.grant.clone(), &self.valid_until).await?;
         Ok(())
     }
 }
 
-pub(super) fn valid_skill_id(id: &str) -> bool {
+pub fn valid_skill_id(id: &str) -> bool {
     // Permit exactly one optional plugin prefix; keep the qualifier disjoint from the
     // manifest's namespace and from the separator used in dispatch IDs.
     let part = |s: &str| s.len() <= 64 && refact_skills::validate_skill_id(s).is_ok();

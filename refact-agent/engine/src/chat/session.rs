@@ -860,10 +860,10 @@ impl Drop for SessionStoreWrite<'_> {
     }
 }
 
-pub(crate) struct NativeMutationGuard(Arc<std::sync::atomic::AtomicUsize>, Arc<Notify>);
+pub struct NativeMutationGuard(Arc<std::sync::atomic::AtomicUsize>, Arc<Notify>);
 
 impl NativeMutationGuard {
-    pub(crate) fn enter_locked(
+    pub fn enter_locked(
         _session_arc: &Arc<AMutex<ChatSession>>,
         session: &mut ChatSession,
     ) -> Result<Self, String> {
@@ -962,7 +962,7 @@ fn typed_question_answer_valid(
 pub(crate) const KEYED_START_SOURCE: &str = refact_core::chat_types::KEYED_START_EVENT_SOURCE;
 
 /// The never-model-visible marker that makes an accepted keyed start durable.
-pub(crate) fn keyed_start_marker(request_id: &str, command: &str, caller: &str) -> ChatMessage {
+pub fn keyed_start_marker(request_id: &str, command: &str, caller: &str) -> ChatMessage {
     event(
         EventSubkind::SystemNotice,
         KEYED_START_SOURCE,
@@ -972,7 +972,7 @@ pub(crate) fn keyed_start_marker(request_id: &str, command: &str, caller: &str) 
 }
 
 /// The request ID of a keyed-start marker, if `message` is one.
-pub(crate) fn keyed_start_of(message: &ChatMessage) -> Option<&str> {
+pub fn keyed_start_of(message: &ChatMessage) -> Option<&str> {
     let event = message.extra.get("event")?;
     if event.get("source")?.as_str()? != KEYED_START_SOURCE {
         return None;
@@ -1247,7 +1247,7 @@ impl ChatSession {
 
 impl ChatSession {
     /// Rotate at a whole-turn boundary; never clear a flag retained by an old job.
-    pub(crate) fn begin_execution_origin(&mut self) {
+    pub fn begin_execution_origin(&mut self) {
         let aborted = self.abort_flag.load(Ordering::SeqCst);
         self.execution_abort = Arc::new(AtomicBool::new(aborted));
         self.execution_cancellation = tokio_util::sync::CancellationToken::new();
@@ -1256,13 +1256,13 @@ impl ChatSession {
         }
     }
 
-    pub(crate) fn cancel_execution(&self) {
+    pub fn cancel_execution(&self) {
         self.execution_abort.store(true, Ordering::SeqCst);
         self.execution_cancellation.cancel();
     }
 
     pub(super) fn command_queue_at_capacity(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(capacity) = self.test_queue_capacity {
             return self.command_queue.len() >= capacity;
         }
@@ -1270,7 +1270,7 @@ impl ChatSession {
     }
 
     fn delivery_queue_at_capacity(&self, pending: usize) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(capacity) = self.test_queue_capacity {
             return pending >= capacity;
         }
@@ -1282,7 +1282,7 @@ impl ChatSession {
         let (event_tx, _) = broadcast::channel(limits().event_channel_capacity);
         let (ui_event_tx, _) = broadcast::channel(limits().event_channel_capacity);
         Self {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             test_queue_capacity: None,
             delivery_save_id: Uuid::new_v4(),
             settings: Default::default(),
@@ -1494,7 +1494,7 @@ impl ChatSession {
         let work_provenance =
             crate::coordination::provenance::WorkProvenance::from_message_count(messages.len());
         Self {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             test_queue_capacity: None,
             delivery_save_id: Uuid::new_v4(),
             settings: Default::default(),
@@ -2281,7 +2281,7 @@ impl ChatSession {
         seq
     }
 
-    pub(crate) fn goal_ledger_last_seq(&self) -> u64 {
+    pub fn goal_ledger_last_seq(&self) -> u64 {
         self.goal_ledger.last().map(|entry| entry.seq).unwrap_or(0)
     }
 
@@ -2654,7 +2654,7 @@ impl ChatSession {
         self.skill_load_diagnostics.rejected(id, origin, reason);
     }
 
-    pub(crate) fn apply_skill_activation(&mut self, activation: crate::ext::skill_activation::Activation) -> Result<bool, String> {
+    pub fn apply_skill_activation(&mut self, activation: crate::ext::skill_activation::Activation) -> Result<bool, String> {
         let binding = crate::ext::skill_load_diagnostics::Binding::of(&self.effective_thread());
         self.skill_load_diagnostics.bind(binding);
         let mut pins = self.thread.active_skills.clone().unwrap_or_default();
@@ -2741,7 +2741,7 @@ impl ChatSession {
         self.emit_skill_projection();
     }
 
-    pub(crate) fn emit_skill_projection(&mut self) {
+    pub fn emit_skill_projection(&mut self) {
         self.emit(ChatEvent::ThreadUpdated { params: serde_json::json!({
             "active_skill": self.thread.primary_skill(),
             "active_skills": self.thread.active_skills,
@@ -2749,7 +2749,7 @@ impl ChatSession {
         }) });
     }
 
-    pub(crate) fn skill_allows_tool(&self, name: &str) -> bool {
+    pub fn skill_allows_tool(&self, name: &str) -> bool {
         // Restored pins have no authority before the first scoped revalidation.
         self.thread.active_skills.as_ref().is_none_or(|pins| {
             pins.len() == self.active_skill_instances.len()
@@ -3101,7 +3101,7 @@ impl ChatSession {
         self.post_turn_task_handles.push(handle);
     }
 
-    pub(crate) fn release_turn_only_state(&mut self) {
+    pub fn release_turn_only_state(&mut self) {
         self.pending_skill_invocation = None;
         self.skill_invocation = None;
         self.last_prompt_messages = Vec::new();
@@ -3788,7 +3788,7 @@ impl ChatSession {
             .all(|id| result_ids.contains(id.as_str()))
     }
 
-    pub(super) fn has_pending_tool_result_window(&self) -> bool {
+    pub fn has_pending_tool_result_window(&self) -> bool {
         !self.pending_tool_call_ids().is_empty()
     }
 
@@ -4445,7 +4445,7 @@ impl ChatSession {
         DeliveryOutcome::Sealed
     }
 
-    pub(crate) fn record_dropped_delivery(&mut self, id: String, status: DeliveryStatus) {
+    pub fn record_dropped_delivery(&mut self, id: String, status: DeliveryStatus) {
         self.dropped_deliveries.retain(|known| known.id != id);
         self.dropped_deliveries.push_back(DeliveryStatusRecord {
             id,
@@ -4759,7 +4759,7 @@ impl ChatSession {
     }
 
     /// Whether this chat controls adopted durable goal work.
-    pub(crate) fn controls_adopted_work(&self) -> bool {
+    pub fn controls_adopted_work(&self) -> bool {
         self.project_goal_custody.is_some()
     }
 
@@ -5177,7 +5177,7 @@ impl ChatSession {
         cleared
     }
 
-    pub(crate) fn planner_paused(&self) -> bool {
+    pub fn planner_paused(&self) -> bool {
         self.planner_pause.is_some()
     }
 
@@ -6031,7 +6031,7 @@ impl ChatSession {
         Some(notice)
     }
 
-    pub(crate) fn recovery_status(
+    pub fn recovery_status(
         &self,
         gcx: &crate::global_context::GlobalContext,
     ) -> super::notifications::ChatRecoveryStatus {
@@ -6306,24 +6306,24 @@ impl ChatSession {
     }
 
     /// The run currently in progress, if any.
-    pub(crate) fn current_run(&self) -> Option<u64> {
+    pub fn current_run(&self) -> Option<u64> {
         (self.turn_depth > 0).then_some(self.run_serial)
     }
 
-    #[cfg(test)]
-    pub(crate) fn saved_path_for_test(&self) -> Option<std::path::PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn saved_path_for_test(&self) -> Option<std::path::PathBuf> {
         self.persistence_binding.as_ref().map(|binding| binding.0.clone())
     }
 
-    #[cfg(test)]
-    pub(crate) fn project_goal_custody_for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn project_goal_custody_for_test(
         &self,
     ) -> Option<&refact_work_core::store::goals::GoalWorkCustody> {
         self.project_goal_custody.as_ref()
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_project_goal_custody_for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_project_goal_custody_for_test(
         &mut self,
         custody: Option<refact_work_core::store::goals::GoalWorkCustody>,
     ) {

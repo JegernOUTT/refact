@@ -1041,7 +1041,7 @@ async fn first_snapshot(rx: &mut watch::Receiver<Option<Snapshot>>) -> Snapshot 
     }
 }
 
-pub(crate) async fn activity(app: AppState) -> Result<ChatActivityResponse, String> {
+pub async fn activity(app: AppState) -> Result<ChatActivityResponse, String> {
     let Some(root) = active_root(app.gcx.clone()).await else {
         return Ok(ChatActivityResponse {
             chats: Vec::new(),

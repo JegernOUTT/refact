@@ -8,19 +8,19 @@ use crate::agents::tool_authority::{allows_dispatch, canonical};
 use crate::subchat::ToolsPolicy;
 use crate::tools::tools_list::is_mcp_tool;
 
-pub(crate) struct EffectiveTools {
+pub struct EffectiveTools {
     pub native: Vec<String>,
     pub python: PythonCatalog,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct ToolInventory {
+pub struct ToolInventory {
     pub native: Vec<String>,
     pub python: Vec<String>,
 }
 
 impl EffectiveTools {
-    pub(crate) fn inventory(&self) -> ToolInventory {
+    pub fn inventory(&self) -> ToolInventory {
         ToolInventory {
             native: self.native.clone(),
             python: self.python.functions.iter().chain(&self.python.helpers)
@@ -29,20 +29,20 @@ impl EffectiveTools {
     }
 }
 
-pub(crate) fn is_mcp_proxy(name: &str) -> bool {
+pub fn is_mcp_proxy(name: &str) -> bool {
     matches!(name, "mcp_tool_search" | "mcp_call")
 }
 
-pub(crate) fn family_allows(thread: &ThreadParams, tool: &ToolDesc) -> bool {
+pub fn family_allows(thread: &ThreadParams, tool: &ToolDesc) -> bool {
     thread.allow_mcp_tools || !(is_mcp_proxy(&tool.name) || is_mcp_tool(tool))
 }
 
-pub(crate) fn python_only(thread: &ThreadParams, child: Option<&ToolsPolicy>) -> bool {
+pub fn python_only(thread: &ThreadParams, child: Option<&ToolsPolicy>) -> bool {
     crate::buddy::companion::is_companion(thread) || matches!(child, Some(ToolsPolicy::None))
 }
 
 /// Build both inventories from the already scoped mode catalog and pinned turn authority.
-pub(crate) fn effective_tools(
+pub fn effective_tools(
     thread: &ThreadParams,
     descriptions: &[ToolDesc],
     mcp_lazy: bool,
@@ -142,8 +142,11 @@ pub fn catalog_with_options(
             mcp_lazy,
             max_chars: options.max_chars,
             llm: options.llm,
+            // Without the Python tool runtime (core's own tests) there are no engine functions.
             engine: if options.engine {
-                super::engine_fns::docs()
+                crate::wiring::python::hooks()
+                    .map(|runtime| runtime.engine_docs())
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             },

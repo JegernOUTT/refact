@@ -1,4 +1,6 @@
-use std::sync::{LazyLock, Mutex};
+#[cfg(test)]
+use std::sync::LazyLock;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use futures::FutureExt;
@@ -26,7 +28,7 @@ const GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// One engine change at a time across the engine: preview recheck and apply are serialized.
 /// The Settings routes take it too, so a person's save cannot interleave with a script's change.
-pub(crate) static APPLY: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+pub(crate) use crate::python_tool::ENGINE_CHANGE_LOCK as APPLY;
 
 #[cfg(test)]
 pub(super) type PreviewGate = (

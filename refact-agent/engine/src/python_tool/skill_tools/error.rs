@@ -1,7 +1,7 @@
 use std::fmt;
 
 #[derive(Debug)]
-pub(crate) enum SkillToolError {
+pub enum SkillToolError {
     Unverified,
     UnsupportedPlatform,
     Stale,

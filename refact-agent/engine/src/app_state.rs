@@ -566,7 +566,7 @@ pub struct AppToolRegistry {
     gcx: SharedGlobalContext,
     // Per-action authority; never installed in GlobalContext or the shared snapshot cache.
     stateless_recovery: Option<StatelessRecoveryCatalog>,
-    #[cfg(any(test, feature = "bench"))]
+    #[cfg(any(test, feature = "bench", feature = "test-support"))]
     fixture_tool_factory: Option<FixtureToolFactory>,
 }
 
@@ -768,7 +768,7 @@ impl ToolCatalogCache {
     }
 }
 
-#[cfg(any(test, feature = "bench"))]
+#[cfg(any(test, feature = "bench", feature = "test-support"))]
 pub type FixtureToolFactory =
     Arc<dyn Fn() -> Vec<Box<dyn crate::tools::tools_description::Tool + Send>> + Send + Sync>;
 
@@ -777,12 +777,12 @@ impl AppToolRegistry {
         Self {
             gcx,
             stateless_recovery: None,
-            #[cfg(any(test, feature = "bench"))]
+            #[cfg(any(test, feature = "bench", feature = "test-support"))]
             fixture_tool_factory: None,
         }
     }
 
-    #[cfg(any(test, feature = "bench"))]
+    #[cfg(any(test, feature = "bench", feature = "test-support"))]
     pub fn with_fixture_tool_factory(
         gcx: SharedGlobalContext,
         fixture_tool_factory: FixtureToolFactory,
@@ -847,7 +847,7 @@ impl AppToolRegistry {
         if let Some(recovery) = &self.stateless_recovery {
             return recovery.tools.instantiate(&gcx);
         }
-        #[cfg(any(test, feature = "bench"))]
+        #[cfg(any(test, feature = "bench", feature = "test-support"))]
         if let Some(fixture_tool_factory) = &self.fixture_tool_factory {
             // Exercise races around async production in pool tests; production construction has
             // many real await points before returning the vector.
@@ -1271,7 +1271,7 @@ impl AppToolRegistry {
         let registry = Self {
             gcx: self.gcx.clone(),
             stateless_recovery: None,
-            #[cfg(any(test, feature = "bench"))]
+            #[cfg(any(test, feature = "bench", feature = "test-support"))]
             fixture_tool_factory: self.fixture_tool_factory.clone(),
         };
         let (mode, model_id) = (mode.to_owned(), model_id.map(str::to_owned));
@@ -1299,7 +1299,7 @@ impl AppToolRegistry {
         });
     }
 
-    #[cfg(any(test, feature = "bench"))]
+    #[cfg(any(test, feature = "bench", feature = "test-support"))]
     #[allow(dead_code)]
     async fn snapshot_for_mode_for_test(
         &self,
@@ -1310,7 +1310,7 @@ impl AppToolRegistry {
             .await
     }
 
-    #[cfg(any(test, feature = "bench"))]
+    #[cfg(any(test, feature = "bench", feature = "test-support"))]
     #[allow(dead_code)]
     async fn snapshot_for_mode_with_scope_for_test(
         &self,
@@ -1392,7 +1392,7 @@ impl ToolRegistry for AppToolRegistry {
         execution_scope: Option<&str>,
         _intent: refact_runtime_api::ToolCatalogIntent,
     ) -> bool {
-        #[cfg(any(test, feature = "bench"))]
+        #[cfg(any(test, feature = "bench", feature = "test-support"))]
         if let Some(factory) = &self.fixture_tool_factory {
             return factory()
                 .iter()

@@ -23,7 +23,7 @@ struct Grant {
 /// Each temporary grant has its own revocation token, and is looked up by the
 /// trusted active identity, never by a model-provided ID. There is no wire setter.
 #[derive(Default)]
-pub(crate) struct SkillToolGrants {
+pub struct SkillToolGrants {
     operator: OnceLock<Vec<Grant>>,
     temporary: Mutex<Vec<Grant>>,
 }
@@ -32,7 +32,7 @@ impl SkillToolGrants {
     /// Internal entry point for a trusted temporary snapshot owner. The owner
     /// must cancel `lifetime` at expiry/revocation, even if no run is active.
     #[allow(dead_code)] // used by integration fixtures; no user-facing trust setter
-    pub(crate) fn allow_temporary(
+    pub fn allow_temporary(
         &self,
         record: SkillToolGrant,
         lifetime: CancellationToken,
@@ -65,7 +65,7 @@ impl SkillToolGrants {
         true
     }
 
-    pub(crate) fn revoke_root(&self, root: &std::path::Path) {
+    pub fn revoke_root(&self, root: &std::path::Path) {
         let temporary = self.temporary.lock().unwrap();
         for grant in temporary.iter().chain(self.operator_grants()) {
             if grant.record.active.canonical_root == root {
@@ -74,7 +74,7 @@ impl SkillToolGrants {
         }
     }
 
-    pub(super) fn for_active(
+    pub fn for_active(
         &self,
         active: &ActiveSkillRevision,
     ) -> Option<(SkillToolGrant, CancellationToken)> {

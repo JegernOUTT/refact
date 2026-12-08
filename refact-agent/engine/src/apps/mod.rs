@@ -2,10 +2,10 @@ mod actions;
 pub(crate) mod automation_channels;
 mod commands;
 pub mod context;
-pub(crate) mod details;
+pub mod details;
 mod document;
 mod icon;
-pub(crate) mod privacy;
+pub mod privacy;
 pub mod process_sources;
 pub mod protocol;
 #[cfg(test)]

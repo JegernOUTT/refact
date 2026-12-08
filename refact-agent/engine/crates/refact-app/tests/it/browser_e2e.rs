@@ -647,6 +647,8 @@ async fn navigated_fixture_context_contains_screenshot_image() {
         "--no-scheduler",
     ])
     .unwrap();
+    // An in-process engine, like the binary: install the Python tool runtime first.
+    refact_python_tool::install();
     let (gcx, _) = refact_lsp::global_context::create_global_context(
         cache_dir.path().to_path_buf(),
         config_dir.path().to_path_buf(),
@@ -854,6 +856,8 @@ async fn dead_cdp_preflight_requires_current_generation_acknowledgement() {
         "--no-scheduler",
     ])
     .unwrap();
+    // An in-process engine, like the binary: install the Python tool runtime first.
+    refact_python_tool::install();
     let (gcx, _) = refact_lsp::global_context::create_global_context(
         cache_dir.path().to_path_buf(),
         config_dir.path().to_path_buf(),
@@ -6465,6 +6469,8 @@ async fn design_tool_context(case: BrowserCase, chat_id: &str) -> DesignToolCase
         "--no-scheduler",
     ])
     .unwrap();
+    // An in-process engine, like the binary: install the Python tool runtime first.
+    refact_python_tool::install();
     let (gcx, _) = refact_lsp::global_context::create_global_context(
         cache_dir.path().to_path_buf(),
         config_dir.path().to_path_buf(),

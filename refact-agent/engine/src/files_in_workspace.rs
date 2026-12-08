@@ -398,7 +398,7 @@ pub async fn get_file_text_from_memory_or_disk_for_model_context(
     .await
 }
 
-pub(crate) struct FileReadContext {
+pub struct FileReadContext {
     filename_snapshot: Result<Option<Arc<crate::privacy::filename_filter::FilenameSnapshot>>, String>,
     privacy_matcher: LegacyPrivacyMatcher,
     privacy_settings: Arc<PrivacySettings>,
@@ -507,7 +507,7 @@ pub(crate) fn check_file_privacy_with_context(
     Ok(())
 }
 
-pub(crate) fn check_file_privacy_for_read_preparation_with_context(
+pub fn check_file_privacy_for_read_preparation_with_context(
     read_context: &FileReadContext,
     path: &Path,
 ) -> Result<(), String> {
@@ -523,7 +523,7 @@ pub(crate) fn check_file_privacy_for_read_preparation_with_context(
     Ok(())
 }
 
-pub(crate) async fn prepare_file_read_context(
+pub async fn prepare_file_read_context(
     global_context: Arc<GlobalContext>,
 ) -> FileReadContext {
     let filename_snapshot = crate::privacy::filename_filter::committed(&global_context);
@@ -553,7 +553,7 @@ pub(crate) async fn prepare_file_read_context(
     }
 }
 
-pub(crate) async fn prepare_model_file_read_context(
+pub async fn prepare_model_file_read_context(
     gcx: Arc<GlobalContext>,
     model_id: String,
 ) -> FileReadContext {
@@ -562,7 +562,7 @@ pub(crate) async fn prepare_model_file_read_context(
     context
 }
 
-pub(crate) async fn get_file_text_from_memory_or_disk_with_context(
+pub async fn get_file_text_from_memory_or_disk_with_context(
     global_context: Arc<GlobalContext>,
     file_path: &PathBuf,
     read_context: &FileReadContext,
@@ -578,7 +578,7 @@ pub(crate) async fn get_file_text_from_memory_or_disk_with_context(
     .await
 }
 
-pub(crate) async fn get_file_text_from_memory_or_disk_for_model_context_with_context(
+pub async fn get_file_text_from_memory_or_disk_for_model_context_with_context(
     global_context: Arc<GlobalContext>,
     file_path: &PathBuf,
     read_context: &FileReadContext,
@@ -1319,7 +1319,7 @@ const GLOBAL_MODE_DIR: u8 = 8;
 const GLOBAL_BUS_SETTINGS: u8 = 16;
 const GLOBAL_HOOK_METADATA: u8 = 32;
 
-pub(crate) fn read_config_yaml_dir(
+pub fn read_config_yaml_dir(
     root: &Path,
     child: &str,
     accept: impl Fn(&str) -> bool,

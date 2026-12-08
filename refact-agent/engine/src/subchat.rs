@@ -40,7 +40,7 @@ use crate::worktrees::types::WorktreeReference;
 pub(crate) mod background_budget;
 
 const MAX_CONTEXT_LIMIT_COMPACT_ATTEMPTS: usize = 1;
-pub(crate) const AUXILIARY_TEXT_STEPS: usize = 2;
+pub const AUXILIARY_TEXT_STEPS: usize = 2;
 const MAX_EMPTY_CHOICE_RETRIES: usize = 2;
 const OUTPUT_LIMIT_ERROR_PREFIX: &str = "output limit reached with no visible content";
 const EMPTY_CHOICE_ERROR_PREFIX: &str = "subchat produced no visible content";
@@ -956,7 +956,7 @@ tokio::task_local! {
 
 /// Runs `fut` so that usage reported while `subchat_stream` streams lands in `sink`,
 /// also when the stream is aborted before it completes.
-pub(crate) async fn with_stream_usage<F: std::future::Future>(
+pub async fn with_stream_usage<F: std::future::Future>(
     sink: Arc<StdMutex<ChatUsage>>,
     fut: F,
 ) -> F::Output {
@@ -2515,11 +2515,11 @@ pub(crate) fn stable_subchat_chat_id(
     fresh_id()
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
     use super::{SubchatConfig, ToolsPolicy, TraceParent};
 
-    pub(crate) fn minimal_config(chat_id: &str, parent: &str) -> SubchatConfig {
+    pub fn minimal_config(chat_id: &str, parent: &str) -> SubchatConfig {
         SubchatConfig {
             parent_inherited_launch: None,
             runner_lease_token: None,
@@ -4486,7 +4486,7 @@ fn tool_arg_preview(arguments: &str) -> Option<String> {
     None
 }
 
-pub(crate) async fn execute_pending_tool_calls(
+pub async fn execute_pending_tool_calls(
     ccx: Arc<AMutex<AtCommandsContext>>,
     model_id: &str,
     mode_id: &str,
@@ -4752,7 +4752,7 @@ pub(crate) fn stable_stream_chat_id(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 struct SubchatModelFixture {
     responses: std::collections::VecDeque<Result<ChoiceFinal, String>>,
@@ -4765,7 +4765,7 @@ struct SubchatModelFixture {
     max_in_flight: usize,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn model_fixtures(
 ) -> std::sync::MutexGuard<'static, std::collections::HashMap<String, SubchatModelFixture>> {
     SUBCHAT_MODEL_FIXTURES
@@ -4774,19 +4774,19 @@ fn model_fixtures(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn insert_model_fixture(chat_id: &str, fixture: SubchatModelFixture) {
     model_fixtures().insert(chat_id.to_string(), fixture);
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn take_model_fixture(chat_id: &str) -> Option<SubchatModelFixture> {
     model_fixtures().remove(chat_id)
 }
 
 /// What the fake provider observed: when it saw aborts, and how many responses it finished.
-#[cfg(test)]
-pub(crate) fn model_fixture_outcomes(chat_id: &str) -> (Vec<std::time::Instant>, usize) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn model_fixture_outcomes(chat_id: &str) -> (Vec<std::time::Instant>, usize) {
     model_fixtures()
         .get(chat_id)
         .map(|fixture| (fixture.aborted_at.clone(), fixture.completed))
@@ -4794,16 +4794,16 @@ pub(crate) fn model_fixture_outcomes(chat_id: &str) -> (Vec<std::time::Instant>,
 }
 
 /// Requests the fake provider holds right now, and the most it held at once.
-#[cfg(test)]
-pub(crate) fn model_fixture_concurrency(chat_id: &str) -> (usize, usize) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn model_fixture_concurrency(chat_id: &str) -> (usize, usize) {
     model_fixtures()
         .get(chat_id)
         .map(|fixture| (fixture.in_flight, fixture.max_in_flight))
         .unwrap_or_default()
 }
 
-#[cfg(test)]
-pub(crate) fn remove_model_fixture(chat_id: &str) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn remove_model_fixture(chat_id: &str) {
     take_model_fixture(chat_id);
 }
 
@@ -4811,7 +4811,7 @@ pub(crate) fn remove_model_fixture(chat_id: &str) {
 /// (like the WebSocket thread): it reports the input usage first, then finishes after
 /// `delay` or once the gate grants a permit, unless the request's abort flag is set first;
 /// dropping the caller does not stop it.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 async fn fixture_stream<C: StreamCollector>(
     key: String,
     choices: Vec<ChoiceFinal>,
@@ -4862,14 +4862,14 @@ async fn fixture_stream<C: StreamCollector>(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static SUBCHAT_MODEL_FIXTURES: OnceLock<
     StdMutex<std::collections::HashMap<String, SubchatModelFixture>>,
 > = OnceLock::new();
 
 /// Test backend for `subchat_stream`: answers requests made under `chat_id` from `responses`.
-#[cfg(test)]
-pub(crate) fn install_model_fixture(
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_model_fixture(
     chat_id: &str,
     responses: Vec<ChoiceFinal>,
     delay: Option<std::time::Duration>,
@@ -4884,8 +4884,8 @@ pub(crate) fn install_model_fixture(
 
 /// Like `install_model_fixture`; an `Err` reply is a provider error with that text, and a
 /// `gate` holds every reply until the test adds a permit for it.
-#[cfg(test)]
-pub(crate) fn install_model_fixture_replies(
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_model_fixture_replies(
     chat_id: &str,
     replies: Vec<Result<ChoiceFinal, String>>,
     delay: Option<std::time::Duration>,
@@ -4902,8 +4902,8 @@ pub(crate) fn install_model_fixture_replies(
     );
 }
 
-#[cfg(test)]
-pub(crate) fn model_fixture_requests(chat_id: &str) -> Vec<crate::llm::LlmRequest> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn model_fixture_requests(chat_id: &str) -> Vec<crate::llm::LlmRequest> {
     model_fixtures()
         .get(chat_id)
         .map(|fixture| fixture.requests.clone())
@@ -4919,7 +4919,7 @@ type FixtureReply = (
 
 /// An unexpected request gets a provider error instead of a panic, so the shared map is
 /// never poisoned for other tests.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn fixture_subchat_response(
     chat_id: &str,
     request: &crate::llm::LlmRequest,
@@ -5083,7 +5083,7 @@ async fn record_subchat_attempt_error(
     Ok(())
 }
 
-pub(crate) async fn subchat_stream(
+pub async fn subchat_stream(
     ccx: Arc<AMutex<AtCommandsContext>>,
     model_id: &str,
     mode_id: &str,
@@ -5609,12 +5609,12 @@ async fn subchat_stream_for_thread(
                 }
             })
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let fixture_result = fixture_subchat_response(&stats_chat_id, &llm_request);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         let fixture_result: Option<FixtureReply> = None;
         let mut attempt_result = match fixture_result {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Some((key, Ok(choice), delay, gate)) if delay.is_some() || gate.is_some() => {
                 drop(stream_result);
                 fixture_stream(

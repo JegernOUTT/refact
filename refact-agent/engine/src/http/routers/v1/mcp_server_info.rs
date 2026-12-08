@@ -49,7 +49,7 @@ struct McpPromptInfo {
 }
 
 #[derive(Serialize)]
-pub(crate) struct McpServerInfoResponse {
+pub struct McpServerInfoResponse {
     config_path: String,
     status: serde_json::Value,
     auth_status: serde_json::Value,
@@ -129,7 +129,7 @@ fn require_admitted(app: &AppState, path: &str) -> Result<(), ScratchError> {
     }
 }
 
-pub(crate) async fn mcp_server_info(
+pub async fn mcp_server_info(
     gcx: std::sync::Arc<crate::global_context::GlobalContext>,
     config_path: String,
 ) -> Result<McpServerInfoResponse, ScratchError> {

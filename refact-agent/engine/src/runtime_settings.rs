@@ -616,7 +616,7 @@ pub fn install_live(settings: &TrajectoryRuntimeSettings) {
     active.tool_catalog_snapshots_enabled = restart_required.2;
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn reset_for_test() {
     install_startup(TrajectoryRuntimeSettings::default());
 }
@@ -1307,7 +1307,7 @@ async fn read_project_coordination(
             },
             held => held,
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if attempt == 0 {
             if let Ok((entered, release)) = COORDINATION_BEFORE_PUBLISH_GATE.try_with(Clone::clone)
             {
@@ -1335,15 +1335,15 @@ async fn read_project_coordination(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
     /// Parks a read before it opens the file.
-    pub(crate) static COORDINATION_BEFORE_READ_GATE: (
+    pub static COORDINATION_BEFORE_READ_GATE: (
         std::sync::Arc<tokio::sync::Notify>,
         std::sync::Arc<tokio::sync::Notify>,
     );
     /// Parks a read after it opened the file, before it takes the file's revision.
-    pub(crate) static COORDINATION_OPENED_GATE: (
+    pub static COORDINATION_OPENED_GATE: (
         std::sync::Arc<tokio::sync::Notify>,
         std::sync::Arc<tokio::sync::Notify>,
     );
@@ -1540,7 +1540,7 @@ async fn read_project_coordination_file(
             path.display()
         )
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if _first {
         if let Ok((entered, release)) = COORDINATION_BEFORE_READ_GATE.try_with(Clone::clone) {
             entered.notify_one();
@@ -1558,7 +1558,7 @@ async fn read_project_coordination_file(
         }
         Err(error) => return Err(unreadable(error)),
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if _first {
         if let Ok((entered, release)) = COORDINATION_OPENED_GATE.try_with(Clone::clone) {
             entered.notify_one();
@@ -1566,7 +1566,7 @@ async fn read_project_coordination_file(
         }
     }
     let before = FileRevision::for_handle(&file).await.map_err(unreadable)?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Ok((entered, release)) = COORDINATION_IN_READ_GATE.try_with(Clone::clone) {
         entered.notify_one();
         release.notified().await;
@@ -1583,7 +1583,7 @@ async fn read_project_coordination_file(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(unreadable(error)),
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let (before, after, at_path) = match COORDINATION_REVISION.try_with(|revision| *revision) {
         Ok(revision) => (Some(revision), Some(revision), Some(revision)),
         Err(_) => (before, after, at_path),

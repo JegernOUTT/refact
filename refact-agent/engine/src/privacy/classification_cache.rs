@@ -200,14 +200,14 @@ impl ClearanceStamp {
     }
 }
 
-pub(crate) struct Snapshot {
+pub struct Snapshot {
     key: PrivacyKey,
     pub(crate) compiled: Arc<refact_privacy::CompiledPolicy>,
     fingerprint: String,
-    pub(crate) mappings: WorktreePathMappings,
+    pub mappings: WorktreePathMappings,
 }
 
-pub(crate) fn snapshot(gcx: &GlobalContext) -> Result<Snapshot, String> {
+pub fn snapshot(gcx: &GlobalContext) -> Result<Snapshot, String> {
     let key = privacy_key(gcx)?;
     let (compiled, fingerprint) = {
         let mut cached = gcx
@@ -254,14 +254,14 @@ pub fn policy_fingerprint(gcx: &GlobalContext) -> Result<String, String> {
 }
 
 impl Snapshot {
-    pub(crate) fn finish(&self, gcx: &GlobalContext) -> Result<(), String> {
+    pub fn finish(&self, gcx: &GlobalContext) -> Result<(), String> {
         if privacy_key(gcx)? != self.key {
             return Err(refact_privacy::gate::PRIVACY_CONTEXT_CHANGED.into());
         }
         Ok(())
     }
 
-    pub(crate) fn classify_for_read_admission(
+    pub fn classify_for_read_admission(
         &self,
         gcx: &GlobalContext,
         path: &Path,

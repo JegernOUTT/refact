@@ -17,7 +17,7 @@ use crate::app_state::AppState;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct UpdateRequest {
+pub struct UpdateRequest {
     pub skill_id: String,
     pub scope: InstallScope,
 }
@@ -31,7 +31,7 @@ fn scope_name(scope: InstallScope) -> &'static str {
 
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub(crate) enum UpdateStatus {
+pub enum UpdateStatus {
     NoTrackedSource,
     UpstreamUnavailable {
         message: String,
@@ -50,13 +50,13 @@ pub(crate) enum UpdateStatus {
     },
 }
 
-pub(crate) struct Target {
+pub struct Target {
     base: PathBuf,
     id: InstalledSkillId,
     prior: InstalledBaseline,
 }
 
-pub(crate) async fn target(
+pub async fn target(
     app: &AppState,
     project: &Path,
     req: UpdateRequest,
@@ -80,11 +80,11 @@ pub(crate) async fn target(
 }
 
 impl Target {
-    pub(crate) fn remote_source(&self) -> Option<&str> {
+    pub fn remote_source(&self) -> Option<&str> {
         skill_sources::tracked_network_source(self.prior.receipt.as_ref()?.requested())
     }
 
-    pub(crate) async fn stage(self, context: SourceContext<'_>) -> Result<UpdateStatus, String> {
+    pub async fn stage(self, context: SourceContext<'_>) -> Result<UpdateStatus, String> {
         let local = review::installed_snapshot(&self.prior.tree)?;
         let installed = self.prior.receipt.as_ref().expect("target has provenance");
         let baseline = install_plan::prepare_update(&self.id, Some(installed), Some(&local))
@@ -178,7 +178,7 @@ impl Target {
     }
 }
 
-pub(crate) async fn decide(
+pub async fn decide(
     app: &AppState,
     approval: ApproveSkillRequest,
     confirmed: bool,

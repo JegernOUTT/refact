@@ -19,7 +19,7 @@ use crate::memories::{normalize_memory_tags, rewrite_memory_document};
 pub const AUTO_LINK_MAX_LINKS: usize = 5;
 pub const AUTO_LINK_MIN_SCORE: f64 = 3.0;
 pub const AUTO_LINK_MAX_TOTAL: usize = 10;
-pub(crate) const VALID_STATUSES: &[&str] =
+pub const VALID_STATUSES: &[&str] =
     &["active", "proposed", "pinned", "archived", "deprecated"];
 
 fn extract_entities(content: &str) -> Vec<String> {
@@ -241,7 +241,7 @@ pub async fn auto_link_all_memories(gcx: Arc<GlobalContext>) -> Result<RelinkSta
     Ok(stats)
 }
 
-pub(crate) async fn get_knowledge_root(gcx: &Arc<GlobalContext>) -> Result<PathBuf, ScratchError> {
+pub async fn get_knowledge_root(gcx: &Arc<GlobalContext>) -> Result<PathBuf, ScratchError> {
     let workspace_folders = gcx.documents_state.workspace_folders.clone();
     let folders = workspace_folders.lock().unwrap();
 
@@ -255,7 +255,7 @@ pub(crate) async fn get_knowledge_root(gcx: &Arc<GlobalContext>) -> Result<PathB
     Ok(folders[0].join(KNOWLEDGE_FOLDER_NAME))
 }
 
-pub(crate) async fn validate_knowledge_path(
+pub async fn validate_knowledge_path(
     file_path: &Path,
     workspace_root: &Path,
 ) -> Result<PathBuf, ScratchError> {
@@ -345,7 +345,7 @@ pub(crate) async fn write_memory_update(
 
 /// The frontmatter and body an update of the memory whose current text is `existing_text` would
 /// write, with normalised tags and automatic links; writes nothing.
-pub(crate) async fn plan_memory_update(
+pub async fn plan_memory_update(
     gcx: Arc<GlobalContext>,
     file_path: &Path,
     existing_text: &str,
@@ -849,7 +849,7 @@ mod tests {
 }
 
 /// Archives the memory (false when it already was archived or deprecated) or deletes its file.
-pub(crate) async fn archive_or_delete_memory(
+pub async fn archive_or_delete_memory(
     gcx: Arc<GlobalContext>,
     file_path: &Path,
     archive: bool,

@@ -48,9 +48,10 @@ members = [
     "crates/refact-review-core",
     "crates/refact-self-update",
     "crates/refact-privacy",
+    "crates/refact-python-tool",
     "crates/refact-app",
 ]
-default-members = [".", "crates/refact-app"]
+default-members = [".", "crates/refact-python-tool", "crates/refact-app"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -274,7 +275,11 @@ name = "gui_artifact"
 path = "build_support/gui_artifact_tests.rs"
 
 [features]
-test-support = []
+test-support = [
+    "refact-agents-core/test-support",
+    "refact-exec/test-support",
+    "refact-worktrees/test-support",
+]
 default = ["voice"]
 voice = ["refact-voice/voice"]
 bench = []

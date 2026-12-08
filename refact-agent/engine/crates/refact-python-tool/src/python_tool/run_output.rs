@@ -55,18 +55,8 @@ async fn bounded_files_if_complete(root: &Path) -> Result<Option<Vec<PathBuf>>, 
     Ok(Some(files))
 }
 
-pub(crate) fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = meta;
-        false
-    }
-}
+#[cfg(test)]
+use refact_lsp::python_tool::run_output::is_reparse_point;
 
 #[cfg(test)]
 pub async fn run_data_files(run_dir: &Path) -> Result<Vec<PathBuf>, String> {

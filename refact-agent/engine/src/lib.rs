@@ -98,7 +98,9 @@ mod subchat_retry_tests;
 pub mod tokens;
 pub mod tool_jobs;
 pub mod tools;
+pub mod test_mode;
 pub mod web_search_settings;
+pub mod wiring;
 
 pub mod llm;
 pub use refact_postprocessing;
@@ -196,6 +198,7 @@ fn acquire_startup_workspace_leases(
 }
 
 pub async fn run_foreground_workspace() -> Result<(), String> {
+    wiring::require_installed()?;
     let root = std::env::current_dir().map_err(|e| format!("read current directory: {e}"))?;
     let home = home::home_dir().ok_or("cannot identify the current user home directory")?;
     let root = crate::privacy::resolve_submitted_workspace_root(&home.join(".cache/refact"), &root)?;
@@ -215,6 +218,9 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
 }
 
 async fn run_engine(cmdline: global_context::CommandLine, foreground_workspace: bool) -> Result<(), String> {
+    // Before anything touches the user's directories: an engine without its Python tool
+    // runtime must not start.
+    wiring::require_installed()?;
     chat::perf_diagnostics::initialize_from_environment();
 
     unsafe {

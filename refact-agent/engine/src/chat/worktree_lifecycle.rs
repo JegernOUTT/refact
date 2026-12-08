@@ -6,7 +6,7 @@ use super::types::{ChatSession, ThreadParams};
 
 pub(crate) const TASK_SCOPE_REFUSAL: &str = "task_worktree_scope_owned: Generic SetParams cannot change task-managed checkout scope or ownership. Retain WIP and ask the task planner to recover through the task lifecycle; do not reattach or switch workspaces.";
 
-pub(crate) struct AttachmentTransitionGuard {
+pub struct AttachmentTransitionGuard {
     _guard: OwnedMutexGuard<()>,
     session: Arc<AsyncMutex<ChatSession>>,
 }
@@ -34,7 +34,7 @@ fn transition_mutex(session: &Arc<AsyncMutex<ChatSession>>) -> Arc<AsyncMutex<()
         })
 }
 
-pub(crate) async fn transition_lock(
+pub async fn transition_lock(
     session: &Arc<AsyncMutex<ChatSession>>,
 ) -> AttachmentTransitionGuard {
     AttachmentTransitionGuard {
@@ -43,7 +43,7 @@ pub(crate) async fn transition_lock(
     }
 }
 
-pub(crate) fn try_transition_lock(
+pub fn try_transition_lock(
     session: &Arc<AsyncMutex<ChatSession>>,
 ) -> Result<AttachmentTransitionGuard, String> {
     transition_mutex(session)
