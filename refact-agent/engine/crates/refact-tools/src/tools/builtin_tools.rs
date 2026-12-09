@@ -1022,7 +1022,9 @@ mod tests {
         for config_path in ["", located.as_str()] {
             let mirror = catalog_snapshot(&core_test_tools::CoreTestTools, config_path);
             let factory = catalog_snapshot(installed, config_path);
-            if let Some(difference) = first_difference("catalog", &mirror, &factory) {
+            if mirror != factory {
+                let difference = first_difference("catalog", &mirror, &factory)
+                    .unwrap_or_else(|| "an unlocated difference".to_string());
                 panic!(
                     "core's test mirror differs from the installed factory (config path \
                      {config_path:?}) at {difference}; update refact_lsp::wiring::tools::\
@@ -1093,7 +1095,43 @@ mod tests {
             .collect();
         let system: Vec<serde_json::Value> =
             provider.system_tools(config_path.to_string()).iter().map(tool).collect();
-        serde_json::json!({"system_tools": system, "groups": groups})
+        let mut snapshot = serde_json::json!({"system_tools": system, "groups": groups});
+        normalize_today(&mut snapshot);
+        snapshot
+    }
+
+    /// Descriptions such as web_search's embed the current UTC date ("Today is 2026-12-08."); the
+    /// recorded mirror keeps the date it was generated on, so compare both with the date masked.
+    fn normalize_today(value: &mut serde_json::Value) {
+        const MARKER: &str = "Today is ";
+        match value {
+            serde_json::Value::String(text) => {
+                let mut out = String::with_capacity(text.len());
+                let mut rest = text.as_str();
+                while let Some(at) = rest.find(MARKER) {
+                    let (before, after) = rest.split_at(at + MARKER.len());
+                    out.push_str(before);
+                    let date = after.as_bytes().get(..10);
+                    let is_date = date.is_some_and(|d| {
+                        d.iter().enumerate().all(|(i, b)| match i {
+                            4 | 7 => *b == b'-',
+                            _ => b.is_ascii_digit(),
+                        })
+                    });
+                    if is_date {
+                        out.push_str("<today>");
+                        rest = &after[10..];
+                    } else {
+                        rest = after;
+                    }
+                }
+                out.push_str(rest);
+                *text = out;
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(normalize_today),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(normalize_today),
+            _ => {}
+        }
     }
 
     /// Where two snapshots first differ, with both sides, or `None` when they are equal.
@@ -1131,18 +1169,52 @@ mod tests {
             (Value::Object(left), Value::Object(right)) => {
                 let keys: std::collections::BTreeSet<&String> =
                     left.keys().chain(right.keys()).collect();
-                keys.into_iter().find_map(|key| {
-                    first_difference(
-                        &format!("{path}.{key}"),
-                        left.get(key).unwrap_or(&Value::Null),
-                        right.get(key).unwrap_or(&Value::Null),
-                    )
+                keys.into_iter().find_map(|key| match (left.get(key), right.get(key)) {
+                    (Some(left), Some(right)) => {
+                        first_difference(&format!("{path}.{key}"), left, right)
+                    }
+                    (Some(left), None) => {
+                        Some(format!("{path}.{key}: only the mirror has it ({})", shown(left)))
+                    }
+                    (None, Some(right)) => {
+                        Some(format!("{path}.{key}: only the factory has it ({})", shown(right)))
+                    }
+                    (None, None) => None,
                 })
             }
             _ => (mirror != factory).then(|| {
                 format!("{path}: the mirror has {}, the factory {}", shown(mirror), shown(factory))
             }),
         }
+    }
+
+    #[test]
+    fn catalog_dates_are_masked_but_other_text_is_not() {
+        let mut value = serde_json::json!({
+            "a": "Search. Today is 2026-12-08. Cite URLs.",
+            "b": ["Today is 2027-01-31.", "Today is soon"],
+            "c": "Today is 2026-1-8."
+        });
+        normalize_today(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "a": "Search. Today is <today>. Cite URLs.",
+                "b": ["Today is <today>.", "Today is soon"],
+                "c": "Today is 2026-1-8."
+            })
+        );
+    }
+
+    #[test]
+    fn first_difference_reports_keys_present_on_one_side() {
+        let mirror = serde_json::json!({"desc": {"name": "t", "default": null}});
+        let factory = serde_json::json!({"desc": {"name": "t"}});
+        let difference = first_difference("catalog", &mirror, &factory).expect("absent vs null differs");
+        assert!(difference.contains("catalog.desc.default: only the mirror has it"), "{difference}");
+        let difference = first_difference("catalog", &factory, &mirror).expect("null vs absent differs");
+        assert!(difference.contains("only the factory has it"), "{difference}");
+        assert_eq!(first_difference("catalog", &mirror, &mirror), None);
     }
 
     fn names(tools: &[Box<dyn Tool + Send>]) -> Vec<String> {
