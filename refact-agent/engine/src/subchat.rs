@@ -1456,9 +1456,9 @@ async fn register_stateful_subchat_worktree(
         return Err("Runner checkout identity changed; retain current scope".into());
     }
     if let Some(deferred) = deferred {
-        // A rebase/merge/cherry-pick/revert/bisect stopped half-way detaches
-        // HEAD; that is the child's work in progress, so its progress is kept
-        // and the branch assertion waits for completion.
+        // A rebase or bisect of the registered branch stopped half-way
+        // detaches HEAD; that is the child's work in progress, so its progress
+        // is kept and the branch assertion waits for completion.
         warn!(
             %chat_id,
             worktree_id = %worktree.id,
@@ -2288,6 +2288,25 @@ async fn save_subchat_trajectory(
         .await
 }
 
+/// The save that ends a stateful run. Finishing is where the checkout must be
+/// back on its registered branch; an aborted run is not finished work, so it
+/// keeps progress custody.
+async fn save_ended_subchat_trajectory(
+    app: &AppState,
+    config: &SubchatConfig,
+    chat_id: &str,
+    messages: &[ChatMessage],
+    aborted: bool,
+) -> Result<(), String> {
+    let thread = stateful_thread_from_config(chat_id, config);
+    let custody = if aborted {
+        RunnerCheckoutCustody::Progress
+    } else {
+        RunnerCheckoutCustody::Completion
+    };
+    save_subchat_trajectory_with(app, config, &thread, messages, custody).await
+}
+
 async fn save_subchat_trajectory_with(
     app: &AppState,
     config: &SubchatConfig,
@@ -2932,22 +2951,8 @@ async fn run_subchat_with_lease_scoped(
     };
 
     if config.stateful {
-        let thread = stateful_thread_from_config(&chat_id, &config);
-        // Finishing is where the checkout must be back on its branch; an
-        // aborted run is not finished work, so it keeps progress custody.
-        let custody = if aborted {
-            RunnerCheckoutCustody::Progress
-        } else {
-            RunnerCheckoutCustody::Completion
-        };
-        if let Err(error) = save_subchat_trajectory_with(
-            &app,
-            &config,
-            &thread,
-            &current_messages,
-            custody,
-        )
-        .await
+        if let Err(error) =
+            save_ended_subchat_trajectory(&app, &config, &chat_id, &current_messages, aborted).await
         {
             finish_stateful_subchat_session(&app, &chat_id, &config).await;
             clear_unbound_openai_codex_websocket_session(&chat_id).await;
@@ -10195,7 +10200,6 @@ use crate::chat::trajectories::save_trajectory_as;
 
     #[tokio::test]
     async fn runner_progress_survives_a_rebase_in_progress_but_finishing_needs_the_branch() {
-        use crate::worktrees::service::RunnerCheckoutCustody;
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("repo");
         let cache = dir.path().join("cache");
@@ -10224,7 +10228,6 @@ use crate::chat::trajectories::save_trajectory_as;
         config.worktree = Some(created.worktree.meta.clone());
         config.runner_lease_token = Some("rebasing-runner".into());
         config.abort_flag = Some(Arc::new(AtomicBool::new(false)));
-        let thread = stateful_thread_from_config(chat_id, &config);
         let app = AppState::from_gcx(gcx.clone()).await;
         let mut messages = vec![ChatMessage::new("user".into(), "rewrite the branch".into())];
         let _runner = super::install_stateful_subchat_session(&app, chat_id, &config, &messages, None)
@@ -10267,16 +10270,12 @@ use crate::chat::trajectories::save_trajectory_as;
         let session = app.chat.sessions.read().await.get(chat_id).cloned().unwrap();
         assert_eq!(session.lock().await.messages.len(), messages.len());
 
+        // The save that ends a successful run (what `run_subchat` calls) needs
+        // the branch back, and says how to get there.
         messages.push(ChatMessage::new("assistant".into(), "all done".into()));
-        let finishing = super::save_subchat_trajectory_with(
-            &app,
-            &config,
-            &thread,
-            &messages,
-            RunnerCheckoutCustody::Completion,
-        )
-        .await
-        .unwrap_err();
+        let finishing = super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, false)
+            .await
+            .unwrap_err();
         assert!(
             finishing.contains("detached HEAD")
                 && finishing.contains(branch)
@@ -10284,10 +10283,16 @@ use crate::chat::trajectories::save_trajectory_as;
                 && finishing.contains("git rebase --abort"),
             "{finishing}"
         );
+        // An aborted run is not finished work: it keeps progress custody.
+        super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, true)
+            .await
+            .expect("an aborted run mid-rebase keeps its progress");
+        assert_eq!(session.lock().await.messages.len(), messages.len());
 
         // Without an operation in progress a detached HEAD is still refused.
         run_git(&root, &["rebase", "--abort"]);
         run_git(&root, &["checkout", "--detach"]);
+        messages.push(ChatMessage::new("assistant".into(), "detached".into()));
         let refused = super::persist_subchat_progress(&ccx, &config, &progress, &messages)
             .await
             .unwrap_err();
@@ -10296,27 +10301,21 @@ use crate::chat::trajectories::save_trajectory_as;
                 && refused.contains("detached HEAD"),
             "{refused}"
         );
-        let finishing = super::save_subchat_trajectory_with(
-            &app,
-            &config,
-            &thread,
-            &messages,
-            RunnerCheckoutCustody::Completion,
-        )
-        .await
-        .unwrap_err();
+        for aborted in [false, true] {
+            let ended = super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, aborted)
+                .await
+                .unwrap_err();
+            assert!(ended.contains("detached HEAD"), "aborted={aborted}: {ended}");
+        }
+        let finishing = super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, false)
+            .await
+            .unwrap_err();
         assert!(finishing.contains(&format!("Check out '{branch}' again")), "{finishing}");
 
         run_git(&root, &["checkout", branch]);
-        super::save_subchat_trajectory_with(
-            &app,
-            &config,
-            &thread,
-            &messages,
-            RunnerCheckoutCustody::Completion,
-        )
-        .await
-        .unwrap();
+        super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, false)
+            .await
+            .unwrap();
         assert_eq!(session.lock().await.messages.len(), messages.len());
     }
 
