@@ -48,6 +48,9 @@ const FANOUT_HISTORY_MESSAGE_COUNT: usize = 256;
 const FANOUT_HISTORY_MESSAGE_BYTES: usize = 4 * 1024;
 const FANOUT_DELTA_COUNT: usize = 512;
 const FANOUT_ACTIVE_SUBSCRIBER_COUNT: usize = 3;
+/// How long the full-soak fixture waits for Buddy's service to start; past it the fixture shuts
+/// down and fails without measuring.
+const FULL_SOAK_BUDDY_START: Duration = Duration::from_secs(30);
 const FANOUT_EVENT_CHANNEL_CAPACITY: usize = 128;
 const FANOUT_SNAPSHOT_RUNS: usize = 8;
 
@@ -364,13 +367,13 @@ pub struct FullSoakRolloutSwitches {
 }
 
 impl FullSoakRolloutSwitches {
-    fn as_all_disabled(&self) -> bool {
+    pub fn as_all_disabled(&self) -> bool {
         !self.trajectory_index_coordinator_enabled
             && !self.trajectory_watcher_self_write_enabled
             && !self.tool_catalog_snapshots_enabled
     }
 
-    fn as_all_enabled(&self) -> bool {
+    pub fn as_all_enabled(&self) -> bool {
         self.trajectory_index_coordinator_enabled
             && self.trajectory_watcher_self_write_enabled
             && self.tool_catalog_snapshots_enabled
@@ -961,6 +964,48 @@ pub fn run_full_soak_ci_fixture() -> Result<FullSoakWorkloadBenchmarkReport, Str
                 measured_samples: 1,
             },
         ))
+}
+
+/// How the full-soak fixture failed when Buddy's service did not start within its bound.
+#[derive(Debug)]
+pub struct FullSoakWithoutBuddy {
+    /// The fixture's error.
+    pub error: String,
+    /// Whether the fixture asked the engine it had started to shut down.
+    pub engine_shut_down: bool,
+}
+
+/// Starts the full-soak fixture in an engine whose Buddy never starts, with `buddy_start` as its
+/// bound on Buddy's start, and reports how the fixture failed. Shutting the fixture down aborts
+/// its background tasks, which also closes the process-wide spawn admission, so only a test binary
+/// of its own may call this (`crates/refact-app/tests/full_soak_without_buddy.rs`).
+pub fn run_full_soak_fixture_without_buddy(
+    buddy_start: Duration,
+) -> Result<FullSoakWithoutBuddy, String> {
+    benchmark_runtime_builder()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed to start full soak Tokio runtime: {error}"))?
+        .block_on(async {
+            tokio::time::timeout(buddy_start + Duration::from_secs(60), async {
+                let fixture = FullSoakFixture::launch(1).await?;
+                let gcx = fixture.base.gcx.clone();
+                match fixture.ready(buddy_start).await {
+                    Ok(fixture) => {
+                        fixture.shutdown().await;
+                        Err("the full soak fixture started although Buddy did not".to_string())
+                    }
+                    Err(error) => Ok(FullSoakWithoutBuddy {
+                        error,
+                        engine_shut_down: gcx.shutdown_flag.load(Ordering::SeqCst),
+                    }),
+                }
+            })
+            .await
+            .map_err(|_| {
+                "the full soak fixture's Buddy barrier did not end within its bound".to_string()
+            })?
+        })
 }
 
 pub fn run_fanout_benchmark() -> Result<FanoutBenchmarkReport, String> {
@@ -2084,6 +2129,14 @@ struct FullSoakFixture {
 
 impl FullSoakFixture {
     async fn new(tool_count: usize) -> Result<Self, String> {
+        Self::launch(tool_count)
+            .await?
+            .ready(FULL_SOAK_BUDDY_START)
+            .await
+    }
+
+    /// Starts the soak's engine and its background subsystems.
+    async fn launch(tool_count: usize) -> Result<Self, String> {
         let base = BenchmarkFixture::new(tool_count).await?;
         *base
             .gcx
@@ -2114,10 +2167,42 @@ impl FullSoakFixture {
         })
     }
 
+    /// Waits for Buddy's service, at most `buddy_start`. Buddy starts its service asynchronously,
+    /// once its storage is bootstrapped (~0.1 s), and a CI-sized workload can finish before that;
+    /// the soak measures an engine whose subsystems all run, so when Buddy does not start in time
+    /// the fixture shuts down what it started and fails, and nothing is measured.
+    async fn ready(self, buddy_start: Duration) -> Result<Self, String> {
+        if let Err(error) = buddy_ready(&self.base.gcx, buddy_start).await {
+            self.shutdown().await;
+            return Err(error);
+        }
+        Ok(self)
+    }
+
     async fn shutdown(mut self) {
         self.base.gcx.request_shutdown();
         self.background_tasks.abort().await;
     }
+}
+
+/// Waits until Buddy's service runs in `gcx`, at most `bound` in all: the bound covers each lookup
+/// too, which waits for the service's lock.
+async fn buddy_ready(gcx: &SharedGlobalContext, bound: Duration) -> Result<(), String> {
+    tokio::time::timeout(bound, async {
+        while crate::wiring::buddy::service_project_root(gcx)
+            .await
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "full soak fixture: Buddy's service did not start within {bound:?}; \
+             the fixture shut down without measuring"
+        )
+    })
 }
 
 struct FullSoakEnvGuard {
@@ -2504,7 +2589,9 @@ async fn run_full_soak_sample(
             crate::chat::trajectory_index::trajectory_index_coordinator_rollout_enabled(),
         trajectory_watcher: true,
         codegraph: fixture.base.gcx.codegraph.lock().await.is_some(),
-        buddy: fixture.base.gcx.buddy.lock().await.is_some(),
+        buddy: crate::wiring::buddy::service_project_root(&fixture.base.gcx)
+            .await
+            .is_some(),
         agent_monitor: true,
         goal_monitor: true,
         scheduler: true,
@@ -2664,7 +2751,11 @@ fn aggregate_full_soak_variant(
     })
 }
 
-fn assert_full_soak_invariants(
+/// What every full-soak sample must show: each required subsystem, Buddy included, started, and the
+/// chat, tool, SSE and restore paths all ran without errors. An engine that cannot start one of them
+/// (core's own tests cannot install Buddy) fails here; its CI fixture runs from `refact-app`
+/// (`crates/refact-app/tests/full_soak.rs`), which installs every runtime the binary does.
+pub fn assert_full_soak_invariants(
     counters: &FullSoakCounters,
     subsystems: &FullSoakSubsystemFlags,
 ) -> Result<(), String> {
@@ -2677,7 +2768,9 @@ fn assert_full_soak_invariants(
         || !subsystems.exec_registry
         || subsystems.exec_registry_entries == 0
     {
-        return Err("full soak fixture did not start every required subsystem".to_string());
+        return Err(format!(
+            "full soak fixture did not start every required subsystem: {subsystems:?}"
+        ));
     }
     if counters.stream_deltas == 0
         || counters.tool_calls == 0
@@ -2934,8 +3027,14 @@ async fn run_tool_pool_sample(
                 .await;
         let resolved = resolve_tool_call_aliases_with_catalog(tool_calls.clone(), &catalog);
         schema_alias_preparation_elapsed_us.push(elapsed_us(schema_alias_started));
-        if canonical.tools.len() != workload.tool_descriptors as usize
+        // The request carries the fixed provider surface (native tools and `python`), not one
+        // schema per catalog tool; the catalog's tools are reached through the alias registry.
+        if !is_benchmark_catalog(
+            catalog.index.tools.iter().map(|tool| tool.name.as_str()),
+            workload.tool_descriptors as usize,
+        ) || canonical.tools != crate::tools::tools_list::provider_tool_specs(true)
             || resolved.len() != workload.tool_calls_per_chat as usize
+            || !resolves_to_benchmark_tools(&tool_calls, &resolved, &canonical.alias_registry)
         {
             return Err(
                 "tool pool fixture did not prepare the expected schema and aliases".to_string(),
@@ -2954,8 +3053,11 @@ async fn run_tool_pool_sample(
             let warm_resolved =
                 resolve_tool_call_aliases_with_catalog(tool_calls.clone(), &catalog);
             warm_schema_alias_preparation_elapsed_us.push(elapsed_us(warm_schema_alias_started));
-            if warm_canonical.tools.len() != canonical.tools.len()
-                || warm_resolved.len() != resolved.len()
+            if warm_canonical.tools != canonical.tools
+                || !warm_resolved
+                    .iter()
+                    .map(|call| &call.function.name)
+                    .eq(resolved.iter().map(|call| &call.function.name))
             {
                 return Err("warm tool pool schema and aliases changed within a turn".to_string());
             }
@@ -3033,6 +3135,33 @@ async fn run_tool_pool_sample(
         execution_lookup_elapsed_us: event_elapsed(&events, PerfComponent::ToolExecutionLookup),
         tool_runtime_elapsed_us: event_elapsed(&events, PerfComponent::ToolRuntime),
     })
+}
+
+/// Whether `names`, a fixture catalog's tool names, are exactly its `count` deterministic tools,
+/// `benchmark_tool_0` to `benchmark_tool_{count - 1}`, each once, and nothing else.
+fn is_benchmark_catalog<'a>(names: impl Iterator<Item = &'a str>, count: usize) -> bool {
+    let names: Vec<&str> = names.collect();
+    let unique: BTreeSet<&str> = names.iter().copied().collect();
+    names.len() == count
+        && unique.len() == count
+        && (0..count).all(|index| unique.contains(format!("benchmark_tool_{index}").as_str()))
+}
+
+/// Whether every deterministic call resolves, through the request's alias registry, to a
+/// benchmark tool, the one its resolved call names.
+fn resolves_to_benchmark_tools(
+    calls: &[ChatToolCall],
+    resolved: &[ChatToolCall],
+    aliases: &refact_tool_api::ToolAliasRegistry,
+) -> bool {
+    calls.len() == resolved.len()
+        && calls.iter().zip(resolved).all(|(call, resolved)| {
+            aliases
+                .resolve_alias(&call.function.name)
+                .is_some_and(|name| {
+                    name.starts_with("benchmark_tool_") && name == resolved.function.name
+                })
+        })
 }
 
 fn deterministic_tool_calls(workload: &ToolPoolWorkload, chat_index: u8) -> Vec<ChatToolCall> {
@@ -3301,8 +3430,13 @@ async fn run_sample(
         .get_tool_policy_info("agent", None)
         .await;
     let catalog_elapsed_us = elapsed_us(catalog_started);
-    if canonical.tools.len() != workload.tool_descriptors as usize
-        || policies.len() != workload.tool_descriptors as usize
+    // The request carries the fixed provider surface (native tools and `python`), not one schema
+    // per catalog tool.
+    if !is_benchmark_catalog(
+        catalog.tools.iter().map(|tool| tool.name.as_str()),
+        workload.tool_descriptors as usize,
+    ) || policies.len() != workload.tool_descriptors as usize
+        || canonical.tools != crate::tools::tools_list::provider_tool_specs(true)
     {
         return Err(
             "fixture tool registry did not materialize the deterministic local catalog".to_string(),
@@ -4129,48 +4263,9 @@ mod tests {
         assert_ci_invariants(&variant.counters, &variant.diagnostics).expect("fixture invariants");
     }
 
-    #[test]
-    #[serial_test::serial]
-    #[cfg_attr(
-        not(feature = "perf-tests"),
-        ignore = "performance benchmark; run with --features perf-tests"
-    )]
-    fn full_soak_ci_fixture_starts_required_subsystems() {
-        let report = run_full_soak_ci_fixture().expect("full soak CI fixture should run");
-        eprintln!(
-            "{}",
-            serde_json::to_string_pretty(&report).expect("full soak report serializes")
-        );
-
-        assert_eq!(report.workload.chat_count, 1);
-        assert_eq!(report.variants.len(), 2);
-        assert_eq!(report.variants[0].variant, "legacy");
-        assert_eq!(report.variants[1].variant, "optimized");
-        assert!(report.variants[0].rollout_switches.as_all_disabled());
-        assert!(report.variants[1].rollout_switches.as_all_enabled());
-        assert_full_soak_invariants(&report.variants[0].counters, &report.variants[0].subsystems)
-            .expect("legacy full soak invariants");
-        assert_full_soak_invariants(&report.variants[1].counters, &report.variants[1].subsystems)
-            .expect("optimized full soak invariants");
-        for variant in &report.variants {
-            assert_eq!(
-                variant.tool_call_end_to_end_latency.sample_count,
-                variant.tool_call_stages.accounted_latency.sample_count
-            );
-            assert_eq!(
-                variant.tool_call_stages.unattributed_latency.sample_count,
-                1
-            );
-            let process = variant
-                .process_samples
-                .first()
-                .expect("full soak process sample");
-            assert!(process.sample_count >= 2);
-            assert!(process.cpu_time_delta_us.is_some());
-            assert!(process.rss_baseline_bytes.is_some());
-            assert!(process.rss_peak_bytes.is_some());
-            assert!(process.read_bytes_delta.is_some());
-            assert!(process.write_bytes_delta.is_some());
-        }
-    }
+    // `full_soak_ci_fixture_starts_required_subsystems` runs from refact-app
+    // (crates/refact-app/tests/full_soak.rs): the full soak starts Buddy, which core cannot install.
+    // Its negative case, a Buddy that never starts, has a test binary of its own
+    // (crates/refact-app/tests/full_soak_without_buddy.rs): shutting the fixture down closes the
+    // process-wide spawn admission, which would break later launches in this test process.
 }

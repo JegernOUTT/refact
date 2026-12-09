@@ -22,10 +22,10 @@ cd refact-agent/engine && cargo run --release -p refact-app --features bench --b
 
 CI runs the bounded quick fixtures and structural invariant tests; soak is for deliberate local before/after measurements.
 
-Run the provider-free full-system fixture in CI-sized form through its unit test, or collect the release soak report explicitly:
+Run the provider-free full-system fixture in CI-sized form through its test, or collect the release soak report explicitly. The fixture starts Buddy, so its test lives in `refact-app`, which installs every runtime the binary does:
 
 ```bash
-cd refact-agent/engine && cargo test -p refact-lsp --lib chat::perf_harness::tests::full_soak_ci_fixture_starts_required_subsystems -- --test-threads=1
+cd refact-agent/engine && cargo test -p refact-app --features perf-tests --test full_soak -- --test-threads=1 --nocapture
 cd refact-agent/engine && cargo run --release -p refact-app --features bench --bin concurrent_chat_bench -- --full-soak > /tmp/refact-full-soak.json
 ```
 

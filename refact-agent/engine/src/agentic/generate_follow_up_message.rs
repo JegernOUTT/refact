@@ -19,7 +19,7 @@ pub async fn generate_follow_up_message(
 ) -> Result<FollowUpResponse, String> {
     let gcx2 = gcx.clone();
     let chat_id = chat_id.to_string();
-    crate::buddy::workflows::buddy_wrap_workflow(
+    crate::wiring::buddy::wrap_workflow(
         crate::app_state::AppState::from_gcx(gcx).await,
         "follow_up",
         "💡",

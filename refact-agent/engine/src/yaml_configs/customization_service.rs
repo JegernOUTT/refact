@@ -95,7 +95,7 @@ pub fn replace_checked(
     result
 }
 
-pub(crate) fn validate_kind(kind: &str) -> std::result::Result<&str, String> {
+pub fn validate_kind(kind: &str) -> std::result::Result<&str, String> {
     match kind {
         "modes" | "subagents" | "delegates" | "toolbox_commands" | "code_lens" => Ok(kind),
         "hooks" => Err("hooks are managed by ext hooks routes".to_string()),

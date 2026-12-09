@@ -46,16 +46,32 @@ test = true
 name = "daemon_supervisor"
 path = "tests/it/daemon_supervisor.rs"
 
+# The full-soak benchmark's CI fixture. It starts Buddy, which core's own tests cannot install, so it
+# runs here with every runtime the binary installs. A benchmark: without `--features perf-tests` the
+# file compiles to an empty test binary. (Not `required-features`: `cargo test --test '*'` refuses a
+# target whose required features are off instead of skipping it.)
+[[test]]
+name = "full_soak"
+path = "tests/full_soak.rs"
+
+# Its negative case, a Buddy that never starts, in a process of its own: shutting the fixture down
+# closes the process-wide spawn admission. Empty without `--features perf-tests`, like full_soak.
+[[test]]
+name = "full_soak_without_buddy"
+path = "tests/full_soak_without_buddy.rs"
+
 [features]
 default = ["voice"]
-voice = ["refact-lsp/voice", "refact-agents-rt/voice", "refact-integrations-rt/voice", "refact-python-tool/voice", "refact-tools/voice"]
-bench = ["refact-lsp/bench", "refact-agents-rt/bench", "refact-integrations-rt/bench", "refact-python-tool/bench", "refact-tools/bench"]
-perf-tests = ["refact-lsp/perf-tests", "refact-agents-rt/perf-tests", "refact-integrations-rt/perf-tests", "refact-python-tool/perf-tests", "refact-tools/perf-tests"]
+voice = ["refact-lsp/voice", "refact-agents-rt/voice", "refact-integrations-rt/voice", "refact-buddy/voice", "refact-python-tool/voice", "refact-tools/voice"]
+bench = ["refact-lsp/bench", "refact-agents-rt/bench", "refact-integrations-rt/bench", "refact-buddy/bench", "refact-python-tool/bench", "refact-tools/bench"]
+# The perf harness the benchmarks drive is compiled with `bench`.
+perf-tests = ["bench", "refact-lsp/perf-tests", "refact-agents-rt/perf-tests", "refact-integrations-rt/perf-tests", "refact-buddy/perf-tests", "refact-python-tool/perf-tests", "refact-tools/perf-tests"]
 
 [dependencies]
 refact-lsp = { path = "../..", default-features = false }
 refact-agents-rt = { path = "../refact-agents-rt", default-features = false }
 refact-integrations-rt = { path = "../refact-integrations-rt", default-features = false }
+refact-buddy = { path = "../refact-buddy", default-features = false }
 refact-python-tool = { path = "../refact-python-tool", default-features = false }
 refact-tools = { path = "../refact-tools", default-features = false }
 async-stream = "0.3.5"
@@ -109,6 +125,7 @@ walkdir.workspace = true
 
 [dev-dependencies]
 refact-lsp = { path = "../..", default-features = false, features = ["test-support"] }
+refact-buddy = { path = "../refact-buddy", default-features = false, features = ["test-support"] }
 rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "e81f92432dd8411ee5f021707e998c4a08e68b12", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
 tempfile.workspace = true
 proptest = "1.4"

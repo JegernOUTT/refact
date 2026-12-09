@@ -456,7 +456,7 @@ pub async fn prepare_work_context(
 
 /// Whether a model-visible message may go to `destination`: any message but a work capsule, and
 /// a capsule only when it was cleared for exactly that destination.
-pub(crate) fn sendable_to(
+pub fn sendable_to(
     message: &ChatMessage,
     destination: &refact_privacy::DestinationId,
 ) -> bool {

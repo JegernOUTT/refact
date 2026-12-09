@@ -78,7 +78,7 @@ pub(crate) fn scoped_key(
     }
 }
 
-pub(crate) struct ChangeSignal(OnceLock<watch::Sender<u64>>);
+pub struct ChangeSignal(OnceLock<watch::Sender<u64>>);
 
 impl ChangeSignal {
     pub(crate) const fn new() -> Self {
@@ -89,7 +89,7 @@ impl ChangeSignal {
         self.0.get_or_init(|| watch::channel(0).0)
     }
 
-    pub(crate) fn bump(&self) {
+    pub fn bump(&self) {
         self.sender().send_modify(|n| *n = n.wrapping_add(1));
     }
 
@@ -154,14 +154,14 @@ pub(crate) fn forward_broadcast<T: Clone + Send + 'static>(
     });
 }
 
-pub(crate) enum Projection {
+pub enum Projection {
     Snapshot(Value),
     Unavailable,
     Revoked,
 }
 
 impl Projection {
-    pub(crate) fn of(value: &impl Serialize) -> Self {
+    pub fn of(value: &impl Serialize) -> Self {
         serde_json::to_value(value).map_or(Self::Unavailable, Self::Snapshot)
     }
 }

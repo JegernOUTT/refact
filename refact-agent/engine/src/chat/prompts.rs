@@ -25,6 +25,19 @@ use crate::yaml_configs::mode_scope::{committed_mode_config, ModeScope};
 
 const BUDDY_PERSONALITY_MARKER: &str = "%BUDDY_PERSONALITY%";
 const BUDDY_PULSE_MARKER: &str = "buddy_project_memory_pulse";
+/// Where a Buddy pulse message names the project it was built for (moved from
+/// `buddy::pulse_inject`).
+pub const PULSE_PROJECT_KEY: &str = "buddy_pulse_project";
+
+/// The project whose Buddy a pulse message was built from, when it says (moved from
+/// `buddy::pulse_inject`).
+pub fn pulse_project(message: &ChatMessage) -> Option<std::path::PathBuf> {
+    message
+        .extra
+        .get(PULSE_PROJECT_KEY)
+        .and_then(|value| value.as_str())
+        .map(std::path::PathBuf::from)
+}
 
 pub const BASE_SYSTEM_PROMPT: &str = include_str!("base_system_prompt.md");
 pub(crate) const TOOL_AVAILABILITY_MARKER: &str = "refact_tool_availability";
@@ -971,7 +984,7 @@ async fn buddy_persona_block(
     rendered
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn clear_buddy_persona_cache_for_tests() {
     if let Some(cache) = BUDDY_PERSONA_CACHE.get() {
         if let Ok(mut cache) = cache.try_lock() {
@@ -980,11 +993,68 @@ pub(crate) fn clear_buddy_persona_cache_for_tests() {
     }
 }
 
+// Buddy's persona tests of the prompt builder; `refact-buddy`'s tests run them with a real Buddy.
+#[cfg(any(test, feature = "test-support"))]
+pub mod persona_buddy_fixture {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::chat::preamble_buddy_fixture::PreambleBuddy;
+
+    pub(in crate::chat::prompts) fn prompt_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    pub(in crate::chat::prompts) async fn task_memory_test_app(task_id: &str) -> (tempfile::TempDir, AppState, PathBuf) {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let temp = tempfile::tempdir().unwrap();
+        {
+            *gcx.documents_state.workspace_folders.lock().unwrap() =
+                vec![temp.path().to_path_buf()];
+        }
+        let task_dir = temp.path().join(".refact/tasks").join(task_id);
+        tokio::fs::create_dir_all(task_dir.join("memories"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(task_dir.join("documents"))
+            .await
+            .unwrap();
+        let app = AppState::from_gcx(gcx).await;
+        (temp, app, task_dir)
+    }
+
+    pub async fn same_named_persona_snapshots_do_not_cross_project_cache(buddy: &dyn PreambleBuddy) {
+        let _lock = prompt_test_lock().lock().await;
+        clear_buddy_persona_cache_for_tests();
+        let (_temp_a, app_a, project_a) = task_memory_test_app("persona-scope-a").await;
+        let (_temp_b, app_b, project_b) = task_memory_test_app("persona-scope-b").await;
+        let install_buddy = |app: AppState, root: PathBuf, name: &'static str| async move {
+            let mut state = refact_buddy_core::state::default_buddy_state();
+            state.identity.name = name.to_string();
+            state.personality.archetype_id = "helper_sprite".to_string();
+            state.personality.archetype_label = "Helper Sprite".to_string();
+            state.personality.vibe = "Playful, quirky, helpful".to_string();
+            state.personality.summary = "An energetic helper.".to_string();
+            state.personality.prompt = "Use warm humor.".to_string();
+            buddy.install(&app, root.canonicalize().unwrap(), Some(state)).await;
+        };
+        install_buddy(app_a.clone(), project_a.clone(), "Project A Persona").await;
+        install_buddy(app_b.clone(), project_b.clone(), "Project B Persona").await;
+        let scope_a = ModeScope::Project(project_a.canonicalize().unwrap());
+        let scope_b = ModeScope::Project(project_b.canonicalize().unwrap());
+        let a = buddy_persona_block(app_a, "agent", Some(&scope_a), false).await;
+        let b = buddy_persona_block(app_b, "agent", Some(&scope_b), false).await;
+        assert!(a.contains("Project A Persona"), "{a}");
+        assert!(b.contains("Project B Persona"), "{b}");
+        assert!(!b.contains("Project A Persona"), "cross-project persona leak: {b}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use refact_buddy_core::runtime_queue::RuntimeQueue;
-    use refact_buddy_core::settings::BuddySettings;
+    use super::persona_buddy_fixture::{prompt_test_lock, task_memory_test_app};
     use refact_privacy::{
         PolicyLoad, PrivacyPolicy, ProviderToolAccess, ToolAccess, Zone,
     };
@@ -992,9 +1062,8 @@ mod tests {
     use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
     use crate::tasks::types::{BoardCard, TaskBoard};
     use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::Arc;
-    use tokio::sync::broadcast;
 
     struct ModePromptCase {
         label: &'static str,
@@ -1053,76 +1122,6 @@ mod tests {
             cache_mode: "plan",
         },
     ];
-
-    fn prompt_test_lock() -> &'static tokio::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-    }
-
-    async fn make_gcx_with_buddy() -> AppState {
-        clear_buddy_persona_cache_for_tests();
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = AppState::from_gcx(gcx).await;
-        let (tx, _) = broadcast::channel(16);
-        let mut state = refact_buddy_core::state::default_buddy_state();
-        state.identity.name = "Pixel".to_string();
-        state.personality.archetype_id = "helper_sprite".to_string();
-        state.personality.archetype_label = "Helper Sprite".to_string();
-        state.personality.vibe = "Playful, quirky, helpful".to_string();
-        state.personality.summary = "An energetic helper.".to_string();
-        state.personality.prompt = "Use warm humor.".to_string();
-        let service = crate::buddy::actor::BuddyService::new(
-            std::env::temp_dir().join(format!("buddy-persona-test-{}", uuid::Uuid::new_v4())),
-            state,
-            BuddySettings::default(),
-            Vec::new(),
-            RuntimeQueue::new(),
-            tx,
-            None,
-        );
-        let buddy_arc = app.buddy.buddy.clone();
-        *buddy_arc.lock().await = Some(service);
-        app
-    }
-
-    #[tokio::test]
-    async fn same_named_persona_snapshots_do_not_cross_project_cache() {
-        let _lock = prompt_test_lock().lock().await;
-        clear_buddy_persona_cache_for_tests();
-        let (_temp_a, app_a, project_a) = task_memory_test_app("persona-scope-a").await;
-        let (_temp_b, app_b, project_b) = task_memory_test_app("persona-scope-b").await;
-        async fn install_buddy(app: &AppState, root: &Path, name: &str) {
-            let mut state = refact_buddy_core::state::default_buddy_state();
-            state.identity.name = name.to_string();
-            state.personality.archetype_id = "helper_sprite".to_string();
-            state.personality.archetype_label = "Helper Sprite".to_string();
-            state.personality.vibe = "Playful, quirky, helpful".to_string();
-            state.personality.summary = "An energetic helper.".to_string();
-            state.personality.prompt = "Use warm humor.".to_string();
-            let (tx, _) = broadcast::channel(16);
-            let service = crate::buddy::actor::BuddyService::new(
-                root.canonicalize().unwrap(), state, BuddySettings::default(), Vec::new(),
-                RuntimeQueue::new(), tx, None,
-            );
-            *app.buddy.buddy.lock().await = Some(service);
-        }
-        install_buddy(&app_a, &project_a, "Project A Persona").await;
-        install_buddy(&app_b, &project_b, "Project B Persona").await;
-        let scope_a = ModeScope::Project(project_a.canonicalize().unwrap());
-        let scope_b = ModeScope::Project(project_b.canonicalize().unwrap());
-        let a = buddy_persona_block(app_a, "agent", Some(&scope_a), false).await;
-        let b = buddy_persona_block(app_b, "agent", Some(&scope_b), false).await;
-        assert!(a.contains("Project A Persona"), "{a}");
-        assert!(b.contains("Project B Persona"), "{b}");
-        assert!(!b.contains("Project A Persona"), "cross-project persona leak: {b}");
-    }
-
-    async fn set_buddy_name(app: &AppState, name: &str) {
-        let buddy_arc = app.buddy.buddy.clone();
-        let mut lock = buddy_arc.lock().await;
-        let service = lock.as_mut().unwrap();
-        service.state.identity.name = name.to_string();
-    }
 
     #[tokio::test]
     async fn existing_multimodal_head_is_unchanged_and_artifact_context_preserves_parts() {
@@ -1258,24 +1257,6 @@ mod tests {
             assert!(artifacts_can_write(&HashSet::from([name.into()])));
         }
         assert!(!artifacts_can_write(&HashSet::from(["cat".into()])));
-    }
-
-    async fn task_memory_test_app(task_id: &str) -> (tempfile::TempDir, AppState, PathBuf) {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let temp = tempfile::tempdir().unwrap();
-        {
-            *gcx.documents_state.workspace_folders.lock().unwrap() =
-                vec![temp.path().to_path_buf()];
-        }
-        let task_dir = temp.path().join(".refact/tasks").join(task_id);
-        tokio::fs::create_dir_all(task_dir.join("memories"))
-            .await
-            .unwrap();
-        tokio::fs::create_dir_all(task_dir.join("documents"))
-            .await
-            .unwrap();
-        let app = AppState::from_gcx(gcx).await;
-        (temp, app, task_dir)
     }
 
     async fn write_task_memory(task_dir: &Path, name: &str, frontmatter: &str, body: &str) {
@@ -2949,7 +2930,7 @@ async fn gather_and_inject_system_context(
         let pulse = app.buddy_event_sink.build_pulse_message().await;
         // A pulse from another project's Buddy never informs this chat's scope.
         let pulse = pulse.filter(|message| {
-            crate::buddy::pulse_inject::pulse_project(message).is_none_or(|project| {
+            pulse_project(message).is_none_or(|project| {
                 let project = std::fs::canonicalize(&project).unwrap_or(project);
                 roots
                     .iter()

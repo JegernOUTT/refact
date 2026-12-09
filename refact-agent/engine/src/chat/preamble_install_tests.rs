@@ -17,12 +17,17 @@ use tokio_util::task::AbortOnDropHandle;
 
 const OTHER_MODE: &str = "other_fixture";
 const OTHER_PROMPT: &str = "OTHER-PROMPT-91c4 a different mode's rules";
-const FOREIGN_PROMPT: &str = "FOREIGN-PROMPT-27aa another project's rules";
 const PROJECT_INSTRUCTION: &str = "PROJECT-INSTRUCTION-b37c run the checks before reporting";
-const PROJECT_MEMORY: &str = "PROJECT-MEMORY-41c2 prefer small focused commits";
 const VANISHING_MODE: &str = "vanishing_fixture";
 
 use super::preamble_hooks::{Hook, Installed, Point};
+// Shared with Buddy's preamble tests, which `refact-buddy` runs with a real Buddy.
+use super::preamble_buddy_fixture::{
+    assert_base_system_prompt, assert_runtime_instruction, available_names, chat,
+    check_reconciliation_wire, finish, governing_system_prompt, provider, provider_with,
+    seed_project_memory, spawn_turn, text, transcript, two_projects, two_projects_cold_b,
+    wire_context, without_availability, FOREIGN_PROMPT, PROJECT_MEMORY,
+};
 use crate::chat::preamble_install_fixture::{
     command, commit_registry, fixture, new_session, project, provider_fixture, provider_with_responses,
     publish, queued_send, register, request_body, wait_for_turn_end, write_mode, Provider, GOVERNED_MODE,
@@ -34,16 +39,6 @@ mod governance;
 
 #[path = "preamble_contract_wire_tests.rs"]
 mod contract_wire;
-
-/// A loopback provider that records every request and answers it with "done".
-async fn provider(app: &AppState, name: &str) -> Provider {
-    provider_with(app, name, false).await
-}
-
-/// `provider`, whose model is offered the chat's tools when `supports_tools`.
-async fn provider_with(app: &AppState, name: &str, supports_tools: bool) -> Provider {
-    provider_with_responses(app, name, supports_tools, None).await
-}
 
 async fn provider_with_empty_first_reply(
     app: &AppState,
@@ -59,45 +54,6 @@ async fn remove_mode(app: &AppState, path: &Path) {
     std::fs::remove_file(path).unwrap();
     invalidate_all_registry_caches(app.gcx.clone()).await;
     publish(app).await;
-}
-
-async fn seed_project_memory(app: &AppState, workspace: &Path) {
-    let path = workspace.join(".refact/knowledge/fixture-lesson.md");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, PROJECT_MEMORY).unwrap();
-    app.gcx.knowledge_index.lock().await.add_card_with_content(
-        KnowledgeCard {
-            id: "fixture-lesson".into(),
-            title: "Fixture lesson".into(),
-            summary: None,
-            description: None,
-            tags: vec!["lesson".into()],
-            filenames: Vec::new(),
-            entities: Vec::new(),
-            related_files: Vec::new(),
-            related_entities: Vec::new(),
-            kind: None,
-            created: Some("2026-01-01".into()),
-            created_at: None,
-            updated: None,
-            file_path: path,
-        },
-        Some(PROJECT_MEMORY),
-    );
-}
-
-/// A chat in `root` whose prompt "hello" is appended without a pinned Send.
-async fn chat(
-    app: &AppState,
-    id: &str,
-    mode: &str,
-    model: &str,
-    include_project_info: bool,
-    root: Option<&Path>,
-) -> Arc<AMutex<ChatSession>> {
-    let mut session = new_session(id, mode, model, include_project_info, root);
-    session.add_message(ChatMessage::new("user".into(), "hello".into()));
-    register(app, session).await
 }
 
 /// Runs `hook` at every installation point of this chat's turns, in whichever task prepares them.
@@ -153,98 +109,6 @@ fn editing(
         }
         .boxed()
     })
-}
-
-/// The queued Send path after the prompt is appended: preparation, then generation.
-fn send(
-    app: &AppState,
-    session: &Arc<AMutex<ChatSession>>,
-) -> futures::future::BoxFuture<'static, ()> {
-    let (app, session) = (app.clone(), session.clone());
-    Box::pin(async move {
-        let enrichment = prepare_session_preamble_and_knowledge(app.clone(), session.clone()).await;
-        start_generation_with_enrichment(app, session, enrichment).await;
-    })
-}
-
-async fn spawn_turn(app: &AppState, session: &Arc<AMutex<ChatSession>>) -> AbortOnDropHandle<()> {
-    AbortOnDropHandle::new(tokio::spawn(send(app, session)))
-}
-
-async fn finish(turn: AbortOnDropHandle<()>) {
-    tokio::time::timeout(TIMEOUT, turn)
-        .await
-        .expect("turn did not finish")
-        .unwrap();
-}
-
-fn text(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|part| part["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
-}
-
-/// The provider request's messages as (role, text).
-fn transcript(request: &Value) -> Vec<(String, String)> {
-    request["messages"]
-        .as_array()
-        .expect("provider request without messages")
-        .iter()
-        .map(|message| {
-            (
-                message["role"].as_str().unwrap_or_default().to_owned(),
-                text(&message["content"]),
-            )
-        })
-        .collect()
-}
-
-fn governing_system_prompt(request: &Value) -> String {
-    let first = &request["messages"][0];
-    assert_eq!(
-        first["role"], "system",
-        "the provider request carries no governing system prompt: {request}"
-    );
-    text(&first["content"])
-}
-
-fn assert_base_system_prompt(request: &Value) {
-    assert_eq!(governing_system_prompt(request), crate::chat::prompts::BASE_SYSTEM_PROMPT);
-    assert_eq!(transcript(request).iter().filter(|(role, _)| role == "system").count(), 1, "{request}");
-}
-
-fn wire_context(request: &Value, context_role: &str) -> String {
-    transcript(request)
-        .into_iter()
-        .filter_map(|(role, text)| (role == context_role).then_some(text))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn assert_runtime_instruction(request: &Value, governing: &str) {
-    assert_base_system_prompt(request);
-    assert!(wire_context(request, "user").contains(governing), "{request}");
-}
-
-fn available_names(request: &Value) -> HashSet<String> {
-    assert_base_system_prompt(request);
-    let context = wire_context(request, "user");
-    context.lines().find_map(|line| line.strip_prefix("Available tools: "))
-        .and_then(|line| line.strip_suffix('.'))
-        .unwrap_or_else(|| panic!("missing named tool availability in {request}"))
-        .split(", ").map(str::to_owned).collect()
-}
-
-fn without_availability(request: &Value) -> Vec<(String, String)> {
-    transcript(request).into_iter().filter(|(role, text)| {
-        !(role == "user" && text.starts_with("## Tool availability\n"))
-    }).collect()
 }
 
 /// The stable head is followed by the pinned mode context and the original user message.
@@ -360,80 +224,7 @@ fn tool_names(reasons: &[PauseReason]) -> Vec<&str> {
 
 #[tokio::test]
 async fn unknown_delivery_continues_with_a_distinct_tool_free_reply() {
-    check_reconciliation_wire(false).await;
-}
-
-#[tokio::test]
-async fn companion_reconciliation_does_not_resend_source_context() {
-    check_reconciliation_wire(true).await;
-}
-
-async fn check_reconciliation_wire(companion: bool) {
-    let (_temp, app, workspace) = fixture().await;
-    write_mode(&workspace, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
-    publish(&app).await;
-    let (responses, rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut provider = provider_with_responses(&app, "reconciliation", true, Some(rx)).await;
-    let session = if companion {
-        let source = chat(&app, "reconciliation-source", GOVERNED_MODE, &provider.model_id, false, Some(&workspace)).await;
-        source.lock().await.add_message(ChatMessage::new("assistant".into(), "PRIVATE-SOURCE-EXCERPT".into()));
-        let id = crate::buddy::companion::get_or_create(app.clone(), "reconciliation-source").await.unwrap().chat_id;
-        let session = crate::chat::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, &id).await.unwrap();
-        let mut live = session.lock().await;
-        live.thread.model = provider.model_id.clone();
-        live.add_message(ChatMessage::new("user".into(), "hello".into()));
-        drop(live);
-        session
-    } else {
-        chat(&app, "reconciliation", GOVERNED_MODE, &provider.model_id, false, Some(&workspace)).await
-    };
-    {
-        let caps = instant_settings::published_caps(&app.gcx).await.unwrap();
-        let mut live = session.lock().await;
-        let mut pin = instant_settings::SendPin::admit(&live, "reconciliation-send", [0; 32]);
-        pin.refresh_before_preparation(&live, Ok(caps));
-        assert_eq!(pin.settings.model_id, live.thread.model);
-        live.attach_send_dispatch(pin);
-    }
-    let reply = |body: &str| format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len(),
-    );
-    let turn = spawn_turn(&app, &session).await;
-    let original = provider.next_request("original reply").await;
-    assert!(transcript(&original).iter().any(|(role, text)| role == "user" && text == "hello"));
-    if companion {
-        assert!(original.to_string().contains("PRIVATE-SOURCE-EXCERPT"), "{original}");
-    }
-    crate::python_tool::workspace::arm_save_fault(&workspace, "ready_timeout");
-    responses.send(reply("data: {\"choices\":[]}\n\n")).unwrap();
-    let follow_up = provider.next_request("independent reconciliation reply").await;
-    let wire = follow_up.to_string();
-    assert!(!wire.contains("hello"), "reconciliation replayed the original prompt");
-    assert!(!wire.contains("PRIVATE-SOURCE-EXCERPT"), "{follow_up}");
-    let turns = transcript(&follow_up);
-    assert_eq!(turns.len(), 2, "the recovery reply must carry only governing instructions and the notice");
-    assert_eq!(turns[0].0, "system");
-    assert!(turns[1].1.contains("Do not replay the interrupted action"));
-    assert!(follow_up.get("tools").is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));
-    assert!(follow_up.get("previous_response_id").is_none());
-    responses.send(reply(concat!(
-        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Check existing results first.\",",
-        "\"tool_calls\":[{\"index\":0,\"id\":\"unexpected-call\",\"type\":\"function\",\"function\":{\"name\":\"cat\",\"arguments\":\"{}\"}}]},",
-        "\"finish_reason\":\"tool_calls\"}]}\n\n", "data: [DONE]\n\n",
-    ))).unwrap();
-    finish(turn).await;
-    let live = session.lock().await;
-    assert_eq!(provider.connections.load(Ordering::SeqCst), 2);
-    assert!(live.runtime.error.is_none());
-    assert!(!live.runtime.paused);
-    assert_eq!(live.messages.iter().filter(|message| message.extra.get("event")
-        .is_some_and(|event| event["payload"]["code"] == "delivery_unknown")).count(), 1);
-    let answer = live.messages.iter().find(|message| message.content.content_text_only() == "Check existing results first.").unwrap();
-    assert!(answer.tool_calls.is_none());
-    assert!(!answer.extra.contains_key(AVAILABILITY_SIGNATURE));
-    assert!(crate::python_tool::workspace::interrupted(&workspace, "ready_timeout"));
-    assert!(!live.messages.iter().any(|message| message.role == "tool"));
+    check_reconciliation_wire(None).await;
 }
 
 #[tokio::test]
@@ -1159,37 +950,6 @@ async fn pending_edit_keeps_the_committed_definition_until_republished() {
     assert_eq!(tool_names(&denials), ["cat"], "{denials:?}");
 }
 
-/// Two open projects: `a` (first, the published fresh-chat scope) and `b`, defining the same
-/// mode with opposite prompts and rules. The catalog lists `cat` and `tree` from `a`.
-async fn two_projects_cold_b() -> (tempfile::TempDir, AppState, PathBuf, PathBuf) {
-    let (temp, app, a) = fixture().await;
-    let b = project(&temp, "project-b");
-    *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![a.clone(), b.clone()];
-    write_mode(
-        &a,
-        GOVERNED_MODE,
-        FOREIGN_PROMPT,
-        &[("cat", "deny"), ("tree", "auto")],
-    );
-    write_mode(
-        &b,
-        GOVERNED_MODE,
-        GOVERNING_PROMPT,
-        &[("cat", "ask"), ("tree", "deny")],
-    );
-    // Publish A without touching B's customization cache: the cold-scope test
-    // holds B's first registry load and expects an immediate refusal.
-    commit_registry(&app, &a).await;
-    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
-    (temp, app, a, b)
-}
-
-async fn two_projects() -> (tempfile::TempDir, AppState, PathBuf, PathBuf) {
-    let (temp, app, a, b) = two_projects_cold_b().await;
-    commit_registry(&app, &b).await;
-    (temp, app, a, b)
-}
-
 #[tokio::test]
 async fn a_chat_in_another_project_resolves_its_own_mode_not_the_published_one() {
     let (_temp, app, _a, b) = two_projects().await;
@@ -1729,68 +1489,6 @@ async fn project_a_memories_are_excluded_from_project_b_initial_and_deferred_con
 
 // ---- P7: the Buddy pulse never waits for Buddy or index writers ----
 
-async fn install_buddy(app: &AppState, root: PathBuf) {
-    let (tx, _) = tokio::sync::broadcast::channel(16);
-    *app.buddy.buddy.lock().await = Some(crate::buddy::actor::BuddyService::new(
-        root,
-        refact_buddy_core::state::default_buddy_state(),
-        refact_buddy_core::settings::BuddySettings::default(),
-        vec![],
-        refact_buddy_core::runtime_queue::RuntimeQueue::new(),
-        tx,
-        None,
-    ));
-}
-
-#[tokio::test]
-async fn buddy_pulse_never_waits_for_an_index_writer() {
-    let (_temp, app, workspace) = fixture().await;
-    write_mode(&workspace, GOVERNED_MODE, GOVERNING_PROMPT, &[]);
-    publish(&app).await;
-    seed_project_memory(&app, &workspace).await;
-    install_buddy(&app, workspace.clone()).await;
-    let mut provider = provider(&app, "buddy-pulse").await;
-    let warm = chat(
-        &app,
-        "buddy-pulse-warm",
-        GOVERNED_MODE,
-        &provider.model_id,
-        true,
-        Some(&workspace),
-    )
-    .await;
-    let turn = spawn_turn(&app, &warm).await;
-    let payload = provider
-        .next_request("a send that builds the pulse")
-        .await
-        .to_string();
-    assert!(payload.contains("PROJECT LESSONS"), "{payload}");
-    finish(turn).await;
-
-    let writer = app.gcx.knowledge_index.lock().await;
-    let held = chat(
-        &app,
-        "buddy-pulse-held",
-        GOVERNED_MODE,
-        &provider.model_id,
-        true,
-        Some(&workspace),
-    )
-    .await;
-    let turn = spawn_turn(&app, &held).await;
-    let request = provider
-        .next_request("a send while an index writer is held")
-        .await;
-    let payload = request.to_string();
-    assert_runtime_instruction(&request, GOVERNING_PROMPT);
-    assert!(
-        payload.contains("PROJECT LESSONS"),
-        "the last pulse was not reused: {payload}"
-    );
-    drop(writer);
-    finish(turn).await;
-}
-
 // ---- Round 3 ----
 
 const LATE_PROMPT: &str = "PUBLISHED-LATE-PROMPT-7b2e";
@@ -2188,262 +1886,6 @@ async fn deferred_memories_stay_pending_when_they_cannot_be_inserted() {
         .messages
         .iter()
         .any(|message| message.content.content_text_only().contains(PROJECT_MEMORY)));
-}
-
-const PERSONA_TEXT: &str = "Personality voice:";
-
-/// A chat's governing prompt in `mode`. With `hold`, the Buddy service is busy from before the
-/// turn starts: for that long, or (`ZERO`) until the request was sent, so a persona in that
-/// request came from the cache and not from the service.
-async fn persona_prompt(
-    app: &AppState,
-    provider: &mut Provider,
-    id: &str,
-    mode: &str,
-    root: &Path,
-    hold: Option<std::time::Duration>,
-) -> String {
-    let session = chat(app, id, mode, &provider.model_id, false, Some(root)).await;
-    let held = match hold {
-        Some(_) => Some(app.buddy.buddy.lock().await),
-        None => None,
-    };
-    let turn = spawn_turn(app, &session).await;
-    let request = match (hold, held) {
-        (Some(release_after), Some(held)) if !release_after.is_zero() => {
-            tokio::time::sleep(release_after).await;
-            drop(held);
-            provider.next_request(id).await
-        }
-        (_, held) => {
-            let request = provider.next_request(id).await;
-            drop(held);
-            request
-        }
-    };
-    finish(turn).await;
-    mode_context(&request)
-}
-
-fn mode_context(request: &Value) -> String {
-    assert_base_system_prompt(request);
-    let messages = without_availability(request);
-    assert_eq!(
-        messages.iter().map(|(role, _)| role.as_str()).collect::<Vec<_>>(),
-        ["system", "user", "user"],
-        "{request}"
-    );
-    assert_eq!(messages[2].1, "hello", "{request}");
-    messages[1].1.clone()
-}
-
-#[tokio::test]
-async fn buddy_persona_never_waits_for_the_buddy_service() {
-    let (_temp, app, workspace) = fixture().await;
-    write_mode(
-        &workspace,
-        "persona_fixture",
-        "PERSONA-PROMPT-c4e1 %BUDDY_PERSONALITY%",
-        &[],
-    );
-    publish(&app).await;
-    install_buddy(&app, workspace.clone()).await;
-    let mut provider = provider(&app, "buddy-persona").await;
-    let warm = persona_prompt(
-        &app,
-        &mut provider,
-        "buddy-persona-warm",
-        "persona_fixture",
-        &workspace,
-        None,
-    )
-    .await;
-    assert!(warm.contains(PERSONA_TEXT), "{warm}");
-    // Busy afterwards: the persona rendered for this project and mode is served at once.
-    let busy = persona_prompt(
-        &app,
-        &mut provider,
-        "buddy-persona",
-        "persona_fixture",
-        &workspace,
-        Some(std::time::Duration::ZERO),
-    )
-    .await;
-    assert!(busy.contains("PERSONA-PROMPT-c4e1"), "{busy}");
-    assert!(
-        busy.contains(PERSONA_TEXT),
-        "a busy service dropped the persona: {busy}"
-    );
-}
-
-#[tokio::test]
-async fn cold_buddy_persona_never_waits_and_a_later_send_can_render_it() {
-    let (temp, app, workspace) = fixture().await;
-    let foreign_root = project(&temp, "cold-persona-foreign");
-    let mode = "cold_persona_fixture";
-    write_mode(&workspace, mode, "COLD-PERSONA %BUDDY_PERSONALITY%", &[]);
-    write_mode(&foreign_root, mode, "FOREIGN-COLD-PERSONA %BUDDY_PERSONALITY%", &[]);
-    commit_registry(&app, &foreign_root).await;
-    publish(&app).await;
-    let mut provider = provider(&app, "cold-persona").await;
-
-    let mut foreign = refact_buddy_core::state::default_buddy_state();
-    foreign.personality.prompt = "FOREIGN-COLD-PERSONA-VOICE".into();
-    let (tx, _) = tokio::sync::broadcast::channel(16);
-    *app.buddy.buddy.lock().await = Some(crate::buddy::actor::BuddyService::new(
-        foreign_root.clone(), foreign, refact_buddy_core::settings::BuddySettings::default(), vec![],
-        refact_buddy_core::runtime_queue::RuntimeQueue::new(), tx, None,
-    ));
-    let foreign = persona_prompt(&app, &mut provider, "cold-persona-foreign", mode, &foreign_root, None).await;
-    assert!(foreign.contains("FOREIGN-COLD-PERSONA-VOICE"), "{foreign}");
-
-    // The first home Send must not take the old cold-path lock, even though the service already
-    // contains its persona and a foreign project's same-mode persona has been committed.
-    install_buddy(&app, workspace.clone()).await;
-    let first = chat(&app, "cold-persona-first", mode, &provider.model_id, false, Some(&workspace)).await;
-    let held = app.buddy.buddy.lock().await;
-    let turn = spawn_turn(&app, &first).await;
-    let request = tokio::time::timeout(std::time::Duration::from_secs(2),
-        provider.next_request("a first Send while the cold Buddy service is still locked"))
-        .await.expect("cold first Send waited on live Buddy");
-    let prompt = mode_context(&request);
-    assert_eq!(prompt.trim(), "COLD-PERSONA", "cold Send borrowed a persona: {prompt}");
-    drop(held);
-    finish(turn).await;
-
-    let available = persona_prompt(&app, &mut provider, "cold-persona-later", mode, &workspace, None).await;
-    assert!(available.contains(PERSONA_TEXT), "cold miss became permanent: {available}");
-    assert!(!available.contains("FOREIGN-COLD-PERSONA-VOICE"), "{available}");
-}
-
-#[tokio::test]
-async fn a_buddy_of_another_project_never_lends_its_persona() {
-    let (_temp, app, a, b) = two_projects().await;
-    write_mode(
-        &b,
-        "foreign_persona_fixture",
-        "B-PERSONA %BUDDY_PERSONALITY%",
-        &[],
-    );
-    invalidate_customization_caches(&app.gcx, false);
-    commit_registry(&app, &b).await;
-    publish(&app).await;
-    install_buddy(&app, a.clone()).await;
-    crate::chat::prompts::clear_buddy_persona_cache_for_tests();
-    let mut provider = provider(&app, "foreign-persona").await;
-    let prompt = persona_prompt(
-        &app,
-        &mut provider,
-        "foreign-persona",
-        "foreign_persona_fixture",
-        &b,
-        None,
-    )
-    .await;
-    assert!(prompt.contains("B-PERSONA"), "{prompt}");
-    assert!(
-        !prompt.contains(PERSONA_TEXT),
-        "project A's Buddy persona governed a B chat: {prompt}"
-    );
-}
-
-#[tokio::test]
-async fn stateless_child_provider_uses_its_parent_scope_not_the_active_project() {
-    const MODE: &str = "scoped_wire_child_mode";
-    const SUBAGENT: &str = "scoped_wire_child_tool";
-    const B_MEMORY: &str = "WIRE-B-MEMORY-1028";
-    let (temp, app, a) = fixture().await;
-    let b = project(&temp, "wire-project-b");
-    // Both projects can send through mandatory Python, but A remains the fresh-chat scope.
-    *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![a.clone(), b.clone()];
-    let mut provider = provider_with(&app, "stateless-child-scope", true).await;
-    for (root, marker, tokens) in [(&a, "WIRE-A", 613), (&b, "WIRE-B", 731)] {
-        let mode = write_mode(root, MODE, &format!("{marker}-SYSTEM %BUDDY_PERSONALITY%"), &[]);
-        if root == &b {
-            let yaml = std::fs::read_to_string(&mode).unwrap()
-                .replace("[cat, tree]", &format!("[cat, tree, {SUBAGENT}]"));
-            std::fs::write(mode, yaml).unwrap();
-        }
-        let subagents = root.join(".refact/subagents");
-        std::fs::create_dir_all(&subagents).unwrap();
-        std::fs::write(
-            subagents.join(format!("{SUBAGENT}.yaml")),
-            format!("schema_version: 1\nid: {SUBAGENT}\ndescription: {marker}-TOOL\nexpose_as_tool: true\nsubchat:\n  model: {}\n  n_ctx: 32768\n  max_new_tokens: {tokens}\n", provider.model_id),
-        ).unwrap();
-    }
-    publish(&app).await;
-    commit_registry(&app, &b).await;
-
-    seed_project_memory(&app, &a).await;
-    let b_card = b.join(".refact/knowledge/wire-b.md");
-    std::fs::create_dir_all(b_card.parent().unwrap()).unwrap();
-    std::fs::write(&b_card, B_MEMORY).unwrap();
-    app.gcx.knowledge_index.lock().await.add_card_with_content(
-        KnowledgeCard {
-            id: "wire-b-memory".into(), title: "B memory".into(), summary: None,
-            description: None, tags: vec!["lesson".into()], filenames: Vec::new(),
-            entities: Vec::new(), related_files: Vec::new(), related_entities: Vec::new(),
-            kind: None, created: Some("2026-01-01".into()), created_at: None, updated: None,
-            file_path: b_card,
-        }, Some(B_MEMORY),
-    );
-
-    // There is one live Buddy service; publish B's persona, then switch the service to A.
-    // Both projects intentionally share the mode, archetype and Buddy identity name.
-    for (root, marker) in [(&b, "WIRE-B"), (&a, "WIRE-A")] {
-        let mut buddy = refact_buddy_core::state::default_buddy_state();
-        buddy.identity.name = "Scoped Wire Buddy".into();
-        buddy.personality.archetype_id = "helper_sprite".into();
-        buddy.personality.prompt = format!("{marker}-PERSONA");
-        let (tx, _) = tokio::sync::broadcast::channel(16);
-        *app.buddy.buddy.lock().await = Some(crate::buddy::actor::BuddyService::new(
-            root.clone(), buddy, refact_buddy_core::settings::BuddySettings::default(), vec![],
-            refact_buddy_core::runtime_queue::RuntimeQueue::new(), tx, None,
-        ));
-        let parent_id = format!("{marker}-parent");
-        let session = chat(&app, &parent_id, MODE, &provider.model_id, false, Some(root)).await;
-        let mut turn = spawn_turn(&app, &session).await;
-        let request = tokio::select! {
-            biased;
-            request = provider.next_request(&parent_id) => request,
-            result = &mut turn => panic!("parent {parent_id} finished before a provider request: {result:?}"),
-        };
-        assert_runtime_instruction(&request, &format!("{marker}-SYSTEM"));
-        assert_runtime_instruction(&request, &format!("{marker}-PERSONA"));
-        finish(turn).await;
-    }
-
-    let parent = Some("WIRE-B-parent".to_owned());
-    let id = "stateless-scope-wire-child";
-    let config = crate::subchat::resolve_subchat_config_with_parent(
-        app.gcx.clone(), SUBAGENT, false, Some(id.into()), None, parent.clone(), None, parent,
-        Some(vec![SUBAGENT.into()]), 1, true, None, MODE.into(), None, None, None, None, None, 1,
-    ).await.unwrap();
-    let mut child = {
-        let gcx = app.gcx.clone();
-        AbortOnDropHandle::new(tokio::spawn(async move {
-            crate::subchat::run_subchat(gcx, vec![ChatMessage::new("user".into(), "child question".into())], config).await
-        }))
-    };
-    let request = tokio::select! {
-        biased;
-        request = provider.next_request("the bound stateless child") => request,
-        result = &mut child => panic!("stateless child finished before a provider request: {:?}", result.map(|result| result.map(|_| ()))),
-    };
-    assert_base_system_prompt(&request);
-    let context = wire_context(&request, "user");
-    assert_eq!(context.matches("WIRE-B-SYSTEM").count(), 1, "{request}");
-    assert_eq!(context.matches("WIRE-B-PERSONA").count(), 1, "{request}");
-    assert_eq!(request["max_tokens"], 731, "{request}");
-    assert_eq!(request["tools"], json!(crate::tools::tools_list::provider_tool_specs(true)));
-    assert!(available_names(&request).contains(SUBAGENT), "{request}");
-    let wire = request.to_string();
-    assert!(wire.contains(B_MEMORY), "{request}");
-    assert!(!wire.contains("WIRE-A-") && !wire.contains(PROJECT_MEMORY), "{request}");
-    assert!(child.await.unwrap().unwrap().messages.iter().any(|message|
-        message.role == "assistant" && message.content.content_text_only().contains("done")
-    ));
-    assert!(app.chat.sessions.committed_session(id).is_none());
 }
 
 

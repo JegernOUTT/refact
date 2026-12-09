@@ -1,11 +1,12 @@
 //! Test-only production AppState/router worker and HTTP acceptance controller.
 //! Both run inside the shell launcher's default-deny OS network namespace.
+use refact_buddy::buddy::slot::BuddySlotExt;
 use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
 
 use refact_buddy_core::operator_types::{ProjectIdentity, WorkerIdentity};
+use refact_buddy::buddy::{actor::BuddyService, outcome_runtime::OutcomeRuntime};
 use refact_lsp::{
     app_state::AppState,
-    buddy::{actor::BuddyService, outcome_runtime::OutcomeRuntime},
     global_context::{create_global_context, CommandLine},
 };
 use refact_runtime_api::event_bus::{Identity, Scope, Topic};
@@ -102,6 +103,7 @@ async fn serve() -> TestResult {
     refact_tools::install();
     refact_integrations_rt::install();
     refact_agents_rt::install();
+    refact_buddy::install();
     let (gcx, _shutdown_receiver) = create_global_context(cache, config, cmd).await?;
     refact_lsp::privacy::initialize_privacy(gcx.clone()).await?;
     let app = AppState::from_gcx(gcx.clone()).await;
@@ -117,7 +119,7 @@ async fn serve() -> TestResult {
     let (tx, _) = tokio::sync::broadcast::channel(32);
     let mut buddy = BuddyService::new(
         root.into(),
-        refact_lsp::buddy::state::default_buddy_state(),
+        refact_buddy::buddy::state::default_buddy_state(),
         Default::default(),
         vec![],
         Default::default(),
@@ -130,7 +132,7 @@ async fn serve() -> TestResult {
     assert!(!buddy.operator_features.improvement);
     assert!(!buddy.operator_features.editorial);
     buddy.outcome_runtime = Some(runtime.clone());
-    *app.buddy.buddy.lock().await = Some(buddy);
+    *app.buddy.buddy.service().lock().await = Some(buddy);
     let restored = refact_lsp::chat::try_restore_session_if_trajectory_exists(
         app.clone(),
         &app.chat.sessions,
@@ -162,7 +164,7 @@ async fn serve() -> TestResult {
         let session = Arc::new(tokio::sync::Mutex::new(session));
         app.chat.sessions.write().await.insert("b02-native".into(), session);
     }
-    refact_lsp::buddy::start_event_bus_for_operator_worker(&app.gcx).await;
+    refact_buddy::buddy::start_event_bus_for_operator_worker(&app.gcx).await;
     let router = refact_lsp::http::routers::make_refact_http_server(app);
     let listener = std::net::TcpListener::bind("127.0.0.1:39191")?;
     listener.set_nonblocking(true)?;
@@ -307,7 +309,7 @@ async fn stop(mut child: tokio::process::Child) -> TestResult {
 // All lifecycle IPC is private scratch filesystem state, not an added production API.
 async fn browser_controller(client: &reqwest::Client) -> TestResult {
     use refact_buddy_core::operator_types::{ArtifactRevision, WorkItem};
-    use refact_lsp::buddy::{
+    use refact_buddy::buddy::{
         desk_actions::{attach_resource_action, WorkActionOrigin},
         operator_store::OperatorStore,
     };

@@ -4,6 +4,9 @@ name: Engine Performance
 # and IO. They are excluded from the correctness gate by the `perf-tests`
 # feature and run here instead, single-threaded so the measurements mean
 # something. Linux only: the CPU and IO counters are cfg(target_os = "linux").
+# The full soak starts Buddy, which core's own tests cannot install, so its
+# fixture runs from refact-app, which installs every runtime the binary does;
+# its Buddy-never-starts case has a process of its own (full_soak_without_buddy).
 
 on:
   workflow_call:
@@ -118,6 +121,14 @@ jobs:
           cargo test -p refact-lsp --lib --features perf-tests -- coordination:: --ignored --test-threads=1 --nocapture 2>&1 | tee coordination-output.txt
           python3 ../../tools/dev/ci_tests.py verify-output coordination-output.txt
 
+      - name: Run full soak benchmark
+        shell: bash
+        run: |
+          export GITHUB_SHA="$REFACT_SOURCE_SHA"
+          set -o pipefail
+          cargo test -p refact-app --features perf-tests --test full_soak --test full_soak_without_buddy -- chat::perf_harness --include-ignored --test-threads=1 --nocapture 2>&1 | tee full-soak-output.txt
+          python3 ../../tools/dev/ci_tests.py verify-output full-soak-output.txt
+
       - name: Retain benchmark comparison evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -126,5 +137,6 @@ jobs:
           path: |
             refact-agent/engine/test-output.txt
             refact-agent/engine/coordination-output.txt
+            refact-agent/engine/full-soak-output.txt
             refact-agent/engine/target/*benchmark*.json
           if-no-files-found: error

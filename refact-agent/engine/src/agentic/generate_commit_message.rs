@@ -18,7 +18,7 @@ const COMMIT_MESSAGE_TITLE_MAX_CHARS: usize = 80;
 
 fn commit_message_proposal_title(message: &str) -> String {
     let subject = message.lines().next().unwrap_or("").trim();
-    let redacted = crate::buddy::actor::redact_sensitive(subject);
+    let redacted = refact_core::string_utils::redact_sensitive(subject);
     let normalized = redacted
         .chars()
         .map(|character| {
@@ -65,8 +65,8 @@ fn commit_message_input_fingerprint(diff: &str, prompt: &Option<String>) -> Stri
 
 fn commit_message_report(
     result: &Result<String, String>,
-) -> crate::buddy::workflows::WorkflowReport {
-    use crate::buddy::outcome_runtime::{terminal_from_workflow_result, WorkflowTerminal};
+) -> crate::wiring::buddy::WorkflowReport {
+    use refact_buddy_core::workflows::{terminal_from_workflow_result, WorkflowTerminal};
 
     let (body, terminal) = match result {
         Ok(message) if !message.trim().is_empty() => (message.clone(), WorkflowTerminal::Completed),
@@ -75,11 +75,11 @@ fn commit_message_report(
             WorkflowTerminal::Inconclusive,
         ),
         Err(error) => (
-            crate::buddy::workflows::workflow_failure_report(SUBAGENT_ID, error, None).summary,
+            refact_buddy_core::workflows::workflow_failure_report(SUBAGENT_ID, error, None).summary,
             terminal_from_workflow_result(&Err(error.clone())),
         ),
     };
-    crate::buddy::workflows::WorkflowReport {
+    crate::wiring::buddy::WorkflowReport {
         title: result
             .as_ref()
             .map(|message| commit_message_proposal_title(message))
@@ -140,7 +140,7 @@ async fn generate_commit_message_by_diff_with_abort_body(
     let gcx2 = gcx.clone();
     let parent_chat_id = parent_chat_id.map(|id| id.to_string());
     let input_fingerprint = commit_message_input_fingerprint(&diff, &commit_message_prompt);
-    crate::buddy::workflows::buddy_wrap_workflow_report(
+    crate::wiring::buddy::wrap_workflow_report(
         crate::app_state::AppState::from_gcx(gcx).await,
         "commit_message",
         "📦",
@@ -148,7 +148,7 @@ async fn generate_commit_message_by_diff_with_abort_body(
         |msg: &String| {
             commit_message_proposal_title(msg)
         },
-        crate::buddy::workflows::WorkflowReportScope {
+        crate::wiring::buddy::WorkflowReportScope {
             observed_scope: "Commit-message proposal generation only from the supplied diff and custom prompt; no commit created, no changes applied, and no verification performed.".into(),
             input_fingerprint,
         },
@@ -301,7 +301,7 @@ pub async fn _generate_commit_message_for_projects(
 #[cfg(test)]
 mod operator_report_tests {
     use super::*;
-    use crate::buddy::outcome_runtime::WorkflowTerminal;
+    use refact_buddy_core::workflows::WorkflowTerminal;
 
     #[test]
     fn completed_proposal_retains_body_without_claiming_a_commit() {

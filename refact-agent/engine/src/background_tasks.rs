@@ -247,7 +247,7 @@ pub async fn start_full_soak_background_tasks(gcx: Arc<GlobalContext>) -> Backgr
                 let gcx = gcx.clone();
                 async move {
                     let app = crate::app_state::AppState::from_gcx(gcx).await;
-                    crate::buddy::actor::buddy_background_task(app).await
+                    crate::wiring::buddy::background_task(app).await
                 }
             }),
         ],
@@ -315,7 +315,7 @@ pub async fn start_background_tasks(
                 gcx.clone(),
                 cache_maintenance_app,
             )),
-            tokio::spawn(crate::trajectory_memos::trajectory_memos_background_task(
+            tokio::spawn(crate::wiring::buddy::trajectory_memos_task(
                 gcx.clone(),
             )),
             crate::chat::notifications::spawn_notification_subscriber(gcx.clone()),
@@ -370,7 +370,7 @@ pub async fn start_background_tasks(
                 let gcx = gcx.clone();
                 async move {
                     let app = crate::app_state::AppState::from_gcx(gcx).await;
-                    crate::buddy::actor::buddy_background_task(app).await
+                    crate::wiring::buddy::background_task(app).await
                 }
             }),
         ],

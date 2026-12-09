@@ -504,8 +504,8 @@ async fn installation_producer(
     #[cfg(target_os = "linux")]
     {
         let result: Result<serde_json::Value, String> = async {
-            use refact_lsp::buddy::{resource_execution::*, action_execution::*, improvement::installation::*};
-            use refact_lsp::buddy::resources::AsyncResourceAdapter;
+            use refact_buddy::buddy::{resource_execution::*, action_execution::*, improvement::installation::*};
+            use refact_buddy::buddy::resources::AsyncResourceAdapter;
             use refact_buddy_core::operator_types::*;
             let _execution = execution_gate().lock().await;
             let update = state.update_state.lock().await;
@@ -515,7 +515,7 @@ async fn installation_producer(
             let entry = registry.get(&id).ok_or("registered project unavailable")?;
             let project = ProjectIdentity { project_id: entry.id.clone(), canonical_root: entry.root.to_string_lossy().into_owned() };
             let worker = WorkerIdentity { worker_id: "daemon-native-installer".into(), engine_instance_id: format!("daemon:{}:{}", std::process::id(), state.started_at_ms), epoch: state.started_at_ms };
-            let runtime = refact_lsp::buddy::outcome_runtime::OutcomeRuntime::open(&entry.root, project, worker).map_err(|e| e.to_string())?;
+            let runtime = refact_buddy::buddy::outcome_runtime::OutcomeRuntime::open(&entry.root, project, worker).map_err(|e| e.to_string())?;
             let result = async {
                 if let Some(mut spec) = spec {
                     let reference = spec.parameter_ref.clone().ok_or("draft missing")?;
@@ -539,8 +539,8 @@ async fn installation_producer(
                     let key = request.prepared_hash.clone();
                     let user = state.config.auth.username.clone().ok_or("user unavailable")?;
                     runtime.with_store(move |s| {
-                        let value = s.get_document::<serde_json::Value>("prepared_action", &key)?.ok_or(refact_lsp::buddy::operator_store::OperatorStoreError::Conflict("preparation missing"))?.value;
-                        if value["daemon_prepared_by"].as_str() != Some(user.as_str()) || value["daemon_preparation_version"] != 1 { return Err(refact_lsp::buddy::operator_store::OperatorStoreError::Conflict("daemon user preparation required")); }
+                        let value = s.get_document::<serde_json::Value>("prepared_action", &key)?.ok_or(refact_buddy::buddy::operator_store::OperatorStoreError::Conflict("preparation missing"))?.value;
+                        if value["daemon_prepared_by"].as_str() != Some(user.as_str()) || value["daemon_preparation_version"] != 1 { return Err(refact_buddy::buddy::operator_store::OperatorStoreError::Conflict("daemon user preparation required")); }
                         Ok(())
                     }).await.map_err(|e| e.to_string())?;
                     validate_prepared_draft(&runtime, &prepared).await?;
@@ -604,8 +604,8 @@ async fn host_release_producer(
     #[cfg(target_os = "linux")]
     {
         let result: Result<serde_json::Value, String> = async {
-            use refact_lsp::buddy::{resource_execution::*, action_execution::*, improvement::installation::{NativeRequest, release::*}};
-            use refact_lsp::buddy::resources::AsyncResourceAdapter;
+            use refact_buddy::buddy::{resource_execution::*, action_execution::*, improvement::installation::{NativeRequest, release::*}};
+            use refact_buddy::buddy::resources::AsyncResourceAdapter;
             use refact_buddy_core::operator_types::*;
             let _execution = execution_gate().lock().await;
             let update = state.update_state.lock().await;
@@ -615,7 +615,7 @@ async fn host_release_producer(
             let entry = registry.get(&id).ok_or("registered project unavailable")?;
             let project = ProjectIdentity { project_id: entry.id.clone(), canonical_root: entry.root.to_string_lossy().into_owned() };
             let worker = WorkerIdentity { worker_id: "daemon-native-host-release".into(), engine_instance_id: format!("daemon:{}:{}", std::process::id(), state.started_at_ms), epoch: state.started_at_ms };
-            let runtime = refact_lsp::buddy::outcome_runtime::OutcomeRuntime::open(&entry.root, project, worker).map_err(|e| e.to_string())?;
+            let runtime = refact_buddy::buddy::outcome_runtime::OutcomeRuntime::open(&entry.root, project, worker).map_err(|e| e.to_string())?;
             let result = async {
                 if let Some(mut spec) = spec {
                     let reference = spec.parameter_ref.clone().ok_or("draft missing")?;
@@ -639,8 +639,8 @@ async fn host_release_producer(
                     let key = request.prepared_hash.clone();
                     let user = state.config.auth.username.clone().ok_or("user unavailable")?;
                     runtime.with_store(move |s| {
-                        let value = s.get_document::<serde_json::Value>("prepared_action", &key)?.ok_or(refact_lsp::buddy::operator_store::OperatorStoreError::Conflict("preparation missing"))?.value;
-                        if value["daemon_prepared_by"].as_str() != Some(user.as_str()) || value["daemon_preparation_version"] != 1 { return Err(refact_lsp::buddy::operator_store::OperatorStoreError::Conflict("daemon user preparation required")); }
+                        let value = s.get_document::<serde_json::Value>("prepared_action", &key)?.ok_or(refact_buddy::buddy::operator_store::OperatorStoreError::Conflict("preparation missing"))?.value;
+                        if value["daemon_prepared_by"].as_str() != Some(user.as_str()) || value["daemon_preparation_version"] != 1 { return Err(refact_buddy::buddy::operator_store::OperatorStoreError::Conflict("daemon user preparation required")); }
                         Ok(())
                     }).await.map_err(|e| e.to_string())?;
                     validate_prepared_draft(&runtime, &prepared).await?;
@@ -686,22 +686,22 @@ async fn observe_candidate_installation(
     #[cfg(target_os = "linux")]
     {
         let result: Result<serde_json::Value, String> = async {
-            use refact_lsp::buddy::improvement::installation::*;
-            let _execution = refact_lsp::buddy::resource_execution::execution_gate().lock().await;
+            use refact_buddy::buddy::improvement::installation::*;
+            let _execution = refact_buddy::buddy::resource_execution::execution_gate().lock().await;
             let _drained = state.supervisor.installation_drained().await?;
             let registry = state.projects.read().await;
             let entry = registry.get(&id).ok_or("registered project unavailable")?;
             let project = refact_buddy_core::operator_types::ProjectIdentity { project_id: entry.id.clone(), canonical_root: entry.root.to_string_lossy().into_owned() };
             let generation = format!("daemon:{}:{}", std::process::id(), state.started_at_ms);
             let worker = refact_buddy_core::operator_types::WorkerIdentity { worker_id: "daemon-native-installer".into(), engine_instance_id: generation.clone(), epoch: state.started_at_ms };
-            let runtime = refact_lsp::buddy::outcome_runtime::OutcomeRuntime::open(&entry.root, project, worker).map_err(|e| e.to_string())?;
+            let runtime = refact_buddy::buddy::outcome_runtime::OutcomeRuntime::open(&entry.root, project, worker).map_err(|e| e.to_string())?;
             let running = refact_self_update::candidate_install::running_digest();
             let result = match running {
                 Err(error) => Err(error),
                 Ok(running) => runtime.with_store(move |s| {
-                    let stored = s.get_document::<InstallationRecord>(NAMESPACE, &hash)?.ok_or(refact_lsp::buddy::operator_store::OperatorStoreError::Conflict("installation record missing"))?;
+                    let stored = s.get_document::<InstallationRecord>(NAMESPACE, &hash)?.ok_or(refact_buddy::buddy::operator_store::OperatorStoreError::Conflict("installation record missing"))?;
                     let mut record = stored.value;
-                    if refact_lsp::buddy::improvement::installation::reconcile_running(&mut record, &generation, &running) {
+                    if refact_buddy::buddy::improvement::installation::reconcile_running(&mut record, &generation, &running) {
                         s.put_reserved_document("native_installation", &hash, NAMESPACE, &hash, &record, Some(stored.revision))?;
                     }
                     Ok(json!({"native_observation": record, "workers_upgrade_verified": false, "restart_dispatched": false}))
@@ -721,7 +721,7 @@ async fn candidate_installation(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     axum::extract::Path(id): axum::extract::Path<String>,
     headers: HeaderMap,
-    Json(request): Json<refact_lsp::buddy::improvement::installation::NativeRequest>,
+    Json(request): Json<refact_buddy::buddy::improvement::installation::NativeRequest>,
 ) -> Response {
     if !buddy_user_authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -748,9 +748,9 @@ async fn candidate_installation(
 async fn consume_candidate_installation(
     state: Arc<DaemonState>,
     id: String,
-    request: refact_lsp::buddy::improvement::installation::NativeRequest,
+    request: refact_buddy::buddy::improvement::installation::NativeRequest,
 ) -> Result<serde_json::Value, String> {
-    use refact_lsp::buddy::{improvement::installation::*, resource_execution::*, action_execution::*};
+    use refact_buddy::buddy::{improvement::installation::*, resource_execution::*, action_execution::*};
     let _execution = execution_gate().lock().await;
     let _update = state.update_state.lock().await;
     if state.is_shutting_down() || update_phase_active(&_update.phase) {
@@ -770,7 +770,7 @@ async fn consume_candidate_installation(
     };
     // Existing OperatorStore exclusive owner lock prevents opening a live evaluator.
     let runtime =
-        refact_lsp::buddy::outcome_runtime::OutcomeRuntime::open(&entry.root, project, worker.clone())
+        refact_buddy::buddy::outcome_runtime::OutcomeRuntime::open(&entry.root, project, worker.clone())
             .map_err(|e| e.to_string())?;
     let result = async {
         let prepared = load_prepared(&runtime, request.prepared_hash.clone()).await?;
@@ -778,7 +778,7 @@ async fn consume_candidate_installation(
         let grant = load_grant(&runtime, request.grant_id.clone()).await.map_err(|e| e.to_string())?.ok_or("grant unavailable")?;
         if !daemon_grant(&grant, &request.grant_id) || !grant.authorize(&prepared.spec, &grant.requester, grant.decision.as_ref()) { return Err("explicit exact daemon user grant unavailable".into()); }
         let key = prepared.spec_hash.clone();
-        runtime.with_store(move |s| refact_lsp::buddy::desk_actions::validate_resource_origin(s, &key)).await.map_err(|e| e.to_string())?;
+        runtime.with_store(move |s| refact_buddy::buddy::desk_actions::validate_resource_origin(s, &key)).await.map_err(|e| e.to_string())?;
         let action = ActionRequest {
             execution_id: format!("native-install:{}", request.prepared_hash), idempotency_key: format!("native-install:{}", request.prepared_hash),
             spec: prepared.spec.clone(), bound_parameter_ref: prepared.bound_parameter_ref,
@@ -795,8 +795,8 @@ async fn consume_candidate_installation(
             let key = request.prepared_hash.clone();
             let generation = format!("daemon:{}:{}", std::process::id(), state.started_at_ms);
             runtime.with_store(move |s| {
-                let stored = s.get_document::<InstallationRecord>(NAMESPACE, &key)?.ok_or(refact_lsp::buddy::operator_store::OperatorStoreError::Conflict("restart record missing"))?;
-                if stored.value.restart_intent_generation.is_some() { return Err(refact_lsp::buddy::operator_store::OperatorStoreError::Conflict("restart already dispatched or outcome unknown")); }
+                let stored = s.get_document::<InstallationRecord>(NAMESPACE, &key)?.ok_or(refact_buddy::buddy::operator_store::OperatorStoreError::Conflict("restart record missing"))?;
+                if stored.value.restart_intent_generation.is_some() { return Err(refact_buddy::buddy::operator_store::OperatorStoreError::Conflict("restart already dispatched or outcome unknown")); }
                 let mut record = stored.value;
                 record.restart_intent_generation = Some(generation);
                 record.phase = "restart_dispatch_outcome_unknown".into();
@@ -840,16 +840,16 @@ async fn gui_owner_observation(
     #[cfg(target_os = "linux")]
     {
         native_control_response(async {
-        use refact_lsp::buddy::improvement::{self, artifacts};
-        let _execution = refact_lsp::buddy::resource_execution::execution_gate().lock().await;
+        use refact_buddy::buddy::improvement::{self, artifacts};
+        let _execution = refact_buddy::buddy::resource_execution::execution_gate().lock().await;
         let _drained = state.supervisor.installation_drained().await?;
         let registry = state.projects.read().await;
         let entry = registry.get(&id).ok_or("registered project unavailable")?;
         let project = refact_buddy_core::operator_types::ProjectIdentity { project_id: entry.id.clone(), canonical_root: entry.root.to_string_lossy().into_owned() };
-        let store = refact_lsp::buddy::operator_store::OperatorStore::open(&entry.root, &project).map_err(|e| e.to_string())?;
+        let store = refact_buddy::buddy::operator_store::OperatorStore::open(&entry.root, &project).map_err(|e| e.to_string())?;
         let gui = improvement::candidate(&store, &request.gui_candidate_id).map_err(|e| e.to_string())?.value;
         let owner = improvement::candidate(&store, &request.owner_candidate_id).map_err(|e| e.to_string())?.value;
-        if refact_lsp::buddy::improvement_evaluation::digest(&gui).map_err(|e| e.to_string())? != request.gui_candidate_digest || refact_lsp::buddy::improvement_evaluation::digest(&owner).map_err(|e| e.to_string())? != request.owner_candidate_digest { return Err("candidate binding changed".into()); }
+        if refact_buddy::buddy::improvement_evaluation::digest(&gui).map_err(|e| e.to_string())? != request.gui_candidate_digest || refact_buddy::buddy::improvement_evaluation::digest(&owner).map_err(|e| e.to_string())? != request.owner_candidate_digest { return Err("candidate binding changed".into()); }
         let binding = artifacts::gui_owner_binding(&store, &gui, &owner).map_err(|e| format!("{e:?}"))?;
         let observation = if binding.required_owner == "daemon_engine" { Some(artifacts::observe_daemon_gui(&binding).map_err(|e| format!("{e:?}"))?) } else { None };
         Ok(json!({"binding": binding, "native_observation": observation, "browser_loaded_verified": false, "standalone_install_supported": false}))
@@ -879,7 +879,7 @@ async fn preview_operator_policy(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     axum::extract::Path(id): axum::extract::Path<String>,
     headers: HeaderMap,
-    Json(proposal): Json<refact_lsp::http::routers::v1::buddy_observability::PolicyProposal>,
+    Json(proposal): Json<refact_buddy::http::routers::v1::buddy_observability::PolicyProposal>,
 ) -> Response {
     if !buddy_user_authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -894,9 +894,9 @@ async fn preview_operator_policy(
         let root = entry.root.clone();
         let worker = native_controller_worker(&state, "daemon-native-policy-controller");
         tokio::task::spawn_blocking(move || {
-            let (before, charge) = refact_lsp::buddy::operator_store::OperatorStore::read_document_policy_snapshot(&root, &project)
+            let (before, charge) = refact_buddy::buddy::operator_store::OperatorStore::read_document_policy_snapshot(&root, &project)
                 .map_err(|e| e.to_string())?;
-            let preview = refact_lsp::http::routers::v1::buddy_observability::preview_policy_control_from_snapshot(
+            let preview = refact_buddy::http::routers::v1::buddy_observability::preview_policy_control_from_snapshot(
                 before, charge, project, worker, proposal,
             ).map_err(|e| e.to_string())?;
             Ok(json!(preview))
@@ -909,15 +909,15 @@ async fn confirm_operator_policy(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     axum::extract::Path(id): axum::extract::Path<String>,
     headers: HeaderMap,
-    Json(request): Json<refact_lsp::http::routers::v1::buddy_observability::PolicyConfirmation>,
+    Json(request): Json<refact_buddy::http::routers::v1::buddy_observability::PolicyConfirmation>,
 ) -> Response {
     if !buddy_user_authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let result = async {
-        use refact_lsp::buddy::operator_store::OperatorStore;
+        use refact_buddy::buddy::operator_store::OperatorStore;
         use refact_buddy_core::operator_types::*;
-        let _execution = refact_lsp::buddy::resource_execution::execution_gate()
+        let _execution = refact_buddy::buddy::resource_execution::execution_gate()
             .lock()
             .await;
         let update = state.update_state.lock().await;
@@ -953,7 +953,7 @@ async fn confirm_operator_policy(
             OperatorStore::read_document_policy_snapshot(&root, &project)
                 .map_err(|e| e.to_string())?;
             let mut store = OperatorStore::open(&root, &project).map_err(|e| e.to_string())?;
-            let record = refact_lsp::http::routers::v1::buddy_observability::confirm_policy_control(
+            let record = refact_buddy::http::routers::v1::buddy_observability::confirm_policy_control(
                 &mut store, &project, &worker, requester, request,
             )
             .map_err(|e| e.to_string())?;
@@ -967,17 +967,17 @@ async fn confirm_operator_policy(
 }
 
 enum HostReleaseControl {
-    Dispatch(refact_lsp::buddy::improvement::installation::NativeRequest),
-    Artifact(refact_lsp::buddy::improvement::installation::NativeRequest),
-    Receipt(refact_lsp::buddy::improvement::installation::release::HostReleaseReceipt),
-    Observe(refact_lsp::buddy::improvement::installation::release::HostRunningObservation),
+    Dispatch(refact_buddy::buddy::improvement::installation::NativeRequest),
+    Artifact(refact_buddy::buddy::improvement::installation::NativeRequest),
+    Receipt(refact_buddy::buddy::improvement::installation::release::HostReleaseReceipt),
+    Observe(refact_buddy::buddy::improvement::installation::release::HostRunningObservation),
 }
 
 async fn dispatch_host_release(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     axum::extract::Path(id): axum::extract::Path<String>,
     headers: HeaderMap,
-    Json(request): Json<refact_lsp::buddy::improvement::installation::NativeRequest>,
+    Json(request): Json<refact_buddy::buddy::improvement::installation::NativeRequest>,
 ) -> Response {
     host_release_control(state, id, headers, HostReleaseControl::Dispatch(request)).await
 }
@@ -986,7 +986,7 @@ async fn artifact_host_release(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     axum::extract::Path(id): axum::extract::Path<String>,
     headers: HeaderMap,
-    Json(request): Json<refact_lsp::buddy::improvement::installation::NativeRequest>,
+    Json(request): Json<refact_buddy::buddy::improvement::installation::NativeRequest>,
 ) -> Response {
     host_release_control(state, id, headers, HostReleaseControl::Artifact(request)).await
 }
@@ -995,7 +995,7 @@ async fn receipt_host_release(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     axum::extract::Path(id): axum::extract::Path<String>,
     headers: HeaderMap,
-    Json(request): Json<refact_lsp::buddy::improvement::installation::release::HostReleaseReceipt>,
+    Json(request): Json<refact_buddy::buddy::improvement::installation::release::HostReleaseReceipt>,
 ) -> Response {
     host_release_control(state, id, headers, HostReleaseControl::Receipt(request)).await
 }
@@ -1004,19 +1004,19 @@ async fn observe_host_release(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     axum::extract::Path(id): axum::extract::Path<String>,
     headers: HeaderMap,
-    Json(request): Json<refact_lsp::buddy::improvement::installation::release::HostRunningObservation>,
+    Json(request): Json<refact_buddy::buddy::improvement::installation::release::HostRunningObservation>,
 ) -> Response {
     host_release_control(state, id, headers, HostReleaseControl::Observe(request)).await
 }
 
 #[cfg(target_os = "linux")]
 fn host_release_user_binding(
-    store: &refact_lsp::buddy::operator_store::OperatorStore,
-    native: &refact_lsp::buddy::improvement::installation::NativeRequest,
+    store: &refact_buddy::buddy::operator_store::OperatorStore,
+    native: &refact_buddy::buddy::improvement::installation::NativeRequest,
     user: &str,
-) -> Result<(), refact_lsp::buddy::operator_store::OperatorStoreError> {
-    use refact_lsp::buddy::operator_store::OperatorStoreError;
-    use refact_lsp::buddy::resource_execution::{ExactActionGrant, ResourceDocument};
+) -> Result<(), refact_buddy::buddy::operator_store::OperatorStoreError> {
+    use refact_buddy::buddy::operator_store::OperatorStoreError;
+    use refact_buddy::buddy::resource_execution::{ExactActionGrant, ResourceDocument};
     let preparation = store
         .get_document::<serde_json::Value>("prepared_action", &native.prepared_hash)?
         .ok_or(OperatorStoreError::Conflict("native preparation missing"))?;
@@ -1029,7 +1029,7 @@ fn host_release_user_binding(
         || preparation.value["daemon_preparation_version"] != 1
         || grant.requester.source_id != user
         || grant.spec_hash != native.prepared_hash
-        || !refact_lsp::buddy::improvement::installation::daemon_grant(&grant, &native.grant_id)
+        || !refact_buddy::buddy::improvement::installation::daemon_grant(&grant, &native.grant_id)
     {
         return Err(OperatorStoreError::Conflict(
             "same native user preparation and grant required",
@@ -1055,9 +1055,9 @@ async fn host_release_control(
     #[cfg(target_os = "linux")]
     {
         let result = async {
-            use refact_lsp::buddy::improvement::installation::{NativeRequest, release};
-            use refact_lsp::buddy::operator_store::OperatorStoreError;
-            use refact_lsp::buddy::resource_execution::*;
+            use refact_buddy::buddy::improvement::installation::{NativeRequest, release};
+            use refact_buddy::buddy::operator_store::OperatorStoreError;
+            use refact_buddy::buddy::resource_execution::*;
             let _execution = execution_gate().lock().await;
             let update = state.update_state.lock().await;
             if state.is_shutting_down() || update_phase_active(&update.phase) {
@@ -1071,7 +1071,7 @@ async fn host_release_control(
             };
             let worker = native_controller_worker(&state, "daemon-native-host-release");
             let user = state.config.auth.username.clone().ok_or("user unavailable")?;
-            let runtime = refact_lsp::buddy::outcome_runtime::OutcomeRuntime::open(&entry.root, project, worker)
+            let runtime = refact_buddy::buddy::outcome_runtime::OutcomeRuntime::open(&entry.root, project, worker)
                 .map_err(|e| e.to_string())?;
             let result = match control {
                 HostReleaseControl::Dispatch(native) => execute_host_release(&runtime, native, user).await,
@@ -1109,13 +1109,13 @@ async fn host_release_control(
 
 #[cfg(target_os = "linux")]
 async fn execute_host_release(
-    runtime: &refact_lsp::buddy::outcome_runtime::OutcomeRuntime,
-    native: refact_lsp::buddy::improvement::installation::NativeRequest,
+    runtime: &refact_buddy::buddy::outcome_runtime::OutcomeRuntime,
+    native: refact_buddy::buddy::improvement::installation::NativeRequest,
     user: String,
 ) -> Result<serde_json::Value, String> {
-    use refact_lsp::buddy::action_execution::*;
-    use refact_lsp::buddy::improvement::installation::release;
-    use refact_lsp::buddy::resource_execution::*;
+    use refact_buddy::buddy::action_execution::*;
+    use refact_buddy::buddy::improvement::installation::release;
+    use refact_buddy::buddy::resource_execution::*;
     let binding = native.clone();
     runtime
         .with_store(move |store| host_release_user_binding(store, &binding, &user))
@@ -1132,7 +1132,7 @@ async fn execute_host_release(
     }
     let key = native.prepared_hash.clone();
     runtime
-        .with_store(move |store| refact_lsp::buddy::desk_actions::validate_resource_origin(store, &key))
+        .with_store(move |store| refact_buddy::buddy::desk_actions::validate_resource_origin(store, &key))
         .await
         .map_err(|e| e.to_string())?;
     let action = ActionRequest {
@@ -1936,7 +1936,7 @@ mod tests {
 
     #[tokio::test]
     async fn policy_router_preview_no_documents_and_exact_raise_replay() {
-        use refact_lsp::buddy::operator_store::OperatorStore;
+        use refact_buddy::buddy::operator_store::OperatorStore;
         let (_dir, state, project) = native_router_fixture().await;
         let root = std::path::Path::new(&project.canonical_root);
         drop(OperatorStore::open(root, &project).unwrap());
@@ -2025,7 +2025,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn host_release_router_native_prepare_grant_bind_same_worker() {
-        use refact_lsp::buddy::{operator_store::OperatorStore, improvement::installation::release::*};
+        use refact_buddy::buddy::{operator_store::OperatorStore, improvement::installation::release::*};
         use refact_buddy_core::operator_types::*;
         let (_dir, state, project) = native_router_fixture().await;
         let draft = ReleaseDraft {
@@ -2041,7 +2041,7 @@ mod tests {
             expected_installed_manifest_digest: "d".repeat(64),
             expected_running_manifest_digest: "e".repeat(64),
         };
-        let version = refact_lsp::buddy::improvement_evaluation::digest(&draft).unwrap();
+        let version = refact_buddy::buddy::improvement_evaluation::digest(&draft).unwrap();
         let spec = ActionSpec {
             schema_version: 1,
             action_id: "fixture-release".into(),
@@ -2166,7 +2166,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn host_release_router_dispatch_fence_immutable_receipt_exact_reconcile() {
-        use refact_lsp::buddy::{operator_store::OperatorStore, improvement::installation::release::*};
+        use refact_buddy::buddy::{operator_store::OperatorStore, improvement::installation::release::*};
         let (_dir, state, project) = native_router_fixture().await;
         let root = std::path::Path::new(&project.canonical_root);
         let hash = "a".repeat(64);
@@ -2202,7 +2202,7 @@ mod tests {
         {
             use refact_buddy_core::operator_types::*;
             let mut store = OperatorStore::open(root, &project).unwrap();
-            let grant = refact_lsp::buddy::resource_execution::ExactActionGrant {
+            let grant = refact_buddy::buddy::resource_execution::ExactActionGrant {
                 native_rights: None,
                 recovery_execution_id: None,
                 spec_hash: hash.clone(),
@@ -2393,26 +2393,26 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn host_release_router_evaluated_packages_restart_and_known_good_recovery() {
-        use refact_lsp::buddy::{improvement::installation::release::*, operator_store::OperatorStore};
+        use refact_buddy::buddy::{improvement::installation::release::*, operator_store::OperatorStore};
         use refact_buddy_core::operator_types::*;
         for target in [HostTarget::Vscode, HostTarget::Jetbrains] {
             let (_dir, state, project) = native_router_fixture().await;
             let root = std::path::Path::new(&project.canonical_root);
-            let runtime = refact_lsp::buddy::outcome_runtime::OutcomeRuntime::open(
+            let runtime = refact_buddy::buddy::outcome_runtime::OutcomeRuntime::open(
                 root,
                 project.clone(),
                 native_controller_worker(&state, "daemon-native-host-release"),
             )
             .unwrap();
             let (mut good, good_bytes) =
-                refact_lsp::buddy::improvement::installation::release::tests::evaluated_package(
+                refact_buddy::buddy::improvement::installation::release::tests::evaluated_package(
                     &runtime,
                     target.clone(),
                     "1.0.0",
                 )
                 .await;
             let (mut next, next_bytes) =
-                refact_lsp::buddy::improvement::installation::release::tests::evaluated_package(
+                refact_buddy::buddy::improvement::installation::release::tests::evaluated_package(
                     &runtime,
                     target.clone(),
                     "2.0.0",
@@ -2421,14 +2421,14 @@ mod tests {
             // Obtain the physical owner manifest from real ZIP inspection, not bundle existence.
             let known_good = runtime
                 .with_store(move |store| {
-                    let candidate = refact_lsp::buddy::improvement::activation_gate(
+                    let candidate = refact_buddy::buddy::improvement::activation_gate(
                         store,
                         &good.candidate_id,
                         &good.candidate_digest,
                         &good.proof_id,
                     )?;
                     let manifest =
-                        refact_lsp::buddy::improvement::installation::release::tests::package_manifest(
+                        refact_buddy::buddy::improvement::installation::release::tests::package_manifest(
                             store, &candidate,
                         );
                     Ok((good, manifest))
@@ -2448,7 +2448,7 @@ mod tests {
                 } else {
                     good.clone()
                 };
-                let version = refact_lsp::buddy::improvement_evaluation::digest(&draft).unwrap();
+                let version = refact_buddy::buddy::improvement_evaluation::digest(&draft).unwrap();
                 let reference = format!("release-draft-{index}");
                 let spec = ActionSpec {
                     schema_version: 1,
@@ -2911,9 +2911,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn installation_producer_requires_basic_and_persisted_daemon_preparation() {
-        use refact_lsp::buddy::{resource_execution::*, action_execution::*};
+        use refact_buddy::buddy::{resource_execution::*, action_execution::*};
         use refact_buddy_core::operator_types::*;
-        use refact_lsp::buddy::improvement::installation::*;
+        use refact_buddy::buddy::improvement::installation::*;
         use base64::Engine;
         use std::os::unix::fs::PermissionsExt;
         // The native owner rejects a shared install parent, independently of
@@ -2948,10 +2948,10 @@ mod tests {
             epoch: 1,
         };
         let runtime =
-            refact_lsp::buddy::outcome_runtime::OutcomeRuntime::open(&entry.root, project, worker)
+            refact_buddy::buddy::outcome_runtime::OutcomeRuntime::open(&entry.root, project, worker)
                 .unwrap();
         let (draft, mut spec) =
-            refact_lsp::buddy::improvement::installation::tests::seed(&runtime, &target).await;
+            refact_buddy::buddy::improvement::installation::tests::seed(&runtime, &target).await;
         spec.capabilities.can_execute = false;
         spec.capabilities.can_verify = false;
         let generic = PreparedAction {
@@ -3088,7 +3088,7 @@ mod tests {
             State((state, 0)),
             axum::extract::Path("missing".into()),
             HeaderMap::new(),
-            Json(refact_lsp::buddy::improvement::installation::NativeRequest {
+            Json(refact_buddy::buddy::improvement::installation::NativeRequest {
                 prepared_hash: "a".repeat(64),
                 grant_id: "missing".into(),
             }),

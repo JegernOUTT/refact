@@ -10,7 +10,8 @@ use crate::coordination::{
     service, types,
 };
 use crate::global_context::GlobalContext;
-use crate::organization::{service as organization, types as org};
+use crate::wiring::buddy::OrganizationQuery;
+use refact_buddy_core::organization::TaxonomyKind;
 
 use super::keyed::{self, ChangeSignal, Producer, Projection};
 
@@ -66,7 +67,7 @@ struct TraceSelector {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct TaxonomySelector {
-    kind: org::TaxonomyKind,
+    kind: TaxonomyKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     limit: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -209,13 +210,6 @@ fn work_status(error: WorkError) -> Projection {
     }
 }
 
-fn org_status(error: org::Error) -> Projection {
-    match error.code {
-        "scope_denied" => Projection::Revoked,
-        _ => Projection::Unavailable,
-    }
-}
-
 async fn compute(gcx: Arc<GlobalContext>, key: TopicKey) -> Projection {
     let app = AppState::from_gcx(gcx).await;
     let Some(selector) = selector(&key) else {
@@ -294,22 +288,22 @@ async fn compute(gcx: Arc<GlobalContext>, key: TopicKey) -> Projection {
             Ok(page) => Projection::of(&page),
             Err(error) => work_status(error),
         },
-        Selector::Taxonomy(params) => match organization::taxonomy(
-            &app,
-            &caller,
-            params.kind,
-            params.limit.unwrap_or(200),
-            params.cursor.as_deref(),
-        )
-        .await
-        {
-            Ok(page) => Projection::of(&page),
-            Err(error) => org_status(error),
-        },
-        Selector::Items => match organization::project_items(&app, &caller).await {
-            Ok(page) => Projection::of(&page),
-            Err(error) => org_status(error),
-        },
+        Selector::Taxonomy(params) => {
+            crate::wiring::buddy::organization_projection(
+                &app,
+                &caller,
+                OrganizationQuery::Taxonomy {
+                    kind: params.kind,
+                    limit: params.limit.unwrap_or(200),
+                    cursor: params.cursor,
+                },
+            )
+            .await
+        }
+        Selector::Items => {
+            crate::wiring::buddy::organization_projection(&app, &caller, OrganizationQuery::Items)
+                .await
+        }
         Selector::Attention => Projection::Unavailable,
     };
     if let (Some(id), Some(model)) = (chat, model) {
@@ -335,7 +329,7 @@ fn eager_metrics(gcx: &GlobalContext) -> Vec<TopicKey> {
 }
 
 fn eager_organization(gcx: &GlobalContext) -> Vec<TopicKey> {
-    let keys = [org::TaxonomyKind::Topics, org::TaxonomyKind::Tags]
+    let keys = [TaxonomyKind::Topics, TaxonomyKind::Tags]
         .iter()
         .filter_map(|kind| {
             let variant = keyed::encode_variant(
@@ -756,6 +750,10 @@ fn start_attention_deadline(gcx: &Arc<GlobalContext>) {
         }
     });
 }
+
+#[cfg(any(test, feature = "test-support"))]
+#[path = "work_topics_buddy_fixture.rs"]
+pub mod buddy_fixture;
 
 #[cfg(test)]
 #[path = "work_topics_tests.rs"]

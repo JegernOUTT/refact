@@ -46,6 +46,7 @@ async fn without_activation_hooks_read_home_claude_and_gh_starts() {
     refact_tools::install();
     refact_integrations_rt::install();
     refact_agents_rt::install();
+    refact_buddy::install();
     let work = tempfile::tempdir().unwrap();
     let cmdline = CommandLine::from_iter_safe(["test-mode-inactive", "--no-scheduler"]).unwrap();
     let (gcx, _shutdown) = create_global_context(

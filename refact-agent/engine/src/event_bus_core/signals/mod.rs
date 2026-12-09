@@ -4,5 +4,5 @@
 pub(crate) mod apps;
 pub(crate) mod insight;
 pub(crate) mod state;
-pub(crate) mod work;
+pub mod work;
 pub(crate) mod workspace;

@@ -6168,6 +6168,1197 @@
     "confirm_deny_rules": null,
     "config": null
   },
+  "buddy_say": {
+    "desc": {
+      "name": "buddy_say",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Display a speech bubble message next to Buddy on the frontend. Use this to communicate status, suggestions, or greetings to the user.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "The message text to display in Buddy's speech bubble."
+          },
+          "mood": {
+            "type": "string",
+            "description": "Optional mood hint: happy, concerned, excited, thinking, neutral.",
+            "enum": [
+              "happy",
+              "concerned",
+              "excited",
+              "thinking",
+              "neutral"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "description": "Where to show: dashboard, chat, or global. Default: global.",
+            "enum": [
+              "dashboard",
+              "chat",
+              "global"
+            ]
+          },
+          "persistent": {
+            "type": "boolean",
+            "description": "If true, stays until dismissed or replaced. Default: false."
+          },
+          "ttl_seconds": {
+            "type": "number",
+            "description": "Auto-dismiss after N seconds. Default: 10."
+          },
+          "dedupe_key": {
+            "type": "string",
+            "description": "Replaces previous speech with the same key."
+          }
+        },
+        "required": [
+          "text"
+        ]
+      },
+      "display_name": "Buddy Say",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_render_controls": {
+    "desc": {
+      "name": "buddy_render_controls",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Render interactive buttons in Buddy's speech bubble. The user can click these to trigger actions.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "controls": {
+            "type": "array",
+            "description": "List of interactive controls to render.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "Unique control id."
+                },
+                "label": {
+                  "type": "string",
+                  "description": "Button text."
+                },
+                "action": {
+                  "type": "string",
+                  "description": "Action: open_setup, open_setup_mode, open_stats, open_buddy, dismiss.",
+                  "enum": [
+                    "open_setup",
+                    "open_setup_mode",
+                    "open_stats",
+                    "open_buddy",
+                    "dismiss"
+                  ]
+                },
+                "action_param": {
+                  "type": "string",
+                  "description": "Required setup mode when action=open_setup_mode."
+                },
+                "style": {
+                  "type": "string",
+                  "description": "Button style: primary, secondary, danger. Default: secondary.",
+                  "enum": [
+                    "primary",
+                    "secondary",
+                    "danger"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "action"
+              ]
+            }
+          },
+          "speech_text": {
+            "type": "string",
+            "description": "Optional text to show alongside controls."
+          },
+          "dedupe_key": {
+            "type": "string",
+            "description": "Replaces previous controls with the same key."
+          }
+        },
+        "required": [
+          "controls"
+        ]
+      },
+      "display_name": "Buddy Render Controls",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_get_logs": {
+    "desc": {
+      "name": "buddy_get_logs",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Read recent refact-lsp log lines. Sensitive data (API keys, tokens) is redacted. Useful for diagnosing errors and understanding what the engine is doing.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "lines": {
+            "type": "number",
+            "description": "Number of recent lines to return. Default: 50, max: 500."
+          },
+          "filter": {
+            "type": "string",
+            "description": "Optional regex filter — only lines matching this pattern are returned."
+          },
+          "errors_only": {
+            "type": "boolean",
+            "description": "If true, only return ERROR and WARN lines. Default: false."
+          }
+        },
+        "required": []
+      },
+      "display_name": "Buddy Get Logs",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_get_internal_context": {
+    "desc": {
+      "name": "buddy_get_internal_context",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Return sanitized internal Refact configuration and context. API keys and secrets are redacted. Useful for understanding project setup, available integrations, and configuration state.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "sections": {
+            "type": "array",
+            "description": "Which sections to include. Default: all. Options: local_config, global_config, integrations, mcp_servers, modes, setup_status, project_info.",
+            "items": {
+              "type": "string",
+              "enum": [
+                "local_config",
+                "global_config",
+                "integrations",
+                "mcp_servers",
+                "modes",
+                "setup_status",
+                "project_info"
+              ]
+            }
+          }
+        },
+        "required": []
+      },
+      "display_name": "Buddy Get Internal Context",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_create_issue": {
+    "desc": {
+      "name": "buddy_create_issue",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Create an issue for a confirmed product bug in the detected repository. This helper checks GitHub MCP first, then existing integration/CLI fallback, and only files when confidence is high.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "Short issue title."
+          },
+          "body": {
+            "type": "string",
+            "description": "Issue body with investigation summary, repro, and evidence."
+          },
+          "confidence": {
+            "type": "string",
+            "description": "Confidence level. Must be 'high' or 'confirmed' to create automatically.",
+            "enum": [
+              "medium",
+              "high",
+              "confirmed"
+            ]
+          },
+          "diagnostic_index": {
+            "type": "number",
+            "description": "Optional Buddy diagnostic index to associate with the issue helper fallback path."
+          },
+          "diagnostic_id": {
+            "type": "string",
+            "description": "Optional stable Buddy diagnostic identifier."
+          },
+          "collected_at": {
+            "type": "string",
+            "description": "Optional Buddy diagnostic collected_at timestamp in RFC3339 format."
+          },
+          "error": {
+            "type": "string",
+            "description": "Optional diagnostic error text when no diagnostic index is available."
+          },
+          "source_file": {
+            "type": "string",
+            "description": "Optional source file the finding/error relates to. Provides reproduction context when no stored diagnostic is referenced."
+          },
+          "tool_name": {
+            "type": "string",
+            "description": "Optional tool name the finding/error relates to. Provides reproduction context when no stored diagnostic is referenced."
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional GitHub labels for MCP issue creation."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Issue tracker provider: 'github' or 'gitlab'. Defaults to the configured tracker.",
+            "enum": [
+              "github",
+              "gitlab"
+            ]
+          }
+        },
+        "required": [
+          "title",
+          "body",
+          "confidence"
+        ],
+        "additionalProperties": false
+      },
+      "display_name": "Buddy Create Issue",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_open_view": {
+    "desc": {
+      "name": "buddy_open_view",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Navigate the user's GUI to a specific Refact page (Buddy home, Stats, Customization, Providers, Default Models, Integrations, Extensions, Marketplace Hub & sub-marketplaces, Tasks list/workspace, Knowledge Graph).",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "page": {
+            "type": "object",
+            "description": "The page to navigate to.",
+            "properties": {
+              "type": {
+                "type": "string",
+                "description": "Page type identifier.",
+                "enum": [
+                  "buddy",
+                  "stats",
+                  "customization",
+                  "providers",
+                  "default_models",
+                  "integrations",
+                  "extensions",
+                  "marketplace_hub",
+                  "marketplace",
+                  "skills_marketplace",
+                  "commands_marketplace",
+                  "delegates_marketplace",
+                  "tasks_list",
+                  "task_workspace",
+                  "knowledge_graph"
+                ]
+              },
+              "task_id": {
+                "type": "string",
+                "description": "Required when type=task_workspace."
+              }
+            },
+            "required": [
+              "type"
+            ]
+          }
+        },
+        "required": [
+          "page"
+        ]
+      },
+      "display_name": "Buddy Open View",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_open_setup_flow": {
+    "desc": {
+      "name": "buddy_open_setup_flow",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Navigate the frontend to a specific setup flow. This opens a new guided project setup chat for the selected task.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "flow": {
+            "type": "string",
+            "description": "Which setup flow to launch.",
+            "enum": [
+              "setup",
+              "setup_mcp",
+              "setup_skills",
+              "setup_commands",
+              "setup_agents_md",
+              "setup_subagents"
+            ]
+          }
+        },
+        "required": [
+          "flow"
+        ]
+      },
+      "display_name": "Buddy Open Setup Flow",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_create_draft": {
+    "desc": {
+      "name": "buddy_create_draft",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Create a Buddy draft (skill, command, delegate, mode, agents_md, defaults_model, hook, pulse_report). Returns a draft_id the user can navigate to in the corresponding editor for review/save.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "Draft type.",
+            "enum": [
+              "skill",
+              "command",
+              "delegate",
+              "mode",
+              "agents_md",
+              "defaults_model",
+              "hook",
+              "pulse_report"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "description": "Human-readable title for the draft."
+          },
+          "yaml_or_json": {
+            "type": "string",
+            "description": "The draft content as YAML or JSON string."
+          },
+          "explanation": {
+            "type": "string",
+            "description": "Brief explanation of what this draft does and why."
+          }
+        },
+        "required": [
+          "kind",
+          "title",
+          "yaml_or_json",
+          "explanation"
+        ]
+      },
+      "display_name": "Buddy Create Draft",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_launch_investigation": {
+    "desc": {
+      "name": "buddy_launch_investigation",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Launch a new Buddy investigation chat preloaded with facts, diagnostic IDs, and a redacted log excerpt. Returns the new chat_id.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "fact_keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fact keys to preload into the investigation."
+          },
+          "diagnostic_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Diagnostic IDs to include in the investigation context."
+          },
+          "log_excerpt": {
+            "type": "string",
+            "description": "Relevant log snippet (will be redacted before inclusion)."
+          },
+          "config_summary": {
+            "type": "string",
+            "description": "Brief summary of relevant configuration."
+          },
+          "initial_user_message": {
+            "type": "string",
+            "description": "Initial message to start the investigation chat."
+          }
+        },
+        "required": [
+          "initial_user_message"
+        ]
+      },
+      "display_name": "Buddy Launch Investigation",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_log_activity": {
+    "desc": {
+      "name": "buddy_log_activity",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Log a concise Buddy activity item.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "icon": {
+            "type": "string",
+            "default": "✨"
+          },
+          "mood": {
+            "type": "string"
+          },
+          "chat_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "description"
+        ],
+        "additionalProperties": false
+      },
+      "display_name": "Buddy Log Activity",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_speak": {
+    "desc": {
+      "name": "buddy_speak",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Update Buddy's speech bubble.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "mood": {
+            "type": "string",
+            "enum": [
+              "playful",
+              "pleased",
+              "cautious",
+              "curious",
+              "celebratory",
+              "apologetic",
+              "urgent"
+            ]
+          },
+          "intent": {
+            "type": "string",
+            "enum": [
+              "humor",
+              "suggestion",
+              "insight",
+              "win",
+              "error_alert",
+              "greeting",
+              "tour",
+              "milestone",
+              "memory_pulse_commentary"
+            ]
+          },
+          "scope": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "mood",
+          "intent"
+        ],
+        "additionalProperties": false
+      },
+      "display_name": "Buddy Speak",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_runtime_event": {
+    "desc": {
+      "name": "buddy_runtime_event",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Enqueue a Buddy runtime event.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "started",
+              "in_progress",
+              "completed",
+              "failed"
+            ]
+          },
+          "dedupe_key": {
+            "type": "string"
+          },
+          "priority": {
+            "type": "string",
+            "enum": [
+              "low",
+              "normal",
+              "high",
+              "critical"
+            ],
+            "default": "normal"
+          },
+          "signal_type": {
+            "type": "string",
+            "default": "workflow"
+          }
+        },
+        "required": [
+          "title",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "display_name": "Buddy Runtime Event",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_memory_search": {
+    "desc": {
+      "name": "buddy_memory_search",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Search Buddy-managed memory files by query, kind, and tags.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "domain",
+              "lesson",
+              "convention",
+              "insight",
+              "humor",
+              "artifact"
+            ]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "limit": {
+            "type": "integer",
+            "default": 10,
+            "maximum": 25
+          }
+        },
+        "required": [
+          "query"
+        ]
+      },
+      "display_name": "Buddy Memory Search",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_memory_create": {
+    "desc": {
+      "name": "buddy_memory_create",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Create a Buddy memory immediately and record an applied audit op.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "content": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "domain",
+              "lesson",
+              "convention",
+              "insight",
+              "humor"
+            ]
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+            "default": 0.8
+          }
+        },
+        "required": [
+          "title",
+          "content",
+          "tags",
+          "kind",
+          "source_id"
+        ]
+      },
+      "display_name": "Buddy Memory Create",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_memory_archive": {
+    "desc": {
+      "name": "buddy_memory_archive",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Archive a memory file immediately and record an applied audit op.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "superseded_by": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "reason"
+        ]
+      },
+      "display_name": "Buddy Memory Archive",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_memory_retag": {
+    "desc": {
+      "name": "buddy_memory_retag",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Replace a memory file's tags immediately and record an applied audit op.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "new_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "path",
+          "new_tags"
+        ]
+      },
+      "display_name": "Buddy Memory Retag",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_memory_merge": {
+    "desc": {
+      "name": "buddy_memory_merge",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Create a canonical memory and archive superseded memories.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "canonical_title": {
+            "type": "string"
+          },
+          "canonical_content": {
+            "type": "string"
+          },
+          "superseded_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "domain",
+              "lesson",
+              "convention",
+              "insight",
+              "humor"
+            ]
+          }
+        },
+        "required": [
+          "canonical_title",
+          "canonical_content",
+          "superseded_paths",
+          "tags",
+          "kind"
+        ]
+      },
+      "display_name": "Buddy Memory Merge",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_user_pref_list": {
+    "desc": {
+      "name": "buddy_user_pref_list",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "List stored Buddy user preferences as a markdown table.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "top_k": {
+            "type": "integer",
+            "default": 5,
+            "minimum": 0,
+            "maximum": 20
+          }
+        },
+        "additionalProperties": false
+      },
+      "display_name": "Buddy User Preference List",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_user_pref_upsert": {
+    "desc": {
+      "name": "buddy_user_pref_upsert",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Create or update a stored Buddy user preference.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "statement": {
+            "type": "string",
+            "maxLength": 600
+          },
+          "evidence": {
+            "type": "string",
+            "maxLength": 600
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0
+          }
+        },
+        "required": [
+          "statement",
+          "confidence"
+        ],
+        "additionalProperties": false
+      },
+      "display_name": "Buddy User Preference Upsert",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_user_pref_remove": {
+    "desc": {
+      "name": "buddy_user_pref_remove",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Remove stored Buddy user preferences by case-insensitive substring match.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "substring_match": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "substring_match"
+        ],
+        "additionalProperties": false
+      },
+      "display_name": "Buddy User Preference Remove",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "refact_engine_clone": {
+    "desc": {
+      "name": "refact_engine_clone",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Clone or refresh the cached Refact engine mirror.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "force_refresh": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "display_name": "Refact Engine Clone",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "refact_engine_search": {
+    "desc": {
+      "name": "refact_engine_search",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Regex-search the cached Refact engine mirror.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "additionalProperties": false
+      },
+      "display_name": "Refact Engine Search",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "refact_engine_cat": {
+    "desc": {
+      "name": "refact_engine_cat",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Read a file from the cached Refact engine mirror with path validation.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "line1": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "line2": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      },
+      "display_name": "Refact Engine Cat",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "buddy_open_issue": {
+    "desc": {
+      "name": "buddy_open_issue",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Alias for buddy_create_issue that files a confirmed issue through the same Buddy issue runner.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "provider": {
+            "type": "string",
+            "description": "Issue tracker provider: 'github' or 'gitlab'. Defaults to the configured tracker."
+          },
+          "error": {
+            "type": "string",
+            "description": "Error/finding text. Provide this (with source_file or tool_name) when the issue is not tied to a stored diagnostic."
+          },
+          "source_file": {
+            "type": "string",
+            "description": "Source file the finding relates to. Gives reproduction context for the issue gate."
+          },
+          "tool_name": {
+            "type": "string",
+            "description": "Tool the finding relates to. Gives reproduction context for the issue gate."
+          },
+          "diagnostic_index": {
+            "type": "number",
+            "description": "Index of a stored Buddy diagnostic to attach."
+          },
+          "diagnostic_id": {
+            "type": "string",
+            "description": "Stable id of a stored Buddy diagnostic to attach."
+          },
+          "collected_at": {
+            "type": "string",
+            "description": "collected_at timestamp (RFC3339) of a stored Buddy diagnostic to attach."
+          }
+        },
+        "required": [
+          "title",
+          "body"
+        ],
+        "additionalProperties": false
+      },
+      "display_name": "Buddy Open Issue",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
   "set_trajectory_label": {
     "desc": {
       "name": "set_trajectory_label",
@@ -7676,6 +8867,166 @@
       }
     },
     "uses_config_path": false,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "organization_list": {
+    "desc": {
+      "name": "organization_list",
+      "experimental": false,
+      "allow_parallel": true,
+      "description": "Project-scoped thematic organization, not transcript editing. List taxonomy or lookup canonical root chat/task assignments; candidates returns bounded USER excerpts and fingerprints. Model taxonomy edits require source-bound review. Apply existing IDs only, or review assign/keep/defer after candidate read. No caller paths or authority arguments. Manual locks and names are protected. Outputs carry privacy provenance; partial is not full-history coverage.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "enum": [
+              "taxonomy",
+              "lookup"
+            ]
+          },
+          "kind": {
+            "enum": [
+              "topics",
+              "tags"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "object",
+              "required": [
+                "kind",
+                "id"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "chat",
+                    "task"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "display_name": "organization_list",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "organization_candidates": {
+    "desc": {
+      "name": "organization_candidates",
+      "experimental": false,
+      "allow_parallel": true,
+      "description": "Project-scoped thematic organization, not transcript editing. List taxonomy or lookup canonical root chat/task assignments; candidates returns bounded USER excerpts and fingerprints. Model taxonomy edits require source-bound review. Apply existing IDs only, or review assign/keep/defer after candidate read. No caller paths or authority arguments. Manual locks and names are protected. Outputs carry privacy provenance; partial is not full-history coverage.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 12
+          }
+        }
+      },
+      "display_name": "organization_candidates",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "organization_apply": {
+    "desc": {
+      "name": "organization_apply",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Project-scoped thematic organization, not transcript editing. List taxonomy or lookup canonical root chat/task assignments; candidates returns bounded USER excerpts and fingerprints. Model taxonomy edits require source-bound review. Apply existing IDs only, or review assign/keep/defer after candidate read. No caller paths or authority arguments. Manual locks and names are protected. Outputs carry privacy provenance; partial is not full-history coverage.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "request"
+        ],
+        "properties": {
+          "action": {
+            "enum": [
+              "apply",
+              "review"
+            ]
+          },
+          "request": {
+            "type": "object",
+            "description": "apply: expected_revision,request_id,operations (assign_item only). review: expected_revision,request_id,outcomes [{item,fingerprint,decision:assign|keep|defer,topic_name:null|string,tag_names:string[]}]. Semantic names are resolved/created atomically; omit operations. Names max120 chars; max100 operations; tag_ids max16. Locks user-only."
+          }
+        }
+      },
+      "display_name": "organization_apply",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "organization_status": {
+    "desc": {
+      "name": "organization_status",
+      "experimental": false,
+      "allow_parallel": true,
+      "description": "Project-scoped thematic organization, not transcript editing. List taxonomy or lookup canonical root chat/task assignments; candidates returns bounded USER excerpts and fingerprints. Model taxonomy edits require source-bound review. Apply existing IDs only, or review assign/keep/defer after candidate read. No caller paths or authority arguments. Manual locks and names are protected. Outputs carry privacy provenance; partial is not full-history coverage.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "display_name": "organization_status",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
     "has_config_path": false,
     "depends_on": [],
     "confirm_deny_rules": null,

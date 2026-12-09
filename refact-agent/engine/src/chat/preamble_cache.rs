@@ -149,7 +149,7 @@ struct CommittedMemories {
 /// uses the last completed result for its exact scope and never waits for a replacement or for
 /// an index or Buddy writer.
 #[derive(Default)]
-pub(crate) struct PreambleCache {
+pub struct PreambleCache {
     files: AtomicU64,
     sequence: AtomicU64,
     discovery: Mutex<HashMap<DiscoveryKey, Discovery>>,
@@ -347,12 +347,12 @@ impl PreambleCache {
     }
 
     /// The workspace a Buddy pulse is built for; taken before the pulse's reads.
-    pub(crate) fn pulse_key(&self, gcx: &GlobalContext) -> Vec<PathBuf> {
+    pub fn pulse_key(&self, gcx: &GlobalContext) -> Vec<PathBuf> {
         workspace_folders(gcx)
     }
 
     /// The last Buddy pulse built for `key`.
-    pub(crate) fn last_pulse(&self, key: &[PathBuf]) -> Option<ChatMessage> {
+    pub fn last_pulse(&self, key: &[PathBuf]) -> Option<ChatMessage> {
         self.pulse
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -361,7 +361,7 @@ impl PreambleCache {
             .map(|(_, pulse)| pulse.clone())
     }
 
-    pub(crate) fn commit_pulse(&self, key: Vec<PathBuf>, pulse: Option<ChatMessage>) {
+    pub fn commit_pulse(&self, key: Vec<PathBuf>, pulse: Option<ChatMessage>) {
         *self.pulse.lock().unwrap_or_else(|e| e.into_inner()) = pulse.map(|pulse| (key, pulse));
     }
 

@@ -3739,7 +3739,7 @@ pub(crate) fn trajectory_path_stem_matches_id(path: &Path, id: &str) -> bool {
     false
 }
 
-pub(crate) fn trajectory_project_root(path: &Path) -> Option<PathBuf> {
+pub fn trajectory_project_root(path: &Path) -> Option<PathBuf> {
     let mut parent = path.parent();
     while let Some(dir) = parent {
         if dir.file_name().and_then(|name| name.to_str()) == Some("trajectories") {
@@ -3936,8 +3936,8 @@ async fn load_pinned_trajectory(
             let parsed = serde_json::from_value::<refact_chat_api::GoalBudget>(budget.clone()).ok();
             if let Some(parsed) = parsed.filter(goal_budget_has_hard_limits_for_load) {
                 for root in roots {
-                    let Ok(identity) = crate::buddy::operator_runtime::project_identity(&root) else { continue; };
-                    let native = match crate::buddy::operator_store::OperatorStore::retained_supervision_budget(&root, &identity, &restore_chat_id) {
+                    let Ok(identity) = refact_buddy_core::operator_types::project_identity(&root) else { continue; };
+                    let native = match crate::wiring::buddy::retained_supervision_budget(&root, &identity, &restore_chat_id) {
                         Ok(native) => native,
                         Err(error) => { tracing::warn!(%error, "cannot classify retained native goal budget; native runtime grants remain unchanged"); continue; }
                     };

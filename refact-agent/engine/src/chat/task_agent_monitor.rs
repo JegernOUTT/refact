@@ -30,7 +30,7 @@ use crate::chat::get_or_create_session_with_trajectory;
 use crate::chat::delivery::deliver_to_chat;
 use refact_core::chat_types::{DeliveryOutcome, PendingDelivery, PushMode};
 use crate::worktrees::service::WorktreeService;
-use crate::buddy::actor::make_runtime_event;
+use refact_buddy_core::types::make_runtime_event;
 
 /// Timeout for agent inactivity before considering it stuck (20 minutes)
 const AGENT_STUCK_TIMEOUT: Duration = Duration::from_secs(20 * 60);

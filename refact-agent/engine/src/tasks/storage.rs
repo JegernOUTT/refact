@@ -3775,7 +3775,7 @@ pub async fn create_task(gcx: Arc<GlobalContext>, name: &str) -> Result<TaskMeta
     )
     .await;
     {
-        let ev = crate::buddy::actor::make_runtime_event(
+        let ev = refact_buddy_core::types::make_runtime_event(
             "task_created",
             &format!("Task created: {}", meta.name),
             "task",
@@ -3783,11 +3783,11 @@ pub async fn create_task(gcx: Arc<GlobalContext>, name: &str) -> Result<TaskMeta
             "completed",
             None,
         );
-        crate::buddy::actor::buddy_enqueue_event(
-            crate::app_state::AppState::from_gcx(gcx).await,
-            ev,
-        )
-        .await;
+        crate::app_state::AppState::from_gcx(gcx)
+            .await
+            .buddy_event_sink
+            .enqueue_event_unattributed(ev)
+            .await;
     }
 
     Ok(meta)

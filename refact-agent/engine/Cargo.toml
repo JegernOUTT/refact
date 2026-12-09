@@ -34,6 +34,7 @@ members = [
     "crates/refact-files",
     "crates/refact-tasks",
     "crates/refact-buddy-core",
+    "crates/refact-buddy",
     "crates/refact-file-edit-core",
     "crates/refact-at-web",
     "crates/refact-pricing-core",
@@ -58,6 +59,7 @@ default-members = [
     ".",
     "crates/refact-agents-rt",
     "crates/refact-integrations-rt",
+    "crates/refact-buddy",
     "crates/refact-python-tool",
     "crates/refact-tools",
     "crates/refact-app",
@@ -282,6 +284,7 @@ test-support = [
     "refact-agents-core/test-support",
     "refact-exec/test-support",
     "refact-worktrees/test-support",
+    "dep:tower",
 ]
 default = ["voice"]
 voice = ["refact-voice/voice"]
@@ -431,6 +434,8 @@ tokio-util = { version = "0.7.12", features = ["compat", "rt"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 webpki-roots = "0.26"
+# The router fixtures of `test-support` drive routers as services.
+tower = { version = "0.4", features = ["util"], optional = true }
 tower-http = { version = "0.4.0", features = ["cors"] }
 tower-lsp = "0.20"
 tracing.workspace = true

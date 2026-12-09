@@ -1,0 +1,65 @@
+[package]
+name = "refact-buddy"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "refact_buddy"
+path = "src/lib.rs"
+
+[features]
+default = ["voice"]
+voice = ["refact-lsp/voice", "refact-integrations-rt/voice"]
+bench = ["refact-lsp/bench", "refact-integrations-rt/bench"]
+perf-tests = ["refact-lsp/perf-tests", "refact-integrations-rt/perf-tests"]
+# Buddy's fixtures for the tests of the crates above it; enabled only from `[dev-dependencies]`.
+test-support = ["refact-lsp/test-support", "refact-integrations-rt/test-support"]
+
+[dependencies]
+refact-lsp = { path = "../..", default-features = false }
+refact-integrations-rt = { path = "../refact-integrations-rt", default-features = false }
+refact-buddy-core = { path = "../refact-buddy-core" }
+refact-chat-api = { path = "../refact-chat-api" }
+refact-chat-history = { path = "../refact-chat-history" }
+refact-core = { path = "../refact-core" }
+refact-privacy = { path = "../refact-privacy" }
+refact-runtime-api = { path = "../refact-runtime-api" }
+refact-self-update = { path = "../refact-self-update" }
+refact-tool-api = { path = "../refact-tool-api" }
+refact-work-core = { path = "../refact-work-core" }
+refact-yaml-configs = { path = "../refact-yaml-configs" }
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+dunce.workspace = true
+filetime = "0.2.25"
+futures.workspace = true
+git2.workspace = true
+hex.workspace = true
+hostname = "0.4"
+hyper.workspace = true
+libc.workspace = true
+parking_lot = { version = "0.12.1", features = ["arc_lock", "send_guard", "serde"] }
+regex.workspace = true
+roxmltree = "0.20.0"
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+strsim = "0.11.1"
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7.12", features = ["compat", "rt"] }
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+refact-lsp = { path = "../..", default-features = false, features = ["test-support"] }
+refact-integrations-rt = { path = "../refact-integrations-rt", default-features = false, features = ["test-support"] }
+serial_test = "3"
+tower = { version = "0.4", features = ["util"] }

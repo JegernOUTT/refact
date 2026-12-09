@@ -7,7 +7,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use refact_buddy_core::snapshot::BuddySnapshot;
 use refact_buddy_core::operator_events::OperatorSignal;
-use refact_buddy_core::types::{BuddyRuntimeEvent, BuddySuggestion};
+use refact_buddy_core::diagnostics::DiagnosticContext;
+use refact_buddy_core::types::{BuddyMutation, BuddyRuntimeEvent, BuddySuggestion};
 use refact_buddy_core::user_action::UserAction;
 use refact_chat_api::{
     ChatCommand, ChatMessage, ContextFile, DeliveryOutcome, GoalSnapshot, PauseReason,
@@ -50,6 +51,9 @@ pub trait ActivitySink: Send + Sync {
 #[async_trait]
 pub trait BuddyEventSink: Send + Sync {
     async fn enqueue_event(&self, event: BuddyRuntimeEvent);
+    /// Enqueues `event` on the running Buddy service as it is, without the chat-attribution check
+    /// of [`enqueue_event`](Self::enqueue_event).
+    async fn enqueue_event_unattributed(&self, event: BuddyRuntimeEvent);
     async fn enqueue_operator_signal(&self, signal: OperatorSignal) -> Result<(), String> {
         let _ = signal;
         Err("operator signal correlation is not supported by this event sink".to_string())
@@ -62,6 +66,10 @@ pub trait BuddyEventSink: Send + Sync {
         None
     }
     async fn apply_chat_completion(&self, event: BuddyRuntimeEvent, xp: u64, mood: String);
+    /// Applies `mutation` to the running Buddy service.
+    async fn apply_mutation(&self, mutation: BuddyMutation);
+    /// Records `diagnostic` on the running Buddy service.
+    async fn add_diagnostic(&self, diagnostic: DiagnosticContext);
     async fn report_error(
         &self,
         error_type: &str,

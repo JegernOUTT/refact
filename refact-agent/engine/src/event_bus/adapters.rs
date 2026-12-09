@@ -786,7 +786,7 @@ fn prepare_thread_snapshot(payload: &mut Value) {
         thread.remove("frozen_request_prefix");
     }
     payload["engine_instance_id"] =
-        json!(crate::http::routers::v1::buddy_native_approvals::native_engine_identity());
+        json!(crate::chat::native_decisions::native_engine_identity());
 }
 
 fn project_chat_snapshot(topic: Topic, payload: &Value) -> Value {

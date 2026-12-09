@@ -77,7 +77,7 @@ async fn fixture_provider_result_becomes_real_persisted_buddy_draft() {
     assert!(transport.denied().is_empty());
 }
 
-use refact_lsp::buddy::{
+use refact_buddy::buddy::{
     drafts::{DraftStore, DraftTarget, DraftValidationError},
     storage::{load_drafts, save_drafts},
     types::DraftKind,

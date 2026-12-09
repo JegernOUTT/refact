@@ -1,11 +1,18 @@
 //! Builtin tool implementations. The tool catalog (`tools_list`, `tools_description`) and the
 //! tools core owns or names itself stay in `refact_lsp::tools`, the agent and task-board tools
-//! live in `refact_agents_rt::tools`; both are re-exported here so the moved code keeps its
-//! `crate::tools::...` paths. `tool_chrome` shadows the core module of the same
+//! live in `refact_agents_rt::tools` and Buddy's tools in `refact_buddy::tools`; all are
+//! re-exported here so the moved code keeps its `crate::tools::...` paths. `tool_chrome` shadows the core module of the same
 //! name that keeps the help text core shares; `tool_manage_mcp` re-exports the MCP helpers that
 //! live in `refact-integrations-rt`.
 
+// Core's tools and the agent tools.
 pub use refact_agents_rt::tools::*;
+// Buddy's tools live in `refact-buddy`; the builtin tool factory builds them from there.
+pub use refact_buddy::tools::{
+    buddy, tool_buddy_create_draft, tool_buddy_create_issue, tool_buddy_get_context,
+    tool_buddy_get_logs, tool_buddy_launch_investigation, tool_buddy_open_setup_flow,
+    tool_buddy_open_view, tool_buddy_say, tool_organization,
+};
 
 pub(crate) mod builtin_tools;
 

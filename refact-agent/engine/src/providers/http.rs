@@ -1290,21 +1290,21 @@ async fn validate_defaults_draft(
     gcx: Arc<GlobalContext>,
     draft_id: &str,
 ) -> Result<(), ScratchError> {
-    let buddy_arc = gcx.buddy.clone();
-    let lock = buddy_arc.lock().await;
-    let svc = lock.as_ref().ok_or_else(|| {
+    let content = crate::wiring::buddy::validated_draft(
+        &gcx,
+        draft_id,
+        DraftKind::DefaultsModel,
+        DraftTarget::Any,
+    )
+    .await
+    .ok_or_else(|| {
         ScratchError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "buddy not initialized".to_string(),
         )
-    })?;
-    let content = svc
-        .draft_store
-        .get_validated(draft_id, DraftKind::DefaultsModel, DraftTarget::Any)
-        .map_err(defaults_draft_validation_error)?
-        .yaml_or_json
-        .clone();
-    drop(lock);
+    })?
+    .map_err(defaults_draft_validation_error)?
+    .yaml_or_json;
     validate_defaults_draft_shape(&content)
 }
 
@@ -1312,15 +1312,14 @@ async fn consume_defaults_draft(
     gcx: Arc<GlobalContext>,
     draft_id: &str,
 ) -> Result<(), ScratchError> {
-    let buddy_arc = gcx.buddy.clone();
-    let mut lock = buddy_arc.lock().await;
-    let svc = lock.as_mut().ok_or_else(|| {
-        ScratchError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "buddy not initialized".to_string(),
-        )
-    })?;
-    svc.consume_validated_draft(draft_id, DraftKind::DefaultsModel, DraftTarget::Any)
+    crate::wiring::buddy::consume_draft(&gcx, draft_id, DraftKind::DefaultsModel, DraftTarget::Any)
+        .await
+        .ok_or_else(|| {
+            ScratchError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "buddy not initialized".to_string(),
+            )
+        })?
         .map(|_| ())
         .map_err(defaults_draft_validation_error)
 }

@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use crate::app_state::AppState;
 use crate::custom_error::ScratchError;
-use crate::tools::tool_buddy_get_logs::{
+use crate::host::log_files::{
     is_log_candidate, read_bounded_log_tail, redact_sensitive, resolve_log_dir,
 };
 

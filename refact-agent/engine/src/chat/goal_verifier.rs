@@ -1177,7 +1177,7 @@ pub async fn run_goal_verifier(
             session
                 .goal
                 .as_ref()
-                .map(|goal| crate::buddy::supervision_proof::SessionFacts {
+                .map(|goal| crate::wiring::buddy::SessionFacts {
                     chat_id: session.chat_id.clone(),
                     goal_version: goal.version,
                     goal_content: goal.content.clone(),
@@ -1199,7 +1199,7 @@ pub async fn run_goal_verifier(
     // The verifier uses the companion's filtered context when applicable, but not the
     // companion's request settings: this fork must keep its own instructions and budget.
     let messages = if crate::chat::companion::is_companion(&thread) {
-        let messages = crate::buddy::companion::prepare_context(
+        let messages = crate::wiring::buddy::companion_context(
             gcx.clone(),
             &chat_id,
             &thread,
@@ -1313,7 +1313,7 @@ pub async fn run_goal_verifier(
     };
 
     let source_capture = match source_facts {
-        Some(facts) => match crate::buddy::supervision_proof::capture_before_stream(
+        Some(facts) => match crate::wiring::buddy::capture_source(
             app.paths.cache_dir.clone(),
             &facts,
         )
@@ -1430,7 +1430,7 @@ pub async fn run_goal_verifier(
     };
     if let Some(capture) = source_capture {
         if matches!(&reply.verdict, GoalVerdict::Met)
-            && crate::buddy::supervision_proof::bind_after_stream(capture, &reply.verifier_reply)
+            && crate::wiring::buddy::bind_source(capture, &reply.verifier_reply)
                 .await
                 .is_err()
         {
@@ -1749,7 +1749,7 @@ pub async fn apply_goal_verdict_for_chat(
 ) -> GoalVerificationApplyOutcome {
     if adopted_goal_not_running(session_arc).await {
         let chat_id = session_arc.lock().await.chat_id.clone();
-        crate::buddy::supervision_proof::discard_pending(&chat_id, &reply.verifier_reply);
+        crate::wiring::buddy::discard_pending_proof(&chat_id, &reply.verifier_reply);
         return GoalVerificationApplyOutcome::Superseded;
     }
     if is_readiness_deferral(&reply) {
@@ -1780,7 +1780,7 @@ pub async fn apply_goal_verdict_for_chat(
     }
     let chat_id = session_arc.lock().await.chat_id.clone();
     if crate::agents::seal::is_sealed(app, &chat_id).await {
-        crate::buddy::supervision_proof::discard_pending(&chat_id, &reply.verifier_reply);
+        crate::wiring::buddy::discard_pending_proof(&chat_id, &reply.verifier_reply);
         return GoalVerificationApplyOutcome::Sealed;
     }
     match crate::tasks::goal::hydrate_session_task_goal_for_pursuit(app.gcx.clone(), session_arc)
@@ -1788,7 +1788,7 @@ pub async fn apply_goal_verdict_for_chat(
     {
         Ok(true) => {}
         Ok(false) => {
-            crate::buddy::supervision_proof::discard_pending(&chat_id, &reply.verifier_reply);
+            crate::wiring::buddy::discard_pending_proof(&chat_id, &reply.verifier_reply);
             let mut session = session_arc.lock().await;
             if session.goal_status == Some(GoalStatus::Verifying) {
                 session.goal_set_status_reason(GoalStatus::Paused, "read-only history");
@@ -1797,7 +1797,7 @@ pub async fn apply_goal_verdict_for_chat(
             return GoalVerificationApplyOutcome::Superseded;
         }
         Err(_) => {
-            crate::buddy::supervision_proof::discard_pending(&chat_id, &reply.verifier_reply);
+            crate::wiring::buddy::discard_pending_proof(&chat_id, &reply.verifier_reply);
             let mut session = session_arc.lock().await;
             if session.goal_status == Some(GoalStatus::Verifying) {
                 session.goal_set_status_reason(GoalStatus::Paused, "goal owner unavailable");
@@ -1813,7 +1813,7 @@ pub async fn apply_goal_verdict_for_chat(
             {
                 Some(request) => Some(request.report),
                 None => {
-                    crate::buddy::supervision_proof::discard_pending(
+                    crate::wiring::buddy::discard_pending_proof(
                         &session.chat_id,
                         &reply.verifier_reply,
                     );
@@ -1884,7 +1884,7 @@ pub fn apply_goal_verdict_guarded_with_delivery(
             || crate::chat::goal_role::goal_revision(session) != fork.goal_revision
             || session.goal_verifier_owner_revision() != fork.owner_revision);
     if superseded {
-        crate::buddy::supervision_proof::discard_pending(&session.chat_id, &reply.verifier_reply);
+        crate::wiring::buddy::discard_pending_proof(&session.chat_id, &reply.verifier_reply);
         if session.goal_status == Some(GoalStatus::Verifying) {
             session.goal_set_status(GoalStatus::Active);
         }
@@ -1911,12 +1911,12 @@ fn apply_goal_verdict_with_delivery(
     tool_call_id: Option<&str>,
 ) -> GoalVerificationApplyOutcome {
     if session.goal.is_none() {
-        crate::buddy::supervision_proof::discard_pending(&session.chat_id, &reply.verifier_reply);
+        crate::wiring::buddy::discard_pending_proof(&session.chat_id, &reply.verifier_reply);
         return GoalVerificationApplyOutcome::NoGoal;
     }
     if let Some(epoch) = epoch {
         if session.goal_status_changed_since(epoch) {
-            crate::buddy::supervision_proof::discard_pending(
+            crate::wiring::buddy::discard_pending_proof(
                 &session.chat_id,
                 &reply.verifier_reply,
             );
@@ -1991,7 +1991,7 @@ fn apply_goal_verdict_with_delivery(
             session.goal_set_status(GoalStatus::Completed);
             if let Some(goal) = &session.goal {
                 if let Some(attempt) = goal.attempts.last() {
-                    crate::buddy::supervision_proof::finalize_met(
+                    crate::wiring::buddy::finalize_met_proof(
                         &session.chat_id,
                         goal.version,
                         &goal.content,
@@ -2008,7 +2008,7 @@ fn apply_goal_verdict_with_delivery(
         }
         GoalVerdict::Unmet(_) => {
             if let Some(attempt) = session.goal.as_ref().and_then(|goal| goal.attempts.last()) {
-                crate::buddy::supervision_proof::discard_pending(
+                crate::wiring::buddy::discard_pending_proof(
                     &session.chat_id,
                     &attempt.verifier_reply,
                 );

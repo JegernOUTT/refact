@@ -5,7 +5,7 @@ pub mod history_revisions;
 pub mod mail;
 pub mod browser_context;
 pub(crate) mod browser_decisions;
-pub(crate) mod native_decisions;
+pub mod native_decisions;
 pub mod cache_diagnostics;
 pub mod cache_guard;
 #[cfg(any(test, feature = "test-support"))]
@@ -44,6 +44,10 @@ pub mod generation_retry_fixture;
 pub mod task_agent_monitor_fixture;
 #[cfg(any(test, feature = "test-support"))]
 pub mod preamble_install_fixture;
+#[cfg(any(test, feature = "test-support"))]
+pub use generation::preamble_buddy_fixture;
+#[cfg(any(test, feature = "test-support"))]
+pub use handlers::open_chat_buddy_fixture;
 #[cfg(test)]
 mod goal_disagreement_gate_tests;
 pub(crate) mod goal_validation_hook;

@@ -16,8 +16,8 @@ use crate::ext::skills::{resolve_skill, resolve_skills, validate_available_skill
 use crate::ext::slash_commands::{load_slash_commands, parse_frontmatter_and_body};
 use crate::files_correction::get_project_dirs;
 use crate::http::routers::v1::at_commands::invalidate_slash_cache;
-use crate::buddy::drafts::{draft_kind_str, DraftTarget, DraftValidationError};
-use crate::buddy::types::DraftKind;
+use refact_buddy_core::drafts::{draft_kind_str, DraftTarget, DraftValidationError};
+use refact_buddy_core::types::DraftKind;
 use crate::ext::competitor_import::types::{Competitor, ImportReport};
 
 #[derive(Clone, Copy, Serialize)]
@@ -230,13 +230,9 @@ pub(super) async fn validate_draft_for_target(
     expected_kind: DraftKind,
     target: DraftTarget<'_>,
 ) -> std::result::Result<(), DraftValidationError> {
-    let buddy_arc = gcx.buddy.clone();
-    let lock = buddy_arc.lock().await;
-    let Some(svc) = lock.as_ref() else {
-        return Err(DraftValidationError::NotFound);
-    };
-    svc.draft_store
-        .get_validated(draft_id, expected_kind, target)
+    crate::wiring::buddy::validated_draft(&gcx, draft_id, expected_kind, target)
+        .await
+        .unwrap_or(Err(DraftValidationError::NotFound))
         .map(|_| ())
 }
 
@@ -246,12 +242,9 @@ async fn consume_draft_for_target(
     expected_kind: DraftKind,
     target: DraftTarget<'_>,
 ) -> std::result::Result<ConsumedDraft, DraftValidationError> {
-    let buddy_arc = gcx.buddy.clone();
-    let mut lock = buddy_arc.lock().await;
-    let Some(svc) = lock.as_mut() else {
-        return Err(DraftValidationError::NotFound);
-    };
-    svc.consume_validated_draft(draft_id, expected_kind, target)
+    crate::wiring::buddy::consume_draft(&gcx, draft_id, expected_kind, target)
+        .await
+        .unwrap_or(Err(DraftValidationError::NotFound))
         .map(|d| ConsumedDraft {
             draft_id: d.id,
         })
@@ -802,27 +795,24 @@ pub async fn handle_v1_ext_skill_get(
     }
 
     if let Some(ref draft_id) = query.draft_id {
-        let draft_data = {
-            let buddy_arc = gcx.buddy.clone();
-            let lock = buddy_arc.lock().await;
-            match lock.as_ref() {
-                Some(svc) => match svc.draft_store.get_validated(
-                    draft_id,
-                    DraftKind::Skill,
-                    DraftTarget::Id(&name),
-                ) {
-                    Ok(draft) => Ok((
-                        draft.id.clone(),
-                        draft.kind,
-                        draft.title.clone(),
-                        draft.explanation.clone(),
-                        draft.expires_at,
-                        draft.yaml_or_json.clone(),
-                    )),
-                    Err(err) => Err(err),
-                },
-                None => Err(DraftValidationError::NotFound),
-            }
+        let draft_data = match crate::wiring::buddy::validated_draft(
+            &gcx,
+            draft_id,
+            DraftKind::Skill,
+            DraftTarget::Id(&name),
+        )
+        .await
+        {
+            Some(Ok(draft)) => Ok((
+                draft.id,
+                draft.kind,
+                draft.title,
+                draft.explanation,
+                draft.expires_at,
+                draft.yaml_or_json,
+            )),
+            Some(Err(err)) => Err(err),
+            None => Err(DraftValidationError::NotFound),
         };
         return match draft_data {
             Err(err) => draft_error_response(err),
@@ -1223,24 +1213,20 @@ pub async fn handle_v1_ext_command_get(
     }
 
     if let Some(ref draft_id) = query.draft_id {
-        let draft_data = {
-            let buddy_arc = gcx.buddy.clone();
-            let lock = buddy_arc.lock().await;
-            lock.as_ref().and_then(|svc| {
-                let draft = svc.draft_store.get(draft_id)?;
-                if draft.kind != DraftKind::Command {
-                    return None;
-                }
-                Some((
-                    draft.id.clone(),
-                    draft.kind.clone(),
-                    draft.title.clone(),
-                    draft.explanation.clone(),
+        let draft_data = crate::wiring::buddy::draft(&gcx, draft_id)
+            .await
+            .flatten()
+            .filter(|draft| draft.kind == DraftKind::Command)
+            .map(|draft| {
+                (
+                    draft.id,
+                    draft.kind,
+                    draft.title,
+                    draft.explanation,
                     draft.expires_at,
-                    draft.yaml_or_json.clone(),
-                ))
-            })
-        };
+                    draft.yaml_or_json,
+                )
+            });
         return match draft_data {
             None => json_error(StatusCode::NOT_FOUND, "draft_not_found_or_kind_mismatch"),
             Some((did, dkind, title, explanation, expires_at, yaml_or_json)) => {
@@ -1560,24 +1546,20 @@ pub async fn handle_v1_ext_hooks_get(
 ) -> Result<Response<Body>, ScratchError> {
     let gcx = app.gcx.clone();
     if let Some(ref draft_id) = query.draft_id {
-        let draft_data = {
-            let buddy_arc = gcx.buddy.clone();
-            let lock = buddy_arc.lock().await;
-            lock.as_ref().and_then(|svc| {
-                let draft = svc.draft_store.get(draft_id)?;
-                if draft.kind != DraftKind::Hook {
-                    return None;
-                }
-                Some((
-                    draft.id.clone(),
-                    draft.kind.clone(),
-                    draft.title.clone(),
-                    draft.explanation.clone(),
+        let draft_data = crate::wiring::buddy::draft(&gcx, draft_id)
+            .await
+            .flatten()
+            .filter(|draft| draft.kind == DraftKind::Hook)
+            .map(|draft| {
+                (
+                    draft.id,
+                    draft.kind,
+                    draft.title,
+                    draft.explanation,
                     draft.expires_at,
-                    draft.yaml_or_json.clone(),
-                ))
-            })
-        };
+                    draft.yaml_or_json,
+                )
+            });
         return match draft_data {
             None => json_error(StatusCode::NOT_FOUND, "draft_not_found_or_kind_mismatch"),
             Some((did, dkind, title, explanation, expires_at, yaml_or_json)) => {

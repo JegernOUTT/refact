@@ -57,6 +57,59 @@ pub struct BuddyRuntimeEvent {
     pub dismissed: bool,
 }
 
+/// A new runtime event with the given fields (moved from `buddy::actor`).
+pub fn make_runtime_event(
+    signal_type: &str,
+    title: &str,
+    source: &str,
+    dedupe_key: &str,
+    status: &str,
+    priority: Option<&str>,
+) -> BuddyRuntimeEvent {
+    BuddyRuntimeEvent {
+        id: uuid::Uuid::new_v4().to_string(),
+        signal_type: signal_type.to_string(),
+        title: title.to_string(),
+        description: None,
+        source: source.to_string(),
+        status: status.to_string(),
+        failure_category: None,
+        failure_summary: None,
+        progress: None,
+        dedupe_key: Some(dedupe_key.to_string()),
+        priority: priority.unwrap_or("normal").to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        ttl_ms: None,
+        bubble_policy: None,
+        speech_text: None,
+        scene: None,
+        duration_hint: None,
+        persistent: false,
+        controls: Vec::new(),
+        chat_id: None,
+        dismissed: false,
+    }
+}
+
+/// Changes applied to the running Buddy service in one step (moved from `buddy::actor`).
+pub struct BuddyMutation {
+    pub runtime_event: Option<BuddyRuntimeEvent>,
+    pub xp: u64,
+    pub activity: Option<BuddyActivity>,
+    pub mood: Option<String>,
+}
+
+impl Default for BuddyMutation {
+    fn default() -> Self {
+        Self {
+            runtime_event: None,
+            xp: 0,
+            activity: None,
+            mood: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuddyIdentity {
     pub name: String,

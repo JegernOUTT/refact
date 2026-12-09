@@ -149,7 +149,7 @@ pub async fn handle_refresh_tools(
         .as_deref()
         .is_some_and(|token| !token.is_empty())
     {
-        crate::buddy::operator_runtime::authenticated_operator_request(&app, &headers)
+        crate::chat::native_decisions::authenticated_operator_request(&app, &headers)
             .map_err(|error| ScratchError::new(StatusCode::FORBIDDEN, error))?;
     }
     let req: RefreshToolsRequest = serde_json::from_slice(&body_bytes)

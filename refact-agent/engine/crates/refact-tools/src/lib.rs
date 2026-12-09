@@ -13,7 +13,6 @@ pub(crate) use refact_lsp::{
     app_state,
     at_commands,
     background_tasks,
-    buddy,
     call_validation,
     caps,
     chat,
@@ -42,6 +41,7 @@ pub(crate) use refact_lsp::{
 };
 // Core's HTTP layer with the integration handlers, and the integrations themselves.
 pub(crate) use refact_integrations_rt::{http, integrations};
+pub(crate) use refact_buddy::buddy;
 // Core's agent modules with the background-agent runtime.
 pub(crate) use refact_agents_rt::agents;
 // Used only by tests.

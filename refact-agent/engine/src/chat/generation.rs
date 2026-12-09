@@ -14,7 +14,9 @@ use refact_buddy_core::types::BuddyRuntimeEvent;
 use refact_chat_api::TurnProgressStage;
 
 use crate::app_state::AppState;
-use crate::buddy::chat_reactions::{maybe_enqueue_chat_activity_reaction, ChatActivityCompletion};
+use crate::wiring::buddy::{
+    chat_activity_reaction as maybe_enqueue_chat_activity_reaction, ChatActivityCompletion,
+};
 
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{
@@ -6953,6 +6955,10 @@ mod instant_stream_progress_tests;
 #[cfg(test)]
 #[path = "preamble_install_tests.rs"]
 mod preamble_install_tests;
+
+#[cfg(any(test, feature = "test-support"))]
+#[path = "preamble_buddy_fixture.rs"]
+pub mod preamble_buddy_fixture;
 
 #[cfg(test)]
 mod tests {

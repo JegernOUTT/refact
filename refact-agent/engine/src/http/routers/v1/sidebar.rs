@@ -14,7 +14,9 @@ use uuid::Uuid;
 
 use crate::app_state::AppState;
 use crate::global_context::GlobalContext;
-use crate::buddy::events::BuddyEvent;
+// retargeted from crate::buddy::events::BuddyEvent (the same alias over refact_buddy_core types)
+type BuddyEvent =
+    refact_buddy_core::events::BuddyEvent<refact_buddy_core::diagnostics::DiagnosticContext>;
 use crate::chat::trajectories::trajectory_event_is_displayable_chat;
 use crate::chat::{list_trajectories_page_for, TrajectoryEvent, TrajectoryMeta};
 use crate::custom_error::ScratchError;
@@ -202,10 +204,9 @@ pub(crate) async fn fetch_workspace_roots(gcx: Arc<GlobalContext>) -> (Vec<Strin
 }
 
 async fn fetch_buddy_snapshot(gcx: Arc<GlobalContext>) -> serde_json::Value {
-    let buddy_arc = gcx.buddy.clone();
-    let locked = buddy_arc.lock().await;
-    match locked.as_ref() {
-        Some(svc) => serde_json::to_value(&svc.snapshot()).unwrap_or(serde_json::Value::Null),
+    let app = crate::app_state::AppState::from_gcx(gcx).await;
+    match app.buddy_event_sink.snapshot().await {
+        Some(snapshot) => serde_json::to_value(&snapshot).unwrap_or(serde_json::Value::Null),
         None => serde_json::Value::Null,
     }
 }

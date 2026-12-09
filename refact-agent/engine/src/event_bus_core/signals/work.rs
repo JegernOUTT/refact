@@ -8,7 +8,7 @@ pub(crate) static WORK_CHANGED: ChangeSignal = ChangeSignal::new();
 pub(crate) static CAUSAL_CHANGED: ChangeSignal = ChangeSignal::new();
 pub(crate) static ATTENTION_CHANGED: ChangeSignal = ChangeSignal::new();
 pub(crate) static METRICS_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static ORGANIZATION_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static ORGANIZATION_CHANGED: ChangeSignal = ChangeSignal::new();
 pub(crate) static CALLER_CHANGED: ChangeSignal = ChangeSignal::new();
 
 pub(crate) fn session_changed() {

@@ -51,10 +51,12 @@ fn request(config_name: &str) -> SpawnRequest {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn without_activation_test_spawn_is_an_unknown_config() {
-    // An engine like the binary's, with a parent chat that may launch subagents.
+    // An engine like the binary's, with a parent chat that may launch subagents. This crate does not
+    // depend on the Python tool runtime; everything else the binary installs is installed here.
     refact_tools::install();
     refact_agents_rt::install();
     refact_integrations_rt::install();
+    refact_buddy::install();
     let work = tempfile::tempdir().unwrap();
     let cmdline = CommandLine::from_iter_safe(["test-spawn-inactive", "--no-scheduler"]).unwrap();
     let (gcx, _shutdown) = create_global_context(

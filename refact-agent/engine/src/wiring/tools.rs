@@ -401,86 +401,30 @@ pub mod core_test_tools {
             Box::new(crate::tools::tool_ask_questions::ToolAskQuestions {
                 config_path: config_path.clone(),
             }),
-            Box::new(crate::tools::tool_buddy_say::ToolBuddySay {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::tool_buddy_say::ToolBuddyRenderControls {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::tool_buddy_get_logs::ToolBuddyGetLogs {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::tool_buddy_get_context::ToolBuddyGetContext {
-                config_path: config_path.clone(),
-            }),
-            Box::new(
-                crate::tools::tool_buddy_create_issue::ToolBuddyCreateIssue {
-                    config_path: config_path.clone(),
-                },
-            ),
-            Box::new(crate::tools::tool_buddy_open_view::ToolBuddyOpenView {
-                config_path: config_path.clone(),
-            }),
-            Box::new(
-                crate::tools::tool_buddy_open_setup_flow::ToolBuddyOpenSetupFlow {
-                    config_path: config_path.clone(),
-                },
-            ),
-            Box::new(
-                crate::tools::tool_buddy_create_draft::ToolBuddyCreateDraft {
-                    config_path: config_path.clone(),
-                },
-            ),
-            Box::new(
-                crate::tools::tool_buddy_launch_investigation::ToolBuddyLaunchInvestigation {
-                    config_path: config_path.clone(),
-                },
-            ),
-            Box::new(crate::tools::buddy::surface::ToolBuddyLogActivity {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::buddy::surface::ToolBuddySpeak {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::buddy::surface::ToolBuddyRuntimeEvent {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::buddy::memory::ToolBuddyMemorySearch {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::buddy::memory::ToolBuddyMemoryCreate {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::buddy::memory::ToolBuddyMemoryArchive {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::buddy::memory::ToolBuddyMemoryRetag {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::buddy::memory::ToolBuddyMemoryMerge {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::buddy::user_prefs::ToolBuddyUserPrefList {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::buddy::user_prefs::ToolBuddyUserPrefUpsert {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::buddy::user_prefs::ToolBuddyUserPrefRemove {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::buddy::refact_engine::ToolRefactEngineClone {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::buddy::refact_engine::ToolRefactEngineSearch {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::buddy::refact_engine::ToolRefactEngineCat {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::buddy::integrations::ToolBuddyOpenIssue {
-                config_path: config_path.clone(),
-            }),
+            moved("buddy_say"),
+            moved("buddy_render_controls"),
+            moved("buddy_get_logs"),
+            moved("buddy_get_internal_context"),
+            moved("buddy_create_issue"),
+            moved("buddy_open_view"),
+            moved("buddy_open_setup_flow"),
+            moved("buddy_create_draft"),
+            moved("buddy_launch_investigation"),
+            moved("buddy_log_activity"),
+            moved("buddy_speak"),
+            moved("buddy_runtime_event"),
+            moved("buddy_memory_search"),
+            moved("buddy_memory_create"),
+            moved("buddy_memory_archive"),
+            moved("buddy_memory_retag"),
+            moved("buddy_memory_merge"),
+            moved("buddy_user_pref_list"),
+            moved("buddy_user_pref_upsert"),
+            moved("buddy_user_pref_remove"),
+            moved("refact_engine_clone"),
+            moved("refact_engine_search"),
+            moved("refact_engine_cat"),
+            moved("buddy_open_issue"),
         ];
 
         let chat_management_tools: Vec<Box<dyn Tool + Send>> = vec![
@@ -567,22 +511,10 @@ pub mod core_test_tools {
             Box::new(crate::tools::tool_work_overview::ToolWorkOverview {
                 config_path: config_path.clone(),
             }),
-            Box::new(crate::tools::tool_organization::ToolOrganization {
-                name: "organization_list".into(),
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::tool_organization::ToolOrganization {
-                name: "organization_candidates".into(),
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::tool_organization::ToolOrganization {
-                name: "organization_apply".into(),
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::tool_organization::ToolOrganization {
-                name: "organization_status".into(),
-                config_path: config_path.clone(),
-            }),
+            moved("organization_list"),
+            moved("organization_candidates"),
+            moved("organization_apply"),
+            moved("organization_status"),
             Box::new(crate::tools::tool_work_inspect::ToolWorkInspect {
                 config_path: config_path.clone(),
             }),

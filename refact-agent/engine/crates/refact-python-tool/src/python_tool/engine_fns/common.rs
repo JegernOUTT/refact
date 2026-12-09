@@ -19,7 +19,7 @@ pub fn limit(args: &Value) -> usize {
 }
 
 pub fn redact(text: &str) -> String {
-    crate::tools::tool_buddy_get_logs::redact_sensitive(text)
+    crate::host::log_files::redact_sensitive(text)
 }
 
 /// Functions that look across chats run only in a root chat a person drives, never in child or agent chats.

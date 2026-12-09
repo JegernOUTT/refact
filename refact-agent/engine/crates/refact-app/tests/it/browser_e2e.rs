@@ -653,6 +653,7 @@ async fn navigated_fixture_context_contains_screenshot_image() {
     refact_tools::install();
     refact_integrations_rt::install();
     refact_agents_rt::install();
+    refact_buddy::install();
     let (gcx, _) = refact_lsp::global_context::create_global_context(
         cache_dir.path().to_path_buf(),
         config_dir.path().to_path_buf(),
@@ -866,6 +867,7 @@ async fn dead_cdp_preflight_requires_current_generation_acknowledgement() {
     refact_tools::install();
     refact_integrations_rt::install();
     refact_agents_rt::install();
+    refact_buddy::install();
     let (gcx, _) = refact_lsp::global_context::create_global_context(
         cache_dir.path().to_path_buf(),
         config_dir.path().to_path_buf(),
@@ -6483,6 +6485,7 @@ async fn design_tool_context(case: BrowserCase, chat_id: &str) -> DesignToolCase
     refact_tools::install();
     refact_integrations_rt::install();
     refact_agents_rt::install();
+    refact_buddy::install();
     let (gcx, _) = refact_lsp::global_context::create_global_context(
         cache_dir.path().to_path_buf(),
         config_dir.path().to_path_buf(),

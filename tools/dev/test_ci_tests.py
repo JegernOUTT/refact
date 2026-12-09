@@ -1491,11 +1491,49 @@ class InventoryTests(unittest.TestCase):
         steps = workflow['jobs']['engine-perf']['steps']
         performance = next(step for step in steps if step.get('name') == 'Run engine performance benchmarks')
         coordination = next(step for step in steps if step.get('name') == 'Run all ignored coordination benchmarks')
+        full_soak = next(step for step in steps if step.get('name') == 'Run full soak benchmark')
         self.assertIn('chat::perf_harness --include-ignored --test-threads=1 --nocapture', performance['run'])
         self.assertIn('coordination:: --ignored --test-threads=1 --nocapture', coordination['run'])
-        for step in [performance, coordination]:
+        # The full soak starts Buddy, which core's own tests cannot install, so it runs from refact-app.
+        self.assertIn('cargo test -p refact-app --features perf-tests --test full_soak --test full_soak_without_buddy -- '
+                      'chat::perf_harness --include-ignored --test-threads=1 --nocapture', full_soak['run'])
+        self.assertIn('verify-output full-soak-output.txt', full_soak['run'])
+        for step in [performance, coordination, full_soak]:
             self.assertNotIn('continue-on-error', step)
             self.assertNotIn('if', step)
+
+    def test_full_soak_fixture_runs_with_every_runtime_the_binary_installs(self):
+        import tomllib
+        engine = ci.ROOT / 'refact-agent/engine'
+        app = tomllib.loads((engine / 'crates/refact-app/Cargo.toml').read_text())
+        full_soak = next(target for target in app['test'] if target['name'] == 'full_soak')
+        # `cargo test --workspace --test '*'` refuses a selected target whose required features are
+        # off, so no refact-app test may declare any; the benchmark gates its own file instead.
+        for target in app['test']:
+            self.assertNotIn('required-features', target, target['name'])
+        fixture = (engine / 'crates/refact-app' / full_soak['path']).read_text()
+        self.assertIn('\n#![cfg(feature = "perf-tests")]\n', fixture)
+        # perf-tests brings the perf harness, which `bench` compiles.
+        self.assertIn('bench', app['features']['perf-tests'])
+        self.assertIn('refact-lsp/perf-tests', app['features']['perf-tests'])
+        installs = re.findall(r'\b(refact_\w+)::install\(\);', (engine / 'crates/refact-app/src/main.rs').read_text())
+        self.assertIn('refact_buddy', installs)
+        for runtime in installs:
+            self.assertIn(f'{runtime}::install();', fixture)
+        # Its Buddy-never-starts case runs in a process of its own (shutting the fixture down closes
+        # the process-wide spawn admission), with every runtime the binary installs but Buddy.
+        without_buddy = next(target for target in app['test'] if target['name'] == 'full_soak_without_buddy')
+        negative = (engine / 'crates/refact-app' / without_buddy['path']).read_text()
+        self.assertIn('\n#![cfg(feature = "perf-tests")]\n', negative)
+        for runtime in installs:
+            if runtime == 'refact_buddy':
+                self.assertNotIn(f'{runtime}::install();', negative)
+            else:
+                self.assertIn(f'{runtime}::install();', negative)
+        self.assertNotIn('fn full_soak_fixture_fails_without_measuring',
+                         (engine / 'src/chat/perf_harness.rs').read_text())
+        self.assertIn('cargo test -p refact-app --features perf-tests --test full_soak --test full_soak_without_buddy',
+                      (ci.ROOT / 'tools/dev/perf.sh').read_text())
 
     def test_large_builds_fit_hosted_runner_concurrency_budget(self):
         import yaml

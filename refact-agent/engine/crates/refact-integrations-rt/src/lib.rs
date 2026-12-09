@@ -8,7 +8,7 @@
 
 // The moved code keeps its `crate::…` paths: core's modules are visible here under their names.
 pub(crate) use refact_lsp::{
-    app_state, at_commands, background_tasks, browser_settings, buddy, call_validation, caps, chat,
+    app_state, at_commands, background_tasks, browser_settings, call_validation, caps, chat,
     coordination, custom_error, daemon_auth, event_bus_core, exec, ext, files_correction,
     files_in_workspace, host, nicer_logs, postprocessing, privacy, scratchpads, subchat, wiring,
     worktrees, yaml_configs,

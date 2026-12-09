@@ -4197,25 +4197,6 @@ source:
         );
     }
 
-    async fn make_gcx_with_buddy() -> AppState {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = AppState::from_gcx(gcx).await;
-        let (tx, _) = tokio::sync::broadcast::channel(16);
-        let mut state = refact_buddy_core::state::default_buddy_state();
-        state.identity.name = "Pixel".to_string();
-        let service = crate::buddy::actor::BuddyService::new(
-            std::env::temp_dir().join(format!("buddy-tool-voice-test-{}", uuid::Uuid::new_v4())),
-            state,
-            refact_buddy_core::settings::BuddySettings::default(),
-            Vec::new(),
-            refact_buddy_core::runtime_queue::RuntimeQueue::new(),
-            tx,
-            None,
-        );
-        let buddy_arc = app.buddy.buddy.clone();
-        *buddy_arc.lock().await = Some(service);
-        app
-    }
 }
 
 fn tool_result_allows_goal_pause_stop(result: &ChatMessage) -> bool {

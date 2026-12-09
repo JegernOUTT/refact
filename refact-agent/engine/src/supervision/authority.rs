@@ -48,7 +48,7 @@ impl NativeSpawnGuard {
 }
 
 impl NativeSpawnGuard {
-    pub(crate) fn mint(
+    pub fn mint(
         record: &MandateRecord,
         parent_chat_id: String,
         goal: crate::agents::spawn_request::SpawnGoal,
@@ -554,7 +554,7 @@ impl NativeSnapshotScope {
         &self.target_files
     }
 
-    pub(crate) fn with_live_proof_binding<T>(
+    pub fn with_live_proof_binding<T>(
         &self,
         chat_id: &str,
         publish: impl FnOnce() -> T,
@@ -611,12 +611,12 @@ pub fn bind_test_engineering_scope(
     Ok(authority.mandate_id)
 }
 
-#[cfg(test)]
-pub(crate) fn test_engineering_spawn(
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_engineering_spawn(
     chat_id: &str,
     target_files: Vec<String>,
 ) -> (NativeSpawnGuard, String) {
-    let (mut spawn, _) = tests::spawn_fixture();
+    let (mut spawn, _) = test_fixtures::spawn_fixture();
     spawn.bind_child(chat_id).unwrap();
     spawn.engineering = true;
     spawn.target_files = target_files;
@@ -762,7 +762,7 @@ pub fn native_budget(record: &MandateRecord) -> Result<GoalBudget, String> {
     })
 }
 
-pub(crate) fn is_engineering(record: &MandateRecord) -> bool {
+pub fn is_engineering(record: &MandateRecord) -> bool {
     record
         .mandate
         .allowed_operations
@@ -789,7 +789,7 @@ pub(crate) fn read_only_tools(record: &MandateRecord) -> Vec<String> {
 /// Exact tool grant. Nothing outside the two native catalogs is reachable, and
 /// an engineering tool is only admitted when the mandate carries the explicit
 /// mutating authority class, the explicit operation, and exact target files.
-pub(crate) fn worker_tools(record: &MandateRecord) -> Result<Vec<String>, String> {
+pub fn worker_tools(record: &MandateRecord) -> Result<Vec<String>, String> {
     let mut tools = read_only_tools(record);
     if !is_engineering(record) {
         if !record.worker_tools.is_empty() {
@@ -826,7 +826,7 @@ pub(crate) fn worker_tools(record: &MandateRecord) -> Result<Vec<String>, String
 }
 
 /// Repository-relative, non-escaping, unique, explicitly granted edit targets.
-pub(crate) fn worker_target_files(record: &MandateRecord) -> Result<Vec<String>, String> {
+pub fn worker_target_files(record: &MandateRecord) -> Result<Vec<String>, String> {
     if !is_engineering(record) {
         if !record.worker_target_files.is_empty() {
             return Err("declared target files require the engineer_project operation".into());
@@ -870,7 +870,7 @@ pub(crate) fn steering_note(record: &MandateRecord, note_id: &str) -> Result<Str
 
 /// Bounded, unique, user-written steering notes. Validated once at grant time
 /// so delivery never has to interpret free text.
-pub(crate) fn validate_steering_notes(notes: &[SteeringNote]) -> Result<(), String> {
+pub fn validate_steering_notes(notes: &[SteeringNote]) -> Result<(), String> {
     if notes.len() > 12 {
         return Err("at most 12 steering notes are supported".into());
     }
@@ -907,7 +907,7 @@ pub struct NativeSteeringCapability {
 }
 
 impl NativeSteeringCapability {
-    pub(crate) fn mint(
+    pub fn mint(
         record: &MandateRecord,
         child_chat_id: String,
         note_id: &str,
@@ -962,7 +962,7 @@ impl NativeSteeringCapability {
         })
     }
 
-    pub(crate) fn into_native_note(
+    pub fn into_native_note(
         self,
         control_id: String,
     ) -> crate::agents::registry::NativeNote {
@@ -1023,7 +1023,7 @@ pub struct RoutineChoice {
     pub selected: String,
 }
 
-pub(crate) struct LiveGrant {
+pub struct LiveGrant {
     // This lease's identity distinguishes even value-identical replacements.
     lease: Arc<lease::MandateLease>,
     guard: SupervisionCommandGuard,
@@ -1033,7 +1033,7 @@ pub(crate) struct LiveGrant {
 }
 
 impl LiveGrant {
-    pub(crate) fn new(guard: SupervisionCommandGuard, expires_at: i64, chat_ids: Vec<String>) -> Self {
+    pub fn new(guard: SupervisionCommandGuard, expires_at: i64, chat_ids: Vec<String>) -> Self {
         Self {
             lease: lease::MandateLease::new(),
             guard,
@@ -1072,7 +1072,7 @@ fn live_chat_grant<'a>(
         .ok_or_else(|| STALE_CHAT_GRANT.into())
 }
 
-pub(crate) fn insert_live_grant(grant: LiveGrant) -> Result<(), String> {
+pub fn insert_live_grant(grant: LiveGrant) -> Result<(), String> {
     let displaced = {
         let mut registry = live()
             .write()

@@ -766,10 +766,11 @@ pub async fn update_task_meta(
     if old_status != meta.status {
         match meta.status {
             TaskStatus::Completed => {
-                crate::buddy::actor::buddy_apply(
-                    crate::app_state::AppState::from_gcx(gcx.clone()).await,
-                    crate::buddy::actor::BuddyMutation {
-                        runtime_event: Some(crate::buddy::actor::make_runtime_event(
+                crate::app_state::AppState::from_gcx(gcx.clone()).await
+                    .buddy_event_sink
+                    .apply_mutation(
+                    refact_buddy_core::types::BuddyMutation {
+                        runtime_event: Some(refact_buddy_core::types::make_runtime_event(
                             "task_completed",
                             &format!("Task done: {}", meta.name),
                             "task",
@@ -778,7 +779,7 @@ pub async fn update_task_meta(
                             None,
                         )),
                         xp: 30,
-                        activity: Some(crate::buddy::types::BuddyActivity {
+                        activity: Some(refact_buddy_core::types::BuddyActivity {
                             icon: "✅".to_string(),
                             title: format!("Task completed: {}", meta.name),
                             description: format!("Task {} finished successfully", task_id),
@@ -794,10 +795,11 @@ pub async fn update_task_meta(
                 .await;
             }
             TaskStatus::Abandoned => {
-                crate::buddy::actor::buddy_apply(
-                    crate::app_state::AppState::from_gcx(gcx.clone()).await,
-                    crate::buddy::actor::BuddyMutation {
-                        runtime_event: Some(crate::buddy::actor::make_runtime_event(
+                crate::app_state::AppState::from_gcx(gcx.clone()).await
+                    .buddy_event_sink
+                    .apply_mutation(
+                    refact_buddy_core::types::BuddyMutation {
+                        runtime_event: Some(refact_buddy_core::types::make_runtime_event(
                             "task_abandoned",
                             &format!("Task abandoned: {}", meta.name),
                             "task",
@@ -805,7 +807,7 @@ pub async fn update_task_meta(
                             "failed",
                             Some("high"),
                         )),
-                        activity: Some(crate::buddy::types::BuddyActivity {
+                        activity: Some(refact_buddy_core::types::BuddyActivity {
                             icon: "🗑️".to_string(),
                             title: format!("Task abandoned: {}", meta.name),
                             description: format!("Task {} was abandoned", task_id),

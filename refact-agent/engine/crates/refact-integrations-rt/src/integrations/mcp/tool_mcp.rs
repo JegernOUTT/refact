@@ -258,11 +258,14 @@ impl Tool for ToolMCP {
                 session_key
             );
             tracing::error!("{}", msg);
-            crate::buddy::actor::report_error_persisted(
-                crate::app_state::AppState::from_gcx(gcx.clone()).await,
+            crate::app_state::AppState::from_gcx(gcx.clone())
+                .await
+                .buddy_event_sink
+                .report_error_with_model(
                 "mcp_no_session",
                 &msg,
                 Some("mcp/tool_mcp.rs"),
+                None,
                 None,
             )
             .await;
@@ -307,11 +310,14 @@ impl Tool for ToolMCP {
                     } => "mcp_connection_failed",
                     _ => "mcp_not_connected",
                 };
-                crate::buddy::actor::report_error_persisted(
-                    crate::app_state::AppState::from_gcx(gcx.clone()).await,
+                crate::app_state::AppState::from_gcx(gcx.clone())
+                    .await
+                    .buddy_event_sink
+                    .report_error_with_model(
                     kind,
                     &msg,
                     Some("mcp/tool_mcp.rs"),
+                    None,
                     None,
                 )
                 .await;
@@ -363,11 +369,14 @@ impl Tool for ToolMCP {
             Some(client) => client,
             None => {
                 let msg = format!("MCP client for '{}' is not available", self.mcp_tool.name);
-                crate::buddy::actor::report_error_persisted(
-                    crate::app_state::AppState::from_gcx(gcx.clone()).await,
+                crate::app_state::AppState::from_gcx(gcx.clone())
+                    .await
+                    .buddy_event_sink
+                    .report_error_with_model(
                     "mcp_client_unavailable",
                     &msg,
                     Some("mcp/tool_mcp.rs"),
+                    None,
                     None,
                 )
                 .await;
@@ -419,11 +428,14 @@ impl Tool for ToolMCP {
                         m.record_call_failure(&self.mcp_tool.name, call_start);
                     }
                     {
-                        crate::buddy::actor::report_error_persisted(
-                            crate::app_state::AppState::from_gcx(gcx.clone()).await,
+                        crate::app_state::AppState::from_gcx(gcx.clone())
+                            .await
+                            .buddy_event_sink
+                            .report_error_with_model(
                             "mcp_tool_error",
                             &error_msg,
                             Some("mcp/tool_mcp.rs"),
+                            None,
                             None,
                         )
                         .await;
@@ -566,11 +578,14 @@ impl Tool for ToolMCP {
                     m.record_call_failure(&self.mcp_tool.name, call_start);
                 }
                 {
-                    crate::buddy::actor::report_error_persisted(
-                        crate::app_state::AppState::from_gcx(gcx.clone()).await,
+                    crate::app_state::AppState::from_gcx(gcx.clone())
+                        .await
+                        .buddy_event_sink
+                        .report_error_with_model(
                         "mcp_tool_error",
                         &error_msg,
                         Some("mcp/tool_mcp.rs"),
+                        None,
                         None,
                     )
                     .await;
