@@ -8,7 +8,7 @@ use refact_runtime_api::event_bus::{GapReason, Topic};
 use super::{hub::Partition, project_key};
 use crate::global_context::GlobalContext;
 
-pub(crate) fn changed(gcx: &GlobalContext) {
+pub fn changed(gcx: &GlobalContext) {
     let mut generation = gcx
         .client_state_refresh
         .project_projection_generation
@@ -17,11 +17,11 @@ pub(crate) fn changed(gcx: &GlobalContext) {
     gcx.client_state_refresh.project_projections.notify_one();
 }
 
-pub(crate) fn privacy_matches_changed(gcx: &GlobalContext) {
+pub fn privacy_matches_changed(gcx: &GlobalContext) {
     gcx.client_state_refresh.privacy_matches_changed.notify_one();
 }
 
-pub(crate) fn config_filename(path: &Path) -> bool {
+pub fn config_filename(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| {
@@ -44,7 +44,7 @@ pub(crate) fn config_filename(path: &Path) -> bool {
         })
 }
 
-pub(crate) fn project_path_changed(path: &Path) -> bool {
+pub fn project_path_changed(path: &Path) -> bool {
     if path.file_name().is_some_and(|name| name == "AGENTS.md") {
         return true;
     }
@@ -95,7 +95,7 @@ const WORKSPACE_PROJECTIONS: &[Topic] = &[
     Topic::SetupStatus,
 ];
 
-pub(crate) fn invalidate_workspace(gcx: &GlobalContext) {
+pub fn invalidate_workspace(gcx: &GlobalContext) {
     for &topic in WORKSPACE_PROJECTIONS {
         gcx.event_bus.invalidate(
             Partition::Project,

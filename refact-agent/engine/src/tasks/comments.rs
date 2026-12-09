@@ -19,7 +19,7 @@ pub struct CreateCardComment {
     pub reply_to: Option<String>,
 }
 
-pub(crate) fn add_comment_to_board(
+pub fn add_comment_to_board(
     board: &mut TaskBoard,
     request: CreateCardComment,
 ) -> Result<CardComment, String> {

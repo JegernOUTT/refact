@@ -1,0 +1,103 @@
+[package]
+name = "refact-server"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "refact_server"
+path = "src/lib.rs"
+
+[features]
+default = ["voice"]
+voice = ["refact-lsp/voice", "refact-integrations-rt/voice"]
+bench = ["refact-lsp/bench", "refact-integrations-rt/bench"]
+perf-tests = ["refact-lsp/perf-tests", "refact-integrations-rt/perf-tests"]
+
+[dependencies]
+refact-lsp = { path = "../..", default-features = false }
+refact-integrations-rt = { path = "../refact-integrations-rt", default-features = false }
+refact-at-web = { path = "../refact-at-web" }
+refact-buddy-core = { path = "../refact-buddy-core" }
+refact-chat-api = { path = "../refact-chat-api" }
+refact-chat-history = { path = "../refact-chat-history" }
+refact-codegraph = { path = "../refact-codegraph" }
+refact-codehealth = { path = "../refact-codehealth" }
+refact-core = { path = "../refact-core" }
+refact-git = { path = "../refact-git" }
+refact-git-intel = { path = "../refact-git-intel" }
+refact-privacy = { path = "../refact-privacy" }
+refact-providers = { path = "../refact-providers" }
+refact-review-core = { path = "../refact-review-core" }
+refact-runtime-api = { path = "../refact-runtime-api" }
+refact-scheduler-core = { path = "../refact-scheduler-core" }
+refact-skills = { path = "../refact-skills" }
+refact-tool-api = { path = "../refact-tool-api" }
+refact-work-core = { path = "../refact-work-core" }
+refact-worktrees = { path = "../refact-worktrees" }
+astral-tokio-tar = "0.5.2"
+async-stream = "0.3.5"
+async-trait.workspace = true
+axum.workspace = true
+backtrace = "0.3.71"
+base64.workspace = true
+chrono.workspace = true
+dunce.workspace = true
+flate2.workspace = true
+futures.workspace = true
+git2.workspace = true
+hex.workspace = true
+hmac = "0.13"
+home.workspace = true
+hostname = "0.4"
+hyper.workspace = true
+image.workspace = true
+indexmap.workspace = true
+itertools.workspace = true
+libc.workspace = true
+mdns-sd = "0.20.0"
+notify = { version = "8.0.0", features = ["serde"] }
+parking_lot = { version = "0.12.1", features = ["arc_lock", "send_guard", "serde"] }
+rayon = "1.8.0"
+regex.workspace = true
+reqwest.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+sha2-observation = { package = "sha2", version = "0.11" }
+shell-words.workspace = true
+strsim = "0.11.1"
+tempfile.workspace = true
+tokenizers.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7.12", features = ["compat", "rt"] }
+tower-lsp = "0.20"
+tower-http = { version = "0.4.0", features = ["cors"] }
+tracing.workspace = true
+tracing-appender = "0.2.3"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url.workspace = true
+uuid.workspace = true
+which.workspace = true
+zip.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+pnet_datalink = "0.35.0"
+
+[package.metadata.cargo-machete]
+# The `astral-tokio-tar` package's library is `tokio_tar`.
+ignored = ["astral-tokio-tar"]
+
+[dev-dependencies]
+refact-lsp = { path = "../..", default-features = false, features = ["test-support"] }
+refact-integrations-rt = { path = "../refact-integrations-rt", default-features = false, features = ["test-support"] }
+# The builtin tools, which every tool catalog these tests build needs (`install_for_tests`).
+refact-tools = { path = "../refact-tools", default-features = false }
+# The background-agent runtime, which core's agent seam needs in these tests (`install_for_tests`).
+refact-agents-rt = { path = "../refact-agents-rt", default-features = false }
+# Buddy, which registers its routes and topics through core's seams in these tests (`install_for_tests`).
+refact-buddy = { path = "../refact-buddy", default-features = false, features = ["test-support"] }
+headless_chrome.workspace = true
+serial_test = "3"
+tower = { version = "0.4", features = ["util"] }

@@ -6,10 +6,10 @@ use crate::chat::types::{ChatSession, ThreadParams};
 use crate::global_context::GlobalContext;
 use super::types::TaskBoard;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
-    pub(crate) static REBIND_FAILURE: bool;
-    pub(crate) static OWNER_REPAIR_SELECTED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub static REBIND_FAILURE: bool;
+    pub static OWNER_REPAIR_SELECTED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
 pub(crate) fn current_planner_chat_id(board: &TaskBoard) -> Option<String> {
@@ -52,7 +52,7 @@ pub(crate) fn is_legacy_owner_candidate(id: &str, thread: &ThreadParams) -> bool
         )
 }
 
-pub(crate) fn is_saved_legacy_owner_candidate(
+pub fn is_saved_legacy_owner_candidate(
     id: &str,
     saved: &crate::chat::trajectories::LoadedTrajectory,
 ) -> bool {
@@ -82,7 +82,7 @@ pub(super) async fn record_recovery_target(task_dir: &Path, chat_id: &str) -> Re
     .map(|_| ())
 }
 
-pub(crate) async fn revoke_recovery_target(task_dir: &Path, chat_id: &str) -> Result<(), String> {
+pub async fn revoke_recovery_target(task_dir: &Path, chat_id: &str) -> Result<(), String> {
     match tokio::fs::remove_file(recovery_target_record(task_dir, chat_id)).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -90,7 +90,7 @@ pub(crate) async fn revoke_recovery_target(task_dir: &Path, chat_id: &str) -> Re
     }
 }
 
-pub(crate) async fn is_recovery_target(
+pub async fn is_recovery_target(
     gcx: &Arc<GlobalContext>,
     task_dir: &Path,
     task_id: &str,
@@ -165,7 +165,7 @@ pub async fn saved_task_planner_state(
     Ok(if valid { Available } else { Invalid })
 }
 
-pub(crate) fn is_saved_planner_identity(
+pub fn is_saved_planner_identity(
     value: &serde_json::Value,
     task_id: &str,
     chat_id: &str,
@@ -251,7 +251,7 @@ fn live_task_planner(
     Ok(None)
 }
 
-pub(crate) fn ensure_planner_deletable(
+pub fn ensure_planner_deletable(
     board: &TaskBoard,
     chat_id: &str,
 ) -> Result<(), &'static str> {
@@ -461,7 +461,7 @@ pub(crate) async fn repair_owner_on_planner_use(
             if chrono::DateTime::parse_from_rfc3339(&saved.created_at).ok() != Some(created) {
                 return Err("Saved planner creation order changed; retry".into());
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let Ok((selected, resume)) = OWNER_REPAIR_SELECTED.try_with(Clone::clone) {
                 selected.notify_one();
                 resume.notified().await;
@@ -628,7 +628,7 @@ pub(crate) async fn rebind_task_agents_with_status(
     gcx: Arc<GlobalContext>,
     task_id: &str,
 ) -> Result<AgentRebindStatus, String> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if REBIND_FAILURE.try_with(|fail| *fail).unwrap_or(false) {
         return Err("injected custody reconciliation failure".into());
     }

@@ -30,7 +30,7 @@ pub struct MetadataRefresh {
     legacy_caps: RefreshSection,
     requested_caps_age: Mutex<Option<u64>>,
     caps_revisions: tokio::sync::watch::Sender<()>,
-    pub(crate) explicit_caps_refresh: tokio::sync::Mutex<()>,
+    pub explicit_caps_refresh: tokio::sync::Mutex<()>,
     provider_files: RefreshSection,
     modes: RefreshSection,
     fresh_chat_modes: RwLock<Option<Arc<CommittedModes>>>,
@@ -39,10 +39,10 @@ pub struct MetadataRefresh {
     next_modes_policy: AtomicU64,
     modes_refresh_failure: RwLock<Option<(Option<PathBuf>, u64, String)>>,
     modes_publication: Mutex<()>,
-    pub(crate) privacy_matches_changed: Notify,
-    pub(crate) project_projections: tokio::sync::Notify,
-    pub(crate) project_projection_generation: parking_lot::Mutex<u64>,
-    pub(crate) quota_refresh: crate::event_bus_core::provider_quota::RefreshQueue,
+    pub privacy_matches_changed: Notify,
+    pub project_projections: tokio::sync::Notify,
+    pub project_projection_generation: parking_lot::Mutex<u64>,
+    pub quota_refresh: crate::event_bus_core::provider_quota::RefreshQueue,
     discovered: Mutex<(u64, Option<Arc<crate::global_context::Discovery>>)>,
     #[cfg(test)]
     observed_provider_files: RefreshSection,
@@ -275,7 +275,7 @@ impl MetadataRefresh {
         self.modes.update();
     }
 
-    pub(crate) fn workspace_changed(&self, gcx: &GlobalContext) {
+    pub fn workspace_changed(&self, gcx: &GlobalContext) {
         gcx.prompt_hook_metadata.changed();
         gcx.preamble_cache.invalidate_files();
         crate::event_bus_core::notifications::workspace_membership_changed(gcx);
@@ -770,6 +770,80 @@ fn commit_modes(
     Some(modes)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+/// Server-sent-event frames as tests read them off an HTTP response body.
+pub mod sse_test_support {
+    use std::time::Duration;
+
+    use axum::body::BoxBody;
+    use hyper::body::HttpBody;
+
+    pub struct SseFrame {
+        pub event: String,
+        pub id: Option<String>,
+        pub data: String,
+    }
+
+    impl SseFrame {
+        pub fn parse(frame: &str) -> Option<Self> {
+            let mut lines = frame.lines();
+            assert_eq!(
+                lines.next_back(),
+                Some(""),
+                "incomplete SSE frame: {frame:?}"
+            );
+            let mut event = None;
+            let mut id = None;
+            let mut data = Vec::new();
+            let mut comment_only = true;
+            for line in lines {
+                assert!(
+                    !line.is_empty(),
+                    "multiple SSE frames in one chunk: {frame:?}"
+                );
+                if line.starts_with(':') {
+                    continue;
+                }
+                comment_only = false;
+                let (field, value) = line.split_once(':').unwrap_or((line, ""));
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                match field {
+                    "event" => event = Some(value),
+                    "id" => id = Some(value),
+                    "data" => data.push(value),
+                    _ => {}
+                }
+            }
+            if comment_only {
+                return None;
+            }
+            assert!(!data.is_empty(), "missing data in SSE frame: {frame:?}");
+            Some(Self {
+                event: event.expect("missing event name in SSE frame").into(),
+                id: id.map(str::to_owned),
+                data: data.join("\n"),
+            })
+        }
+    }
+
+    pub async fn next_axum_sse_frame(body: &mut BoxBody, wait: Duration) -> SseFrame {
+        tokio::time::timeout(wait, async {
+            loop {
+                let bytes = body
+                    .data()
+                    .await
+                    .expect("SSE stream closed")
+                    .expect("SSE body failed");
+                if let Some(frame) = SseFrame::parse(std::str::from_utf8(&bytes).unwrap()) {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("SSE event did not arrive before the deadline")
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::Path;
@@ -1017,70 +1091,7 @@ pub(crate) mod tests {
         .unwrap();
     }
 
-    pub(crate) struct SseFrame {
-        pub event: String,
-        pub id: Option<String>,
-        pub data: String,
-    }
-
-    impl SseFrame {
-        fn parse(frame: &str) -> Option<Self> {
-            let mut lines = frame.lines();
-            assert_eq!(
-                lines.next_back(),
-                Some(""),
-                "incomplete SSE frame: {frame:?}"
-            );
-            let mut event = None;
-            let mut id = None;
-            let mut data = Vec::new();
-            let mut comment_only = true;
-            for line in lines {
-                assert!(
-                    !line.is_empty(),
-                    "multiple SSE frames in one chunk: {frame:?}"
-                );
-                if line.starts_with(':') {
-                    continue;
-                }
-                comment_only = false;
-                let (field, value) = line.split_once(':').unwrap_or((line, ""));
-                let value = value.strip_prefix(' ').unwrap_or(value);
-                match field {
-                    "event" => event = Some(value),
-                    "id" => id = Some(value),
-                    "data" => data.push(value),
-                    _ => {}
-                }
-            }
-            if comment_only {
-                return None;
-            }
-            assert!(!data.is_empty(), "missing data in SSE frame: {frame:?}");
-            Some(Self {
-                event: event.expect("missing event name in SSE frame").into(),
-                id: id.map(str::to_owned),
-                data: data.join("\n"),
-            })
-        }
-    }
-
-    pub(crate) async fn next_axum_sse_frame(body: &mut BoxBody, wait: Duration) -> SseFrame {
-        tokio::time::timeout(wait, async {
-            loop {
-                let bytes = body
-                    .data()
-                    .await
-                    .expect("SSE stream closed")
-                    .expect("SSE body failed");
-                if let Some(frame) = SseFrame::parse(std::str::from_utf8(&bytes).unwrap()) {
-                    return frame;
-                }
-            }
-        })
-        .await
-        .expect("SSE event did not arrive before the deadline")
-    }
+    pub(crate) use super::sse_test_support::{next_axum_sse_frame, SseFrame};
 
     #[test]
     fn sse_frame_accepts_optional_space_and_ignores_comment_only_frames() {

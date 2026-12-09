@@ -21,6 +21,7 @@ mod chat {
             refact_tools::install();
             refact_integrations_rt::install();
             refact_agents_rt::install();
+            refact_server::install();
             assert!(refact_lsp::wiring::buddy::hooks().is_none());
 
             let failure = run_full_soak_fixture_without_buddy(Duration::from_millis(100))

@@ -7,18 +7,18 @@ use notify::Event;
 
 use crate::event_bus_core::keyed::ChangeSignal;
 
-pub(crate) static FILES_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static GIT_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static WORKTREE_REGISTRY_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static WORKTREES_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static SYNC_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static WATCH_PLAN_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static FILES_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static GIT_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static WORKTREE_REGISTRY_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static WORKTREES_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static SYNC_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static WATCH_PLAN_CHANGED: ChangeSignal = ChangeSignal::new();
 
-pub(crate) fn file_inventory_changed() {
+pub fn file_inventory_changed() {
     FILES_CHANGED.bump();
 }
 
-pub(crate) struct GitMutation;
+pub struct GitMutation;
 
 impl Drop for GitMutation {
     fn drop(&mut self) {
@@ -26,7 +26,7 @@ impl Drop for GitMutation {
     }
 }
 
-pub(crate) struct WorktreeMutation;
+pub struct WorktreeMutation;
 
 impl Drop for WorktreeMutation {
     fn drop(&mut self) {
@@ -34,13 +34,13 @@ impl Drop for WorktreeMutation {
     }
 }
 
-pub(crate) fn git_changed() {
+pub fn git_changed() {
     GIT_CHANGED.bump();
     WORKTREES_CHANGED.bump();
     SYNC_CHANGED.bump();
 }
 
-pub(crate) fn worktrees_changed() {
+pub fn worktrees_changed() {
     WORKTREE_REGISTRY_CHANGED.bump();
     WATCH_PLAN_CHANGED.bump();
     git_changed();
@@ -53,7 +53,7 @@ fn is_config_path(path: &Path) -> bool {
     )
 }
 
-pub(crate) fn paths_changed(event: &Event) {
+pub fn paths_changed(event: &Event) {
     if !writes(event) {
         return;
     }
@@ -86,7 +86,7 @@ pub(crate) fn paths_changed(event: &Event) {
     }
 }
 
-pub(crate) fn writes(event: &Event) -> bool {
+pub fn writes(event: &Event) -> bool {
     event.need_rescan()
         || matches!(
             event.kind,

@@ -23,7 +23,7 @@ pub enum BoardIndexFailure {
 }
 
 #[derive(Debug, serde::Serialize)]
-pub(crate) struct BoardIndexHealth {
+pub struct BoardIndexHealth {
     pub coverage: &'static str,
     pub unavailable: bool,
     pub reason: Option<BoardIndexFailure>,
@@ -41,7 +41,7 @@ impl BoardIndexHealth {
     }
 }
 
-pub(crate) struct BoardIndexSnapshot {
+pub struct BoardIndexSnapshot {
     pub rows: Vec<WorkRow>,
     pub health: BoardIndexHealth,
 }
@@ -256,11 +256,11 @@ impl WorkBoardIndex {
         super::catalog_cache::notify_source_change();
     }
 
-    pub(crate) fn mark_for_reload(&self, root: &Path, task_dir: Option<&Path>) {
+    pub fn mark_for_reload(&self, root: &Path, task_dir: Option<&Path>) {
         self.reload(root, task_dir, false);
     }
 
-    pub(crate) fn mark_membership_for_reload(&self, root: &Path) {
+    pub fn mark_membership_for_reload(&self, root: &Path) {
         if let Some(project) = self.existing_project(root) {
             let mut state = project.state.lock().unwrap_or_else(|error| error.into_inner());
             state.reload_generation = state.reload_generation.wrapping_add(1);
@@ -286,8 +286,8 @@ impl WorkBoardIndex {
         super::catalog_cache::notify_source_change();
     }
 
-    #[cfg(test)]
-    pub(crate) async fn hold_bootstrap_gate(&self, root: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn hold_bootstrap_gate(&self, root: &Path) -> tokio::sync::OwnedMutexGuard<()> {
         let project = self.project(root).unwrap();
         project.bootstrap_gate.clone().lock_owned().await
     }
@@ -298,7 +298,7 @@ impl WorkBoardIndex {
         (snapshot.rows, degraded)
     }
 
-    pub(crate) async fn snapshot(&self, root: &Path) -> BoardIndexSnapshot {
+    pub async fn snapshot(&self, root: &Path) -> BoardIndexSnapshot {
         let Some(project) = self.project(root) else {
             return BoardIndexSnapshot {
                 rows: vec![],
@@ -371,9 +371,9 @@ impl WorkBoardIndex {
                 committed: false,
             };
             let (scan, failure) = super::board_bootstrap::scan(root, skip.as_ref()).await;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             let _ = AFTER_BOOTSTRAP_LOAD.try_with(|hook| hook());
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let Ok((entered, resume)) = AFTER_BOOTSTRAP_LOAD_GATE.try_with(Clone::clone) {
                 entered.notify_one();
                 resume.notified().await;
@@ -716,7 +716,7 @@ pub(super) fn task_key(path: &Path) -> Option<Cow<'_, str>> {
     }
 }
 
-pub(crate) fn project_root(task_dir: &Path) -> Option<&Path> {
+pub fn project_root(task_dir: &Path) -> Option<&Path> {
     let tasks = task_dir.parent()?;
     let config = tasks.parent()?;
     (tasks.file_name()? == "tasks" && config.file_name()? == ".refact")
@@ -724,10 +724,10 @@ pub(crate) fn project_root(task_dir: &Path) -> Option<&Path> {
         .flatten()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
-    pub(super) static AFTER_BOOTSTRAP_LOAD: Box<dyn Fn() + Send + Sync>;
-    pub(crate) static AFTER_BOOTSTRAP_LOAD_GATE:
+    pub static AFTER_BOOTSTRAP_LOAD: Box<dyn Fn() + Send + Sync>;
+    pub static AFTER_BOOTSTRAP_LOAD_GATE:
         (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     /// The instant the board index reads as now, for tests that pin backoff timing.
     pub(super) static BOARD_INDEX_NOW: std::time::Instant;

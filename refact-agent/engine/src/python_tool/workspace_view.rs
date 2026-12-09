@@ -9,7 +9,7 @@ use super::workspace::PythonWorkspace;
 use super::ProjectSettingsRead;
 use crate::app_state::AppState;
 use crate::chat::types::ChatSession;
-use crate::http::routers::v1::chat_activity::ChatBinding;
+use crate::chat::activity_sessions::ChatBinding;
 
 #[derive(Debug, Serialize)]
 pub struct WorkspaceView {
@@ -178,7 +178,7 @@ fn matches_binding(chat: &ChatSession, id: &str, binding: &ChatBinding) -> bool 
         && chat.thread.task_meta.is_some() == binding.task
 }
 
-pub(crate) async fn bus_view(
+pub async fn bus_view(
     app: &AppState,
     chat_id: &str,
     binding: &ChatBinding,

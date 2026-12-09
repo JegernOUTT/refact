@@ -25,6 +25,22 @@ pub struct WorkError {
     pub cause: Option<WorkFailureCause>,
 }
 
+/// The HTTP status of each public work error code; the body is the error envelope itself.
+impl axum::response::IntoResponse for WorkError {
+    fn into_response(self) -> axum::response::Response {
+        use axum::http::StatusCode;
+        let status = match self.code {
+            "unauthorized" => StatusCode::UNAUTHORIZED,
+            "scope_denied" => StatusCode::FORBIDDEN,
+            "not_found_or_not_visible" => StatusCode::NOT_FOUND,
+            "invalid_argument" | "invalid_cursor" => StatusCode::BAD_REQUEST,
+            "cursor_expired" => StatusCode::CONFLICT,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        };
+        (status, axum::Json(self)).into_response()
+    }
+}
+
 impl WorkError {
     pub fn new(code: &'static str, message: impl Into<String>, retryable: bool) -> Self {
         Self {

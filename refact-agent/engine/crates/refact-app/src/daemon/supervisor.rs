@@ -2685,7 +2685,7 @@ mod tests {
     async fn worker_log_native_path_survives_command_dispatch_and_writing() {
         use crate::cli_dispatch::{parse_from, RefactCliCommand};
         use crate::daemon::test_support::{keeps_native_marker, native_file_name};
-        use refact_lsp::http::routers::v1::bug_report::{read_redacted_lines, resolve_engine_log};
+        use refact_server::http::routers::v1::bug_report::{read_redacted_lines, resolve_engine_log};
         use std::io::Write;
 
         let _worker_command = std::env::var("REFACT_DAEMON_WORKER_CMD").ok().map(|value| {

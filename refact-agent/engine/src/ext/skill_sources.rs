@@ -96,7 +96,7 @@ pub async fn parse(app: &AppState, request: SourceRequest) -> Result<SourceInput
     })
 }
 
-pub(crate) async fn resolve_request(
+pub async fn resolve_request(
     app: &AppState,
     project: &Path,
     source: String,

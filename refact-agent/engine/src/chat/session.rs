@@ -591,7 +591,7 @@ impl SessionStore {
     }
 
     /// The tool recovery receipt of this exact committed owner, without its session lock.
-    pub(crate) fn committed_tool_recovery(
+    pub fn committed_tool_recovery(
         &self,
         chat_id: &str,
     ) -> Option<(Arc<AMutex<ChatSession>>, Arc<crate::yaml_configs::mode_scope::ToolRecoveryBinding>)> {
@@ -1719,7 +1719,7 @@ impl ChatSession {
             .replace(index, &self.messages[index]);
     }
 
-    pub(crate) fn refresh_persistence_history(&mut self) {
+    pub fn refresh_persistence_history(&mut self) {
         self.invalidate_ui_history();
         self.persistence_history = super::persistence::history::History::from_slice(&self.messages);
     }
@@ -2264,7 +2264,7 @@ impl ChatSession {
         self.goal_verification_generation
     }
 
-    pub(crate) fn goal_ledger_append(&mut self, op: GoalLedgerOp) -> u64 {
+    pub fn goal_ledger_append(&mut self, op: GoalLedgerOp) -> u64 {
         self.goal_ledger_append_at(op, epoch_ms_now())
     }
 
@@ -2547,7 +2547,7 @@ impl ChatSession {
         }
     }
 
-    pub(crate) fn emit_goal_status(&mut self) {
+    pub fn emit_goal_status(&mut self) {
         self.refresh_goal_runtime_mirror();
         let mut event = self.runtime_update_event(
             self.runtime.state,
@@ -2736,7 +2736,7 @@ impl ChatSession {
         }
     }
 
-    pub(crate) fn install_skill_pins(&mut self, pins: Vec<refact_chat_api::ActiveSkill>) {
+    pub fn install_skill_pins(&mut self, pins: Vec<refact_chat_api::ActiveSkill>) {
         self.active_skill_instances.sort_by_key(|active| pins.iter().position(|pin| pin.id == active.pin.id));
         self.thread.set_active_skills(pins);
         self.increment_version();
@@ -3322,11 +3322,11 @@ impl ChatSession {
         }
     }
 
-    pub(crate) fn ui_checkpoint(&self) -> serde_json::Result<serde_json::Value> {
+    pub fn ui_checkpoint(&self) -> serde_json::Result<serde_json::Value> {
         super::ui_history::checkpoint(self, self.event_seq)
     }
 
-    pub(crate) fn publish_persistence_status(
+    pub fn publish_persistence_status(
         &self,
         gcx: &crate::global_context::GlobalContext,
         key: &refact_runtime_api::event_bus::TopicKey,
@@ -3346,7 +3346,7 @@ impl ChatSession {
         })
     }
 
-    pub(crate) fn subscribe_ui_thread(&self) -> broadcast::Receiver<Arc<serde_json::Value>> {
+    pub fn subscribe_ui_thread(&self) -> broadcast::Receiver<Arc<serde_json::Value>> {
         self.ui_event_tx.subscribe()
     }
 

@@ -342,7 +342,7 @@ impl FileIndex {
         }
     }
 
-    pub(crate) fn notify_status_changed(&self) {
+    pub fn notify_status_changed(&self) {
         if self.status_changed.receiver_count() != 0 {
             self.status_changed.send_replace(());
         }
@@ -980,7 +980,7 @@ impl FileIndex {
     }
 }
 
-pub(crate) fn start_status_projection(gcx: &Arc<crate::global_context::GlobalContext>) {
+pub fn start_status_projection(gcx: &Arc<crate::global_context::GlobalContext>) {
     let context = Arc::downgrade(gcx);
     let closed = gcx.client_state.cancellation();
     let mut changed = gcx.file_index.status_changed.subscribe();

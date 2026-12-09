@@ -2,15 +2,15 @@
 
 use crate::event_bus_core::keyed::ChangeSignal;
 
-pub(crate) static PRIVACY_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static PRIVACY_CHANGED: ChangeSignal = ChangeSignal::new();
 
 #[cfg(test)]
 std::thread_local! {
-    pub(crate) static ON_PRIVACY_CHANGED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    pub static ON_PRIVACY_CHANGED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) fn privacy_changed() {
+pub fn privacy_changed() {
     PRIVACY_CHANGED.bump();
     #[cfg(test)]
     if let Some(observer) = ON_PRIVACY_CHANGED.with(|slot| slot.borrow_mut().take()) {
@@ -18,7 +18,7 @@ pub(crate) fn privacy_changed() {
     }
 }
 
-pub(crate) fn paths_changed(event: &notify::Event) {
+pub fn paths_changed(event: &notify::Event) {
     super::workspace::paths_changed(event);
     super::work::paths_changed(event);
 }

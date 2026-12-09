@@ -20,6 +20,7 @@ mod chat {
             refact_integrations_rt::install();
             refact_agents_rt::install();
             refact_buddy::install();
+            refact_server::install();
 
             let report = run_full_soak_ci_fixture().expect("full soak CI fixture should run");
             eprintln!(

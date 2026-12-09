@@ -98,7 +98,7 @@ pub(crate) fn current_request(session: &ChatSession, id: &str) -> Option<Request
         .then_some(request)
 }
 
-pub(crate) struct ReportArchives(Mutex<Option<JoinSet<()>>>);
+pub struct ReportArchives(Mutex<Option<JoinSet<()>>>);
 
 impl Default for ReportArchives {
     fn default() -> Self {
@@ -128,7 +128,7 @@ impl ReportArchives {
         assert!(tasks.is_empty());
     }
 
-    pub(crate) async fn shutdown(&self) {
+    pub async fn shutdown(&self) {
         let tasks = self.0.lock().take();
         if let Some(mut tasks) = tasks {
             tasks.abort_all();

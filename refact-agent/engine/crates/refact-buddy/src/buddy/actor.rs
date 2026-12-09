@@ -1491,7 +1491,7 @@ impl BuddyService {
         pulse.memory.conflict_candidates = counts.conflict_candidates;
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_draft(
         &mut self,
         kind: super::types::DraftKind,

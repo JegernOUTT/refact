@@ -1,6 +1,8 @@
 //! An engine whose binary never called `refact_integrations_rt::install()` must refuse to start,
-//! naming the missing install. The runtime lives in a process-wide `OnceLock`, so this check has a
-//! process of its own, in which nothing installs it.
+//! naming the missing install (the engine entry points live in refact-server, whose
+//! `tests/install.rs` checks that `run_foreground_workspace` refuses with this diagnostic). The
+//! runtime lives in a process-wide `OnceLock`, so this check has a process of its own, in which
+//! nothing installs it.
 
 #[test]
 fn the_startup_check_names_the_missing_integrations_runtime() {
@@ -10,16 +12,6 @@ fn the_startup_check_names_the_missing_integrations_runtime() {
         "{error}"
     );
     let error = refact_lsp::wiring::require_installed().unwrap_err();
-    assert!(
-        error.contains("refact_integrations_rt::install()"),
-        "{error}"
-    );
-}
-
-#[tokio::test]
-async fn run_foreground_workspace_refuses_to_start_without_the_runtime() {
-    let error = refact_lsp::run_foreground_workspace().await.unwrap_err();
-    assert_eq!(error, refact_lsp::wiring::require_installed().unwrap_err());
     assert!(
         error.contains("refact_integrations_rt::install()"),
         "{error}"

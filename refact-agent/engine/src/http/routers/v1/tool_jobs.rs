@@ -1,3 +1,5 @@
+//! Tool-job result and cancel over core's tool-job delivery (`chat::tool_job_delivery`). Core's
+//! v1 router serves them, next to the chat routes.
 use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -19,10 +21,10 @@ async fn authorize(
     chat_id: &str,
     job_id: &str,
 ) -> Result<(), StatusCode> {
-    if super::work::authorize(app, headers).is_err() {
+    if crate::daemon_auth::authorize(app, headers).is_err() {
         return Err(StatusCode::FORBIDDEN);
     }
-    crate::event_bus::task_state::authorize_explicit_job(app, chat_id, job_id)
+    crate::event_bus_core::task_access::authorize_explicit_job(app, chat_id, job_id)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)
 }

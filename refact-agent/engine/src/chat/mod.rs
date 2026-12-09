@@ -1,3 +1,4 @@
+pub mod activity_sessions;
 pub mod alias;
 pub mod app_context;
 pub mod app_workspace;
@@ -27,7 +28,7 @@ pub mod diagnostics;
 mod generation;
 mod instant_enrichment;
 mod instant_progress;
-pub(crate) use generation::{
+pub use generation::{
     compute_code_mode_status, request_tool_availability_notice,
     tool_catalog_intent_for_thread,
     ProviderGovernance,
@@ -104,6 +105,8 @@ pub(crate) mod permission_decision_hooks;
 #[cfg(test)]
 mod permission_decision_hooks_tests;
 pub(crate) mod persistence;
+// The trajectory backing lock that refact-server's task-owner recovery holds.
+pub use persistence::SourceLock;
 pub mod plan_role;
 pub mod post_merge_check;
 pub(crate) mod preamble_cache;
@@ -131,11 +134,12 @@ pub mod system_context;
 #[cfg(test)]
 mod task_agent_attention_tests;
 pub mod task_agent_monitor;
+pub mod transition_reservation;
 #[cfg(test)]
 mod tests;
 mod tool_call_recovery;
 mod tool_call_recovery_oss;
-pub(crate) mod tool_job_delivery;
+pub mod tool_job_delivery;
 
 /// Named gates that hold a production path at one point, so a test can force an
 /// interleaving there. A gate is armed for one pass of one point and key (a chat
@@ -305,7 +309,7 @@ pub mod trajectory_index;
 pub mod trajectory_ops;
 pub mod trajectory_search;
 pub mod types;
-pub(crate) mod ui_history;
+pub mod ui_history;
 pub mod verifier;
 mod verifier_diff;
 #[cfg(test)]

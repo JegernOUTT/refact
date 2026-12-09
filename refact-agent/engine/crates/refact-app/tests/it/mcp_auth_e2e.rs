@@ -108,13 +108,15 @@ impl Engine {
             let cache = dirs.path().join("cache");
             refact_lsp::yaml_configs::create_configs::yaml_configs_for_startup(&config, &cache, &cmd)
                 .await.expect("bootstrap worker configuration before publishing CLI roots");
-            // An in-process engine, like the binary: install the Python tool runtime, the builtin
-            // tools and the integrations runtime first.
+            // A production-mode context (test mode stays inactive) with every install a binary makes:
+            // the Python tool runtime, the builtin tools, the integrations runtime, the background-agent
+            // runtime, Buddy and the HTTP server.
             refact_python_tool::install();
             refact_tools::install();
             refact_integrations_rt::install();
             refact_agents_rt::install();
             refact_buddy::install();
+            refact_server::install();
             let (gcx, _) = create_global_context(cache, config, cmd).await.unwrap();
             refact_lsp::privacy::initialize_privacy(gcx.clone()).await.unwrap();
             assert!(gcx.privacy_policy_load.read().unwrap().error.is_none());

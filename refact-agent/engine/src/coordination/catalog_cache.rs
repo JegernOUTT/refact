@@ -17,7 +17,7 @@ struct Publications {
 pub struct SessionPublications {
     publications: Mutex<Publications>,
     source_roots: Mutex<HashMap<String, Option<std::path::PathBuf>>>,
-    pub activity: crate::http::routers::v1::chat_activity::ActivitySessions,
+    pub activity: crate::chat::activity_sessions::ActivitySessions,
 }
 
 impl SessionPublications {
@@ -43,7 +43,7 @@ impl SessionPublications {
             .cloned()
     }
 
-    pub(crate) fn publish(&self, id: &str) {
+    pub fn publish(&self, id: &str) {
         let mut state = self.publications.lock().unwrap_or_else(|e| e.into_inner());
         state.seq = state.seq.wrapping_add(1);
         let seq = state.seq;

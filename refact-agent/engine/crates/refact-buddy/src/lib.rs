@@ -12,8 +12,8 @@
 pub(crate) use refact_lsp::{
     agents, app_state, at_commands, call_validation, caps, chat, coordination, custom_error,
     daemon_auth, event_bus_core, exec, ext, file_activity, file_filter, files_correction, git, host,
-    knowledge_graph, knowledge_index, llm, memories, privacy, providers, runtime_settings, stats,
-    subchat, supervision, tasks, version, wiring, worktrees, yaml_configs,
+    knowledge_graph, knowledge_index, llm, memories, privacy, providers, runtime_settings,
+    settings_files, stats, subchat, supervision, tasks, version, wiring, worktrees, yaml_configs,
 };
 // The integrations runtime, below this crate: moved code that names `crate::integrations` reaches
 // it here.
@@ -21,7 +21,7 @@ pub(crate) use refact_lsp::{
 pub(crate) use refact_integrations_rt::integrations;
 // Used only by tests.
 #[cfg(test)]
-pub(crate) use refact_lsp::{python_tool, test_paths, test_tmp, tool_jobs};
+pub(crate) use refact_lsp::{python_tool, test_tmp, tool_jobs};
 
 #[cfg(not(test))]
 pub(crate) use refact_lsp::global_context;

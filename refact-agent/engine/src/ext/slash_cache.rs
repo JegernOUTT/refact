@@ -26,7 +26,7 @@ pub async fn invalidate_slash_cache() {
     }
 }
 
-pub(crate) async fn load_cached_slash_commands(app: AppState) -> Vec<SlashCommand> {
+pub async fn load_cached_slash_commands(app: AppState) -> Vec<SlashCommand> {
     let current_gen = app
         .integrations
         .ext_cache_generation

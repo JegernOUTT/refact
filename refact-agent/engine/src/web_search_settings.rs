@@ -109,7 +109,7 @@ impl WebSearchSettings {
         self.response_with_runtime(&self.runtime_config())
     }
 
-    pub(crate) fn event_projection(&self) -> Value {
+    pub fn event_projection(&self) -> Value {
         let mut response = self.response();
         if let Ok(mut endpoint) = url::Url::parse(&self.searxng_url) {
             endpoint.set_query(None);
@@ -333,7 +333,7 @@ pub async fn save_web_search_settings(
     let yaml = serde_yaml::to_string(&settings)
         .map_err(|e| ScratchError::new(hyper::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     backup_malformed_settings(&path).await?;
-    crate::http::routers::v1::settings_config::atomic_write(&path, &yaml).await?;
+    crate::settings_files::atomic_write(&path, &yaml).await?;
     Ok(settings)
 }
 
@@ -369,7 +369,7 @@ mod tests {
         let raw = b"providers: [broken\napi_key: secret\xff";
         tokio::fs::write(&path, raw).await.unwrap();
         backup_malformed_settings(&path).await.unwrap();
-        crate::http::routers::v1::settings_config::atomic_write(&path, "deadline_ms: 9000\n")
+        crate::settings_files::atomic_write(&path, "deadline_ms: 9000\n")
             .await
             .unwrap();
         let backup = std::fs::read_dir(dir.path())
@@ -519,7 +519,7 @@ mod tests {
         assert!(!loaded.providers.contains_key("bogus"));
         assert!(!loaded.providers["exa"].enabled);
         assert!(loaded.providers["parallel"].enabled);
-        crate::http::routers::v1::settings_config::atomic_write(
+        crate::settings_files::atomic_write(
             &path,
             &serde_yaml::to_string(&loaded).expect("yaml"),
         )

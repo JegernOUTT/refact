@@ -13,6 +13,7 @@ pub(crate) use refact_lsp::{
     app_state,
     at_commands,
     background_tasks,
+    browser_settings,
     call_validation,
     caps,
     chat,
@@ -26,7 +27,6 @@ pub(crate) use refact_lsp::{
     knowledge_graph,
     knowledge_index,
     llm,
-    lsp,
     memories,
     postprocessing,
     privacy,
@@ -36,17 +36,18 @@ pub(crate) use refact_lsp::{
     subchat,
     tasks,
     web_search_settings,
+    workspace_roots,
     worktrees,
     yaml_configs,
 };
-// Core's HTTP layer with the integration handlers, and the integrations themselves.
-pub(crate) use refact_integrations_rt::{http, integrations};
+// The integrations themselves.
+pub(crate) use refact_integrations_rt::integrations;
 pub(crate) use refact_buddy::buddy;
 // Core's agent modules with the background-agent runtime.
 pub(crate) use refact_agents_rt::agents;
 // Used only by tests.
 #[cfg(test)]
-pub(crate) use refact_lsp::{file_filter, refact_browser};
+pub(crate) use refact_lsp::{client_state, file_filter, refact_browser};
 
 #[cfg(not(test))]
 pub(crate) use refact_lsp::global_context;

@@ -664,22 +664,6 @@ mod tests {
         assert!(error.contains("refact_tools::install()"), "{error}");
     }
 
-    #[tokio::test]
-    async fn run_engine_refuses_to_start_without_the_builtin_tools() {
-        let cmdline = crate::global_context::CommandLine::from_iter_safe(["refact-lsp"]).unwrap();
-        let error = crate::run_engine(cmdline, false).await.unwrap_err();
-        // Core's tests install no subsystem, so the diagnostic names the Python tool and the
-        // integrations runtime too.
-        assert_eq!(error, crate::wiring::tests::nothing_installed());
-        assert!(error.contains(&require_installed().unwrap_err()), "{error}");
-    }
-
-    #[tokio::test]
-    async fn foreground_workspace_refuses_to_start_without_the_builtin_tools() {
-        let error = crate::run_foreground_workspace().await.unwrap_err();
-        assert_eq!(error, crate::wiring::tests::nothing_installed());
-    }
-
     #[test]
     fn core_tests_see_every_builtin_tool_but_only_core_ones_run() {
         let names: Vec<String> = crate::tools::tools_list::builtin_tool_descriptions()

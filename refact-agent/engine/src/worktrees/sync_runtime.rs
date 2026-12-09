@@ -5,14 +5,14 @@ use crate::worktrees::sync_authority;
 use crate::worktrees::types::{WorktreeSyncRequest, WorktreeSyncResponse};
 
 #[derive(serde::Serialize)]
-pub(crate) struct SyncResponse {
+pub struct SyncResponse {
     #[serde(flatten)]
     pub sync: WorktreeSyncResponse,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writer_readiness: Option<sync_authority::WriterReadiness>,
 }
 
-pub(crate) async fn status_readiness(
+pub async fn status_readiness(
     app: &crate::app_state::AppState,
     service: &WorktreeService,
     id: &str,
@@ -27,7 +27,7 @@ pub(crate) async fn status_readiness(
     sync_authority::source_writer_readiness(app, &record.meta, &record.references, actor).await
 }
 
-pub(crate) async fn sync_under_lease(
+pub async fn sync_under_lease(
     app: &crate::app_state::AppState,
     service: &WorktreeService,
     id: &str,

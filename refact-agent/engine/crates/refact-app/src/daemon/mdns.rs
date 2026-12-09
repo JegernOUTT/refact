@@ -23,10 +23,10 @@ impl MdnsAdvertisement {
                 return None;
             }
         };
-        let host_name = refact_lsp::http::local_mdns_host_name();
+        let host_name = refact_server::http::local_mdns_host_name();
         let properties = service_properties(config.auth.enabled);
         let service_info = match ServiceInfo::new(
-            refact_lsp::http::MDNS_SERVICE_TYPE,
+            refact_server::http::MDNS_SERVICE_TYPE,
             instance_name(),
             &host_name,
             "",
@@ -48,7 +48,7 @@ impl MdnsAdvertisement {
         }
         tracing::info!(
             "daemon mDNS advertising as http://{}:{port}/ ({fullname})",
-            refact_lsp::http::local_mdns_browser_host(),
+            refact_server::http::local_mdns_browser_host(),
         );
         Some(MdnsAdvertisement {
             daemon,

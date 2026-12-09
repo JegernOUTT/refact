@@ -61,7 +61,7 @@ pub fn open_durable_cron_store(
 ) -> Result<JsonFileCronStore, String> {
     open_durable_cron_store_signalling(
         project_root,
-        &crate::event_bus::insight_topics::AUTOMATION_CHANGED,
+        &crate::event_bus_core::signals::insight::AUTOMATION_CHANGED,
     )
 }
 

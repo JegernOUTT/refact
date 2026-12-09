@@ -70,26 +70,26 @@ struct GitMiningCache {
     history: HashMap<GitCacheKey, (Instant, refact_git_intel::GitIntel)>,
 }
 
-pub(crate) struct CloneAnalysis {
+pub struct CloneAnalysis {
     pub(crate) generation: u64,
-    pub(crate) clones: Vec<refact_codehealth::duplication::CrossFileClonePair>,
-    pub(crate) duplication_pct: f64,
-    pub(crate) files: usize,
-    pub(crate) text_by_path: HashMap<String, (String, String)>,
-    pub(crate) tokens_by_path: HashMap<String, usize>,
-    pub(crate) duplicated_tokens_by_path: HashMap<String, usize>,
+    pub clones: Vec<refact_codehealth::duplication::CrossFileClonePair>,
+    pub duplication_pct: f64,
+    pub files: usize,
+    pub text_by_path: HashMap<String, (String, String)>,
+    pub tokens_by_path: HashMap<String, usize>,
+    pub duplicated_tokens_by_path: HashMap<String, usize>,
 }
 
-pub(crate) struct GitRiskFileAssembly {
-    pub(crate) meta: refact_codehealth::git_biomarkers::GitMeta,
-    pub(crate) findings: Vec<refact_codehealth::biomarkers::Finding>,
-    pub(crate) temporal_score: f64,
-    pub(crate) churn_risk: f64,
+pub struct GitRiskFileAssembly {
+    pub meta: refact_codehealth::git_biomarkers::GitMeta,
+    pub findings: Vec<refact_codehealth::biomarkers::Finding>,
+    pub temporal_score: f64,
+    pub churn_risk: f64,
 }
 
-pub(crate) struct GitRiskAssembly {
-    pub(crate) files: Vec<GitRiskFileAssembly>,
-    pub(crate) recent_commit_risks: Vec<RecentCommitRiskSummary>,
+pub struct GitRiskAssembly {
+    pub files: Vec<GitRiskFileAssembly>,
+    pub recent_commit_risks: Vec<RecentCommitRiskSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
@@ -107,47 +107,47 @@ pub struct HealthImpactContributor {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
-pub(crate) struct HealthFunctionSummary {
-    pub(crate) name: String,
-    pub(crate) line1: usize,
-    pub(crate) complexity: u32,
-    pub(crate) nesting: u32,
-    pub(crate) loc: u32,
-    pub(crate) maintainability: f64,
-    pub(crate) maintainability_index: f64,
+pub struct HealthFunctionSummary {
+    pub name: String,
+    pub line1: usize,
+    pub complexity: u32,
+    pub nesting: u32,
+    pub loc: u32,
+    pub maintainability: f64,
+    pub maintainability_index: f64,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct HealthFileAnalysis {
-    pub(crate) path: String,
-    pub(crate) lang: String,
-    pub(crate) grade: char,
-    pub(crate) maintainability_index: f64,
-    pub(crate) max_complexity: u32,
-    pub(crate) avg_maintainability: f64,
-    pub(crate) function_count: usize,
-    pub(crate) duplication_pct: f64,
-    pub(crate) dry_violation: bool,
-    pub(crate) defect_score: f64,
-    pub(crate) maintainability_score: f64,
-    pub(crate) performance_score: f64,
-    pub(crate) biomarker_count: usize,
-    pub(crate) refactoring_count: usize,
-    pub(crate) functions: Vec<HealthFunctionSummary>,
-    pub(crate) findings: Vec<HealthFinding>,
-    pub(crate) health_impact: Vec<HealthImpactContributor>,
-    pub(crate) refactorings: Vec<refact_codehealth::refactoring::RefactoringSuggestion>,
-    pub(crate) cache_hit: bool,
+pub struct HealthFileAnalysis {
+    pub path: String,
+    pub lang: String,
+    pub grade: char,
+    pub maintainability_index: f64,
+    pub max_complexity: u32,
+    pub avg_maintainability: f64,
+    pub function_count: usize,
+    pub duplication_pct: f64,
+    pub dry_violation: bool,
+    pub defect_score: f64,
+    pub maintainability_score: f64,
+    pub performance_score: f64,
+    pub biomarker_count: usize,
+    pub refactoring_count: usize,
+    pub functions: Vec<HealthFunctionSummary>,
+    pub findings: Vec<HealthFinding>,
+    pub health_impact: Vec<HealthImpactContributor>,
+    pub refactorings: Vec<refact_codehealth::refactoring::RefactoringSuggestion>,
+    pub cache_hit: bool,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct HealthAnalysisContext<'a> {
-    pub(crate) repo_root: Option<&'a Path>,
-    pub(crate) intel: Option<&'a refact_git_intel::GitIntel>,
-    pub(crate) graph: Option<&'a HealthGraphSnapshot>,
-    pub(crate) coverage: Option<&'a refact_codehealth::coverage::CoverageReport>,
-    pub(crate) trend_findings: &'a [refact_codehealth::biomarkers::Finding],
-    pub(crate) git_function_fact_paths: &'a HashSet<String>,
+pub struct HealthAnalysisContext<'a> {
+    pub repo_root: Option<&'a Path>,
+    pub intel: Option<&'a refact_git_intel::GitIntel>,
+    pub graph: Option<&'a HealthGraphSnapshot>,
+    pub coverage: Option<&'a refact_codehealth::coverage::CoverageReport>,
+    pub trend_findings: &'a [refact_codehealth::biomarkers::Finding],
+    pub git_function_fact_paths: &'a HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -759,7 +759,7 @@ fn scoped_code_map_inputs(
     (files_text, node_records, edges, centrality)
 }
 
-pub(crate) async fn project_dir(gcx: Arc<crate::global_context::GlobalContext>) -> Option<PathBuf> {
+pub async fn project_dir(gcx: Arc<crate::global_context::GlobalContext>) -> Option<PathBuf> {
     crate::files_correction::get_project_dirs(gcx)
         .await
         .into_iter()
@@ -791,7 +791,7 @@ pub(crate) fn cached_mine_history(
     })
 }
 
-pub(crate) async fn cached_mine_history_async(
+pub async fn cached_mine_history_async(
     repo_path: &Path,
     max_commits: usize,
 ) -> Result<refact_git_intel::GitIntel, String> {
@@ -844,7 +844,7 @@ where
     Ok(intel)
 }
 
-pub(crate) fn pr_blast_index_state(
+pub fn pr_blast_index_state(
     readiness: &refact_codegraph::IndexReadiness,
 ) -> PrBlastIndexState {
     PrBlastIndexState {
@@ -854,7 +854,7 @@ pub(crate) fn pr_blast_index_state(
     }
 }
 
-pub(crate) fn pr_blast_partial_warning(state: &PrBlastIndexState) -> Option<String> {
+pub fn pr_blast_partial_warning(state: &PrBlastIndexState) -> Option<String> {
     (!state.cross_file_ready).then(|| {
         format!(
             "⚠ index still building ({} files queued, {} cross-file edges) — impact may be under-reported",
@@ -863,7 +863,7 @@ pub(crate) fn pr_blast_partial_warning(state: &PrBlastIndexState) -> Option<Stri
     })
 }
 
-pub(crate) fn pr_blast_suggested_reviewers(
+pub fn pr_blast_suggested_reviewers(
     report: &refact_codegraph::pr_blast::BlastReport,
     repo_root: Option<&Path>,
     intel: Option<&refact_git_intel::GitIntel>,
@@ -922,7 +922,7 @@ pub(crate) fn pr_blast_is_bot_author(author: &str) -> bool {
         .any(|pattern| author.contains(pattern))
 }
 
-pub(crate) async fn cached_cross_file_clones(
+pub async fn cached_cross_file_clones(
     gcx: Arc<crate::global_context::GlobalContext>,
 ) -> Result<Arc<CloneAnalysis>, String> {
     let service = gcx
@@ -1013,7 +1013,7 @@ async fn cached_clone_analysis(
     })
 }
 
-pub(crate) fn co_change_count(
+pub fn co_change_count(
     intel: Option<&refact_git_intel::GitIntel>,
     a: &str,
     b: &str,
@@ -1082,7 +1082,7 @@ pub(crate) struct DeadCodeGitFacts {
     pub(crate) recent_churn_days: Option<u64>,
 }
 
-pub(crate) async fn dead_code_report(
+pub async fn dead_code_report(
     gcx: Arc<crate::global_context::GlobalContext>,
     limit: usize,
     path_filter: Option<&str>,
@@ -1364,7 +1364,7 @@ pub(crate) fn git_churn_by_file(intel: &refact_git_intel::GitIntel) -> HashMap<S
     intel.file_churn.clone()
 }
 
-pub(crate) fn top_git_function_fact_paths(
+pub fn top_git_function_fact_paths(
     intel: Option<&refact_git_intel::GitIntel>,
 ) -> HashSet<String> {
     intel
@@ -1378,7 +1378,7 @@ pub(crate) fn top_git_function_fact_paths(
         .unwrap_or_default()
 }
 
-pub(crate) async fn load_health_snapshots(
+pub async fn load_health_snapshots(
     service: &refact_codegraph::CodeGraphService,
 ) -> Vec<refact_codehealth::trends::HealthSnapshot> {
     service
@@ -1390,7 +1390,7 @@ pub(crate) async fn load_health_snapshots(
         .unwrap_or_default()
 }
 
-pub(crate) async fn persist_health_snapshots(
+pub async fn persist_health_snapshots(
     service: &refact_codegraph::CodeGraphService,
     snapshots: &[refact_codehealth::trends::HealthSnapshot],
 ) -> Result<(), String> {
@@ -1399,7 +1399,7 @@ pub(crate) async fn persist_health_snapshots(
     service.meta_set(HEALTH_SNAPSHOT_META_KEY, &value).await
 }
 
-pub(crate) fn build_health_snapshot(
+pub fn build_health_snapshot(
     files: &[HealthFileAnalysis],
 ) -> refact_codehealth::trends::HealthSnapshot {
     let per_file = files
@@ -1418,14 +1418,14 @@ pub(crate) fn build_health_snapshot(
     }
 }
 
-pub(crate) fn push_health_snapshot(
+pub fn push_health_snapshot(
     history: &mut Vec<refact_codehealth::trends::HealthSnapshot>,
     snapshot: refact_codehealth::trends::HealthSnapshot,
 ) {
     refact_codehealth::trends::push_snapshot(history, snapshot, HEALTH_SNAPSHOT_LIMIT);
 }
 
-pub(crate) fn analyze_health_file_shared(
+pub fn analyze_health_file_shared(
     path: String,
     text: String,
     ctx: &HealthAnalysisContext<'_>,
@@ -2004,7 +2004,7 @@ fn health_trend_path(detail: &str) -> Option<&str> {
     detail.split_once(':').map(|(path, _)| path.trim())
 }
 
-pub(crate) fn health_paths_refer_to_same_file(a: &str, b: &str, repo_root: Option<&Path>) -> bool {
+pub fn health_paths_refer_to_same_file(a: &str, b: &str, repo_root: Option<&Path>) -> bool {
     match repo_root {
         Some(repo_root) => {
             refact_git_intel::paths::paths_refer_to_same_file(a, b, &repo_root.to_string_lossy())
@@ -2129,7 +2129,7 @@ pub(crate) fn build_git_meta(
     }
 }
 
-pub(crate) async fn build_git_risk_assembly(
+pub async fn build_git_risk_assembly(
     intel: &refact_git_intel::GitIntel,
     git_root: &Path,
     analytics_scope_root: Option<&Path>,
@@ -2864,7 +2864,7 @@ struct HealthGraphContext {
     hot_path: HashSet<FunctionKey>,
 }
 
-pub(crate) struct HealthGraphSnapshot {
+pub struct HealthGraphSnapshot {
     cached: Arc<refact_codegraph::CachedGraphAnalytics>,
     service: Arc<refact_codegraph::CodeGraphService>,
     service_identity: usize,
@@ -2944,7 +2944,7 @@ fn graph_path_basename(path: &str) -> String {
         .to_string()
 }
 
-pub(crate) async fn health_graph_snapshot(
+pub async fn health_graph_snapshot(
     service: Option<&Arc<refact_codegraph::CodeGraphService>>,
     indexed_root: Option<&Path>,
 ) -> Option<HealthGraphSnapshot> {

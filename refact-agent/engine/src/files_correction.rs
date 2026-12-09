@@ -126,7 +126,7 @@ std::thread_local! {
         std::cell::RefCell::new(None);
 }
 
-pub(crate) fn registered_worktree_path_mappings_uncached(
+pub fn registered_worktree_path_mappings_uncached(
     cache_dir: &Path,
 ) -> Vec<RegisteredWorktreePathMapping> {
     read_worktree_path_mappings(cache_dir)
@@ -468,7 +468,7 @@ pub fn project_dirs_for_unscoped_paths(cache_dir: &Path, project_dirs: &[PathBuf
     project_dirs_with_mappings(project_dirs, &mappings)
 }
 
-pub(crate) fn project_dirs_with_mappings(
+pub fn project_dirs_with_mappings(
     project_dirs: &[PathBuf],
     mappings: &[RegisteredWorktreePathMapping],
 ) -> Vec<PathBuf> {

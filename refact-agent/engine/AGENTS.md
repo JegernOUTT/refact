@@ -50,13 +50,14 @@ crates/
   refact-integrations-rt/    — integrations: MCP (clients, OAuth, prompts, skills, interactions, marketplace, config sharing, LiteLLM MCP gateway), the browser runtime, controller and project shell, cmdline tools and services, notifiers, buddy operator MCP resources, their HTTP routes and the browser event-bus topics; depends on refact-lsp, which reaches it through `src/wiring/integrations.rs`; installed by `refact_integrations_rt::install()`
   refact-buddy/              — Buddy (actor, jobs, observers, chat reactions, supervision mandates, operator store), organization, trajectory memos, Buddy's tools, HTTP routes and event-bus topics; depends on refact-lsp, refact-integrations-rt and refact-buddy-core, reached from core only through `src/wiring/buddy.rs`, installed by `refact_buddy::install()`
   refact-tools/              — builtin tool implementations (tree/search/AST, web/browser/design, subagent, knowledge and trajectory search, task board, agent inspection, team, metrics and disagreements, MCP management) and the builtin tool factory; depends on refact-lsp, registered by `refact_tools::install()`
-  refact-app/                — binaries (refact-lsp, refact, mcp_echo_server, concurrent_chat_bench), daemon, CLI dispatch and the Rust `tests/it` harness; depends on refact-lsp, refact-agents-rt, refact-integrations-rt, refact-buddy, refact-python-tool and refact-tools
+  refact-server/             — the engine's HTTP server and entry points: the HTTP API handlers (`http/routers/v1/*`) and their routes, server start and mDNS, the event-bus topic producers and broker endpoints (`event_bus/`), the LSP server (`lsp.rs`) and `run_engine`/`run_with_cmdline`/`run_foreground_workspace`; above refact-tools, registered by `refact_server::install()` (routes through `wiring::http`, event bus through `wiring::server`)
+  refact-app/                — binaries (refact-lsp, refact, mcp_echo_server, concurrent_chat_bench), daemon, CLI dispatch and the Rust `tests/it` harness; depends on refact-lsp, refact-agents-rt, refact-integrations-rt, refact-buddy, refact-python-tool, refact-server and refact-tools
 src/
-  lib.rs               — refact-lsp library root: worker startup (`run_with_cmdline`), CLI flags wiring
+  lib.rs               — refact-lsp library root (the worker's entry points live in refact-server)
   host/                — host utilities shared by the worker and the daemon (locks, paths, logging, auth tokens, worker-forward headers)
   global_context.rs    — SharedGlobalContext, command-line flags, shared CodeGraph handles
-  lsp.rs               — tower-lsp LanguageServer impl
-  http/routers/v1/     — 50+ endpoint modules including CodeGraph and RagStatus status/search routes
+  http/                — the router assembly (`make_refact_http_server`, `make_v1_router`), GUI/build-info handlers, and the route sets whose handlers live in core (chat, trajectories, tool jobs, task chats, providers) or in subsystems that still live in core (apps, scheduler, organization, review, Buddy); refact-server and refact-integrations-rt register the rest
+  workspace_roots.rs   — the workspace-root set edits the LSP, the HTTP folder handlers and the workspace-folder tool share
   chat/                — 22+ files, ~15K LOC (session, queue, generation, tools, trajectories, linearize, stream_core, etc.)
   llm/                 — LLM adapters (OpenAI, Anthropic wire formats), streaming
   tools/               — 50+ tools (file_edit/, search, codegraph analysis, web, shell, subagent, knowledge, tasks)
@@ -74,9 +75,10 @@ src/
   yaml_configs/        — defaults for modes, providers, toolbox commands, prompts
   postprocessing/      — token-aware truncation and context-file prioritization
   agentic/             — commit messages, agentic edit flows
-  wiring/              — registration seams for the crates above core (python, tools, http routes, buddy); `run_engine` refuses to start while one is missing
-  event_bus_core/      — event-bus hub, topic keys, change signals and the publish helpers core calls (topic producers, broker and routes stay in event_bus/)
-  client_state/        — client-state hub, caps/modes/indexing projections and their refresh workers (the SSE route stays in http/)
+  wiring/              — registration seams for the crates above core (python, tools, integrations, agents, buddy, http routes, server); `run_engine` (refact-server) refuses to start while one is missing
+  event_bus_core/      — event-bus hub, topic keys, change signals, the publish helpers core calls, chat admission and the task-bus access cache
+  event_bus/           — project-key validation, the guarded `start` (refact-server's producers through `wiring::server`, Buddy's through `wiring::buddy`) and the apps topics
+  client_state/        — client-state hub, caps/modes/indexing projections and their refresh workers (the unmounted SSE route is test-only in refact-server)
   supervision/         — live supervision authority: mandate grants guarding supervised chats, native jobs and edit scopes
   exec/                — unified exec runtime (PTY, spawn, registry, spill)
   scheduler/           — cron expression, delivery, exec actions, jitter

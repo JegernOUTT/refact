@@ -12,7 +12,7 @@ use crate::call_validation::ContextEnum;
 use crate::integrations::sessions::{IntegrationSession, get_session_hashmap_key};
 
 use crate::global_context::GlobalContext;
-use crate::http::routers::v1::browser_settings;
+use crate::browser_settings;
 use crate::call_validation::{ChatContent, ChatMessage};
 use crate::scratchpads::multimodality::MultimodalElement;
 

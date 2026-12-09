@@ -793,7 +793,7 @@ impl Governance {
 /// The authority of the already prepared prompt, not of current publications. Only the
 /// selection and the live governing head cross the transport boundary, not the catalog.
 #[derive(Clone)]
-pub(crate) struct ProviderGovernance {
+pub struct ProviderGovernance {
     pub(super) chat_id: String,
     mode: String,
     model: String,
@@ -1052,7 +1052,7 @@ async fn request_view(
     RequestView { tools, mcp_lazy_active, availability: ToolAvailability { names, ordinary } }
 }
 
-pub(crate) async fn request_tool_availability_notice(
+pub async fn request_tool_availability_notice(
     app: &AppState,
     thread: &ThreadParams,
     supports_tools: bool,
@@ -1338,7 +1338,7 @@ fn finish_preamble_recovery(session: &mut ChatSession, reason: String) {
 
 /// Only call with metadata copied from a live, trusted session. Stateless callers
 /// retain the registry's Policy default; a mode name is never evidence of authority.
-pub(crate) async fn tool_catalog_intent_for_thread(
+pub async fn tool_catalog_intent_for_thread(
     app: &AppState,
     thread: &ThreadParams,
 ) -> refact_runtime_api::ToolCatalogIntent {
@@ -2064,7 +2064,7 @@ pub(crate) async fn refresh_code_mode_status(
     }
 }
 
-pub(crate) async fn compute_code_mode_status(
+pub async fn compute_code_mode_status(
     app: &AppState,
     thread: &ThreadParams,
     _allowed: Vec<String>,
@@ -6096,7 +6096,7 @@ enum AttemptResult {
     Success(ChoiceFinal, LlmCallEvent),
 }
 
-pub(crate) struct GoalStreamExecution {
+pub struct GoalStreamExecution {
     pub(super) execution: Arc<super::goal_execution::GoalExecution>,
     draft_id: String,
 }
@@ -7965,7 +7965,7 @@ mod tests {
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root];
         let task = crate::tasks::storage::create_task(gcx.clone(), "Startup check").await.unwrap();
         let app = AppState::from_gcx(gcx.clone()).await;
-        let axum::Json(created) = crate::http::routers::v1::tasks::handle_create_planner_chat(
+        let axum::Json(created) = crate::tasks::task_chats::handle_create_planner_chat(
             axum::extract::State(app.clone()), axum::extract::Path(task.id.clone()),
             hyper::body::Bytes::new(),
         ).await.unwrap();
@@ -8409,7 +8409,7 @@ mod tests {
                 None
             } else {
                 Some(
-                    crate::http::routers::v1::trajectory_ops::reserve_transition_for_test(
+                    crate::chat::transition_reservation::reserve_transition_for_test(
                         session.clone(),
                     )
                     .await,

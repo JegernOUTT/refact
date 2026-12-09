@@ -140,7 +140,7 @@ pub struct JobEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct JobBusStatus {
+pub struct JobBusStatus {
     pub job_id: String,
     pub chat_id: String,
     pub tool_call_id: String,
@@ -604,7 +604,7 @@ impl JobRuntime {
         self.events.subscribe()
     }
 
-    pub(crate) fn subscribe_status(&self) -> broadcast::Receiver<(String, String)> {
+    pub fn subscribe_status(&self) -> broadcast::Receiver<(String, String)> {
         self.status_changes.subscribe()
     }
 
@@ -615,7 +615,7 @@ impl JobRuntime {
         ));
     }
 
-    pub(crate) fn bus_status(
+    pub fn bus_status(
         &self,
         chat_id: &str,
         job_id: &str,
@@ -642,7 +642,7 @@ impl JobRuntime {
         }, binding.scope_keys.clone()))
     }
 
-    pub(crate) fn bus_job_ids(&self) -> Vec<(String, String)> {
+    pub fn bus_job_ids(&self) -> Vec<(String, String)> {
         self.state.lock().unwrap_or_else(|error| error.into_inner()).records.values()
             .filter(|record| !record.claiming && matches!(record.owner, Owner::Background | Owner::InternalReadiness))
             .map(|record| (record.receipt.binding.chat_id.clone(), record.receipt.job_id.clone()))

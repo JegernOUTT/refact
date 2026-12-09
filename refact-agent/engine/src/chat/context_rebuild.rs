@@ -253,7 +253,7 @@ fn rebuild_context_ready(
     }
 }
 
-pub(crate) fn split_live_suffix(
+pub fn split_live_suffix(
     messages: &[ChatMessage],
     live_ids: &std::collections::HashSet<String>,
 ) -> (Vec<ChatMessage>, Vec<ChatMessage>) {
@@ -269,7 +269,7 @@ pub(crate) fn split_live_suffix(
     (messages[..at].to_vec(), messages[at..].to_vec())
 }
 
-pub(crate) fn place_report_before_live_suffix(
+pub fn place_report_before_live_suffix(
     messages: &[ChatMessage],
     live_ids: &std::collections::HashSet<String>,
     report: &mut ChatMessage,

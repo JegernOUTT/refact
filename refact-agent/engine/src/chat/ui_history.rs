@@ -405,13 +405,13 @@ fn usage_before(messages: &[ChatMessage]) -> Option<ChatUsage> {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct HistoryQuery {
+pub struct HistoryQuery {
     before: usize,
     revision: String,
 }
 
 #[derive(Deserialize)]
-pub(crate) struct HistoryMessageQuery {
+pub struct HistoryMessageQuery {
     index: usize,
     revision: String,
 }
@@ -647,7 +647,7 @@ fn not_found() -> Response {
     no_store(StatusCode::NOT_FOUND.into_response())
 }
 
-pub(crate) async fn get_history(
+pub async fn get_history(
     State(app): State<AppState>,
     Path(chat_id): Path<String>,
     Query(query): Query<HistoryQuery>,
@@ -670,7 +670,7 @@ pub(crate) async fn get_history(
     no_store(Json(Page { start, revision, usage_before, messages }).into_response())
 }
 
-pub(crate) async fn get_history_message(
+pub async fn get_history_message(
     State(app): State<AppState>,
     Path(chat_id): Path<String>,
     query: Result<Query<HistoryMessageQuery>, QueryRejection>,
@@ -700,7 +700,7 @@ pub(crate) async fn get_history_message(
     }
 }
 
-pub(crate) async fn get_message(
+pub async fn get_message(
     State(app): State<AppState>,
     Path((chat_id, message_id)): Path<(String, String)>,
     headers: HeaderMap,

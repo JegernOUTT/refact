@@ -186,7 +186,7 @@ impl State {
     }
 }
 
-pub(crate) async fn refresh_hook_catalog(app: AppState, generation: u64, workspace: u64) {
+pub async fn refresh_hook_catalog(app: AppState, generation: u64, workspace: u64) {
     let gcx = app.gcx.clone();
     let project_dir = crate::ext::hooks_runner::get_project_dir_string(app.clone()).await;
     let mut registrations: Vec<_> = read_hook_registrations(app)

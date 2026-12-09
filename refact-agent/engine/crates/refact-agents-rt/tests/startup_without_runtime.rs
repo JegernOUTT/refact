@@ -1,7 +1,8 @@
 //! An engine whose binary never called `refact_agents_rt::install()` must refuse to start, naming
-//! the missing install, and what core hands to the runtime fails visibly. The runtime lives in a
-//! process-wide `OnceLock`, so these checks have a process of their own, in which nothing installs
-//! it.
+//! the missing install (the engine entry points live in refact-server, whose `tests/install.rs`
+//! checks that `run_engine` and `run_foreground_workspace` refuse with this diagnostic), and what
+//! core hands to the runtime fails visibly. The runtime lives in a process-wide `OnceLock`, so these
+//! checks have a process of their own, in which nothing installs it.
 
 use refact_lsp::wiring::agents::{self, AGENTS_RUNTIME_NOT_INSTALLED};
 
@@ -10,13 +11,6 @@ fn the_startup_check_names_the_missing_agents_runtime() {
     let error = agents::require_installed().unwrap_err();
     assert!(error.contains("refact_agents_rt::install()"), "{error}");
     let error = refact_lsp::wiring::require_installed().unwrap_err();
-    assert!(error.contains("refact_agents_rt::install()"), "{error}");
-}
-
-#[tokio::test]
-async fn run_foreground_workspace_refuses_to_start_without_the_runtime() {
-    let error = refact_lsp::run_foreground_workspace().await.unwrap_err();
-    assert_eq!(error, refact_lsp::wiring::require_installed().unwrap_err());
     assert!(error.contains("refact_agents_rt::install()"), "{error}");
 }
 

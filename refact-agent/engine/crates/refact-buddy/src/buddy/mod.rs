@@ -80,6 +80,8 @@ pub async fn start_event_bus_for_operator_worker(gcx: &std::sync::Arc<crate::glo
 mod multi_root_tests;
 #[cfg(test)]
 mod operator_integration_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fixture;
 #[cfg(test)]
 mod preamble_tests;
 #[cfg(test)]

@@ -59,7 +59,7 @@ impl std::fmt::Debug for Server {
 }
 
 #[derive(Clone)]
-pub(crate) struct ListedSkill {
+pub struct ListedSkill {
     pub id: String,
     pub description: String,
     server: Server,
@@ -488,7 +488,7 @@ async fn list_server(
         .unwrap_or_default()
 }
 
-pub(crate) async fn list(app: &AppState, model: &str, projects: &[PathBuf]) -> Vec<ListedSkill> {
+pub async fn list(app: &AppState, model: &str, projects: &[PathBuf]) -> Vec<ListedSkill> {
     if committed(&app.gcx)
         .and_then(|snapshot| snapshot.access_policy().map(|_| ()))
         .is_err()

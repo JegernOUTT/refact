@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::RwLock as SyncRwLock;
 use std::time::{Duration, Instant};
 
@@ -43,23 +43,23 @@ impl BoardLockSettings {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static SETTINGS_OVERRIDES: OnceLock<SyncRwLock<HashMap<PathBuf, BoardLockSettings>>> =
     OnceLock::new();
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn settings_override_cell() -> &'static SyncRwLock<HashMap<PathBuf, BoardLockSettings>> {
     SETTINGS_OVERRIDES.get_or_init(|| SyncRwLock::new(HashMap::new()))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
-pub(crate) struct BoardLockSettingsOverride {
+pub struct BoardLockSettingsOverride {
     dir: PathBuf,
     previous: Option<BoardLockSettings>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for BoardLockSettingsOverride {
     fn drop(&mut self) {
         let mut overrides = settings_override_cell()
@@ -76,8 +76,8 @@ impl Drop for BoardLockSettingsOverride {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn set_board_lock_settings_override(
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_board_lock_settings_override(
     dir: &Path,
     settings: BoardLockSettings,
 ) -> BoardLockSettingsOverride {
@@ -92,7 +92,7 @@ pub(crate) fn set_board_lock_settings_override(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn board_lock_settings_for(dir: &Path) -> BoardLockSettings {
     let canonical = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     settings_override_cell()
@@ -108,9 +108,9 @@ pub fn board_lock_settings() -> BoardLockSettings {
 }
 static PROCESS_LOCKS: OnceLock<AMutex<HashMap<String, Arc<AMutex<()>>>>> = OnceLock::new();
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
-    pub(crate) static BOARD_LOCK_CONTENDED: Arc<tokio::sync::Notify>;
+    pub static BOARD_LOCK_CONTENDED: Arc<tokio::sync::Notify>;
 }
 
 fn process_locks() -> &'static AMutex<HashMap<String, Arc<AMutex<()>>>> {
@@ -269,9 +269,9 @@ pub(crate) async fn acquire_with_limit(
     lock_file: &str,
     limit: Option<Duration>,
 ) -> Result<BoardLockGuard, String> {
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     let settings = board_lock_settings();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let settings = board_lock_settings_for(dir);
     let wait = Duration::from_millis(settings.wait_timeout_ms);
     let deadline = Instant::now() + limit.map_or(wait, |limit| wait.min(limit));
@@ -283,7 +283,7 @@ pub(crate) async fn acquire_with_limit(
     let process_lock = process_lock_for(&key).await;
     let acquisition = process_lock.lock_owned();
     tokio::pin!(acquisition);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let acquisition = futures::future::poll_fn(|cx| {
         let result = std::future::Future::poll(acquisition.as_mut(), cx);
         if result.is_pending() {

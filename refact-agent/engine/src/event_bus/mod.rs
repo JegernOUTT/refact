@@ -1,38 +1,30 @@
+//! Core's half of the event bus surface: the project-key validation every producer and the broker
+//! share, the topic producers other subsystems still keep in core (apps, Buddy) and [`start`]. The
+//! hub, keys and change signals live in `crate::event_bus_core` and stay reachable here under their
+//! old paths. The engine's own topic producers, the task-state topics and the broker endpoints live
+//! in refact-server (`refact_server::event_bus`), which plugs into [`start`] and into topic
+//! validation through `crate::wiring::server`; the browser and MCP topics live in
+//! refact-integrations-rt (`crate::wiring::integrations`).
+
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use refact_runtime_api::event_bus::payload::{
-    ChatSkillsPayload, EngineIdentityPayload, WorkerHealthPayload, WorkerState,
+    EngineIdentityPayload, WorkerHealthPayload, WorkerState,
 };
 use refact_runtime_api::event_bus::{ErrorCode, Scope, ScopeKind, Topic, TopicKey};
 
 use crate::global_context::GlobalContext;
 
-pub mod adapters;
-pub(crate) mod agent_rosters;
-pub(crate) mod apps_topics;
+pub mod apps_topics;
 pub mod device;
-pub(crate) mod exec_topics;
-pub(crate) mod insight_topics;
-pub(crate) mod metadata;
-pub(crate) mod projections;
-pub(crate) mod provider_state;
-pub(crate) mod providers;
-pub(crate) mod review_topics;
-pub(crate) mod state_topics;
-pub(crate) mod task_state;
-pub(crate) mod voice_topics;
-pub(crate) mod work_topics;
-#[cfg(any(test, feature = "test-support"))]
-pub use work_topics::buddy_fixture as work_topics_buddy_fixture;
-pub(crate) mod workspace_topics;
+pub mod state_topics;
 
 // moved to crate::event_bus_core
 #[doc(hidden)]
 pub use crate::event_bus_core::hub;
 #[doc(hidden)]
-#[allow(unused_imports)]
-pub(crate) use crate::event_bus_core::keyed;
+pub use crate::event_bus_core::keyed;
 #[doc(hidden)]
 pub use crate::event_bus_core::BROKER_SECRET_ENV;
 #[cfg(any(test, feature = "test-support"))]
@@ -42,8 +34,7 @@ pub use crate::event_bus_core::TEST_BROKER_SECRET;
 #[doc(hidden)]
 pub use crate::event_bus_core::install_test_broker_secret;
 #[doc(hidden)]
-#[allow(unused_imports)]
-pub(crate) use crate::event_bus_core::{
+pub use crate::event_bus_core::{
     broker_authorized, capture_broker_secret, chat_key, identity, instance_id, project_id,
     project_key,
 };
@@ -185,10 +176,33 @@ pub fn validate_project_key(key: &TopicKey, expected: &str) -> Result<(), ErrorC
     }
 }
 
+/// Starts the event bus's topic producers, once per context, and is the only way to: it claims the
+/// context's start after the install check, so a refused start leaves it unclaimed. The engine's
+/// producers live in refact-server: once `refact_server::install()` ran this is their full start.
+/// Without it only tests may start the bus (`crate::wiring::uninstalled_fallback`), and then only
+/// the topics core owns and the installed integrations' topics run; anywhere else it panics.
 pub async fn start(gcx: &Arc<GlobalContext>) {
+    let server = crate::wiring::server::hooks();
+    if server.is_none() {
+        crate::wiring::uninstalled_fallback("server", crate::wiring::server::SERVER_NOT_INSTALLED);
+    }
     if gcx.event_bus_started.swap(true, Ordering::AcqRel) {
         return;
     }
+    if let Some(server) = server {
+        return server.start_event_bus(gcx).await;
+    }
+    publish_identity(gcx);
+    crate::wiring::integrations::start_mcp_events(gcx);
+    apps_topics::start(gcx);
+    crate::wiring::buddy::start_event_bus(gcx);
+    crate::wiring::integrations::start_browser_topics(
+        &crate::app_state::AppState::from_gcx(gcx.clone()).await,
+    );
+}
+
+/// Publishes this worker's identity and readiness, the first thing a start does.
+pub fn publish_identity(gcx: &Arc<GlobalContext>) {
     let _ = gcx.event_bus.replace(
         hub::Partition::Project,
         project_key(gcx, Topic::EngineIdentity),
@@ -205,27 +219,4 @@ pub async fn start(gcx: &Arc<GlobalContext>) {
             instance_id: Some(gcx.event_bus_instance_id.clone()),
         },
     );
-    let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-    adapters::start(app.clone());
-    agent_rosters::start(app.clone());
-    task_state::start(app.clone());
-    metadata::start(gcx);
-    gcx.event_bus.keep_producer(provider_state::start(gcx));
-    for handle in providers::start(gcx) {
-        gcx.event_bus.keep_producer(handle);
-    }
-    crate::wiring::integrations::start_mcp_events(gcx);
-    state_topics::start(gcx);
-    crate::wiring::buddy::start_event_bus(gcx);
-    device::start(app).await;
-}
-
-pub(crate) fn publish_skills(gcx: &GlobalContext, chat_id: &str, snapshot: ChatSkillsPayload) {
-    if validate_project_key(&chat_key(gcx, Topic::ChatSkills, chat_id), project_id(gcx)).is_ok() {
-        let _ = gcx.event_bus.replace(
-            hub::Partition::Project,
-            chat_key(gcx, Topic::ChatSkills, chat_id),
-            &snapshot,
-        );
-    }
 }

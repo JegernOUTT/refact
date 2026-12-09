@@ -8,13 +8,15 @@ use sha2::{Digest, Sha256};
 use crate::chat::types::ChatSession;
 use crate::global_context::{CommandLine, GlobalContext};
 
+pub mod admission;
 pub mod hub;
 pub mod keyed;
-pub(crate) mod metadata;
-pub(crate) mod notifications;
-pub(crate) mod oauth_attempts;
-pub(crate) mod provider_quota;
+pub mod metadata;
+pub mod notifications;
+pub mod oauth_attempts;
+pub mod provider_quota;
 pub mod signals;
+pub mod task_access;
 
 pub const BROKER_SECRET_ENV: &str = "REFACT_DAEMON_BROKER_SECRET";
 #[cfg(any(test, feature = "test-support"))]
@@ -48,14 +50,14 @@ fn read_broker_secret() -> Option<String> {
 
 /// Takes the supervised-worker broker secret out of the environment once, before any child
 /// process can inherit it.
-pub(crate) fn capture_broker_secret() {
+pub fn capture_broker_secret() {
     BROKER_SECRET.get_or_init(|| {
         read_broker_secret()
             .filter(|secret| secret.len() == 64 && secret.bytes().all(|b| b.is_ascii_hexdigit()))
     });
 }
 
-pub(crate) fn broker_authorized(bearer: &str) -> bool {
+pub fn broker_authorized(bearer: &str) -> bool {
     capture_broker_secret();
     BROKER_SECRET
         .get()
@@ -106,11 +108,11 @@ pub fn chat_key(gcx: &GlobalContext, topic: Topic, chat_id: &str) -> TopicKey {
     }
 }
 
-pub(crate) fn is_visible(session: &ChatSession, project_dirs: &[std::path::PathBuf]) -> bool {
+pub fn is_visible(session: &ChatSession, project_dirs: &[std::path::PathBuf]) -> bool {
     !session.closed && in_project(session, project_dirs)
 }
 
-pub(crate) fn in_project(session: &ChatSession, project_dirs: &[std::path::PathBuf]) -> bool {
+pub fn in_project(session: &ChatSession, project_dirs: &[std::path::PathBuf]) -> bool {
     match &session.work_project_root {
         Some(root) => project_dirs.iter().any(|dir| dir == root),
         None => project_dirs.is_empty() && session.thread.task_meta.is_none(),

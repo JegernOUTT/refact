@@ -47,7 +47,7 @@ impl Principal {
         }
     }
 
-    pub(crate) fn restrict_browser_topics(mut self) -> Self {
+    pub fn restrict_browser_topics(mut self) -> Self {
         self.browser_topics_allowed = false;
         self
     }
@@ -65,15 +65,15 @@ fn is_browser_topic(topic: Topic) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Limits {
+pub struct Limits {
     topics: usize,
 }
 
 impl Limits {
-    pub(crate) const CLIENT: Self = Self {
+    pub const CLIENT: Self = Self {
         topics: MAX_TOPICS,
     };
-    pub(crate) const BROKER: Self = Self {
+    pub const BROKER: Self = Self {
         topics: BROKER_MAX_TOPICS,
     };
 }
@@ -552,7 +552,7 @@ impl Hub {
         self.open_with(principal, identity, Limits::CLIENT)
     }
 
-    pub(crate) fn open_with(
+    pub fn open_with(
         self: &Arc<Self>,
         principal: Principal,
         identity: Identity,
@@ -697,7 +697,7 @@ impl Hub {
             .unwrap_or_default()
     }
 
-    pub(crate) fn keep_producer(&self, handle: JoinHandle<()>) {
+    pub fn keep_producer(&self, handle: JoinHandle<()>) {
         let mut handles = self.producer_handles.lock();
         if let Some(handles) = handles.as_mut() {
             handles.retain(|task| !task.is_finished());
@@ -742,7 +742,7 @@ impl Hub {
         wake(&self.interests);
     }
 
-    pub(crate) fn revoke(&self, principal: &Principal) {
+    pub fn revoke(&self, principal: &Principal) {
         let mut state = self.write();
         let mut released = Vec::new();
         let State {
@@ -1032,7 +1032,7 @@ impl Hub {
         }
     }
 
-    pub(crate) fn publish_delta(
+    pub fn publish_delta(
         &self,
         partition: Partition,
         key: TopicKey,
@@ -1094,7 +1094,7 @@ impl Hub {
         wake(&self.changes);
     }
 
-    pub(crate) fn checkpoint(
+    pub fn checkpoint(
         &self,
         partition: Partition,
         key: TopicKey,
@@ -1103,7 +1103,7 @@ impl Hub {
         self.replace(partition, key, snapshot)
     }
 
-    pub(crate) fn checkpoint_unavailable(&self, partition: Partition, key: TopicKey) {
+    pub fn checkpoint_unavailable(&self, partition: Partition, key: TopicKey) {
         let lane = Lane(partition, key);
         let mut state = self.write();
         if let Some(old) = state.topics.get(&lane) {
@@ -2173,7 +2173,7 @@ enum Item {
 }
 
 impl Connection {
-    pub(crate) fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+    pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
         self.hub.shutdown_receiver()
     }
 

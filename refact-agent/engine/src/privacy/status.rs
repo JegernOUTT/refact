@@ -11,7 +11,7 @@ pub struct PrivacyStatusResponse {
     pub config_error: Option<String>,
 }
 
-pub(crate) fn privacy_status_projection(app: &AppState) -> PrivacyStatusResponse {
+pub fn privacy_status_projection(app: &AppState) -> PrivacyStatusResponse {
     let config_error = {
         let load = app.gcx.privacy_policy_load.read().unwrap();
         match &load.error {

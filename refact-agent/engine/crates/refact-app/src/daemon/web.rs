@@ -18,7 +18,7 @@ use refact_lsp::http::routers::gui::{
     asset_response, embedded_asset_response, html_response, missing_gui_index_html, text_response,
     ChatGuiAsset, ASSET_PREFIX, INDEX_PATH,
 };
-use refact_lsp::http::{gui_public_origin_candidates, GuiPublicOriginCandidates};
+use refact_server::http::{gui_public_origin_candidates, GuiPublicOriginCandidates};
 
 const PICKER_TEMPLATE: &str = include_str!("web_picker.html");
 const DAEMON_GUI_BOOTSTRAP_SENTINEL: &str = "__REFACT_DAEMON_PROJECT_API_PREFIX__";

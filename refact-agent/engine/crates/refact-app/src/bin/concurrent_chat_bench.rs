@@ -6,6 +6,7 @@ fn main() {
     refact_integrations_rt::install();
     refact_agents_rt::install();
     refact_buddy::install();
+    refact_server::install();
     let mode = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [flag] if flag == "--quick" => HarnessMode::Quick,
         [flag] if flag == "--soak" => HarnessMode::Soak,

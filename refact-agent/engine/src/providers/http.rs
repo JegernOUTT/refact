@@ -143,7 +143,7 @@ fn provider_display_name(base_provider: &str) -> Result<String, ScratchError> {
         })
 }
 
-pub(crate) fn oauth_supported_for_base(base_provider: &str) -> bool {
+pub fn oauth_supported_for_base(base_provider: &str) -> bool {
     matches!(
         base_provider,
         "claude_code" | "openai_codex" | "github_copilot" | "xai_oauth" | "google_antigravity"
@@ -639,13 +639,13 @@ fn provider_from_yaml(
 
 #[derive(Serialize)]
 pub struct ProviderListItem {
-    pub(crate) name: String,
-    pub(crate) base_provider: String,
+    pub name: String,
+    pub base_provider: String,
     display_name: String,
-    pub(crate) enabled: bool,
+    pub enabled: bool,
     readonly: bool,
-    pub(crate) has_credentials: bool,
-    pub(crate) status: refact_runtime_api::event_bus::metadata_payloads::ProviderReadinessState,
+    pub has_credentials: bool,
+    pub status: refact_runtime_api::event_bus::metadata_payloads::ProviderReadinessState,
     model_count: usize,
 }
 
@@ -667,7 +667,7 @@ pub async fn providers_list(gcx: Arc<GlobalContext>) -> Vec<ProviderListItem> {
     provider_list_from_registry(&*gcx.providers.read().await)
 }
 
-pub(crate) fn provider_list_from_registry(
+pub fn provider_list_from_registry(
     registry: &crate::providers::ProviderRegistry,
 ) -> Vec<ProviderListItem> {
     let mut providers = Vec::new();
@@ -1482,7 +1482,7 @@ impl From<&ProviderModel> for SimplifiedModel {
     }
 }
 
-pub(crate) fn models_projection(registry: &crate::providers::ProviderRegistry) -> impl Serialize {
+pub fn models_projection(registry: &crate::providers::ProviderRegistry) -> impl Serialize {
     let mut result = std::collections::BTreeMap::new();
     for item in provider_list_from_registry(registry) {
         let fallback;
@@ -4621,7 +4621,7 @@ fn quota_snapshot_from_details(
     }
 }
 
-pub(crate) fn project_xai_quota(
+pub fn project_xai_quota(
     provider_name: &str,
     observed_at_ms: i64,
     details: crate::providers::xai_oauth::XAIOAuthUsage,

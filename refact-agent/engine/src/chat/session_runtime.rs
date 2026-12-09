@@ -2563,7 +2563,7 @@ pub async fn cleanup_idle_session_for_test(
     cleanup_idle_session(app.clone(), &app.chat.sessions, chat_id, session_arc).await
 }
 
-pub(crate) async fn close_idle_session_now(
+pub async fn close_idle_session_now(
     app: AppState,
     sessions: &SessionsMap,
     chat_id: &str,
@@ -6189,7 +6189,7 @@ mod tests {
         let mut events = session.lock().await.subscribe();
         let (_, release, mut waits, processor) = start_selected_goal_wake(&app, &session).await;
         let reservation =
-            crate::http::routers::v1::trajectory_ops::reserve_transition_for_test(session.clone())
+            crate::chat::transition_reservation::reserve_transition_for_test(session.clone())
                 .await;
         release.notify_one();
         tokio::time::timeout(Duration::from_secs(10), async {

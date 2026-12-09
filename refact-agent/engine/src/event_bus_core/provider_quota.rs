@@ -16,25 +16,25 @@ use crate::providers::ProviderRegistry;
 const MAX_QUOTA_ROWS: usize = 100;
 
 #[derive(Default)]
-pub(crate) struct RefreshQueue {
-    pub(crate) requests: parking_lot::Mutex<RefreshState>,
-    pub(crate) ready: Notify,
+pub struct RefreshQueue {
+    pub requests: parking_lot::Mutex<RefreshState>,
+    pub ready: Notify,
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct RefreshRequests {
-    pub(crate) all: bool,
-    pub(crate) named: BTreeSet<String>,
+pub struct RefreshRequests {
+    pub all: bool,
+    pub named: BTreeSet<String>,
 }
 
 #[derive(Default)]
-pub(crate) struct RefreshState {
-    pub(crate) pending: RefreshRequests,
-    pub(crate) active: RefreshRequests,
+pub struct RefreshState {
+    pub pending: RefreshRequests,
+    pub active: RefreshRequests,
 }
 
 impl RefreshQueue {
-    pub(crate) fn enqueue(&self, name: Option<String>, explicit: bool) {
+    pub fn enqueue(&self, name: Option<String>, explicit: bool) {
         let mut state = self.requests.lock();
         if explicit
             && (state.active.all
@@ -62,19 +62,19 @@ impl RefreshQueue {
         self.ready.notify_one();
     }
 
-    pub(crate) fn begin(&self) -> RefreshRequests {
+    pub fn begin(&self) -> RefreshRequests {
         let mut state = self.requests.lock();
         let wanted = std::mem::take(&mut state.pending);
         state.active.clone_from(&wanted);
         wanted
     }
 
-    pub(crate) fn finish(&self) {
+    pub fn finish(&self) {
         self.requests.lock().active = RefreshRequests::default();
     }
 }
 
-pub(crate) fn quota_supported(provider: &dyn crate::providers::traits::ProviderTrait) -> bool {
+pub fn quota_supported(provider: &dyn crate::providers::traits::ProviderTrait) -> bool {
     let base = provider.base_provider_name();
     match base {
         "zhipu" => {
@@ -103,7 +103,7 @@ pub(crate) fn quota_supported(provider: &dyn crate::providers::traits::ProviderT
     )
 }
 
-pub(crate) fn publish(gcx: &GlobalContext, topic: Topic, payload: &impl Serialize, reset: bool) {
+pub fn publish(gcx: &GlobalContext, topic: Topic, payload: &impl Serialize, reset: bool) {
     let key = project_key(gcx, topic);
     let result = if reset {
         gcx.event_bus
@@ -125,7 +125,7 @@ pub(crate) fn publish(gcx: &GlobalContext, topic: Topic, payload: &impl Serializ
     }
 }
 
-pub(crate) fn publish_quota(
+pub fn publish_quota(
     gcx: &GlobalContext,
     registry: &ProviderRegistry,
     cache: &ProviderQuotaCache,

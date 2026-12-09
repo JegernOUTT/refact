@@ -381,7 +381,7 @@ impl ProviderQuotaCache {
         observed
     }
 
-    pub(crate) fn record_observation(
+    pub fn record_observation(
         &mut self,
         snapshot: &ProviderQuotaSnapshot,
         revision: Option<u64>,
@@ -399,7 +399,7 @@ impl ProviderQuotaCache {
             .is_some_and(|(previous, _)| previous != revision)
     }
 
-    pub(crate) fn forget_displaced_observation(
+    pub fn forget_displaced_observation(
         &mut self,
         provider: &str,
         revision: Option<&u64>,

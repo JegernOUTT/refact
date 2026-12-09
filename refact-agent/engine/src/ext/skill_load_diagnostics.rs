@@ -727,11 +727,11 @@ pub async fn explain(
 }
 
 #[derive(Deserialize)]
-pub(crate) struct DiagnosticQuery {
+pub struct DiagnosticQuery {
     name: String,
 }
 
-pub(crate) async fn handle(
+pub async fn handle(
     State(app): State<AppState>,
     RoutePath(chat_id): RoutePath<String>,
     Query(query): Query<DiagnosticQuery>,

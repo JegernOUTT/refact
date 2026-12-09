@@ -75,7 +75,7 @@ async fn replace_canonical_trajectory(
     Ok(())
 }
 
-pub(crate) async fn lock_trajectory_backing(
+pub async fn lock_trajectory_backing(
     path: &Path,
 ) -> Result<super::persistence::SourceLock, String> {
     let path = path.with_extension("trajectory.lock");
@@ -922,7 +922,7 @@ pub struct LoadedTrajectory {
     pub recovery: Option<refact_core::recovery::RecoveryRecord>,
     pub source_path: PathBuf,
     pub(crate) initial_planner_creation: bool,
-    pub(crate) transition_inactive: bool,
+    pub transition_inactive: bool,
     pub messages: Vec<ChatMessage>,
     pub thread: ThreadParams,
     pub goal: Option<GoalSnapshot>,
@@ -2238,7 +2238,7 @@ pub fn ensure_frozen_prefix(
     ensure_frozen_prefix_for_exposure(session, system_prompt, tools_canonical, false)
 }
 
-pub(crate) fn ensure_frozen_prefix_for_exposure(
+pub fn ensure_frozen_prefix_for_exposure(
     session: &mut ChatSession,
     system_prompt: Option<String>,
     tools_canonical: Option<serde_json::Value>,
@@ -3301,7 +3301,7 @@ fn preserve_existing_trajectory_metadata(
     }
 }
 
-pub(crate) fn transitioned_task_meta(
+pub fn transitioned_task_meta(
     source: Option<crate::chat::types::TaskMeta>,
     target_mode: &str,
 ) -> Option<crate::chat::types::TaskMeta> {
@@ -4933,7 +4933,7 @@ async fn first_matching_trajectory_candidate(
 
 const INACTIVE_TRANSITION: &str = "transition_inactive";
 pub(crate) const INITIAL_PLANNER_CREATION_KEY: &str = "initial_planner_creation";
-pub(crate) const NON_OWNING_PLANNER_CREATION: &str = "additional";
+pub const NON_OWNING_PLANNER_CREATION: &str = "additional";
 pub(crate) const PLANNER_BOOTSTRAP_CREATION: &str = "bootstrap";
 
 #[cfg(any(test, feature = "test-support"))]
@@ -4993,7 +4993,7 @@ fn planner_greeting(message_id: String) -> ChatMessage {
     message
 }
 
-pub(crate) async fn save_initial_task_chat(
+pub async fn save_initial_task_chat(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
     mode: &str,
@@ -5216,8 +5216,8 @@ pub(crate) async fn continuation_destination_dir(
     Ok(None)
 }
 
-#[cfg(test)]
-pub(crate) async fn save_continuation_snapshot(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn save_continuation_snapshot(
     gcx: Arc<GlobalContext>,
     snapshot: TrajectorySnapshot,
     destination_dir: &Path,
@@ -5225,7 +5225,7 @@ pub(crate) async fn save_continuation_snapshot(
     save_new_continuation_snapshot(gcx, snapshot, Some(destination_dir)).await
 }
 
-pub(crate) async fn save_new_continuation_snapshot(
+pub async fn save_new_continuation_snapshot(
     gcx: Arc<GlobalContext>,
     snapshot: TrajectorySnapshot,
     destination_dir: Option<&Path>,
@@ -6607,8 +6607,8 @@ async fn save_trajectory_snapshot_inner(
     save_trajectory_snapshot_inner_options(gcx, snapshot, write_cache, true).await
 }
 
-#[cfg(test)]
-pub(crate) async fn save_tool_refresh_snapshot(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn save_tool_refresh_snapshot(
     gcx: Arc<GlobalContext>,
     snapshot: TrajectorySnapshot,
 ) -> Result<(), String> {

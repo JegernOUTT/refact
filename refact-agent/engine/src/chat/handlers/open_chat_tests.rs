@@ -1,5 +1,5 @@
 use super::*;
-use crate::event_bus::adapters::Admission;
+use crate::event_bus_core::admission::Admission;
 use refact_runtime_api::event_bus::{ControlRequest, Topic};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -18,7 +18,7 @@ async fn thread_admission(app: &AppState, chat_id: &str) -> Admission {
         )]),
     };
     let project = crate::event_bus_core::project_id(&app.gcx).to_owned();
-    crate::event_bus::adapters::admission(app, &request, &project, &BTreeSet::new())
+    crate::event_bus_core::admission::admission(app, &request, &project, &BTreeSet::new())
         .await
         .remove(chat_id)
         .expect("the chat id is part of the admission result")
@@ -630,45 +630,6 @@ async fn create_chat_rejects_invalid_seed_without_publishing() {
         assert_eq!(status, expected, "{body}");
     }
     assert!(app.chat.sessions.read().await.is_empty());
-}
-
-#[tokio::test]
-async fn fresh_chat_ignores_non_mode_editor_save_but_not_mode_removal() {
-    use crate::http::routers::v1::customization_editor;
-    use crate::client_state::refresh;
-    use notify::{Event, EventKind};
-
-    let (workspace, app) = app_with_workspace().await;
-    let model = seed_model(&app).await;
-    let mode = "fresh-admission-mode";
-    let mode_path = workspace.path().join(".refact/modes").join(format!("{mode}.yaml"));
-    std::fs::create_dir_all(mode_path.parent().unwrap()).unwrap();
-    std::fs::write(&mode_path, format!("schema_version: 1\nid: {mode}\n")).unwrap();
-    refresh::publish_current_modes_for_test(&app.gcx).await;
-
-    let config = json!({"scope":"global",
-        "config":{"schema_version":1,"id":"unrelated-agent"}});
-    let response = customization_editor::handle_v1_customization_save(
-        State(app.clone()), Path(("subagents".into(), "unrelated-agent".into())),
-        config.to_string().into(),
-    ).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let request = |id: &str| json!({"client_request_id":id,"seed":{"model":model,"mode":mode}});
-    let (status, body) = create(&app, request("after-editor")).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(!app.gcx.client_state_refresh.modes_publication_pending());
-
-    std::fs::remove_file(&mode_path).unwrap();
-    crate::files_in_workspace::file_watcher_event(
-        Event::new(EventKind::Remove(notify::event::RemoveKind::File)).add_path(mode_path),
-        Arc::downgrade(&app.gcx),
-    ).await;
-    assert!(app.gcx.client_state_refresh.modes_publication_pending());
-    refresh::publish_current_modes_for_test(&app.gcx).await;
-    let (status, body) = create(&app, request("removed-mode-after-publication")).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], "mode_unavailable");
-    assert_eq!(app.chat.sessions.read().await.len(), 1);
 }
 
 fn overfill_modes_dir(dir: &std::path::Path) {

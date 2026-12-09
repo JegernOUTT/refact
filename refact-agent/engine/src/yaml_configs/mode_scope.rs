@@ -136,7 +136,7 @@ impl ModeScope {
         }
     }
 
-    pub(crate) fn to_catalog(&self) -> refact_runtime_api::CatalogModeScope {
+    pub fn to_catalog(&self) -> refact_runtime_api::CatalogModeScope {
         match self {
             Self::Global => refact_runtime_api::CatalogModeScope::Global,
             Self::Project(root) => refact_runtime_api::CatalogModeScope::Project(root.clone()),
@@ -172,12 +172,12 @@ pub(crate) struct PublishedScopeBinding {
 
 /// Minimal execution authority published with the owner, not provider requests or history.
 #[derive(Clone)]
-pub(crate) struct ToolRecoveryBinding {
-    pub(crate) scope: ScopeBinding,
-    pub(crate) thread: ThreadParams,
-    pub(crate) allowed_tools: Vec<String>,
-    pub(crate) settings_only: bool,
-    pub(crate) closed: bool,
+pub struct ToolRecoveryBinding {
+    pub scope: ScopeBinding,
+    pub thread: ThreadParams,
+    pub allowed_tools: Vec<String>,
+    pub settings_only: bool,
+    pub closed: bool,
     pub(crate) revision: u64,
 }
 

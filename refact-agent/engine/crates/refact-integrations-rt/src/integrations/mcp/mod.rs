@@ -13,7 +13,7 @@ pub mod mcp_path_resolution;
 pub mod mcp_prompts;
 pub mod mcp_resources;
 pub mod mcp_sampling;
-pub(crate) mod mcp_skills;
+pub mod mcp_skills;
 pub mod mcp_sse_transport;
 pub mod redaction;
 #[allow(dead_code, reason = "internal prerequisite; no transport consumer yet")]

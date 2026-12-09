@@ -40,7 +40,7 @@ pub async fn active(
     active_project(app.gcx.clone()).await
 }
 
-pub(crate) async fn active_project(
+pub async fn active_project(
     gcx: crate::global_context::SharedGlobalContext,
 ) -> Result<Arc<GenericAutomationRuntime>, String> {
     let root = crate::files_correction::get_active_project_path(gcx.clone())

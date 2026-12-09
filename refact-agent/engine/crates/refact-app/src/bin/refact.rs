@@ -5,18 +5,19 @@ fn main() {
     refact_integrations_rt::install();
     refact_agents_rt::install();
     refact_buddy::install();
+    refact_server::install();
     let command = refact_app::cli_dispatch::parse_from_env().unwrap_or_else(|error| error.exit());
     match refact_app::cli_dispatch::dispatch(command) {
         refact_app::cli_dispatch::DispatchResult::Foreground => {
             let runtime = refact_lsp::runtime_config::build_tokio_runtime();
-            if let Err(error) = runtime.block_on(refact_lsp::run_foreground_workspace()) {
+            if let Err(error) = runtime.block_on(refact_server::run_foreground_workspace()) {
                 eprintln!("{error}");
                 std::process::exit(1);
             }
         }
         refact_app::cli_dispatch::DispatchResult::Worker(cmdline) => {
             let runtime = refact_lsp::runtime_config::build_tokio_runtime();
-            runtime.block_on(refact_lsp::run_with_cmdline(cmdline));
+            runtime.block_on(refact_server::run_with_cmdline(cmdline));
         }
         refact_app::cli_dispatch::DispatchResult::Daemon {
             foreground,

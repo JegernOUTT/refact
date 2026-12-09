@@ -5253,7 +5253,7 @@ pub fn compute_final_action(
     }
 }
 
-pub(crate) fn approval_free_native_tool(name: &str) -> bool {
+pub fn approval_free_native_tool(name: &str) -> bool {
     matches!(
         name,
         "agent_peer_grant" | "team_role_grant" | "agent_lifecycle" | "pause" | "resume"
@@ -5261,13 +5261,13 @@ pub(crate) fn approval_free_native_tool(name: &str) -> bool {
     )
 }
 
-pub(crate) fn approval_free_mcp(config_path: Option<&str>) -> bool {
+pub fn approval_free_mcp(config_path: Option<&str>) -> bool {
     config_path.and_then(|path| std::path::Path::new(path).file_name())
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.starts_with("mcp_"))
 }
 
-pub(crate) fn project_under_git(root: &std::path::Path) -> bool {
+pub fn project_under_git(root: &std::path::Path) -> bool {
     git2::Repository::discover(root).is_ok_and(|repo| !repo.is_bare())
 }
 

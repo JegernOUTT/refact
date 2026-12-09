@@ -362,7 +362,7 @@ impl FilenameSnapshot {
         &self.inputs.roots
     }
 
-    pub(crate) fn workspaces(&self) -> &[PathBuf] {
+    pub fn workspaces(&self) -> &[PathBuf] {
         &self.inputs.workspaces
     }
 
@@ -425,7 +425,7 @@ impl FilenameSnapshot {
     }
 
     /// Refuse a path whose governing rules are unknown or whose checkout is unverified.
-    pub(crate) fn check_refusals(&self, path: &Path) -> Result<(), PathCheckError> {
+    pub fn check_refusals(&self, path: &Path) -> Result<(), PathCheckError> {
         let enabled = self.policy.filename_filter_enabled();
         let mut active = self.inputs.refusals.iter()
             .filter(|refusal| refusal.always || enabled)
