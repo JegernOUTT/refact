@@ -1,7 +1,8 @@
 //! Builtin tool implementations. The tool catalog (`tools_list`, `tools_description`) and the
 //! tools core owns or names itself stay in `refact_lsp::tools`; they are re-exported here so the
-//! moved code keeps its `crate::tools::...` paths. `tool_chrome` and `tool_manage_mcp` shadow
-//! core modules of the same name that keep the help text and MCP helpers core shares.
+//! moved code keeps its `crate::tools::...` paths. `tool_chrome` shadows the core module of the same
+//! name that keeps the help text core shares; `tool_manage_mcp` re-exports the MCP helpers that
+//! live in `refact-integrations-rt`.
 
 pub use refact_lsp::tools::*;
 

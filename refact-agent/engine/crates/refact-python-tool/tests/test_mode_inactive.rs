@@ -40,7 +40,11 @@ async fn without_activation_hooks_read_home_claude_and_gh_starts() {
     .await;
     assert_eq!(answer, Ok(serde_json::json!({"stand_in": true})));
 
-    // Hooks: discovery and the prompt-hook metadata include `$HOME/.claude`.
+    // Hooks: discovery and the prompt-hook metadata include `$HOME/.claude`, in an engine like the
+    // binary's.
+    refact_python_tool::install();
+    refact_tools::install();
+    refact_integrations_rt::install();
     let work = tempfile::tempdir().unwrap();
     let cmdline = CommandLine::from_iter_safe(["test-mode-inactive", "--no-scheduler"]).unwrap();
     let (gcx, _shutdown) = create_global_context(

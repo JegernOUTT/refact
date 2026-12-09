@@ -2,7 +2,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 
 use crate::custom_error::ScratchError;
 
-pub(crate) fn require_secure_exchange(headers: &HeaderMap) -> Result<(), ScratchError> {
+pub fn require_secure_exchange(headers: &HeaderMap) -> Result<(), ScratchError> {
     let mut origins = headers.get_all(header::ORIGIN).iter();
     let origin = origins.next().and_then(|value| value.to_str().ok());
     if origins.next().is_none() && origin.is_some_and(is_secure_browser_origin) {

@@ -105,10 +105,11 @@ impl Engine {
             let cache = dirs.path().join("cache");
             refact_lsp::yaml_configs::create_configs::yaml_configs_for_startup(&config, &cache, &cmd)
                 .await.expect("bootstrap worker configuration before publishing CLI roots");
-            // An in-process engine, like the binary: install the Python tool runtime and the
-            // builtin tools first.
+            // An in-process engine, like the binary: install the Python tool runtime, the builtin
+            // tools and the integrations runtime first.
             refact_python_tool::install();
             refact_tools::install();
+            refact_integrations_rt::install();
             let (gcx, _) = create_global_context(cache, config, cmd).await.unwrap();
             refact_lsp::privacy::initialize_privacy(gcx.clone()).await.unwrap();
             assert!(gcx.privacy_policy_load.read().unwrap().error.is_none());
@@ -118,7 +119,7 @@ impl Engine {
                 .models_dev_startup_refresh_attempted = true;
             if reload {
                 let (_, errors) =
-                    refact_lsp::integrations::running_integrations::load_integrations(
+                    refact_integrations_rt::integrations::running_integrations::load_integrations(
                         gcx.clone(),
                         &["**/mcp_*".into()],
                     )

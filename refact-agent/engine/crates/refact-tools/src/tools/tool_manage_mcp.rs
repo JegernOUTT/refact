@@ -9,8 +9,9 @@ use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::integrations::mcp::mcp_interactions;
 use crate::integrations::setting_up_integrations as configs;
-// The MCP record and settings helpers stay in core, which the Python tool's engine functions share.
-pub(crate) use refact_lsp::tools::tool_manage_mcp::*;
+// The MCP record and settings helpers live with the integrations, which the Python tool's engine
+// functions share.
+pub(crate) use refact_integrations_rt::tools::tool_manage_mcp::*;
 use crate::tools::tools_description::{
     MatchConfirmDeny, MatchConfirmDenyResult, Tool, ToolDesc, ToolSource, ToolSourceType,
 };

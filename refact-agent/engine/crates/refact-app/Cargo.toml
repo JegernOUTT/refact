@@ -48,12 +48,13 @@ path = "tests/it/daemon_supervisor.rs"
 
 [features]
 default = ["voice"]
-voice = ["refact-lsp/voice", "refact-python-tool/voice", "refact-tools/voice"]
-bench = ["refact-lsp/bench", "refact-python-tool/bench", "refact-tools/bench"]
-perf-tests = ["refact-lsp/perf-tests", "refact-python-tool/perf-tests", "refact-tools/perf-tests"]
+voice = ["refact-lsp/voice", "refact-integrations-rt/voice", "refact-python-tool/voice", "refact-tools/voice"]
+bench = ["refact-lsp/bench", "refact-integrations-rt/bench", "refact-python-tool/bench", "refact-tools/bench"]
+perf-tests = ["refact-lsp/perf-tests", "refact-integrations-rt/perf-tests", "refact-python-tool/perf-tests", "refact-tools/perf-tests"]
 
 [dependencies]
 refact-lsp = { path = "../..", default-features = false }
+refact-integrations-rt = { path = "../refact-integrations-rt", default-features = false }
 refact-python-tool = { path = "../refact-python-tool", default-features = false }
 refact-tools = { path = "../refact-tools", default-features = false }
 async-stream = "0.3.5"

@@ -681,7 +681,7 @@ impl Hub {
         Ok(())
     }
 
-    pub(crate) fn current_keys(&self, connection_id: &str) -> BTreeSet<TopicKey> {
+    pub fn current_keys(&self, connection_id: &str) -> BTreeSet<TopicKey> {
         self.state
             .lock()
             .clients
@@ -707,18 +707,18 @@ impl Hub {
         }
     }
 
-    pub(crate) fn set_key_delivery_guard(
+    pub fn set_key_delivery_guard(
         &self,
         guard: impl Fn(&TopicKey) -> bool + Send + Sync + 'static,
     ) {
         self.delivery_guards.write().push(Box::new(guard));
     }
 
-    pub(crate) fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+    pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
         self.shutdown.subscribe()
     }
 
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         self.shutdown.send_replace(true);
         if let Some(handles) = self.producer_handles.lock().take() {
             for handle in handles {
@@ -1065,7 +1065,7 @@ impl Hub {
         Ok(())
     }
 
-    pub(crate) fn reset(
+    pub fn reset(
         &self,
         partition: Partition,
         key: TopicKey,

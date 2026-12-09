@@ -81,7 +81,7 @@ fn snapshot_event_with_agents(
         session.background_agents.clone();
     async move {
         let browser =
-            crate::integrations::browser_runtime::browser_snapshot_for_chat(app.clone(), &chat_id)
+            crate::wiring::integrations::browser_snapshot_for_chat(app.clone(), &chat_id)
                 .await;
         let mut background_agents = base_background_agents;
         let agents = app

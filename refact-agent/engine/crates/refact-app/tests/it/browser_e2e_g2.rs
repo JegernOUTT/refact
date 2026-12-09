@@ -7,7 +7,7 @@ async fn batch(
     target: Option<&Tab>,
     steps: serde_json::Value,
 ) -> ExecutionReport {
-    use refact_lsp::integrations::browser_models::parse_browser_action_request;
+    use refact_integrations_rt::integrations::browser_models::parse_browser_action_request;
     let mut args = json!({"steps": steps, "page_context":"none", "network":"none"});
     if let Some(tab) = target {
         args["target"] = json!({"type":"id", "id":tab.get_target_id()});

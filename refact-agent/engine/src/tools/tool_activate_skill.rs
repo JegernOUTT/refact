@@ -9,7 +9,7 @@ use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::ext::config_dirs::get_skill_roots;
 use crate::ext::skills::{builtin, validate_available_skill_id};
-use crate::integrations::mcp::mcp_skills;
+use crate::wiring::integrations::mcp_skills;
 use crate::worktrees::scope::ExecutionScope;
 use refact_chat_api::SkillActivationOrigin;
 use crate::tools::tools_description::{

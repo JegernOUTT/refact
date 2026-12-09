@@ -814,7 +814,7 @@ pub fn publish_test_scope(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn publish_test_filename_inputs(gcx: &GlobalContext) {
+pub fn publish_test_filename_inputs(gcx: &GlobalContext) {
     let scope = PolicyWorkspace::capture(gcx).unwrap();
     let load = gcx.privacy_policy_load.read().unwrap();
     if scope.commit(gcx, || FilenameSnapshot::publish(gcx, &load, &scope)).is_err() {

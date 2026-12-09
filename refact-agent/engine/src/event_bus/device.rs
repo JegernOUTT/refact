@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 
-use refact_runtime_api::event_bus::{ControlRequest, ErrorCode, Topic, TopicKey};
+use refact_runtime_api::event_bus::{ControlRequest, ErrorCode, Scope, Topic, TopicKey};
 use tokio::task::JoinHandle;
 
 use crate::app_state::AppState;
 
 static TASKS: parking_lot::Mutex<Vec<JoinHandle<()>>> = parking_lot::Mutex::new(Vec::new());
 
-pub(crate) fn track(handle: JoinHandle<()>) {
+pub fn track(handle: JoinHandle<()>) {
     let mut tasks = TASKS.lock();
     tasks.retain(|task| !task.is_finished());
     tasks.push(handle);
@@ -26,9 +26,30 @@ pub(crate) fn validate(key: &TopicKey) -> Option<Result<(), ErrorCode>> {
         Topic::ExecList | Topic::ExecProcess => Some(super::exec_topics::validate(key)),
         Topic::VoiceStatus | Topic::VoiceTranscript => Some(super::voice_topics::validate(key)),
         Topic::BrowserStatus | Topic::BrowserFrame | Topic::BrowserSelection => {
-            Some(super::browser_topics::validate(key))
+            Some(validate_browser(key))
         }
         _ => None,
+    }
+}
+
+fn validate_browser(key: &TopicKey) -> Result<(), ErrorCode> {
+    let Scope::Project {
+        chat_id: None,
+        resource_id,
+        variant: None,
+        ..
+    } = &key.scope
+    else {
+        return Err(ErrorCode::InvalidScope);
+    };
+    match key.topic {
+        Topic::BrowserStatus if resource_id.is_none() => Ok(()),
+        Topic::BrowserFrame | Topic::BrowserSelection
+            if resource_id.as_deref().is_some_and(scope_id) =>
+        {
+            Ok(())
+        }
+        _ => Err(ErrorCode::InvalidScope),
     }
 }
 
@@ -53,7 +74,7 @@ pub(crate) async fn admission(
                 super::voice_topics::admit(app, &key).await
             }
             Topic::BrowserStatus | Topic::BrowserFrame | Topic::BrowserSelection => {
-                super::browser_topics::admit(app, &key).await
+                crate::wiring::integrations::admit_browser_topic(app, &key).await
             }
             _ => continue,
         };
@@ -65,5 +86,5 @@ pub(crate) async fn admission(
 pub(crate) async fn start(app: AppState) {
     super::exec_topics::start(&app).await;
     super::voice_topics::start(&app);
-    super::browser_topics::start(&app);
+    crate::wiring::integrations::start_browser_topics(&app);
 }

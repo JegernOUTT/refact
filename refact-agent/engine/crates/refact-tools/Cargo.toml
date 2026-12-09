@@ -9,9 +9,9 @@ path = "src/lib.rs"
 
 [features]
 default = ["voice"]
-voice = ["refact-lsp/voice"]
-bench = ["refact-lsp/bench"]
-perf-tests = ["refact-lsp/perf-tests"]
+voice = ["refact-lsp/voice", "refact-integrations-rt/voice"]
+bench = ["refact-lsp/bench", "refact-integrations-rt/bench"]
+perf-tests = ["refact-lsp/perf-tests", "refact-integrations-rt/perf-tests"]
 
 [dependencies]
 refact-lsp = { path = "../..", default-features = false }
@@ -22,6 +22,7 @@ refact-chat-api = { path = "../refact-chat-api" }
 refact-codegraph = { path = "../refact-codegraph" }
 refact-core = { path = "../refact-core" }
 refact-integrations = { path = "../refact-integrations" }
+refact-integrations-rt = { path = "../refact-integrations-rt", default-features = false }
 refact-postprocessing = { path = "../refact-postprocessing" }
 refact-privacy = { path = "../refact-privacy" }
 refact-runtime-api = { path = "../refact-runtime-api" }

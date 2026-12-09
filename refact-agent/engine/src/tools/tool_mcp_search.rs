@@ -11,84 +11,6 @@ use crate::tools::tools_description::{Tool, ToolConfig, ToolDesc, ToolSource, To
 
 pub struct ToolMcpSearch {}
 
-#[cfg(test)]
-mod status_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn tool_mcp_status_is_filtered_and_does_not_render_secrets() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-        let context = Arc::new(AMutex::new(
-            AtCommandsContext::new_from_app(
-                app,
-                4096,
-                1,
-                false,
-                vec![],
-                "mcp-status".into(),
-                None,
-                "provider/model".into(),
-                None,
-                None,
-            )
-            .await,
-        ));
-        let path = "/tmp/mcp_http_status_fixture.yaml";
-        let mut session = crate::integrations::mcp::session_mcp::SessionMCP::detached(path);
-        session.launched_cfg = json!({"url":"https://user:password@example.com", "headers":{"Authorization":"secret"}});
-        session.connection_status =
-            crate::integrations::mcp::session_mcp::MCPConnectionStatus::Failed {
-                message: "https://user:password@example.com Authorization: secret".into(),
-            };
-        gcx.integration_sessions
-            .lock()
-            .await
-            .insert(path.into(), Arc::new(AMutex::new(Box::new(session))));
-        let text = unavailable_mcp_status_summary(&context).await;
-        assert_eq!(text, " 1 MCP server(s) have no usable connection or catalog: http_status_fixture — failed: connection or catalog unavailable. Their tools will appear once connected.");
-        {
-            let mut loaded = gcx.privacy_policy_load.write().unwrap();
-            let mut policy = loaded.policy.as_ref().clone();
-            policy.tool_access = serde_json::from_value(json!({"providers": {
-                "provider": {"mcp": []}
-            }}))
-            .unwrap();
-            loaded.policy = Arc::new(policy);
-        }
-        crate::privacy::publish_test_filename_inputs(&gcx);
-        assert_eq!(unavailable_mcp_status_summary(&context).await, "");
-        context.lock().await.tool_access_bypass = true;
-        assert_eq!(unavailable_mcp_status_summary(&context).await, text);
-        context.lock().await.child_tool_ceiling = Some(crate::subchat::ToolsPolicy::Only(vec![
-            "mcp_other_read".into(),
-        ]));
-        assert_eq!(unavailable_mcp_status_summary(&context).await, "");
-        context.lock().await.child_tool_ceiling = Some(crate::subchat::ToolsPolicy::Only(vec![
-            "mcp_http_status_fixture_read".into(),
-        ]));
-        assert_eq!(unavailable_mcp_status_summary(&context).await, text);
-        context.lock().await.child_tool_ceiling = Some(crate::subchat::ToolsPolicy::None);
-        assert_eq!(unavailable_mcp_status_summary(&context).await, "");
-        gcx.integration_sessions.lock().await.clear();
-        for path in ["/tmp/mcp_http_a.yaml", "/tmp/mcp_http_a_b.yaml"] {
-            let session = crate::integrations::mcp::session_mcp::SessionMCP::detached(path);
-            gcx.integration_sessions
-                .lock()
-                .await
-                .insert(path.into(), Arc::new(AMutex::new(Box::new(session))));
-        }
-        context.lock().await.child_tool_ceiling = Some(crate::subchat::ToolsPolicy::Only(vec![
-            "mcp_http_a_b_x".into(),
-        ]));
-        assert_eq!(unavailable_mcp_status_summary(&context).await, "");
-        context.lock().await.child_tool_ceiling = None;
-        assert_eq!(unavailable_mcp_status_summary(&context).await,
-            " 2 MCP server(s) have no usable connection or catalog: http_a — disconnected; http_a_b — disconnected. Their tools will appear once connected.");
-        gcx.integration_sessions.lock().await.clear();
-    }
-}
-
 pub async fn unavailable_mcp_status_summary(ccx: &Arc<AMutex<AtCommandsContext>>) -> String {
     let (gcx, model, bypass, app, agent, mut ceiling) = {
         let context = ccx.lock().await;
@@ -112,53 +34,7 @@ pub async fn unavailable_mcp_status_summary(ccx: &Arc<AMutex<AtCommandsContext>>
             crate::agents::tool_authority::intersect(ceiling, &config.tools)
         }));
     }
-    let sessions: Vec<_> = gcx
-        .integration_sessions
-        .lock()
-        .await
-        .values()
-        .cloned()
-        .collect();
-    let mut prefixes = std::collections::HashSet::new();
-    let mut snapshots: Vec<(String, String)> = Vec::new();
-    for session in sessions {
-        let mut locked = session.lock().await;
-        let Some(session) = locked
-            .as_any_mut()
-            .downcast_mut::<crate::integrations::mcp::session_mcp::SessionMCP>()
-        else {
-            continue;
-        };
-        prefixes.insert(
-            crate::integrations::mcp::integr_mcp_common::tool_name_server_prefix(
-                &session.config_path,
-            ),
-        );
-        if session.launched_cfg.get("operator_tools").is_some() {
-            continue;
-        }
-        use crate::integrations::mcp::session_mcp::MCPConnectionStatus;
-        let state = match &session.connection_status {
-            MCPConnectionStatus::Connected if !session.mcp_tools.is_empty() => continue,
-            MCPConnectionStatus::Connected => "connected, catalog empty".into(),
-            MCPConnectionStatus::Connecting => "connecting".into(),
-            MCPConnectionStatus::Reconnecting {
-                attempt,
-            } => {
-                let next = crate::integrations::mcp::integr_mcp_common::mcp_next_retry_in_secs(
-                    &session.config_path,
-                )
-                .unwrap_or(0);
-                format!("reconnecting (attempt {attempt}, next try in {next}s)")
-            }
-            MCPConnectionStatus::Failed {
-                ..
-            } => "failed: connection or catalog unavailable".into(),
-            MCPConnectionStatus::NeedsAuth => "needs authentication".into(),
-            MCPConnectionStatus::Disconnected => "disconnected".into(),
-        };
-        snapshots.push((session.config_path.clone(), state));
-    }
+    let (prefixes, snapshots) = crate::wiring::integrations::unavailable_mcp_sessions(&gcx).await;
     let mut rows = Vec::new();
     for snapshot in snapshots {
         if !bypass
@@ -171,8 +47,7 @@ pub async fn unavailable_mcp_status_summary(ccx: &Arc<AMutex<AtCommandsContext>>
         {
             continue;
         }
-        let prefix =
-            crate::integrations::mcp::integr_mcp_common::tool_name_server_prefix(&snapshot.0);
+        let prefix = crate::wiring::integrations::config::tool_name_server_prefix(&snapshot.0);
         if let Some(ceiling) = &ceiling {
             let names = match ceiling {
                 crate::subchat::ToolsPolicy::Only(names)

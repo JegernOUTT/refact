@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::{
-    app_state::AppState, chat::types::ChatSession, integrations::mcp::mcp_skills,
+    app_state::AppState, chat::types::ChatSession, wiring::integrations::mcp_skills,
     worktrees::scope::ExecutionScope,
 };
 

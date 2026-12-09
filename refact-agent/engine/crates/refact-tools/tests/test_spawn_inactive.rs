@@ -53,6 +53,7 @@ fn request(config_name: &str) -> SpawnRequest {
 async fn without_activation_test_spawn_is_an_unknown_config() {
     // An engine like the binary's, with a parent chat that may launch subagents.
     refact_tools::install();
+    refact_integrations_rt::install();
     let work = tempfile::tempdir().unwrap();
     let cmdline = CommandLine::from_iter_safe(["test-spawn-inactive", "--no-scheduler"]).unwrap();
     let (gcx, _shutdown) = create_global_context(

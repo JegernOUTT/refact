@@ -30,7 +30,7 @@ use crate::tools::tools_description::{
     MatchConfirmDeny, MatchConfirmDenyResult, Tool, ToolDesc, ToolSource, ToolSourceType,
     json_schema_from_params,
 };
-use crate::integrations::integr_abstract::IntegrationConfirmation;
+use crate::wiring::integrations::integr_abstract::IntegrationConfirmation;
 
 pub struct ToolRm {
     pub config_path: String,

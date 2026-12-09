@@ -2,7 +2,7 @@ use super::*;
 
 use std::time::Instant;
 
-use refact_lsp::integrations::browser_models::parse_browser_action_request;
+use refact_integrations_rt::integrations::browser_models::parse_browser_action_request;
 
 fn g1_steps(steps: serde_json::Value) -> Vec<BrowserStep> {
     parse_browser_action_request(json!({ "steps": steps }))
@@ -28,7 +28,7 @@ fn g1_data(report: &ExecutionReport, index: usize) -> &serde_json::Value {
 fn g1_assertion(
     report: &ExecutionReport,
     index: usize,
-) -> &refact_lsp::integrations::browser_models::BrowserAssertionResult {
+) -> &refact_integrations_rt::integrations::browser_models::BrowserAssertionResult {
     report.steps[index]
         .assertion
         .as_ref()

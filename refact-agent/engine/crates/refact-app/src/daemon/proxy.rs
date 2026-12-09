@@ -149,7 +149,7 @@ async fn proxy_to_worker(
     };
     let path = upstream.path();
     if is_project_browser_path(path)
-        && !refact_lsp::http::routers::v1::v1_browser_project::shell::guard::daemon_host_trusted(
+        && !refact_integrations_rt::http::routers::v1::v1_browser_project::shell::guard::daemon_host_trusted(
             request.headers(),
             super::server::listener_ip(&state.config),
             || {

@@ -1946,7 +1946,7 @@ pub(super) async fn render_mode_runtime_context(
     let setup = canonical == "setup";
     let configurator = canonical == "configurator";
     let template = if setup {
-        crate::integrations::setup_chat::expand_setup_prompt(app.gcx.clone(), template.to_owned()).await
+        crate::wiring::integrations::expand_setup_prompt(app.gcx.clone(), template.to_owned()).await
     } else if canonical == "agent" && crate::ext::skills::builtin::workflow_instructions("agent")
         .is_some_and(|shipped| shipped.prompt == template) {
         // Generic Agent behavior is already in the base prompt.
@@ -1960,7 +1960,7 @@ pub(super) async fn render_mode_runtime_context(
     ).await;
     let mut context = if configurator {
         let mut scratch = vec![ChatMessage::new("user".into(), String::new())];
-        crate::integrations::config_chat::mix_config_messages(
+        crate::wiring::integrations::mix_config_messages(
             app.gcx.clone(), meta, content, pinned.scope, &mut scratch, &mut HasRagResults::new(),
         ).await;
         scratch.pop();

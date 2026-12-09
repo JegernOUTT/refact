@@ -12,10 +12,7 @@ use tokio::task::JoinHandle;
 
 use super::{hub::Partition, project_key};
 use crate::global_context::GlobalContext;
-use crate::http::routers::v1::mcp_config_sharing::{project_mcp_configs, ProjectMcpConfig};
-use crate::integrations::setting_up_integrations::{
-    get_config_dirs, integrations_all, IntegrationRecord,
-};
+use crate::wiring::integrations::config::{get_config_dirs, IntegrationRecord};
 
 // moved to crate::event_bus_core::oauth_attempts
 #[doc(hidden)]
@@ -30,7 +27,7 @@ type Revisions = BTreeMap<RevisionKey, ([u8; 32], String)>;
 #[derive(Serialize)]
 struct Catalog<'a> {
     integrations: Vec<CatalogRow<'a>>,
-    project_configs: Vec<ProjectMcpConfig>,
+    project_configs: serde_json::Value,
     truncated: bool,
 }
 
@@ -254,26 +251,12 @@ pub(crate) fn start(gcx: &Arc<GlobalContext>) -> JoinHandle<()> {
                         }
                     }
                 }
-                use crate::integrations::mcp::event_state;
-                let mcp_revision = event_state::configured_oauth_revision(&gcx);
-                let result = integrations_all(gcx.clone(), true).await;
-                if !event_state::refresh_configured_oauth(
-                    &gcx,
-                    mcp_revision,
-                    result
-                        .integrations
-                        .iter()
-                        .filter(|row| {
-                            row.integr_config_exists && row.integr_name.starts_with("mcp_")
-                        })
-                        .map(|row| (row.integr_config_path.as_str(), &row.config_unparsed))
-                        .collect(),
-                ).await {
+                let (result, settled) =
+                    crate::wiring::integrations::refresh_integrations_catalog(&gcx).await;
+                if !settled {
                     wake.notify_one();
-                } else {
-                    event_state::refresh_admitted_sessions(&gcx).await;
                 }
-                let project_configs = project_mcp_configs(&gcx).await;
+                let project_configs = crate::wiring::integrations::project_mcp_configs(&gcx).await;
                 if workspace_fingerprint(&gcx) != fingerprint {
                     continue;
                 }

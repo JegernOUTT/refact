@@ -26,7 +26,7 @@ use crate::tools::tools_description::{
     MatchConfirmDeny, MatchConfirmDenyResult, Tool, ToolDesc, ToolSource, ToolSourceType,
     json_schema_from_params,
 };
-use crate::integrations::integr_abstract::IntegrationConfirmation;
+use crate::wiring::integrations::integr_abstract::IntegrationConfirmation;
 use crate::privacy::{FilePrivacyLevel, load_privacy_if_needed, check_file_privacy};
 use crate::tools::file_edit::auxiliary::{resolve_path_with_scope, check_scope_guard};
 

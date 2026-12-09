@@ -55,8 +55,7 @@ async fn cache_maintenance_background_task(
         if let Err(error) = crate::cache_maintenance::sweep_logs_dir(&gcx.cache_dir).await {
             tracing::warn!("log cache maintenance failed: {error}");
         }
-        let removed =
-            crate::integrations::browser_runtime::sweep_registered_browser_profiles(&app).await;
+        let removed = crate::wiring::integrations::sweep_registered_browser_profiles(&app).await;
         if removed > 0 {
             tracing::info!("removed {removed} stale browser profiles");
         }
@@ -146,7 +145,7 @@ impl BackgroundTasksHolder {
             reconciliation.shutdown().await;
         }
         if let Some(gcx) = &self.gcx {
-            crate::integrations::operator_probe::drain_cleanup(gcx).await;
+            crate::wiring::integrations::drain_operator_cleanup(gcx).await;
         }
         for task in self.tasks.iter_mut() {
             task.abort();
@@ -178,7 +177,7 @@ impl BackgroundTasksHolder {
         // drain; creation admission is already closed when shutting down.
         crate::agents::spawn::drain_spawn_owners(close_admission).await;
         if let Some(gcx) = &self.gcx {
-            crate::integrations::operator_probe::drain_cleanup(gcx).await;
+            crate::wiring::integrations::drain_operator_cleanup(gcx).await;
         }
     }
 }
@@ -210,9 +209,6 @@ pub async fn start_full_soak_background_tasks(gcx: Arc<GlobalContext>) -> Backgr
             tokio::spawn(crate::codegraph::cg_highlev::codegraph_background_task(
                 gcx.clone(),
             )),
-            tokio::spawn(
-                crate::integrations::sessions::remove_expired_sessions_background_task(gcx.clone()),
-            ),
             tokio::spawn(crate::chat::start_agent_monitor(app_state)),
             tokio::spawn(crate::chat::start_goal_monitor(goal_monitor_app)),
             tokio::spawn(
@@ -256,6 +252,7 @@ pub async fn start_full_soak_background_tasks(gcx: Arc<GlobalContext>) -> Backgr
             }),
         ],
     );
+    bg.extend(crate::wiring::integrations::spawn_session_reaper(gcx.clone()));
     if let Some(presence) =
         crate::coordination::presence::start_background_presence(&presence_app).await
     {
@@ -310,9 +307,6 @@ pub async fn start_background_tasks(
             tokio::spawn(crate::codegraph::cg_highlev::codegraph_background_task(
                 gcx.clone(),
             )),
-            tokio::spawn(
-                crate::integrations::sessions::remove_expired_sessions_background_task(gcx.clone()),
-            ),
             tokio::spawn(crate::knowledge_graph::knowledge_cleanup_background_task(
                 gcx.clone(),
             )),
@@ -358,16 +352,6 @@ pub async fn start_background_tasks(
             tokio::spawn(
                 crate::providers::oauth_refresh::oauth_token_refresh_background_task(gcx.clone()),
             ),
-            tokio::spawn(
-                crate::integrations::browser_runtime::browser_monitor_background_task(
-                    crate::app_state::AppState::from_gcx(gcx.clone()).await,
-                ),
-            ),
-            tokio::spawn(
-                crate::integrations::browser_runtime::browser_visibility_background_task(
-                    crate::app_state::AppState::from_gcx(gcx.clone()).await,
-                ),
-            ),
             tokio::spawn(crate::stats::writer::stats_writer_task(
                 gcx_for_stats,
                 stats_rx,
@@ -391,6 +375,8 @@ pub async fn start_background_tasks(
             }),
         ],
     );
+    bg.extend(crate::wiring::integrations::spawn_session_reaper(gcx.clone()));
+    bg.extend(crate::wiring::integrations::spawn_browser_monitors(gcx.clone()).await);
     if let Some(presence) =
         crate::coordination::presence::start_background_presence(&presence_app).await
     {

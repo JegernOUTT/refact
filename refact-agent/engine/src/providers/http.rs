@@ -1057,7 +1057,7 @@ pub async fn update_provider_settings(
     refact_providers::credential::invalidate(&identity.instance_id);
     super::litellm_http::invalidate(&gcx, &identity.instance_id);
     if identity.base_provider == "litellm" {
-        super::litellm_mcp::on_provider_saved(gcx.clone(), &identity.instance_id).await;
+        crate::wiring::integrations::litellm_provider_saved(gcx.clone(), &identity.instance_id).await;
     }
 
     invalidate_provider_caps(&gcx);
@@ -1147,7 +1147,7 @@ pub async fn handle_v1_provider_delete(
     refact_providers::credential::invalidate(&params.name);
     super::litellm_http::invalidate(&gcx, &params.name);
     if base_provider == "litellm" {
-        super::litellm_mcp::on_provider_deleted(gcx.clone(), &params.name).await;
+        crate::wiring::integrations::litellm_provider_deleted(gcx.clone(), &params.name).await;
     }
 
     invalidate_provider_caps(&gcx);

@@ -371,7 +371,7 @@ impl FilenameSnapshot {
     }
 
     /// The rules for decisions that are not about one path; see [`policy`].
-    pub(crate) fn access_policy(&self) -> Result<&Arc<PrivacyPolicy>, String> {
+    pub fn access_policy(&self) -> Result<&Arc<PrivacyPolicy>, String> {
         match &self.pathless_error {
             Some(error) => Err(error.clone()),
             None => Ok(&self.policy),
@@ -604,7 +604,7 @@ fn check(
 
 pub(crate) fn mcp_skill_servers(messages: &[ChatMessage]) -> std::collections::BTreeSet<String> {
     messages.iter().filter_map(|message| {
-        message.extra.get(crate::integrations::mcp::mcp_skills::PROVENANCE_KEY)?.as_array()
+        message.extra.get(crate::wiring::integrations::mcp_skills::PROVENANCE_KEY)?.as_array()
     }).flatten().filter_map(|entry| entry.as_str().map(str::to_owned)).collect()
 }
 
@@ -625,7 +625,7 @@ pub(crate) fn check_mcp_skill_servers(
     Ok(())
 }
 
-pub(crate) fn check_messages(
+pub fn check_messages(
     gcx: &SharedGlobalContext,
     messages: &[ChatMessage],
     model: &str,

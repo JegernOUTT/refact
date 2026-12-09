@@ -1035,13 +1035,11 @@ async fn install_marketplace_action(
                 &serde_json::json!({ "server_id": item_id, "allow_incomplete": true }),
             )
             .map_err(|e| e.to_string())?;
-            crate::http::routers::v1::mcp_marketplace::install_mcp_marketplace_server(
+            crate::wiring::integrations::install_mcp_marketplace_server(
                 app.gcx.clone(),
                 hyper::body::Bytes::from(body),
             )
             .await
-            .map(|json| json.0)
-            .map_err(|e| e.to_string())
         }
         MarketKind::Skill | MarketKind::Command | MarketKind::Delegate => {
             let kind = match market_kind {

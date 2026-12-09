@@ -48,7 +48,7 @@ fn configuration(provider: &LiteLLMProvider) -> Result<String, ScratchError> {
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
-pub(super) async fn resolve_provider(
+pub async fn resolve_provider(
     gcx: &Arc<GlobalContext>,
     instance: &str,
 ) -> Result<LiteLLMProvider, ScratchError> {

@@ -1,0 +1,76 @@
+[package]
+name = "refact-integrations-rt"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "refact_integrations_rt"
+path = "src/lib.rs"
+
+[features]
+default = ["voice"]
+voice = ["refact-lsp/voice"]
+bench = ["refact-lsp/bench"]
+perf-tests = ["refact-lsp/perf-tests"]
+# Test hooks for the tests of crates above this one; only dev-dependencies enable it.
+test-support = ["refact-lsp/test-support"]
+
+[dependencies]
+refact-lsp = { path = "../..", default-features = false }
+refact-browser = { path = "../refact-browser" }
+refact-buddy-core = { path = "../refact-buddy-core" }
+refact-chat-api = { path = "../refact-chat-api" }
+refact-core = { path = "../refact-core" }
+refact-integrations = { path = "../refact-integrations" }
+refact-providers = { path = "../refact-providers" }
+refact-runtime-api = { path = "../refact-runtime-api" }
+refact-tool-api = { path = "../refact-tool-api" }
+async-stream = "0.3.5"
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+cap-std.workspace = true
+chrono.workspace = true
+dunce.workspace = true
+futures.workspace = true
+headless_chrome.workspace = true
+hex.workspace = true
+hostname = "0.4"
+hyper.workspace = true
+image.workspace = true
+indexmap.workspace = true
+libc.workspace = true
+log.workspace = true
+oauth2 = { version = "5.0", default-features = false }
+parking_lot = { version = "0.12.1", features = ["arc_lock", "send_guard", "serde"] }
+percent-encoding.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+# Official rmcp 3.12.0 release revision (engine lockfile is tracked); refact-tools and refact-app pin
+# the same rev in their tests. For a local copy:
+# rmcp = { path = "../../../../rust-sdk/crates/rmcp/", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
+rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "e81f92432dd8411ee5f021707e998c4a08e68b12", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
+rusqlite.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+shell-escape = "0.1.5"
+shell-words.workspace = true
+# SSE event decoding for the legacy MCP HTTP+SSE client transport (same crate rmcp uses internally).
+sse-stream = "0.2"
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7.12", features = ["compat", "rt"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+refact-lsp = { path = "../..", default-features = false, features = ["test-support"] }
+refact-privacy = { path = "../refact-privacy" }
+tower = { version = "0.4", features = ["util"] }

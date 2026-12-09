@@ -56,7 +56,7 @@ async fn tl_keepalive_fetch_outlives_navigation_without_stalling_idle() {
     );
 }
 
-use refact_lsp::integrations::browser_models::parse_browser_action_request;
+use refact_integrations_rt::integrations::browser_models::parse_browser_action_request;
 
 async fn tl_batch(
     runtime: &Arc<tokio::sync::Mutex<BrowserRuntime>>,

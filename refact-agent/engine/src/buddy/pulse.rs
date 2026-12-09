@@ -11,7 +11,6 @@ use crate::buddy::types::{
 use crate::ext::competitor_import::manifest::{manifest_path_for_scope_root, ImportManifest};
 use crate::ext::competitor_import::types::{ImportReport, ImportReportCounts, ImportStatus};
 use crate::app_state::AppState;
-use crate::integrations::mcp::session_mcp::SessionMCP;
 
 pub async fn build_pulse(
     gcx: AppState,
@@ -170,23 +169,7 @@ async fn build_providers_pulse(gcx: AppState) -> ProviderPulse {
 
 async fn build_mcp_pulse(gcx: AppState, fact_store: &FactStore) -> McpPulse {
     let mut pulse = McpPulse::default();
-    let integration_sessions = gcx.integrations.integration_sessions.clone();
-    let sessions = integration_sessions
-        .lock()
-        .await
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
-    for session_arc in sessions {
-        let mut session_locked = session_arc.lock().await;
-        if session_locked
-            .as_any_mut()
-            .downcast_mut::<SessionMCP>()
-            .is_some()
-        {
-            pulse.total = pulse.total.saturating_add(1);
-        }
-    }
+    pulse.total = crate::wiring::integrations::count_mcp_sessions(&gcx).await;
     let failing = fact_store.recent(
         BuddyFactKind::IntegrationFailing,
         chrono::Duration::hours(4),

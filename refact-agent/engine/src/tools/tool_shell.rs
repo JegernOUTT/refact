@@ -30,7 +30,7 @@ use crate::files_correction::get_active_project_path;
 use crate::files_correction::get_unscoped_project_dirs;
 use crate::files_correction::preprocess_path_for_normalization;
 use crate::global_context::GlobalContext;
-use crate::integrations::integr_abstract::IntegrationConfirmation;
+use crate::wiring::integrations::integr_abstract::IntegrationConfirmation;
 use crate::postprocessing::pp_command_output::{
     output_mini_postprocessing, parse_output_filter_args, OutputFilter,
 };
@@ -206,7 +206,7 @@ pub(crate) async fn approval_request_without_cache(
         .workdir
         .or(get_active_project_path(gcx.clone()).await);
     let mut errors = Vec::new();
-    let env = crate::integrations::setting_up_integrations::get_vars_for_replacements(
+    let env = crate::wiring::integrations::config::get_vars_for_replacements(
         gcx.clone(),
         &mut errors,
     )
@@ -325,7 +325,7 @@ impl Tool for ToolShell {
 
         let mut error_log = Vec::new();
         let env_variables =
-            crate::integrations::setting_up_integrations::get_vars_for_replacements(
+            crate::wiring::integrations::config::get_vars_for_replacements(
                 gcx.clone(),
                 &mut error_log,
             )
@@ -637,7 +637,7 @@ impl Tool for ToolShell {
         let filtered_stderr = output_mini_postprocessing(&output_filter, &stderr);
 
         let mut out =
-            crate::integrations::integr_cmdline::format_output(&filtered_stdout, &filtered_stderr);
+            crate::wiring::integrations::config::format_cmdline_output(&filtered_stdout, &filtered_stderr);
         if !parsed.scope_warnings.is_empty() {
             out = format!("{}\n{}", parsed.scope_warnings.join("\n"), out);
         }
@@ -1947,7 +1947,7 @@ mod tests {
             let raw = gcx.exec_registry.read_raw_capture(&id).await;
             let (stdout, stderr) = collect_foreground_output(&read, raw.as_ref());
             let filter = parse_output_filter_args(&args, &OutputFilter::default());
-            let mut out = crate::integrations::integr_cmdline::format_output(
+            let mut out = crate::wiring::integrations::config::format_cmdline_output(
                 &output_mini_postprocessing(&filter, &stdout),
                 &output_mini_postprocessing(&filter, &stderr),
             );

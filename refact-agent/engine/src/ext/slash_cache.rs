@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::app_state::AppState;
 use crate::ext::config_dirs::get_ext_dirs;
 use crate::ext::slash_commands::{load_slash_commands, SlashCommand};
-use crate::integrations::mcp::mcp_prompts::mcp_prompts_as_slash_commands;
+use crate::wiring::integrations::mcp_prompts_as_slash_commands;
 
 const SLASH_CACHE_TTL: Duration = Duration::from_secs(5);
 

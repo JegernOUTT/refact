@@ -27,7 +27,7 @@ use crate::files_correction::{
     preprocess_path_for_normalization,
 };
 use crate::global_context::GlobalContext;
-use crate::integrations::integr_abstract::IntegrationConfirmation;
+use crate::wiring::integrations::integr_abstract::IntegrationConfirmation;
 use crate::postprocessing::pp_command_output::{
     output_mini_postprocessing, parse_output_filter_args, OutputFilter,
 };
@@ -271,7 +271,7 @@ pub(crate) async fn approval_request_without_cache(
     let checkout = command_checkout::resolve(ccx, args).await?;
     let parsed = parse_start_args(gcx.clone(), args, scope.as_ref(), checkout.as_ref()).await?;
     let mut errors = Vec::new();
-    let env = crate::integrations::setting_up_integrations::get_vars_for_replacements(
+    let env = crate::wiring::integrations::config::get_vars_for_replacements(
         gcx.clone(),
         &mut errors,
     )
@@ -347,7 +347,7 @@ impl Tool for ToolProcessStart {
         .await?;
         let mut error_log = Vec::new();
         let env_variables =
-            crate::integrations::setting_up_integrations::get_vars_for_replacements(
+            crate::wiring::integrations::config::get_vars_for_replacements(
                 gcx.clone(),
                 &mut error_log,
             )
