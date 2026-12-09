@@ -9,6 +9,10 @@ use crate::coordination::error::WorkError;
 use crate::coordination::scope;
 use crate::coordination::types::OverviewScope;
 
+// moved to crate::daemon_auth
+#[doc(hidden)]
+pub(crate) use crate::daemon_auth::authorize;
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkQuery {
@@ -32,18 +36,6 @@ impl IntoResponse for WorkError {
         };
         (status, Json(self)).into_response()
     }
-}
-
-pub(crate) fn authorize(app: &AppState, headers: &HeaderMap) -> Result<(), WorkError> {
-    let Some(expected) = app.gcx.cmdline.daemon_auth_token.as_deref() else {
-        return Ok(());
-    };
-    let denied = || WorkError::new("unauthorized", "daemon authorization required", false);
-    let token = crate::host::auth_tokens::bearer_token_from_headers(headers).ok_or_else(denied)?;
-    if !expected.is_empty() && crate::host::auth_tokens::token_matches(token, expected) {
-        return Ok(());
-    }
-    Err(denied())
 }
 
 async fn caller(app: &AppState, query: &WorkQuery) -> Result<scope::WorkCaller, WorkError> {

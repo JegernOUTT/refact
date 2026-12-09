@@ -116,7 +116,7 @@ pub(super) async fn add_user_messages_for_test(
 }
 
 fn companion_command_allowed(command: &ChatCommand) -> bool {
-    crate::buddy::companion::command_allowed(command)
+    crate::chat::companion::command_allowed(command)
 }
 
 /// Latches who starts the turn this command starts (A2); whether a turn may raise engine change
@@ -268,7 +268,7 @@ pub(super) async fn handle_selected_command(
     };
     {
         let mut session = session_arc.lock().await;
-        if crate::buddy::companion::is_companion(&session.thread)
+        if crate::chat::companion::is_companion(&session.thread)
             && !companion_command_allowed(&request.command)
         {
             reject_guard(&mut session, &request.client_request_id, "Companion conversations cannot change execution settings or restore another session".into());
@@ -765,7 +765,7 @@ async fn handle_set_goal(
     let result = {
         let mut session = session_arc.lock().await;
         let chat_id = session.chat_id.clone();
-        match crate::buddy::supervision_authority::with_command_guard(
+        match crate::supervision::authority::with_command_guard(
             supervision_guard,
             &chat_id,
             || {
@@ -927,7 +927,7 @@ async fn handle_goal_control(context: &QueueCommandContext, action: String) -> Q
     let result = {
         let mut session = session_arc.lock().await;
         let chat_id = session.chat_id.clone();
-        match crate::buddy::supervision_authority::with_command_guard(
+        match crate::supervision::authority::with_command_guard(
             supervision_guard,
             &chat_id,
             || Ok(handle_goal_control_command(&mut session, action)),
@@ -1371,7 +1371,7 @@ async fn handle_answer_questions(
     let staged_at = {
         let mut session = session_arc.lock().await;
         let chat_id = session.chat_id.clone();
-        match crate::buddy::supervision_authority::with_command_guard(
+        match crate::supervision::authority::with_command_guard(
             supervision_guard,
             &chat_id,
             || match response {
@@ -1412,7 +1412,7 @@ async fn handle_answer_questions(
                 );
                 let staged_at = std::time::Instant::now();
                 session.append_admitted_input(message);
-                crate::buddy::decision_receipts::transition(
+                crate::chat::decision_receipts::transition(
                     &mut session,
                     &resolution_id,
                     "applied",
@@ -1422,7 +1422,7 @@ async fn handle_answer_questions(
             }
             Ok(false) => return QueueCommandOutcome::Continue,
             Err(error) => {
-                crate::buddy::decision_receipts::transition(
+                crate::chat::decision_receipts::transition(
                     &mut session,
                     &resolution_id,
                     "rejected",
@@ -1446,7 +1446,7 @@ async fn handle_answer_questions(
         Ok(false) => {}
         Err(error) => {
             let mut session = session_arc.lock().await;
-            crate::buddy::decision_receipts::transition(
+            crate::chat::decision_receipts::transition(
                 &mut session,
                 &resolution_id,
                 "rejected",
@@ -1459,7 +1459,7 @@ async fn handle_answer_questions(
     {
         let mut session = session_arc.lock().await;
         let chat_id = session.chat_id.clone();
-        if let Err(error) = crate::buddy::supervision_authority::with_command_guard(
+        if let Err(error) = crate::supervision::authority::with_command_guard(
             supervision_guard,
             &chat_id,
             || {
@@ -1862,7 +1862,7 @@ async fn handle_branch_from_chat(
         };
     let (mut messages_to_copy, root_id, source_worktree, source_before) = {
         let source_session = source_session_arc.lock().await;
-        if crate::buddy::companion::is_companion(&source_session.thread) {
+        if crate::chat::companion::is_companion(&source_session.thread) {
             drop(source_session);
             reject_guard(
                 &mut *session_arc.lock().await,
@@ -2373,7 +2373,7 @@ async fn handle_browser_context_decision(
             }
         }
         session.set_runtime_state(SessionState::Idle, None);
-        crate::buddy::decision_receipts::transition(&mut session, &request_id, "applied", None);
+        crate::chat::decision_receipts::transition(&mut session, &request_id, "applied", None);
         trajectories::start_live_title(&app, &session_arc, &mut session);
         timing
     };
@@ -2501,7 +2501,7 @@ async fn handle_user_message(
         (
             pin,
             scope,
-            crate::buddy::companion::is_companion(&session.thread),
+            crate::chat::companion::is_companion(&session.thread),
             session.chat_id.clone(),
         )
     };
@@ -2750,7 +2750,7 @@ struct CompanionSendScope {
 impl CompanionSendScope {
     fn capture(thread: &ThreadParams) -> Option<Self> {
         let binding = thread.buddy_meta.as_ref()?;
-        crate::buddy::companion::is_companion(thread).then(|| Self {
+        crate::chat::companion::is_companion(thread).then(|| Self {
             binding: binding.clone(),
             model: thread.model.clone(),
             mode: thread.mode.clone(),
@@ -4213,7 +4213,7 @@ mod recovery_acceptance_regressions {
         use refact_core::recovery::RecoveryState;
 
         let context = context("cold-recovery-override").await;
-        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(
+        crate::client_state::refresh::publish_current_modes_for_test(
             &context.app.gcx,
         )
         .await;

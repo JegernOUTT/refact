@@ -5,26 +5,10 @@ use super::{DraftRegistry, ResourceError};
 use super::extensions::{ManagedResource, PreparedResource, ResourcePreparation};
 use crate::ext::operator_service as files;
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "transport", rename_all = "snake_case")]
-pub enum McpEndpoint {
-    Stdio {
-        command: String,
-        args: Vec<String>,
-        command_reference: String,
-    },
-    Http {
-        url: String,
-        credential_references: Vec<String>,
-    },
-}
-#[derive(Clone, Serialize, Deserialize)]
-pub struct McpDraft {
-    pub project: ProjectIdentity,
-    pub instance_id: String,
-    pub endpoint: McpEndpoint,
-    pub tool_access_scope: Vec<String>,
-}
+// moved to refact_buddy_core::resources::integrations
+#[doc(hidden)]
+pub use refact_buddy_core::resources::integrations::{McpDraft, McpEndpoint};
+
 /// Connected native MCP lifecycle, separate from inert disabled-config preparation.
 pub struct McpRuntimeAdapter {
     project: ProjectIdentity,

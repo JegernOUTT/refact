@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 
 use crate::app_state::AppState;
 use crate::chat::types::ChatSession;
-use crate::http::routers::v1::sidebar::NotificationEvent;
+use refact_chat_api::NotificationEvent;
 use crate::tools::tools_description::Tool;
 
 const WAIT_BOUND: Duration = Duration::from_secs(30);

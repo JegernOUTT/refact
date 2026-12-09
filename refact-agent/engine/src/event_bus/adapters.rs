@@ -19,6 +19,12 @@ use crate::http::routers::v1::{chat_activity, sidebar};
 use super::{chat_key, project_key, publish_skills, validate_project_key};
 use super::hub::Partition;
 
+// moved to crate::event_bus_core
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub(crate) use crate::event_bus_core::is_visible;
+use crate::event_bus_core::in_project;
+
 const ADMISSION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,17 +92,6 @@ pub(crate) async fn admission(
         .await
         .into_iter()
         .collect()
-}
-
-pub(crate) fn is_visible(session: &ChatSession, project_dirs: &[std::path::PathBuf]) -> bool {
-    !session.closed && in_project(session, project_dirs)
-}
-
-fn in_project(session: &ChatSession, project_dirs: &[std::path::PathBuf]) -> bool {
-    match &session.work_project_root {
-        Some(root) => project_dirs.iter().any(|dir| dir == root),
-        None => project_dirs.is_empty() && session.thread.task_meta.is_none(),
-    }
 }
 
 pub fn start(app: AppState) {

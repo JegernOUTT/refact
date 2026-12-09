@@ -334,7 +334,7 @@ pub async fn refresh_knowledge_index_path(
     if refreshed {
         gcx.knowledge_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        crate::event_bus::insight_topics::KNOWLEDGE_CHANGED.bump();
+        crate::event_bus_core::signals::insight::KNOWLEDGE_CHANGED.bump();
     }
     refreshed
 }

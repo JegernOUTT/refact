@@ -55,7 +55,7 @@ async fn app() -> (tempfile::TempDir, AppState) {
         .workspace_folders
         .lock()
         .unwrap() = vec![workspace.path().to_path_buf()];
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     (workspace, app)
 }
 
@@ -1292,7 +1292,7 @@ async fn crash_test_app(root: &std::path::Path, provider: String) -> AppState {
     ).await).await;
     *app.workspace.documents_state.workspace_folders.lock().unwrap() = vec![root.to_path_buf()];
     *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     install_fixture_caps(&app, provider).await;
     app
 }

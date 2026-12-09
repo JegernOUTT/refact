@@ -569,7 +569,7 @@ impl AttentionBudget {
                     }
                 }
                 tracked.priority = tracked.priority.max(request.priority);
-                crate::event_bus::work_topics::ATTENTION_CHANGED.bump();
+                crate::event_bus_core::signals::work::ATTENTION_CHANGED.bump();
                 return Ok(AttentionAdmission {
                     question_id: id,
                     shared: true,
@@ -623,7 +623,7 @@ impl AttentionBudget {
                 presented: false,
             },
         );
-        crate::event_bus::work_topics::ATTENTION_CHANGED.bump();
+        crate::event_bus_core::signals::work::ATTENTION_CHANGED.bump();
         Ok(AttentionAdmission {
             question_id: question.id,
             shared: false,
@@ -645,7 +645,7 @@ impl AttentionBudget {
             .get_mut(question_id)
             .ok_or(AttentionError::NotTracked)?;
         if tracked.waiters.remove(waiter) {
-            crate::event_bus::work_topics::ATTENTION_CHANGED.bump();
+            crate::event_bus_core::signals::work::ATTENTION_CHANGED.bump();
         }
         let remaining = tracked.waiters.len();
         if remaining > 0 {
@@ -664,7 +664,7 @@ impl AttentionBudget {
         let Some(tracked) = state.tracked.remove(question_id) else {
             return;
         };
-        crate::event_bus::work_topics::ATTENTION_CHANGED.bump();
+        crate::event_bus_core::signals::work::ATTENTION_CHANGED.bump();
         state.by_key.remove(&tracked.key);
         let Some(question) = self.questions.get(question_id) else {
             return;
@@ -816,7 +816,7 @@ impl AttentionBudget {
             });
         }
         if !due.is_empty() {
-            crate::event_bus::work_topics::ATTENTION_CHANGED.bump();
+            crate::event_bus_core::signals::work::ATTENTION_CHANGED.bump();
         }
         if batch_due {
             state.batch_opened_at = None;

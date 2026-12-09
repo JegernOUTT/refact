@@ -201,7 +201,7 @@ pub async fn start_full_soak_background_tasks(gcx: Arc<GlobalContext>) -> Backgr
     let mut bg = BackgroundTasksHolder::with_gcx(
         gcx.clone(),
         vec![
-            tokio::spawn(crate::http::routers::v1::client_state::refresh::run(
+            tokio::spawn(crate::client_state::refresh::run(
                 gcx.clone(),
             )),
             tokio::spawn(crate::files_in_workspace::files_in_workspace_init_task(
@@ -277,7 +277,7 @@ pub async fn start_background_tasks(
     gcx: Arc<GlobalContext>,
     _config_dir: &PathBuf,
 ) -> BackgroundTasksHolder {
-    crate::http::routers::v1::browser_settings::init_from_disk(&gcx.config_dir).await;
+    crate::browser_settings::init_from_disk(&gcx.config_dir).await;
     let (stats_tx, stats_rx) = tokio::sync::mpsc::channel(1000);
     {
         *gcx.llm_stats_sender.lock().unwrap() = Some(stats_tx);
@@ -301,7 +301,7 @@ pub async fn start_background_tasks(
     let mut bg = BackgroundTasksHolder::with_gcx(
         gcx.clone(),
         vec![
-            tokio::spawn(crate::http::routers::v1::client_state::refresh::run(
+            tokio::spawn(crate::client_state::refresh::run(
                 gcx.clone(),
             )),
             tokio::spawn(crate::files_in_workspace::files_in_workspace_init_task(
@@ -378,7 +378,7 @@ pub async fn start_background_tasks(
                 gcx_for_knowledge_index
                     .knowledge_generation
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                crate::event_bus::insight_topics::KNOWLEDGE_CHANGED.bump();
+                crate::event_bus_core::signals::insight::KNOWLEDGE_CHANGED.bump();
                 tracing::info!("knowledge_index: built");
                 knowledge_index_watcher_background_task(gcx_for_knowledge_index).await;
             }),

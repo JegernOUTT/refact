@@ -20,7 +20,7 @@ pub(crate) fn apply_set_app_workspace_locked(
     expected_revision: u64,
     workspace: AppWorkspace,
 ) -> Result<AppWorkspace, AppWorkspaceSetError> {
-    if crate::buddy::companion::is_companion(&session.thread) {
+    if crate::chat::companion::is_companion(&session.thread) {
         return Err(AppWorkspaceSetError::Unavailable(
             "companion conversations cannot host apps".to_string(),
         ));

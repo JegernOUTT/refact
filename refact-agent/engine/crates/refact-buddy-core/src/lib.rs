@@ -13,6 +13,7 @@ pub mod operator_types;
 pub mod opportunities;
 pub mod policy;
 pub mod queue;
+pub mod resources;
 pub mod runtime_queue;
 pub mod runtime_writer;
 pub mod settings;

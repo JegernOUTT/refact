@@ -11,7 +11,7 @@ use crate::ext::config_dirs::collect_md_files_recursive;
 use crate::ext::slash_commands::parse_frontmatter_and_body;
 use crate::ext::yaml_util::{yaml_str, yaml_str_list};
 use crate::files_correction::get_project_dirs;
-use crate::http::routers::v1::at_commands::invalidate_slash_cache;
+use crate::ext::slash_cache::invalidate_slash_cache;
 
 const MARKETPLACE_SIZE_LIMIT: u64 = 50 * 1024 * 1024;
 const SOURCES_FILENAME: &str = "extensions_marketplace_sources.json";

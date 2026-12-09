@@ -8,10 +8,13 @@ use super::keyed::{self, ChangeSignal, Producer, Projection};
 use crate::global_context::GlobalContext;
 use crate::http::routers::v1::{code_intel, knowledge_graph, performance, scheduler, stats};
 
-pub(crate) static GRAPH_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static KNOWLEDGE_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static AUTOMATION_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static USAGE_CHANGED: ChangeSignal = ChangeSignal::new();
+// moved to crate::event_bus_core::signals::insight
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub(crate) use crate::event_bus_core::signals::insight::{
+    AUTOMATION_CHANGED, GRAPH_CHANGED, KNOWLEDGE_CHANGED, USAGE_CHANGED,
+};
+
 static CRON_CHANGED: ChangeSignal = ChangeSignal::new();
 
 #[derive(Deserialize, Serialize)]

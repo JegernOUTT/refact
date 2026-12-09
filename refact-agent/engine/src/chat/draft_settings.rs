@@ -297,7 +297,7 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
     }
     let previous = request.draft_settings_token.as_deref()
         .map(|token| app.gcx.draft_settings.get(chat_id, token)).transpose()?;
-    use crate::http::routers::v1::client_state::refresh::{
+    use crate::client_state::refresh::{
         activate_fresh_chat_modes,
     };
 
@@ -320,7 +320,7 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
         return Err(DraftError::Stale);
     }
     #[cfg(test)]
-    crate::http::routers::v1::client_state::refresh::before_scope_commit("issue-defaults").await;
+    crate::client_state::refresh::before_scope_commit("issue-defaults").await;
     let defaults = published.project_defaults_for(modes.effective_project_root.as_deref()).await;
     let caps = &published.for_project(&defaults);
     let mut thread = previous.as_ref().map_or_else(|| ThreadParams {
@@ -368,12 +368,12 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
     }
     thread.resolve_pending_compression_cap(Some(effective_context_window(model.base.n_ctx, None)));
     let sampling = effective_sampling(caps, &thread, &model)?;
-    let publication = crate::http::routers::v1::client_state::refresh::ScopePublications::capture(&app.gcx);
+    let publication = crate::client_state::refresh::ScopePublications::capture(&app.gcx);
     let workspace = super::preamble_cache::Revision::read(&app.gcx);
     let discovery_roots = workspace.discovery_roots().to_vec();
     let effective = discovery_roots.first().cloned();
     #[cfg(test)]
-    crate::http::routers::v1::client_state::refresh::before_scope_commit("issue").await;
+    crate::client_state::refresh::before_scope_commit("issue").await;
     let receipt = super::trajectory_archive::with_trajectory_mutation_lock(async {
         if super::trajectories::find_trajectory_or_buddy_path(app.gcx.clone(), chat_id).await.is_some() {
             return Err(DraftError::Stale);

@@ -72,6 +72,9 @@ src/
   postprocessing/      — token-aware truncation and context-file prioritization
   agentic/             — commit messages, agentic edit flows
   buddy/               — Buddy agent runtime (actor, jobs, observers, chat_reactions, diagnostics)
+  event_bus_core/      — event-bus hub, topic keys, change signals and the publish helpers core calls (topic producers, broker and routes stay in event_bus/)
+  client_state/        — client-state hub, caps/modes/indexing projections and their refresh workers (the SSE route stays in http/)
+  supervision/         — live supervision authority: mandate grants guarding supervised chats, native jobs and edit scopes
   exec/                — unified exec runtime (PTY, spawn, registry, spill)
   scheduler/           — cron expression, delivery, exec actions, jitter
   ext/                 — extensions marketplace, hooks runner, competitor import

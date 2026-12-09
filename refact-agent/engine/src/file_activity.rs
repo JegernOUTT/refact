@@ -805,7 +805,7 @@ impl WriteGuard {
                 reg.writes_dropped = reg.writes_dropped.saturating_add(1);
             }
             OBSERVATIONS_REVISION.fetch_add(1, Ordering::Release);
-            crate::event_bus::work_topics::WORK_CHANGED.bump();
+            crate::event_bus_core::signals::work::WORK_CHANGED.bump();
         });
     }
 }
@@ -1023,7 +1023,7 @@ pub fn record_read(
             reg.reads_dropped = reg.reads_dropped.saturating_add(1);
         }
         OBSERVATIONS_REVISION.fetch_add(1, Ordering::Release);
-        crate::event_bus::work_topics::WORK_CHANGED.bump();
+        crate::event_bus_core::signals::work::WORK_CHANGED.bump();
     });
     observation
 }
@@ -1096,7 +1096,7 @@ pub fn reset_for_tests() {
     write_registry(|reg| {
         *reg = Registry::default();
         OBSERVATIONS_REVISION.fetch_add(1, Ordering::Release);
-        crate::event_bus::work_topics::WORK_CHANGED.bump();
+        crate::event_bus_core::signals::work::WORK_CHANGED.bump();
     });
 }
 

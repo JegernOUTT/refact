@@ -14,17 +14,14 @@ use crate::organization::{service as organization, types as org};
 
 use super::keyed::{self, ChangeSignal, Producer, Projection};
 
-pub(crate) static WORK_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static CAUSAL_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static ATTENTION_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static METRICS_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static ORGANIZATION_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static CALLER_CHANGED: ChangeSignal = ChangeSignal::new();
-
-pub(crate) fn session_changed() {
-    CALLER_CHANGED.bump();
-    ORGANIZATION_CHANGED.bump();
-}
+// moved to crate::event_bus_core::signals::work
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub(crate) use crate::event_bus_core::signals::work::{
+    paths_changed, session_changed, BoardEvent, ATTENTION_CHANGED, CALLER_CHANGED, CAUSAL_CHANGED,
+    METRICS_CHANGED, ORGANIZATION_CHANGED, WORK_CHANGED,
+};
+use crate::event_bus_core::signals::work::board_events;
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -466,59 +463,6 @@ pub(crate) fn start(gcx: &Arc<GlobalContext>) {
     );
     start_attention_deadline(gcx);
     start_board_changes(gcx);
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct BoardEvent {
-    path: PathBuf,
-    removed: bool,
-}
-
-#[cfg(test)]
-impl From<PathBuf> for BoardEvent {
-    fn from(path: PathBuf) -> Self {
-        Self { path, removed: false }
-    }
-}
-
-type BoardEvents = tokio::sync::broadcast::Sender<BoardEvent>;
-
-fn board_events() -> &'static BoardEvents {
-    static EVENTS: std::sync::OnceLock<BoardEvents> = std::sync::OnceLock::new();
-    EVENTS.get_or_init(|| tokio::sync::broadcast::channel(256).0)
-}
-
-pub(crate) fn paths_changed(event: &notify::Event) {
-    use notify::event::{ModifyKind, RenameMode};
-    use notify::EventKind;
-
-    let change = matches!(
-        event.kind,
-        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-    );
-    let ambiguous = matches!(event.kind, EventKind::Any | EventKind::Other);
-    for (position, path) in event.paths.iter().enumerate() {
-        let tasks_root = path.ends_with(".refact/tasks");
-        if !(change || (tasks_root && ambiguous)) {
-            continue;
-        }
-        if path.file_name().is_some_and(|file| file == "board.yaml")
-            || tasks_root
-            || path.parent().is_some_and(|parent| parent.ends_with(".refact/tasks"))
-        {
-            let removed = match event.kind {
-                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => true,
-                EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => position == 0,
-                EventKind::Modify(ModifyKind::Name(RenameMode::Any | RenameMode::Other)) => {
-                    tasks_root
-                }
-                _ => false,
-            };
-            let _ = board_events().send(BoardEvent { path: path.clone(), removed });
-        } else if path.ends_with(".refact/organization.sqlite") {
-            ORGANIZATION_CHANGED.bump();
-        }
-    }
 }
 
 pub(crate) fn start_board_changes(gcx: &Arc<GlobalContext>) {

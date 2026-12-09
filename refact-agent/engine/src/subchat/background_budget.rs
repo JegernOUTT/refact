@@ -63,7 +63,7 @@ pub(crate) async fn with_scope<F: Future>(scope: Option<BackgroundScope>, fut: F
 
 pub(crate) fn producer_for(
     tool_name: &str,
-    buddy_meta: Option<&crate::buddy::types::BuddyThreadMeta>,
+    buddy_meta: Option<&refact_buddy_core::types::BuddyThreadMeta>,
 ) -> Option<&'static str> {
     match tool_name {
         PRODUCER_MEMO_EXTRACTION => return Some(PRODUCER_MEMO_EXTRACTION),
@@ -681,7 +681,7 @@ mod tests {
         );
         assert_eq!(producer_for("subagent", None), None);
         assert_eq!(producer_for("title_generation", None), None);
-        let mut meta = crate::buddy::types::BuddyThreadMeta {
+        let mut meta = refact_buddy_core::types::BuddyThreadMeta {
             is_buddy_chat: true,
             buddy_chat_kind: "system".into(),
             workflow_id: None,

@@ -4,9 +4,9 @@ use refact_codegraph::{CodeGraphService, IndexingProjectionStats};
 
 use super::cg_status::eta_seconds;
 use crate::global_context::GlobalContext;
-use crate::http::routers::v1::client_state::IndexingMetadata;
+use crate::client_state::IndexingMetadata;
 
-pub(super) use crate::http::routers::v1::client_state::IndexingState as Phase;
+pub(super) use crate::client_state::IndexingState as Phase;
 
 const MIN_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 const QUEUE_BUCKET_SIZE: usize = 100;

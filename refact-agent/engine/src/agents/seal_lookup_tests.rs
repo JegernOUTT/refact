@@ -13,7 +13,7 @@ async fn observe_board_change(
 ) {
     let root = dunce::canonicalize(root).unwrap();
     let path = root.join(".refact/tasks").join(task_id).join("board.yaml");
-    crate::event_bus::work_topics::paths_changed(&notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any)).add_path(path));
+    crate::event_bus_core::signals::work::paths_changed(&notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any)).add_path(path));
     app.gcx.task_card_states.wait_execution_board(&app.gcx.config_dir, &root, task_id, ready).await;
 }
 

@@ -124,7 +124,7 @@ async fn real_generation_reports_provider_before_visible_output() {
     use TurnProgressStage::*;
 
     let gcx = crate::global_context::tests::make_test_gcx().await;
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&gcx).await;
     let app = AppState::from_gcx(gcx.clone()).await;
     *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::app_state::AppState;
 use crate::call_validation::ChatMessage;
-use crate::http::routers::v1::client_state::refresh::FreshChatModes;
+use crate::client_state::refresh::FreshChatModes;
 use crate::chat::stream_core::LlmStreamError;
 use crate::chat::types::{ChatEvent, ChatSession, SessionState, ThreadParams};
 use crate::chat::versioned_settings::{

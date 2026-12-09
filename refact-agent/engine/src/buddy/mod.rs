@@ -8,7 +8,9 @@ pub mod briefing;
 pub mod chat_reactions;
 pub mod companion;
 pub mod conversation_ledger;
-pub mod decision_receipts;
+// moved to crate::chat::decision_receipts
+#[doc(hidden)]
+pub use crate::chat::decision_receipts;
 pub mod desk_actions;
 pub mod desk_actions_batch;
 pub mod diagnostics;

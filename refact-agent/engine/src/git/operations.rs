@@ -10,13 +10,13 @@ pub fn stage_changes(
     abort: &Arc<AtomicBool>,
 ) -> Result<usize, String> {
     let result = refact_git::operations::stage_changes(repository, changes, abort);
-    crate::event_bus::workspace_topics::git_changed();
+    crate::event_bus_core::signals::workspace::git_changed();
     result
 }
 
 pub fn unstage_changes(repository: &git2::Repository, paths: &[PathBuf]) -> Result<usize, String> {
     let result = refact_git::operations::unstage_changes(repository, paths);
-    crate::event_bus::workspace_topics::git_changed();
+    crate::event_bus_core::signals::workspace::git_changed();
     result
 }
 
@@ -29,6 +29,6 @@ pub fn commit(
 ) -> Result<git2::Oid, String> {
     let result =
         refact_git::operations::commit(repository, branch, message, author_name, author_email);
-    crate::event_bus::workspace_topics::git_changed();
+    crate::event_bus_core::signals::workspace::git_changed();
     result
 }

@@ -13,7 +13,7 @@ pub async fn stats_writer_task(
             as std::pin::Pin<Box<dyn std::future::Future<Output = std::path::PathBuf> + Send>>
     });
     refact_stats::writer::stats_writer_task(stats_dir_fn, receiver, || {
-        crate::event_bus::insight_topics::USAGE_CHANGED.bump();
+        crate::event_bus_core::signals::insight::USAGE_CHANGED.bump();
     })
     .await;
 }

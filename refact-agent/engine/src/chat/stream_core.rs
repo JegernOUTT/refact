@@ -7459,7 +7459,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_direct_record_is_refused_once_its_model_leaves_the_publication() {
-        use crate::http::routers::v1::client_state::refresh::tests::republish_local_caps;
+        use crate::client_state::refresh::tests::republish_local_caps;
         let models = [("model", 8192), ("other", 8192)];
         let app = custom_provider_app(&custom_provider_yaml("model, other", &models)).await;
         let published = app.gcx.published_chat_caps.load_full().unwrap();
@@ -7559,7 +7559,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_account_switch_never_sends_the_previous_accounts_discovered_model() {
-        use crate::http::routers::v1::client_state::refresh::tests as refresh;
+        use crate::client_state::refresh::tests as refresh;
         use crate::providers::google_antigravity::GoogleAntigravityProvider;
         use crate::providers::openai_codex::OpenAICodexProvider;
         for codex in [true, false] {
@@ -7901,7 +7901,7 @@ mod tests {
     #[tokio::test]
     async fn a_discovery_timeout_never_withdraws_a_discovered_model() {
         use crate::caps::DISCOVERY_FIXTURE;
-        use crate::http::routers::v1::client_state::refresh::tests as refresh;
+        use crate::client_state::refresh::tests as refresh;
         for withdrawal in ["timed out", "deselected"] {
             let app = app_with_privacy_policy(privacy_policy("openai")).await;
             let mut provider = crate::providers::create_provider("openai").unwrap();
@@ -7950,7 +7950,7 @@ mod tests {
     #[tokio::test]
     async fn a_fallback_listing_never_withdraws_a_model_its_provider_still_selects() {
         use crate::caps::DISCOVERY_FIXTURE;
-        use crate::http::routers::v1::client_state::refresh::tests as refresh;
+        use crate::client_state::refresh::tests as refresh;
         for deselected in [false, true] {
             let app = app_with_privacy_policy(privacy_policy("openai")).await;
             let mut provider = crate::providers::create_provider("openai").unwrap();
@@ -8033,7 +8033,7 @@ mod tests {
     /// custom-only `custom-only`.
     async fn litellm_published_app() -> (AppState, Arc<crate::global_context::PublishedChatCaps>) {
         use crate::caps::DISCOVERY_FIXTURE;
-        use crate::http::routers::v1::client_state::refresh::tests as refresh;
+        use crate::client_state::refresh::tests as refresh;
         let app = app_with_privacy_policy(privacy_policy("litellm")).await;
         let providers = app.gcx.config_dir.join("providers.d");
         std::fs::create_dir_all(&providers).unwrap();
@@ -8053,7 +8053,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_retained_record_of_a_custom_only_model_dropped_from_its_selection_is_refused() {
-        use crate::http::routers::v1::client_state::refresh::tests as refresh;
+        use crate::client_state::refresh::tests as refresh;
         for settings_api in [false, true] {
             let (app, published) = litellm_published_app().await;
             // A subchat holds the record of the custom-only model.
@@ -8117,7 +8117,7 @@ mod tests {
     #[tokio::test]
     async fn a_leftover_alias_entry_never_keeps_a_deselected_custom_model_dispatchable() {
         use crate::caps::DISCOVERY_FIXTURE;
-        use crate::http::routers::v1::client_state::refresh::tests as refresh;
+        use crate::client_state::refresh::tests as refresh;
         use crate::providers::google_gemini::GoogleGeminiProvider;
         let app = app_with_privacy_policy(privacy_policy("google_gemini")).await;
         app.gcx.providers.write().await.add(Box::new(GoogleGeminiProvider {
@@ -8157,7 +8157,7 @@ mod tests {
     #[tokio::test]
     async fn an_instance_prefixed_model_is_authorized_by_the_id_its_provider_lists() {
         use crate::caps::DISCOVERY_FIXTURE;
-        use crate::http::routers::v1::client_state::refresh::tests as refresh;
+        use crate::client_state::refresh::tests as refresh;
         use crate::providers::{instance::ProviderInstance, openrouter::OpenRouterProvider};
         let app = app_with_privacy_policy(privacy_policy("openrouter")).await;
         let router = || OpenRouterProvider {
@@ -8227,7 +8227,7 @@ mod tests {
 
     async fn discover_colliding_api_models() -> (AppState, Arc<crate::global_context::PublishedChatCaps>) {
         use crate::caps::DISCOVERY_FIXTURE;
-        use crate::http::routers::v1::client_state::refresh::tests::discovered_model;
+        use crate::client_state::refresh::tests::discovered_model;
         use crate::providers::openrouter::OpenRouterProvider;
         const LISTED: [&str; 2] = ["d10-unlisted-fixture", "openrouter/d10-unlisted-fixture"];
         let app = app_with_privacy_policy(privacy_policy("openrouter")).await;
@@ -8260,7 +8260,7 @@ mod tests {
 
     #[tokio::test]
     async fn d10_api_only_collision_survivor_is_locally_published() {
-        use crate::http::routers::v1::client_state::refresh::tests::republish_local_caps;
+        use crate::client_state::refresh::tests::republish_local_caps;
         let (app, full) = discover_colliding_api_models().await;
         assert!(republish_local_caps(&app.gcx).await);
         let local = app.gcx.published_chat_caps.load_full().unwrap();

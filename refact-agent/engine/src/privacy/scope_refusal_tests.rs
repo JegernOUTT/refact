@@ -225,7 +225,7 @@ async fn corrupt_project_policy_is_admitted_and_refuses_only_that_project() {
     assert!(unavailable(audit(&gcx, &broken.join("notes.txt"))));
     audit(&gcx, &healthy.join("notes.txt")).unwrap();
     assert!(denied(audit(&gcx, &healthy.join("secret.txt"))));
-    let status = crate::http::routers::v1::privacy::privacy_status_projection(&app);
+    let status = crate::privacy::status::privacy_status_projection(&app);
     assert!(status.config_error.as_deref().is_some_and(|error| error.contains("broken-project")),
         "{:?}", status.config_error);
 
@@ -233,7 +233,7 @@ async fn corrupt_project_policy_is_admitted_and_refuses_only_that_project() {
         .await.unwrap();
     reload_privacy(gcx.clone()).await.unwrap();
     audit(&gcx, &broken.join("notes.txt")).unwrap();
-    let status = crate::http::routers::v1::privacy::privacy_status_projection(&app);
+    let status = crate::privacy::status::privacy_status_projection(&app);
     assert!(status.config_error.is_none(), "{:?}", status.config_error);
 }
 
@@ -266,7 +266,7 @@ async fn cli_startup_with_a_corrupt_policy_starts_and_refuses_its_scope() {
         assert_eq!(*gcx.documents_state.workspace_folders.lock().unwrap(), vec![root.clone()]);
         assert!(unavailable(audit(&gcx, &root.join("notes.txt"))));
         let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-        let status = crate::http::routers::v1::privacy::privacy_status_projection(&app);
+        let status = crate::privacy::status::privacy_status_projection(&app);
         assert!(status.config_error.is_some(), "the broken file must be visible");
         if global_broken {
             assert!(unavailable(audit(&gcx, &other)), "a broken global policy refuses everything");
@@ -365,13 +365,13 @@ async fn retained_project_error_is_visible_before_a_restart() {
         true
     }).await.unwrap());
     let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-    let status = crate::http::routers::v1::privacy::privacy_status_projection(&app);
+    let status = crate::privacy::status::privacy_status_projection(&app);
     assert!(status.config_error.is_none(), "{:?}", status.config_error);
     std::fs::write(&policy, "privacy_rules: [").unwrap();
     reload_privacy(gcx.clone()).await.unwrap();
     assert!(denied(audit(&gcx, &project.join("secret.txt"))), "last valid rules still apply");
     audit(&gcx, &project.join("notes.txt")).unwrap();
-    let status = crate::http::routers::v1::privacy::privacy_status_projection(&app);
+    let status = crate::privacy::status::privacy_status_projection(&app);
     assert!(status.config_error.as_deref().is_some_and(|error| error.contains("privacy.yaml")),
         "{:?}", status.config_error);
 }

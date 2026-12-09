@@ -1,7 +1,4 @@
-mod hub;
 mod indexing_refresh;
-mod projection;
-pub mod refresh;
 
 use std::time::Duration;
 
@@ -13,14 +10,20 @@ use axum::{routing::get, Router};
 
 use crate::app_state::AppState;
 
-pub(crate) use hub::{ClientStateHub, Section, SectionUpdate};
+// moved to crate::client_state
+#[doc(hidden)]
+pub use crate::client_state::refresh;
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub(crate) use crate::client_state::{
+    CapsMetadata, ClientStateHub, IndexingMetadata, IndexingState, MetadataRefresh, ModesMetadata,
+    Section, SectionUpdate,
+};
 pub use indexing_refresh::INDEXING_REFRESH_PATH;
 
 pub(crate) fn indexing_refresh_router() -> Router<AppState> {
     indexing_refresh::router()
 }
-pub(crate) use projection::{CapsMetadata, IndexingMetadata, IndexingState, ModesMetadata};
-pub(crate) use refresh::MetadataRefresh;
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -34,7 +37,7 @@ async fn subscribe(
     super::work::authorize(&app, &headers).map_err(IntoResponse::into_response)?;
     let mut values = headers.get_all("last-event-id").iter();
     let resume = match (values.next(), values.next()) {
-        (Some(value), None) => value.to_str().ok().and_then(hub::Cursor::parse),
+        (Some(value), None) => value.to_str().ok().and_then(crate::client_state::Cursor::parse),
         _ => None,
     };
     let stream = app.runtime.client_state.subscribe(resume).ok_or_else(|| {

@@ -571,7 +571,7 @@ pub(crate) fn customization_generation(gcx: &GlobalContext) -> u64 {
 
 pub(crate) fn committed_registry(
     gcx: &GlobalContext,
-    modes: &crate::http::routers::v1::client_state::refresh::FreshChatModes,
+    modes: &crate::client_state::refresh::FreshChatModes,
 ) -> Option<ProjectRegistry> {
     let scope = modes.effective_project_root.as_ref().unwrap_or(&gcx.config_dir);
     let cache = gcx.project_registry_cache.read().ok()?;
@@ -804,16 +804,16 @@ pub fn invalidate_customization_caches(gcx: &GlobalContext, modes_changed: bool)
     if modes_changed {
         gcx.client_state_refresh.modes_changed();
     }
-    crate::event_bus::metadata::changed(gcx);
+    crate::event_bus_core::metadata::changed(gcx);
 }
 
 tokio::task_local! {
-    static COMMITTED_MODES: (Arc<GlobalContext>, Arc<crate::http::routers::v1::client_state::refresh::FreshChatModes>);
+    static COMMITTED_MODES: (Arc<GlobalContext>, Arc<crate::client_state::refresh::FreshChatModes>);
 }
 
 pub(crate) async fn with_committed_modes<F: std::future::Future>(
     gcx: &Arc<GlobalContext>,
-    modes: Option<Arc<crate::http::routers::v1::client_state::refresh::FreshChatModes>>,
+    modes: Option<Arc<crate::client_state::refresh::FreshChatModes>>,
     future: F,
 ) -> F::Output {
     if let Some(modes) = modes {
@@ -825,7 +825,7 @@ pub(crate) async fn with_committed_modes<F: std::future::Future>(
 
 pub(crate) fn committed_modes_in_scope(
     gcx: &Arc<GlobalContext>,
-) -> Option<Arc<crate::http::routers::v1::client_state::refresh::FreshChatModes>> {
+) -> Option<Arc<crate::client_state::refresh::FreshChatModes>> {
     COMMITTED_MODES.try_with(|(owner, modes)| Arc::ptr_eq(owner, gcx).then(|| modes.clone()))
         .ok().flatten()
         .or_else(|| crate::chat::provider_committed_modes(gcx))

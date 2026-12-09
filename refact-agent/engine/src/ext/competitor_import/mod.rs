@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::app_state::AppState;
-use crate::buddy::types::{BuddyControl, BuddyRuntimeEvent};
+use refact_buddy_core::types::{BuddyControl, BuddyRuntimeEvent};
 
 pub use refact_ext::competitor_import::converters;
 pub use refact_ext::competitor_import::manifest;
@@ -144,7 +144,7 @@ async fn apply_cache_invalidation(app: AppState, summary: &ImportSummary) {
         .ext_cache_generation
         .fetch_add(1, Ordering::Relaxed);
     if summary.has_command_or_skill_changes() {
-        crate::http::routers::v1::at_commands::invalidate_slash_cache().await;
+        crate::ext::slash_cache::invalidate_slash_cache().await;
     }
     if summary.has_subagent_changes() {
         crate::yaml_configs::customization_registry::invalidate_all_registry_caches(app.gcx).await;

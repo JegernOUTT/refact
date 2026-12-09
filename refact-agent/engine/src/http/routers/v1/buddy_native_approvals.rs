@@ -1,90 +1,15 @@
 use axum::extract::{Path, State};
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::sync::OnceLock;
 
 use crate::{app_state::AppState, chat::types::ChatSession, custom_error::ScratchError};
 
-pub(crate) fn native_engine_identity() -> &'static str {
-    static ID: OnceLock<String> = OnceLock::new();
-    ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
-}
-
-pub(crate) fn source_version(session: &ChatSession, root: &str) -> String {
-    let source = serde_json::json!([
-        root,
-        native_engine_identity(),
-        session.chat_id,
-        session.created_at,
-        session.runtime.state,
-        session.runtime.paused,
-        session.runtime.pause_reasons,
-        session.runtime.accepted_tool_ids,
-        session.runtime.paused_message_index,
-        session
-            .pending_browser_message
-            .as_ref()
-            .map(|p| &p.pending_message_id),
-        session.closed,
-        format!(
-            "{:?}",
-            session
-                .confirmation_paused_at
-                .as_ref()
-                .map(|(instant, _)| instant)
-        ),
-        session
-            .messages
-            .iter()
-            .filter(|message| message
-                .tool_calls
-                .as_ref()
-                .is_some_and(|calls| calls.iter().any(|call| session
-                    .runtime
-                    .pause_reasons
-                    .iter()
-                    .any(|reason| reason.tool_call_id == call.id))))
-            .map(|message| (&message.message_id, &message.tool_calls))
-            .collect::<Vec<_>>()
-    ]);
-    format!("{:x}", Sha256::digest(source.to_string().as_bytes()))
-}
-
-pub(crate) fn validate_native_approval(
-    session: &ChatSession,
-    root: &str,
-    engine_identity: &str,
-    version: &str,
-) -> Result<(), String> {
-    if crate::coordination::scope::session_source_root(session).is_none_or(|source| {
-        !super::buddy_decisions::same_native_project_root(&source, std::path::Path::new(root))
-    }) || session.closed
-        || engine_identity != native_engine_identity()
-        || version != source_version(session, root)
-    {
-        return Err("Native approval source changed; refresh before responding".into());
-    }
-    Ok(())
-}
-
-pub(crate) fn request_identity(session: &ChatSession, target: &str) -> String {
-    crate::buddy::decision_receipts::digest(&serde_json::json!([
-        session.chat_id,
-        session.created_at,
-        target,
-        session
-            .messages
-            .iter()
-            .flat_map(|m| m
-                .tool_calls
-                .iter()
-                .flatten()
-                .filter(|call| call.id == target)
-                .map(move |call| (&m.message_id, call)))
-            .collect::<Vec<_>>()
-    ]))
-}
+// moved to crate::chat::native_decisions
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub(crate) use crate::chat::native_decisions::{
+    native_engine_identity, request_identity, source_version, validate_native_approval,
+};
 
 #[derive(Serialize)]
 pub struct NativeApprovalSession {

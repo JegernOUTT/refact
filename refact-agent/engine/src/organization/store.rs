@@ -136,7 +136,7 @@ impl Store {
         )?;
         before_commit()?;
         tx.commit()?;
-        crate::event_bus::work_topics::ORGANIZATION_CHANGED.bump();
+        crate::event_bus_core::signals::work::ORGANIZATION_CHANGED.bump();
         Ok(response)
     }
     pub fn taxonomy(

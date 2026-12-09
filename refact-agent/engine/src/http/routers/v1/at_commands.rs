@@ -4,9 +4,7 @@ use hyper::{Body, Response, StatusCode};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 use serde_json::{json, Value};
 use tokio::sync::Mutex as AMutex;
 use strsim::jaro_winkler;
@@ -14,10 +12,10 @@ use itertools::Itertools;
 use tokenizers::Tokenizer;
 use tracing::info;
 
-use crate::ext::config_dirs::{CommandSource, get_ext_dirs, get_skill_roots, skill_execution_scope};
-use crate::ext::slash_commands::{SlashCommand, load_slash_commands};
+use crate::ext::config_dirs::{CommandSource, get_skill_roots, skill_execution_scope};
+use crate::ext::slash_commands::SlashCommand;
 use crate::ext::skills::{SkillIndex, resolve_skills};
-use crate::integrations::mcp::{mcp_prompts::mcp_prompts_as_slash_commands, mcp_skills};
+use crate::integrations::mcp::mcp_skills;
 
 use crate::at_commands::execute_at::run_at_commands_locally;
 use crate::indexing_utils::wait_for_indexing_if_needed;
@@ -34,6 +32,11 @@ use crate::call_validation::{ChatMessage, ChatContent, ContextEnum, deserialize_
 use crate::at_commands::at_commands::filter_only_context_file_from_context_tool;
 use crate::chat::get_or_create_session_with_trajectory;
 use crate::scratchpads::scratchpad_utils::HasRagResults;
+
+// moved to crate::ext::slash_cache
+#[doc(hidden)]
+pub use crate::ext::slash_cache::invalidate_slash_cache;
+use crate::ext::slash_cache::load_cached_slash_commands;
 
 #[derive(Serialize, Deserialize, Clone)]
 struct CommandCompletionPost {
@@ -86,22 +89,6 @@ pub struct SlashCommandsListResponse {
     pub skills: Vec<SkillInfo>,
 }
 
-const SLASH_CACHE_TTL: Duration = Duration::from_secs(5);
-
-struct SlashCacheEntry {
-    commands: Vec<SlashCommand>,
-    loaded_at: Instant,
-    generation: u64,
-}
-
-static SLASH_CACHE: OnceLock<tokio::sync::RwLock<Option<SlashCacheEntry>>> = OnceLock::new();
-
-pub async fn invalidate_slash_cache() {
-    if let Some(lock) = SLASH_CACHE.get() {
-        *lock.write().await = None;
-    }
-}
-
 async fn load_slash_commands_and_skills(
     app: AppState,
     chat_id: Option<&str>,
@@ -115,33 +102,6 @@ async fn load_slash_commands_and_skills(
     let roots = get_skill_roots(app.clone(), scope.as_ref()).await;
     let skills = resolve_skills(&roots).await.available_indices();
     (load_cached_slash_commands(app).await, skills)
-}
-
-async fn load_cached_slash_commands(app: AppState) -> Vec<SlashCommand> {
-    let current_gen = app
-        .integrations
-        .ext_cache_generation
-        .load(Ordering::Relaxed);
-    let lock = SLASH_CACHE.get_or_init(|| tokio::sync::RwLock::new(None));
-    {
-        let read = lock.read().await;
-        if let Some(entry) = &*read {
-            if entry.loaded_at.elapsed() < SLASH_CACHE_TTL && entry.generation == current_gen {
-                return entry.commands.clone();
-            }
-        }
-    }
-    let ext_dirs = get_ext_dirs(app.clone()).await;
-    let mut commands = load_slash_commands(&ext_dirs).await;
-    let mcp_commands = mcp_prompts_as_slash_commands(app.gcx.clone()).await;
-    commands.extend(mcp_commands);
-    let mut write = lock.write().await;
-    *write = Some(SlashCacheEntry {
-        commands: commands.clone(),
-        loaded_at: Instant::now(),
-        generation: current_gen,
-    });
-    commands
 }
 
 fn source_label(source: &CommandSource) -> String {

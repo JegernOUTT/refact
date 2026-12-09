@@ -1,6 +1,6 @@
 //! Extension-owned versioned persistence. No command execution, trust writes or network access.
 use std::path::{Component, Path, PathBuf};
-use crate::buddy::resources::ResourceError;
+use refact_buddy_core::resources::ResourceError;
 use refact_buddy_core::operator_types::ProjectIdentity;
 
 static MUTATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -197,7 +197,7 @@ pub fn opaque_reference(reference: &str) -> bool {
 }
 pub fn prepare_hook(
     before: Option<&[u8]>,
-    draft: &crate::buddy::resources::hooks::HookDraft,
+    draft: &refact_buddy_core::resources::hooks::HookDraft,
 ) -> Result<Vec<u8>, ResourceError> {
     let invalid = || ResourceError::ValidationFailed("invalid scoped hook configuration".into());
     if draft.command.trim().is_empty()
@@ -265,7 +265,7 @@ pub fn probe_hook(
     rights: &dyn ResourceRights,
     spec: &refact_buddy_core::operator_types::ActionSpec,
     post: &str,
-    draft: &crate::buddy::resources::hooks::HookDraft,
+    draft: &refact_buddy_core::resources::hooks::HookDraft,
     tool: &str,
 ) -> Result<(), ResourceError> {
     prepare_hook(None, draft)?;
@@ -353,7 +353,7 @@ mod tests {
         };
         let before = Some(b"unknown: retained\nhooks:\n  SessionStart: []\n".to_vec());
         replace(&project, "hooks.yaml", "absent", &before).unwrap();
-        let mut draft = crate::buddy::resources::hooks::HookDraft {
+        let mut draft = refact_buddy_core::resources::hooks::HookDraft {
             project: project.clone(),
             event: crate::ext::hooks::HookEvent::PreToolUse,
             command: "fixture-command".into(),

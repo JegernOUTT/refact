@@ -5,11 +5,13 @@ pub mod history_revisions;
 pub mod mail;
 pub mod browser_context;
 pub(crate) mod browser_decisions;
+pub(crate) mod native_decisions;
 pub mod cache_diagnostics;
 pub mod cache_guard;
 #[cfg(any(test, feature = "test-support"))]
 pub mod cache_stability_tests;
 pub mod cloud_token_count;
+pub mod companion;
 #[cfg(test)]
 mod compaction_hook_tests;
 #[cfg(test)]
@@ -17,6 +19,7 @@ mod compression_vocabulary_tests;
 pub mod config;
 pub mod content;
 pub mod context_rebuild;
+pub mod decision_receipts;
 #[cfg(test)]
 mod context_rebuild_recovery_tests;
 pub mod delivery;

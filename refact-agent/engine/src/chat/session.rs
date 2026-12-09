@@ -3324,7 +3324,7 @@ impl ChatSession {
         key: &refact_runtime_api::event_bus::TopicKey,
         delta: bool,
     ) -> bool {
-        use crate::event_bus::hub::Partition;
+        use crate::event_bus_core::hub::Partition;
 
         !self.closed && self.persistence_source.as_ref().is_some_and(|source| {
             source.with_current_status(|status| {

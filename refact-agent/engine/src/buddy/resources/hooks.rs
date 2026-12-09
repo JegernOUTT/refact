@@ -1,20 +1,13 @@
 use std::sync::Arc;
 use refact_buddy_core::operator_types::{ActionSpec, ProjectIdentity};
-use serde::{Deserialize, Serialize};
 use super::{DraftRegistry, ResourceError};
 use super::extensions::{ManagedResource, PreparedResource, ResourcePreparation};
 use crate::ext::operator_service as owner;
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct HookDraft {
-    pub project: ProjectIdentity,
-    pub event: crate::ext::hooks::HookEvent,
-    pub command: String,
-    pub command_reference: String,
-    pub matcher: String,
-    pub timeout_seconds: u64,
-    pub tool_access_scope: Vec<String>,
-}
+// moved to refact_buddy_core::resources::hooks
+#[doc(hidden)]
+pub use refact_buddy_core::resources::hooks::HookDraft;
+
 pub struct HookPreparation {
     project: ProjectIdentity,
     drafts: Arc<dyn DraftRegistry<HookDraft>>,

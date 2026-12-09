@@ -84,7 +84,7 @@ fn assert_ack(events: &[ChatEvent], id: &str, accepted: bool, payload: Value) {
 
 #[tokio::test]
 async fn live_stop_revokes_while_native_job_poll_is_held() {
-    use crate::buddy::supervision_authority::{chat_is_supervised, test_native_job_owner};
+    use crate::supervision::authority::{chat_is_supervised, test_native_job_owner};
 
     let (app, _workspace) = app_with_workspace().await;
     let chat_id = "required-stop-held-native-poll";

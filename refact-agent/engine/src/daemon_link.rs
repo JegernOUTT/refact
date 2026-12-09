@@ -286,8 +286,8 @@ async fn publish_supervision_projection(
     // Includes the store scan in the bound; this is not a worker localhost API call.
     tokio::time::timeout(DAEMON_LINK_POST_TIMEOUT, async {
         let supervision = crate::buddy::supervision::daemon_projection(&app).await?;
-        let crate::buddy::operator_runtime::BuddyRootScope::Bound(canonical_root) =
-            crate::buddy::operator_runtime::buddy_root_scope(&app).await
+        let crate::chat::native_decisions::BuddyRootScope::Bound(canonical_root) =
+            crate::chat::native_decisions::buddy_root_scope(&app).await
         else {
             return Err("Buddy project root is not open in this workspace".into());
         };

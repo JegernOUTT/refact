@@ -8,7 +8,7 @@ use tokio::task::JoinSet;
 use crate::call_validation::{ChatMessage, ChatToolCall};
 use crate::chat::types::ChatSession;
 use crate::global_context::GlobalContext;
-use crate::http::routers::v1::sidebar::NotificationEvent;
+use refact_chat_api::NotificationEvent;
 use crate::memories::{memories_add_enriched, EnrichmentParams};
 
 pub(crate) const REQUEST_KEY: &str = "goal_completion_request";
@@ -173,7 +173,7 @@ impl Report {
             summary: self.summary.clone(),
             knowledge_path: None,
         };
-        crate::event_bus::projections::publish_notification(&gcx, &event);
+        crate::event_bus_core::notifications::publish_notification(&gcx, &event);
         if let Some(tx) = &gcx.notification_events_tx {
             let _ = tx.send(event);
         }

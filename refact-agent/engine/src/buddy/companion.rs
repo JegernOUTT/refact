@@ -10,22 +10,9 @@ use crate::chat::types::{BuddyThreadMeta, ThreadParams};
 use crate::global_context::GlobalContext;
 use refact_chat_history::trajectory_snapshot::TrajectorySnapshot;
 
-pub fn is_companion(thread: &ThreadParams) -> bool {
-    thread.buddy_meta.as_ref().is_some_and(|meta| {
-        meta.buddy_chat_kind == "companion"
-            || meta.source_chat_id.is_some()
-            || meta.source_project.is_some()
-            || meta.source_created_at.is_some()
-    })
-}
-
-pub fn command_allowed(command: &refact_chat_api::ChatCommand) -> bool {
-    matches!(
-        command,
-        refact_chat_api::ChatCommand::UserMessage { .. }
-            | refact_chat_api::ChatCommand::Abort { .. }
-    )
-}
+// moved to crate::chat::companion
+#[doc(hidden)]
+pub use crate::chat::companion::{command_allowed, is_companion};
 
 pub async fn project_root(gcx: Arc<GlobalContext>) -> Result<PathBuf, String> {
     let roots = crate::files_correction::get_project_dirs(gcx.clone()).await;

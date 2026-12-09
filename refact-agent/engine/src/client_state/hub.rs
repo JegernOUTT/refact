@@ -38,13 +38,13 @@ pub(crate) enum SectionUpdate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Cursor {
+pub(crate) struct Cursor {
     epoch: Uuid,
     seq: u64,
 }
 
 impl Cursor {
-    pub(super) fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         let (epoch, seq) = value.split_once(':')?;
         if epoch.len() != 36
             || seq.is_empty()
@@ -206,10 +206,10 @@ impl ClientStateHub {
 
     pub(crate) async fn project_onto_event_bus(
         &self,
-        bus: &crate::event_bus::hub::Hub,
+        bus: &crate::event_bus_core::hub::Hub,
         keys: [refact_runtime_api::event_bus::TopicKey; 3],
     ) {
-        use crate::event_bus::hub::Partition;
+        use crate::event_bus_core::hub::Partition;
         use refact_runtime_api::event_bus::GapReason;
 
         let mut changed = self.changed.subscribe();
@@ -328,7 +328,7 @@ impl ClientStateHub {
         self.state.lock().indexing_origin
     }
 
-    pub(super) fn request_indexing_refresh(&self) -> bool {
+    pub(crate) fn request_indexing_refresh(&self) -> bool {
         if self.closed.is_cancelled() {
             return false;
         }
@@ -440,7 +440,7 @@ impl ClientStateHub {
     }
 
     #[cfg(test)]
-    pub(super) fn reset_workspace(&self) {
+    pub(crate) fn reset_workspace(&self) {
         self.reset_workspace_with(|| {});
     }
 
@@ -509,7 +509,7 @@ impl ClientStateHub {
         self.changed.send_replace(state.cursor);
     }
 
-    pub(super) fn subscribe(
+    pub(crate) fn subscribe(
         self: &Arc<Self>,
         mut resume: Option<Cursor>,
     ) -> Option<impl Stream<Item = Result<Event, axum::Error>> + Send + 'static> {
