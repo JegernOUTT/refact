@@ -20,7 +20,7 @@ pub(crate) fn exact_serialized_size(value: &impl Serialize) -> Result<usize, ser
     Ok(counter.0)
 }
 
-pub(crate) fn serialized_size(value: &impl Serialize, cap: usize) -> Option<usize> {
+pub fn serialized_size(value: &impl Serialize, cap: usize) -> Option<usize> {
     struct BudgetWriter {
         used: usize,
         cap: usize,

@@ -6,22 +6,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+#[cfg(test)]
 use serde_json::Value;
 use refact_core::chat_types::{PendingDelivery, PushMode};
-use tokio::sync::{Mutex as AMutex, mpsc::UnboundedSender, oneshot};
+use tokio::sync::{Mutex as AMutex, oneshot};
 use uuid::Uuid;
 
 use crate::agents::types::{
-    AgentCompletion, BackgroundAgent, BgAgentKind, CreateAgentRequest, NO_TEXT_RESULT_SUMMARY,
+    AgentCompletion, BackgroundAgent, CreateAgentRequest, NO_TEXT_RESULT_SUMMARY,
 };
+#[cfg(test)]
+use crate::agents::types::BgAgentKind;
 use crate::app_state::AppState;
 #[cfg(test)]
 use crate::call_validation::ChatContent;
 use crate::call_validation::ChatMessage;
 use crate::chat::internal_roles::{event, EventSubkind};
-use crate::chat::types::{ChatEvent, GoalBudget, GoalCriterion, TaskMeta};
 use crate::ext::hooks::HookEvent;
-use crate::ext::hooks_runner::{HookPayload, get_project_dir_string, run_observation_hooks};
 use crate::global_context::GlobalContext;
 use crate::subchat::{
     RunnerLeaseGuard, SubchatConfig, SubchatProgress, SubchatResult,
@@ -37,79 +38,7 @@ const MAX_DIFF_SUMMARY_PATHSPECS: usize = 100;
 /// message, it does not resume the task.
 const CORRECTION_MAX_STEPS: usize = 4;
 
-#[derive(Default)]
-struct SpawnOwners {
-    closing: bool,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
-    cancellations: Vec<std::sync::Weak<AtomicBool>>,
-}
-static SPAWN_OWNERS: std::sync::OnceLock<std::sync::Mutex<SpawnOwners>> =
-    std::sync::OnceLock::new();
-
-pub(crate) fn track_spawn_owner(
-    task: impl std::future::Future<Output = ()> + Send + 'static,
-    cleanup: bool,
-) -> Result<(), String> {
-    let mut owners = SPAWN_OWNERS
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|_| "spawn owner unavailable")?;
-    owners.tasks.retain(|task| !task.is_finished());
-    if !cleanup && (owners.closing || owners.tasks.len() >= 64) {
-        return Err("spawn owner shutdown or capacity reached".into());
-    }
-    owners.tasks.push(tokio::spawn(task));
-    Ok(())
-}
-
-pub(crate) fn track_cancellable_spawn_owner(
-    task: impl std::future::Future<Output = ()> + Send + 'static,
-    cancel: &Arc<AtomicBool>,
-) -> Result<(), String> {
-    let mut owners = SPAWN_OWNERS
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|_| "spawn owner unavailable")?;
-    owners.tasks.retain(|task| !task.is_finished());
-    owners.cancellations.retain(|flag| flag.strong_count() > 0);
-    if owners.closing || owners.tasks.len() >= 64 {
-        return Err("spawn owner shutdown or capacity reached".into());
-    }
-    owners.cancellations.push(Arc::downgrade(cancel));
-    owners.tasks.push(tokio::spawn(task));
-    Ok(())
-}
-
-/// Drain and join every owned spawn task.
-///
-/// `close_admission` permanently refuses all later spawn-owner registration and
-/// must therefore be set only when the process is actually shutting down.
-/// `BackgroundTasksHolder::abort` is also used to *recycle* a holder at runtime
-/// during runtime reconfiguration, and latching this process-global gate there would make every
-/// later supervised spawn fail with "spawn owner shutdown or capacity reached"
-/// for the remaining life of the process.
-pub(crate) async fn drain_spawn_owners(close_admission: bool) {
-    loop {
-        let tasks = {
-            let mut owners = SPAWN_OWNERS.get_or_init(Default::default).lock().unwrap();
-            owners.closing = owners.closing || close_admission;
-            for cancel in owners
-                .cancellations
-                .drain(..)
-                .filter_map(|flag| flag.upgrade())
-            {
-                cancel.store(true, std::sync::atomic::Ordering::Release);
-            }
-            std::mem::take(&mut owners.tasks)
-        };
-        if tasks.is_empty() {
-            break;
-        }
-        for task in tasks {
-            let _ = task.await;
-        }
-    }
-}
+use super::spawn_owners::track_spawn_owner;
 
 #[cfg(any(test, feature = "test-support"))]
 type TestRunner = Arc<
@@ -157,61 +86,9 @@ pub fn install_test_runner(runner: TestRunner) -> TestRunnerGuard {
     TestRunnerGuard
 }
 
-#[derive(Clone)]
-pub struct ParentInheritedLaunch {
-    pub thread: crate::chat::types::ThreadParams,
-    pub context_messages: Vec<ChatMessage>,
-    pub parent_instructions: Option<String>,
-}
-
-#[derive(Clone)]
-pub struct SpawnRequest {
-    pub parent_inherited_launch: Option<ParentInheritedLaunch>,
-    pub native_supervision_guard: Option<crate::supervision::authority::NativeSpawnGuard>,
-    pub kind: BgAgentKind,
-    pub parent_chat_id: String,
-    pub parent_root_chat_id: Option<String>,
-    pub parent_tool_call_id: Option<String>,
-    pub config_name: String,
-    pub title: String,
-    pub prompt: String,
-    pub initial_context_messages: Vec<ChatMessage>,
-    pub history_source_model: Option<String>,
-    pub custom_instructions: Option<String>,
-    pub tools: Option<Vec<String>>,
-    pub target_files: Vec<String>,
-    pub max_steps: usize,
-    pub model: String,
-    pub model_type: Option<String>,
-    pub context_tokens_cap: Option<usize>,
-    pub goal: Option<SpawnGoal>,
-    pub plan: Option<String>,
-    pub deliverable: Option<refact_chat_api::DeliverableContract>,
-    pub profile: Option<super::profile::ResolvedProfile>,
-    pub worktree_mode: SpawnWorktreeMode,
-    pub parent_subchat_tx: Option<Arc<AMutex<UnboundedSender<Value>>>>,
-    pub parent_worktree: Option<WorktreeMeta>,
-    pub parent_task_meta: Option<TaskMeta>,
-    pub subchat_depth: usize,
-    pub notify_parent: NotifyParent,
-    pub completion_push: PushMode,
-}
-
-#[derive(Clone, PartialEq, serde::Serialize)]
-pub struct SpawnGoal {
-    pub content: String,
-    pub criteria: Vec<GoalCriterion>,
-    pub budget: Option<GoalBudget>,
-}
-
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-pub enum SpawnWorktreeMode {
-    #[default]
-    Inherit,
-    Isolated {
-        auto_merge: bool,
-    },
-}
+pub use super::spawn_request::{
+    NotifyParent, ParentInheritedLaunch, SpawnGoal, SpawnHandle, SpawnRequest, SpawnWorktreeMode,
+};
 
 #[derive(Clone)]
 struct SpawnedWorktree {
@@ -220,22 +97,6 @@ struct SpawnedWorktree {
     source_workspace_root: PathBuf,
     auto_merge: bool,
     parent_worktree: Option<WorktreeMeta>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum NotifyParent {
-    Auto,
-    Silent,
-}
-
-pub struct SpawnHandle {
-    pub agent_id: String,
-    pub child_chat_id: String,
-    pub launch_revision: u64,
-    pub launch_digest: String,
-    pub worktree_branch: Option<String>,
-    pub auto_merge: Option<bool>,
-    pub completion_rx: oneshot::Receiver<BackgroundAgent>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -5277,126 +5138,8 @@ fn format_notice_files(files: &[String]) -> String {
     }
 }
 
-async fn emit_subagent_hook(
-    app: &AppState,
-    event: HookEvent,
-    record: &BackgroundAgent,
-    resumed: bool,
-) {
-    if !app.gcx.hooks_config.enabled {
-        return;
-    }
-    let project_dir = get_project_dir_string(app.clone()).await;
-    let child_chat_id = record
-        .child_chat_id
-        .clone()
-        .unwrap_or_else(|| record.agent_id.clone());
-    let mut payload = HookPayload::new(&event, child_chat_id, project_dir);
-    payload
-        .extra
-        .insert("agent_id".into(), serde_json::json!(record.agent_id));
-    payload.extra.insert(
-        "run_generation".into(),
-        serde_json::json!(record.run_generation),
-    );
-    payload.extra.insert(
-        "parent_chat_id".into(),
-        serde_json::json!(record.parent_chat_id),
-    );
-    payload.extra.insert(
-        "child_chat_id".into(),
-        serde_json::json!(record.child_chat_id),
-    );
-    payload
-        .extra
-        .insert("profile".into(), serde_json::json!(record.profile_name));
-    if event == HookEvent::SubagentStop {
-        payload
-            .extra
-            .insert("status".into(), serde_json::json!(record.status.as_str()));
-        payload
-            .extra
-            .insert("steps_used".into(), serde_json::json!(record.step_count));
-    } else {
-        payload
-            .extra
-            .insert("resumed".into(), serde_json::json!(resumed));
-    }
-    run_observation_hooks(app.clone(), event, payload).await;
-}
-
-pub async fn emit_background_agent_update(app: AppState, record: &BackgroundAgent) {
-    if record.status.is_terminal() {
-        if let Some(chat_id) = record.child_chat_id.as_deref() {
-            if let Some(cleanup) = crate::chat::notifications::prepare_sealed_chat_process_cleanup(
-                &app,
-                chat_id,
-                crate::chat::notifications::ProcessCleanupOwner::AgentTerminal {
-                    agent_id: &record.agent_id,
-                    run_generation: record.run_generation,
-                },
-            )
-            .await
-            {
-                crate::chat::notifications::stop_chat_processes(&app.gcx, cleanup).await;
-            }
-        }
-    }
-    if app.gcx.hooks_config.enabled
-        && record.status.is_terminal()
-        && app
-            .agents
-            .claim_stop_hook(&record.agent_id, record.run_generation)
-            .await
-    {
-        emit_subagent_hook(
-            &app,
-            HookEvent::SubagentStop,
-            record,
-            record.run_generation > 1,
-        )
-        .await;
-    }
-    crate::coordination::decomposition::observe_agent_outcome(&app, record).await;
-    if record.status.is_terminal() {
-        crate::coordination::causal::record_completion(
-            &app,
-            &record.agent_id,
-            record.child_chat_id.as_deref(),
-        )
-        .await;
-    }
-    let mut destinations = vec![record.parent_chat_id.clone()];
-    if let Some(root_chat_id) = record.parent_root_chat_id.as_ref() {
-        if root_chat_id != &record.parent_chat_id {
-            destinations.push(root_chat_id.clone());
-        }
-    }
-    for chat_id in destinations {
-        emit_background_agent_update_to_session(&app, record, &chat_id).await;
-    }
-}
-
-async fn emit_background_agent_update_to_session(
-    app: &AppState,
-    record: &BackgroundAgent,
-    chat_id: &str,
-) {
-    let session_arc = {
-        let sessions = app.chat.sessions.read().await;
-        sessions.get(chat_id).cloned()
-    };
-    let Some(session_arc) = session_arc else {
-        return;
-    };
-    let mut session = session_arc.lock().await;
-    if session.closed {
-        return;
-    }
-    let agent = crate::agents::types::BackgroundAgentSummary::from(record);
-    session.upsert_background_agent(agent.clone());
-    session.emit(ChatEvent::BackgroundAgentUpdated { agent });
-}
+pub use super::updates::emit_background_agent_update;
+use super::updates::emit_subagent_hook;
 
 fn status_paths(root: &Path) -> Vec<String> {
     git_lines(root, &["status", "--porcelain"])

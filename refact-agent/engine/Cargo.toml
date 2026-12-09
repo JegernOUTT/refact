@@ -48,6 +48,7 @@ members = [
     "crates/refact-review-core",
     "crates/refact-self-update",
     "crates/refact-privacy",
+    "crates/refact-agents-rt",
     "crates/refact-integrations-rt",
     "crates/refact-python-tool",
     "crates/refact-tools",
@@ -55,6 +56,7 @@ members = [
 ]
 default-members = [
     ".",
+    "crates/refact-agents-rt",
     "crates/refact-integrations-rt",
     "crates/refact-python-tool",
     "crates/refact-tools",

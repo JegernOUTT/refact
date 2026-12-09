@@ -120,7 +120,7 @@ pub async fn evaluate_owned(
     let worker = runtime.worker();
     let project = runtime.project();
     let task_cancel = cancel.clone();
-    crate::agents::spawn::track_cancellable_spawn_owner(
+    crate::agents::spawn_owners::track_cancellable_spawn_owner(
         async move {
             let result = evaluate(
                 runtime,
@@ -217,7 +217,7 @@ mod tests {
         let (result_tx, result_rx) = tokio::sync::oneshot::channel::<()>();
         let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
         let flag = cancel.clone();
-        crate::agents::spawn::track_cancellable_spawn_owner(
+        crate::agents::spawn_owners::track_cancellable_spawn_owner(
             async move {
                 release_rx.await.unwrap();
                 assert!(!flag.load(Ordering::Acquire));

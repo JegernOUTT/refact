@@ -101,6 +101,7 @@ async fn serve() -> TestResult {
     refact_python_tool::install();
     refact_tools::install();
     refact_integrations_rt::install();
+    refact_agents_rt::install();
     let (gcx, _shutdown_receiver) = create_global_context(cache, config, cmd).await?;
     refact_lsp::privacy::initialize_privacy(gcx.clone()).await?;
     let app = AppState::from_gcx(gcx.clone()).await;

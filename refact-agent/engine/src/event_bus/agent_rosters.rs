@@ -95,7 +95,7 @@ async fn run(app: AppState, access: Arc<RwLock<Access>>) {
         let mut by_root = BTreeMap::new();
         for (id, (_, root_id, _)) in scoped {
             let rows = by_root.entry(root_id.clone()).or_insert_with(|| {
-                crate::tools::tool_agent_interact::records_from_chats(&records, [root_id.as_str()])
+                crate::agents::roster::records_from_chats(&records, [root_id.as_str()])
                     .iter()
                     .map(|(record, _)| BackgroundAgentSummary::from(record))
                     .collect::<Vec<_>>()

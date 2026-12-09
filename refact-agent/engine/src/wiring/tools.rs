@@ -113,6 +113,33 @@ pub mod core_test_tools {
         }
     }
 
+    /// The mirror with the tools of a crate between core and `refact-tools` built for real:
+    /// `real(name, config_path)` returns such a crate's tool by name, and the tools it does not
+    /// know stay descriptor-only. `refact-agents-rt`'s tests install it with the agent and
+    /// task-board tools, which they run through the catalog the way core's tests did before those
+    /// tools left core.
+    pub struct CoreTestToolsWith {
+        pub real: fn(&'static str, &str) -> Option<Box<dyn Tool + Send>>,
+    }
+
+    impl super::BuiltinToolProvider for CoreTestToolsWith {
+        fn system_tools(&self, config_path: String) -> Vec<Box<dyn Tool + Send>> {
+            let located = config_path.clone();
+            builtin_system_tools(config_path, &mut |name| {
+                (self.real)(name, &located)
+                    .unwrap_or_else(|| Box::new(DescriptorOnlyTool::new(name, located.clone())))
+            })
+        }
+
+        fn builtin_tool_groups(&self, config_path: String) -> Vec<ToolGroup> {
+            let located = config_path.clone();
+            generic_builtin_tool_groups(config_path, &mut |name| {
+                (self.real)(name, &located)
+                    .unwrap_or_else(|| Box::new(DescriptorOnlyTool::new(name, located.clone())))
+            })
+        }
+    }
+
     /// The builtin tools this mirror only describes (the ones that live in `refact-tools`), in
     /// catalog order. `core_test_tool_descriptors.json` records exactly these.
     pub fn descriptor_only_names() -> Vec<&'static str> {
@@ -489,8 +516,8 @@ pub mod core_test_tools {
             Box::new(crate::tools::tool_task_agent::ToolTaskAgentFail::new()),
             Box::new(crate::tools::tool_task_agent::ToolTaskAssignAgent::new()),
             Box::new(crate::tools::tool_task_spawn_agent::ToolTaskSpawnAgent::new()),
-            Box::new(crate::tools::tool_spawn_ab::ToolSpawnAb::new()),
-            Box::new(crate::tools::tool_spawn_ab::ToolPickAbWinner::new()),
+            moved("spawn_ab"),
+            moved("pick_ab_winner"),
             moved("spawn_agents_batch"),
             Box::new(crate::tools::tool_task_check_agents::ToolTaskCheckAgents::new()),
             moved("task_overview"),
@@ -511,9 +538,9 @@ pub mod core_test_tools {
             moved("finalize_card"),
             moved("mark_done_batch"),
             moved("mark_failed_batch"),
-            Box::new(crate::tools::tool_task_merge_agent::ToolTaskMergeAgent::new()),
+            moved("merge_agent"),
             moved("merge_ready_in_order"),
-            Box::new(crate::tools::tool_task_restart_agent::ToolTaskRestartAgent::new()),
+            moved("restart_agent"),
             moved("task_verify_card"),
             Box::new(crate::tools::tool_task_documents::ToolDocList::new()),
             Box::new(crate::tools::tool_task_documents::ToolDocGet::new()),
@@ -566,38 +593,18 @@ pub mod core_test_tools {
             moved("disagreement_adjudicate"),
             moved("claim_record"),
             moved("claim_list"),
-            Box::new(crate::tools::tool_agent_interact::ToolAgentsOverview {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::tool_agent_interact::ToolAgentMessage {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::tool_agent_interact::ToolAgentPeerGrant {
-                config_path: config_path.clone(),
-            }),
+            moved("agents_overview"),
+            moved("agent_message"),
+            moved("agent_peer_grant"),
             moved("team_seat"),
             moved("team_role_grant"),
-            Box::new(crate::tools::tool_agent_interact::ToolProgressReport {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::tool_agent_interact::ToolAgentMailbox {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::tool_background_agents::ToolAgentList {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::tool_background_agents::ToolAgentStatus {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::tool_background_agents::ToolAgentResult {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::tool_background_agents::ToolAgentLifecycle {
-                config_path: config_path.clone(),
-            }),
-            Box::new(crate::tools::tool_background_agents::ToolAgentCancel {
-                config_path: config_path.clone(),
-            }),
+            moved("progress_report"),
+            moved("agent_mailbox"),
+            moved("agent_list"),
+            moved("agent_status"),
+            moved("agent_result"),
+            moved("agent_lifecycle"),
+            moved("agent_cancel"),
         ];
 
         let worktree_tools: Vec<Box<dyn Tool + Send>> = vec![
@@ -752,7 +759,7 @@ mod tests {
             assert!(names.iter().any(|candidate| candidate == name), "{name} missing: {names:?}");
             assert!(!moved.contains(&name), "{name} lives in core");
         }
-        for name in ["tree", "subagent", "chrome", "board_get", "manage_mcp", "search_pattern"] {
+        for name in ["tree", "subagent", "chrome", "board_get", "manage_mcp", "search_pattern", "merge_agent", "agents_overview"] {
             assert!(moved.contains(&name), "{name}");
         }
         // The file records exactly the tools the mirror only describes, each in the catalog once.

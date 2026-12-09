@@ -1238,7 +1238,7 @@ fn start_self_merge(
                             .ok_or("Merge target branch is required")?,
                     );
                 }
-                let landing = crate::tools::tool_task_merge_agent::land_under_available_lease(
+                let landing = crate::tools::worktree_landing::land_under_available_lease(
                     &app,
                     &service,
                     &worktree_id,
@@ -1481,7 +1481,7 @@ impl Tool for ToolWorktreeMerge {
             generate_commit_message: false,
             acknowledge_dirty_baseline,
         };
-        let (response, integrated) = crate::tools::tool_task_merge_agent::land_under_available_lease(
+        let (response, integrated) = crate::tools::worktree_landing::land_under_available_lease(
             &app,
             &service,
             &worktree_id,

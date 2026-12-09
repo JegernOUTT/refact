@@ -1792,7 +1792,7 @@ impl ChatSession {
         apply_goal_runtime_projection(&mut self.runtime, self.goal.as_ref());
     }
 
-    pub(crate) fn set_goal_projection(&mut self, goal: Option<GoalSnapshot>) {
+    pub fn set_goal_projection(&mut self, goal: Option<GoalSnapshot>) {
         self.goal = goal;
         self.refresh_goal_runtime_mirror();
     }
@@ -2059,7 +2059,7 @@ impl ChatSession {
 
     /// The only supported way to replace the ledger wholesale: a restore must
     /// not leave a reduction from the previous ledger behind.
-    pub(crate) fn set_goal_ledger(&mut self, ledger: Vec<GoalLedgerEntry>) {
+    pub fn set_goal_ledger(&mut self, ledger: Vec<GoalLedgerEntry>) {
         self.goal_ledger = ledger;
         self.invalidate_sub_goal_graph_cache();
     }
@@ -2764,7 +2764,7 @@ impl ChatSession {
         self.signal_task_monitor();
     }
 
-    pub(crate) fn signal_task_monitor(&self) {
+    pub fn signal_task_monitor(&self) {
         if self.thread.task_meta.is_some() {
             if let Some(changed) = &self.task_monitor_changed {
                 super::task_agent_monitor::signal(changed);
@@ -2879,7 +2879,7 @@ impl ChatSession {
         self.signal_task_monitor();
     }
 
-    pub(crate) fn mark_persisted_runtime_changed(&mut self) {
+    pub fn mark_persisted_runtime_changed(&mut self) {
         self.increment_version();
         self.touch();
     }
@@ -2922,7 +2922,7 @@ impl ChatSession {
         self.has_runner_lease()
     }
 
-    pub(crate) fn has_runner_lease(&self) -> bool {
+    pub fn has_runner_lease(&self) -> bool {
         self.runner_lease.is_some()
     }
 
@@ -2963,7 +2963,7 @@ impl ChatSession {
         Ok(sha2::Sha256::digest(bytes).into())
     }
 
-    pub(crate) fn refresh_runner_history(&mut self) -> Result<(), String> {
+    pub fn refresh_runner_history(&mut self) -> Result<(), String> {
         self.runner_message_digest = Some(self.runner_history_digest()?);
         Ok(())
     }
@@ -3016,7 +3016,7 @@ impl ChatSession {
         }
     }
 
-    pub(crate) fn mirror_runner_messages(&mut self, mut messages: Vec<ChatMessage>) {
+    pub fn mirror_runner_messages(&mut self, mut messages: Vec<ChatMessage>) {
         for message in &mut messages {
             if message.message_id.is_empty() {
                 continue;

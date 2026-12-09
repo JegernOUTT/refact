@@ -16,7 +16,7 @@ pub struct LaunchScope {
     pub limits: refact_work_core::CoordinationSettings,
 }
 
-pub(crate) fn clear_current_context(
+pub fn clear_current_context(
     gcx: &Arc<GlobalContext>,
     messages: &[ChatMessage],
     model: &crate::caps::BaseModelRecord,

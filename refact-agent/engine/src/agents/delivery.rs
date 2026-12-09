@@ -264,7 +264,7 @@ mod tests {
     async fn runner_publication_does_not_mirror_a_cancelled_snapshot() {
         let chat_id = "runner-mirror-order";
         let (_gcx, app, session, _workspace) =
-            super::super::tests::app_with_parent_session(chat_id).await;
+            crate::agents::test_fixtures::app_with_parent_session(chat_id).await;
         let (record, _, _) = app
             .agents
             .create(CreateAgentRequest {

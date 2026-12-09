@@ -2,13 +2,13 @@ pub(crate) const NOTICE_COMPLETION: &str = "agents.completion";
 pub(crate) const NOTICE_PROGRESS: &str = "agents.progress";
 pub(crate) const NOTICE_NOTICE: &str = "agents.notice";
 pub const NOTICE_SPAWN: &str = "agents.spawn";
-pub(crate) const NOTICE_SIBLING: &str = "agents.sibling";
+pub const NOTICE_SIBLING: &str = "agents.sibling";
 #[cfg(test)]
 pub(crate) const NOTICE_ERROR: &str = "agents.error";
 pub(crate) const NOTICE_APPROVAL: &str = "agents.approval";
-pub(crate) const NOTICE_AUTHORITY_MIGRATED: &str = "agents.authority_migrated";
-pub(crate) const NOTICE_CONTINUED_TURN: &str = "agents.continued_turn";
-pub(crate) const NOTICE_RESUME: &str = "agents.resume";
+pub const NOTICE_AUTHORITY_MIGRATED: &str = "agents.authority_migrated";
+pub const NOTICE_CONTINUED_TURN: &str = "agents.continued_turn";
+pub const NOTICE_RESUME: &str = "agents.resume";
 pub const NOTICE_MESSAGE: &str = "agents.message";
 pub(crate) const NOTICE_INBOX: &str = "agents.inbox";
 pub(crate) const NOTICE_NATIVE_NOTE: &str = "agents.native_note";
@@ -157,7 +157,7 @@ pub(crate) async fn record_sub_goal_outcome(app: &AppState, record: &BackgroundA
 /// Opens (or reuses) the lane this agent owns and marks it dispatched, so a
 /// lane in flight never reads as `not_run`. Lookup, creation and dispatch all
 /// happen under one acquisition of the parent session.
-pub(crate) async fn mark_sub_goal_dispatched(app: &AppState, record: &BackgroundAgent) {
+pub async fn mark_sub_goal_dispatched(app: &AppState, record: &BackgroundAgent) {
     let Some(session_arc) = parent_session(app, record).await else {
         return;
     };
@@ -283,7 +283,7 @@ pub async fn push_notice_to_chat_with_receipt(
     push_notice_to_chat_with_receipt_kind(app, chat_id, text, push, ttl_secs, false).await
 }
 
-pub(crate) async fn push_notice_to_chat_with_receipt_kind(
+pub async fn push_notice_to_chat_with_receipt_kind(
     app: AppState,
     chat_id: &str,
     text: String,
@@ -334,7 +334,7 @@ pub async fn flush_pending_pushes_for_parent(
     Ok(pushed)
 }
 
-pub(crate) fn should_retry_completion_push(record: &BackgroundAgent) -> bool {
+pub fn should_retry_completion_push(record: &BackgroundAgent) -> bool {
     match record.completion_message_id.as_deref() {
         Some("pending") => true,
         Some("deferred") => record
@@ -403,7 +403,7 @@ fn build_completion_event(record: &BackgroundAgent) -> refact_core::chat_types::
     message
 }
 
-pub(crate) fn budget_stop_feedback(record: &BackgroundAgent) -> Option<String> {
+pub fn budget_stop_feedback(record: &BackgroundAgent) -> Option<String> {
     if !record.status.is_terminal() {
         return None;
     }
@@ -422,7 +422,7 @@ pub(crate) fn budget_stop_feedback(record: &BackgroundAgent) -> Option<String> {
     ))
 }
 
-pub(crate) async fn saved_budget_partial(
+pub async fn saved_budget_partial(
     app: &AppState,
     record: &BackgroundAgent,
 ) -> Option<refact_core::chat_types::ChatMessage> {

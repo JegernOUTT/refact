@@ -335,7 +335,7 @@ pub async fn handle_v1_worktrees_merge(
             }
         }
     }
-    let result = crate::tools::tool_task_merge_agent::merge_under_available_lease(
+    let result = crate::tools::worktree_landing::merge_under_available_lease(
         &app,
         &service,
         &id,

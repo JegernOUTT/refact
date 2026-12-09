@@ -342,14 +342,14 @@ pub async fn set_tool_config(
 
 /// A wait-only cancellation signal; observing it never aborts the chat turn.
 #[derive(Clone)]
-pub(crate) struct WaitInterrupt {
+pub struct WaitInterrupt {
     pub(crate) abort: tokio_util::sync::CancellationToken,
     pub(crate) wait_only: tokio_util::sync::CancellationToken,
     pub(crate) shutdown: tokio_util::sync::CancellationToken,
 }
 
 impl WaitInterrupt {
-    pub(crate) async fn from_context(ccx: &Arc<AMutex<AtCommandsContext>>) -> Self {
+    pub async fn from_context(ccx: &Arc<AMutex<AtCommandsContext>>) -> Self {
         let (app, chat_id, abort) = {
             let context = ccx.lock().await;
             (context.app.clone(), context.chat_id.clone(), context.execution_cancellation.clone())
@@ -363,7 +363,7 @@ impl WaitInterrupt {
         Self { abort, wait_only, shutdown: app.gcx.shutdown.clone() }
     }
 
-    pub(crate) fn interrupted(&self) -> bool {
+    pub fn interrupted(&self) -> bool {
         self.abort.is_cancelled() || self.wait_only.is_cancelled() || self.shutdown.is_cancelled()
     }
 
@@ -372,7 +372,7 @@ impl WaitInterrupt {
         format!("interrupted after {elapsed_seconds:.1}s: {cause}")
     }
 
-    pub(crate) async fn wait(&self) {
+    pub async fn wait(&self) {
         tokio::select! {
             _ = self.abort.cancelled() => {},
             _ = self.wait_only.cancelled() => {},

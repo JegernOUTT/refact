@@ -23,7 +23,7 @@ pub struct NativeSpawnGuard {
     owner: Arc<lease::MandateLease>,
     parent_chat_id: String,
     model: String,
-    goal: crate::agents::spawn::SpawnGoal,
+    goal: crate::agents::spawn_request::SpawnGoal,
     tools: Vec<String>,
     target_files: Vec<String>,
     engineering: bool,
@@ -32,11 +32,26 @@ pub struct NativeSpawnGuard {
     owner_deadline: std::sync::Arc<std::sync::OnceLock<tokio::time::Instant>>,
 }
 
+/// Read-only views of a minted guard for the supervised-spawn tests outside core; the fields stay
+/// private so no holder can rewrite the constraints `validate_request` compares.
+#[cfg(any(test, feature = "test-support"))]
+impl NativeSpawnGuard {
+    /// The mandate this guard was minted for.
+    pub fn mandate_id(&self) -> &str {
+        &self.authority.mandate_id
+    }
+
+    /// The tools this guard admits a worker to.
+    pub fn tools(&self) -> &[String] {
+        &self.tools
+    }
+}
+
 impl NativeSpawnGuard {
     pub(crate) fn mint(
         record: &MandateRecord,
         parent_chat_id: String,
-        goal: crate::agents::spawn::SpawnGoal,
+        goal: crate::agents::spawn_request::SpawnGoal,
     ) -> Result<Self, String> {
         let authority = guard(record);
         let owner = {
@@ -85,9 +100,9 @@ impl NativeSpawnGuard {
         })
     }
 
-    pub(crate) fn validate_request(
+    pub fn validate_request(
         &self,
-        req: &crate::agents::spawn::SpawnRequest,
+        req: &crate::agents::spawn_request::SpawnRequest,
     ) -> Result<(), String> {
         let registry = live()
             .read()
@@ -113,11 +128,11 @@ impl NativeSpawnGuard {
                 && (self.target_files.is_empty()
                     || !matches!(
                         req.worktree_mode,
-                        crate::agents::spawn::SpawnWorktreeMode::Isolated { .. }
+                        crate::agents::spawn_request::SpawnWorktreeMode::Isolated { .. }
                     )))
             || matches!(
                 req.worktree_mode,
-                crate::agents::spawn::SpawnWorktreeMode::Isolated { auto_merge: true }
+                crate::agents::spawn_request::SpawnWorktreeMode::Isolated { auto_merge: true }
             )
         {
             return Err("native supervised spawn scope mismatch".into());
@@ -137,7 +152,7 @@ impl NativeSpawnGuard {
         Ok(grant)
     }
 
-    pub(crate) fn bind_child(&self, child: &str) -> Result<(), String> {
+    pub fn bind_child(&self, child: &str) -> Result<(), String> {
         let mut registry = live()
             .write()
             .map_err(|_| "supervision authority unavailable")?;
@@ -160,7 +175,7 @@ impl NativeSpawnGuard {
     /// an engineering worker cannot start without one. A read-only worker gets
     /// a scope with no targets, which rejects every edit. The scope lives only
     /// in the process-local registry, so revocation or expiry removes it.
-    pub(crate) fn bind_edit_scope(
+    pub fn bind_edit_scope(
         &self,
         child: &str,
         worktree_root: Option<&Path>,
@@ -256,7 +271,7 @@ impl NativeSpawnGuard {
 
     /// Admit each synchronous poll under the exact live grant, then poll off-lock.
     /// Closing the grant prevents another admission; it does not wait for effects.
-    pub(crate) async fn run<T>(
+    pub async fn run<T>(
         &self,
         child: &str,
         future: impl Future<Output = Result<T, String>>,
@@ -328,7 +343,7 @@ pub struct NativeJobFence {
     ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-pub(crate) struct NativeJobOwner(NativeJobFence);
+pub struct NativeJobOwner(NativeJobFence);
 
 impl Drop for NativeJobOwner {
     fn drop(&mut self) {
@@ -339,7 +354,7 @@ impl Drop for NativeJobOwner {
 }
 
 impl NativeJobFence {
-    pub(crate) fn new_owner(guard: NativeSpawnGuard, child: String) -> (Self, NativeJobOwner) {
+    pub fn new_owner(guard: NativeSpawnGuard, child: String) -> (Self, NativeJobOwner) {
         let fence = Self {
             guard,
             child,
@@ -702,7 +717,7 @@ pub fn native_edit_scope_for_chat(chat_id: &str) -> Option<NativeEditScope> {
 }
 
 /// Tools a `read_project` grant may use. Unchanged historical subset.
-pub(crate) const SUPERVISED_WORKTREE_KIND: &str = "supervised";
+pub const SUPERVISED_WORKTREE_KIND: &str = "supervised";
 
 pub(crate) const SUPERVISED_READ_TOOLS: [&str; 4] = ["cat", "tree", "search_pattern", "glob"];
 
@@ -1213,12 +1228,14 @@ pub(crate) fn test_native_job_owner(child: &str) -> (NativeJobFence, NativeJobOw
     NativeJobFence::new_owner(guard, child.to_owned())
 }
 
-#[cfg(test)]
-mod tests {
+/// Test fixtures of supervised spawns, shared with `refact-agents-rt`'s tests (moved out of
+/// `tests`).
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fixtures {
     use super::*;
 
-    pub(super) fn spawn_fixture() -> (NativeSpawnGuard, crate::agents::spawn::SpawnRequest) {
-        use crate::agents::spawn::{NotifyParent, SpawnGoal, SpawnRequest, SpawnWorktreeMode};
+    pub fn spawn_fixture() -> (NativeSpawnGuard, crate::agents::spawn_request::SpawnRequest) {
+        use crate::agents::spawn_request::{NotifyParent, SpawnGoal, SpawnRequest, SpawnWorktreeMode};
         let authority = SupervisionCommandGuard {
             mandate_id: uuid::Uuid::new_v4().to_string(),
             project_id: "p".into(),
@@ -1298,6 +1315,13 @@ mod tests {
         };
         (guard, request)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) use super::test_fixtures::spawn_fixture;
 
     pub(super) fn replace_live_grant_for_test(mandate_id: &str) {
         let replacement = {
@@ -1639,23 +1663,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revoked_spawn_never_creates_registry_record_or_provider_work() {
-        let (guard, request) = spawn_fixture();
-        let app = crate::app_state::AppState::from_gcx(
-            crate::global_context::tests::make_test_gcx().await,
-        )
-        .await;
-        invalidate(&guard.authority.mandate_id).unwrap();
-        assert!(
-            crate::agents::spawn::spawn_background_agent(app.clone(), request)
-                .await
-                .is_err()
-        );
-        assert!(app.agents.list_all().await.is_empty());
-        assert!(app.chat.sessions.read().await.is_empty());
-    }
-
-    #[tokio::test]
     async fn native_job_clones_share_absolute_owner_deadline_without_polling_expired_work() {
         let (guard, _) = spawn_fixture();
         guard.bind_child("child").unwrap();
@@ -1768,126 +1775,6 @@ mod tests {
         invalidate(&guard.authority.mandate_id).unwrap();
         let _ = release_tx.send(());
         assert!(worker.await.unwrap().is_err());
-        assert!(!useful.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    #[serial_test::serial(test_runner)]
-    #[tokio::test]
-    async fn guarded_native_goal_is_installed_before_fake_provider_and_revoke_stops_it() {
-        let (guard, request) = spawn_fixture();
-        let expected = request.goal.clone().unwrap();
-        // Every launch now resolves and canonicalizes an active project through
-        // `validate_launch_request`, so a supervised spawn needs a real workspace
-        // root the way the edit-scope test above already provides one.
-        let workspace = tempfile::tempdir().unwrap();
-        let workspace_root = dunce::canonicalize(workspace.path()).unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace_root.clone()];
-        crate::yaml_configs::customization_registry::tests::commit_project_registry(
-            &gcx,
-            &workspace_root,
-        )
-        .await;
-        {
-            let mut caps = crate::caps::CodeAssistantCaps::default();
-            caps.chat_models.insert(
-                "test-model".into(),
-                std::sync::Arc::new(crate::caps::ChatModelRecord {
-                    base: crate::caps::BaseModelRecord {
-                        id: "test-model".into(),
-                        ..Default::default()
-                    },
-                    supports_agent: true,
-                    supports_tools: true,
-                    ..Default::default()
-                }),
-            );
-            crate::global_context::tests::install_stamped_caps(
-                &gcx,
-                std::sync::Arc::new(caps),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
-            )
-            .await;
-        }
-        let app = crate::app_state::AppState::from_gcx(gcx).await;
-        let mut parent = crate::chat::types::ChatSession::new(request.parent_chat_id.clone());
-        parent.work_project_root = Some(workspace_root);
-        parent.thread.model = request.model.clone();
-        parent.thread.mode = "agent".into();
-        parent.active_command.allowed_tools = guard.tools.clone();
-        app.chat.sessions.write().await.insert(
-            request.parent_chat_id.clone(),
-            std::sync::Arc::new(tokio::sync::Mutex::new(parent)),
-        );
-        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
-        let useful = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let release = std::sync::Arc::new(tokio::sync::Notify::new());
-        let runner_entered = entered.clone();
-        let runner_release = release.clone();
-        let runner_useful = useful.clone();
-        let _runner = crate::agents::spawn::install_test_runner(std::sync::Arc::new(
-            move |gcx, messages, config| {
-                let entered = runner_entered.clone();
-                let release = runner_release.clone();
-                let useful = runner_useful.clone();
-                let expected = expected.clone();
-                Box::pin(async move {
-                    let app = crate::app_state::AppState::from_gcx(gcx).await;
-                    let snapshot = app
-                        .chat
-                        .facade
-                        .session_snapshot(config.chat_id.as_deref().unwrap())
-                        .await?;
-                    let goal = snapshot.goal.unwrap();
-                    assert_eq!(goal.version, 1);
-                    assert_eq!(goal.content, expected.content);
-                    assert_eq!(goal.criteria, expected.criteria);
-                    assert_eq!(Some(goal.budget), expected.budget);
-                    assert_eq!(snapshot.thread.model, "test-model");
-                    assert!(!config.final_step_force_answer);
-                    assert!(!config.auto_approve_editing_tools);
-                    assert!(!config.auto_approve_dangerous_commands);
-                    assert!(
-                        matches!(&config.tools, crate::subchat::ToolsPolicy::Supervised { tools, .. } if tools == &vec!["cat".to_string(), "tree".to_string()])
-                    );
-                    entered.notify_one();
-                    release.notified().await;
-                    useful.store(true, std::sync::atomic::Ordering::SeqCst);
-                    Ok(crate::subchat::SubchatResult {
-                        messages,
-                        metering: serde_json::Map::new(),
-                        chat_id: config.chat_id,
-                        aborted: false,
-                    })
-                })
-            },
-        ));
-        let mut handle = crate::agents::spawn::spawn_background_agent(app, request)
-            .await
-            .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            tokio::select! {
-                _ = entered.notified() => {}
-                result = &mut handle.completion_rx => {
-                    panic!("supervised child stopped before provider entry: {result:?}");
-                }
-            }
-        })
-        .await
-        .expect("supervised child did not reach provider entry");
-        invalidate(&guard.authority.mandate_id).unwrap();
-        release.notify_one();
-        let record = tokio::time::timeout(std::time::Duration::from_secs(5), handle.completion_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            record.status,
-            crate::agents::types::BgAgentStatus::Cancelled
-        );
         assert!(!useful.load(std::sync::atomic::Ordering::SeqCst));
     }
 

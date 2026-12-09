@@ -73,7 +73,7 @@ fn supervised_narrowed(
     }
 }
 
-pub(crate) fn intersect(policy: &ToolsPolicy, ceiling: &ToolsPolicy) -> ToolsPolicy {
+pub fn intersect(policy: &ToolsPolicy, ceiling: &ToolsPolicy) -> ToolsPolicy {
     match (policy, ceiling) {
         (ToolsPolicy::None, _) | (_, ToolsPolicy::None) => ToolsPolicy::None,
         (ToolsPolicy::All, other) | (other, ToolsPolicy::All) => other.clone(),
@@ -114,7 +114,7 @@ pub(crate) fn intersect(policy: &ToolsPolicy, ceiling: &ToolsPolicy) -> ToolsPol
     }
 }
 
-pub(crate) async fn current_ceiling(
+pub async fn current_ceiling(
     app: &AppState,
     parent_id: &str,
     model: &str,
@@ -345,7 +345,7 @@ mod tests {
     #[tokio::test]
     async fn child_grant_uses_the_bound_parent_project_not_the_fresh_chat_project() {
         use crate::yaml_configs::customization_registry::tests::commit_project_registry;
-        let (gcx, app, parent, a) = crate::agents::tests::app_with_parent_session("bound-grant").await;
+        let (gcx, app, parent, a) = crate::agents::test_fixtures::app_with_parent_session("bound-grant").await;
         let b = tempfile::tempdir().unwrap();
         let a = a.path().canonicalize().unwrap();
         let b_root = b.path().canonicalize().unwrap();
@@ -373,7 +373,7 @@ mod tests {
     #[tokio::test]
     async fn public_child_ceiling_keeps_child_toolset_when_parent_revokes_other_tools() {
         let (_gcx, app, parent, _workspace) =
-            crate::agents::tests::app_with_parent_session("public-tool-parent").await;
+            crate::agents::test_fixtures::app_with_parent_session("public-tool-parent").await;
         crate::client_state::refresh::publish_startup_modes(&app.gcx).await;
         parent.lock().await.active_command.allowed_tools = vec!["cat".into()];
         let accepted = child_launch_ceiling(&app, "public-tool-parent", "model", "agent")
@@ -406,7 +406,7 @@ mod tests {
     #[tokio::test]
     async fn registered_dispatch_enforces_deny_all_and_exact_alias_target() {
         let (_gcx, app, parent, _workspace) =
-            crate::agents::tests::app_with_parent_session("dispatch-parent").await;
+            crate::agents::test_fixtures::app_with_parent_session("dispatch-parent").await;
         crate::client_state::refresh::publish_startup_modes(&app.gcx).await;
         let context = std::sync::Arc::new(tokio::sync::Mutex::new(
             crate::at_commands::at_commands::AtCommandsContext::new_from_app(
@@ -520,7 +520,7 @@ mod tests {
     #[tokio::test]
     async fn parent_command_and_mode_are_independent_ceilings() {
         let (_gcx, app, parent, _workspace) =
-            crate::agents::tests::app_with_parent_session("tools-parent").await;
+            crate::agents::test_fixtures::app_with_parent_session("tools-parent").await;
         crate::client_state::refresh::publish_startup_modes(&app.gcx).await;
         parent.lock().await.thread.mode = "agent".into();
         let frozen = freeze(&app, "tools-parent", "model", "agent", &ToolsPolicy::All)
@@ -569,7 +569,7 @@ mod tests {
     async fn registered_parent_ceiling_is_unavailable_legacy_or_concrete() {
         use crate::agents::types::{BgAgentKind, CreateAgentRequest};
         let (_gcx, app, _parent, _workspace) =
-            crate::agents::tests::app_with_parent_session("nested-root").await;
+            crate::agents::test_fixtures::app_with_parent_session("nested-root").await;
         crate::client_state::refresh::publish_startup_modes(&app.gcx).await;
         let (record, _, _) = app
             .agents

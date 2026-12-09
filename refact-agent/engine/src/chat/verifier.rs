@@ -62,7 +62,7 @@ impl ExpectedCardState {
         board_rev >= self.board_rev && self.matches_card(card)
     }
 
-    pub(crate) fn from_finished_card(
+    pub fn from_finished_card(
         gcx: &GlobalContext,
         board_rev: u64,
         card: &BoardCard,
@@ -83,14 +83,14 @@ impl ExpectedCardState {
     }
 }
 
-pub(crate) struct FinishVerificationFence {
+pub struct FinishVerificationFence {
     snapshot: VerificationSnapshot,
     configuration: ConfigurationSnapshot,
     card: ExpectedCardState,
 }
 
 impl FinishVerificationFence {
-    pub(crate) fn is_current(
+    pub fn is_current(
         &self,
         gcx: &GlobalContext,
         board: &crate::tasks::types::TaskBoard,
@@ -129,7 +129,7 @@ fn finish_candidate_matches(card: &BoardCard, snapshot: &VerificationSnapshot) -
         && card.team_members.is_empty()
 }
 
-pub(crate) async fn capture_finish_verification(
+pub async fn capture_finish_verification(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     card_id: &str,
@@ -1330,7 +1330,7 @@ fn merge_supersession<'a>(
     card.status_updates.iter().rev().find(|update| {
         update
             .message
-            .starts_with(crate::tools::tool_task_merge_agent::MERGE_AGENT_STATUS_PREFIX)
+            .starts_with(crate::tools::task_tool_helpers::MERGE_AGENT_STATUS_PREFIX)
             && chrono::DateTime::parse_from_rfc3339(&update.timestamp)
                 .is_ok_and(|time| time >= start)
     })

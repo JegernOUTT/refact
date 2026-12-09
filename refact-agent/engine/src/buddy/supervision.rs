@@ -8,9 +8,8 @@ use refact_chat_api::{ChatCommand, GoalCriterion, GoalSnapshot, GoalStatus};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use crate::agents::spawn::{
-    spawn_background_agent, NotifyParent, SpawnGoal, SpawnRequest, SpawnWorktreeMode,
-};
+use crate::agents::spawn_request::{NotifyParent, SpawnGoal, SpawnRequest, SpawnWorktreeMode};
+use crate::wiring::agents::spawn_background_agent;
 use crate::app_state::AppState;
 use super::operator_store::{OperatorStore, OperatorStoreError, Stored};
 use super::outcome_runtime::{OutcomeRuntime, WorkflowOutcomeStart};

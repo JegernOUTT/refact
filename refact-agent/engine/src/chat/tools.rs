@@ -7340,7 +7340,7 @@ async fn current_runner_execution(
 
 /// Tools whose whole job is to block: the runner parks its execution permit for
 /// the duration instead of occupying a slot while idle.
-pub(crate) fn is_recognized_runner_wait_name(name: &str) -> bool {
+pub fn is_recognized_runner_wait_name(name: &str) -> bool {
     matches!(name, "wait")
 }
 

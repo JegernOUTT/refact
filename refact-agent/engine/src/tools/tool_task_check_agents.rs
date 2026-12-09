@@ -101,7 +101,7 @@ enum AgentGroupBy {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct AgentStatusQuery {
+pub struct AgentStatusQuery {
     format: AgentReportFormat,
     status_filter: Option<HashSet<AgentStateKind>>,
     status_filter_explicit: bool,
@@ -208,7 +208,7 @@ pub(crate) fn agent_status_input_schema() -> Value {
     })
 }
 
-pub(crate) fn parse_agent_status_query(
+pub fn parse_agent_status_query(
     args: &HashMap<String, Value>,
 ) -> Result<AgentStatusQuery, String> {
     let format = parse_format(args.get("format"))?;
@@ -696,7 +696,7 @@ fn generation_loop_is_off(status: &AgentStatus) -> bool {
     matches!(status.session_state, Some(SessionState::Idle) | None)
 }
 
-pub(crate) fn has_active_agent_statuses(statuses: &[AgentStatus]) -> bool {
+pub fn has_active_agent_statuses(statuses: &[AgentStatus]) -> bool {
     let now = Utc::now();
     statuses
         .iter()
@@ -714,7 +714,7 @@ fn waitable_agent_status_at(status: &AgentStatus, now: DateTime<Utc>) -> bool {
     }
 }
 
-pub(crate) fn waitable_agent_statuses<'a>(
+pub fn waitable_agent_statuses<'a>(
     statuses: &'a [AgentStatus],
     query: &AgentStatusQuery,
     status_filter_explicit: bool,
@@ -799,7 +799,7 @@ fn format_agent_status_detail_at(status: &AgentStatus, now: DateTime<Utc>) -> St
     result
 }
 
-pub(crate) fn format_agent_statuses(
+pub fn format_agent_statuses(
     statuses: &[AgentStatus],
     query: &AgentStatusQuery,
 ) -> Result<String, String> {
@@ -1375,20 +1375,213 @@ impl Tool for ToolTaskCheckAgents {
     }
 }
 
-#[cfg(test)]
-mod tests {
+/// The fixtures of this tool's tests, shared with `refact-agents-rt`'s tests of the task-agent
+/// wait (moved out of `tests`).
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
     use super::*;
     use crate::app_state::AppState;
     use crate::chat::types::TaskMeta as ThreadTaskMeta;
     use crate::tasks::types::{BoardCard, TaskBoard, TaskMeta as StoredTaskMeta, TaskStatus};
-    use crate::tools::tool_wait::ToolWait;
-    use crate::tools::tools_description::Tool;
 
-    fn now() -> DateTime<Utc> {
+    pub fn now() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-05-22T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
     }
+
+    pub fn board_card(id: &str, column: &str, agent_chat_id: Option<String>) -> BoardCard {
+        BoardCard {
+            id: id.to_string(),
+            title: format!("{} title", id),
+            column: column.to_string(),
+            priority: "P1".to_string(),
+            depends_on: vec![],
+            instructions: "do work".to_string(),
+            assignee: agent_chat_id.as_ref().map(|_| "agent-1".to_string()),
+            agent_chat_id,
+            status_updates: vec![],
+            comments: vec![],
+            final_report: None,
+            final_report_structured: None,
+            verifier_report: None,
+            created_at: now().to_rfc3339(),
+            started_at: Some(now().to_rfc3339()),
+            last_heartbeat_at: None,
+            paused_at: None,
+            paused_by: None,
+            completed_at: None,
+            agent_branch: None,
+            agent_worktree: None,
+            agent_worktree_name: None,
+            base_branch: None,
+            base_commit: None,
+            ab_variants: None,
+            team_members: vec![],
+            target_files: vec![],
+            scope_guard_mode: Default::default(),
+            attention: None,
+            deliverable: None,
+            verification: Vec::new(),
+        }
+    }
+
+    pub fn orphan_doing_card(id: &str) -> BoardCard {
+        let mut card = board_card(id, "doing", None);
+        card.assignee = Some("agent-1".to_string());
+        let old = (now() - Duration::minutes(10)).to_rfc3339();
+        card.created_at = old.clone();
+        card.started_at = Some(old);
+        card
+    }
+
+    pub fn ab_doing_card(id: &str) -> BoardCard {
+        let mut card = board_card(id, "doing", None);
+        card.assignee = Some("ab".to_string());
+        card.ab_variants = Some(crate::tasks::types::AbVariants {
+            a: AbVariantInfo {
+                agent_id: "agent-a".to_string(),
+                chat_id: "agent-chat-a".to_string(),
+                worktree: "/tmp/agent-a".to_string(),
+                worktree_name: Some("worktree-a".to_string()),
+                branch: Some("branch-a".to_string()),
+                model: Some("model-a".to_string()),
+                finish: None,
+            },
+            b: AbVariantInfo {
+                agent_id: "agent-b".to_string(),
+                chat_id: "agent-chat-b".to_string(),
+                worktree: "/tmp/agent-b".to_string(),
+                worktree_name: Some("worktree-b".to_string()),
+                branch: Some("branch-b".to_string()),
+                model: Some("model-b".to_string()),
+                finish: None,
+            },
+            winner: None,
+        });
+        card
+    }
+
+    pub async fn insert_live_variant_session(
+        gcx: Arc<crate::global_context::GlobalContext>,
+        card_id: &str,
+        variant: &AbVariantInfo,
+        state: SessionState,
+    ) {
+        let mut session = crate::chat::types::ChatSession::new(variant.chat_id.clone());
+        session.thread.task_meta = Some(ThreadTaskMeta {
+            task_id: "task-1".into(),
+            role: "agents".into(),
+            agent_id: Some(variant.agent_id.clone()),
+            card_id: Some(card_id.into()),
+            planner_chat_id: Some("planner-chat".into()),
+        });
+        session.set_runtime_state(state, None);
+        gcx.chat_sessions
+            .write()
+            .await
+            .insert(variant.chat_id.clone(), Arc::new(AMutex::new(session)));
+    }
+
+    pub fn task_meta() -> StoredTaskMeta {
+        let now = Utc::now().to_rfc3339();
+        StoredTaskMeta {
+            schema_version: 1,
+            id: "task-1".to_string(),
+            name: "Task".to_string(),
+            status: TaskStatus::Active,
+            created_at: now.clone(),
+            updated_at: now,
+            cards_total: 0,
+            cards_done: 0,
+            cards_failed: 0,
+            agents_active: 0,
+            base_branch: None,
+            base_commit: None,
+            default_agent_model: None,
+            is_name_generated: false,
+            last_agents_summary_at: None,
+            planner_session_state: None,
+        }
+    }
+
+    pub async fn write_task_board(
+        root: &std::path::Path,
+        board: TaskBoard,
+    ) -> Arc<crate::global_context::GlobalContext> {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let task_dir = root.join(".refact").join("tasks").join("task-1");
+        tokio::fs::create_dir_all(&task_dir).await.unwrap();
+        tokio::fs::write(
+            task_dir.join("meta.yaml"),
+            serde_yaml::to_string(&task_meta()).unwrap(),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            task_dir.join("board.yaml"),
+            serde_yaml::to_string(&board).unwrap(),
+        )
+        .await
+        .unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.to_path_buf()];
+        gcx
+    }
+
+    pub async fn planner_ccx(
+        gcx: Arc<crate::global_context::GlobalContext>,
+        role: &str,
+    ) -> Arc<AMutex<AtCommandsContext>> {
+        Arc::new(AMutex::new(
+            AtCommandsContext::new_from_app(
+                AppState::from_gcx(gcx).await,
+                4096,
+                20,
+                false,
+                vec![],
+                "planner-chat".to_string(),
+                None,
+                "model".to_string(),
+                Some(ThreadTaskMeta {
+                    task_id: "task-1".to_string(),
+                    role: role.to_string(),
+                    agent_id: None,
+                    card_id: None,
+                    planner_chat_id: None,
+                }),
+                None,
+            )
+            .await,
+        ))
+    }
+
+    pub fn args(items: &[(&str, Value)]) -> HashMap<String, Value> {
+        items
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), value.clone()))
+            .collect()
+    }
+
+    pub fn tool_output_text(result: (bool, Vec<ContextEnum>)) -> String {
+        match result.1.into_iter().next().unwrap() {
+            ContextEnum::ChatMessage(message) => match message.content {
+                ChatContent::SimpleText(text) => text,
+                _ => panic!("expected text output"),
+            },
+            _ => panic!("expected chat message"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::test_support::{
+        args, now, orphan_doing_card, planner_ccx, tool_output_text, write_task_board,
+    };
+    use crate::app_state::AppState;
+    use crate::tasks::types::TaskBoard;
+    use crate::tools::tools_description::Tool;
 
     #[tokio::test]
     async fn queued_and_parked_admissions_are_waitable_without_false_stuck_alerts() {
@@ -1487,190 +1680,8 @@ mod tests {
         output.lines().filter(|line| line.contains("T-")).collect()
     }
 
-    fn args(items: &[(&str, Value)]) -> HashMap<String, Value> {
-        items
-            .iter()
-            .map(|(key, value)| ((*key).to_string(), value.clone()))
-            .collect()
-    }
-
-    fn board_card(id: &str, column: &str, agent_chat_id: Option<String>) -> BoardCard {
-        BoardCard {
-            id: id.to_string(),
-            title: format!("{} title", id),
-            column: column.to_string(),
-            priority: "P1".to_string(),
-            depends_on: vec![],
-            instructions: "do work".to_string(),
-            assignee: agent_chat_id.as_ref().map(|_| "agent-1".to_string()),
-            agent_chat_id,
-            status_updates: vec![],
-            comments: vec![],
-            final_report: None,
-            final_report_structured: None,
-            verifier_report: None,
-            created_at: now().to_rfc3339(),
-            started_at: Some(now().to_rfc3339()),
-            last_heartbeat_at: None,
-            paused_at: None,
-            paused_by: None,
-            completed_at: None,
-            agent_branch: None,
-            agent_worktree: None,
-            agent_worktree_name: None,
-            base_branch: None,
-            base_commit: None,
-            ab_variants: None,
-            team_members: vec![],
-            target_files: vec![],
-            scope_guard_mode: Default::default(),
-            attention: None,
-            deliverable: None,
-            verification: Vec::new(),
-        }
-    }
-
-    fn orphan_doing_card(id: &str) -> BoardCard {
-        let mut card = board_card(id, "doing", None);
-        card.assignee = Some("agent-1".to_string());
-        let old = (now() - Duration::minutes(10)).to_rfc3339();
-        card.created_at = old.clone();
-        card.started_at = Some(old);
-        card
-    }
-
-    fn ab_doing_card(id: &str) -> BoardCard {
-        let mut card = board_card(id, "doing", None);
-        card.assignee = Some("ab".to_string());
-        card.ab_variants = Some(crate::tasks::types::AbVariants {
-            a: AbVariantInfo {
-                agent_id: "agent-a".to_string(),
-                chat_id: "agent-chat-a".to_string(),
-                worktree: "/tmp/agent-a".to_string(),
-                worktree_name: Some("worktree-a".to_string()),
-                branch: Some("branch-a".to_string()),
-                model: Some("model-a".to_string()),
-                finish: None,
-            },
-            b: AbVariantInfo {
-                agent_id: "agent-b".to_string(),
-                chat_id: "agent-chat-b".to_string(),
-                worktree: "/tmp/agent-b".to_string(),
-                worktree_name: Some("worktree-b".to_string()),
-                branch: Some("branch-b".to_string()),
-                model: Some("model-b".to_string()),
-                finish: None,
-            },
-            winner: None,
-        });
-        card
-    }
-
-    async fn insert_live_variant_session(
-        gcx: Arc<crate::global_context::GlobalContext>,
-        card_id: &str,
-        variant: &AbVariantInfo,
-        state: SessionState,
-    ) {
-        let mut session = crate::chat::types::ChatSession::new(variant.chat_id.clone());
-        session.thread.task_meta = Some(ThreadTaskMeta {
-            task_id: "task-1".into(),
-            role: "agents".into(),
-            agent_id: Some(variant.agent_id.clone()),
-            card_id: Some(card_id.into()),
-            planner_chat_id: Some("planner-chat".into()),
-        });
-        session.set_runtime_state(state, None);
-        gcx.chat_sessions
-            .write()
-            .await
-            .insert(variant.chat_id.clone(), Arc::new(AMutex::new(session)));
-    }
-
-    fn task_meta() -> StoredTaskMeta {
-        let now = Utc::now().to_rfc3339();
-        StoredTaskMeta {
-            schema_version: 1,
-            id: "task-1".to_string(),
-            name: "Task".to_string(),
-            status: TaskStatus::Active,
-            created_at: now.clone(),
-            updated_at: now,
-            cards_total: 0,
-            cards_done: 0,
-            cards_failed: 0,
-            agents_active: 0,
-            base_branch: None,
-            base_commit: None,
-            default_agent_model: None,
-            is_name_generated: false,
-            last_agents_summary_at: None,
-            planner_session_state: None,
-        }
-    }
-
-    async fn write_task_board(
-        root: &std::path::Path,
-        board: TaskBoard,
-    ) -> Arc<crate::global_context::GlobalContext> {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let task_dir = root.join(".refact").join("tasks").join("task-1");
-        tokio::fs::create_dir_all(&task_dir).await.unwrap();
-        tokio::fs::write(
-            task_dir.join("meta.yaml"),
-            serde_yaml::to_string(&task_meta()).unwrap(),
-        )
-        .await
-        .unwrap();
-        tokio::fs::write(
-            task_dir.join("board.yaml"),
-            serde_yaml::to_string(&board).unwrap(),
-        )
-        .await
-        .unwrap();
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.to_path_buf()];
-        gcx
-    }
-
     async fn write_empty_task(root: &std::path::Path) -> Arc<crate::global_context::GlobalContext> {
         write_task_board(root, TaskBoard::default()).await
-    }
-
-    async fn planner_ccx(
-        gcx: Arc<crate::global_context::GlobalContext>,
-        role: &str,
-    ) -> Arc<AMutex<AtCommandsContext>> {
-        Arc::new(AMutex::new(
-            AtCommandsContext::new_from_app(
-                AppState::from_gcx(gcx).await,
-                4096,
-                20,
-                false,
-                vec![],
-                "planner-chat".to_string(),
-                None,
-                "model".to_string(),
-                Some(ThreadTaskMeta {
-                    task_id: "task-1".to_string(),
-                    role: role.to_string(),
-                    agent_id: None,
-                    card_id: None,
-                    planner_chat_id: None,
-                }),
-                None,
-            )
-            .await,
-        ))
-    }
-
-    fn tool_output_text(result: (bool, Vec<ContextEnum>)) -> String {
-        match result.1.into_iter().next().unwrap() {
-            ContextEnum::ChatMessage(message) => match message.content {
-                ChatContent::SimpleText(text) => text,
-                _ => panic!("expected text output"),
-            },
-            _ => panic!("expected chat message"),
-        }
     }
 
     #[test]
@@ -1838,125 +1849,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_agents_records_ab_variant_ids() {
-        use crate::chat::types::ChatSession;
-        use std::sync::atomic::Ordering;
-
-        let temp = tempfile::tempdir().unwrap();
-        let board = TaskBoard {
-            cards: vec![ab_doing_card("T-AB")],
-            ..Default::default()
-        };
-        let variants = board.cards[0].ab_variants.clone().unwrap();
-        let gcx = write_task_board(temp.path(), board).await;
-        insert_live_variant_session(gcx.clone(), "T-AB", &variants.a, SessionState::Generating)
-            .await;
-        insert_live_variant_session(
-            gcx.clone(),
-            "T-AB",
-            &variants.b,
-            SessionState::ExecutingTools,
-        )
-        .await;
-        let ccx = planner_ccx(gcx, "planner").await;
-        let app = {
-            let ccx_lock = ccx.lock().await;
-            ccx_lock.app.clone()
-        };
-        let session_arc = Arc::new(AMutex::new(ChatSession::new("planner-chat".to_string())));
-        app.chat
-            .sessions
-            .write()
-            .await
-            .insert("planner-chat".to_string(), session_arc.clone());
-
-        let result = ToolWait {
-            config_path: String::new(),
-        }
-        .tool_execute(
-            ccx.clone(),
-            &"call".to_string(),
-            &args(&[("target", json!({"kind": "task_agents"}))]),
-        )
-        .await
-        .unwrap();
-
-        let output = tool_output_text(result);
-        assert!(output.contains("T-AB/a"));
-        assert!(output.contains("T-AB/b"));
-        let session = session_arc.lock().await;
-        assert_eq!(session.waiting_for_card_ids, vec!["T-AB/a", "T-AB/b"]);
-        drop(session);
-        let aborted = {
-            let ccx_lock = ccx.lock().await;
-            ccx_lock.abort_flag.load(Ordering::SeqCst)
-        };
-        assert!(!aborted);
-    }
-
-    #[tokio::test]
-    async fn wait_agents_invalid_wait_does_not_record_wait_state_or_abort() {
-        use crate::chat::types::ChatSession;
-        use std::sync::atomic::Ordering;
-
-        let temp = tempfile::tempdir().unwrap();
-        let board = TaskBoard {
-            cards: vec![orphan_doing_card("T-1")],
-            ..Default::default()
-        };
-        let gcx = write_task_board(temp.path(), board).await;
-        let ccx = planner_ccx(gcx, "planner").await;
-        let app = {
-            let ccx_lock = ccx.lock().await;
-            ccx_lock.app.clone()
-        };
-        let session_arc = Arc::new(tokio::sync::Mutex::new(ChatSession::new(
-            "planner-chat".to_string(),
-        )));
-        app.chat
-            .sessions
-            .write()
-            .await
-            .insert("planner-chat".to_string(), session_arc.clone());
-
-        let result = ToolWait {
-            config_path: String::new(),
-        }
-        .tool_execute(
-            ccx.clone(),
-            &"call".to_string(),
-            &args(&[(
-                "target",
-                json!({"kind": "task_agents", "card_ids": ["T-1"]}),
-            )]),
-        )
-        .await
-        .unwrap();
-
-        let ContextEnum::ChatMessage(message) = &result.1[0] else {
-            panic!("expected chat message")
-        };
-        assert_eq!(message.tool_failed, Some(true));
-        let ChatContent::SimpleText(text) = &message.content else {
-            panic!("expected text")
-        };
-        assert!(text.contains("planner wait mode was not entered"));
-        assert!(text.contains("T-1"));
-        assert!(text.contains("STUCK"));
-
-        let session = session_arc.lock().await;
-        assert!(session.waiting_for_card_ids.is_empty());
-        assert!(session.wake_up_at.is_none());
-        drop(session);
-
-        let aborted = {
-            let ccx_lock = ccx.lock().await;
-            ccx_lock.abort_flag.load(Ordering::SeqCst)
-        };
-        assert!(!aborted);
-    }
-
-    #[tokio::test]
     async fn check_agents_rejects_mismatched_task_id_override() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let ccx = planner_ccx(gcx, "planner").await;
@@ -1969,31 +1861,6 @@ mod tests {
             )
             .await
             .unwrap_err();
-
-        assert_eq!(
-            err,
-            "task_id override is not allowed from this planner chat"
-        );
-    }
-
-    #[tokio::test]
-    async fn wait_for_agents_rejects_mismatched_task_id_override() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let ccx = planner_ccx(gcx, "planner").await;
-
-        let err = ToolWait {
-            config_path: String::new(),
-        }
-        .tool_execute(
-            ccx,
-            &"call".to_string(),
-            &args(&[(
-                "target",
-                json!({"kind": "task_agents", "task_id": "task-2"}),
-            )]),
-        )
-        .await
-        .unwrap_err();
 
         assert_eq!(
             err,

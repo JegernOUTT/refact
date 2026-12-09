@@ -19,11 +19,7 @@ pub(crate) mod board_pause_tests;
 #[cfg(test)]
 mod card_seal_tests;
 #[cfg(test)]
-mod dependency_gate_ab_restart_tests;
-#[cfg(test)]
 mod dependency_gate_paths_tests;
-#[cfg(test)]
-mod spawn_gate_tests;
 
 #[cfg(test)]
 mod assignment_typed_tests;

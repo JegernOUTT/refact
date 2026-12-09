@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use std::process::Command;
 use std::sync::Arc;
 
@@ -1362,29 +1362,30 @@ pub(crate) async fn resume_card(
     Ok((false, vec![tool_message(tool_call_id, output)]))
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// The planner fixtures of this tool's tests, shared with `refact-agents-rt`'s merge-agent tests
+/// (moved out of `tests`).
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
     use super::*;
-    use refact_core::chat_types::{DeliveryOutcome, PendingDelivery, PushMode};
+    use refact_core::chat_types::{DeliveryOutcome, PendingDelivery};
     use crate::app_state::AppState;
     use crate::chat::types::TaskMeta as ThreadTaskMeta;
     use crate::tasks::types::{TaskBoard, TaskMeta, TaskStatus};
-    use crate::tools::tools_description::Tool;
     use refact_runtime_api::{
         ChatSessionSnapshot, ChatSessionUpdate, CreateSessionRequest, RuntimeTrajectorySnapshot,
     };
     use std::sync::Mutex as StdMutex;
 
-    pub(crate) struct MockChatFacade {
-        state: StdMutex<Option<SessionState>>,
-        pushed: StdMutex<Vec<(String, ChatCommand)>>,
-        delivered: StdMutex<Vec<(String, PendingDelivery)>>,
-        mutate_on_probe: StdMutex<Option<(Arc<GlobalContext>, bool)>>,
-        pub(crate) ignore_abort: bool,
+    pub struct MockChatFacade {
+        pub state: StdMutex<Option<SessionState>>,
+        pub pushed: StdMutex<Vec<(String, ChatCommand)>>,
+        pub delivered: StdMutex<Vec<(String, PendingDelivery)>>,
+        pub mutate_on_probe: StdMutex<Option<(Arc<GlobalContext>, bool)>>,
+        pub ignore_abort: bool,
     }
 
     impl MockChatFacade {
-        pub(crate) fn new(state: Option<SessionState>) -> Self {
+        pub fn new(state: Option<SessionState>) -> Self {
             Self {
                 state: StdMutex::new(state),
                 pushed: StdMutex::new(vec![]),
@@ -1394,11 +1395,11 @@ pub(crate) mod tests {
             }
         }
 
-        fn deliveries(&self) -> Vec<(String, PendingDelivery)> {
+        pub fn deliveries(&self) -> Vec<(String, PendingDelivery)> {
             self.delivered.lock().unwrap().clone()
         }
 
-        fn pushed_commands(&self) -> Vec<(String, ChatCommand)> {
+        pub fn pushed_commands(&self) -> Vec<(String, ChatCommand)> {
             self.pushed.lock().unwrap().clone()
         }
     }
@@ -1495,7 +1496,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn test_card(
+    pub fn test_card(
         column: &str,
         agent_chat_id: Option<String>,
         worktree: Option<String>,
@@ -1535,7 +1536,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn run_git(cwd: &Path, args: &[&str]) -> String {
+    pub fn run_git(cwd: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .args(args)
             .current_dir(cwd)
@@ -1551,7 +1552,7 @@ pub(crate) mod tests {
         String::from_utf8_lossy(&output.stdout).to_string()
     }
 
-    fn init_repo(root: &Path) {
+    pub fn init_repo(root: &Path) {
         run_git(root, &["init"]);
         run_git(root, &["checkout", "-b", "main"]);
         run_git(root, &["config", "user.email", "test@example.com"]);
@@ -1561,7 +1562,7 @@ pub(crate) mod tests {
         run_git(root, &["commit", "-m", "initial"]);
     }
 
-    fn task_meta() -> TaskMeta {
+    pub fn task_meta() -> TaskMeta {
         let now = Utc::now().to_rfc3339();
         TaskMeta {
             schema_version: 1,
@@ -1583,7 +1584,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) async fn write_task(
+    pub async fn write_task(
         root: &std::path::Path,
         card: BoardCard,
     ) -> Arc<crate::global_context::GlobalContext> {
@@ -1607,7 +1608,7 @@ pub(crate) mod tests {
         gcx
     }
 
-    pub(crate) async fn planner_ccx(
+    pub async fn planner_ccx(
         gcx: Arc<crate::global_context::GlobalContext>,
         facade: Arc<dyn ChatSessionFacade>,
         role: &str,
@@ -1637,14 +1638,14 @@ pub(crate) mod tests {
         ))
     }
 
-    pub(crate) fn args(items: &[(&str, Value)]) -> HashMap<String, Value> {
+    pub fn args(items: &[(&str, Value)]) -> HashMap<String, Value> {
         items
             .iter()
             .map(|(key, value)| ((*key).to_string(), value.clone()))
             .collect()
     }
 
-    pub(crate) fn output_text(result: (bool, Vec<ContextEnum>)) -> String {
+    pub fn output_text(result: (bool, Vec<ContextEnum>)) -> String {
         match result.1.into_iter().next().unwrap() {
             ContextEnum::ChatMessage(message) => match message.content {
                 ChatContent::SimpleText(text) => text,
@@ -1653,6 +1654,19 @@ pub(crate) mod tests {
             _ => panic!("expected chat message"),
         }
     }
+
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use refact_core::chat_types::PushMode;
+    use crate::tasks::types::TaskBoard;
+    use crate::tools::tools_description::Tool;
+    pub(crate) use super::test_support::{
+        args, init_repo, output_text, planner_ccx, run_git, task_meta, test_card, write_task,
+        MockChatFacade,
+    };
 
     #[tokio::test]
     async fn tool_agent_lifecycle_rejects_non_planner_role() {

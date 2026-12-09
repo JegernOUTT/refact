@@ -110,6 +110,7 @@ impl Engine {
             refact_python_tool::install();
             refact_tools::install();
             refact_integrations_rt::install();
+            refact_agents_rt::install();
             let (gcx, _) = create_global_context(cache, config, cmd).await.unwrap();
             refact_lsp::privacy::initialize_privacy(gcx.clone()).await.unwrap();
             assert!(gcx.privacy_policy_load.read().unwrap().error.is_none());

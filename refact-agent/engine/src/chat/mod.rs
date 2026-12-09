@@ -34,13 +34,14 @@ pub(crate) use generation::{
 };
 pub use generation::effective_generation_model;
 pub mod live_diagnostics;
-pub(crate) use generation::{
-    length_stop_continue_instruction, normalize_stop_reason, LengthStopKind, NormalizedStopReason,
-};
+pub(crate) use generation::{length_stop_continue_instruction, LengthStopKind};
+pub use generation::{normalize_stop_reason, NormalizedStopReason};
 #[cfg(test)]
 mod generation_retry_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod generation_retry_fixture;
+#[cfg(any(test, feature = "test-support"))]
+pub mod task_agent_monitor_fixture;
 #[cfg(any(test, feature = "test-support"))]
 pub mod preamble_install_fixture;
 #[cfg(test)]
@@ -58,8 +59,8 @@ mod planner_pause_edge_tests;
 mod planner_pause_load_race_tests;
 #[cfg(test)]
 pub(crate) use generation::prepare_project_work_context;
-#[cfg(test)]
-pub(crate) use generation::maybe_recover_after_length_stop;
+#[cfg(any(test, feature = "test-support"))]
+pub use generation::maybe_recover_after_length_stop;
 pub use generation::start_generation;
 pub(crate) mod draft_settings;
 pub mod evidence;
@@ -145,6 +146,7 @@ mod verifier_diff;
 mod verifier_false_fail_tests;
 #[cfg(test)]
 mod verifier_infra_tests;
+pub mod verifier_merge_gate;
 pub mod verify_cmd;
 #[cfg(test)]
 mod verify_command_boundary_tests;
@@ -171,7 +173,7 @@ pub use trajectories::{
     find_trajectory_path_for_active_chat, list_all_trajectories_meta, list_trajectories_page,
     list_trajectories_page_for,
 };
-pub(crate) use handlers::handle_v1_chat_command_http;
+pub use handlers::handle_v1_chat_command_http;
 pub use handlers::{
     handle_v1_chats_subscribe_many, handle_v1_chat_subscribe, handle_v1_chat_command,
     handle_v1_create_chat, handle_v1_create_review_chat, handle_v1_create_setup_chat, handle_v1_chat_cancel_queued, handle_v1_chat_reprioritize_queued,

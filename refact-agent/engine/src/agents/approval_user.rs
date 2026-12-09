@@ -122,7 +122,7 @@ pub(super) async fn show_waiting(
             .agents
             .update_progress(&target.work_id, text.clone(), record.step_count)
             .await?;
-        super::super::spawn::emit_background_agent_update(app.clone(), &updated).await;
+        super::super::updates::emit_background_agent_update(app.clone(), &updated).await;
     }
     let mut session = child.lock().await;
     let _owner = app

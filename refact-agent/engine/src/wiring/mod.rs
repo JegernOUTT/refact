@@ -4,6 +4,7 @@
 //! each runtime crate installs its hooks here before the engine starts, and `run_engine`
 //! refuses to start while any of them is missing.
 
+pub mod agents;
 pub mod http;
 pub mod integrations;
 pub mod python;
@@ -33,6 +34,7 @@ pub fn require_installed() -> Result<(), String> {
         python::require_installed(),
         tools::require_installed(),
         integrations::require_installed(),
+        agents::require_installed(),
     ]
     .into_iter()
     .filter_map(Result::err)
@@ -50,10 +52,11 @@ pub(crate) mod tests {
     /// install, one per line, the Python tool runtime first.
     pub(crate) fn nothing_installed() -> String {
         format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
             super::python::require_installed().unwrap_err(),
             super::tools::require_installed().unwrap_err(),
-            super::integrations::require_installed().unwrap_err()
+            super::integrations::require_installed().unwrap_err(),
+            super::agents::require_installed().unwrap_err()
         )
     }
 
@@ -70,5 +73,6 @@ pub(crate) mod tests {
         assert!(nothing_installed().contains("refact_python_tool::install()"));
         assert!(nothing_installed().contains("refact_tools::install()"));
         assert!(nothing_installed().contains("refact_integrations_rt::install()"));
+        assert!(nothing_installed().contains("refact_agents_rt::install()"));
     }
 }

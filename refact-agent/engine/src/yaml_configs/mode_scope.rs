@@ -19,7 +19,7 @@ use crate::yaml_configs::customization_registry::{
 use crate::yaml_configs::customization_types::{ModeConfig, ProjectRegistry, SubagentConfig};
 
 /// Why a step is refused when its chat's scope cannot be known without waiting.
-pub(crate) const CHAT_SCOPE_UNAVAILABLE: &str =
+pub const CHAT_SCOPE_UNAVAILABLE: &str =
     "This chat's project scope is unavailable while the chat is being updated; try again.";
 
 /// The trusted scope a chat's modes resolve in.
@@ -436,7 +436,7 @@ pub(crate) async fn committed_registry_for_catalog(
 }
 
 /// A subagent's committed definition in a scope, see `committed_registry`.
-pub(crate) async fn committed_subagent_config(
+pub async fn committed_subagent_config(
     gcx: &Arc<GlobalContext>,
     scope: &ModeScope,
     subagent_id: &str,

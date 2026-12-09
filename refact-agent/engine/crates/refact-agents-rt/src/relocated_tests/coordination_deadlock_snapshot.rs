@@ -1,4 +1,4 @@
-use crate::coordination::deadlock_identity_tests::{
+use super::coordination_deadlock_identity::{
     app_with_workspace, create_running_record, parked_run, parked_ticket,
 };
 use refact_work_core::{WaitKind, WaitTarget};

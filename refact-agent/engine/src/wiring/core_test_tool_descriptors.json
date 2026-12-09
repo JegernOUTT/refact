@@ -6719,6 +6719,113 @@
     "confirm_deny_rules": null,
     "config": null
   },
+  "spawn_ab": {
+    "desc": {
+      "name": "spawn_ab",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Spawn two task agents for the same planned card in separate worktrees so the planner can pick a winner.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "description": "Task UUID (optional in planner context)"
+          },
+          "card_id": {
+            "type": "string",
+            "description": "Planned card ID to race"
+          },
+          "variant_a": {
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string"
+              },
+              "extra_instructions": {
+                "type": "string"
+              },
+              "suggested_steps": {
+                "type": "integer"
+              }
+            }
+          },
+          "variant_b": {
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string"
+              },
+              "extra_instructions": {
+                "type": "string"
+              },
+              "suggested_steps": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "required": [
+          "card_id",
+          "variant_a",
+          "variant_b"
+        ]
+      },
+      "display_name": "Spawn A/B Agents",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": false,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "pick_ab_winner": {
+    "desc": {
+      "name": "pick_ab_winner",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Pick the winning A/B task-agent variant, promote its worktree to the primary card worktree, and delete the loser.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "description": "Task UUID (optional in planner context)"
+          },
+          "card_id": {
+            "type": "string",
+            "description": "A/B card ID"
+          },
+          "winner": {
+            "type": "string",
+            "enum": [
+              "a",
+              "b"
+            ],
+            "description": "Winning variant"
+          }
+        },
+        "required": [
+          "card_id",
+          "winner"
+        ]
+      },
+      "display_name": "Pick A/B Winner",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": false,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
   "spawn_agents_batch": {
     "desc": {
       "name": "spawn_agents_batch",
@@ -7388,6 +7495,52 @@
     "confirm_deny_rules": null,
     "config": null
   },
+  "merge_agent": {
+    "desc": {
+      "name": "merge_agent",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Merge an agent's work back to the main branch and always cleanup the worktree after a successful merge or no-op merged state. The agent must have completed work on a card with an associated git branch and worktree.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "card_id": {
+            "type": "string",
+            "description": "Card ID whose agent branch to merge"
+          },
+          "strategy": {
+            "type": "string",
+            "description": "Merge strategy: 'squash' (default) or 'merge'"
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Deprecated and ignored: merges are never blocked by verification or completion state; failures are reported as warnings"
+          },
+          "auto_revert": {
+            "type": "boolean",
+            "description": "Opt in to post-merge verification and automatic git revert on deterministic regression"
+          },
+          "auto_revert_timeout_secs": {
+            "type": "integer",
+            "description": "Timeout for post-merge verification and revert commands, default 300 seconds"
+          }
+        },
+        "required": [
+          "card_id"
+        ]
+      },
+      "display_name": "Task Merge Agent",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": false,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
   "merge_ready_in_order": {
     "desc": {
       "name": "merge_ready_in_order",
@@ -7430,6 +7583,59 @@
         }
       },
       "display_name": "Merge Ready In Order",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": false,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "restart_agent": {
+    "desc": {
+      "name": "restart_agent",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Explicit owning-planner restart of a failed or interrupted task-card attempt through scheduler admission. mode=resume creates a NEW agent/chat on the SAME card and retained dirty worktree; it does not continue the old chat or replay its tools/approvals. mode=fresh (default) replaces the checkout after successful setup. Paused goals/cards, old approvals and unknown tool outcomes require authorized reconciliation first; force only permits stopping actually live owned work.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "card_id": {
+            "type": "string",
+            "description": "Card ID to restart"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "fresh",
+              "resume"
+            ],
+            "description": "Restart mode: 'fresh' (default) deletes the old worktree and creates a new one; 'resume' reuses the retained worktree from the previous run."
+          },
+          "force": {
+            "type": "boolean",
+            "description": "If true, allow restarting an active agent (aborts it first) and allow a fresh restart when the previous worktree diff cannot be captured, recording the capture failure."
+          },
+          "suggested_steps": {
+            "type": "integer",
+            "description": "Suggested step budget for the agent (default: 30)."
+          },
+          "files_to_open": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "List of file paths to open immediately when the agent starts."
+          }
+        },
+        "required": [
+          "card_id"
+        ]
+      },
+      "display_name": "Task Restart Agent",
       "source": {
         "source_type": "builtin",
         "config_path": ""
@@ -7949,6 +8155,138 @@
     "confirm_deny_rules": null,
     "config": null
   },
+  "agents_overview": {
+    "desc": {
+      "name": "agents_overview",
+      "experimental": false,
+      "allow_parallel": true,
+      "description": "Show the active background-agent tree rooted at this chat, including recent finished agents, their work, and pending questions.",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "display_name": "Agents Overview",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "agent_message": {
+    "desc": {
+      "name": "agent_message",
+      "experimental": false,
+      "allow_parallel": true,
+      "description": "Send to a child/descendant using its full exact agent_id (not a shortened overview ID or chat ID). Children use to='parent' for notes, questions or sibling relay; discovery is not mail authority, and cross-root mail needs an explicit grant. For finished children inspect agent_result, then deliberately inspect agent_lifecycle and continue/recover where allowed; sending never restarts or retries a child.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "to": {
+            "type": "string",
+            "description": "Full exact child/descendant agent_id, or 'parent' from a child. Short IDs and chat IDs are not resolved."
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 65536,
+            "description": "Message text."
+          },
+          "expects_reply": {
+            "type": "boolean",
+            "description": "When messaging parent, create a tracked question."
+          },
+          "push": {
+            "type": "string",
+            "enum": [
+              "preempt",
+              "append",
+              "when_idle"
+            ],
+            "default": "append",
+            "description": "When the delivered messages should land: preempt (interrupt the current answer), append (default, at the next safe message boundary), when_idle (after the whole turn finishes)."
+          },
+          "reply_to": {
+            "type": "string",
+            "description": "Question id being answered when messaging a child."
+          },
+          "ttl_secs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 604800,
+            "description": "Drop the message as expired if the recipient reaches no boundary within this many seconds; omitted uses the configured default, and expired messages never land late."
+          }
+        },
+        "required": [
+          "to",
+          "text"
+        ]
+      },
+      "display_name": "Agent Message",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "agent_peer_grant": {
+    "desc": {
+      "name": "agent_peer_grant",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Grant or revoke time-bounded, directional same-project peer metadata, mail, or control authority. Discovery alone grants none. Control includes mail and metadata; mail includes metadata.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "recipient_root": {
+            "type": "string",
+            "minLength": 1
+          },
+          "authority": {
+            "type": "string",
+            "enum": [
+              "metadata",
+              "mail",
+              "control"
+            ]
+          },
+          "ttl_secs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 604800
+          },
+          "revoke": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "required": [
+          "recipient_root"
+        ]
+      },
+      "display_name": "Agent Peer Grant",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
   "team_seat": {
     "desc": {
       "name": "team_seat",
@@ -8057,6 +8395,299 @@
         ]
       },
       "display_name": "Team Role Grant",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "progress_report": {
+    "desc": {
+      "name": "progress_report",
+      "experimental": false,
+      "allow_parallel": true,
+      "description": "Publish a concise progress update for this background agent.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "status_line": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status_line"
+        ]
+      },
+      "display_name": "Progress Report",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "agent_mailbox": {
+    "desc": {
+      "name": "agent_mailbox",
+      "experimental": false,
+      "allow_parallel": true,
+      "description": "List your own retained pending, saved follow-up and finished delivery receipts with truthful status. ID-only receipts have no retained payload or timestamp; their order is not chronological. Shows only your mailbox; it never lists another root's messages.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "description": "Rows per page."
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Rows to skip; use it with the reported total to page."
+          }
+        },
+        "required": []
+      },
+      "display_name": "Agent Mailbox",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "agent_list": {
+    "desc": {
+      "name": "agent_list",
+      "experimental": false,
+      "allow_parallel": true,
+      "description": "List background subagents and delegates spawned by this chat, with status, kind, terminal-window, and limit filters.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "waiting_for_approval",
+              "completed",
+              "failed",
+              "cancelled",
+              "interrupted",
+              "closed",
+              "all"
+            ],
+            "description": "Only include agents with this status. Default: all"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "subagent",
+              "delegate",
+              "all"
+            ],
+            "description": "Only include this kind of background agent. Default: all"
+          },
+          "include_terminal_within_hours": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Include terminal agents finished within this many hours. Default: 24"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum rows to return. Default: 20"
+          }
+        },
+        "required": []
+      },
+      "display_name": "Agent List",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "agent_status": {
+    "desc": {
+      "name": "agent_status",
+      "experimental": false,
+      "allow_parallel": true,
+      "description": "Show current status for one background agent spawned by this chat.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "description": "Background agent ID, for example bgagent-..."
+          }
+        },
+        "required": [
+          "agent_id"
+        ]
+      },
+      "display_name": "Agent Status",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "agent_result": {
+    "desc": {
+      "name": "agent_result",
+      "experimental": false,
+      "allow_parallel": true,
+      "description": "Return the final result for a completed, failed, cancelled, or interrupted background agent spawned by this chat.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "description": "Background agent ID, for example bgagent-..."
+          },
+          "include_details": {
+            "type": "boolean",
+            "description": "Include expanded result details and payload. Default: false"
+          }
+        },
+        "required": [
+          "agent_id"
+        ]
+      },
+      "display_name": "Agent Result",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "agent_lifecycle": {
+    "desc": {
+      "name": "agent_lifecycle",
+      "experimental": false,
+      "allow_parallel": false,
+      "description": "Inspect, close, recover or continue a direct child on its saved history, plan and goal. Recover restarts a stopped or closed child; continue asks a completed child for another turn. Mutations require the inspected revision; incomplete outcomes require explicit reconciliation and are never replayed. Accepted continuations are queued, never completed. Cannot change global Settings, policy or provider quotas.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "inspect",
+              "close",
+              "recover",
+              "continue"
+            ],
+            "description": "inspect accepts only agent_id and action. close additionally accepts reason and expected_run_generation. recover and continue require expected_change_seq and optionally accept instruction and reconcile_incomplete."
+          },
+          "instruction": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional exact parent follow-up for recover or continue; appended after preserved child history."
+          },
+          "reconcile_incomplete": {
+            "type": "boolean",
+            "default": false,
+            "description": "For recover or continue only: explicitly acknowledge missing tool outcomes as unknown without replaying calls. Inspect side effects before enabling."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "description": "For close only: why this child is being closed."
+          },
+          "expected_run_generation": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "For close only: refuse if the child already moved to another generation."
+          },
+          "expected_change_seq": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Exact change_seq returned by inspect, required for recover and continue."
+          }
+        },
+        "required": [
+          "agent_id",
+          "action"
+        ]
+      },
+      "display_name": "Agent Lifecycle",
+      "source": {
+        "source_type": "builtin",
+        "config_path": ""
+      }
+    },
+    "uses_config_path": true,
+    "has_config_path": false,
+    "depends_on": [],
+    "confirm_deny_rules": null,
+    "config": null
+  },
+  "agent_cancel": {
+    "desc": {
+      "name": "agent_cancel",
+      "experimental": false,
+      "allow_parallel": true,
+      "description": "Request cancellation of one running background agent spawned by this chat.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "description": "Background agent ID, for example bgagent-..."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Optional cancellation reason"
+          },
+          "subtree": {
+            "type": "boolean",
+            "default": true,
+            "description": "Cancel descendants too. Default: true"
+          }
+        },
+        "required": [
+          "agent_id"
+        ]
+      },
+      "display_name": "Agent Cancel",
       "source": {
         "source_type": "builtin",
         "config_path": ""

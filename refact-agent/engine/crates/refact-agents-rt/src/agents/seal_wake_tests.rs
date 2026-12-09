@@ -236,7 +236,7 @@ async fn verifier_gaps_do_not_rearm_sealed_chat() {
     );
 
     let (_workspace, app, task_id, chat_id, session, _planner) =
-        crate::chat::task_agent_monitor::tests::setup_monitor_case(
+        crate::chat::task_agent_monitor_fixture::setup_monitor_case(
             "doing",
             SessionState::Idle,
             Duration::ZERO,
@@ -333,7 +333,7 @@ async fn process_exit_does_not_wake_sealed_chat() {
     for board_chat in [false, true] {
         let fixture = fixture().await;
         let (_workspace, app, task_id, chat_id, session, _planner) =
-            crate::chat::task_agent_monitor::tests::setup_monitor_case(
+            crate::chat::task_agent_monitor_fixture::setup_monitor_case(
                 "doing",
                 SessionState::Idle,
                 Duration::ZERO,

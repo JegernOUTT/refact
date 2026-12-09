@@ -7,7 +7,7 @@ use super::verify_cmd::{instruction_commands, instruction_skip_notes, VerifyComm
 use crate::tasks::types::{
     BoardCard, VerificationOutcome, VerifierReport, VerifierReportClassification,
 };
-use crate::tools::tool_task_merge_agent::ensure_verifier_allows_merge;
+use crate::chat::verifier_merge_gate::ensure_verifier_allows_merge;
 
 fn defaults() -> EvidenceDefaults {
     EvidenceDefaults {

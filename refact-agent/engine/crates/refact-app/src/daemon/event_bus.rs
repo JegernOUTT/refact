@@ -2113,6 +2113,7 @@ mod tests {
         refact_python_tool::install();
         refact_tools::install();
         refact_integrations_rt::install();
+        refact_agents_rt::install();
         let dir = tempfile::tempdir().unwrap();
         let nonce = "broker-test-nonce";
         let mut gcx = refact_lsp::global_context::tests::make_test_gcx_with_dirs(

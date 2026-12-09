@@ -97,7 +97,7 @@ pub async fn handle_v1_background_agents_cancel(
         .await
         .map_err(|error| api_error(StatusCode::CONFLICT, error))?;
     for record in &cancelled {
-        crate::agents::spawn::emit_background_agent_update(app.clone(), record).await;
+        crate::agents::updates::emit_background_agent_update(app.clone(), record).await;
     }
     let cancelled_agent_ids = cancelled
         .iter()
@@ -150,7 +150,7 @@ pub async fn handle_v1_background_agents_message(
     )
     .await
     .map_err(|error| api_error(StatusCode::CONFLICT, error))?;
-    crate::agents::spawn::emit_background_agent_update(app, &record).await;
+    crate::agents::updates::emit_background_agent_update(app, &record).await;
     Ok(Json(
         json!({ "agent": summary(&record), "queued": true, "outcome": outcome }),
     ))
