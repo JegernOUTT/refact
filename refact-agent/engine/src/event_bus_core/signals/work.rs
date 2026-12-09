@@ -4,39 +4,39 @@ use std::path::PathBuf;
 
 use crate::event_bus_core::keyed::ChangeSignal;
 
-pub(crate) static WORK_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static CAUSAL_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static ATTENTION_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static METRICS_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static WORK_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static CAUSAL_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static ATTENTION_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static METRICS_CHANGED: ChangeSignal = ChangeSignal::new();
 pub static ORGANIZATION_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static CALLER_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static CALLER_CHANGED: ChangeSignal = ChangeSignal::new();
 
-pub(crate) fn session_changed() {
+pub fn session_changed() {
     CALLER_CHANGED.bump();
     ORGANIZATION_CHANGED.bump();
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct BoardEvent {
-    pub(crate) path: PathBuf,
-    pub(crate) removed: bool,
+pub struct BoardEvent {
+    pub path: PathBuf,
+    pub removed: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl From<PathBuf> for BoardEvent {
     fn from(path: PathBuf) -> Self {
         Self { path, removed: false }
     }
 }
 
-pub(crate) type BoardEvents = tokio::sync::broadcast::Sender<BoardEvent>;
+pub type BoardEvents = tokio::sync::broadcast::Sender<BoardEvent>;
 
-pub(crate) fn board_events() -> &'static BoardEvents {
+pub fn board_events() -> &'static BoardEvents {
     static EVENTS: std::sync::OnceLock<BoardEvents> = std::sync::OnceLock::new();
     EVENTS.get_or_init(|| tokio::sync::broadcast::channel(256).0)
 }
 
-pub(crate) fn paths_changed(event: &notify::Event) {
+pub fn paths_changed(event: &notify::Event) {
     use notify::event::{ModifyKind, RenameMode};
     use notify::EventKind;
 

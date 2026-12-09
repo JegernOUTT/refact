@@ -2506,7 +2506,7 @@ pub(crate) async fn chat_execution_catalog_with_intent(
 }
 
 /// The chat's catalog in `mode_scope`, the scope its own binding resolved to.
-pub(crate) async fn chat_execution_catalog_in_scope(
+pub async fn chat_execution_catalog_in_scope(
     app: &crate::app_state::AppState,
     thread: &refact_chat_api::ThreadParams,
     model: Option<&str>,
@@ -2568,7 +2568,7 @@ pub(crate) fn code_mode_python_authority(
     (lazy, restricted)
 }
 
-pub(crate) fn same_provider_thread(
+pub fn same_provider_thread(
     left: &refact_chat_api::ThreadParams,
     right: &refact_chat_api::ThreadParams,
 ) -> bool {
@@ -2798,7 +2798,7 @@ mod code_mode_tests {
         std::fs::create_dir_all(&modes).unwrap();
         std::fs::write(modes.join("empty-custom.yaml"), "schema_version: 1\nid: empty-custom\ntools: []\n").unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
-        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
+        crate::client_state::refresh::publish_current_modes_for_test(&gcx).await;
         let scope = crate::yaml_configs::mode_scope::ModeScope::Project(root);
         let names = |tools: Vec<Box<dyn Tool + Send>>| {
             tools.into_iter().map(|tool| tool.tool_description().name).collect::<Vec<_>>()

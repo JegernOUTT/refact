@@ -1,7 +1,7 @@
 //! Core tests that need a running Buddy, whose bodies core keeps in test-support fixtures
 //! (`chat::preamble_buddy_fixture`, `chat::prompts::persona_buddy_fixture`,
-//! `chat::open_chat_buddy_fixture`, `event_bus::work_topics_buddy_fixture`): run here with Buddy
-//! installed and, where they need one, a real Buddy service.
+//! `chat::open_chat_buddy_fixture`): run here with Buddy installed and, where they need one, a real
+//! Buddy service. The work-topic ones run in refact-server, where the work topics live.
 
 use std::path::PathBuf;
 
@@ -107,17 +107,4 @@ async fn buddy_ledger_projection_preserves_live_writer_pin_and_rejects_competing
 async fn buddy_setup_create_projects_and_reopens_its_canonical_trajectory() {
     crate::install_for_tests();
     refact_lsp::chat::open_chat_buddy_fixture::buddy_setup_create_projects_and_reopens_its_canonical_trajectory().await;
-}
-
-#[serial_test::serial(coordination_metrics, runtime_settings)]
-#[tokio::test]
-async fn attention_metrics_and_organization_push_mutations() {
-    crate::install_for_tests();
-    refact_lsp::event_bus::work_topics_buddy_fixture::attention_metrics_and_organization_push_mutations().await;
-}
-
-#[tokio::test]
-async fn organization_inventory_uses_one_key_and_omits_foreign_items() {
-    crate::install_for_tests();
-    refact_lsp::event_bus::work_topics_buddy_fixture::organization_inventory_uses_one_key_and_omits_foreign_items().await;
 }

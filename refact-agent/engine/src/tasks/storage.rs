@@ -61,7 +61,7 @@ impl CachedCardStates {
 }
 
 #[derive(Default)]
-pub(crate) struct CardStateCache {
+pub struct CardStateCache {
     execution: std::sync::RwLock<std::collections::HashMap<PathBuf, ExecutionProjection>>,
     tasks: std::sync::Mutex<
         std::collections::HashMap<PathBuf, Arc<tokio::sync::Mutex<CachedCardStates>>>,
@@ -69,10 +69,10 @@ pub(crate) struct CardStateCache {
     parsed:
         std::sync::Mutex<std::collections::HashMap<PathBuf, (String, TaskBoard, BoardProvenance)>>,
     reconcile_requested: std::sync::Mutex<HashSet<PathBuf>>,
-    pub(crate) reconcile_changed: Arc<tokio::sync::Notify>,
-    #[cfg(test)]
+    pub reconcile_changed: Arc<tokio::sync::Notify>,
+    #[cfg(any(test, feature = "test-support"))]
     parses: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     execution_changed: tokio::sync::Notify,
 }
 
@@ -112,7 +112,7 @@ impl BoardPublication<'_> {
             return false;
         }
         entry.board = Some(Arc::new(board.clone()));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.cache.execution_changed.notify_waiters();
         true
     }
@@ -133,7 +133,7 @@ impl Drop for BoardPublication<'_> {
 }
 
 impl CardStateCache {
-    pub(crate) fn take_reconcile_requests(&self) -> HashSet<PathBuf> {
+    pub fn take_reconcile_requests(&self) -> HashSet<PathBuf> {
         std::mem::take(&mut *self.reconcile_requested.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
@@ -155,7 +155,7 @@ impl CardStateCache {
     pub(crate) fn invalidate_execution(&self, directory: &Path) {
         self.execution.write().unwrap_or_else(|e| e.into_inner())
             .retain(|key, _| !key.starts_with(directory));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.execution_changed.notify_waiters();
     }
 
@@ -185,12 +185,12 @@ impl CardStateCache {
             _ => return Err(()),
         }
         entries.remove(task_dir);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.execution_changed.notify_waiters();
         Ok(expected.is_some())
     }
 
-    pub(crate) fn execution_board(&self, config: &Path, source: Option<&Path>, id: &str) -> Option<Arc<TaskBoard>> {
+    pub fn execution_board(&self, config: &Path, source: Option<&Path>, id: &str) -> Option<Arc<TaskBoard>> {
         validate_task_id(id).ok()?;
         let entries = self.execution.read().unwrap_or_else(|error| error.into_inner());
         let global = entries.get(&config.join("tasks").join(id)).and_then(|entry| entry.board.as_ref());
@@ -211,13 +211,13 @@ impl CardStateCache {
             .clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn parse_count(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn parse_count(&self) -> usize {
         self.parses.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn wait_execution_board(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn wait_execution_board(
         &self,
         config: &Path,
         source: &Path,
@@ -694,7 +694,7 @@ pub(crate) fn bound_task_matches(task_id: Option<&str>) -> Result<bool, String> 
     }
 }
 
-pub(crate) fn bound_task_active() -> bool {
+pub fn bound_task_active() -> bool {
     BOUND_TASK.try_with(|_| ()).is_ok()
 }
 
@@ -729,10 +729,10 @@ tokio::task_local! {
     static BOUND_TASK: BoundTaskAccess;
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
-    pub(crate) static TASK_BOARD_LOCK_WAIT: Arc<tokio::sync::Notify>;
-    pub(crate) static BEFORE_PLANNER_BOOTSTRAP_PUBLISH: Arc<tokio::sync::Notify>;
+    pub static TASK_BOARD_LOCK_WAIT: Arc<tokio::sync::Notify>;
+    pub static BEFORE_PLANNER_BOOTSTRAP_PUBLISH: Arc<tokio::sync::Notify>;
 }
 
 impl TaskDirectoryBinding {
@@ -1145,13 +1145,13 @@ impl AcceptedTaskAttempt {
     }
 }
 
-pub(crate) struct PinnedTaskRead {
+pub struct PinnedTaskRead {
     dir: PathBuf,
     identity: std::fs::Metadata,
 }
 
 impl PinnedTaskRead {
-    pub(crate) async fn capture(dir: PathBuf) -> Result<Self, String> {
+    pub async fn capture(dir: PathBuf) -> Result<Self, String> {
         let identity = fs::symlink_metadata(&dir).await.map_err(|error| error.to_string())?;
         if !identity.is_dir() || identity.file_type().is_symlink() {
             return Err("Task directory is not a regular directory".into());
@@ -1161,11 +1161,11 @@ impl PinnedTaskRead {
         Ok(pin)
     }
 
-    pub(crate) fn dir(&self) -> &Path {
+    pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    pub(crate) async fn validate(&self) -> Result<(), String> {
+    pub async fn validate(&self) -> Result<(), String> {
         let canonical = fs::canonicalize(&self.dir).await.map_err(|error| error.to_string())?;
         if dunce::simplified(&canonical) != self.dir || !same_directory_identity(&self.identity, &self.dir)? {
             return Err("Task directory changed during the read".into());
@@ -1173,7 +1173,7 @@ impl PinnedTaskRead {
         Ok(())
     }
 
-    pub(crate) async fn load_meta(&self, task_id: &str) -> Result<TaskMeta, String> {
+    pub async fn load_meta(&self, task_id: &str) -> Result<TaskMeta, String> {
         let path = self.dir.join("meta.yaml");
         require_regular_task_file(&path).await?;
         let meta = load_task_meta_from_path(&path).await?;
@@ -1182,7 +1182,7 @@ impl PinnedTaskRead {
         Ok(meta)
     }
 
-    pub(crate) async fn load_board(&self, gcx: &GlobalContext) -> Result<TaskBoard, String> {
+    pub async fn load_board(&self, gcx: &GlobalContext) -> Result<TaskBoard, String> {
         require_regular_task_file(&self.dir.join("board.yaml")).await?;
         let board = read_board_from_dir(gcx, &self.dir).await?;
         self.validate().await?;
@@ -1370,13 +1370,13 @@ pub async fn find_task_dir(gcx: Arc<GlobalContext>, task_id: &str) -> Result<Pat
 }
 
 #[derive(Debug)]
-pub(crate) enum TaskDirLookupError {
+pub enum TaskDirLookupError {
     InvalidId(String),
     NotFound(String),
     Other(String),
 }
 
-pub(crate) async fn find_task_dir_for_mutation(
+pub async fn find_task_dir_for_mutation(
     gcx: Arc<GlobalContext>,
     task_id: &str,
 ) -> Result<PathBuf, TaskDirLookupError> {
@@ -1645,7 +1645,7 @@ pub async fn load_board(gcx: Arc<GlobalContext>, task_id: &str) -> Result<TaskBo
     read_board_from_dir(&gcx, &task_dir).await
 }
 
-pub(crate) async fn load_board_unlocked(
+pub async fn load_board_unlocked(
     gcx: Arc<GlobalContext>,
     task_id: &str,
 ) -> Result<TaskBoard, String> {
@@ -1680,7 +1680,7 @@ pub async fn load_board_locked(
             match read_verified_board(&gcx, guard).await {
                 Ok((observed, _)) if serde_yaml::to_value(&observed).ok()
                     == serde_yaml::to_value(&checked).ok() => {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     board_test_gate(&BOARD_BEFORE_PUBLISH).await;
                     if !publication.publish(&observed) {
                         publication.cache.request_reconcile(guard.dir());
@@ -1699,7 +1699,7 @@ pub async fn load_board_locked(
             }
         },
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     board_test_gate(&BOARD_BEFORE_PUBLISH).await;
     if !publication.publish(&board) {
         publication.cache.request_reconcile(guard.dir());
@@ -1788,13 +1788,13 @@ pub(crate) async fn execution_refresh_candidates(
     tasks
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
-    pub(crate) static REFRESH_BOARD_READ_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
-    pub(crate) static BOARD_INVALID_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub static REFRESH_BOARD_READ_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub static BOARD_INVALID_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     static BOARD_BEFORE_PUBLISH: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
-    pub(crate) static BOARD_AFTER_WRITE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
-    pub(crate) static BOARD_AFTER_WRITE_VERIFIED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub static BOARD_AFTER_WRITE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub static BOARD_AFTER_WRITE_VERIFIED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     static BOARD_WORKSPACE_NORMALIZE: Box<dyn Fn() + Send + Sync>;
     static BOARD_TRANSIENT_READ: bool;
     static BOARD_FINAL_IDENTITY: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
@@ -1811,13 +1811,13 @@ pub(crate) async fn test_load_bound_board(gcx: Arc<GlobalContext>, root: &Path, 
 }
 
 #[derive(Debug)]
-pub(crate) enum ExecutionRefreshError {
+pub enum ExecutionRefreshError {
     Invalid(String),
     Retry(String),
 }
 
-#[cfg(test)]
-pub(crate) async fn refresh_execution_board_at(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn refresh_execution_board_at(
     gcx: &GlobalContext,
     tasks_root: &Path,
     task_id: &str,
@@ -1825,7 +1825,7 @@ pub(crate) async fn refresh_execution_board_at(
     refresh_execution_board(gcx, tasks_root, task_id, None, None).await
 }
 
-pub(crate) async fn refresh_execution_board(
+pub async fn refresh_execution_board(
     gcx: &GlobalContext,
     tasks_root: &Path,
     task_id: &str,
@@ -1853,7 +1853,7 @@ pub(crate) async fn refresh_execution_board(
         check_regular_directory(&task_dir).await
     };
     let checked = check_directories().await;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if checked.is_err() {
         board_test_gate(&BOARD_INVALID_GATE).await;
     }
@@ -1883,7 +1883,7 @@ pub(crate) async fn refresh_execution_board(
     let (board, _) = result.map_err(|error| resolve_error(error, previous.as_ref()))?;
     let published = if let Some(closed) = watcher {
         let raw = gcx.documents_state.workspace_folders.lock().unwrap().clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let _ = BOARD_WORKSPACE_NORMALIZE.try_with(|gate| gate());
         let global = crate::files_correction::canonicalize_normalized_path(gcx.config_dir.clone());
         let allowed = tasks_root == global.join("tasks")
@@ -1914,7 +1914,7 @@ pub(crate) async fn refresh_execution_board(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 async fn board_test_gate(
     gate: &'static tokio::task::LocalKey<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 ) {
@@ -1961,14 +1961,14 @@ async fn read_verified_board_content(guard: &BoardLockGuard) -> std::io::Result<
     use tokio::io::AsyncReadExt;
 
     let path = guard.dir().join("board.yaml");
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if BOARD_TRANSIENT_READ.try_with(|fail| *fail).unwrap_or(false) {
         return Err(board_replaced());
     }
     if !fs::symlink_metadata(&path).await?.is_file() || dunce::canonicalize(&path)? != path {
         return Err(unsafe_board_source());
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Ok((entered, resume)) = REFRESH_BOARD_READ_GATE.try_with(Clone::clone) {
         entered.notify_one();
         resume.notified().await;
@@ -1992,7 +1992,7 @@ async fn read_verified_board_content(guard: &BoardLockGuard) -> std::io::Result<
     if !fs::symlink_metadata(&path).await?.is_file() {
         return Err(unsafe_board_source());
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     board_test_gate(&BOARD_FINAL_IDENTITY).await;
     let current = fs::symlink_metadata(&path).await?;
     if dunce::canonicalize(&path)? != path || !current.is_file() {
@@ -2127,7 +2127,7 @@ async fn read_board_with_provenance(
     let content = fs::read_to_string(&board_path)
         .await
         .map_err(|e| e.to_string())?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Ok((entered, resume)) = UNLOCKED_BOARD_READ_GATE.try_with(Clone::clone) {
         entered.notify_one();
         resume.notified().await;
@@ -2152,11 +2152,11 @@ fn read_board_content(
     {
         return Ok((board.clone(), provenance.clone()));
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     gcx.task_card_states
         .parses
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     let _ = gcx;
     let invalid = |error| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
     let value: serde_yaml::Value = serde_yaml::from_str(content).map_err(invalid)?;
@@ -2216,7 +2216,7 @@ async fn write_board_locked(
         publication.reconcile_failed_operation(gcx).await;
         return Err(error);
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     board_test_gate(&BOARD_AFTER_WRITE).await;
     let inventory_receipt = inventory_root
         .as_deref()
@@ -2233,7 +2233,7 @@ async fn write_board_locked(
     }.await;
     match verified {
         Ok(stamp) => {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             board_test_gate(&BOARD_AFTER_WRITE_VERIFIED).await;
             cached.replace(Some(stamp), board);
             if !publication.publish(board) {
@@ -2256,7 +2256,7 @@ async fn write_board_locked(
     Ok(())
 }
 
-pub(crate) async fn stale_bootstrap_board(
+pub async fn stale_bootstrap_board(
     gcx: &GlobalContext,
     guard: &BoardLockGuard,
 ) -> Result<(TaskBoard, String), String> {
@@ -2287,7 +2287,7 @@ pub(crate) async fn stale_bootstrap_board(
     Ok((board, hex::encode(Sha256::digest(bytes.as_bytes()))))
 }
 
-pub(crate) async fn repair_stale_bootstrap_board(
+pub async fn repair_stale_bootstrap_board(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     guard: &BoardLockGuard,
@@ -2311,7 +2311,7 @@ pub(crate) async fn repair_stale_bootstrap_board(
     Ok(board)
 }
 
-pub(crate) async fn commit_recovered_owner(
+pub async fn commit_recovered_owner(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     guard: BoardLockGuard,
@@ -2402,9 +2402,9 @@ async fn locked_task_dir_once(
     let task_dir = find_task_dir(gcx.clone(), task_id).await?;
     let canonical_before = dunce::canonicalize(&task_dir).map_err(|e| e.to_string())?;
     let identity = std::fs::metadata(&canonical_before).map_err(|e| e.to_string())?;
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     let guard = board_lock::acquire_board(&canonical_before).await?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let guard = {
         use std::future::Future;
         let mut acquire = std::pin::pin!(board_lock::acquire_board(&canonical_before));
@@ -3806,7 +3806,7 @@ pub async fn create_task(gcx: Arc<GlobalContext>, name: &str) -> Result<TaskMeta
         .map_err(|e| e.message())?;
     save_planner_instructions(gcx.clone(), &task_id, "").await?;
     let canonical_dir = dunce::canonicalize(&task_dir).unwrap_or(task_dir);
-    crate::event_bus::task_state::task_created(&gcx, dunce::simplified(&canonical_dir), &task_id);
+    crate::event_bus_core::task_access::task_created(&gcx, dunce::simplified(&canonical_dir), &task_id);
 
     emit_task_event(
         gcx.clone(),
@@ -3849,7 +3849,7 @@ pub async fn delete_task(gcx: Arc<GlobalContext>, task_id: &str) -> Result<(), S
         .remove(guard.dir());
     gcx.task_card_states.invalidate_execution(guard.dir());
     gcx.work_boards.publish(guard.dir(), None);
-    crate::event_bus::task_state::task_removed(&gcx, task_id);
+    crate::event_bus_core::task_access::task_removed(&gcx, task_id);
     drop(guard);
     if let Some(tasks_dir) = tasks_dir {
         if let Err(e) = super::index::remove_task_index_entry(&tasks_dir, task_id).await {
@@ -4003,7 +4003,7 @@ pub async fn create_task_chat(
             .map_err(Trajectory)?;
     }
     if let Some((board, provenance)) = bootstrap {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Ok(saved) = BEFORE_PLANNER_BOOTSTRAP_PUBLISH.try_with(Clone::clone) {
             saved.notify_one();
             std::future::pending::<()>().await;
@@ -4125,7 +4125,7 @@ pub async fn list_task_trajectories_for(
     list_task_trajectories_from_dir(gcx, &task_dir, role, agent_id, caller, false).await
 }
 
-pub(crate) async fn list_task_trajectories_from_dir(
+pub async fn list_task_trajectories_from_dir(
     gcx: Arc<GlobalContext>,
     task_dir: &Path,
     role: &str,

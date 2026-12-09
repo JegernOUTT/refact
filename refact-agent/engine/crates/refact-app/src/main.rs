@@ -5,7 +5,8 @@ fn main() {
     refact_integrations_rt::install();
     refact_agents_rt::install();
     refact_buddy::install();
+    refact_server::install();
     let cmdline = refact_lsp::global_context::CommandLine::from_args();
     let runtime = refact_lsp::runtime_config::build_tokio_runtime();
-    runtime.block_on(refact_lsp::run_with_cmdline(cmdline));
+    runtime.block_on(refact_server::run_with_cmdline(cmdline));
 }

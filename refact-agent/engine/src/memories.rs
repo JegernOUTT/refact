@@ -28,7 +28,6 @@ use crate::global_context::GlobalContext;
 use crate::knowledge_graph::kg_structs::KnowledgeFrontmatter;
 use crate::knowledge_graph::kg_subchat::{enrich_knowledge_metadata, check_deprecation};
 use crate::knowledge_graph::build_knowledge_graph;
-use crate::http::routers::v1::knowledge_ops::auto_link_memory;
 
 pub(crate) const MAX_CONCURRENT_ENRICHMENT_SEARCHES: usize = 8;
 static ENRICHMENT_SEARCH_PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -1825,6 +1824,75 @@ pub async fn delete_document_from_disk(
         Ok(())
     })
     .await
+}
+
+/// Auto-linking adds at most this many links to one memory per pass.
+pub const AUTO_LINK_MAX_LINKS: usize = 5;
+/// The least similarity score an auto-link needs.
+pub const AUTO_LINK_MIN_SCORE: f64 = 3.0;
+/// Auto-linking stops once a memory has this many links.
+pub const AUTO_LINK_MAX_TOTAL: usize = 10;
+
+/// The distinct backticked identifiers of `content`, as auto-linking matches them.
+fn auto_link_entities(content: &str) -> Vec<String> {
+    let backtick_re =
+        Regex::new(r"`([a-zA-Z_][a-zA-Z0-9_:]*(?:::[a-zA-Z_][a-zA-Z0-9_]*)*)`").unwrap();
+    let mut entities: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for caps in backtick_re.captures_iter(content) {
+        let entity = caps.get(1).unwrap().as_str().to_string();
+        if entity.len() >= 3 && entity.len() <= 100 {
+            entities.insert(entity);
+        }
+    }
+
+    entities.into_iter().collect()
+}
+
+pub async fn auto_link_memory(
+    gcx: Arc<GlobalContext>,
+    frontmatter: &mut KnowledgeFrontmatter,
+    content: &str,
+    doc_path: &std::path::Path,
+) -> Result<(), String> {
+    let entities = auto_link_entities(content);
+    let kg = build_knowledge_graph(gcx.clone()).await;
+    let similar_docs = kg.find_similar_docs(&frontmatter.tags, &frontmatter.filenames, &entities);
+
+    let doc_id = frontmatter
+        .id
+        .clone()
+        .unwrap_or_else(|| doc_path.to_string_lossy().to_string());
+
+    let suggested_links: Vec<String> = similar_docs
+        .into_iter()
+        .filter(|(id, score)| {
+            if *score < AUTO_LINK_MIN_SCORE || *id == doc_id {
+                return false;
+            }
+            if let Some(doc) = kg.docs.get(id) {
+                if !doc.frontmatter.is_active() {
+                    return false;
+                }
+            }
+            true
+        })
+        .take(AUTO_LINK_MAX_LINKS)
+        .map(|(id, _)| id)
+        .collect();
+
+    for link in suggested_links {
+        if frontmatter.links.len() >= AUTO_LINK_MAX_TOTAL {
+            break;
+        }
+        if !frontmatter.links.contains(&link) {
+            frontmatter.links.push(link);
+        }
+    }
+
+    frontmatter.links.retain(|link| link != &doc_id);
+
+    Ok(())
 }
 
 pub fn extract_entities(content: &str) -> Vec<String> {

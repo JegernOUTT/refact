@@ -2,11 +2,11 @@
 
 use crate::event_bus_core::keyed::ChangeSignal;
 
-pub(crate) static CATALOG: ChangeSignal = ChangeSignal::new();
-pub(crate) static CHANGE: ChangeSignal = ChangeSignal::new();
-pub(crate) static MEMBERSHIP: ChangeSignal = ChangeSignal::new();
+pub static CATALOG: ChangeSignal = ChangeSignal::new();
+pub static CHANGE: ChangeSignal = ChangeSignal::new();
+pub static MEMBERSHIP: ChangeSignal = ChangeSignal::new();
 
-pub(crate) fn store_changed() {
+pub fn store_changed() {
     CATALOG.bump();
     CHANGE.bump();
     MEMBERSHIP.bump();

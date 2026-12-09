@@ -5197,7 +5197,7 @@ pub(crate) fn metadata(
 
 /// Rechecks BOTH present tool authority and present destination privacy. The retained
 /// native result is not modified when a destination cannot currently receive it.
-pub(crate) async fn checked_snapshot(
+pub async fn checked_snapshot(
     app: &AppState,
     chat_id: &str,
     job_id: &str,
@@ -5294,9 +5294,9 @@ pub(crate) async fn checked_snapshot(
     }
 }
 
-pub(crate) struct ObservedJob {
-    pub(crate) snapshot: JobSnapshot,
-    pub(crate) pending: bool,
+pub struct ObservedJob {
+    pub snapshot: JobSnapshot,
+    pub pending: bool,
 }
 
 impl ObservedJob {

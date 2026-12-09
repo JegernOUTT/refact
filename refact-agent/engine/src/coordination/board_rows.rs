@@ -23,7 +23,7 @@ impl BoardProvenance {
     }
 }
 
-pub(crate) fn board_digest(board: &TaskBoard) -> Option<String> {
+pub fn board_digest(board: &TaskBoard) -> Option<String> {
     if board.owner_epoch == 0 && board.owner_custody.is_empty() {
         return serde_json::to_string(board)
             .ok()

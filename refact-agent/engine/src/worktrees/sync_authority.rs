@@ -18,7 +18,7 @@ fn execution_live(app: &AppState, chat_id: &str) -> bool {
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum WriterBlockerKind {
+pub enum WriterBlockerKind {
     AgentPending,
     ExecutionActive,
     BoardAdmitted,
@@ -28,7 +28,7 @@ pub(crate) enum WriterBlockerKind {
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum WriterRecoveryAction {
+pub enum WriterRecoveryAction {
     Wait,
     InspectAgent,
     StopChat,
@@ -37,7 +37,7 @@ pub(crate) enum WriterRecoveryAction {
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
-pub(crate) struct WriterBlocker {
+pub struct WriterBlocker {
     pub kind: WriterBlockerKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_id: Option<String>,
@@ -49,13 +49,13 @@ pub(crate) struct WriterBlocker {
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
-pub(crate) struct WriterReadiness {
+pub struct WriterReadiness {
     pub ready: bool,
     pub blockers: Vec<WriterBlocker>,
     pub truncated: bool,
 }
 
-pub(crate) async fn ensure_source_quiescent(
+pub async fn ensure_source_quiescent(
     app: &AppState,
     meta: &WorktreeMeta,
     references: &[WorktreeReference],
@@ -69,7 +69,7 @@ pub(crate) async fn ensure_source_quiescent(
     }
 }
 
-pub(crate) async fn source_writer_readiness(
+pub async fn source_writer_readiness(
     app: &AppState,
     meta: &WorktreeMeta,
     references: &[WorktreeReference],

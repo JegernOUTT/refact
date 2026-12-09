@@ -637,7 +637,7 @@ pub async fn change_workspace_roots(
 }
 
 /// Project policy files that failed to load, for the user to repair.
-pub(crate) fn project_error_summary(load: &PolicyLoad) -> Option<String> {
+pub fn project_error_summary(load: &PolicyLoad) -> Option<String> {
     let errors = load.project_errors.iter().map(|(path, message)| {
         if load.project_policies.contains_key(path) {
             format!("{message} (its last valid rules still apply)")
@@ -933,7 +933,7 @@ async fn backup_corrupt_privacy_file(path: &Path, content: &str) -> Result<PathB
     Ok(backup)
 }
 
-async fn write_privacy_file(path: &Path, content: &str) -> Result<(), String> {
+pub async fn write_privacy_file(path: &Path, content: &str) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
@@ -1475,28 +1475,6 @@ mod tests {
         std::fs::write(&index, saved).unwrap();
         refresh_committed_policy(gcx.clone()).await;
         assert!(matches!(audit(), Err(filename_filter::PathCheckError::Denied(_))));
-    }
-
-    #[tokio::test]
-    async fn http_workspace_remove_withdraws_committed_project_rules_before_return() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let root = gcx.cache_dir.join("removed-workspace");
-        write_privacy_file(&root.join(".refact/privacy.yaml"), "blocked: [old-secret.txt]\n")
-            .await.unwrap();
-        change_workspace_roots(&gcx, |roots| {
-            roots.push(root.clone());
-            true
-        }).await.unwrap();
-        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-        let uri = url::Url::from_directory_path(&root).unwrap();
-        let response = crate::http::routers::v1::lsp_like_handlers::handle_v1_lsp_remove_folder(
-            axum::extract::State(app),
-            serde_json::to_vec(&serde_json::json!({"uri": uri.as_str()})).unwrap().into(),
-        ).await.unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let snapshot = filename_filter::committed(&gcx).unwrap();
-        assert!(!snapshot.workspaces().contains(&root));
-        assert!(!snapshot.policy.blocked.iter().any(|pattern| pattern == "old-secret.txt"));
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@ use refact_core::provider_types::{ModelPricing, ModelPricingTier};
 use serde::Serialize;
 
 use crate::caps::{ChatModelRecord, CodeAssistantCaps};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use crate::codegraph::cg_status::CodeGraphStatus;
 use crate::yaml_configs::customization_types::ModeConfig;
 
@@ -21,7 +21,7 @@ fn labels(values: &[String], max_items: usize) -> Vec<String> {
 }
 
 #[derive(Serialize)]
-pub(crate) struct CapsMetadata {
+pub struct CapsMetadata {
     caps_version: i64,
     chat_models: BTreeMap<String, ModelMetadata>,
     chat_default_model: String,
@@ -41,7 +41,7 @@ struct Features {
 }
 
 impl CapsMetadata {
-    pub(crate) fn from_caps(caps: &CodeAssistantCaps) -> Self {
+    pub fn from_caps(caps: &CodeAssistantCaps) -> Self {
         let chat_models = caps.chat_models.iter()
             .filter(|(id, _)| identifier(id))
             .map(|(id, model)| (id.clone(), ModelMetadata::from_model(id, model)))
@@ -175,7 +175,7 @@ impl From<&ModelPricingTier> for PricingTier {
 }
 
 #[derive(Serialize)]
-pub(crate) struct ModesMetadata {
+pub struct ModesMetadata {
     modes: Vec<ModeMetadata>,
 }
 
@@ -203,7 +203,7 @@ struct ModeUi {
 }
 
 impl ModesMetadata {
-    pub(crate) fn from_modes<'a>(modes: impl IntoIterator<Item = &'a ModeConfig>) -> Self {
+    pub fn from_modes<'a>(modes: impl IntoIterator<Item = &'a ModeConfig>) -> Self {
         let mut modes = modes.into_iter()
             .filter(|mode| !mode.specific && identifier(&mode.id))
             .map(|mode| ModeMetadata {
@@ -228,7 +228,7 @@ impl ModesMetadata {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum IndexingState {
+pub enum IndexingState {
     #[default]
     TurnedOff,
     Indexing,
@@ -245,7 +245,7 @@ struct IndexingCounts {
 }
 
 #[derive(Clone, Default, Serialize)]
-pub(crate) struct IndexingMetadata {
+pub struct IndexingMetadata {
     counts: Option<IndexingCounts>,
     queued: usize,
     cross_file_edges: Option<i64>,
@@ -259,8 +259,8 @@ pub(crate) struct IndexingMetadata {
 }
 
 impl IndexingMetadata {
-    #[cfg(test)]
-    pub(crate) fn from_codegraph(status: &CodeGraphStatus) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_codegraph(status: &CodeGraphStatus) -> Self {
         let state = match status.state.as_str() {
             "turned_off" => IndexingState::TurnedOff,
             "indexing" => IndexingState::Indexing,
@@ -280,7 +280,7 @@ impl IndexingMetadata {
         metadata
     }
 
-    pub(crate) fn from_producer(
+    pub fn from_producer(
         state: IndexingState,
         queued: usize,
         throughput: f64,
@@ -320,7 +320,7 @@ impl IndexingMetadata {
         self
     }
 
-    pub(crate) fn workspace_seed(state: IndexingState, queued: usize) -> Self {
+    pub fn workspace_seed(state: IndexingState, queued: usize) -> Self {
         Self {
             queued,
             state,

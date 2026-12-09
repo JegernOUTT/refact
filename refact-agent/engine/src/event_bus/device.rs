@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+//! The device topics (exec, voice, browser) share one scope rule and a registry of their tasks.
+//! Browser keys are validated here; the exec and voice topics, device admission and start live in
+//! refact-server, which validates its topics through `crate::wiring::server`, and the browser topics
+//! in refact-integrations-rt (`crate::wiring::integrations`).
 
-use refact_runtime_api::event_bus::{ControlRequest, ErrorCode, Scope, Topic, TopicKey};
+use refact_runtime_api::event_bus::{ErrorCode, Scope, Topic, TopicKey};
 use tokio::task::JoinHandle;
-
-use crate::app_state::AppState;
 
 static TASKS: parking_lot::Mutex<Vec<JoinHandle<()>>> = parking_lot::Mutex::new(Vec::new());
 
@@ -13,7 +14,7 @@ pub fn track(handle: JoinHandle<()>) {
     tasks.push(handle);
 }
 
-pub(crate) fn scope_id(value: &str) -> bool {
+pub fn scope_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value
@@ -21,10 +22,11 @@ pub(crate) fn scope_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub(crate) fn validate(key: &TopicKey) -> Option<Result<(), ErrorCode>> {
+pub fn validate(key: &TopicKey) -> Option<Result<(), ErrorCode>> {
     match key.topic {
-        Topic::ExecList | Topic::ExecProcess => Some(super::exec_topics::validate(key)),
-        Topic::VoiceStatus | Topic::VoiceTranscript => Some(super::voice_topics::validate(key)),
+        Topic::ExecList | Topic::ExecProcess | Topic::VoiceStatus | Topic::VoiceTranscript => {
+            Some(crate::wiring::server::validate_topic(key))
+        }
         Topic::BrowserStatus | Topic::BrowserFrame | Topic::BrowserSelection => {
             Some(validate_browser(key))
         }
@@ -51,40 +53,4 @@ fn validate_browser(key: &TopicKey) -> Result<(), ErrorCode> {
         }
         _ => Err(ErrorCode::InvalidScope),
     }
-}
-
-pub(crate) async fn admission(
-    app: &AppState,
-    request: &ControlRequest,
-    project: &str,
-) -> BTreeMap<TopicKey, Result<(), ErrorCode>> {
-    let keys = request
-        .replace
-        .iter()
-        .flatten()
-        .map(|interest| interest.key())
-        .chain(request.reset.iter().flatten().cloned())
-        .filter(|key| super::validate_project_key(key, project).is_ok())
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut admitted = BTreeMap::new();
-    for key in keys {
-        let result = match key.topic {
-            Topic::ExecList | Topic::ExecProcess => super::exec_topics::admit(app, &key).await,
-            Topic::VoiceStatus | Topic::VoiceTranscript => {
-                super::voice_topics::admit(app, &key).await
-            }
-            Topic::BrowserStatus | Topic::BrowserFrame | Topic::BrowserSelection => {
-                crate::wiring::integrations::admit_browser_topic(app, &key).await
-            }
-            _ => continue,
-        };
-        admitted.insert(key, result);
-    }
-    admitted
-}
-
-pub(crate) async fn start(app: AppState) {
-    super::exec_topics::start(&app).await;
-    super::voice_topics::start(&app);
-    crate::wiring::integrations::start_browser_topics(&app);
 }

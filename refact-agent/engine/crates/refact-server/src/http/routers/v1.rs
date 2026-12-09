@@ -1,0 +1,1228 @@
+use at_tools::handle_v1_post_tools;
+use axum::Router;
+use axum::routing::{get, post, patch, delete};
+
+use crate::app_state::AppState;
+use crate::http::routers::v1::code_lens::handle_v1_code_lens;
+use crate::http::routers::v1::code_intel::{
+    handle_v1_code_intel_health, handle_v1_code_intel_overview, handle_v1_code_intel_pr_blast,
+    handle_v1_code_intel_security_scan,
+};
+use crate::http::routers::v1::ast::{handle_v1_ast_file_dump, handle_v1_ast_file_symbols};
+use crate::http::routers::v1::at_commands::{
+    handle_v1_command_completion, handle_v1_command_preview, handle_v1_at_command_execute,
+};
+use crate::http::routers::v1::at_tools::{
+    handle_v1_get_tools, handle_v1_tools_check_if_confirmation_needed, handle_v1_tools_execute,
+};
+
+use crate::http::routers::v1::chat_based_handlers::{
+    handle_v1_commit_message_from_diff, handle_v1_trajectory_compress,
+};
+use crate::http::routers::v1::git::handle_v1_git_commit;
+use crate::http::routers::v1::git_branches::{
+    handle_v1_git_branch_checkout, handle_v1_git_branch_create, handle_v1_git_branch_delete,
+    handle_v1_git_branch_rename, handle_v1_git_fetch, handle_v1_git_pull, handle_v1_git_push,
+};
+use crate::http::routers::v1::git_read::{
+    handle_v1_git_branches, handle_v1_git_commit_details, handle_v1_git_log, handle_v1_git_stage,
+    handle_v1_git_status, handle_v1_git_unstage,
+};
+use crate::http::routers::v1::git_write::{
+    handle_v1_git_commit_v2, handle_v1_git_file, handle_v1_git_rollback,
+};
+use crate::http::routers::v1::graceful_shutdown::handle_v1_graceful_shutdown;
+use crate::http::routers::v1::hooks::handle_v1_hooks_fire;
+use crate::http::routers::v1::links::handle_v1_links;
+use crate::http::routers::v1::lsp_like_handlers::{
+    handle_v1_lsp_did_change, handle_v1_lsp_add_folder, handle_v1_lsp_initialize,
+    handle_v1_lsp_remove_folder, handle_v1_set_active_document, handle_v1_git_branch_changed,
+};
+use crate::http::routers::v1::customization::handle_v1_customization;
+use crate::http::routers::v1::customization::handle_v1_config_path;
+use crate::http::routers::v1::gui_help_handlers::handle_v1_fullpath;
+use crate::http::routers::v1::sync_files::handle_v1_sync_files_extract_tar;
+use crate::http::routers::v1::system_prompt::handle_v1_prepend_system_prompt_and_maybe_more_initial_messages;
+
+use crate::http::routers::v1::codegraph_search::handle_v1_codegraph_search;
+use crate::http::routers::v1::knowledge_ops::{
+    handle_v1_knowledge_update_memory, handle_v1_knowledge_delete_memory,
+    handle_v1_knowledge_relink_memories,
+};
+use crate::http::routers::v1::file_edit_tools::handle_v1_file_edit_tool_dry_run;
+use crate::http::routers::v1::files::{
+    handle_v1_files_browse, handle_v1_files_open, handle_v1_files_read, handle_v1_files_write,
+};
+use crate::http::routers::v1::code_edit::handle_v1_code_edit;
+use crate::http::routers::v1::workspace::handle_v1_get_app_searchable_id;
+use crate::http::routers::v1::voice::{
+    handle_v1_voice_transcribe, handle_v1_voice_download, handle_v1_voice_stream_start,
+    handle_v1_voice_stream_chunk,
+};
+use crate::http::routers::v1::tasks::{
+    handle_create_task, handle_delete_task, handle_create_card_comment, handle_patch_board,
+    handle_create_card_comment_by_id, handle_set_planner_instructions, handle_update_task_status,
+    handle_update_task_meta, handle_delete_planner_chat,
+    handle_list_task_memories, handle_pin_task_memory, handle_archive_task_memory,
+    handle_task_memories_triage_done, handle_task_memory_facets, handle_get_task_document,
+    handle_create_task_document, handle_update_task_document, handle_append_task_document,
+    handle_delete_task_document, handle_pin_task_document, handle_history_task_document,
+};
+use crate::http::routers::v1::trajectory_ops::{
+    handle_transform_preview, handle_transform_apply, handle_mode_transition_apply,
+    handle_planner_from_transition, handle_llm_compress_preview, handle_llm_compress_apply,
+    handle_refresh_tools, handle_continue_chat,
+};
+use crate::http::routers::v1::project_configs::{
+    handle_v1_project_configs_rescan, handle_v1_project_configs_bootstrap,
+};
+use crate::http::routers::v1::worktrees::{
+    handle_v1_worktrees_cleanup, handle_v1_worktrees_cleanup_dry_run, handle_v1_worktrees_create,
+    handle_v1_worktrees_delete, handle_v1_worktrees_merge, handle_v1_worktrees_open,
+    handle_v1_worktrees_sync,
+};
+use crate::http::routers::v1::background_agents::{
+    handle_v1_background_agents_cancel, handle_v1_background_agents_message,
+};
+
+// Core's v1 router (`make_v1_router`) and the route modules other subsystems keep in core or in
+// refact-integrations-rt; their route sets join the router without this crate, and their old paths
+// stay valid here.
+pub use refact_integrations_rt::http::routers::v1::*;
+
+pub mod artifacts;
+mod ast;
+pub mod at_commands;
+pub mod at_tools;
+pub(crate) mod background_agents;
+pub mod bug_report;
+pub mod caps;
+pub mod chat_activity;
+pub mod chat_based_handlers;
+mod chat_modes;
+pub mod client_state;
+mod code_edit;
+pub mod code_intel;
+pub mod code_lens;
+pub mod codegraph_search;
+mod commands_marketplace;
+pub mod customization;
+pub mod customization_editor;
+pub mod engine_observation;
+pub(crate) mod event_bus;
+pub mod exec;
+pub mod ext_management;
+mod skill_author;
+mod ext_marketplace_sources;
+mod file_edit_tools;
+pub(crate) mod files;
+pub(crate) mod files_search;
+pub(crate) mod git;
+mod git_branches;
+pub(crate) mod git_read;
+mod git_write;
+pub mod graceful_shutdown;
+mod gui_help_handlers;
+pub(crate) mod hooks;
+pub mod knowledge_enrichment;
+pub mod knowledge_graph;
+pub mod knowledge_ops;
+pub mod legacy_code_completion;
+pub mod links;
+pub mod lsp_like_handlers;
+pub mod performance;
+mod plugins;
+pub mod privacy;
+pub(crate) mod project_configs;
+pub mod project_information;
+pub mod settings_config;
+pub mod setup_status;
+pub mod shell_policy;
+pub mod sidebar;
+mod skills_marketplace;
+pub mod stats;
+mod subagents_marketplace;
+pub mod sync_files;
+pub mod system_prompt;
+mod task_owner_recovery;
+pub mod tasks;
+pub mod trajectory_ops;
+pub mod voice;
+pub(crate) mod web_search_settings;
+pub mod work;
+mod workspace;
+pub mod worktrees;
+
+use crate::http::routers::v1::ext_management::{
+    handle_v1_ext_registry, handle_v1_ext_skill_get, handle_v1_ext_skill_put,
+    handle_v1_ext_skill_post, handle_v1_ext_skill_delete, handle_v1_ext_command_get,
+    handle_v1_ext_command_put, handle_v1_ext_command_post, handle_v1_ext_command_delete,
+    handle_v1_ext_hooks_get, handle_v1_ext_hooks_put, handle_v1_ext_hooks_delete_by_index,
+    handle_v1_ext_competitor_import_get, handle_v1_ext_competitor_import_post,
+};
+use crate::http::routers::v1::customization_editor::{
+    handle_v1_customization_get, handle_v1_customization_save, handle_v1_customization_create,
+    handle_v1_customization_delete,
+};
+use crate::http::routers::v1::project_information::{
+    handle_v1_project_information_save, handle_v1_project_information_preview,
+};
+use crate::http::routers::v1::stats::handle_v1_stats_llm_summary;
+use crate::http::routers::v1::plugins::{
+    handle_list_marketplaces, handle_add_marketplace, handle_delete_marketplace,
+    handle_list_marketplace_plugins, handle_install_plugin, handle_list_installed,
+    handle_uninstall_plugin,
+};
+use crate::http::routers::v1::ext_marketplace_sources::{
+    handle_v1_ext_marketplace_sources_get, handle_v1_ext_marketplace_sources_post,
+    handle_v1_ext_marketplace_sources_delete, handle_v1_ext_marketplace_sources_configure,
+    handle_v1_ext_marketplace_sources_refresh,
+};
+use crate::http::routers::v1::skills_marketplace::{
+    handle_v1_skill_catalogs_get, handle_v1_skill_source_inspect, handle_v1_skills_marketplace_get,
+    handle_v1_skills_marketplace_install, handle_v1_skills_marketplace_stage,
+    skill_update_stage, skill_update_decide,
+};
+use crate::http::routers::v1::commands_marketplace::{
+    handle_v1_commands_marketplace_get, handle_v1_commands_marketplace_install,
+};
+use crate::http::routers::v1::subagents_marketplace::{
+    handle_v1_subagents_marketplace_get, handle_v1_subagents_marketplace_install,
+};
+use crate::http::routers::v1::knowledge_enrichment::handle_v1_memory_enrichment_preview;
+
+
+
+/// Every route whose handler lives in this crate. `crate::install()` registers it with core's v1
+/// router (`refact_lsp::wiring::http`), which adds the route sets core keeps (chat, trajectories,
+/// tool jobs, providers and the route modules of other subsystems) and the shared layers.
+pub(crate) fn routes(router: Router<AppState>, _app_state: &AppState) -> Router<AppState> {
+    router
+        .merge(core_routes())
+        .merge(coordination_routes())
+        .merge(tools_routes())
+        .merge(lsp_routes())
+        .merge(ast_routes())
+        .merge(performance_routes())
+        .merge(project_configs_routes())
+        .merge(settings_routes())
+        .merge(privacy_routes())
+        .merge(worktrees_routes())
+        .merge(background_agents_routes())
+        .merge(at_commands_routes())
+        .merge(git_routes())
+        .merge(files_routes())
+        .merge(code_lens_routes())
+        .merge(sync_files_routes())
+        .merge(system_prompt_routes())
+        .merge(code_intel_routes())
+        .merge(knowledge_routes())
+        .merge(trajectories_routes())
+        .merge(chats_routes())
+        .merge(voice_routes())
+        .merge(tasks_routes())
+        .merge(project_information_routes())
+        .merge(exec_routes())
+        .merge(stats_routes())
+        .merge(extensions_routes())
+        .merge(marketplace_sources_routes())
+        .merge(marketplace_skills_routes())
+        .merge(marketplace_commands_routes())
+        .merge(marketplace_subagents_routes())
+        .merge(plugins_routes())
+        .merge(shell_policy_routes())
+        .merge(bug_report_routes())
+}
+
+fn core_routes() -> Router<AppState> {
+    Router::new()
+        .merge(event_bus::routes())
+        .merge(client_state::indexing_refresh_router())
+        .route(
+            "/providers/quotas/refresh",
+            post(crate::event_bus::providers::handle_v1_provider_quotas_refresh),
+        )
+        .route(
+            "/graceful-shutdown",
+            get(handle_v1_graceful_shutdown).post(handle_v1_graceful_shutdown),
+        )
+        .route("/catalog/caps/refresh", post(caps::handle_v1_caps_refresh))
+        .route(
+            "/code-completion",
+            post(legacy_code_completion::handle_legacy_code_completion),
+        )
+        .route("/config-path", get(handle_v1_config_path))
+        .route("/customization", get(handle_v1_customization))
+        .route(
+            "/customization/:kind/:id",
+            get(handle_v1_customization_get)
+                .put(handle_v1_customization_save)
+                .delete(handle_v1_customization_delete),
+        )
+        .route("/customization/:kind", post(handle_v1_customization_create))
+        .route("/links", post(handle_v1_links))
+        .route(
+            "/get-app-searchable-id",
+            get(handle_v1_get_app_searchable_id),
+        )
+        .route(
+            "/commit-message-from-diff",
+            post(handle_v1_commit_message_from_diff),
+        )
+        .route("/hooks/fire", post(handle_v1_hooks_fire))
+}
+
+fn coordination_routes() -> Router<AppState> {
+    Router::new().route("/work/provenance", delete(work::forget_provenance))
+}
+
+fn tools_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/tools",
+            get(handle_v1_get_tools).post(handle_v1_post_tools),
+        )
+        .route(
+            "/tools-check-if-confirmation-needed",
+            post(handle_v1_tools_check_if_confirmation_needed),
+        )
+        .route("/tools-execute", post(handle_v1_tools_execute))
+}
+
+fn lsp_routes() -> Router<AppState> {
+    Router::new()
+        .route("/lsp-initialize", post(handle_v1_lsp_initialize))
+        .route("/lsp-did-changed", post(handle_v1_lsp_did_change))
+        .route("/lsp-add-folder", post(handle_v1_lsp_add_folder))
+        .route("/lsp-remove-folder", post(handle_v1_lsp_remove_folder))
+        .route("/git-branch-changed", post(handle_v1_git_branch_changed))
+        .route(
+            "/lsp-set-active-document",
+            post(handle_v1_set_active_document),
+        )
+}
+
+fn ast_routes() -> Router<AppState> {
+    Router::new()
+        .route("/ast-file-symbols", post(handle_v1_ast_file_symbols))
+        .route("/ast-file-dump", post(handle_v1_ast_file_dump))
+}
+
+fn performance_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/performance/telemetry",
+            post(performance::handle_v1_performance_telemetry_post),
+        )
+        .route(
+            "/performance/telemetry/reset",
+            post(performance::handle_v1_performance_telemetry_reset),
+        )
+}
+
+fn project_configs_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/project-configs/rescan",
+            post(handle_v1_project_configs_rescan),
+        )
+        .route(
+            "/project-configs/bootstrap",
+            post(handle_v1_project_configs_bootstrap),
+        )
+}
+
+fn settings_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/web-search-settings",
+            post(web_search_settings::post_settings),
+        )
+        .route(
+            "/web-search-settings/test",
+            post(web_search_settings::test_settings),
+        )
+        .route(
+            "/indexing-settings",
+            post(settings_config::handle_v1_indexing_settings_post),
+        )
+        .route(
+            "/skills/settings",
+            post(settings_config::handle_v1_skills_settings_post),
+        )
+        .route(
+            "/coordination-settings",
+            post(settings_config::handle_v1_coordination_settings_post),
+        )
+}
+
+fn privacy_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/privacy/policy",
+            post(privacy::handle_v1_privacy_policy_post),
+        )
+}
+
+fn worktrees_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/worktrees",
+            post(handle_v1_worktrees_create)
+                .fallback(|| async { axum::http::StatusCode::NOT_FOUND }),
+        )
+        .route(
+            "/worktrees/cleanup-dry-run",
+            post(handle_v1_worktrees_cleanup_dry_run),
+        )
+        .route("/worktrees/cleanup", post(handle_v1_worktrees_cleanup))
+        .route(
+            "/worktrees/:id",
+            delete(handle_v1_worktrees_delete)
+                .fallback(|| async { axum::http::StatusCode::NOT_FOUND }),
+        )
+        .route("/worktrees/:id/merge", post(handle_v1_worktrees_merge))
+        .route("/worktrees/:id/sync", post(handle_v1_worktrees_sync))
+        .route("/worktrees/:id/open", post(handle_v1_worktrees_open))
+}
+
+fn background_agents_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/background-agents/:agent_id/cancel",
+            post(handle_v1_background_agents_cancel),
+        )
+        .route(
+            "/background-agents/:agent_id/message",
+            post(handle_v1_background_agents_message),
+        )
+}
+
+fn at_commands_routes() -> Router<AppState> {
+    Router::new()
+        .route("/at-command-completion", post(handle_v1_command_completion))
+        .route("/at-command-preview", post(handle_v1_command_preview))
+        .route("/at-command-execute", post(handle_v1_at_command_execute))
+        .route("/fullpath", post(handle_v1_fullpath))
+}
+
+fn git_routes() -> Router<AppState> {
+    Router::new()
+        .route("/git-commit", post(handle_v1_git_commit))
+        .route("/git/status", get(handle_v1_git_status))
+        .route("/git/log", get(handle_v1_git_log))
+        .route("/git/branches", get(handle_v1_git_branches))
+        .route("/git/stage", post(handle_v1_git_stage))
+        .route("/git/unstage", post(handle_v1_git_unstage))
+        .route(
+            "/git/commit",
+            get(handle_v1_git_commit_details).post(handle_v1_git_commit_v2),
+        )
+        .route("/git/rollback", post(handle_v1_git_rollback))
+        .route("/git/file", get(handle_v1_git_file))
+        .route("/git/branch/checkout", post(handle_v1_git_branch_checkout))
+        .route("/git/branch/create", post(handle_v1_git_branch_create))
+        .route("/git/branch/rename", post(handle_v1_git_branch_rename))
+        .route("/git/branch/delete", post(handle_v1_git_branch_delete))
+        .route("/git/fetch", post(handle_v1_git_fetch))
+        .route("/git/pull", post(handle_v1_git_pull))
+        .route("/git/push", post(handle_v1_git_push))
+}
+
+fn files_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/file_edit_tool_dry_run",
+            post(handle_v1_file_edit_tool_dry_run),
+        )
+        .route("/files/read", get(handle_v1_files_read))
+        .route("/files/open", post(handle_v1_files_open))
+        .route("/files/browse", post(handle_v1_files_browse))
+        .route("/files/write", post(handle_v1_files_write))
+        .route("/code-edit", post(handle_v1_code_edit))
+}
+
+fn code_lens_routes() -> Router<AppState> {
+    Router::new().route("/code-lens", post(handle_v1_code_lens))
+}
+
+fn sync_files_routes() -> Router<AppState> {
+    Router::new().route(
+        "/sync-files-extract-tar",
+        post(handle_v1_sync_files_extract_tar),
+    )
+}
+
+fn system_prompt_routes() -> Router<AppState> {
+    Router::new().route(
+        "/prepend-system-prompt-and-maybe-more-initial-messages",
+        post(handle_v1_prepend_system_prompt_and_maybe_more_initial_messages),
+    )
+}
+
+fn code_intel_routes() -> Router<AppState> {
+    Router::new()
+        .route("/codegraph-search", post(handle_v1_codegraph_search))
+        .route("/code-intel/overview", get(handle_v1_code_intel_overview))
+        .route("/code-intel/health", get(handle_v1_code_intel_health))
+        .route("/code-intel/pr-blast", post(handle_v1_code_intel_pr_blast))
+        .route(
+            "/code-intel/security-scan",
+            post(handle_v1_code_intel_security_scan),
+        )
+}
+
+fn knowledge_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/knowledge/update-memory",
+            post(handle_v1_knowledge_update_memory),
+        )
+        .route("/knowledge/read-memory", post(knowledge_graph::read_memory))
+        .route(
+            "/knowledge/delete-memory",
+            post(handle_v1_knowledge_delete_memory),
+        )
+        .route(
+            "/knowledge/relink-memories",
+            post(handle_v1_knowledge_relink_memories),
+        )
+}
+
+fn trajectories_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/trajectory-settings",
+            post(settings_config::handle_v1_trajectory_settings_post),
+        )
+        .route("/trajectory-compress", post(handle_v1_trajectory_compress))
+        .route("/trajectory/refresh-tools", post(handle_refresh_tools))
+}
+
+fn chats_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/chats/:chat_id/memory-enrichment/preview",
+            post(handle_v1_memory_enrichment_preview),
+        )
+        .route(
+            "/chats/:chat_id/trajectory/transform/preview",
+            post(handle_transform_preview),
+        )
+        .route(
+            "/chats/:chat_id/trajectory/llm-compress/preview",
+            post(handle_llm_compress_preview),
+        )
+        .route(
+            "/chats/:chat_id/trajectory/llm-compress/apply",
+            post(handle_llm_compress_apply),
+        )
+        .route(
+            "/chats/:chat_id/trajectory/transform/apply",
+            post(handle_transform_apply),
+        )
+        .route(
+            "/chats/:chat_id/trajectory/mode-transition/apply",
+            post(handle_mode_transition_apply),
+        )
+        .route(
+            "/chats/:chat_id/trajectory/continue",
+            post(handle_continue_chat),
+        )
+}
+
+fn voice_routes() -> Router<AppState> {
+    Router::new()
+        .route("/voice/transcribe", post(handle_v1_voice_transcribe))
+        .route("/voice/download", post(handle_v1_voice_download))
+        .route(
+            "/voice/stream/:session_id/start",
+            post(handle_v1_voice_stream_start),
+        )
+        .route(
+            "/voice/stream/:session_id/chunk",
+            post(handle_v1_voice_stream_chunk),
+        )
+}
+
+fn tasks_routes() -> Router<AppState> {
+    Router::new()
+        .route("/tasks", post(handle_create_task))
+        .route("/tasks/:task_id", delete(handle_delete_task))
+        .route("/tasks/:task_id/status", post(handle_update_task_status))
+        .route("/tasks/:task_id/meta", patch(handle_update_task_meta))
+        .route("/task/:task_id/memories", get(handle_list_task_memories))
+        .route(
+            "/task/:task_id/memories/facets",
+            get(handle_task_memory_facets),
+        )
+        .route(
+            "/task/:task_id/memories/triage-done",
+            post(handle_task_memories_triage_done),
+        )
+        .route(
+            "/task/:task_id/memories/:filename/pin",
+            post(handle_pin_task_memory),
+        )
+        .route(
+            "/task/:task_id/memories/:filename/archive",
+            post(handle_archive_task_memory),
+        )
+        .route(
+            "/task/:task_id/documents",
+            post(handle_create_task_document),
+        )
+        .route(
+            "/task/:task_id/documents/:slug",
+            get(handle_get_task_document)
+                .put(handle_update_task_document)
+                .delete(handle_delete_task_document),
+        )
+        .route(
+            "/task/:task_id/documents/:slug/append",
+            post(handle_append_task_document),
+        )
+        .route(
+            "/task/:task_id/documents/:slug/pin",
+            post(handle_pin_task_document),
+        )
+        .route(
+            "/task/:task_id/documents/:slug/history",
+            get(handle_history_task_document),
+        )
+        .route("/tasks/:task_id/board", post(handle_patch_board))
+        .route(
+            "/tasks/:task_id/board/owner-recovery",
+            get(task_owner_recovery::status).post(task_owner_recovery::apply),
+        )
+        .route(
+            "/tasks/:task_id/board/owner-recovery/preview",
+            post(task_owner_recovery::preview),
+        )
+        .route(
+            "/tasks/:task_id/board/provenance-repair/preview",
+            post(task_owner_recovery::preview_provenance),
+        )
+        .route(
+            "/tasks/:task_id/board/provenance-repair",
+            post(task_owner_recovery::apply_provenance),
+        )
+        .route(
+            "/tasks/:task_id/cards/:card_id/comments",
+            post(handle_create_card_comment),
+        )
+        .route(
+            "/tasks/:task_id/cards/comments",
+            post(handle_create_card_comment_by_id),
+        )
+        .route(
+            "/tasks/:task_id/planner-instructions",
+            axum::routing::put(handle_set_planner_instructions),
+        )
+        .route(
+            "/tasks/:task_id/planner-chats/:chat_id",
+            delete(handle_delete_planner_chat),
+        )
+        .route(
+            "/tasks/:task_id/planner-chats/from-transition",
+            post(handle_planner_from_transition),
+        )
+}
+
+fn project_information_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/project-information",
+            post(handle_v1_project_information_save),
+        )
+        .route(
+            "/project-information/preview",
+            post(handle_v1_project_information_preview),
+        )
+}
+
+fn exec_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/artifacts/resolve",
+            get(artifacts::handle_v1_artifacts_resolve),
+        )
+        .route("/exec/spawn", post(exec::handle_v1_exec_spawn))
+        .route("/exec/:process_id/kill", post(exec::handle_v1_exec_kill))
+        .route(
+            "/exec/:process_id/resize",
+            post(exec::handle_v1_exec_resize),
+        )
+        .route("/exec/:process_id/stdin", post(exec::handle_v1_exec_stdin))
+}
+
+fn stats_routes() -> Router<AppState> {
+    Router::new().route("/stats/llm/summary", get(handle_v1_stats_llm_summary))
+}
+
+fn extensions_routes() -> Router<AppState> {
+    Router::new()
+        .route("/ext/registry", get(handle_v1_ext_registry))
+        .route("/chats/:chat_id/skill-diagnostics", get(crate::ext::skill_load_diagnostics::handle))
+        .route("/ext/skills", post(handle_v1_ext_skill_post))
+        .route(
+            "/ext/skills/:name/evaluate",
+            post(skill_author::evaluate_skill)
+                .layer(axum::extract::DefaultBodyLimit::max(skill_author::MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/ext/skills/:name",
+            get(handle_v1_ext_skill_get)
+                .put(handle_v1_ext_skill_put)
+                .delete(handle_v1_ext_skill_delete),
+        )
+        .route("/ext/commands", post(handle_v1_ext_command_post))
+        .route(
+            "/ext/commands/:name",
+            get(handle_v1_ext_command_get)
+                .put(handle_v1_ext_command_put)
+                .delete(handle_v1_ext_command_delete),
+        )
+        .route(
+            "/ext/hooks",
+            get(handle_v1_ext_hooks_get).put(handle_v1_ext_hooks_put),
+        )
+        .route(
+            "/ext/competitor-import",
+            get(handle_v1_ext_competitor_import_get).post(handle_v1_ext_competitor_import_post),
+        )
+        .route(
+            "/ext/hooks/:index",
+            delete(handle_v1_ext_hooks_delete_by_index),
+        )
+        .route(
+            "/ext/marketplace/sources",
+            get(handle_v1_ext_marketplace_sources_get).post(handle_v1_ext_marketplace_sources_post),
+        )
+        .route(
+            "/ext/marketplace/sources/:id",
+            delete(handle_v1_ext_marketplace_sources_delete),
+        )
+        .route(
+            "/ext/marketplace/sources/:id/configure",
+            post(handle_v1_ext_marketplace_sources_configure),
+        )
+        .route(
+            "/ext/marketplace/sources/:id/refresh",
+            post(handle_v1_ext_marketplace_sources_refresh),
+        )
+}
+
+fn marketplace_sources_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/skills_marketplace/sources",
+            get(handle_v1_ext_marketplace_sources_get).post(handle_v1_ext_marketplace_sources_post),
+        )
+        .route(
+            "/skills_marketplace/sources/:id",
+            delete(handle_v1_ext_marketplace_sources_delete),
+        )
+        .route(
+            "/skills_marketplace/sources/:id/configure",
+            post(handle_v1_ext_marketplace_sources_configure),
+        )
+        .route(
+            "/commands_marketplace/sources",
+            get(handle_v1_ext_marketplace_sources_get).post(handle_v1_ext_marketplace_sources_post),
+        )
+        .route(
+            "/commands_marketplace/sources/:id",
+            delete(handle_v1_ext_marketplace_sources_delete),
+        )
+        .route(
+            "/commands_marketplace/sources/:id/configure",
+            post(handle_v1_ext_marketplace_sources_configure),
+        )
+        .route(
+            "/subagents_marketplace/sources",
+            get(handle_v1_ext_marketplace_sources_get).post(handle_v1_ext_marketplace_sources_post),
+        )
+        .route(
+            "/subagents_marketplace/sources/:id",
+            delete(handle_v1_ext_marketplace_sources_delete),
+        )
+        .route(
+            "/subagents_marketplace/sources/:id/configure",
+            post(handle_v1_ext_marketplace_sources_configure),
+        )
+        .route("/skills_marketplace", get(handle_v1_skills_marketplace_get))
+        .route(
+            "/skills_marketplace/install",
+            post(handle_v1_skills_marketplace_install),
+        )
+        .route(
+            "/commands_marketplace",
+            get(handle_v1_commands_marketplace_get),
+        )
+        .route(
+            "/commands_marketplace/install",
+            post(handle_v1_commands_marketplace_install),
+        )
+        .route(
+            "/subagents_marketplace",
+            get(handle_v1_subagents_marketplace_get),
+        )
+        .route(
+            "/subagents_marketplace/install",
+            post(handle_v1_subagents_marketplace_install),
+        )
+}
+
+fn marketplace_skills_routes() -> Router<AppState> {
+    Router::new()
+        .route("/skills/marketplace", get(handle_v1_skills_marketplace_get))
+        .route("/skills/marketplace/catalogs", get(handle_v1_skill_catalogs_get))
+        .route("/skills/marketplace/inspect", post(handle_v1_skill_source_inspect))
+        .route("/skills/marketplace/stage", post(handle_v1_skills_marketplace_stage))
+        .route("/skills/update/stage", post(skill_update_stage))
+        .route("/skills/update/decide", post(skill_update_decide))
+        .route("/skills/temporary/:chat_id", get(skills_marketplace::temporary_list))
+        .route("/skills/temporary/:chat_id/stage", post(skills_marketplace::temporary_stage))
+        .route("/skills/temporary/:chat_id/enable", post(skills_marketplace::temporary_enable))
+        .route("/skills/temporary/:chat_id/stage-save", post(skills_marketplace::temporary_stage_save))
+        .route("/skills/temporary/:chat_id/save", post(skills_marketplace::temporary_save))
+        .route("/skills/temporary/:chat_id/tools", post(skills_marketplace::temporary_tools))
+        .route(
+            "/skills/marketplace/install",
+            post(handle_v1_skills_marketplace_install),
+        )
+}
+
+fn marketplace_commands_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/commands/marketplace",
+            get(handle_v1_commands_marketplace_get),
+        )
+        .route(
+            "/commands/marketplace/install",
+            post(handle_v1_commands_marketplace_install),
+        )
+}
+
+fn marketplace_subagents_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/subagents/marketplace",
+            get(handle_v1_subagents_marketplace_get),
+        )
+        .route(
+            "/subagents/marketplace/install",
+            post(handle_v1_subagents_marketplace_install),
+        )
+}
+
+fn plugins_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/plugins/marketplaces",
+            get(handle_list_marketplaces).post(handle_add_marketplace),
+        )
+        .route(
+            "/plugins/marketplaces/:name",
+            delete(handle_delete_marketplace),
+        )
+        .route(
+            "/plugins/marketplace/:name/plugins",
+            get(handle_list_marketplace_plugins),
+        )
+        .route("/plugins/install", post(handle_install_plugin))
+        .route("/plugins/installed", get(handle_list_installed))
+        .route("/plugins/installed/:name", delete(handle_uninstall_plugin))
+}
+
+fn shell_policy_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/shell-policy",
+            get(shell_policy::handle_v1_shell_policy_get)
+                .post(shell_policy::handle_v1_shell_policy_post),
+        )
+        .route(
+            "/shell-policy/test",
+            post(shell_policy::handle_v1_shell_policy_test),
+        )
+        .route(
+            "/shell-policy/audit",
+            get(shell_policy::handle_v1_shell_policy_audit),
+        )
+}
+
+fn bug_report_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/bug-report/context",
+            get(bug_report::handle_v1_bug_report_context),
+        )
+        .route(
+            "/bug-report/logs",
+            get(bug_report::handle_v1_bug_report_logs),
+        )
+        .route(
+            "/bug-report/errors",
+            get(bug_report::handle_v1_bug_report_errors),
+        )
+        .route(
+            "/bug-report/bundle",
+            post(bug_report::handle_v1_bug_report_bundle),
+        )
+}
+
+#[cfg(test)]
+mod router_tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    use super::make_v1_router;
+    use crate::app_state::AppState;
+
+    #[tokio::test]
+    async fn v1_router_routes_each_domain_and_keeps_shared_layers() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let mut sources =
+            crate::ext::extensions_marketplace::load_all_sources(&app.paths.config_dir)
+                .await
+                .unwrap();
+        for source in &mut sources {
+            source.enabled = matches!(
+                source.source_kind,
+                crate::ext::extensions_marketplace::MarketplaceSourceKind::BuiltinEmbedded
+            );
+        }
+        crate::ext::extensions_marketplace::save_sources_db(
+            &app.paths.config_dir,
+            &crate::ext::extensions_marketplace::ExtensionsMarketplaceSourcesDb {
+                sources,
+            },
+        )
+        .await
+        .unwrap();
+        let router = make_v1_router(app.clone()).with_state(app);
+        let routes = [
+            ("GET", "/event-bus"),
+            ("POST", "/indexing/refresh"),
+            ("GET", "/bug-report/context"),
+            ("GET", "/tools"),
+            ("POST", "/lsp-initialize"),
+            ("POST", "/performance/telemetry"),
+            ("POST", "/performance/telemetry/reset"),
+            ("POST", "/browser-settings"),
+            ("POST", "/worktrees"),
+            ("GET", "/git/status"),
+            ("GET", "/files/read"),
+            ("POST", "/at-command-completion"),
+            ("POST", "/code-lens"),
+            ("POST", "/sync-files-extract-tar"),
+            (
+                "POST",
+                "/prepend-system-prompt-and-maybe-more-initial-messages",
+            ),
+            ("POST", "/codegraph-search"),
+            ("GET", "/trajectories/all"),
+            ("POST", "/voice/stream/smoke/start"),
+            ("POST", "/voice/stream/smoke/chunk"),
+            ("GET", "/scheduler/cron"),
+            ("POST", "/scheduler/automation"),
+            ("PUT", "/scheduler/automation/test"),
+            ("DELETE", "/scheduler/automation/test"),
+            ("POST", "/scheduler/automation/test/control"),
+            ("GET", "/stats/llm/summary"),
+            ("GET", "/ext/registry"),
+            ("GET", "/skills_marketplace"),
+            ("GET", "/skills/marketplace"),
+            ("GET", "/skills/marketplace/catalogs?provider=openai-plugins"),
+            ("GET", "/commands/marketplace"),
+            ("GET", "/subagents/marketplace"),
+            ("GET", "/plugins/installed"),
+            ("GET", "/shell-policy"),
+        ];
+
+        for (method, uri) in routes {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+            assert_ne!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {uri}"
+            );
+        }
+
+        for (method, uri) in [
+            ("GET", "/ping"),
+            ("GET", "/caps"),
+            ("GET", "/build_info"),
+            ("GET", "/engine/identity"),
+            ("GET", "/chats/live"),
+            ("GET", "/client-state/subscribe"),
+            ("POST", "/client-state/indexing/refresh"),
+            ("GET", "/chats/subscribe"),
+            ("GET", "/chats/subscribe-many"),
+            ("GET", "/sidebar/subscribe"),
+            ("POST", "/gui/subscribe"),
+            ("GET", "/trajectories"),
+            ("GET", "/tasks"),
+            ("GET", "/chats/activity"),
+            ("GET", "/background-agents"),
+            ("GET", "/chats/known-chat/skills-status"),
+            ("GET", "/integrations"),
+            ("GET", "/integrations-filtered/mcp"),
+            ("GET", "/mcp/project-config"),
+            ("GET", "/model-capabilities"),
+            ("GET", "/model-supported"),
+            ("GET", "/chat-modes"),
+            ("GET", "/slash-commands"),
+            ("GET", "/setup/status"),
+            ("GET", "/hooks"),
+            ("GET", "/rag-status"),
+            ("GET", "/ast-status"),
+            ("GET", "/codegraph-status"),
+            ("GET", "/file-index-status"),
+            ("GET", "/knowledge-graph"),
+            ("GET", "/files/tree"),
+            ("GET", "/worktrees"),
+            ("GET", "/mcp-server-info"),
+            ("GET", "/mcp/oauth/status"),
+            ("GET", "/mcp/interactions"),
+            ("GET", "/tasks/known-task/board/ready"),
+            ("GET", "/tasks/known-task/goal"),
+            ("GET", "/tasks/known-task/trajectories/planner"),
+            ("GET", "/chats/known-chat/tool-jobs/known-job"),
+            ("GET", "/python/workspace"),
+            ("GET", "/voice/status"),
+            ("GET", "/voice/stream/smoke/subscribe"),
+            ("GET", "/exec/list"),
+            ("GET", "/exec/smoke/read"),
+            ("GET", "/exec/smoke/subscribe"),
+            ("POST", "/browser/status"),
+            ("POST", "/browser/element-pick/result"),
+            ("POST", "/browser/annotate/result"),
+            ("POST", "/browser/project/status"),
+            ("POST", "/browser/project/frame"),
+            ("POST", "/browser/project/frames/subscribe"),
+            ("GET", "/privacy/status"),
+            ("GET", "/models"),
+            ("GET", "/project-configs"),
+            ("GET", "/providers/example/models"),
+            ("GET", "/providers/example/usage"),
+            ("GET", "/providers/example/quota"),
+            ("GET", "/openrouter/health"),
+            ("GET", "/openrouter/account-info"),
+            ("GET", "/google-gemini/health"),
+            ("GET", "/buddy"),
+            ("GET", "/buddy/activities"),
+            ("GET", "/buddy/diagnostics"),
+            ("GET", "/buddy/briefing"),
+            ("GET", "/buddy/speech-decisions"),
+            ("GET", "/buddy/pulse"),
+            ("GET", "/buddy/opportunities"),
+            ("GET", "/buddy/receipts"),
+            ("GET", "/buddy/native-work"),
+            ("GET", "/buddy/attention"),
+            ("GET", "/buddy/decisions/current"),
+            ("GET", "/buddy/approvals/current"),
+            ("GET", "/buddy/approvals/chat/outcomes/request"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let expected = if uri == "/tasks" {
+                StatusCode::METHOD_NOT_ALLOWED
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(response.status(), expected, "{method} {uri}");
+        }
+        for uri in [
+            "/performance/telemetry",
+            "/web-search-settings",
+            "/indexing-settings",
+            "/skills/settings",
+            "/coordination-settings",
+            "/browser-settings",
+            "/privacy/policy",
+            "/trajectory-settings",
+            "/project-information",
+            "/defaults",
+            "/project-defaults",
+            "/customization/registry",
+            "/tasks/subscribe",
+            "/tasks/known-task",
+            "/tasks/known-task/board",
+            "/tasks/known-task/planner-instructions",
+            "/task/known-task/documents",
+        ] {
+            let response = router
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "GET {uri}"
+            );
+        }
+
+        for body in ["", "not JSON", r#"{"stream":true,"model":"missing"}"#] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/code-completion")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: serde_json::Value =
+                serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                    .unwrap();
+            assert_eq!(
+                value,
+                serde_json::json!({
+                    "choices": [{"index": 0, "code_completion": "", "finish_reason": "stop"}],
+                    "created": 0.0, "model": "", "cached": false,
+                })
+            );
+        }
+
+        for (method, uri) in [
+            ("POST", "/code-completion-prompt"),
+            ("POST", "/vdb-search"),
+            ("GET", "/vdb-status"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+        }
+
+        let wrong_method = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/event-bus")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+        // Buddy's routes, which `refact_buddy::install()` adds, are checked in refact-buddy
+        // (`buddy::routes::tests`).
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn automation_router_accepts_any_origin_or_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"),
+            dir.path().join("config"),
+        )
+        .await;
+        let cmdline = &mut std::sync::Arc::get_mut(&mut gcx).unwrap().cmdline;
+        cmdline.daemon_auth_token = Some("automation-router-token".into());
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+        let app = AppState::from_gcx(gcx).await;
+        let runtime = crate::scheduler::automation_api::active(&app)
+            .await
+            .unwrap();
+        let definition = serde_json::json!({"schema_version":1,"id":"private-automation","revision":1,
+            "owner":{"kind":"project"},"description":"private automation","enabled":false,
+            "trigger":{"kind":"continuous"},"action":{"kind":"collect","driver":{"type":"manual"}},
+            "deliveries":[],"lifecycle":{"kind":"on_demand"},
+            "policy":{"idempotent":false,"max_pending_events":10,"max_event_bytes":1024}});
+        let initial = runtime
+            .save(0, vec![serde_json::from_value(definition).unwrap()])
+            .await
+            .unwrap();
+        assert_eq!(initial.definitions.len(), 1);
+        let revision =
+            serde_json::json!({"expected_catalog_revision":initial.revision,"expected_revision":1});
+        let router = make_v1_router(app.clone()).with_state(app.clone());
+        let (status, body) = automation_request(
+            &router,
+            "DELETE",
+            "/scheduler/automation/private-automation",
+            revision,
+            None,
+            Some("192.0.2.7:7"),
+            Some("http://evil.example"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["removed"], true);
+        assert!(runtime.list().unwrap().definitions.is_empty());
+        runtime.shutdown().await;
+        runtime.sources.shutdown().await;
+    }
+
+    async fn automation_request(
+        router: &axum::Router,
+        method: &str,
+        uri: &str,
+        body: serde_json::Value,
+        token: Option<&str>,
+        peer: Option<&str>,
+        origin: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:8001")
+            .header("content-type", "application/json");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        let mut request = request.body(Body::from(body.to_string())).unwrap();
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                peer.parse::<std::net::SocketAddr>().unwrap(),
+            ));
+        }
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+}

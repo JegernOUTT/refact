@@ -93,16 +93,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_engine_refuses_to_start_without_the_python_tool() {
-        let cmdline = crate::global_context::CommandLine::from_iter_safe(["refact-lsp"]).unwrap();
-        let error = crate::run_engine(cmdline, false).await.unwrap_err();
-        // Core's tests install no subsystem, so the diagnostic names the builtin tools and the
-        // integrations runtime too.
-        assert_eq!(error, crate::wiring::tests::nothing_installed());
-        assert!(error.starts_with(&require_installed().unwrap_err()), "{error}");
-    }
-
-    #[tokio::test]
     async fn python_call_without_runtime_is_a_clear_tool_error() {
         let (_dir, _app, ccx) = crate::tools::tool_python::tests::fixture().await;
         let args = HashMap::from([("code".to_string(), Value::from("1 + 1"))]);

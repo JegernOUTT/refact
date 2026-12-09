@@ -12,13 +12,16 @@ pub(crate) use refact_lsp::{
     runtime_settings, scheduler, stats, subchat, tasks, tool_jobs, version, voice, worktrees,
     yaml_configs,
 };
-// Core's HTTP layer and providers with the integration handlers, and the integrations themselves.
-pub(crate) use refact_integrations_rt::{http, integrations, providers};
+// Core's providers with the LiteLLM MCP gateway, and the integrations themselves.
+pub(crate) use refact_integrations_rt::{integrations, providers};
 pub(crate) use refact_buddy::buddy;
 // Core's agent modules with the background-agent runtime.
 pub(crate) use refact_agents_rt::agents;
 #[cfg(test)]
 pub(crate) use refact_lsp::{attention, test_paths};
+// Core's HTTP layer with the integration and server handlers whose helpers the engine functions
+// call.
+pub(crate) use refact_server::http;
 
 pub mod python_tool;
 #[cfg(test)]
@@ -93,7 +96,7 @@ pub fn install() {
 
 /// What the engines in this crate's tests need from a binary: this crate's runtime, the builtin
 /// tools, without which core cannot build a tool catalog, the integrations runtime, the
-/// background-agent runtime and Buddy.
+/// background-agent runtime, Buddy and the HTTP server.
 #[cfg(test)]
 pub(crate) fn install_for_tests() {
     install();
@@ -101,6 +104,7 @@ pub(crate) fn install_for_tests() {
     refact_integrations_rt::install();
     refact_agents_rt::install();
     refact_buddy::install();
+    refact_server::install();
 }
 
 #[cfg(test)]
@@ -112,11 +116,12 @@ mod install_tests {
         assert_eq!(refact_lsp::wiring::python::require_installed(), Ok(()));
         assert!(refact_lsp::wiring::python::hooks().is_some());
         // The engine's startup check also needs the builtin tools, the integrations runtime, the
-        // background-agent runtime and Buddy, which every binary installs.
+        // background-agent runtime, Buddy and the HTTP server, which every binary installs.
         refact_tools::install();
         refact_integrations_rt::install();
         refact_agents_rt::install();
         refact_buddy::install();
+        refact_server::install();
         assert_eq!(refact_lsp::wiring::require_installed(), Ok(()));
     }
 

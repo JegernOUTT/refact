@@ -1,0 +1,1978 @@
+# The engine's HTTP route table at main 69323bfab, before the server split: for every candidate
+# path (every `.route(...)` path literal in src/ under each router prefix), the response to a TRACE
+# probe: missing (the 404 fallback) or routed, the status and the methods the route allows.
+# Regenerate only for an intended route change.
+/	routed	405	GET,HEAD
+/.well-known/oauth-authorization-server	missing	404	
+/apps/commands	missing	404	
+/apps/x/document	missing	404	
+/artifacts/resolve	missing	404	
+/ast-file-dump	missing	404	
+/ast-file-symbols	missing	404	
+/at-command-completion	missing	404	
+/at-command-execute	missing	404	
+/at-command-preview	missing	404	
+/auth	missing	404	
+/auth/callback	routed	405	GET,HEAD
+/auth/respond	missing	404	
+/background-agents/x/cancel	missing	404	
+/background-agents/x/message	missing	404	
+/botsecret-token/sendMessage	missing	404	
+/browser-settings	missing	404	
+/browser-settings/reveal-launch	missing	404	
+/browser/accessibility	missing	404	
+/browser/action	missing	404	
+/browser/annotate/clear	missing	404	
+/browser/annotate/start	missing	404	
+/browser/context	missing	404	
+/browser/context/commit	missing	404	
+/browser/curl	missing	404	
+/browser/dom-snapshot	missing	404	
+/browser/element-pick	missing	404	
+/browser/element-pick/cancel	missing	404	
+/browser/eval	missing	404	
+/browser/handoff	missing	404	
+/browser/inject-css	missing	404	
+/browser/project	missing	404	
+/browser/project/input	missing	404	
+/browser/project/navigate	missing	404	
+/browser/project/resize	missing	404	
+/browser/project/start	missing	404	
+/browser/project/tab	missing	404	
+/browser/project/viewer/release	missing	404	
+/browser/record-animation	missing	404	
+/browser/remove-css	missing	404	
+/browser/screenshot	missing	404	
+/browser/start	missing	404	
+/browser/stop	missing	404	
+/buddy/actions/draft	missing	404	
+/buddy/actions/execute	missing	404	
+/buddy/actions/grant	missing	404	
+/buddy/actions/prepare	missing	404	
+/buddy/actions/preview	missing	404	
+/buddy/actions/rights	missing	404	
+/buddy/actions/undo	missing	404	
+/buddy/approvals/x/response	missing	404	
+/buddy/artifacts/x	missing	404	
+/buddy/artifacts/x/revisions	missing	404	
+/buddy/care	missing	404	
+/buddy/companion/x	missing	404	
+/buddy/conversations	missing	404	
+/buddy/conversations/setup	missing	404	
+/buddy/decisions/questions/x/x	missing	404	
+/buddy/diagnostics/collect	missing	404	
+/buddy/drafts/agents_md	missing	404	
+/buddy/drafts/command	missing	404	
+/buddy/drafts/defaults	missing	404	
+/buddy/drafts/hook	missing	404	
+/buddy/drafts/mode	missing	404	
+/buddy/drafts/pulse_report	missing	404	
+/buddy/drafts/skill	missing	404	
+/buddy/drafts/subagent	missing	404	
+/buddy/drafts/x	missing	404	
+/buddy/editorial/claim	missing	404	
+/buddy/editorial/feedback	missing	404	
+/buddy/executions/x	missing	404	
+/buddy/executions/x/recover	missing	404	
+/buddy/frontend-error	missing	404	
+/buddy/grants/x/revoke	missing	404	
+/buddy/improvement/artifacts/inspect	missing	404	
+/buddy/improvement/attempts	missing	404	
+/buddy/improvement/candidates	missing	404	
+/buddy/improvement/candidates/x	missing	404	
+/buddy/improvement/candidates/x/activate	missing	404	
+/buddy/improvement/candidates/x/activation-check	missing	404	
+/buddy/improvement/candidates/x/evaluate	missing	404	
+/buddy/improvement/candidates/x/proofs	missing	404	
+/buddy/improvement/candidates/x/spawn	missing	404	
+/buddy/improvement/evaluations	missing	404	
+/buddy/improvement/evaluations/x	missing	404	
+/buddy/improvement/evaluations/x/cancel	missing	404	
+/buddy/improvement/inspect	missing	404	
+/buddy/improvement/specs	missing	404	
+/buddy/investigation-context	missing	404	
+/buddy/issues/create	missing	404	
+/buddy/operator/diagnostics	missing	404	
+/buddy/operator/legacy-drafts/x/work	missing	404	
+/buddy/operator/pending-publications	missing	404	
+/buddy/operator/pending-publications/x/retry	missing	404	
+/buddy/operator/policy/confirm	missing	404	
+/buddy/operator/policy/preview	missing	404	
+/buddy/operator/reopen	missing	404	
+/buddy/operator/retention/preview	missing	404	
+/buddy/opportunities/x/accept	missing	404	
+/buddy/opportunities/x/dismiss	missing	404	
+/buddy/outcomes/x	missing	404	
+/buddy/personality/reroll	missing	404	
+/buddy/pulse_preview	missing	404	
+/buddy/quest/accept	missing	404	
+/buddy/quest/dismiss	missing	404	
+/buddy/rules/unmute	missing	404	
+/buddy/runtime/x/dismiss	missing	404	
+/buddy/settings	missing	404	
+/buddy/suggestions/x/dismiss	missing	404	
+/buddy/supervision/mandates	missing	404	
+/buddy/supervision/mandates/x/assess-candidate	missing	404	
+/buddy/supervision/mandates/x/cancel	missing	404	
+/buddy/supervision/mandates/x/intake	missing	404	
+/buddy/supervision/mandates/x/message	missing	404	
+/buddy/supervision/mandates/x/pause	missing	404	
+/buddy/supervision/mandates/x/reconcile	missing	404	
+/buddy/supervision/mandates/x/resume	missing	404	
+/buddy/supervision/mandates/x/revoke	missing	404	
+/buddy/supervision/mandates/x/routine-question	missing	404	
+/buddy/supervision/mandates/x/spawn	missing	404	
+/buddy/user_action	missing	404	
+/buddy/user_activity	missing	404	
+/buddy/work	missing	404	
+/buddy/work/actions	missing	404	
+/buddy/work/x	missing	404	
+/buddy/work/x/actions	missing	404	
+/buddy/work/x/actions/attach	missing	404	
+/buddy/work/x/actions/x/execute	missing	404	
+/buddy/work/x/outcomes	missing	404	
+/buddy/work/x/read	missing	404	
+/buddy/work/x/snooze	missing	404	
+/bug-report/bundle	missing	404	
+/bug-report/context	missing	404	
+/bug-report/errors	missing	404	
+/bug-report/logs	missing	404	
+/build_info	routed	405	GET,HEAD
+/busy	missing	404	
+/catalog/caps/refresh	missing	404	
+/chatgpt.com/backend-api/codex/responses	missing	404	
+/chats	missing	404	
+/chats/x/app-workspace	missing	404	
+/chats/x/commands	missing	404	
+/chats/x/history	missing	404	
+/chats/x/history/message	missing	404	
+/chats/x/memory-enrichment/preview	missing	404	
+/chats/x/messages/x	missing	404	
+/chats/x/queue/x	missing	404	
+/chats/x/skill-diagnostics	missing	404	
+/chats/x/tool-jobs/x/cancel	missing	404	
+/chats/x/tool-jobs/x/result	missing	404	
+/chats/x/trajectory/continue	missing	404	
+/chats/x/trajectory/llm-compress/apply	missing	404	
+/chats/x/trajectory/llm-compress/preview	missing	404	
+/chats/x/trajectory/mode-transition/apply	missing	404	
+/chats/x/trajectory/transform/apply	missing	404	
+/chats/x/trajectory/transform/preview	missing	404	
+/chooser/cancel	missing	404	
+/client-state/subscribe	missing	404	
+/clipboard/copy	missing	404	
+/clipboard/copy_image	missing	404	
+/clipboard/paste	missing	404	
+/code-completion	missing	404	
+/code-edit	missing	404	
+/code-intel/health	missing	404	
+/code-intel/overview	missing	404	
+/code-intel/pr-blast	missing	404	
+/code-intel/security-scan	missing	404	
+/code-lens	missing	404	
+/codegraph-search	missing	404	
+/commands/marketplace	missing	404	
+/commands/marketplace/install	missing	404	
+/commands_marketplace	missing	404	
+/commands_marketplace/install	missing	404	
+/commands_marketplace/sources	missing	404	
+/commands_marketplace/sources/x	missing	404	
+/commands_marketplace/sources/x/configure	missing	404	
+/commit-message-from-diff	missing	404	
+/config-path	missing	404	
+/confirm	missing	404	
+/context_menu	missing	404	
+/coordination-settings	missing	404	
+/counter	missing	404	
+/create	missing	404	
+/custom-metadata	missing	404	
+/customization	missing	404	
+/customization/x	missing	404	
+/customization/x/x	missing	404	
+/daemon/v1/worker-status	missing	404	
+/defaults	missing	404	
+/destination	missing	404	
+/dialog	missing	404	
+/dialog/respond	missing	404	
+/dist/chat/x	routed	405	GET,HEAD
+/download	missing	404	
+/downloads/cancel	missing	404	
+/downloads/content	missing	404	
+/downloads/fetch	missing	404	
+/downloads/list	missing	404	
+/downloads/remove	missing	404	
+/event-bus	missing	404	
+/event-bus/ack	missing	404	
+/event-bus/control	missing	404	
+/events	missing	404	
+/events/subscribe	missing	404	
+/exec/spawn	missing	404	
+/exec/x/kill	missing	404	
+/exec/x/resize	missing	404	
+/exec/x/stdin	missing	404	
+/ext/commands	missing	404	
+/ext/commands/x	missing	404	
+/ext/competitor-import	missing	404	
+/ext/hooks	missing	404	
+/ext/hooks/x	missing	404	
+/ext/marketplace/sources	missing	404	
+/ext/marketplace/sources/x	missing	404	
+/ext/marketplace/sources/x/configure	missing	404	
+/ext/marketplace/sources/x/refresh	missing	404	
+/ext/registry	missing	404	
+/ext/skills	missing	404	
+/ext/skills/x	missing	404	
+/ext/skills/x/evaluate	missing	404	
+/favicon	missing	404	
+/favicon.ico	routed	405	GET,HEAD
+/file_edit_tool_dry_run	missing	404	
+/files/agent.txt	missing	404	
+/files/browse	missing	404	
+/files/cookie	missing	404	
+/files/late.txt	missing	404	
+/files/open	missing	404	
+/files/popup.txt	missing	404	
+/files/read	missing	404	
+/files/slow.bin	missing	404	
+/files/user.txt	missing	404	
+/files/write	missing	404	
+/find	missing	404	
+/frame-secret	missing	404	
+/fullpath	missing	404	
+/get-app-searchable-id	missing	404	
+/git-branch-changed	missing	404	
+/git-commit	missing	404	
+/git/branch/checkout	missing	404	
+/git/branch/create	missing	404	
+/git/branch/delete	missing	404	
+/git/branch/rename	missing	404	
+/git/branches	missing	404	
+/git/commit	missing	404	
+/git/fetch	missing	404	
+/git/file	missing	404	
+/git/log	missing	404	
+/git/pull	missing	404	
+/git/push	missing	404	
+/git/rollback	missing	404	
+/git/stage	missing	404	
+/git/status	missing	404	
+/git/unstage	missing	404	
+/graceful-shutdown	missing	404	
+/history/delete	missing	404	
+/history/list	missing	404	
+/history/suggest	missing	404	
+/hook	missing	404	
+/hooks/fire	missing	404	
+/image/x	missing	404	
+/index.html	routed	405	GET,HEAD
+/indexing-settings	missing	404	
+/integration-delete	missing	404	
+/integration-get	missing	404	
+/integration-icon/x	missing	404	
+/integration-save	missing	404	
+/integrations-mcp-logs	missing	404	
+/knowledge/delete-memory	missing	404	
+/knowledge/read-memory	missing	404	
+/knowledge/relink-memories	missing	404	
+/knowledge/update-memory	missing	404	
+/links	missing	404	
+/lsp-add-folder	missing	404	
+/lsp-did-changed	missing	404	
+/lsp-initialize	missing	404	
+/lsp-remove-folder	missing	404	
+/lsp-set-active-document	missing	404	
+/mcp	missing	404	
+/mcp-server-reconnect	missing	404	
+/mcp/auto-name	missing	404	
+/mcp/export	missing	404	
+/mcp/import	missing	404	
+/mcp/interactions/detail	missing	404	
+/mcp/interactions/respond	missing	404	
+/mcp/marketplace	missing	404	
+/mcp/marketplace/install	missing	404	
+/mcp/marketplace/installed	missing	404	
+/mcp/marketplace/sources	missing	404	
+/mcp/marketplace/sources/x	missing	404	
+/mcp/marketplace/sources/x/configure	missing	404	
+/mcp/marketplace/uninstall	missing	404	
+/mcp/marketplace/update	missing	404	
+/mcp/oauth/callback	missing	404	
+/mcp/oauth/cancel	missing	404	
+/mcp/oauth/exchange	missing	404	
+/mcp/oauth/logout	missing	404	
+/mcp/oauth/start	missing	404	
+/mcp/server/detail	missing	404	
+/mcp/wizard-probe	missing	404	
+/messages	missing	404	
+/next	missing	404	
+/organization/apply	missing	404	
+/pending	missing	404	
+/performance/telemetry	missing	404	
+/performance/telemetry/reset	missing	404	
+/plugins/install	missing	404	
+/plugins/installed	missing	404	
+/plugins/installed/x	missing	404	
+/plugins/marketplace/x/plugins	missing	404	
+/plugins/marketplaces	missing	404	
+/plugins/marketplaces/x	missing	404	
+/prepend-system-prompt-and-maybe-more-initial-messages	missing	404	
+/privacy/policy	missing	404	
+/private	missing	404	
+/project-configs/bootstrap	missing	404	
+/project-configs/rescan	missing	404	
+/project-defaults	missing	404	
+/project-information	missing	404	
+/project-information/preview	missing	404	
+/providers	missing	404	
+/providers/quotas	missing	404	
+/providers/quotas/refresh	missing	404	
+/providers/x	missing	404	
+/providers/x/account-info	missing	404	
+/providers/x/available-models	missing	404	
+/providers/x/bedrock/apply	missing	404	
+/providers/x/bedrock/probe	missing	404	
+/providers/x/bedrock/profiles	missing	404	
+/providers/x/bedrock/verify	missing	404	
+/providers/x/custom-models	missing	404	
+/providers/x/custom-models/remove	missing	404	
+/providers/x/health	missing	404	
+/providers/x/litellm/account	missing	404	
+/providers/x/litellm/mcp	missing	404	
+/providers/x/litellm/mcp/rescan	missing	404	
+/providers/x/litellm/mcp/x/disable	missing	404	
+/providers/x/litellm/mcp/x/enable	missing	404	
+/providers/x/litellm/usage	missing	404	
+/providers/x/models/provider	missing	404	
+/providers/x/models/toggle	missing	404	
+/providers/x/models/x/endpoints	missing	404	
+/providers/x/oauth/callback	missing	404	
+/providers/x/oauth/exchange	missing	404	
+/providers/x/oauth/logout	missing	404	
+/providers/x/oauth/start	missing	404	
+/providers/x/schema	missing	404	
+/providers/x/usage/redeem	missing	404	
+/providers/x/usage/resets	missing	404	
+/refresh	missing	404	
+/remove	missing	404	
+/replacement	missing	404	
+/resource	missing	404	
+/reveal	missing	404	
+/review-chats	missing	404	
+/review-stacks/by-chat/x/cumulative/x	missing	404	
+/review-stacks/by-chat/x/cumulative/x/files	missing	404	
+/review-stacks/by-chat/x/history	missing	404	
+/review-stacks/by-chat/x/import	missing	404	
+/review-stacks/by-chat/x/members/x	missing	404	
+/review-stacks/by-chat/x/prepare	missing	404	
+/review-stacks/by-chat/x/refresh	missing	404	
+/reviews/x/activity	missing	404	
+/reviews/x/anchors	missing	404	
+/reviews/x/blobs/x	missing	404	
+/reviews/x/candidates/x/files	missing	404	
+/reviews/x/comments	missing	404	
+/reviews/x/files	missing	404	
+/reviews/x/handoff	missing	404	
+/reviews/x/history	missing	404	
+/reviews/x/mutations	missing	404	
+/reviews/x/outbox	missing	404	
+/reviews/x/pr-sync	missing	404	
+/reviews/x/runs/x/cancel	missing	404	
+/rotate	missing	404	
+/scheduler/automation	missing	404	
+/scheduler/automation/x	missing	404	
+/scheduler/automation/x/control	missing	404	
+/scheduler/credentials	missing	404	
+/scheduler/cron	missing	404	
+/scheduler/cron/x	missing	404	
+/scheduler/cron/x/run	missing	404	
+/secret	missing	404	
+/send	missing	404	
+/settings	missing	404	
+/setup-chats/x	missing	404	
+/shell-policy	missing	404	
+/shell-policy/audit	missing	404	
+/shell-policy/test	missing	404	
+/skills/marketplace	missing	404	
+/skills/marketplace/catalogs	missing	404	
+/skills/marketplace/inspect	missing	404	
+/skills/marketplace/install	missing	404	
+/skills/marketplace/stage	missing	404	
+/skills/settings	missing	404	
+/skills/temporary/x	missing	404	
+/skills/temporary/x/enable	missing	404	
+/skills/temporary/x/save	missing	404	
+/skills/temporary/x/stage	missing	404	
+/skills/temporary/x/stage-save	missing	404	
+/skills/temporary/x/tools	missing	404	
+/skills/update/decide	missing	404	
+/skills/update/stage	missing	404	
+/skills_marketplace	missing	404	
+/skills_marketplace/install	missing	404	
+/skills_marketplace/sources	missing	404	
+/skills_marketplace/sources/x	missing	404	
+/skills_marketplace/sources/x/configure	missing	404	
+/slow	missing	404	
+/sse	missing	404	
+/start	missing	404	
+/stats/llm/summary	missing	404	
+/subagents/marketplace	missing	404	
+/subagents/marketplace/install	missing	404	
+/subagents_marketplace	missing	404	
+/subagents_marketplace/install	missing	404	
+/subagents_marketplace/sources	missing	404	
+/subagents_marketplace/sources/x	missing	404	
+/subagents_marketplace/sources/x/configure	missing	404	
+/sync-files-extract-tar	missing	404	
+/task/x/documents	missing	404	
+/task/x/documents/x	missing	404	
+/task/x/documents/x/append	missing	404	
+/task/x/documents/x/history	missing	404	
+/task/x/documents/x/pin	missing	404	
+/task/x/memories	missing	404	
+/task/x/memories/facets	missing	404	
+/task/x/memories/triage-done	missing	404	
+/task/x/memories/x/archive	missing	404	
+/task/x/memories/x/pin	missing	404	
+/tasks	missing	404	
+/tasks/x	missing	404	
+/tasks/x/board	missing	404	
+/tasks/x/board/owner-recovery	missing	404	
+/tasks/x/board/owner-recovery/preview	missing	404	
+/tasks/x/board/provenance-repair	missing	404	
+/tasks/x/board/provenance-repair/preview	missing	404	
+/tasks/x/cards/comments	missing	404	
+/tasks/x/cards/x/comments	missing	404	
+/tasks/x/linked-chats	missing	404	
+/tasks/x/meta	missing	404	
+/tasks/x/planner-chats	missing	404	
+/tasks/x/planner-chats/from-transition	missing	404	
+/tasks/x/planner-chats/x	missing	404	
+/tasks/x/planner-instructions	missing	404	
+/tasks/x/status	missing	404	
+/tools	missing	404	
+/tools-check-if-confirmation-needed	missing	404	
+/tools-execute	missing	404	
+/trajectories/all	missing	404	
+/trajectories/x	missing	404	
+/trajectories/x/path	missing	404	
+/trajectory-compress	missing	404	
+/trajectory-settings	missing	404	
+/trajectory/refresh-tools	missing	404	
+/unload	missing	404	
+/upload	missing	404	
+/uploads/abort	missing	404	
+/uploads/begin	missing	404	
+/uploads/chunk	missing	404	
+/uploads/commit	missing	404	
+/v1	missing	404	
+/v1/	missing	404	
+/v1/.well-known/oauth-authorization-server	missing	404	
+/v1/apps/commands	routed	405	POST
+/v1/apps/x/document	routed	405	GET,HEAD
+/v1/artifacts/resolve	routed	405	GET,HEAD
+/v1/ast-file-dump	routed	405	POST
+/v1/ast-file-symbols	routed	405	POST
+/v1/at-command-completion	routed	405	POST
+/v1/at-command-execute	routed	405	POST
+/v1/at-command-preview	routed	405	POST
+/v1/auth	missing	404	
+/v1/auth/callback	missing	404	
+/v1/auth/respond	missing	404	
+/v1/background-agents/x/cancel	routed	405	POST
+/v1/background-agents/x/message	routed	405	POST
+/v1/botsecret-token/sendMessage	missing	404	
+/v1/browser-settings	routed	405	POST
+/v1/browser-settings/reveal-launch	routed	405	POST
+/v1/browser/accessibility	routed	405	POST
+/v1/browser/action	routed	405	POST
+/v1/browser/annotate/clear	routed	405	POST
+/v1/browser/annotate/start	routed	405	POST
+/v1/browser/context	routed	405	POST
+/v1/browser/context/commit	routed	405	POST
+/v1/browser/curl	routed	405	POST
+/v1/browser/dom-snapshot	routed	405	POST
+/v1/browser/element-pick	routed	405	POST
+/v1/browser/element-pick/cancel	routed	405	POST
+/v1/browser/eval	routed	405	POST
+/v1/browser/handoff	routed	405	POST
+/v1/browser/inject-css	routed	405	POST
+/v1/browser/project	missing	404	
+/v1/browser/project/	missing	404	
+/v1/browser/project/.well-known/oauth-authorization-server	missing	404	
+/v1/browser/project/apps/commands	missing	404	
+/v1/browser/project/apps/x/document	missing	404	
+/v1/browser/project/artifacts/resolve	missing	404	
+/v1/browser/project/ast-file-dump	missing	404	
+/v1/browser/project/ast-file-symbols	missing	404	
+/v1/browser/project/at-command-completion	missing	404	
+/v1/browser/project/at-command-execute	missing	404	
+/v1/browser/project/at-command-preview	missing	404	
+/v1/browser/project/auth	missing	404	
+/v1/browser/project/auth/callback	missing	404	
+/v1/browser/project/auth/respond	routed	405	POST
+/v1/browser/project/background-agents/x/cancel	missing	404	
+/v1/browser/project/background-agents/x/message	missing	404	
+/v1/browser/project/botsecret-token/sendMessage	missing	404	
+/v1/browser/project/browser-settings	missing	404	
+/v1/browser/project/browser-settings/reveal-launch	missing	404	
+/v1/browser/project/browser/accessibility	missing	404	
+/v1/browser/project/browser/action	missing	404	
+/v1/browser/project/browser/annotate/clear	missing	404	
+/v1/browser/project/browser/annotate/start	missing	404	
+/v1/browser/project/browser/context	missing	404	
+/v1/browser/project/browser/context/commit	missing	404	
+/v1/browser/project/browser/curl	missing	404	
+/v1/browser/project/browser/dom-snapshot	missing	404	
+/v1/browser/project/browser/element-pick	missing	404	
+/v1/browser/project/browser/element-pick/cancel	missing	404	
+/v1/browser/project/browser/eval	missing	404	
+/v1/browser/project/browser/handoff	missing	404	
+/v1/browser/project/browser/inject-css	missing	404	
+/v1/browser/project/browser/project	missing	404	
+/v1/browser/project/browser/project/input	missing	404	
+/v1/browser/project/browser/project/navigate	missing	404	
+/v1/browser/project/browser/project/resize	missing	404	
+/v1/browser/project/browser/project/start	missing	404	
+/v1/browser/project/browser/project/tab	missing	404	
+/v1/browser/project/browser/project/viewer/release	missing	404	
+/v1/browser/project/browser/record-animation	missing	404	
+/v1/browser/project/browser/remove-css	missing	404	
+/v1/browser/project/browser/screenshot	missing	404	
+/v1/browser/project/browser/start	missing	404	
+/v1/browser/project/browser/stop	missing	404	
+/v1/browser/project/buddy/actions/draft	missing	404	
+/v1/browser/project/buddy/actions/execute	missing	404	
+/v1/browser/project/buddy/actions/grant	missing	404	
+/v1/browser/project/buddy/actions/prepare	missing	404	
+/v1/browser/project/buddy/actions/preview	missing	404	
+/v1/browser/project/buddy/actions/rights	missing	404	
+/v1/browser/project/buddy/actions/undo	missing	404	
+/v1/browser/project/buddy/approvals/x/response	missing	404	
+/v1/browser/project/buddy/artifacts/x	missing	404	
+/v1/browser/project/buddy/artifacts/x/revisions	missing	404	
+/v1/browser/project/buddy/care	missing	404	
+/v1/browser/project/buddy/companion/x	missing	404	
+/v1/browser/project/buddy/conversations	missing	404	
+/v1/browser/project/buddy/conversations/setup	missing	404	
+/v1/browser/project/buddy/decisions/questions/x/x	missing	404	
+/v1/browser/project/buddy/diagnostics/collect	missing	404	
+/v1/browser/project/buddy/drafts/agents_md	missing	404	
+/v1/browser/project/buddy/drafts/command	missing	404	
+/v1/browser/project/buddy/drafts/defaults	missing	404	
+/v1/browser/project/buddy/drafts/hook	missing	404	
+/v1/browser/project/buddy/drafts/mode	missing	404	
+/v1/browser/project/buddy/drafts/pulse_report	missing	404	
+/v1/browser/project/buddy/drafts/skill	missing	404	
+/v1/browser/project/buddy/drafts/subagent	missing	404	
+/v1/browser/project/buddy/drafts/x	missing	404	
+/v1/browser/project/buddy/editorial/claim	missing	404	
+/v1/browser/project/buddy/editorial/feedback	missing	404	
+/v1/browser/project/buddy/executions/x	missing	404	
+/v1/browser/project/buddy/executions/x/recover	missing	404	
+/v1/browser/project/buddy/frontend-error	missing	404	
+/v1/browser/project/buddy/grants/x/revoke	missing	404	
+/v1/browser/project/buddy/improvement/artifacts/inspect	missing	404	
+/v1/browser/project/buddy/improvement/attempts	missing	404	
+/v1/browser/project/buddy/improvement/candidates	missing	404	
+/v1/browser/project/buddy/improvement/candidates/x	missing	404	
+/v1/browser/project/buddy/improvement/candidates/x/activate	missing	404	
+/v1/browser/project/buddy/improvement/candidates/x/activation-check	missing	404	
+/v1/browser/project/buddy/improvement/candidates/x/evaluate	missing	404	
+/v1/browser/project/buddy/improvement/candidates/x/proofs	missing	404	
+/v1/browser/project/buddy/improvement/candidates/x/spawn	missing	404	
+/v1/browser/project/buddy/improvement/evaluations	missing	404	
+/v1/browser/project/buddy/improvement/evaluations/x	missing	404	
+/v1/browser/project/buddy/improvement/evaluations/x/cancel	missing	404	
+/v1/browser/project/buddy/improvement/inspect	missing	404	
+/v1/browser/project/buddy/improvement/specs	missing	404	
+/v1/browser/project/buddy/investigation-context	missing	404	
+/v1/browser/project/buddy/issues/create	missing	404	
+/v1/browser/project/buddy/operator/diagnostics	missing	404	
+/v1/browser/project/buddy/operator/legacy-drafts/x/work	missing	404	
+/v1/browser/project/buddy/operator/pending-publications	missing	404	
+/v1/browser/project/buddy/operator/pending-publications/x/retry	missing	404	
+/v1/browser/project/buddy/operator/policy/confirm	missing	404	
+/v1/browser/project/buddy/operator/policy/preview	missing	404	
+/v1/browser/project/buddy/operator/reopen	missing	404	
+/v1/browser/project/buddy/operator/retention/preview	missing	404	
+/v1/browser/project/buddy/opportunities/x/accept	missing	404	
+/v1/browser/project/buddy/opportunities/x/dismiss	missing	404	
+/v1/browser/project/buddy/outcomes/x	missing	404	
+/v1/browser/project/buddy/personality/reroll	missing	404	
+/v1/browser/project/buddy/pulse_preview	missing	404	
+/v1/browser/project/buddy/quest/accept	missing	404	
+/v1/browser/project/buddy/quest/dismiss	missing	404	
+/v1/browser/project/buddy/rules/unmute	missing	404	
+/v1/browser/project/buddy/runtime/x/dismiss	missing	404	
+/v1/browser/project/buddy/settings	missing	404	
+/v1/browser/project/buddy/suggestions/x/dismiss	missing	404	
+/v1/browser/project/buddy/supervision/mandates	missing	404	
+/v1/browser/project/buddy/supervision/mandates/x/assess-candidate	missing	404	
+/v1/browser/project/buddy/supervision/mandates/x/cancel	missing	404	
+/v1/browser/project/buddy/supervision/mandates/x/intake	missing	404	
+/v1/browser/project/buddy/supervision/mandates/x/message	missing	404	
+/v1/browser/project/buddy/supervision/mandates/x/pause	missing	404	
+/v1/browser/project/buddy/supervision/mandates/x/reconcile	missing	404	
+/v1/browser/project/buddy/supervision/mandates/x/resume	missing	404	
+/v1/browser/project/buddy/supervision/mandates/x/revoke	missing	404	
+/v1/browser/project/buddy/supervision/mandates/x/routine-question	missing	404	
+/v1/browser/project/buddy/supervision/mandates/x/spawn	missing	404	
+/v1/browser/project/buddy/user_action	missing	404	
+/v1/browser/project/buddy/user_activity	missing	404	
+/v1/browser/project/buddy/work	missing	404	
+/v1/browser/project/buddy/work/actions	missing	404	
+/v1/browser/project/buddy/work/x	missing	404	
+/v1/browser/project/buddy/work/x/actions	missing	404	
+/v1/browser/project/buddy/work/x/actions/attach	missing	404	
+/v1/browser/project/buddy/work/x/actions/x/execute	missing	404	
+/v1/browser/project/buddy/work/x/outcomes	missing	404	
+/v1/browser/project/buddy/work/x/read	missing	404	
+/v1/browser/project/buddy/work/x/snooze	missing	404	
+/v1/browser/project/bug-report/bundle	missing	404	
+/v1/browser/project/bug-report/context	missing	404	
+/v1/browser/project/bug-report/errors	missing	404	
+/v1/browser/project/bug-report/logs	missing	404	
+/v1/browser/project/build_info	missing	404	
+/v1/browser/project/busy	missing	404	
+/v1/browser/project/catalog/caps/refresh	missing	404	
+/v1/browser/project/chatgpt.com/backend-api/codex/responses	missing	404	
+/v1/browser/project/chats	missing	404	
+/v1/browser/project/chats/x/app-workspace	missing	404	
+/v1/browser/project/chats/x/commands	missing	404	
+/v1/browser/project/chats/x/history	missing	404	
+/v1/browser/project/chats/x/history/message	missing	404	
+/v1/browser/project/chats/x/memory-enrichment/preview	missing	404	
+/v1/browser/project/chats/x/messages/x	missing	404	
+/v1/browser/project/chats/x/queue/x	missing	404	
+/v1/browser/project/chats/x/skill-diagnostics	missing	404	
+/v1/browser/project/chats/x/tool-jobs/x/cancel	missing	404	
+/v1/browser/project/chats/x/tool-jobs/x/result	missing	404	
+/v1/browser/project/chats/x/trajectory/continue	missing	404	
+/v1/browser/project/chats/x/trajectory/llm-compress/apply	missing	404	
+/v1/browser/project/chats/x/trajectory/llm-compress/preview	missing	404	
+/v1/browser/project/chats/x/trajectory/mode-transition/apply	missing	404	
+/v1/browser/project/chats/x/trajectory/transform/apply	missing	404	
+/v1/browser/project/chats/x/trajectory/transform/preview	missing	404	
+/v1/browser/project/chooser/cancel	routed	405	POST
+/v1/browser/project/client-state/subscribe	missing	404	
+/v1/browser/project/clipboard/copy	routed	405	POST
+/v1/browser/project/clipboard/copy_image	routed	405	POST
+/v1/browser/project/clipboard/paste	routed	405	POST
+/v1/browser/project/code-completion	missing	404	
+/v1/browser/project/code-edit	missing	404	
+/v1/browser/project/code-intel/health	missing	404	
+/v1/browser/project/code-intel/overview	missing	404	
+/v1/browser/project/code-intel/pr-blast	missing	404	
+/v1/browser/project/code-intel/security-scan	missing	404	
+/v1/browser/project/code-lens	missing	404	
+/v1/browser/project/codegraph-search	missing	404	
+/v1/browser/project/commands/marketplace	missing	404	
+/v1/browser/project/commands/marketplace/install	missing	404	
+/v1/browser/project/commands_marketplace	missing	404	
+/v1/browser/project/commands_marketplace/install	missing	404	
+/v1/browser/project/commands_marketplace/sources	missing	404	
+/v1/browser/project/commands_marketplace/sources/x	missing	404	
+/v1/browser/project/commands_marketplace/sources/x/configure	missing	404	
+/v1/browser/project/commit-message-from-diff	missing	404	
+/v1/browser/project/config-path	missing	404	
+/v1/browser/project/confirm	missing	404	
+/v1/browser/project/context_menu	routed	405	POST
+/v1/browser/project/coordination-settings	missing	404	
+/v1/browser/project/counter	missing	404	
+/v1/browser/project/create	missing	404	
+/v1/browser/project/custom-metadata	missing	404	
+/v1/browser/project/customization	missing	404	
+/v1/browser/project/customization/x	missing	404	
+/v1/browser/project/customization/x/x	missing	404	
+/v1/browser/project/daemon/v1/worker-status	missing	404	
+/v1/browser/project/defaults	missing	404	
+/v1/browser/project/destination	missing	404	
+/v1/browser/project/dialog	missing	404	
+/v1/browser/project/dialog/respond	routed	405	POST
+/v1/browser/project/dist/chat/x	missing	404	
+/v1/browser/project/download	missing	404	
+/v1/browser/project/downloads/cancel	routed	405	POST
+/v1/browser/project/downloads/content	routed	405	GET,HEAD
+/v1/browser/project/downloads/fetch	routed	405	POST
+/v1/browser/project/downloads/list	routed	405	POST
+/v1/browser/project/downloads/remove	routed	405	POST
+/v1/browser/project/event-bus	missing	404	
+/v1/browser/project/event-bus/ack	missing	404	
+/v1/browser/project/event-bus/control	missing	404	
+/v1/browser/project/events	missing	404	
+/v1/browser/project/events/subscribe	routed	405	POST
+/v1/browser/project/exec/spawn	missing	404	
+/v1/browser/project/exec/x/kill	missing	404	
+/v1/browser/project/exec/x/resize	missing	404	
+/v1/browser/project/exec/x/stdin	missing	404	
+/v1/browser/project/ext/commands	missing	404	
+/v1/browser/project/ext/commands/x	missing	404	
+/v1/browser/project/ext/competitor-import	missing	404	
+/v1/browser/project/ext/hooks	missing	404	
+/v1/browser/project/ext/hooks/x	missing	404	
+/v1/browser/project/ext/marketplace/sources	missing	404	
+/v1/browser/project/ext/marketplace/sources/x	missing	404	
+/v1/browser/project/ext/marketplace/sources/x/configure	missing	404	
+/v1/browser/project/ext/marketplace/sources/x/refresh	missing	404	
+/v1/browser/project/ext/registry	missing	404	
+/v1/browser/project/ext/skills	missing	404	
+/v1/browser/project/ext/skills/x	missing	404	
+/v1/browser/project/ext/skills/x/evaluate	missing	404	
+/v1/browser/project/favicon	routed	405	GET,HEAD
+/v1/browser/project/favicon.ico	missing	404	
+/v1/browser/project/file_edit_tool_dry_run	missing	404	
+/v1/browser/project/files/agent.txt	missing	404	
+/v1/browser/project/files/browse	missing	404	
+/v1/browser/project/files/cookie	missing	404	
+/v1/browser/project/files/late.txt	missing	404	
+/v1/browser/project/files/open	missing	404	
+/v1/browser/project/files/popup.txt	missing	404	
+/v1/browser/project/files/read	missing	404	
+/v1/browser/project/files/slow.bin	missing	404	
+/v1/browser/project/files/user.txt	missing	404	
+/v1/browser/project/files/write	missing	404	
+/v1/browser/project/find	routed	405	POST
+/v1/browser/project/frame-secret	missing	404	
+/v1/browser/project/fullpath	missing	404	
+/v1/browser/project/get-app-searchable-id	missing	404	
+/v1/browser/project/git-branch-changed	missing	404	
+/v1/browser/project/git-commit	missing	404	
+/v1/browser/project/git/branch/checkout	missing	404	
+/v1/browser/project/git/branch/create	missing	404	
+/v1/browser/project/git/branch/delete	missing	404	
+/v1/browser/project/git/branch/rename	missing	404	
+/v1/browser/project/git/branches	missing	404	
+/v1/browser/project/git/commit	missing	404	
+/v1/browser/project/git/fetch	missing	404	
+/v1/browser/project/git/file	missing	404	
+/v1/browser/project/git/log	missing	404	
+/v1/browser/project/git/pull	missing	404	
+/v1/browser/project/git/push	missing	404	
+/v1/browser/project/git/rollback	missing	404	
+/v1/browser/project/git/stage	missing	404	
+/v1/browser/project/git/status	missing	404	
+/v1/browser/project/git/unstage	missing	404	
+/v1/browser/project/graceful-shutdown	missing	404	
+/v1/browser/project/history/delete	routed	405	POST
+/v1/browser/project/history/list	routed	405	POST
+/v1/browser/project/history/suggest	routed	405	POST
+/v1/browser/project/hook	missing	404	
+/v1/browser/project/hooks/fire	missing	404	
+/v1/browser/project/image/x	missing	404	
+/v1/browser/project/index.html	missing	404	
+/v1/browser/project/indexing-settings	missing	404	
+/v1/browser/project/input	routed	405	POST
+/v1/browser/project/integration-delete	missing	404	
+/v1/browser/project/integration-get	missing	404	
+/v1/browser/project/integration-icon/x	missing	404	
+/v1/browser/project/integration-save	missing	404	
+/v1/browser/project/integrations-mcp-logs	missing	404	
+/v1/browser/project/knowledge/delete-memory	missing	404	
+/v1/browser/project/knowledge/read-memory	missing	404	
+/v1/browser/project/knowledge/relink-memories	missing	404	
+/v1/browser/project/knowledge/update-memory	missing	404	
+/v1/browser/project/links	missing	404	
+/v1/browser/project/lsp-add-folder	missing	404	
+/v1/browser/project/lsp-did-changed	missing	404	
+/v1/browser/project/lsp-initialize	missing	404	
+/v1/browser/project/lsp-remove-folder	missing	404	
+/v1/browser/project/lsp-set-active-document	missing	404	
+/v1/browser/project/mcp	missing	404	
+/v1/browser/project/mcp-server-reconnect	missing	404	
+/v1/browser/project/mcp/auto-name	missing	404	
+/v1/browser/project/mcp/export	missing	404	
+/v1/browser/project/mcp/import	missing	404	
+/v1/browser/project/mcp/interactions/detail	missing	404	
+/v1/browser/project/mcp/interactions/respond	missing	404	
+/v1/browser/project/mcp/marketplace	missing	404	
+/v1/browser/project/mcp/marketplace/install	missing	404	
+/v1/browser/project/mcp/marketplace/installed	missing	404	
+/v1/browser/project/mcp/marketplace/sources	missing	404	
+/v1/browser/project/mcp/marketplace/sources/x	missing	404	
+/v1/browser/project/mcp/marketplace/sources/x/configure	missing	404	
+/v1/browser/project/mcp/marketplace/uninstall	missing	404	
+/v1/browser/project/mcp/marketplace/update	missing	404	
+/v1/browser/project/mcp/oauth/callback	missing	404	
+/v1/browser/project/mcp/oauth/cancel	missing	404	
+/v1/browser/project/mcp/oauth/exchange	missing	404	
+/v1/browser/project/mcp/oauth/logout	missing	404	
+/v1/browser/project/mcp/oauth/start	missing	404	
+/v1/browser/project/mcp/server/detail	missing	404	
+/v1/browser/project/mcp/wizard-probe	missing	404	
+/v1/browser/project/messages	missing	404	
+/v1/browser/project/navigate	routed	405	POST
+/v1/browser/project/next	missing	404	
+/v1/browser/project/organization/apply	missing	404	
+/v1/browser/project/pending	missing	404	
+/v1/browser/project/performance/telemetry	missing	404	
+/v1/browser/project/performance/telemetry/reset	missing	404	
+/v1/browser/project/plugins/install	missing	404	
+/v1/browser/project/plugins/installed	missing	404	
+/v1/browser/project/plugins/installed/x	missing	404	
+/v1/browser/project/plugins/marketplace/x/plugins	missing	404	
+/v1/browser/project/plugins/marketplaces	missing	404	
+/v1/browser/project/plugins/marketplaces/x	missing	404	
+/v1/browser/project/prepend-system-prompt-and-maybe-more-initial-messages	missing	404	
+/v1/browser/project/privacy/policy	missing	404	
+/v1/browser/project/private	missing	404	
+/v1/browser/project/project-configs/bootstrap	missing	404	
+/v1/browser/project/project-configs/rescan	missing	404	
+/v1/browser/project/project-defaults	missing	404	
+/v1/browser/project/project-information	missing	404	
+/v1/browser/project/project-information/preview	missing	404	
+/v1/browser/project/providers	missing	404	
+/v1/browser/project/providers/quotas	missing	404	
+/v1/browser/project/providers/quotas/refresh	missing	404	
+/v1/browser/project/providers/x	missing	404	
+/v1/browser/project/providers/x/account-info	missing	404	
+/v1/browser/project/providers/x/available-models	missing	404	
+/v1/browser/project/providers/x/bedrock/apply	missing	404	
+/v1/browser/project/providers/x/bedrock/probe	missing	404	
+/v1/browser/project/providers/x/bedrock/profiles	missing	404	
+/v1/browser/project/providers/x/bedrock/verify	missing	404	
+/v1/browser/project/providers/x/custom-models	missing	404	
+/v1/browser/project/providers/x/custom-models/remove	missing	404	
+/v1/browser/project/providers/x/health	missing	404	
+/v1/browser/project/providers/x/litellm/account	missing	404	
+/v1/browser/project/providers/x/litellm/mcp	missing	404	
+/v1/browser/project/providers/x/litellm/mcp/rescan	missing	404	
+/v1/browser/project/providers/x/litellm/mcp/x/disable	missing	404	
+/v1/browser/project/providers/x/litellm/mcp/x/enable	missing	404	
+/v1/browser/project/providers/x/litellm/usage	missing	404	
+/v1/browser/project/providers/x/models/provider	missing	404	
+/v1/browser/project/providers/x/models/toggle	missing	404	
+/v1/browser/project/providers/x/models/x/endpoints	missing	404	
+/v1/browser/project/providers/x/oauth/callback	missing	404	
+/v1/browser/project/providers/x/oauth/exchange	missing	404	
+/v1/browser/project/providers/x/oauth/logout	missing	404	
+/v1/browser/project/providers/x/oauth/start	missing	404	
+/v1/browser/project/providers/x/schema	missing	404	
+/v1/browser/project/providers/x/usage/redeem	missing	404	
+/v1/browser/project/providers/x/usage/resets	missing	404	
+/v1/browser/project/refresh	missing	404	
+/v1/browser/project/remove	missing	404	
+/v1/browser/project/replacement	missing	404	
+/v1/browser/project/resize	routed	405	POST
+/v1/browser/project/resource	missing	404	
+/v1/browser/project/reveal	missing	404	
+/v1/browser/project/review-chats	missing	404	
+/v1/browser/project/review-stacks/by-chat/x/cumulative/x	missing	404	
+/v1/browser/project/review-stacks/by-chat/x/cumulative/x/files	missing	404	
+/v1/browser/project/review-stacks/by-chat/x/history	missing	404	
+/v1/browser/project/review-stacks/by-chat/x/import	missing	404	
+/v1/browser/project/review-stacks/by-chat/x/members/x	missing	404	
+/v1/browser/project/review-stacks/by-chat/x/prepare	missing	404	
+/v1/browser/project/review-stacks/by-chat/x/refresh	missing	404	
+/v1/browser/project/reviews/x/activity	missing	404	
+/v1/browser/project/reviews/x/anchors	missing	404	
+/v1/browser/project/reviews/x/blobs/x	missing	404	
+/v1/browser/project/reviews/x/candidates/x/files	missing	404	
+/v1/browser/project/reviews/x/comments	missing	404	
+/v1/browser/project/reviews/x/files	missing	404	
+/v1/browser/project/reviews/x/handoff	missing	404	
+/v1/browser/project/reviews/x/history	missing	404	
+/v1/browser/project/reviews/x/mutations	missing	404	
+/v1/browser/project/reviews/x/outbox	missing	404	
+/v1/browser/project/reviews/x/pr-sync	missing	404	
+/v1/browser/project/reviews/x/runs/x/cancel	missing	404	
+/v1/browser/project/rotate	missing	404	
+/v1/browser/project/scheduler/automation	missing	404	
+/v1/browser/project/scheduler/automation/x	missing	404	
+/v1/browser/project/scheduler/automation/x/control	missing	404	
+/v1/browser/project/scheduler/credentials	missing	404	
+/v1/browser/project/scheduler/cron	missing	404	
+/v1/browser/project/scheduler/cron/x	missing	404	
+/v1/browser/project/scheduler/cron/x/run	missing	404	
+/v1/browser/project/secret	missing	404	
+/v1/browser/project/send	missing	404	
+/v1/browser/project/settings	missing	404	
+/v1/browser/project/setup-chats/x	missing	404	
+/v1/browser/project/shell-policy	missing	404	
+/v1/browser/project/shell-policy/audit	missing	404	
+/v1/browser/project/shell-policy/test	missing	404	
+/v1/browser/project/skills/marketplace	missing	404	
+/v1/browser/project/skills/marketplace/catalogs	missing	404	
+/v1/browser/project/skills/marketplace/inspect	missing	404	
+/v1/browser/project/skills/marketplace/install	missing	404	
+/v1/browser/project/skills/marketplace/stage	missing	404	
+/v1/browser/project/skills/settings	missing	404	
+/v1/browser/project/skills/temporary/x	missing	404	
+/v1/browser/project/skills/temporary/x/enable	missing	404	
+/v1/browser/project/skills/temporary/x/save	missing	404	
+/v1/browser/project/skills/temporary/x/stage	missing	404	
+/v1/browser/project/skills/temporary/x/stage-save	missing	404	
+/v1/browser/project/skills/temporary/x/tools	missing	404	
+/v1/browser/project/skills/update/decide	missing	404	
+/v1/browser/project/skills/update/stage	missing	404	
+/v1/browser/project/skills_marketplace	missing	404	
+/v1/browser/project/skills_marketplace/install	missing	404	
+/v1/browser/project/skills_marketplace/sources	missing	404	
+/v1/browser/project/skills_marketplace/sources/x	missing	404	
+/v1/browser/project/skills_marketplace/sources/x/configure	missing	404	
+/v1/browser/project/slow	missing	404	
+/v1/browser/project/sse	missing	404	
+/v1/browser/project/start	routed	405	POST
+/v1/browser/project/stats/llm/summary	missing	404	
+/v1/browser/project/subagents/marketplace	missing	404	
+/v1/browser/project/subagents/marketplace/install	missing	404	
+/v1/browser/project/subagents_marketplace	missing	404	
+/v1/browser/project/subagents_marketplace/install	missing	404	
+/v1/browser/project/subagents_marketplace/sources	missing	404	
+/v1/browser/project/subagents_marketplace/sources/x	missing	404	
+/v1/browser/project/subagents_marketplace/sources/x/configure	missing	404	
+/v1/browser/project/sync-files-extract-tar	missing	404	
+/v1/browser/project/tab	routed	405	POST
+/v1/browser/project/task/x/documents	missing	404	
+/v1/browser/project/task/x/documents/x	missing	404	
+/v1/browser/project/task/x/documents/x/append	missing	404	
+/v1/browser/project/task/x/documents/x/history	missing	404	
+/v1/browser/project/task/x/documents/x/pin	missing	404	
+/v1/browser/project/task/x/memories	missing	404	
+/v1/browser/project/task/x/memories/facets	missing	404	
+/v1/browser/project/task/x/memories/triage-done	missing	404	
+/v1/browser/project/task/x/memories/x/archive	missing	404	
+/v1/browser/project/task/x/memories/x/pin	missing	404	
+/v1/browser/project/tasks	missing	404	
+/v1/browser/project/tasks/x	missing	404	
+/v1/browser/project/tasks/x/board	missing	404	
+/v1/browser/project/tasks/x/board/owner-recovery	missing	404	
+/v1/browser/project/tasks/x/board/owner-recovery/preview	missing	404	
+/v1/browser/project/tasks/x/board/provenance-repair	missing	404	
+/v1/browser/project/tasks/x/board/provenance-repair/preview	missing	404	
+/v1/browser/project/tasks/x/cards/comments	missing	404	
+/v1/browser/project/tasks/x/cards/x/comments	missing	404	
+/v1/browser/project/tasks/x/linked-chats	missing	404	
+/v1/browser/project/tasks/x/meta	missing	404	
+/v1/browser/project/tasks/x/planner-chats	missing	404	
+/v1/browser/project/tasks/x/planner-chats/from-transition	missing	404	
+/v1/browser/project/tasks/x/planner-chats/x	missing	404	
+/v1/browser/project/tasks/x/planner-instructions	missing	404	
+/v1/browser/project/tasks/x/status	missing	404	
+/v1/browser/project/tools	missing	404	
+/v1/browser/project/tools-check-if-confirmation-needed	missing	404	
+/v1/browser/project/tools-execute	missing	404	
+/v1/browser/project/trajectories/all	missing	404	
+/v1/browser/project/trajectories/x	missing	404	
+/v1/browser/project/trajectories/x/path	missing	404	
+/v1/browser/project/trajectory-compress	missing	404	
+/v1/browser/project/trajectory-settings	missing	404	
+/v1/browser/project/trajectory/refresh-tools	missing	404	
+/v1/browser/project/unload	missing	404	
+/v1/browser/project/upload	missing	404	
+/v1/browser/project/uploads/abort	routed	405	POST
+/v1/browser/project/uploads/begin	routed	405	POST
+/v1/browser/project/uploads/chunk	routed	405	POST
+/v1/browser/project/uploads/commit	routed	405	POST
+/v1/browser/project/v1	missing	404	
+/v1/browser/project/v1/buddy/artifacts/x	missing	404	
+/v1/browser/project/v1/buddy/artifacts/x/revisions	missing	404	
+/v1/browser/project/v1/buddy/executions/x	missing	404	
+/v1/browser/project/v1/buddy/outcomes/x	missing	404	
+/v1/browser/project/v1/buddy/work	missing	404	
+/v1/browser/project/v1/buddy/work/actions	missing	404	
+/v1/browser/project/v1/buddy/work/x	missing	404	
+/v1/browser/project/v1/buddy/work/x/actions	missing	404	
+/v1/browser/project/v1/buddy/work/x/actions/x/execute	missing	404	
+/v1/browser/project/v1/buddy/work/x/outcomes	missing	404	
+/v1/browser/project/v1/buddy/work/x/read	missing	404	
+/v1/browser/project/v1/buddy/work/x/snooze	missing	404	
+/v1/browser/project/v1/chat/completions	missing	404	
+/v1/browser/project/v1/chats/x/commands	missing	404	
+/v1/browser/project/v1/chats/x/history	missing	404	
+/v1/browser/project/v1/chats/x/history/message	missing	404	
+/v1/browser/project/v1/messages	missing	404	
+/v1/browser/project/v1/messages/count_tokens	missing	404	
+/v1/browser/project/v1/providers/quotas/refresh	missing	404	
+/v1/browser/project/v1/responses	missing	404	
+/v1/browser/project/viewer/release	routed	405	POST
+/v1/browser/project/voice/download	missing	404	
+/v1/browser/project/voice/stream/x/chunk	missing	404	
+/v1/browser/project/voice/stream/x/start	missing	404	
+/v1/browser/project/voice/transcribe	missing	404	
+/v1/browser/project/web-search-settings	missing	404	
+/v1/browser/project/web-search-settings/test	missing	404	
+/v1/browser/project/work/provenance	missing	404	
+/v1/browser/project/worktrees	missing	404	
+/v1/browser/project/worktrees/cleanup	missing	404	
+/v1/browser/project/worktrees/cleanup-dry-run	missing	404	
+/v1/browser/project/worktrees/x	missing	404	
+/v1/browser/project/worktrees/x/merge	missing	404	
+/v1/browser/project/worktrees/x/open	missing	404	
+/v1/browser/project/worktrees/x/sync	missing	404	
+/v1/browser/project/xhr-secret	missing	404	
+/v1/browser/record-animation	routed	405	POST
+/v1/browser/remove-css	routed	405	POST
+/v1/browser/screenshot	routed	405	POST
+/v1/browser/start	routed	405	POST
+/v1/browser/stop	routed	405	POST
+/v1/buddy/actions/draft	routed	405	POST
+/v1/buddy/actions/execute	routed	405	POST
+/v1/buddy/actions/grant	routed	405	POST
+/v1/buddy/actions/prepare	routed	405	POST
+/v1/buddy/actions/preview	routed	405	POST
+/v1/buddy/actions/rights	routed	405	POST
+/v1/buddy/actions/undo	routed	405	POST
+/v1/buddy/approvals/x/response	routed	405	POST
+/v1/buddy/artifacts/x	routed	405	GET,HEAD
+/v1/buddy/artifacts/x/revisions	routed	405	GET,HEAD
+/v1/buddy/care	routed	405	POST
+/v1/buddy/companion/x	routed	405	POST
+/v1/buddy/conversations	routed	405	POST
+/v1/buddy/conversations/setup	routed	405	POST
+/v1/buddy/decisions/questions/x/x	routed	405	POST
+/v1/buddy/diagnostics/collect	routed	405	POST
+/v1/buddy/drafts/agents_md	routed	405	POST
+/v1/buddy/drafts/command	routed	405	POST
+/v1/buddy/drafts/defaults	routed	405	POST
+/v1/buddy/drafts/hook	routed	405	POST
+/v1/buddy/drafts/mode	routed	405	POST
+/v1/buddy/drafts/pulse_report	routed	405	POST
+/v1/buddy/drafts/skill	routed	405	POST
+/v1/buddy/drafts/subagent	routed	405	POST
+/v1/buddy/drafts/x	routed	405	DELETE,GET,HEAD
+/v1/buddy/editorial/claim	routed	405	POST
+/v1/buddy/editorial/feedback	routed	405	POST
+/v1/buddy/executions/x	routed	405	GET,HEAD
+/v1/buddy/executions/x/recover	routed	405	POST
+/v1/buddy/frontend-error	routed	405	POST
+/v1/buddy/grants/x/revoke	routed	405	POST
+/v1/buddy/improvement/artifacts/inspect	routed	405	POST
+/v1/buddy/improvement/attempts	routed	405	GET,HEAD
+/v1/buddy/improvement/candidates	routed	405	GET,HEAD,POST
+/v1/buddy/improvement/candidates/x	routed	405	GET,HEAD
+/v1/buddy/improvement/candidates/x/activate	routed	405	POST
+/v1/buddy/improvement/candidates/x/activation-check	routed	405	POST
+/v1/buddy/improvement/candidates/x/evaluate	routed	405	POST
+/v1/buddy/improvement/candidates/x/proofs	routed	405	POST
+/v1/buddy/improvement/candidates/x/spawn	routed	405	POST
+/v1/buddy/improvement/evaluations	routed	405	GET,HEAD
+/v1/buddy/improvement/evaluations/x	routed	405	GET,HEAD
+/v1/buddy/improvement/evaluations/x/cancel	routed	405	POST
+/v1/buddy/improvement/inspect	routed	405	POST
+/v1/buddy/improvement/specs	routed	405	POST
+/v1/buddy/investigation-context	routed	405	POST
+/v1/buddy/issues/create	routed	405	POST
+/v1/buddy/operator/diagnostics	routed	405	GET,HEAD
+/v1/buddy/operator/legacy-drafts/x/work	routed	405	GET,HEAD
+/v1/buddy/operator/pending-publications	routed	405	POST
+/v1/buddy/operator/pending-publications/x/retry	routed	405	POST
+/v1/buddy/operator/policy/confirm	routed	405	POST
+/v1/buddy/operator/policy/preview	routed	405	POST
+/v1/buddy/operator/reopen	routed	405	POST
+/v1/buddy/operator/retention/preview	routed	405	GET,HEAD
+/v1/buddy/opportunities/x/accept	routed	405	POST
+/v1/buddy/opportunities/x/dismiss	routed	405	POST
+/v1/buddy/outcomes/x	routed	405	GET,HEAD
+/v1/buddy/personality/reroll	routed	405	POST
+/v1/buddy/pulse_preview	routed	405	GET,HEAD
+/v1/buddy/quest/accept	routed	405	POST
+/v1/buddy/quest/dismiss	routed	405	POST
+/v1/buddy/rules/unmute	routed	405	POST
+/v1/buddy/runtime/x/dismiss	routed	405	POST
+/v1/buddy/settings	routed	405	POST
+/v1/buddy/suggestions/x/dismiss	routed	405	POST
+/v1/buddy/supervision/mandates	routed	405	POST
+/v1/buddy/supervision/mandates/x/assess-candidate	routed	405	POST
+/v1/buddy/supervision/mandates/x/cancel	routed	405	POST
+/v1/buddy/supervision/mandates/x/intake	routed	405	POST
+/v1/buddy/supervision/mandates/x/message	routed	405	POST
+/v1/buddy/supervision/mandates/x/pause	routed	405	POST
+/v1/buddy/supervision/mandates/x/reconcile	routed	405	POST
+/v1/buddy/supervision/mandates/x/resume	routed	405	POST
+/v1/buddy/supervision/mandates/x/revoke	routed	405	POST
+/v1/buddy/supervision/mandates/x/routine-question	routed	405	POST
+/v1/buddy/supervision/mandates/x/spawn	routed	405	POST
+/v1/buddy/user_action	routed	405	POST
+/v1/buddy/user_activity	routed	405	GET,HEAD
+/v1/buddy/work	routed	405	GET,HEAD
+/v1/buddy/work/actions	routed	405	GET,HEAD
+/v1/buddy/work/x	routed	405	GET,HEAD
+/v1/buddy/work/x/actions	routed	405	GET,HEAD
+/v1/buddy/work/x/actions/attach	routed	405	POST
+/v1/buddy/work/x/actions/x/execute	routed	405	POST
+/v1/buddy/work/x/outcomes	routed	405	GET,HEAD
+/v1/buddy/work/x/read	routed	405	GET,HEAD,POST
+/v1/buddy/work/x/snooze	routed	405	GET,HEAD,POST
+/v1/bug-report/bundle	routed	405	POST
+/v1/bug-report/context	routed	405	GET,HEAD
+/v1/bug-report/errors	routed	405	GET,HEAD
+/v1/bug-report/logs	routed	405	GET,HEAD
+/v1/build_info	missing	404	
+/v1/busy	missing	404	
+/v1/catalog/caps/refresh	routed	405	POST
+/v1/chat/completions	missing	404	
+/v1/chatgpt.com/backend-api/codex/responses	missing	404	
+/v1/chats	routed	405	POST
+/v1/chats/x/app-workspace	routed	405	POST
+/v1/chats/x/commands	routed	405	POST
+/v1/chats/x/history	routed	405	GET,HEAD
+/v1/chats/x/history/message	routed	405	GET,HEAD
+/v1/chats/x/memory-enrichment/preview	routed	405	POST
+/v1/chats/x/messages/x	routed	405	GET,HEAD
+/v1/chats/x/queue/x	routed	405	DELETE,PATCH
+/v1/chats/x/skill-diagnostics	routed	405	GET,HEAD
+/v1/chats/x/tool-jobs/x/cancel	routed	405	POST
+/v1/chats/x/tool-jobs/x/result	routed	405	GET,HEAD
+/v1/chats/x/trajectory/continue	routed	405	POST
+/v1/chats/x/trajectory/llm-compress/apply	routed	405	POST
+/v1/chats/x/trajectory/llm-compress/preview	routed	405	POST
+/v1/chats/x/trajectory/mode-transition/apply	routed	405	POST
+/v1/chats/x/trajectory/transform/apply	routed	405	POST
+/v1/chats/x/trajectory/transform/preview	routed	405	POST
+/v1/chooser/cancel	missing	404	
+/v1/client-state/subscribe	missing	404	
+/v1/clipboard/copy	missing	404	
+/v1/clipboard/copy_image	missing	404	
+/v1/clipboard/paste	missing	404	
+/v1/code-completion	routed	405	POST
+/v1/code-edit	routed	405	POST
+/v1/code-intel/health	routed	405	GET,HEAD
+/v1/code-intel/overview	routed	405	GET,HEAD
+/v1/code-intel/pr-blast	routed	405	POST
+/v1/code-intel/security-scan	routed	405	POST
+/v1/code-lens	routed	405	POST
+/v1/codegraph-search	routed	405	POST
+/v1/commands/marketplace	routed	405	GET,HEAD
+/v1/commands/marketplace/install	routed	405	POST
+/v1/commands_marketplace	routed	405	GET,HEAD
+/v1/commands_marketplace/install	routed	405	POST
+/v1/commands_marketplace/sources	routed	405	GET,HEAD,POST
+/v1/commands_marketplace/sources/x	routed	405	DELETE
+/v1/commands_marketplace/sources/x/configure	routed	405	POST
+/v1/commit-message-from-diff	routed	405	POST
+/v1/config-path	routed	405	GET,HEAD
+/v1/confirm	missing	404	
+/v1/context_menu	missing	404	
+/v1/coordination-settings	routed	405	POST
+/v1/counter	missing	404	
+/v1/create	missing	404	
+/v1/custom-metadata	missing	404	
+/v1/customization	routed	405	GET,HEAD
+/v1/customization/x	routed	405	POST
+/v1/customization/x/x	routed	405	DELETE,GET,HEAD,PUT
+/v1/daemon/v1/worker-status	missing	404	
+/v1/defaults	routed	405	POST
+/v1/destination	missing	404	
+/v1/dialog	missing	404	
+/v1/dialog/respond	missing	404	
+/v1/dist/chat/x	missing	404	
+/v1/download	missing	404	
+/v1/downloads/cancel	missing	404	
+/v1/downloads/content	missing	404	
+/v1/downloads/fetch	missing	404	
+/v1/downloads/list	missing	404	
+/v1/downloads/remove	missing	404	
+/v1/event-bus	routed	405	GET,HEAD
+/v1/event-bus/ack	routed	405	POST
+/v1/event-bus/control	routed	405	POST
+/v1/events	missing	404	
+/v1/events/subscribe	missing	404	
+/v1/exec/spawn	routed	405	POST
+/v1/exec/x/kill	routed	405	POST
+/v1/exec/x/resize	routed	405	POST
+/v1/exec/x/stdin	routed	405	POST
+/v1/ext/commands	routed	405	POST
+/v1/ext/commands/x	routed	405	DELETE,GET,HEAD,PUT
+/v1/ext/competitor-import	routed	405	GET,HEAD,POST
+/v1/ext/hooks	routed	405	GET,HEAD,PUT
+/v1/ext/hooks/x	routed	405	DELETE
+/v1/ext/marketplace/sources	routed	405	GET,HEAD,POST
+/v1/ext/marketplace/sources/x	routed	405	DELETE
+/v1/ext/marketplace/sources/x/configure	routed	405	POST
+/v1/ext/marketplace/sources/x/refresh	routed	405	POST
+/v1/ext/registry	routed	405	GET,HEAD
+/v1/ext/skills	routed	405	POST
+/v1/ext/skills/x	routed	405	DELETE,GET,HEAD,PUT
+/v1/ext/skills/x/evaluate	routed	405	POST
+/v1/favicon	missing	404	
+/v1/favicon.ico	missing	404	
+/v1/file_edit_tool_dry_run	routed	405	POST
+/v1/files/agent.txt	missing	404	
+/v1/files/browse	routed	405	POST
+/v1/files/cookie	missing	404	
+/v1/files/late.txt	missing	404	
+/v1/files/open	routed	405	POST
+/v1/files/popup.txt	missing	404	
+/v1/files/read	routed	405	GET,HEAD
+/v1/files/slow.bin	missing	404	
+/v1/files/user.txt	missing	404	
+/v1/files/write	routed	405	POST
+/v1/find	missing	404	
+/v1/frame-secret	missing	404	
+/v1/fullpath	routed	405	POST
+/v1/get-app-searchable-id	routed	405	GET,HEAD
+/v1/git-branch-changed	routed	405	POST
+/v1/git-commit	routed	405	POST
+/v1/git/branch/checkout	routed	405	POST
+/v1/git/branch/create	routed	405	POST
+/v1/git/branch/delete	routed	405	POST
+/v1/git/branch/rename	routed	405	POST
+/v1/git/branches	routed	405	GET,HEAD
+/v1/git/commit	routed	405	GET,HEAD,POST
+/v1/git/fetch	routed	405	POST
+/v1/git/file	routed	405	GET,HEAD
+/v1/git/log	routed	405	GET,HEAD
+/v1/git/pull	routed	405	POST
+/v1/git/push	routed	405	POST
+/v1/git/rollback	routed	405	POST
+/v1/git/stage	routed	405	POST
+/v1/git/status	routed	405	GET,HEAD
+/v1/git/unstage	routed	405	POST
+/v1/graceful-shutdown	routed	405	GET,HEAD,POST
+/v1/history/delete	missing	404	
+/v1/history/list	missing	404	
+/v1/history/suggest	missing	404	
+/v1/hook	missing	404	
+/v1/hooks/fire	routed	405	POST
+/v1/image/x	missing	404	
+/v1/index.html	missing	404	
+/v1/indexing-settings	routed	405	POST
+/v1/integration-delete	routed	405	DELETE
+/v1/integration-get	routed	405	POST
+/v1/integration-icon/x	routed	405	GET,HEAD
+/v1/integration-save	routed	405	POST
+/v1/integrations-mcp-logs	routed	405	POST
+/v1/knowledge/delete-memory	routed	405	POST
+/v1/knowledge/read-memory	routed	405	POST
+/v1/knowledge/relink-memories	routed	405	POST
+/v1/knowledge/update-memory	routed	405	POST
+/v1/links	routed	405	POST
+/v1/lsp-add-folder	routed	405	POST
+/v1/lsp-did-changed	routed	405	POST
+/v1/lsp-initialize	routed	405	POST
+/v1/lsp-remove-folder	routed	405	POST
+/v1/lsp-set-active-document	routed	405	POST
+/v1/mcp	missing	404	
+/v1/mcp-server-reconnect	routed	405	POST
+/v1/mcp/auto-name	routed	405	POST
+/v1/mcp/export	routed	405	POST
+/v1/mcp/import	routed	405	POST
+/v1/mcp/interactions/detail	routed	405	POST
+/v1/mcp/interactions/respond	routed	405	POST
+/v1/mcp/marketplace	routed	405	GET,HEAD
+/v1/mcp/marketplace/install	routed	405	POST
+/v1/mcp/marketplace/installed	routed	405	GET,HEAD
+/v1/mcp/marketplace/sources	routed	405	GET,HEAD,POST
+/v1/mcp/marketplace/sources/x	routed	405	DELETE
+/v1/mcp/marketplace/sources/x/configure	routed	405	POST
+/v1/mcp/marketplace/uninstall	routed	405	POST
+/v1/mcp/marketplace/update	routed	405	POST
+/v1/mcp/oauth/callback	routed	405	GET,HEAD
+/v1/mcp/oauth/cancel	routed	405	POST
+/v1/mcp/oauth/exchange	routed	405	POST
+/v1/mcp/oauth/logout	routed	405	POST
+/v1/mcp/oauth/start	routed	405	POST
+/v1/mcp/server/detail	routed	405	POST
+/v1/mcp/wizard-probe	routed	405	POST
+/v1/messages	missing	404	
+/v1/messages/count_tokens	missing	404	
+/v1/next	missing	404	
+/v1/organization/apply	routed	405	POST
+/v1/pending	missing	404	
+/v1/performance/telemetry	routed	405	POST
+/v1/performance/telemetry/reset	routed	405	POST
+/v1/plugins/install	routed	405	POST
+/v1/plugins/installed	routed	405	GET,HEAD
+/v1/plugins/installed/x	routed	405	DELETE
+/v1/plugins/marketplace/x/plugins	routed	405	GET,HEAD
+/v1/plugins/marketplaces	routed	405	GET,HEAD,POST
+/v1/plugins/marketplaces/x	routed	405	DELETE
+/v1/prepend-system-prompt-and-maybe-more-initial-messages	routed	405	POST
+/v1/privacy/policy	routed	405	POST
+/v1/private	missing	404	
+/v1/project-configs/bootstrap	routed	405	POST
+/v1/project-configs/rescan	routed	405	POST
+/v1/project-defaults	routed	405	POST
+/v1/project-information	routed	405	POST
+/v1/project-information/preview	routed	405	POST
+/v1/providers	routed	405	GET,HEAD
+/v1/providers/quotas	routed	405	GET,HEAD
+/v1/providers/quotas/refresh	routed	405	POST
+/v1/providers/x	routed	405	DELETE,GET,HEAD,POST
+/v1/providers/x/account-info	routed	405	GET,HEAD
+/v1/providers/x/available-models	routed	405	GET,HEAD
+/v1/providers/x/bedrock/apply	routed	405	POST
+/v1/providers/x/bedrock/probe	routed	405	POST
+/v1/providers/x/bedrock/profiles	routed	405	GET,HEAD
+/v1/providers/x/bedrock/verify	routed	405	POST
+/v1/providers/x/custom-models	routed	405	DELETE,POST
+/v1/providers/x/custom-models/remove	routed	405	POST
+/v1/providers/x/health	routed	405	GET,HEAD
+/v1/providers/x/litellm/account	routed	405	GET,HEAD
+/v1/providers/x/litellm/mcp	routed	405	GET,HEAD
+/v1/providers/x/litellm/mcp/rescan	routed	405	POST
+/v1/providers/x/litellm/mcp/x/disable	routed	405	POST
+/v1/providers/x/litellm/mcp/x/enable	routed	405	POST
+/v1/providers/x/litellm/usage	routed	405	GET,HEAD
+/v1/providers/x/models/provider	routed	405	POST
+/v1/providers/x/models/toggle	routed	405	POST
+/v1/providers/x/models/x/endpoints	routed	405	GET,HEAD
+/v1/providers/x/oauth/callback	routed	405	GET,HEAD
+/v1/providers/x/oauth/exchange	routed	405	POST
+/v1/providers/x/oauth/logout	routed	405	POST
+/v1/providers/x/oauth/start	routed	405	POST
+/v1/providers/x/schema	routed	405	GET,HEAD
+/v1/providers/x/usage/redeem	routed	405	POST
+/v1/providers/x/usage/resets	routed	405	GET,HEAD
+/v1/refresh	missing	404	
+/v1/remove	missing	404	
+/v1/replacement	missing	404	
+/v1/resource	missing	404	
+/v1/responses	missing	404	
+/v1/reveal	missing	404	
+/v1/review-chats	routed	405	POST
+/v1/review-stacks/by-chat/x/cumulative/x	routed	405	GET,HEAD
+/v1/review-stacks/by-chat/x/cumulative/x/files	routed	405	GET,HEAD
+/v1/review-stacks/by-chat/x/history	routed	405	GET,HEAD
+/v1/review-stacks/by-chat/x/import	routed	405	POST
+/v1/review-stacks/by-chat/x/members/x	routed	405	GET,HEAD
+/v1/review-stacks/by-chat/x/prepare	routed	405	POST
+/v1/review-stacks/by-chat/x/refresh	routed	405	POST
+/v1/reviews/x/activity	routed	405	POST
+/v1/reviews/x/anchors	routed	405	POST
+/v1/reviews/x/blobs/x	routed	405	GET,HEAD
+/v1/reviews/x/candidates/x/files	routed	405	GET,HEAD
+/v1/reviews/x/comments	routed	405	POST
+/v1/reviews/x/files	routed	405	GET,HEAD
+/v1/reviews/x/handoff	routed	405	GET,HEAD
+/v1/reviews/x/history	routed	405	GET,HEAD
+/v1/reviews/x/mutations	routed	405	POST
+/v1/reviews/x/outbox	routed	405	POST
+/v1/reviews/x/pr-sync	routed	405	POST
+/v1/reviews/x/runs/x/cancel	routed	405	POST
+/v1/rotate	missing	404	
+/v1/scheduler/automation	routed	405	POST
+/v1/scheduler/automation/x	routed	405	DELETE,PUT
+/v1/scheduler/automation/x/control	routed	405	POST
+/v1/scheduler/credentials	routed	405	GET,HEAD
+/v1/scheduler/credentials/	missing	404	
+/v1/scheduler/credentials/.well-known/oauth-authorization-server	missing	404	
+/v1/scheduler/credentials/apps/commands	missing	404	
+/v1/scheduler/credentials/apps/x/document	missing	404	
+/v1/scheduler/credentials/artifacts/resolve	missing	404	
+/v1/scheduler/credentials/ast-file-dump	missing	404	
+/v1/scheduler/credentials/ast-file-symbols	missing	404	
+/v1/scheduler/credentials/at-command-completion	missing	404	
+/v1/scheduler/credentials/at-command-execute	missing	404	
+/v1/scheduler/credentials/at-command-preview	missing	404	
+/v1/scheduler/credentials/auth	missing	404	
+/v1/scheduler/credentials/auth/callback	missing	404	
+/v1/scheduler/credentials/auth/respond	missing	404	
+/v1/scheduler/credentials/background-agents/x/cancel	missing	404	
+/v1/scheduler/credentials/background-agents/x/message	missing	404	
+/v1/scheduler/credentials/botsecret-token/sendMessage	missing	404	
+/v1/scheduler/credentials/browser-settings	missing	404	
+/v1/scheduler/credentials/browser-settings/reveal-launch	missing	404	
+/v1/scheduler/credentials/browser/accessibility	missing	404	
+/v1/scheduler/credentials/browser/action	missing	404	
+/v1/scheduler/credentials/browser/annotate/clear	missing	404	
+/v1/scheduler/credentials/browser/annotate/start	missing	404	
+/v1/scheduler/credentials/browser/context	missing	404	
+/v1/scheduler/credentials/browser/context/commit	missing	404	
+/v1/scheduler/credentials/browser/curl	missing	404	
+/v1/scheduler/credentials/browser/dom-snapshot	missing	404	
+/v1/scheduler/credentials/browser/element-pick	missing	404	
+/v1/scheduler/credentials/browser/element-pick/cancel	missing	404	
+/v1/scheduler/credentials/browser/eval	missing	404	
+/v1/scheduler/credentials/browser/handoff	missing	404	
+/v1/scheduler/credentials/browser/inject-css	missing	404	
+/v1/scheduler/credentials/browser/project	missing	404	
+/v1/scheduler/credentials/browser/project/input	missing	404	
+/v1/scheduler/credentials/browser/project/navigate	missing	404	
+/v1/scheduler/credentials/browser/project/resize	missing	404	
+/v1/scheduler/credentials/browser/project/start	missing	404	
+/v1/scheduler/credentials/browser/project/tab	missing	404	
+/v1/scheduler/credentials/browser/project/viewer/release	missing	404	
+/v1/scheduler/credentials/browser/record-animation	missing	404	
+/v1/scheduler/credentials/browser/remove-css	missing	404	
+/v1/scheduler/credentials/browser/screenshot	missing	404	
+/v1/scheduler/credentials/browser/start	missing	404	
+/v1/scheduler/credentials/browser/stop	missing	404	
+/v1/scheduler/credentials/buddy/actions/draft	missing	404	
+/v1/scheduler/credentials/buddy/actions/execute	missing	404	
+/v1/scheduler/credentials/buddy/actions/grant	missing	404	
+/v1/scheduler/credentials/buddy/actions/prepare	missing	404	
+/v1/scheduler/credentials/buddy/actions/preview	missing	404	
+/v1/scheduler/credentials/buddy/actions/rights	missing	404	
+/v1/scheduler/credentials/buddy/actions/undo	missing	404	
+/v1/scheduler/credentials/buddy/approvals/x/response	missing	404	
+/v1/scheduler/credentials/buddy/artifacts/x	missing	404	
+/v1/scheduler/credentials/buddy/artifacts/x/revisions	missing	404	
+/v1/scheduler/credentials/buddy/care	missing	404	
+/v1/scheduler/credentials/buddy/companion/x	missing	404	
+/v1/scheduler/credentials/buddy/conversations	missing	404	
+/v1/scheduler/credentials/buddy/conversations/setup	missing	404	
+/v1/scheduler/credentials/buddy/decisions/questions/x/x	missing	404	
+/v1/scheduler/credentials/buddy/diagnostics/collect	missing	404	
+/v1/scheduler/credentials/buddy/drafts/agents_md	missing	404	
+/v1/scheduler/credentials/buddy/drafts/command	missing	404	
+/v1/scheduler/credentials/buddy/drafts/defaults	missing	404	
+/v1/scheduler/credentials/buddy/drafts/hook	missing	404	
+/v1/scheduler/credentials/buddy/drafts/mode	missing	404	
+/v1/scheduler/credentials/buddy/drafts/pulse_report	missing	404	
+/v1/scheduler/credentials/buddy/drafts/skill	missing	404	
+/v1/scheduler/credentials/buddy/drafts/subagent	missing	404	
+/v1/scheduler/credentials/buddy/drafts/x	missing	404	
+/v1/scheduler/credentials/buddy/editorial/claim	missing	404	
+/v1/scheduler/credentials/buddy/editorial/feedback	missing	404	
+/v1/scheduler/credentials/buddy/executions/x	missing	404	
+/v1/scheduler/credentials/buddy/executions/x/recover	missing	404	
+/v1/scheduler/credentials/buddy/frontend-error	missing	404	
+/v1/scheduler/credentials/buddy/grants/x/revoke	missing	404	
+/v1/scheduler/credentials/buddy/improvement/artifacts/inspect	missing	404	
+/v1/scheduler/credentials/buddy/improvement/attempts	missing	404	
+/v1/scheduler/credentials/buddy/improvement/candidates	missing	404	
+/v1/scheduler/credentials/buddy/improvement/candidates/x	missing	404	
+/v1/scheduler/credentials/buddy/improvement/candidates/x/activate	missing	404	
+/v1/scheduler/credentials/buddy/improvement/candidates/x/activation-check	missing	404	
+/v1/scheduler/credentials/buddy/improvement/candidates/x/evaluate	missing	404	
+/v1/scheduler/credentials/buddy/improvement/candidates/x/proofs	missing	404	
+/v1/scheduler/credentials/buddy/improvement/candidates/x/spawn	missing	404	
+/v1/scheduler/credentials/buddy/improvement/evaluations	missing	404	
+/v1/scheduler/credentials/buddy/improvement/evaluations/x	missing	404	
+/v1/scheduler/credentials/buddy/improvement/evaluations/x/cancel	missing	404	
+/v1/scheduler/credentials/buddy/improvement/inspect	missing	404	
+/v1/scheduler/credentials/buddy/improvement/specs	missing	404	
+/v1/scheduler/credentials/buddy/investigation-context	missing	404	
+/v1/scheduler/credentials/buddy/issues/create	missing	404	
+/v1/scheduler/credentials/buddy/operator/diagnostics	missing	404	
+/v1/scheduler/credentials/buddy/operator/legacy-drafts/x/work	missing	404	
+/v1/scheduler/credentials/buddy/operator/pending-publications	missing	404	
+/v1/scheduler/credentials/buddy/operator/pending-publications/x/retry	missing	404	
+/v1/scheduler/credentials/buddy/operator/policy/confirm	missing	404	
+/v1/scheduler/credentials/buddy/operator/policy/preview	missing	404	
+/v1/scheduler/credentials/buddy/operator/reopen	missing	404	
+/v1/scheduler/credentials/buddy/operator/retention/preview	missing	404	
+/v1/scheduler/credentials/buddy/opportunities/x/accept	missing	404	
+/v1/scheduler/credentials/buddy/opportunities/x/dismiss	missing	404	
+/v1/scheduler/credentials/buddy/outcomes/x	missing	404	
+/v1/scheduler/credentials/buddy/personality/reroll	missing	404	
+/v1/scheduler/credentials/buddy/pulse_preview	missing	404	
+/v1/scheduler/credentials/buddy/quest/accept	missing	404	
+/v1/scheduler/credentials/buddy/quest/dismiss	missing	404	
+/v1/scheduler/credentials/buddy/rules/unmute	missing	404	
+/v1/scheduler/credentials/buddy/runtime/x/dismiss	missing	404	
+/v1/scheduler/credentials/buddy/settings	missing	404	
+/v1/scheduler/credentials/buddy/suggestions/x/dismiss	missing	404	
+/v1/scheduler/credentials/buddy/supervision/mandates	missing	404	
+/v1/scheduler/credentials/buddy/supervision/mandates/x/assess-candidate	missing	404	
+/v1/scheduler/credentials/buddy/supervision/mandates/x/cancel	missing	404	
+/v1/scheduler/credentials/buddy/supervision/mandates/x/intake	missing	404	
+/v1/scheduler/credentials/buddy/supervision/mandates/x/message	missing	404	
+/v1/scheduler/credentials/buddy/supervision/mandates/x/pause	missing	404	
+/v1/scheduler/credentials/buddy/supervision/mandates/x/reconcile	missing	404	
+/v1/scheduler/credentials/buddy/supervision/mandates/x/resume	missing	404	
+/v1/scheduler/credentials/buddy/supervision/mandates/x/revoke	missing	404	
+/v1/scheduler/credentials/buddy/supervision/mandates/x/routine-question	missing	404	
+/v1/scheduler/credentials/buddy/supervision/mandates/x/spawn	missing	404	
+/v1/scheduler/credentials/buddy/user_action	missing	404	
+/v1/scheduler/credentials/buddy/user_activity	missing	404	
+/v1/scheduler/credentials/buddy/work	missing	404	
+/v1/scheduler/credentials/buddy/work/actions	missing	404	
+/v1/scheduler/credentials/buddy/work/x	missing	404	
+/v1/scheduler/credentials/buddy/work/x/actions	missing	404	
+/v1/scheduler/credentials/buddy/work/x/actions/attach	missing	404	
+/v1/scheduler/credentials/buddy/work/x/actions/x/execute	missing	404	
+/v1/scheduler/credentials/buddy/work/x/outcomes	missing	404	
+/v1/scheduler/credentials/buddy/work/x/read	missing	404	
+/v1/scheduler/credentials/buddy/work/x/snooze	missing	404	
+/v1/scheduler/credentials/bug-report/bundle	missing	404	
+/v1/scheduler/credentials/bug-report/context	missing	404	
+/v1/scheduler/credentials/bug-report/errors	missing	404	
+/v1/scheduler/credentials/bug-report/logs	missing	404	
+/v1/scheduler/credentials/build_info	missing	404	
+/v1/scheduler/credentials/busy	missing	404	
+/v1/scheduler/credentials/catalog/caps/refresh	missing	404	
+/v1/scheduler/credentials/chatgpt.com/backend-api/codex/responses	missing	404	
+/v1/scheduler/credentials/chats	missing	404	
+/v1/scheduler/credentials/chats/x/app-workspace	missing	404	
+/v1/scheduler/credentials/chats/x/commands	missing	404	
+/v1/scheduler/credentials/chats/x/history	missing	404	
+/v1/scheduler/credentials/chats/x/history/message	missing	404	
+/v1/scheduler/credentials/chats/x/memory-enrichment/preview	missing	404	
+/v1/scheduler/credentials/chats/x/messages/x	missing	404	
+/v1/scheduler/credentials/chats/x/queue/x	missing	404	
+/v1/scheduler/credentials/chats/x/skill-diagnostics	missing	404	
+/v1/scheduler/credentials/chats/x/tool-jobs/x/cancel	missing	404	
+/v1/scheduler/credentials/chats/x/tool-jobs/x/result	missing	404	
+/v1/scheduler/credentials/chats/x/trajectory/continue	missing	404	
+/v1/scheduler/credentials/chats/x/trajectory/llm-compress/apply	missing	404	
+/v1/scheduler/credentials/chats/x/trajectory/llm-compress/preview	missing	404	
+/v1/scheduler/credentials/chats/x/trajectory/mode-transition/apply	missing	404	
+/v1/scheduler/credentials/chats/x/trajectory/transform/apply	missing	404	
+/v1/scheduler/credentials/chats/x/trajectory/transform/preview	missing	404	
+/v1/scheduler/credentials/chooser/cancel	missing	404	
+/v1/scheduler/credentials/client-state/subscribe	missing	404	
+/v1/scheduler/credentials/clipboard/copy	missing	404	
+/v1/scheduler/credentials/clipboard/copy_image	missing	404	
+/v1/scheduler/credentials/clipboard/paste	missing	404	
+/v1/scheduler/credentials/code-completion	missing	404	
+/v1/scheduler/credentials/code-edit	missing	404	
+/v1/scheduler/credentials/code-intel/health	missing	404	
+/v1/scheduler/credentials/code-intel/overview	missing	404	
+/v1/scheduler/credentials/code-intel/pr-blast	missing	404	
+/v1/scheduler/credentials/code-intel/security-scan	missing	404	
+/v1/scheduler/credentials/code-lens	missing	404	
+/v1/scheduler/credentials/codegraph-search	missing	404	
+/v1/scheduler/credentials/commands/marketplace	missing	404	
+/v1/scheduler/credentials/commands/marketplace/install	missing	404	
+/v1/scheduler/credentials/commands_marketplace	missing	404	
+/v1/scheduler/credentials/commands_marketplace/install	missing	404	
+/v1/scheduler/credentials/commands_marketplace/sources	missing	404	
+/v1/scheduler/credentials/commands_marketplace/sources/x	missing	404	
+/v1/scheduler/credentials/commands_marketplace/sources/x/configure	missing	404	
+/v1/scheduler/credentials/commit-message-from-diff	missing	404	
+/v1/scheduler/credentials/config-path	missing	404	
+/v1/scheduler/credentials/confirm	missing	404	
+/v1/scheduler/credentials/context_menu	missing	404	
+/v1/scheduler/credentials/coordination-settings	missing	404	
+/v1/scheduler/credentials/counter	missing	404	
+/v1/scheduler/credentials/create	routed	405	POST
+/v1/scheduler/credentials/custom-metadata	missing	404	
+/v1/scheduler/credentials/customization	missing	404	
+/v1/scheduler/credentials/customization/x	missing	404	
+/v1/scheduler/credentials/customization/x/x	missing	404	
+/v1/scheduler/credentials/daemon/v1/worker-status	missing	404	
+/v1/scheduler/credentials/defaults	missing	404	
+/v1/scheduler/credentials/destination	missing	404	
+/v1/scheduler/credentials/dialog	missing	404	
+/v1/scheduler/credentials/dialog/respond	missing	404	
+/v1/scheduler/credentials/dist/chat/x	missing	404	
+/v1/scheduler/credentials/download	missing	404	
+/v1/scheduler/credentials/downloads/cancel	missing	404	
+/v1/scheduler/credentials/downloads/content	missing	404	
+/v1/scheduler/credentials/downloads/fetch	missing	404	
+/v1/scheduler/credentials/downloads/list	missing	404	
+/v1/scheduler/credentials/downloads/remove	missing	404	
+/v1/scheduler/credentials/event-bus	missing	404	
+/v1/scheduler/credentials/event-bus/ack	missing	404	
+/v1/scheduler/credentials/event-bus/control	missing	404	
+/v1/scheduler/credentials/events	missing	404	
+/v1/scheduler/credentials/events/subscribe	missing	404	
+/v1/scheduler/credentials/exec/spawn	missing	404	
+/v1/scheduler/credentials/exec/x/kill	missing	404	
+/v1/scheduler/credentials/exec/x/resize	missing	404	
+/v1/scheduler/credentials/exec/x/stdin	missing	404	
+/v1/scheduler/credentials/ext/commands	missing	404	
+/v1/scheduler/credentials/ext/commands/x	missing	404	
+/v1/scheduler/credentials/ext/competitor-import	missing	404	
+/v1/scheduler/credentials/ext/hooks	missing	404	
+/v1/scheduler/credentials/ext/hooks/x	missing	404	
+/v1/scheduler/credentials/ext/marketplace/sources	missing	404	
+/v1/scheduler/credentials/ext/marketplace/sources/x	missing	404	
+/v1/scheduler/credentials/ext/marketplace/sources/x/configure	missing	404	
+/v1/scheduler/credentials/ext/marketplace/sources/x/refresh	missing	404	
+/v1/scheduler/credentials/ext/registry	missing	404	
+/v1/scheduler/credentials/ext/skills	missing	404	
+/v1/scheduler/credentials/ext/skills/x	missing	404	
+/v1/scheduler/credentials/ext/skills/x/evaluate	missing	404	
+/v1/scheduler/credentials/favicon	missing	404	
+/v1/scheduler/credentials/favicon.ico	missing	404	
+/v1/scheduler/credentials/file_edit_tool_dry_run	missing	404	
+/v1/scheduler/credentials/files/agent.txt	missing	404	
+/v1/scheduler/credentials/files/browse	missing	404	
+/v1/scheduler/credentials/files/cookie	missing	404	
+/v1/scheduler/credentials/files/late.txt	missing	404	
+/v1/scheduler/credentials/files/open	missing	404	
+/v1/scheduler/credentials/files/popup.txt	missing	404	
+/v1/scheduler/credentials/files/read	missing	404	
+/v1/scheduler/credentials/files/slow.bin	missing	404	
+/v1/scheduler/credentials/files/user.txt	missing	404	
+/v1/scheduler/credentials/files/write	missing	404	
+/v1/scheduler/credentials/find	missing	404	
+/v1/scheduler/credentials/frame-secret	missing	404	
+/v1/scheduler/credentials/fullpath	missing	404	
+/v1/scheduler/credentials/get-app-searchable-id	missing	404	
+/v1/scheduler/credentials/git-branch-changed	missing	404	
+/v1/scheduler/credentials/git-commit	missing	404	
+/v1/scheduler/credentials/git/branch/checkout	missing	404	
+/v1/scheduler/credentials/git/branch/create	missing	404	
+/v1/scheduler/credentials/git/branch/delete	missing	404	
+/v1/scheduler/credentials/git/branch/rename	missing	404	
+/v1/scheduler/credentials/git/branches	missing	404	
+/v1/scheduler/credentials/git/commit	missing	404	
+/v1/scheduler/credentials/git/fetch	missing	404	
+/v1/scheduler/credentials/git/file	missing	404	
+/v1/scheduler/credentials/git/log	missing	404	
+/v1/scheduler/credentials/git/pull	missing	404	
+/v1/scheduler/credentials/git/push	missing	404	
+/v1/scheduler/credentials/git/rollback	missing	404	
+/v1/scheduler/credentials/git/stage	missing	404	
+/v1/scheduler/credentials/git/status	missing	404	
+/v1/scheduler/credentials/git/unstage	missing	404	
+/v1/scheduler/credentials/graceful-shutdown	missing	404	
+/v1/scheduler/credentials/history/delete	missing	404	
+/v1/scheduler/credentials/history/list	missing	404	
+/v1/scheduler/credentials/history/suggest	missing	404	
+/v1/scheduler/credentials/hook	missing	404	
+/v1/scheduler/credentials/hooks/fire	missing	404	
+/v1/scheduler/credentials/image/x	missing	404	
+/v1/scheduler/credentials/index.html	missing	404	
+/v1/scheduler/credentials/indexing-settings	missing	404	
+/v1/scheduler/credentials/integration-delete	missing	404	
+/v1/scheduler/credentials/integration-get	missing	404	
+/v1/scheduler/credentials/integration-icon/x	missing	404	
+/v1/scheduler/credentials/integration-save	missing	404	
+/v1/scheduler/credentials/integrations-mcp-logs	missing	404	
+/v1/scheduler/credentials/knowledge/delete-memory	missing	404	
+/v1/scheduler/credentials/knowledge/read-memory	missing	404	
+/v1/scheduler/credentials/knowledge/relink-memories	missing	404	
+/v1/scheduler/credentials/knowledge/update-memory	missing	404	
+/v1/scheduler/credentials/links	missing	404	
+/v1/scheduler/credentials/lsp-add-folder	missing	404	
+/v1/scheduler/credentials/lsp-did-changed	missing	404	
+/v1/scheduler/credentials/lsp-initialize	missing	404	
+/v1/scheduler/credentials/lsp-remove-folder	missing	404	
+/v1/scheduler/credentials/lsp-set-active-document	missing	404	
+/v1/scheduler/credentials/mcp	missing	404	
+/v1/scheduler/credentials/mcp-server-reconnect	missing	404	
+/v1/scheduler/credentials/mcp/auto-name	missing	404	
+/v1/scheduler/credentials/mcp/export	missing	404	
+/v1/scheduler/credentials/mcp/import	missing	404	
+/v1/scheduler/credentials/mcp/interactions/detail	missing	404	
+/v1/scheduler/credentials/mcp/interactions/respond	missing	404	
+/v1/scheduler/credentials/mcp/marketplace	missing	404	
+/v1/scheduler/credentials/mcp/marketplace/install	missing	404	
+/v1/scheduler/credentials/mcp/marketplace/installed	missing	404	
+/v1/scheduler/credentials/mcp/marketplace/sources	missing	404	
+/v1/scheduler/credentials/mcp/marketplace/sources/x	missing	404	
+/v1/scheduler/credentials/mcp/marketplace/sources/x/configure	missing	404	
+/v1/scheduler/credentials/mcp/marketplace/uninstall	missing	404	
+/v1/scheduler/credentials/mcp/marketplace/update	missing	404	
+/v1/scheduler/credentials/mcp/oauth/callback	missing	404	
+/v1/scheduler/credentials/mcp/oauth/cancel	missing	404	
+/v1/scheduler/credentials/mcp/oauth/exchange	missing	404	
+/v1/scheduler/credentials/mcp/oauth/logout	missing	404	
+/v1/scheduler/credentials/mcp/oauth/start	missing	404	
+/v1/scheduler/credentials/mcp/server/detail	missing	404	
+/v1/scheduler/credentials/mcp/wizard-probe	missing	404	
+/v1/scheduler/credentials/messages	missing	404	
+/v1/scheduler/credentials/next	missing	404	
+/v1/scheduler/credentials/organization/apply	missing	404	
+/v1/scheduler/credentials/pending	missing	404	
+/v1/scheduler/credentials/performance/telemetry	missing	404	
+/v1/scheduler/credentials/performance/telemetry/reset	missing	404	
+/v1/scheduler/credentials/plugins/install	missing	404	
+/v1/scheduler/credentials/plugins/installed	missing	404	
+/v1/scheduler/credentials/plugins/installed/x	missing	404	
+/v1/scheduler/credentials/plugins/marketplace/x/plugins	missing	404	
+/v1/scheduler/credentials/plugins/marketplaces	missing	404	
+/v1/scheduler/credentials/plugins/marketplaces/x	missing	404	
+/v1/scheduler/credentials/prepend-system-prompt-and-maybe-more-initial-messages	missing	404	
+/v1/scheduler/credentials/privacy/policy	missing	404	
+/v1/scheduler/credentials/private	missing	404	
+/v1/scheduler/credentials/project-configs/bootstrap	missing	404	
+/v1/scheduler/credentials/project-configs/rescan	missing	404	
+/v1/scheduler/credentials/project-defaults	missing	404	
+/v1/scheduler/credentials/project-information	missing	404	
+/v1/scheduler/credentials/project-information/preview	missing	404	
+/v1/scheduler/credentials/providers	missing	404	
+/v1/scheduler/credentials/providers/quotas	missing	404	
+/v1/scheduler/credentials/providers/quotas/refresh	missing	404	
+/v1/scheduler/credentials/providers/x	missing	404	
+/v1/scheduler/credentials/providers/x/account-info	missing	404	
+/v1/scheduler/credentials/providers/x/available-models	missing	404	
+/v1/scheduler/credentials/providers/x/bedrock/apply	missing	404	
+/v1/scheduler/credentials/providers/x/bedrock/probe	missing	404	
+/v1/scheduler/credentials/providers/x/bedrock/profiles	missing	404	
+/v1/scheduler/credentials/providers/x/bedrock/verify	missing	404	
+/v1/scheduler/credentials/providers/x/custom-models	missing	404	
+/v1/scheduler/credentials/providers/x/custom-models/remove	missing	404	
+/v1/scheduler/credentials/providers/x/health	missing	404	
+/v1/scheduler/credentials/providers/x/litellm/account	missing	404	
+/v1/scheduler/credentials/providers/x/litellm/mcp	missing	404	
+/v1/scheduler/credentials/providers/x/litellm/mcp/rescan	missing	404	
+/v1/scheduler/credentials/providers/x/litellm/mcp/x/disable	missing	404	
+/v1/scheduler/credentials/providers/x/litellm/mcp/x/enable	missing	404	
+/v1/scheduler/credentials/providers/x/litellm/usage	missing	404	
+/v1/scheduler/credentials/providers/x/models/provider	missing	404	
+/v1/scheduler/credentials/providers/x/models/toggle	missing	404	
+/v1/scheduler/credentials/providers/x/models/x/endpoints	missing	404	
+/v1/scheduler/credentials/providers/x/oauth/callback	missing	404	
+/v1/scheduler/credentials/providers/x/oauth/exchange	missing	404	
+/v1/scheduler/credentials/providers/x/oauth/logout	missing	404	
+/v1/scheduler/credentials/providers/x/oauth/start	missing	404	
+/v1/scheduler/credentials/providers/x/schema	missing	404	
+/v1/scheduler/credentials/providers/x/usage/redeem	missing	404	
+/v1/scheduler/credentials/providers/x/usage/resets	missing	404	
+/v1/scheduler/credentials/refresh	missing	404	
+/v1/scheduler/credentials/remove	routed	405	POST
+/v1/scheduler/credentials/replacement	missing	404	
+/v1/scheduler/credentials/resource	missing	404	
+/v1/scheduler/credentials/reveal	missing	404	
+/v1/scheduler/credentials/review-chats	missing	404	
+/v1/scheduler/credentials/review-stacks/by-chat/x/cumulative/x	missing	404	
+/v1/scheduler/credentials/review-stacks/by-chat/x/cumulative/x/files	missing	404	
+/v1/scheduler/credentials/review-stacks/by-chat/x/history	missing	404	
+/v1/scheduler/credentials/review-stacks/by-chat/x/import	missing	404	
+/v1/scheduler/credentials/review-stacks/by-chat/x/members/x	missing	404	
+/v1/scheduler/credentials/review-stacks/by-chat/x/prepare	missing	404	
+/v1/scheduler/credentials/review-stacks/by-chat/x/refresh	missing	404	
+/v1/scheduler/credentials/reviews/x/activity	missing	404	
+/v1/scheduler/credentials/reviews/x/anchors	missing	404	
+/v1/scheduler/credentials/reviews/x/blobs/x	missing	404	
+/v1/scheduler/credentials/reviews/x/candidates/x/files	missing	404	
+/v1/scheduler/credentials/reviews/x/comments	missing	404	
+/v1/scheduler/credentials/reviews/x/files	missing	404	
+/v1/scheduler/credentials/reviews/x/handoff	missing	404	
+/v1/scheduler/credentials/reviews/x/history	missing	404	
+/v1/scheduler/credentials/reviews/x/mutations	missing	404	
+/v1/scheduler/credentials/reviews/x/outbox	missing	404	
+/v1/scheduler/credentials/reviews/x/pr-sync	missing	404	
+/v1/scheduler/credentials/reviews/x/runs/x/cancel	missing	404	
+/v1/scheduler/credentials/rotate	routed	405	POST
+/v1/scheduler/credentials/scheduler/automation	missing	404	
+/v1/scheduler/credentials/scheduler/automation/x	missing	404	
+/v1/scheduler/credentials/scheduler/automation/x/control	missing	404	
+/v1/scheduler/credentials/scheduler/credentials	missing	404	
+/v1/scheduler/credentials/scheduler/cron	missing	404	
+/v1/scheduler/credentials/scheduler/cron/x	missing	404	
+/v1/scheduler/credentials/scheduler/cron/x/run	missing	404	
+/v1/scheduler/credentials/secret	missing	404	
+/v1/scheduler/credentials/send	missing	404	
+/v1/scheduler/credentials/settings	missing	404	
+/v1/scheduler/credentials/setup-chats/x	missing	404	
+/v1/scheduler/credentials/shell-policy	missing	404	
+/v1/scheduler/credentials/shell-policy/audit	missing	404	
+/v1/scheduler/credentials/shell-policy/test	missing	404	
+/v1/scheduler/credentials/skills/marketplace	missing	404	
+/v1/scheduler/credentials/skills/marketplace/catalogs	missing	404	
+/v1/scheduler/credentials/skills/marketplace/inspect	missing	404	
+/v1/scheduler/credentials/skills/marketplace/install	missing	404	
+/v1/scheduler/credentials/skills/marketplace/stage	missing	404	
+/v1/scheduler/credentials/skills/settings	missing	404	
+/v1/scheduler/credentials/skills/temporary/x	missing	404	
+/v1/scheduler/credentials/skills/temporary/x/enable	missing	404	
+/v1/scheduler/credentials/skills/temporary/x/save	missing	404	
+/v1/scheduler/credentials/skills/temporary/x/stage	missing	404	
+/v1/scheduler/credentials/skills/temporary/x/stage-save	missing	404	
+/v1/scheduler/credentials/skills/temporary/x/tools	missing	404	
+/v1/scheduler/credentials/skills/update/decide	missing	404	
+/v1/scheduler/credentials/skills/update/stage	missing	404	
+/v1/scheduler/credentials/skills_marketplace	missing	404	
+/v1/scheduler/credentials/skills_marketplace/install	missing	404	
+/v1/scheduler/credentials/skills_marketplace/sources	missing	404	
+/v1/scheduler/credentials/skills_marketplace/sources/x	missing	404	
+/v1/scheduler/credentials/skills_marketplace/sources/x/configure	missing	404	
+/v1/scheduler/credentials/slow	missing	404	
+/v1/scheduler/credentials/sse	missing	404	
+/v1/scheduler/credentials/start	missing	404	
+/v1/scheduler/credentials/stats/llm/summary	missing	404	
+/v1/scheduler/credentials/subagents/marketplace	missing	404	
+/v1/scheduler/credentials/subagents/marketplace/install	missing	404	
+/v1/scheduler/credentials/subagents_marketplace	missing	404	
+/v1/scheduler/credentials/subagents_marketplace/install	missing	404	
+/v1/scheduler/credentials/subagents_marketplace/sources	missing	404	
+/v1/scheduler/credentials/subagents_marketplace/sources/x	missing	404	
+/v1/scheduler/credentials/subagents_marketplace/sources/x/configure	missing	404	
+/v1/scheduler/credentials/sync-files-extract-tar	missing	404	
+/v1/scheduler/credentials/task/x/documents	missing	404	
+/v1/scheduler/credentials/task/x/documents/x	missing	404	
+/v1/scheduler/credentials/task/x/documents/x/append	missing	404	
+/v1/scheduler/credentials/task/x/documents/x/history	missing	404	
+/v1/scheduler/credentials/task/x/documents/x/pin	missing	404	
+/v1/scheduler/credentials/task/x/memories	missing	404	
+/v1/scheduler/credentials/task/x/memories/facets	missing	404	
+/v1/scheduler/credentials/task/x/memories/triage-done	missing	404	
+/v1/scheduler/credentials/task/x/memories/x/archive	missing	404	
+/v1/scheduler/credentials/task/x/memories/x/pin	missing	404	
+/v1/scheduler/credentials/tasks	missing	404	
+/v1/scheduler/credentials/tasks/x	missing	404	
+/v1/scheduler/credentials/tasks/x/board	missing	404	
+/v1/scheduler/credentials/tasks/x/board/owner-recovery	missing	404	
+/v1/scheduler/credentials/tasks/x/board/owner-recovery/preview	missing	404	
+/v1/scheduler/credentials/tasks/x/board/provenance-repair	missing	404	
+/v1/scheduler/credentials/tasks/x/board/provenance-repair/preview	missing	404	
+/v1/scheduler/credentials/tasks/x/cards/comments	missing	404	
+/v1/scheduler/credentials/tasks/x/cards/x/comments	missing	404	
+/v1/scheduler/credentials/tasks/x/linked-chats	missing	404	
+/v1/scheduler/credentials/tasks/x/meta	missing	404	
+/v1/scheduler/credentials/tasks/x/planner-chats	missing	404	
+/v1/scheduler/credentials/tasks/x/planner-chats/from-transition	missing	404	
+/v1/scheduler/credentials/tasks/x/planner-chats/x	missing	404	
+/v1/scheduler/credentials/tasks/x/planner-instructions	missing	404	
+/v1/scheduler/credentials/tasks/x/status	missing	404	
+/v1/scheduler/credentials/tools	missing	404	
+/v1/scheduler/credentials/tools-check-if-confirmation-needed	missing	404	
+/v1/scheduler/credentials/tools-execute	missing	404	
+/v1/scheduler/credentials/trajectories/all	missing	404	
+/v1/scheduler/credentials/trajectories/x	missing	404	
+/v1/scheduler/credentials/trajectories/x/path	missing	404	
+/v1/scheduler/credentials/trajectory-compress	missing	404	
+/v1/scheduler/credentials/trajectory-settings	missing	404	
+/v1/scheduler/credentials/trajectory/refresh-tools	missing	404	
+/v1/scheduler/credentials/unload	missing	404	
+/v1/scheduler/credentials/upload	missing	404	
+/v1/scheduler/credentials/uploads/abort	missing	404	
+/v1/scheduler/credentials/uploads/begin	missing	404	
+/v1/scheduler/credentials/uploads/chunk	missing	404	
+/v1/scheduler/credentials/uploads/commit	missing	404	
+/v1/scheduler/credentials/v1	missing	404	
+/v1/scheduler/credentials/v1/buddy/artifacts/x	missing	404	
+/v1/scheduler/credentials/v1/buddy/artifacts/x/revisions	missing	404	
+/v1/scheduler/credentials/v1/buddy/executions/x	missing	404	
+/v1/scheduler/credentials/v1/buddy/outcomes/x	missing	404	
+/v1/scheduler/credentials/v1/buddy/work	missing	404	
+/v1/scheduler/credentials/v1/buddy/work/actions	missing	404	
+/v1/scheduler/credentials/v1/buddy/work/x	missing	404	
+/v1/scheduler/credentials/v1/buddy/work/x/actions	missing	404	
+/v1/scheduler/credentials/v1/buddy/work/x/actions/x/execute	missing	404	
+/v1/scheduler/credentials/v1/buddy/work/x/outcomes	missing	404	
+/v1/scheduler/credentials/v1/buddy/work/x/read	missing	404	
+/v1/scheduler/credentials/v1/buddy/work/x/snooze	missing	404	
+/v1/scheduler/credentials/v1/chat/completions	missing	404	
+/v1/scheduler/credentials/v1/chats/x/commands	missing	404	
+/v1/scheduler/credentials/v1/chats/x/history	missing	404	
+/v1/scheduler/credentials/v1/chats/x/history/message	missing	404	
+/v1/scheduler/credentials/v1/messages	missing	404	
+/v1/scheduler/credentials/v1/messages/count_tokens	missing	404	
+/v1/scheduler/credentials/v1/providers/quotas/refresh	missing	404	
+/v1/scheduler/credentials/v1/responses	missing	404	
+/v1/scheduler/credentials/voice/download	missing	404	
+/v1/scheduler/credentials/voice/stream/x/chunk	missing	404	
+/v1/scheduler/credentials/voice/stream/x/start	missing	404	
+/v1/scheduler/credentials/voice/transcribe	missing	404	
+/v1/scheduler/credentials/web-search-settings	missing	404	
+/v1/scheduler/credentials/web-search-settings/test	missing	404	
+/v1/scheduler/credentials/work/provenance	missing	404	
+/v1/scheduler/credentials/worktrees	missing	404	
+/v1/scheduler/credentials/worktrees/cleanup	missing	404	
+/v1/scheduler/credentials/worktrees/cleanup-dry-run	missing	404	
+/v1/scheduler/credentials/worktrees/x	missing	404	
+/v1/scheduler/credentials/worktrees/x/merge	missing	404	
+/v1/scheduler/credentials/worktrees/x/open	missing	404	
+/v1/scheduler/credentials/worktrees/x/sync	missing	404	
+/v1/scheduler/credentials/xhr-secret	missing	404	
+/v1/scheduler/cron	routed	405	GET,HEAD,POST
+/v1/scheduler/cron/x	routed	405	DELETE,PATCH
+/v1/scheduler/cron/x/run	routed	405	POST
+/v1/secret	missing	404	
+/v1/send	missing	404	
+/v1/settings	missing	404	
+/v1/setup-chats/x	routed	405	POST
+/v1/shell-policy	routed	405	GET,HEAD,POST
+/v1/shell-policy/audit	routed	405	GET,HEAD
+/v1/shell-policy/test	routed	405	POST
+/v1/skills/marketplace	routed	405	GET,HEAD
+/v1/skills/marketplace/catalogs	routed	405	GET,HEAD
+/v1/skills/marketplace/inspect	routed	405	POST
+/v1/skills/marketplace/install	routed	405	POST
+/v1/skills/marketplace/stage	routed	405	POST
+/v1/skills/settings	routed	405	POST
+/v1/skills/temporary/x	routed	405	GET,HEAD
+/v1/skills/temporary/x/enable	routed	405	POST
+/v1/skills/temporary/x/save	routed	405	POST
+/v1/skills/temporary/x/stage	routed	405	POST
+/v1/skills/temporary/x/stage-save	routed	405	POST
+/v1/skills/temporary/x/tools	routed	405	POST
+/v1/skills/update/decide	routed	405	POST
+/v1/skills/update/stage	routed	405	POST
+/v1/skills_marketplace	routed	405	GET,HEAD
+/v1/skills_marketplace/install	routed	405	POST
+/v1/skills_marketplace/sources	routed	405	GET,HEAD,POST
+/v1/skills_marketplace/sources/x	routed	405	DELETE
+/v1/skills_marketplace/sources/x/configure	routed	405	POST
+/v1/slow	missing	404	
+/v1/sse	missing	404	
+/v1/start	missing	404	
+/v1/stats/llm/summary	routed	405	GET,HEAD
+/v1/subagents/marketplace	routed	405	GET,HEAD
+/v1/subagents/marketplace/install	routed	405	POST
+/v1/subagents_marketplace	routed	405	GET,HEAD
+/v1/subagents_marketplace/install	routed	405	POST
+/v1/subagents_marketplace/sources	routed	405	GET,HEAD,POST
+/v1/subagents_marketplace/sources/x	routed	405	DELETE
+/v1/subagents_marketplace/sources/x/configure	routed	405	POST
+/v1/sync-files-extract-tar	routed	405	POST
+/v1/task/x/documents	routed	405	POST
+/v1/task/x/documents/x	routed	405	DELETE,GET,HEAD,PUT
+/v1/task/x/documents/x/append	routed	405	POST
+/v1/task/x/documents/x/history	routed	405	GET,HEAD
+/v1/task/x/documents/x/pin	routed	405	POST
+/v1/task/x/memories	routed	405	GET,HEAD
+/v1/task/x/memories/facets	routed	405	GET,HEAD
+/v1/task/x/memories/triage-done	routed	405	POST
+/v1/task/x/memories/x/archive	routed	405	POST
+/v1/task/x/memories/x/pin	routed	405	POST
+/v1/tasks	routed	405	POST
+/v1/tasks/x	routed	405	DELETE
+/v1/tasks/x/board	routed	405	POST
+/v1/tasks/x/board/owner-recovery	routed	405	GET,HEAD,POST
+/v1/tasks/x/board/owner-recovery/preview	routed	405	POST
+/v1/tasks/x/board/provenance-repair	routed	405	POST
+/v1/tasks/x/board/provenance-repair/preview	routed	405	POST
+/v1/tasks/x/cards/comments	routed	405	POST
+/v1/tasks/x/cards/x/comments	routed	405	POST
+/v1/tasks/x/linked-chats	routed	405	POST
+/v1/tasks/x/meta	routed	405	PATCH
+/v1/tasks/x/planner-chats	routed	405	POST
+/v1/tasks/x/planner-chats/from-transition	routed	405	POST
+/v1/tasks/x/planner-chats/x	routed	405	DELETE
+/v1/tasks/x/planner-instructions	routed	405	PUT
+/v1/tasks/x/status	routed	405	POST
+/v1/tools	routed	405	GET,HEAD,POST
+/v1/tools-check-if-confirmation-needed	routed	405	POST
+/v1/tools-execute	routed	405	POST
+/v1/trajectories/all	routed	405	GET,HEAD
+/v1/trajectories/x	routed	405	DELETE,GET,HEAD,PUT
+/v1/trajectories/x/path	routed	405	GET,HEAD
+/v1/trajectory-compress	routed	405	POST
+/v1/trajectory-settings	routed	405	POST
+/v1/trajectory/refresh-tools	routed	405	POST
+/v1/unload	missing	404	
+/v1/upload	missing	404	
+/v1/uploads/abort	missing	404	
+/v1/uploads/begin	missing	404	
+/v1/uploads/chunk	missing	404	
+/v1/uploads/commit	missing	404	
+/v1/v1	missing	404	
+/v1/v1/buddy/artifacts/x	missing	404	
+/v1/v1/buddy/artifacts/x/revisions	missing	404	
+/v1/v1/buddy/executions/x	missing	404	
+/v1/v1/buddy/outcomes/x	missing	404	
+/v1/v1/buddy/work	missing	404	
+/v1/v1/buddy/work/actions	missing	404	
+/v1/v1/buddy/work/x	missing	404	
+/v1/v1/buddy/work/x/actions	missing	404	
+/v1/v1/buddy/work/x/actions/x/execute	missing	404	
+/v1/v1/buddy/work/x/outcomes	missing	404	
+/v1/v1/buddy/work/x/read	missing	404	
+/v1/v1/buddy/work/x/snooze	missing	404	
+/v1/v1/chat/completions	missing	404	
+/v1/v1/chats/x/commands	missing	404	
+/v1/v1/chats/x/history	missing	404	
+/v1/v1/chats/x/history/message	missing	404	
+/v1/v1/messages	missing	404	
+/v1/v1/messages/count_tokens	missing	404	
+/v1/v1/providers/quotas/refresh	missing	404	
+/v1/v1/responses	missing	404	
+/v1/voice/download	routed	405	POST
+/v1/voice/stream/x/chunk	routed	405	POST
+/v1/voice/stream/x/start	routed	405	POST
+/v1/voice/transcribe	routed	405	POST
+/v1/web-search-settings	routed	405	POST
+/v1/web-search-settings/test	routed	405	POST
+/v1/work/provenance	routed	405	DELETE
+/v1/worktrees	routed	404	POST
+/v1/worktrees/cleanup	routed	405	POST
+/v1/worktrees/cleanup-dry-run	routed	405	POST
+/v1/worktrees/x	routed	404	DELETE
+/v1/worktrees/x/merge	routed	405	POST
+/v1/worktrees/x/open	routed	405	POST
+/v1/worktrees/x/sync	routed	405	POST
+/v1/xhr-secret	missing	404	
+/voice/download	missing	404	
+/voice/stream/x/chunk	missing	404	
+/voice/stream/x/start	missing	404	
+/voice/transcribe	missing	404	
+/web-search-settings	missing	404	
+/web-search-settings/test	missing	404	
+/work/provenance	missing	404	
+/worktrees	missing	404	
+/worktrees/cleanup	missing	404	
+/worktrees/cleanup-dry-run	missing	404	
+/worktrees/x	missing	404	
+/worktrees/x/merge	missing	404	
+/worktrees/x/open	missing	404	
+/worktrees/x/sync	missing	404	
+/xhr-secret	missing	404	

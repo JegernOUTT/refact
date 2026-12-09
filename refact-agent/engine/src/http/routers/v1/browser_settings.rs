@@ -22,7 +22,7 @@ pub use crate::browser_settings::{
 };
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub(crate) use crate::browser_settings::{load_projection, BrowserSettingsProjection};
+pub use crate::browser_settings::{load_projection, BrowserSettingsProjection};
 use crate::browser_settings::{observe_protected_launch, publish, ProtectedLaunch, DISK_STATE};
 
 fn bad_request(message: impl Into<String>) -> ScratchError {
@@ -61,7 +61,7 @@ async fn lock_browser_settings(config_dir: &Path) -> Result<fs::File, ScratchErr
 }
 
 fn authorize(app: &AppState, headers: &HeaderMap) -> Result<(), ScratchError> {
-    super::work::authorize(app, headers).map_err(|_| {
+    crate::daemon_auth::authorize(app, headers).map_err(|_| {
         ScratchError::new(
             StatusCode::UNAUTHORIZED,
             "Browser settings authorization required".into(),
@@ -184,7 +184,7 @@ pub async fn handle_v1_browser_settings_post(
     let updated = patch_settings(&settings, revision, patch)?;
     write_browser_settings(config_dir, &updated, lock).await?;
     observe_protected_launch(&mut state, config_dir, &updated.launch);
-    crate::event_bus::metadata::changed(&app.gcx);
+    crate::event_bus_core::metadata::changed(&app.gcx);
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -114,7 +114,7 @@ fn worker_activity() -> &'static tokio::sync::watch::Sender<u64> {
     WORKER_ACTIVITY.get_or_init(|| tokio::sync::watch::channel(0).0)
 }
 
-pub(crate) fn worker_activity_changed() {
+pub fn worker_activity_changed() {
     worker_activity().send_modify(|revision| *revision = revision.wrapping_add(1));
 }
 
@@ -122,7 +122,7 @@ fn lsp_ready() -> &'static tokio::sync::watch::Sender<bool> {
     LSP_BOUND.get_or_init(|| tokio::sync::watch::channel(false).0)
 }
 
-pub(crate) fn lsp_bound(gcx: &Arc<GlobalContext>) {
+pub fn lsp_bound(gcx: &Arc<GlobalContext>) {
     if !gcx.cmdline.daemon_endpoint.is_empty() {
         lsp_ready().send_replace(true);
     }
@@ -132,9 +132,9 @@ fn broker_leases() -> &'static tokio::sync::watch::Sender<usize> {
     BROKER_LEASE.get_or_init(|| tokio::sync::watch::channel(0).0)
 }
 
-pub(crate) struct BrokerLease;
+pub struct BrokerLease;
 
-pub(crate) fn broker_lease(_: &Arc<GlobalContext>) -> BrokerLease {
+pub fn broker_lease(_: &Arc<GlobalContext>) -> BrokerLease {
     broker_leases().send_modify(|count| *count = count.saturating_add(1));
     BrokerLease
 }

@@ -408,7 +408,7 @@ pub struct FileReadContext {
 impl FileReadContext {
     /// Editor and explicit browse paths retain their legacy configured denials (even if
     /// model filtering is disabled). Check the spelling as well as the registry aliases.
-    pub(crate) fn check_legacy_read(&self, path: &Path) -> Result<(), String> {
+    pub fn check_legacy_read(&self, path: &Path) -> Result<(), String> {
         if let Some(snapshot) = self.filename_snapshot.as_ref().map_err(Clone::clone)? {
             snapshot.check_refusals(path)?;
         }
@@ -2726,7 +2726,7 @@ pub async fn on_workspaces_init(gcx: Arc<GlobalContext>) -> i32 {
     files_enqueued
 }
 
-pub(crate) async fn set_active_file_path(gcx: &GlobalContext, path: PathBuf) {
+pub async fn set_active_file_path(gcx: &GlobalContext, path: PathBuf) {
     let mut active = gcx.documents_state.active_file_path.lock().await;
     if active.as_ref() == Some(&path) {
         return;

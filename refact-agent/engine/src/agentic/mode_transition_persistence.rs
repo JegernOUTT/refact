@@ -17,7 +17,7 @@ fn epoch_ms_now() -> u64 {
 }
 
 /// The destination always starts with the same authoritative report artifact.
-pub(crate) fn transition_report(
+pub fn transition_report(
     messages: &[ChatMessage],
     source_version: u64,
     model: String,
@@ -46,13 +46,13 @@ pub(crate) fn transition_report(
     ])
 }
 
-pub(crate) fn transition_fingerprint(session: &crate::chat::types::ChatSession) -> Value {
+pub fn transition_fingerprint(session: &crate::chat::types::ChatSession) -> Value {
     json!({"thread": session.thread, "goal": session.goal, "ledger": session.goal_ledger,
         "project": session.work_project_root, "paused": session.runtime.paused,
         "deliveries": session.pending_deliveries_for_snapshot(), "live": crate::chat::context_rebuild::live_state_fingerprint(session)})
 }
 
-pub(crate) fn transition_source_goal(
+pub fn transition_source_goal(
     session: &crate::chat::types::ChatSession,
 ) -> Option<refact_chat_api::GoalSnapshot> {
     let mut goal = session.goal.clone();
@@ -65,7 +65,7 @@ pub(crate) fn transition_source_goal(
 
 /// Transfer only the active view, writing it back without touching archive bytes.
 /// Legacy input is explicitly rebuilt but its source history is never migrated.
-pub(crate) fn transition_goal(
+pub fn transition_goal(
     raw: &[ChatMessage],
     goal: Option<&refact_chat_api::GoalSnapshot>,
     source_id: &str,
@@ -106,7 +106,7 @@ pub(crate) fn transition_goal(
 }
 
 #[derive(Debug)]
-pub(crate) enum TransitionCommitError {
+pub enum TransitionCommitError {
     PlannerOwnershipMoved(String),
     Failed(String),
 }
@@ -143,13 +143,13 @@ fn classify_planner_custody_refusal(task_id: &str, error: String) -> TransitionC
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
-    pub(crate) static AFTER_PLANNER_STAGED:
+    pub static AFTER_PLANNER_STAGED:
         std::cell::RefCell<Option<futures::future::BoxFuture<'static, ()>>>;
 }
 
-pub(crate) struct TransitionPin {
+pub struct TransitionPin {
     version: u64,
     fingerprint: Value,
     marker: Option<Value>,
@@ -160,7 +160,7 @@ pub(crate) struct TransitionPin {
 }
 
 impl TransitionPin {
-    pub(crate) fn capture(source: &crate::chat::types::ChatSession) -> Self {
+    pub fn capture(source: &crate::chat::types::ChatSession) -> Self {
         Self {
             version: source.trajectory_version,
             fingerprint: transition_fingerprint(source),
@@ -172,7 +172,7 @@ impl TransitionPin {
         }
     }
 
-    pub(crate) fn for_continuation(mut self, first_reply: bool) -> Self {
+    pub fn for_continuation(mut self, first_reply: bool) -> Self {
         self.continuation = true;
         self.first_reply = first_reply;
         self
@@ -193,7 +193,7 @@ impl TransitionPin {
     }
 }
 
-pub(crate) async fn persist_transition(
+pub async fn persist_transition(
     gcx: Arc<crate::global_context::GlobalContext>,
     source: Arc<AMutex<crate::chat::types::ChatSession>>,
     pin: TransitionPin,
@@ -283,7 +283,7 @@ pub(crate) async fn persist_transition(
         snapshot.mode.clone(),
     )?;
     let destination_pin = stage_transition(gcx.clone(), staged, destination_dir.as_deref()).await?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(race) = AFTER_PLANNER_STAGED
         .try_with(|race| race.borrow_mut().take())
         .ok()

@@ -969,7 +969,7 @@ fn document_to_detail(doc: TaskDocument) -> TaskDocumentDetail {
     }
 }
 
-pub(crate) async fn project_task_documents(
+pub async fn project_task_documents(
     task: &Path,
     id: &str,
 ) -> Result<TaskDocumentListResponse, String> {
@@ -1026,7 +1026,7 @@ pub(crate) async fn project_task_documents(
     Ok(TaskDocumentListResponse { task_id: id.into(), documents })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn get_task_document_for_api(
     gcx: Arc<GlobalContext>, task_id: &str, slug: &str, version: Option<u64>,
 ) -> Result<TaskDocumentDetail, String> {
@@ -1034,7 +1034,7 @@ pub async fn get_task_document_for_api(
     get_task_document_from_dir(&task_dir, slug, version).await
 }
 
-pub(crate) async fn get_task_document_from_dir(task_dir: &Path, slug: &str, version: Option<u64>) -> Result<TaskDocumentDetail, String> {
+pub async fn get_task_document_from_dir(task_dir: &Path, slug: &str, version: Option<u64>) -> Result<TaskDocumentDetail, String> {
     let documents_dir = task_dir.join(DOCUMENTS_DIR);
     require_document_subtree(&documents_dir, slug).await?;
     if version.is_none() && !document_path(&documents_dir, slug).exists() {
@@ -1154,7 +1154,7 @@ pub async fn pin_task_document_for_api(
     Ok(document_to_detail(document))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn history_task_document_for_api(
     gcx: Arc<GlobalContext>, task_id: &str, slug: &str,
 ) -> Result<TaskDocumentHistoryResponse, String> {
@@ -1190,7 +1190,7 @@ async fn require_document_subtree(documents: &Path, slug: &str) -> Result<(), St
     Ok(())
 }
 
-pub(crate) async fn history_task_document_from_dir(task_dir: &Path, task_id: &str, slug: &str) -> Result<TaskDocumentHistoryResponse, String> {
+pub async fn history_task_document_from_dir(task_dir: &Path, task_id: &str, slug: &str) -> Result<TaskDocumentHistoryResponse, String> {
     let documents_dir = task_dir.join(DOCUMENTS_DIR);
     require_document_subtree(&documents_dir, slug).await?;
     let items = history_document_at(&documents_dir, slug).await?;

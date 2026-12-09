@@ -66,7 +66,7 @@ impl Default for WorkspaceChanges {
 #[derive(Default)]
 pub struct PythonToolRuntime {
     pub registry: super::registry::KernelRegistry,
-    pub task_bus: crate::event_bus::task_state::Cache,
+    pub task_bus: crate::event_bus_core::task_access::Cache,
     pub task_goal_changes: WorkspaceChanges,
     pub approvals: ApprovalBroker,
     pub skill_tool_grants: super::skill_tools::SkillToolGrants,

@@ -152,7 +152,7 @@ impl PerformanceTelemetry {
         self.enabled.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changes.subscribe()
     }
 

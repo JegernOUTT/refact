@@ -36,7 +36,7 @@ async fn resolve(
         .map_err(|e| error(StatusCode::NOT_FOUND, e))
 }
 /// Of the unchanged files only those the review points at are listed; the rest load on demand.
-pub(crate) fn slim(mut review: Review) -> Review {
+pub fn slim(mut review: Review) -> Review {
     let mut keep: HashSet<String> = review
         .candidates
         .iter()

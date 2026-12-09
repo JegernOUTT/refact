@@ -507,12 +507,12 @@ impl Discovery {
 pub struct GlobalContext {
     pub shutdown_flag: Arc<AtomicBool>,
     pub shutdown: CancellationToken,
-    pub(crate) goal_report_archives: crate::chat::goal_completion::ReportArchives,
+    pub goal_report_archives: crate::chat::goal_completion::ReportArchives,
     pub lsp_tcp_client_count: Arc<AtomicUsize>,
     pub exec_registry: Arc<ExecRegistry>,
     pub tool_jobs: Arc<crate::tool_jobs::JobRuntime>,
     pub python_tool: Arc<crate::python_tool::PythonToolRuntime>,
-    pub(crate) review_readiness: Arc<crate::review::readiness::ReadinessRegistry>,
+    pub review_readiness: Arc<crate::review::readiness::ReadinessRegistry>,
     pub card_verifier_tasks: Arc<AMutex<tokio::task::JoinSet<()>>>,
     pub card_verifiers_shutting_down: AtomicBool,
     pub(crate) card_verifier_shutdown: CancellationToken,
@@ -524,12 +524,12 @@ pub struct GlobalContext {
     /// State of the integrations runtime (`wiring::integrations`), owned by this engine.
     pub integrations_state: crate::wiring::integrations::RuntimeState,
     pub(crate) hook_catalog: crate::ext::hooks_catalog::HookCatalog,
-    pub(crate) provider_oauth_attempts: crate::event_bus_core::oauth_attempts::OAuthAttempts,
+    pub provider_oauth_attempts: crate::event_bus_core::oauth_attempts::OAuthAttempts,
     pub event_bus_instance_id: String,
     pub(crate) draft_settings: crate::chat::draft_settings::DraftReceipts,
     pub(crate) event_bus_started: AtomicBool,
-    pub(crate) http_listening: tokio::sync::watch::Sender<bool>,
-    pub(crate) event_bus_notifications:
+    pub http_listening: tokio::sync::watch::Sender<bool>,
+    pub event_bus_notifications:
         parking_lot::Mutex<crate::event_bus_core::notifications::Notifications>,
     pub client_state: Arc<crate::client_state::ClientStateHub>,
     pub client_state_refresh: Arc<crate::client_state::MetadataRefresh>,
@@ -604,7 +604,7 @@ pub struct GlobalContext {
     pub work_scheduler: Arc<refact_work_core::AdmissionScheduler>,
     pub work_views: Arc<crate::coordination::paging::WorkViews>,
     pub work_boards: Arc<crate::coordination::board_index::WorkBoardIndex>,
-    pub(crate) task_card_states: Arc<crate::tasks::storage::CardStateCache>,
+    pub task_card_states: Arc<crate::tasks::storage::CardStateCache>,
     pub agent_executions: Arc<crate::agents::execution::ExecutionRegistry>,
     pub agent_approvals: refact_work_core::ApprovalRegistry,
     pub peer_grants: crate::coordination::peer_authority::PeerGrantRegistry,
@@ -621,7 +621,7 @@ pub struct GlobalContext {
     /// Exclusive per-workspace leases held for the whole engine lifetime; dropping the context
     /// closes the lock descriptors and lets another engine take over the workspace.
     pub workspace_leases: Arc<StdMutex<crate::host::lock::WorkspaceLeaseSet>>,
-    pub(crate) lsp_workspace_lease_changes: AMutex<()>,
+    pub lsp_workspace_lease_changes: AMutex<()>,
 }
 
 pub type SharedGlobalContext = Arc<GlobalContext>; // TODO: remove this type alias, confusing

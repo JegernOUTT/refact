@@ -462,7 +462,7 @@ fn models_info_snapshot_from(
     lines.join("\n")
 }
 
-pub(crate) async fn models_info_snapshot(app: &AppState) -> String {
+pub async fn models_info_snapshot(app: &AppState) -> String {
     let published = app.gcx.published_chat_caps.load();
     let policy_load = app.gcx.privacy_policy_load.read().unwrap().clone();
     models_info_snapshot_from(

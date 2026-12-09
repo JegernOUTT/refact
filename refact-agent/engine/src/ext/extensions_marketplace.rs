@@ -1338,7 +1338,7 @@ pub async fn list_marketplace_items(
     Ok((items, listed_sources))
 }
 
-pub(crate) async fn installed_skill_scopes(
+pub async fn installed_skill_scopes(
     app: &AppState,
     scope: Option<&crate::worktrees::scope::ExecutionScope>,
 ) -> HashMap<String, Vec<String>> {

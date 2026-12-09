@@ -215,7 +215,7 @@ impl StartupWorkflow {
 
     /// The effective system message already carries the single rendered copy.
     /// An older unmarked history stays unmarked on resume, as do custom prompts.
-    pub(crate) fn from_preamble(mode: &str, active: &[ChatMessage]) -> Option<Self> {
+    pub fn from_preamble(mode: &str, active: &[ChatMessage]) -> Option<Self> {
         let workflow = Self::for_mode(mode)?;
         let system = active.first().filter(|message| message.role == "system")?;
         (system.extra.get(Self::PREAMBLE_KEY)?.as_str()? == workflow.id()).then_some(workflow)
@@ -346,14 +346,14 @@ fn render_activation(
 }
 
 /// Check fixture eligibility without exposing the startup activation constructor.
-pub(crate) fn supports_fixture_workflow(mode: &str) -> bool {
+pub fn supports_fixture_workflow(mode: &str) -> bool {
     StartupWorkflow::for_mode(mode).is_some()
 }
 
 /// Exercise the production matcher/activation rules without pins, file includes,
 /// project paths, settings, tools, or chat state. Workflow cases test the trusted
 /// startup selector, not an attempt to replay a builtin startup pin in a chat.
-pub(crate) fn fixture_activation(skill: &SkillFull, prompt: &str, workflow_mode: Option<&str>) -> Result<Option<String>, String> {
+pub fn fixture_activation(skill: &SkillFull, prompt: &str, workflow_mode: Option<&str>) -> Result<Option<String>, String> {
     let origin = if let Some(mode) = workflow_mode {
         let startup = StartupWorkflow::for_mode(mode)
             .ok_or_else(|| "Mode has no shipped startup skill".to_owned())?;
@@ -1107,7 +1107,7 @@ pub(crate) fn startup_matches(startup: Option<StartupWorkflow>, active: &[Activa
         .eq(startup.map(StartupWorkflow::id))
 }
 
-pub(crate) fn is_private_snapshot_update(message: &ChatMessage) -> bool {
+pub fn is_private_snapshot_update(message: &ChatMessage) -> bool {
     is_skill_update(message) && message.extra.contains_key(skill_notice::PRIVATE_SNAPSHOT)
 }
 

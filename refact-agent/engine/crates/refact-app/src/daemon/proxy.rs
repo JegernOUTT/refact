@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::daemon::projects::ProjectEntry;
 use crate::daemon::state::DaemonState;
 use crate::daemon::supervisor::{WorkerInfo, WorkerState};
-use refact_lsp::http::routers::v1::client_state::INDEXING_REFRESH_PATH;
+use refact_server::http::routers::v1::client_state::INDEXING_REFRESH_PATH;
 pub(crate) use refact_lsp::host::worker_forward::{WORKER_FORWARD_HEADER, WORKER_FORWARD_ENV, RECOVERY_OPERATOR_HEADER, RecoveryOperatorCheck};
 
 pub const PROXY_BODY_LIMIT: usize = 15 * 1024 * 1024;

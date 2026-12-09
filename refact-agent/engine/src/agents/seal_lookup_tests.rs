@@ -68,7 +68,7 @@ async fn another_worker_commit_cannot_leave_a_stale_seal_or_owner() {
     let (workspace, app, task_id, chat_id, _session, _planner) =
         setup_monitor_case("done", SessionState::Idle, Duration::ZERO, vec![]).await;
     assert!(is_sealed(&app, &chat_id).await);
-    crate::event_bus::work_topics::start_board_changes(&app.gcx);
+    crate::tasks::board_watch::start_board_changes(&app.gcx);
     let other = crate::global_context::tests::make_test_gcx().await;
     *other.documents_state.workspace_folders.lock().unwrap() = app
         .gcx
@@ -130,7 +130,7 @@ async fn rejected_commit_and_read_failure_never_publish_a_seal() {
     tokio::fs::write(dir.join("board.yaml"), "cards: [invalid")
         .await
         .unwrap();
-    crate::event_bus::work_topics::start_board_changes(&app.gcx);
+    crate::tasks::board_watch::start_board_changes(&app.gcx);
     observe_board_change(&app, workspace.path(), &task_id, |board| board.is_none()).await;
     assert!(matches!(seal_reason(&app, &chat_id).await, Some(SealReason::TaskAuthorityUnavailable { task_id: id }) if id == task_id));
 }

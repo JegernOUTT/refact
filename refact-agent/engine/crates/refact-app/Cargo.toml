@@ -62,10 +62,10 @@ path = "tests/full_soak_without_buddy.rs"
 
 [features]
 default = ["voice"]
-voice = ["refact-lsp/voice", "refact-agents-rt/voice", "refact-integrations-rt/voice", "refact-buddy/voice", "refact-python-tool/voice", "refact-tools/voice"]
-bench = ["refact-lsp/bench", "refact-agents-rt/bench", "refact-integrations-rt/bench", "refact-buddy/bench", "refact-python-tool/bench", "refact-tools/bench"]
+voice = ["refact-lsp/voice", "refact-agents-rt/voice", "refact-integrations-rt/voice", "refact-buddy/voice", "refact-python-tool/voice", "refact-server/voice", "refact-tools/voice"]
+bench = ["refact-lsp/bench", "refact-agents-rt/bench", "refact-integrations-rt/bench", "refact-buddy/bench", "refact-python-tool/bench", "refact-server/bench", "refact-tools/bench"]
 # The perf harness the benchmarks drive is compiled with `bench`.
-perf-tests = ["bench", "refact-lsp/perf-tests", "refact-agents-rt/perf-tests", "refact-integrations-rt/perf-tests", "refact-buddy/perf-tests", "refact-python-tool/perf-tests", "refact-tools/perf-tests"]
+perf-tests = ["bench", "refact-lsp/perf-tests", "refact-agents-rt/perf-tests", "refact-integrations-rt/perf-tests", "refact-buddy/perf-tests", "refact-python-tool/perf-tests", "refact-server/perf-tests", "refact-tools/perf-tests"]
 
 [dependencies]
 refact-lsp = { path = "../..", default-features = false }
@@ -73,6 +73,7 @@ refact-agents-rt = { path = "../refact-agents-rt", default-features = false }
 refact-integrations-rt = { path = "../refact-integrations-rt", default-features = false }
 refact-buddy = { path = "../refact-buddy", default-features = false }
 refact-python-tool = { path = "../refact-python-tool", default-features = false }
+refact-server = { path = "../refact-server", default-features = false }
 refact-tools = { path = "../refact-tools", default-features = false }
 async-stream = "0.3.5"
 axum.workspace = true

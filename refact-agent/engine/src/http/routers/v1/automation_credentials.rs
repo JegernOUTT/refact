@@ -23,7 +23,7 @@ fn error(status: StatusCode, message: &'static str) -> Error {
     (status, Json(json!({"error":message})))
 }
 fn authorize(app: &AppState, headers: &HeaderMap) -> Result<(), Error> {
-    super::work::authorize(app, headers)
+    crate::daemon_auth::authorize(app, headers)
         .map_err(|_| error(StatusCode::UNAUTHORIZED, "host authorization required"))
 }
 

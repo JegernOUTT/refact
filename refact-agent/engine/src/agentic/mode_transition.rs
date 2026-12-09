@@ -708,7 +708,7 @@ pub(crate) async fn reconstruct_context_with_failure(
     reconstruct_context_inner(gcx, request, enforce_symbol_budget, &[], verbatim_continuation).await
 }
 
-pub(crate) async fn reconstruct_context_with_carried_skills(
+pub async fn reconstruct_context_with_carried_skills(
     gcx: Arc<GlobalContext>,
     request: ReconstructionRequest<'_>,
     carried_skills: &[ChatMessage],

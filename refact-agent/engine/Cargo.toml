@@ -53,6 +53,7 @@ members = [
     "crates/refact-integrations-rt",
     "crates/refact-python-tool",
     "crates/refact-tools",
+    "crates/refact-server",
     "crates/refact-app",
 ]
 default-members = [
@@ -62,6 +63,7 @@ default-members = [
     "crates/refact-buddy",
     "crates/refact-python-tool",
     "crates/refact-tools",
+    "crates/refact-server",
     "crates/refact-app",
 ]
 resolver = "2"
@@ -367,11 +369,9 @@ refact-review-core = { path = "crates/refact-review-core" }
 refact-self-update = { path = "crates/refact-self-update" }
 
 arc-swap = "1.9.3"
-astral-tokio-tar = "0.5.2"
 axum.workspace = true
 async-stream = "0.3.5"
 async-trait.workspace = true
-backtrace = "0.3.71"
 base64.workspace = true
 chrono.workspace = true
 chrono-tz = "0.10"
@@ -398,7 +398,6 @@ itertools.workspace = true
 lazy_static.workspace = true
 log.workspace = true
 md5.workspace = true
-mdns-sd = "0.20.0"
 mimalloc = { version = "0.1", default-features = false }
 notify = { version = "8.0.0", features = ["serde"] }
 parking_lot = { version = "0.12.1", features = ["arc_lock", "send_guard", "serde"] }
@@ -438,7 +437,6 @@ webpki-roots = "0.26"
 # The router fixtures of `test-support` drive routers as services.
 tower = { version = "0.4", features = ["util"], optional = true }
 tower-http = { version = "0.4.0", features = ["cors"] }
-tower-lsp = "0.20"
 tracing.workspace = true
 tracing-appender = "0.2.3"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
@@ -455,7 +453,7 @@ dirs.workspace = true
 tokenizers.workspace = true
 
 [package.metadata.cargo-machete]
-ignored = ["aws-lc-sys", "tokio-util", "proptest", "astral-tokio-tar"]
+ignored = ["aws-lc-sys", "tokio-util", "proptest"]
 
 [dev-dependencies]
 refact-agents-core = { path = "crates/refact-agents-core", features = ["test-support"] }

@@ -2,7 +2,7 @@
 
 use crate::event_bus_core::keyed::ChangeSignal;
 
-pub(crate) static GRAPH_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static KNOWLEDGE_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static AUTOMATION_CHANGED: ChangeSignal = ChangeSignal::new();
-pub(crate) static USAGE_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static GRAPH_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static KNOWLEDGE_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static AUTOMATION_CHANGED: ChangeSignal = ChangeSignal::new();
+pub static USAGE_CHANGED: ChangeSignal = ChangeSignal::new();

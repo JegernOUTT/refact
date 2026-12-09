@@ -18,7 +18,7 @@ use crate::global_context::{GlobalContext, SharedGlobalContext};
 use super::{Job, Trigger};
 
 fn automation_changed() {
-    crate::event_bus::insight_topics::AUTOMATION_CHANGED.bump();
+    crate::event_bus_core::signals::insight::AUTOMATION_CHANGED.bump();
 }
 
 pub const PROJECT_SOURCE_OWNER: &str = "project-automation";

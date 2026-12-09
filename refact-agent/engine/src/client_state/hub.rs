@@ -3,7 +3,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+#[cfg(any(test, feature = "test-support"))]
 use axum::response::sse::Event;
+#[cfg(any(test, feature = "test-support"))]
 use futures::Stream;
 use parking_lot::Mutex;
 use refact_codegraph::CodeGraphService;
@@ -26,25 +28,27 @@ type Payload = Arc<RawValue>;
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Section {
+pub enum Section {
     Caps,
     Modes,
     Indexing,
 }
 
-pub(crate) enum SectionUpdate {
+pub enum SectionUpdate {
     Caps(CapsMetadata),
     Modes(ModesMetadata),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Cursor {
+pub struct Cursor {
     epoch: Uuid,
     seq: u64,
 }
 
 impl Cursor {
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    /// Parses a `Last-Event-ID` cursor of the SSE subscription (used only by tests now).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn parse(value: &str) -> Option<Self> {
         let (epoch, seq) = value.split_once(':')?;
         if epoch.len() != 36
             || seq.is_empty()
@@ -96,11 +100,13 @@ impl Change {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 enum Frame {
     Snapshot(Cursor, Sections),
     Change(Cursor, Change),
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Frame {
     fn cursor(&self) -> Cursor {
         match self {
@@ -139,6 +145,7 @@ struct State {
     replay_bytes: usize,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl State {
     fn next(&self, resume: Option<Cursor>) -> Option<Frame> {
         if let Some(resume) = resume.filter(|resume| resume.epoch == self.cursor.epoch) {
@@ -204,7 +211,7 @@ impl ClientStateHub {
         self.closed.clone()
     }
 
-    pub(crate) async fn project_onto_event_bus(
+    pub async fn project_onto_event_bus(
         &self,
         bus: &crate::event_bus_core::hub::Hub,
         keys: [refact_runtime_api::event_bus::TopicKey; 3],
@@ -267,12 +274,12 @@ impl ClientStateHub {
         }
     }
 
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         self.subscribers.close();
         self.closed.cancel();
     }
 
-    pub(crate) fn publish(&self, update: SectionUpdate) {
+    pub fn publish(&self, update: SectionUpdate) {
         let (section, payload) = match update {
             SectionUpdate::Caps(value) => (Section::Caps, serde_json::value::to_raw_value(&value)),
             SectionUpdate::Modes(value) => {
@@ -296,7 +303,7 @@ impl ClientStateHub {
         }
     }
 
-    pub(crate) fn publish_caps_unavailable_if_absent(&self) {
+    pub fn publish_caps_unavailable_if_absent(&self) {
         let mut state = self.state.lock();
         if state.sections.caps.is_none() {
             let value = RawValue::from_string(r#"{"status":"unavailable","last_error":"Model capabilities could not be loaded."}"#.to_owned())
@@ -305,7 +312,7 @@ impl ClientStateHub {
         }
     }
 
-    pub(crate) fn invalidate(&self, section: Section) {
+    pub fn invalidate(&self, section: Section) {
         self.replace(section, None);
     }
 
@@ -328,7 +335,7 @@ impl ClientStateHub {
         self.state.lock().indexing_origin
     }
 
-    pub(crate) fn request_indexing_refresh(&self) -> bool {
+    pub fn request_indexing_refresh(&self) -> bool {
         if self.closed.is_cancelled() {
             return false;
         }
@@ -336,11 +343,11 @@ impl ClientStateHub {
         true
     }
 
-    pub(crate) async fn wait_for_indexing_refresh(&self) {
+    pub async fn wait_for_indexing_refresh(&self) {
         self.indexing_refresh.notified().await;
     }
 
-    pub(crate) fn watch_indexing_workspace(&self) -> watch::Receiver<u64> {
+    pub fn watch_indexing_workspace(&self) -> watch::Receiver<u64> {
         self.workspace_changed.subscribe()
     }
 
@@ -395,7 +402,7 @@ impl ClientStateHub {
         }
     }
 
-    pub(crate) fn project_indexing(
+    pub fn project_indexing(
         &self,
         generation: u64,
         phase: IndexingState,
@@ -439,8 +446,8 @@ impl ClientStateHub {
         self.replace_locked(state, Section::Indexing, payload);
     }
 
-    #[cfg(test)]
-    pub(crate) fn reset_workspace(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reset_workspace(&self) {
         self.reset_workspace_with(|| {});
     }
 
@@ -509,7 +516,9 @@ impl ClientStateHub {
         self.changed.send_replace(state.cursor);
     }
 
-    pub(crate) fn subscribe(
+    /// The snapshot-and-change stream of the (unmounted) SSE subscription; only tests drive it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn subscribe(
         self: &Arc<Self>,
         mut resume: Option<Cursor>,
     ) -> Option<impl Stream<Item = Result<Event, axum::Error>> + Send + 'static> {

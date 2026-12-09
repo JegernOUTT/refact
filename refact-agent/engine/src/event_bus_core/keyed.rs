@@ -16,15 +16,15 @@ use tokio::task::JoinHandle;
 use super::hub::Partition;
 use crate::global_context::GlobalContext;
 
-pub(crate) const MAX_VARIANT_BYTES: usize = 512;
+pub const MAX_VARIANT_BYTES: usize = 512;
 
-pub(crate) fn encode_variant(kind: &str, params: &impl Serialize) -> Option<String> {
+pub fn encode_variant(kind: &str, params: &impl Serialize) -> Option<String> {
     let json = serde_json::to_vec(params).ok()?;
     let variant = format!("{kind}-{}", URL_SAFE_NO_PAD.encode(json));
     (variant.len() <= MAX_VARIANT_BYTES).then_some(variant)
 }
 
-pub(crate) fn decode_variant<T: DeserializeOwned + Serialize>(
+pub fn decode_variant<T: DeserializeOwned + Serialize>(
     variant: &str,
     kind: &str,
 ) -> Option<T> {
@@ -33,7 +33,7 @@ pub(crate) fn decode_variant<T: DeserializeOwned + Serialize>(
     (encode_variant(kind, &params)?.as_str() == variant).then_some(params)
 }
 
-pub(crate) fn variant(key: &TopicKey) -> Option<&str> {
+pub fn variant(key: &TopicKey) -> Option<&str> {
     match &key.scope {
         Scope::Project {
             variant, ..
@@ -42,7 +42,7 @@ pub(crate) fn variant(key: &TopicKey) -> Option<&str> {
     }
 }
 
-pub(crate) fn chat_id(key: &TopicKey) -> Option<&str> {
+pub fn chat_id(key: &TopicKey) -> Option<&str> {
     match &key.scope {
         Scope::Project {
             chat_id, ..
@@ -51,7 +51,7 @@ pub(crate) fn chat_id(key: &TopicKey) -> Option<&str> {
     }
 }
 
-pub(crate) fn resource_id(key: &TopicKey) -> Option<&str> {
+pub fn resource_id(key: &TopicKey) -> Option<&str> {
     match &key.scope {
         Scope::Project {
             resource_id, ..
@@ -60,7 +60,7 @@ pub(crate) fn resource_id(key: &TopicKey) -> Option<&str> {
     }
 }
 
-pub(crate) fn scoped_key(
+pub fn scoped_key(
     gcx: &GlobalContext,
     topic: Topic,
     chat_id: Option<&str>,
@@ -81,7 +81,7 @@ pub(crate) fn scoped_key(
 pub struct ChangeSignal(OnceLock<watch::Sender<u64>>);
 
 impl ChangeSignal {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self(OnceLock::new())
     }
 
@@ -93,7 +93,7 @@ impl ChangeSignal {
         self.sender().send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.sender().subscribe()
     }
 }
@@ -105,14 +105,14 @@ fn tasks() -> &'static Tasks {
     TASKS.get_or_init(Default::default)
 }
 
-pub(crate) fn spawn(gcx: &Arc<GlobalContext>, task: impl Future<Output = ()> + Send + 'static) {
+pub fn spawn(gcx: &Arc<GlobalContext>, task: impl Future<Output = ()> + Send + 'static) {
     let owner = Arc::as_ptr(gcx) as usize;
     let mut tasks = tasks().lock();
     tasks.retain(|(_, handle)| !handle.is_finished());
     tasks.push((owner, tokio::spawn(task)));
 }
 
-pub(crate) fn forward_watch<T: Send + Sync + 'static>(
+pub fn forward_watch<T: Send + Sync + 'static>(
     gcx: &Arc<GlobalContext>,
     mut source: watch::Receiver<T>,
     signal: &'static ChangeSignal,
@@ -133,7 +133,7 @@ pub(crate) fn forward_watch<T: Send + Sync + 'static>(
     });
 }
 
-pub(crate) fn forward_broadcast<T: Clone + Send + 'static>(
+pub fn forward_broadcast<T: Clone + Send + 'static>(
     gcx: &Arc<GlobalContext>,
     mut source: broadcast::Receiver<T>,
     signal: &'static ChangeSignal,
@@ -166,15 +166,15 @@ impl Projection {
     }
 }
 
-pub(crate) type ComputeFuture = Pin<Box<dyn Future<Output = Projection> + Send>>;
-pub(crate) type Compute = Arc<dyn Fn(Arc<GlobalContext>, TopicKey) -> ComputeFuture + Send + Sync>;
+pub type ComputeFuture = Pin<Box<dyn Future<Output = Projection> + Send>>;
+pub type Compute = Arc<dyn Fn(Arc<GlobalContext>, TopicKey) -> ComputeFuture + Send + Sync>;
 
-pub(crate) struct Producer {
-    pub(crate) owns: fn(&TopicKey) -> bool,
-    pub(crate) eager: fn(&GlobalContext) -> Vec<TopicKey>,
-    pub(crate) coalesce: Duration,
-    pub(crate) changes: watch::Receiver<u64>,
-    pub(crate) compute: Compute,
+pub struct Producer {
+    pub owns: fn(&TopicKey) -> bool,
+    pub eager: fn(&GlobalContext) -> Vec<TopicKey>,
+    pub coalesce: Duration,
+    pub changes: watch::Receiver<u64>,
+    pub compute: Compute,
 }
 
 fn desired(gcx: &GlobalContext, producer: &Producer) -> BTreeSet<TopicKey> {
@@ -220,7 +220,7 @@ async fn workspace_changed(receiver: &mut Option<broadcast::Receiver<()>>) -> bo
     }
 }
 
-pub(crate) fn spawn_producer(gcx: &Arc<GlobalContext>, mut producer: Producer) {
+pub fn spawn_producer(gcx: &Arc<GlobalContext>, mut producer: Producer) {
     let weak = Arc::downgrade(gcx);
     let closed = gcx.client_state.cancellation();
     let mut interests = gcx.event_bus.interest_changes();

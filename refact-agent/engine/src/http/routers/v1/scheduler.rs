@@ -155,7 +155,7 @@ pub async fn handle_v1_scheduler_cron_get(
     project_cron(app.gcx).await.map(Json)
 }
 
-pub(crate) async fn project_cron(
+pub async fn project_cron(
     gcx: crate::global_context::SharedGlobalContext,
 ) -> Result<Vec<CronTaskResponse>, ScratchError> {
     let now_ms = Utc::now().timestamp_millis().max(0) as u64;

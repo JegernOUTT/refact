@@ -1759,7 +1759,7 @@ fn fresh_compression_child(session: &ChatSession) -> bool {
 }
 
 /// Only called by the modern Compression transaction after the child is saved.
-pub(crate) async fn queue_compression_first_reply(
+pub async fn queue_compression_first_reply(
     app: AppState,
     child_id: &str,
     parent_id: &str,
@@ -3983,7 +3983,7 @@ mod tests {
 
     #[tokio::test]
     async fn board_reconcile_seeds_a_new_workspace_before_idle_send() {
-        use crate::event_bus::work_topics::listen_for_board_changes;
+        use crate::tasks::board_watch::listen_for_board_changes;
         use crate::tasks::storage;
 
         let (_temp, app, session, _, model_calls, server) = restore_gate_fixture().await;
@@ -4019,7 +4019,7 @@ mod tests {
 
     #[tokio::test]
     async fn board_reconcile_lag_and_absence_preserve_send_authority() {
-        use crate::event_bus::work_topics::listen_for_board_changes;
+        use crate::tasks::board_watch::listen_for_board_changes;
         use crate::tasks::{board_lock, storage};
 
         for lagged in [true, false] {

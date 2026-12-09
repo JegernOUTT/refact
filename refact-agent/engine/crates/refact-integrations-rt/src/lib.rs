@@ -34,12 +34,12 @@ pub mod http {
             pub mod mcp_config_sharing;
             pub(crate) mod mcp_interactions;
             pub(crate) mod mcp_marketplace;
-            pub(crate) mod mcp_marketplace_sources;
+            pub mod mcp_marketplace_sources;
             pub mod mcp_oauth;
             pub mod mcp_server_info;
             pub mod v1_browser;
             pub mod v1_browser_project;
-            pub(crate) mod v1_integrations;
+            pub mod v1_integrations;
         }
     }
 }

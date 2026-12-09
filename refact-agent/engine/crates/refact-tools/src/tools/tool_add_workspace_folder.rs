@@ -82,7 +82,7 @@ impl Tool for ToolAddWorkspaceFolder {
         }
 
         crate::privacy::change_workspace_roots(&gcx, |folders| {
-            crate::lsp::add_workspace_root_to_set(folders, abs_path.clone())
+            crate::workspace_roots::add_workspace_root_to_set(folders, abs_path.clone())
         }).await?;
 
         let file_count = enqueue_all_files_from_workspace_folders(gcx.clone(), false).await;

@@ -428,7 +428,7 @@ pub struct PerfEvent {
     pub schema_version: u8,
     pub component: &'static str,
     #[serde(skip)]
-    pub(crate) component_index: u8,
+    pub component_index: u8,
     pub outcome: &'static str,
     pub elapsed_us: u64,
     #[serde(skip_serializing_if = "Option::is_none")]

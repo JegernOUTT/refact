@@ -1420,7 +1420,7 @@ fn memory_to_api_entry(memory: TaskMemoryInboxEntry) -> TaskMemoryApiEntry {
     }
 }
 
-pub(crate) async fn list_task_memories_from_dir(
+pub async fn list_task_memories_from_dir(
     task_dir: &Path,
     task_id: &str,
     filters: TaskMemoryListFilters,
@@ -1500,7 +1500,7 @@ async fn verify_memory_subtree(task_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) async fn task_memory_facets_from_dir(task_dir: &Path, task_id: &str) -> Result<TaskMemoryFacetsResponse, String> {
+pub async fn task_memory_facets_from_dir(task_dir: &Path, task_id: &str) -> Result<TaskMemoryFacetsResponse, String> {
     verify_memory_subtree(task_dir).await?;
     let (memories, _warnings) = load_task_memory_inbox_entries(
         &task_dir.join(MEMORIES_DIR),

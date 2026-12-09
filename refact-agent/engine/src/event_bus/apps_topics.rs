@@ -552,7 +552,10 @@ fn cut_views(
     Ok(Projection::Snapshot(json!({"views":views,"events":events,"sources":sources})).into())
 }
 
-pub(crate) fn start(gcx: &Arc<GlobalContext>) {
+/// Starts the apps topics. Only the event bus's full start calls it, core's own or refact-server's,
+/// both behind core's guarded `event_bus::start`; it is public only for refact-server.
+#[doc(hidden)]
+pub fn start(gcx: &Arc<GlobalContext>) {
     {
         let mut hubs = hubs().lock();
         hubs.retain(|hub| hub.strong_count() > 0);

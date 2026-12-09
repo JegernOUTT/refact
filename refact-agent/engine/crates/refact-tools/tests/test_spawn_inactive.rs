@@ -51,8 +51,10 @@ fn request(config_name: &str) -> SpawnRequest {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn without_activation_test_spawn_is_an_unknown_config() {
-    // An engine like the binary's, with a parent chat that may launch subagents. This crate does not
-    // depend on the Python tool runtime; everything else the binary installs is installed here.
+    // A production-mode context (test mode stays inactive) with the builtin tools, the
+    // background-agent runtime, the integrations runtime and Buddy installed (this crate depends on
+    // neither the Python tool runtime nor the HTTP server) and a parent chat that may launch
+    // subagents.
     refact_tools::install();
     refact_agents_rt::install();
     refact_integrations_rt::install();

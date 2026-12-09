@@ -934,7 +934,7 @@ impl<W: Write> Write for PinWriter<W> {
 /// shares until its exec closes the close-on-exec descriptor. Closing only this descriptor could
 /// keep the lock after the guard is gone, and the next writer would see `SourceBusy`.
 #[derive(Debug)]
-pub(crate) struct SourceLock(File);
+pub struct SourceLock(File);
 
 impl Drop for SourceLock {
     fn drop(&mut self) {

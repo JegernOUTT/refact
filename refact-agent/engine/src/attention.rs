@@ -889,13 +889,13 @@ impl AttentionBudget {
 
     /// Forget questions the service has already settled so a later identical
     /// question opens a fresh prompt instead of joining a dead one.
-    pub(crate) fn next_expiry(&self) -> Option<DateTime<Utc>> {
+    pub fn next_expiry(&self) -> Option<DateTime<Utc>> {
         self.guard().tracked.keys()
             .filter_map(|id| self.questions.get(id).and_then(|question| question.expires_at))
             .min()
     }
 
-    pub(crate) fn settle_due(&self, now: DateTime<Utc>) {
+    pub fn settle_due(&self, now: DateTime<Utc>) {
         self.sweep(&mut self.guard(), now);
     }
 

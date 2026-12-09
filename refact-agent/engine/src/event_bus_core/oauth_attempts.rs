@@ -15,7 +15,7 @@ const OAUTH_ATTEMPT_TTL: std::time::Duration = std::time::Duration::from_secs(90
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum OAuthPhase {
+pub enum OAuthPhase {
     Pending,
     Completed,
     Failed,
@@ -24,13 +24,13 @@ pub(crate) enum OAuthPhase {
 }
 
 #[derive(Default)]
-pub(crate) struct OAuthAttempts {
+pub struct OAuthAttempts {
     active: tokio::sync::Mutex<BTreeMap<String, OAuthAttempt>>,
-    pub(crate) recent: parking_lot::Mutex<VecDeque<RecentAttempt>>,
+    pub recent: parking_lot::Mutex<VecDeque<RecentAttempt>>,
 }
 
-pub(crate) struct RecentAttempt {
-    pub(crate) id: String,
+pub struct RecentAttempt {
+    pub id: String,
     phase: OAuthPhase,
 }
 
@@ -97,7 +97,7 @@ fn publish_oauth_attempt(gcx: &GlobalContext, id: &str, phase: OAuthPhase) {
 }
 
 impl OAuthAttempts {
-    pub(crate) async fn start<
+    pub async fn start<
         T: Send + 'static,
         F: std::future::Future<Output = bool> + Send + 'static,
     >(
@@ -159,7 +159,7 @@ impl OAuthAttempts {
         Ok(id)
     }
 
-    pub(crate) async fn cancel(
+    pub async fn cancel(
         &self,
         gcx: &GlobalContext,
         provider: &str,

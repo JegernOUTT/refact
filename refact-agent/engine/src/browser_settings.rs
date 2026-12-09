@@ -416,7 +416,7 @@ pub(crate) fn observe_protected_launch(
 }
 
 #[derive(Serialize)]
-pub(crate) struct BrowserSettingsProjection {
+pub struct BrowserSettingsProjection {
     #[serde(flatten)]
     pub(crate) settings: BrowserSettings,
     pub(crate) protected_launch_revision: Uuid,
@@ -435,7 +435,7 @@ pub(crate) fn project_redacted(
     }
 }
 
-pub(crate) async fn load_projection(config_dir: &Path) -> BrowserSettingsProjection {
+pub async fn load_projection(config_dir: &Path) -> BrowserSettingsProjection {
     let mut state = DISK_STATE.lock().await;
     let settings = load_from_disk(config_dir).await;
     let revision = observe_protected_launch(&mut state, config_dir, &settings.launch);

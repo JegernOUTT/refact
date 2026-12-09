@@ -16,19 +16,19 @@ const MAX_NOTIFICATION_BYTES: usize = 48 * 1024;
 const MAX_NOTIFICATION_HISTORY_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Default)]
-pub(crate) struct Notifications {
-    pub(crate) records: VecDeque<(usize, NotificationEvent)>,
+pub struct Notifications {
+    pub records: VecDeque<(usize, NotificationEvent)>,
     bytes: usize,
-    pub(crate) pending: VecDeque<(u64, usize, NotificationEvent)>,
+    pub pending: VecDeque<(u64, usize, NotificationEvent)>,
     next_id: u64,
-    pub(crate) scope: u64,
-    pub(crate) needs_recheck: bool,
-    pub(crate) invalidated: bool,
-    pub(crate) wake: Arc<Notify>,
+    pub scope: u64,
+    pub needs_recheck: bool,
+    pub invalidated: bool,
+    pub wake: Arc<Notify>,
 }
 
 impl Notifications {
-    pub(crate) fn snapshot(&self) -> NotificationsPayload {
+    pub fn snapshot(&self) -> NotificationsPayload {
         NotificationsPayload::Snapshot {
             notifications: self
                 .records
@@ -38,7 +38,7 @@ impl Notifications {
         }
     }
 
-    pub(crate) fn push(&mut self, size: usize, event: NotificationEvent) {
+    pub fn push(&mut self, size: usize, event: NotificationEvent) {
         self.bytes += size;
         self.records.push_back((size, event));
         while self.records.len() > MAX_NOTIFICATIONS || self.bytes > MAX_NOTIFICATION_HISTORY_BYTES
@@ -49,7 +49,7 @@ impl Notifications {
         }
     }
 
-    pub(crate) fn retain(&mut self, keep: impl Fn(&str) -> bool) -> bool {
+    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) -> bool {
         let before = self.records.len();
         self.records.retain(|(_, event)| keep(chat_id(event)));
         self.bytes = self.records.iter().map(|(size, _)| size).sum();
@@ -57,7 +57,7 @@ impl Notifications {
     }
 }
 
-pub(crate) fn chat_id(event: &NotificationEvent) -> &str {
+pub fn chat_id(event: &NotificationEvent) -> &str {
     match event {
         NotificationEvent::TaskDone {
             chat_id, ..
@@ -69,7 +69,7 @@ pub(crate) fn chat_id(event: &NotificationEvent) -> &str {
 }
 
 /// Queues a notification; it is published only after its chat is confirmed visible in this project.
-pub(crate) fn publish_notification(gcx: &GlobalContext, event: &NotificationEvent) {
+pub fn publish_notification(gcx: &GlobalContext, event: &NotificationEvent) {
     let Ok(encoded) = serde_json::to_vec(event) else {
         return;
     };
@@ -87,7 +87,7 @@ pub(crate) fn publish_notification(gcx: &GlobalContext, event: &NotificationEven
     state.wake.notify_one();
 }
 
-pub(crate) fn workspace_membership_changed(gcx: &GlobalContext) {
+pub fn workspace_membership_changed(gcx: &GlobalContext) {
     let mut state = gcx.event_bus_notifications.lock();
     state.scope = state.scope.wrapping_add(1);
     state.pending.clear();
@@ -103,7 +103,7 @@ pub(crate) fn workspace_membership_changed(gcx: &GlobalContext) {
     state.wake.notify_one();
 }
 
-pub(crate) fn recheck_visibility(gcx: &GlobalContext) {
+pub fn recheck_visibility(gcx: &GlobalContext) {
     let mut state = gcx.event_bus_notifications.lock();
     state.scope = state.scope.wrapping_add(1);
     state.needs_recheck = true;

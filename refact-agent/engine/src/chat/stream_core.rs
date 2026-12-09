@@ -147,7 +147,7 @@ pub struct StreamRunParams {
     pub reasoning_type: Option<String>,
     pub supports_temperature: bool,
     pub recovery_budget: Option<Arc<refact_core::recovery::RecoveryBudget>>,
-    pub(crate) goal_run: Option<Arc<super::generation::GoalStreamExecution>>,
+    pub goal_run: Option<Arc<super::generation::GoalStreamExecution>>,
 }
 
 #[derive(Clone, Debug)]

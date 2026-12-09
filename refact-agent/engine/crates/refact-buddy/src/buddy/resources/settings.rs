@@ -11,9 +11,7 @@ use super::{
     ResourceApplyReceipt, ResourceApplyState, ResourceCapabilities, ResourceError, ResourcePreview,
 };
 use crate::app_state::AppState;
-use crate::http::routers::v1::settings_config::{
-    buddy_trajectory_compare_exchange, buddy_trajectory_snapshot,
-};
+use crate::settings_files::{buddy_trajectory_compare_exchange, buddy_trajectory_snapshot};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SettingsDraft {
@@ -78,7 +76,7 @@ fn patched(bytes: &Option<Vec<u8>>, draft: &SettingsDraft) -> Result<Vec<u8>, Re
     let bytes = serde_yaml::to_string(&value)
         .map(String::into_bytes)
         .map_err(|_| validation())?;
-    crate::http::routers::v1::settings_config::buddy_trajectory_parse(&bytes)
+    crate::settings_files::buddy_trajectory_parse(&bytes)
         .map_err(|_| validation())?;
     Ok(bytes)
 }

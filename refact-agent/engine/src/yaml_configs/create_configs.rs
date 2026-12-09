@@ -11,6 +11,8 @@ use crate::global_context::GlobalContext;
 
 const DEFAULT_CHECKSUM_FILE: &str = "default-checksums.yaml";
 const PRIVACY_CONFIG: &str = "privacy.yaml";
+/// The built-in `indexing.yaml`, written on first start and used as the indexing defaults.
+pub const DEFAULT_INDEXING_YAML: &str = include_str!("default_indexing.yaml");
 
 pub async fn yaml_configs_try_create_all(gcx: Arc<GlobalContext>) -> Result<String, String> {
     yaml_configs_for_startup(&gcx.config_dir, &gcx.cache_dir, &gcx.cmdline).await
@@ -61,7 +63,7 @@ async fn yaml_configs_in_dir(
     }
 
     let files = [
-        ("indexing.yaml", include_str!("default_indexing.yaml")),
+        ("indexing.yaml", DEFAULT_INDEXING_YAML),
         (
             "builtin_tools.yaml",
             include_str!("default_builtin_tools.yaml"),

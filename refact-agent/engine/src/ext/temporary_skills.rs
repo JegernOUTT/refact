@@ -478,7 +478,7 @@ pub(crate) async fn resolve_pin(
 // Human-only review and commit operations; an HTTP stage never activates a pack.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct EnableRequest {
+pub struct EnableRequest {
     source: String,
     git_ref: Option<String>,
     path: Option<String>,
@@ -518,7 +518,7 @@ fn eligible(live: &ChatSession) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) async fn target(
+pub async fn target(
     app: &AppState,
     chat: &str,
 ) -> Result<(Arc<Mutex<ChatSession>>, Option<ExecutionScope>, PathBuf), String> {
@@ -539,7 +539,7 @@ pub(crate) async fn target(
     Ok((session, scope, project))
 }
 
-pub(crate) async fn stage_for_user(
+pub async fn stage_for_user(
     app: &AppState,
     chat: &str,
     req: EnableRequest,
@@ -594,7 +594,7 @@ pub(crate) async fn stage_for_user(
     })
 }
 
-pub(crate) async fn enable_for_user(
+pub async fn enable_for_user(
     app: &AppState,
     chat: &str,
     req: Approval,

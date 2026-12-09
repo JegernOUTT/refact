@@ -561,25 +561,19 @@ pub async fn codegraph_background_task(gcx: Arc<GlobalContext>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::{Body, BoxBody};
-    use axum::http::{header, Request, StatusCode};
+    use axum::body::BoxBody;
+    use axum::response::{IntoResponse, Sse};
     use serde_json::Value;
-    use tower::ServiceExt;
 
-    use crate::app_state::AppState;
-    use crate::http::routers::v1::client_state;
     use crate::client_state::refresh::tests::next_axum_sse_frame;
-
-    const STREAM_TOKEN: &str = "codegraph-test-token";
 
     async fn indexing_fixture() -> (Arc<GlobalContext>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             dir.path().join("cache"),
             dir.path().join("config"),
         )
         .await;
-        Arc::get_mut(&mut gcx).unwrap().cmdline.daemon_auth_token = Some(STREAM_TOKEN.into());
         set_privacy(&gcx, Vec::new()).await;
         (gcx, dir)
     }
@@ -588,21 +582,12 @@ mod tests {
         subscribe_indexing_from(gcx, None).await
     }
 
+    /// The client-state hub's snapshot and change feed from `cursor`, in the server-sent-event
+    /// framing the frame helpers read.
     async fn subscribe_indexing_from(gcx: Arc<GlobalContext>, cursor: Option<&str>) -> BoxBody {
-        let mut request = Request::builder()
-            .uri("/client-state/subscribe")
-            .header(header::AUTHORIZATION, format!("Bearer {STREAM_TOKEN}"));
-        if let Some(cursor) = cursor {
-            request = request.header("last-event-id", cursor);
-        }
-        let request = request.body(Body::empty()).unwrap();
-        let response = client_state::router()
-            .with_state(AppState::from_gcx(gcx).await)
-            .oneshot(request)
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        response.into_body()
+        let resume = cursor.and_then(crate::client_state::Cursor::parse);
+        let stream = gcx.client_state.subscribe(resume).expect("metadata stream");
+        Sse::new(stream).into_response().into_body()
     }
 
     async fn next_indexing(body: &mut BoxBody, event: &str) -> Value {
@@ -759,7 +744,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(ready["counts"]["files"], 2);
-        let status = crate::http::routers::v1::status::get_rag_status(gcx.clone()).await;
+        let status = crate::codegraph::rag_status::get_rag_status(gcx.clone()).await;
         assert_eq!(status.codegraph_alive, "working");
         let exact = status.codegraph.unwrap();
         assert_eq!(exact.counts.files, 2);
@@ -913,7 +898,7 @@ mod tests {
         gcx.client_state_refresh.workspace_changed(&gcx);
         assert_eq!(next_indexing(&mut events, "snapshot").await, snapshot);
 
-        let status = crate::http::routers::v1::status::get_rag_status(gcx).await;
+        let status = crate::codegraph::rag_status::get_rag_status(gcx).await;
         assert_eq!(status.codegraph_alive, "error");
         assert!(!status.codegraph_error.is_empty());
     }

@@ -69,7 +69,7 @@ pub async fn resolve_task_goal(
     resolve_task_goal_locked(gcx, task_id, &guard).await
 }
 
-pub(crate) async fn projected_goal(
+pub async fn projected_goal(
     task: &super::storage::PinnedTaskRead,
     task_id: &str,
 ) -> Result<Option<GoalSnapshot>, String> {

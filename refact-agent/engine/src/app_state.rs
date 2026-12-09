@@ -52,7 +52,7 @@ pub struct RuntimeServices {
     pub shutdown_flag: Arc<AtomicBool>,
     pub cmdline: Arc<CommandLine>,
     pub http_client: reqwest::Client,
-    pub(crate) client_state: Arc<crate::client_state::ClientStateHub>,
+    pub client_state: Arc<crate::client_state::ClientStateHub>,
     pub ask_shutdown_sender: Arc<StdMutex<std::sync::mpsc::Sender<String>>>,
     pub exec_registry: Arc<ExecRegistry>,
     pub tool_jobs: Arc<crate::tool_jobs::JobRuntime>,
@@ -1363,7 +1363,7 @@ pub(crate) mod catalog_build_gate {
     }
 }
 
-pub(crate) fn tool_catalog_snapshot_rollout_enabled() -> bool {
+pub fn tool_catalog_snapshot_rollout_enabled() -> bool {
     std::env::var(TOOL_CATALOG_SNAPSHOTS_ENV)
         .ok()
         .as_deref()
@@ -2021,7 +2021,7 @@ impl AppState {
 
     /// A warm action uses the regular registry as usual. A cold action captures a private
     /// snapshot and a factory for the same builtin set, including for deferred tool jobs.
-    pub(crate) async fn stateless_recovery_catalog(
+    pub async fn stateless_recovery_catalog(
         &mut self,
         thread: &refact_chat_api::ThreadParams,
         scope: &crate::yaml_configs::mode_scope::ModeScope,

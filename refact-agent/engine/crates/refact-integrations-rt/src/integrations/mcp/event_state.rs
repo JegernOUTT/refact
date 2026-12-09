@@ -95,7 +95,7 @@ impl WorkspaceFence {
     }
 }
 
-pub(crate) struct ConfiguredOauthRevision {
+pub struct ConfiguredOauthRevision {
     config: u64,
     workspace: WorkspaceFence,
 }
@@ -364,7 +364,7 @@ pub(crate) fn configured_oauth_revision(gcx: &GlobalContext) -> ConfiguredOauthR
     }
 }
 
-pub(crate) async fn refresh_configured_oauth(
+pub async fn refresh_configured_oauth(
     gcx: &GlobalContext,
     expected_revision: ConfiguredOauthRevision,
     rows: Vec<(&str, &Value)>,

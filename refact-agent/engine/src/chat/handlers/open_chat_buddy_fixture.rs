@@ -5,7 +5,7 @@
 use super::*;
 use serde_json::{json, Value};
 
-pub(super) async fn app_with_workspace() -> (tempfile::TempDir, AppState) {
+pub async fn app_with_workspace() -> (tempfile::TempDir, AppState) {
     let workspace = tempfile::tempdir().unwrap();
     let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
     *app.workspace
@@ -33,7 +33,7 @@ pub(super) async fn open(
     Ok((status, serde_json::from_slice(&body).unwrap()))
 }
 
-pub(super) async fn seed_model(app: &AppState) -> &'static str {
+pub async fn seed_model(app: &AppState) -> &'static str {
     let id = "test/open-chat";
     let mut caps = crate::caps::CodeAssistantCaps::default();
     caps.defaults.chat_default_model = id.into();
@@ -58,7 +58,7 @@ pub(super) async fn seed_model(app: &AppState) -> &'static str {
     id
 }
 
-pub(super) async fn create_at(app: &AppState, uri: &str, body: Value) -> (StatusCode, Value) {
+pub async fn create_at(app: &AppState, uri: &str, body: Value) -> (StatusCode, Value) {
     use tower::ServiceExt;
     let request = axum::http::Request::post(uri)
         .header("content-type", "application/json")

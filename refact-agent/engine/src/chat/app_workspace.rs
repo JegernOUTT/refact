@@ -148,7 +148,7 @@ pub(crate) fn keep_newest_app_workspace_in_trajectory(
 }
 
 /// A new chat derived from `source` (branch or handoff) gets independent bindings.
-pub(crate) fn fork_app_workspace_for_new_chat(
+pub fn fork_app_workspace_for_new_chat(
     source: Option<&StoredAppWorkspace>,
 ) -> Option<StoredAppWorkspace> {
     source.and_then(StoredAppWorkspace::fork_for_new_chat)
