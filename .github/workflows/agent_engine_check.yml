@@ -263,6 +263,9 @@ jobs:
     if: ${{ !inputs.browser_artifacts_only && !inputs.browser_roadmap_windows && (inputs.source_sha != '' || github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')) }}
     env:
       REFACT_SKIP_GUI_BUILD: "1"
+      # One job on Windows: refact-lsp's library-test harness ran out of memory there even when it
+      # compiled alone ("memory allocation of N bytes failed", jobs 146904723322 and 146911515498,
+      # pinned nightly), so nothing may compile next to it. The integration build sets its own count.
       CARGO_BUILD_JOBS: ${{ startsWith(matrix.os, 'windows') && '1' || '2' }}
     strategy:
       fail-fast: false
@@ -272,6 +275,14 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+          # The macOS target we ship (agent_engine_build.yml), on the standard GitHub-hosted arm64
+          # label. Hosted macOS arm64 capacity is short (actions/runner-images#15291): GitHub can
+          # leave this job without a machine for ~15 minutes and then cancel it. Such a job has no
+          # runner and no steps, its check run says "The job was not acquired by Runner of type
+          # hosted even after multiple attempts", and the Tests qualification reports the engine
+          # lane as 'abandoned'. Nothing ran, so it is no test result: re-run that job
+          # (`gh run rerun <run-id> --job <job-id>`). macos-15-intel would test a target we do not
+          # ship; larger and self-hosted runners are not used.
           - os: macos-15
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
@@ -323,6 +334,10 @@ jobs:
 
       # As in the check job, each OS compiles its integration tests before its library tests, so the
       # plain refact-lsp library never compiles next to refact-lsp's library-test harness.
+      # Windows builds this step with two jobs, as the 16 GB Linux runners do (ARM: 89 min, no swap).
+      # With one, rustc's LLVM codegen for refact-lsp also gets a single jobserver token: the cold
+      # build took 70 min (job 147775505277) or timed out with refact-lsp still in codegen 47 min
+      # after its 52-minute frontend (job 147801925906). The job count does not change artifacts.
       - name: Compile workspace integration tests (Windows)
         if: startsWith(matrix.os, 'windows')
         timeout-minutes: 120
@@ -334,7 +349,7 @@ jobs:
         shell: bash
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
-          cargo test --locked --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run
+          cargo test --locked --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --jobs 2 --no-run
 
       - name: Compile workspace library tests (Windows)
         if: startsWith(matrix.os, 'windows')

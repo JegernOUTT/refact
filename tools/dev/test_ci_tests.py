@@ -440,6 +440,11 @@ def cargo_resolution_violations(text, workflow_name=None):
     return violations
 
 
+def jobs_override(flag):
+    """Whether a parsed cargo flag sets the job count (`--jobs N`, `--jobs=N`, `-j N`, `-jN`)."""
+    return flag in ('--jobs', '-j') or flag.startswith(('--jobs=', '-j'))
+
+
 def refact_app_tests():
     """refact-app's declared [[test]] targets. They link refact-app, so the plain refact-lsp library."""
     import tomllib
@@ -528,6 +533,22 @@ class InventoryTests(unittest.TestCase):
                 changed = {**needs, lane: {'result': result}}
                 self.assertTrue(any(r['status'] == 'BLOCKED' for r in ci.qualification(data, changed)))
         self.assertTrue(all(r['status'] == 'BLOCKED' for r in ci.qualification(data, {})))
+
+    def test_blocked_lanes_name_their_job_result(self):
+        data = ci.load_inventory()
+        needs = {lane: {'result': 'success'} for lane in data['required_jobs']}
+        self.assertTrue(all('reason' not in r for r in ci.qualification(data, needs)))
+        lane = 'engine'
+        for result, reason in [('failure', "job result 'failure'"), ('cancelled', "job result 'cancelled'"),
+                               (None, 'job reported no result')]:
+            rows = {r['id']: r for r in ci.qualification(data, {**needs, lane: {'result': result}})}
+            self.assertEqual(rows[lane], {'id': lane, 'status': 'BLOCKED', 'reason': reason})
+        # A platform job no hosted runner acquired ends the engine lane 'abandoned' (runs 48081771042,
+        # 48102665697): blocked, and the report says nothing ran there.
+        rows = {r['id']: r for r in ci.qualification(data, {**needs, lane: {'result': 'abandoned'}})}
+        self.assertEqual(rows[lane]['status'], 'BLOCKED')
+        self.assertIn('without running it', rows[lane]['reason'])
+        self.assertTrue(all(rows[other]['status'] == 'PASS' for other in needs if other != lane))
 
     def test_fake_execution_evidence(self):
         entry = {'id': 'fixture', 'cwd': '.', 'command': ['fixture'],
@@ -942,6 +963,19 @@ class InventoryTests(unittest.TestCase):
             self.assertNotIn('continue-on-error', step)
         steps = {step.get('name'): step for step in jobs['platform-tests']['steps']}
         self.assertEqual(steps[precompile]['if'], "${{ !startsWith(matrix.os, 'windows') }}")
+        # Windows compiles one crate at a time, for its library-test harness's memory, except in the
+        # integration build, which compiles the plain library and needs codegen parallelism in time.
+        self.assertEqual(jobs['platform-tests']['env']['CARGO_BUILD_JOBS'],
+                         "${{ startsWith(matrix.os, 'windows') && '1' || '2' }}")
+        self.assertIn(' --jobs 2 --no-run', steps['Compile workspace integration tests (Windows)']['run'])
+        library_compile = steps['Compile workspace library tests (Windows)']['run']
+        [library_invocation] = cargo_invocations(library_compile)
+        self.assertEqual(sorted(flag for flag in library_invocation.flags if jobs_override(flag)), [], library_compile)
+        for spelling in ['--jobs 2', '--jobs=2', '-j 2', '-j2']:
+            mutated = library_compile.replace(' --no-run', f' {spelling} --no-run')
+            self.assertNotEqual(mutated, library_compile)
+            [invocation] = cargo_invocations(mutated)
+            self.assertTrue(any(jobs_override(flag) for flag in invocation.flags), spelling)
         for name in ['Run workspace library tests (macOS)', 'Run workspace library tests (Linux ARM)',
                      'Run workspace integration tests (macOS)', 'Run workspace integration tests (Linux ARM)']:
             self.assertEqual(steps[name]['env'], steps[precompile]['env'], name)
@@ -964,7 +998,8 @@ class InventoryTests(unittest.TestCase):
                            '          REFACT_GUI_DIR: ${{ github.workspace }}\\refact-agent\\gui\n'
                            '          CMAKE_POLICY_DEFAULT_CMP0091: NEW\n          CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded\n'
                            '        shell: bash\n        run: |\n          export GITHUB_SHA="$REFACT_SOURCE_SHA"\n'
-                           "          cargo test --locked --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run\n")
+                           "          cargo test --locked --workspace --profile ci-test --test '*' --target ${{ matrix.target }}"
+                           " --jobs 2 --no-run\n")
 
         def windows_compile_with(before, after):
             return replace(windows_compile, windows_compile.replace(before, after))
@@ -1278,6 +1313,18 @@ class InventoryTests(unittest.TestCase):
                         report = saved.index(b"pub fn read_report(", saved.index(guard))
                         self.assertEqual(mutant[:report], saved[:report])
 
+    def test_bench_feature_brings_the_test_contexts_its_binary_drives(self):
+        import tomllib
+        engine = ci.ROOT / 'refact-agent/engine'
+        core = tomllib.loads((engine / 'Cargo.toml').read_text())
+        app = tomllib.loads((engine / 'crates/refact-app/Cargo.toml').read_text())
+        # No CI job builds concurrent_chat_bench. It runs core through global_context::tests and the
+        # perf harness, whose helpers are test-support code, so `--features bench` must enable it.
+        self.assertIn('test-support', core['features']['bench'])
+        bench = next(target for target in app['bin'] if target['name'] == 'concurrent_chat_bench')
+        self.assertEqual(bench['required-features'], ['bench'])
+        self.assertIn('refact-lsp/bench', app['features']['bench'])
+
     def test_distribution_toolchains_include_rustfmt(self):
         workflow = (ci.ROOT / '.github/workflows/agent_engine_build.yml').read_text()
         self.assertIn('RUSTUP_TOOLCHAIN: ${{ inputs.rust_toolchain }}', workflow)
@@ -1494,7 +1541,8 @@ class InventoryTests(unittest.TestCase):
             self.assertNotIn('continue-on-error', step)
         prefix = 'export GITHUB_SHA="$REFACT_SOURCE_SHA"\n'
         command = "cargo test --locked --workspace --profile ci-test --test '*' --target ${{ matrix.target }}"
-        self.assertEqual(compile_step['run'], prefix + command + ' --no-run\n')
+        # Two jobs: see the step's comment (codegen of the plain refact-lsp library in time).
+        self.assertEqual(compile_step['run'], prefix + command + ' --jobs 2 --no-run\n')
         self.assertEqual(run_step['run'], prefix + 'set -o pipefail\n' + command
                          + ' -- --nocapture --test-threads=1 2>&1 | tee test-output.txt\n'
                          + 'python ../../tools/dev/ci_tests.py verify-output test-output.txt\n')

@@ -1,7 +1,7 @@
-//! The git fixture of core's `tools::merge_agent_target_checkout_tests` (a `cfg(test)` module of
-//! `refact-lsp`), copied for the one test here that drives `merge_agent` from Python.
-#![allow(dead_code)]
-
+//! The git fixture of `tools::merge_agent_target_checkout_tests`: a repository whose `TARGET`
+//! branch can be checked out in a planner worktree, and a task agent's worktree with one commit.
+//! Shared with the crates above whose tests merge that agent. `Fixture::new` builds core's test
+//! context: a test that runs Python installs its runtime first.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,24 +10,24 @@ use crate::worktrees::git::run_git;
 use crate::worktrees::service::WorktreeService;
 use crate::worktrees::types::CreateWorktreeRequest;
 
-pub(super) const TARGET: &str = "refact/chat/planner";
+pub const TARGET: &str = "refact/chat/planner";
 
-pub(super) fn git(root: &Path, args: &[&str]) -> String {
+pub fn git(root: &Path, args: &[&str]) -> String {
     run_git(root, args).unwrap_or_else(|error| panic!("git {args:?}: {error}"))
 }
 
-pub(super) struct Fixture {
+pub struct Fixture {
     _temp: tempfile::TempDir,
-    pub(super) gcx: Arc<GlobalContext>,
-    pub(super) service: WorktreeService,
-    pub(super) source: PathBuf,
-    pub(super) planner: PathBuf,
-    pub(super) agent: PathBuf,
-    id: String,
+    pub gcx: Arc<GlobalContext>,
+    pub service: WorktreeService,
+    pub source: PathBuf,
+    pub planner: PathBuf,
+    pub agent: PathBuf,
+    pub id: String,
 }
 
 impl Fixture {
-    pub(super) async fn new(planner_checkout: bool) -> Self {
+    pub async fn new(planner_checkout: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("repo");
         std::fs::create_dir(&source).unwrap();
@@ -82,7 +82,7 @@ impl Fixture {
         }
     }
 
-    pub(super) fn write_board(&self, legacy: bool) {
+    pub fn write_board(&self, legacy: bool) {
         let branch = git(&self.agent, &["branch", "--show-current"]);
         let card: crate::tasks::types::BoardCard = serde_json::from_value(serde_json::json!({
             "id": "T-1",

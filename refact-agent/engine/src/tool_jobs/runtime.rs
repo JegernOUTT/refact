@@ -274,6 +274,9 @@ struct State {
 pub struct JobRuntime {
     #[cfg(any(test, feature = "test-support"))]
     test_inline_budget: std::sync::Mutex<Option<Option<Duration>>>,
+    /// Set by [`Self::set_test_inline_budget`]; until then a submit never takes the lock above.
+    #[cfg(any(test, feature = "test-support"))]
+    test_inline_budget_set: AtomicBool,
     pub scopes: Arc<super::ScopeCoordinator>,
     namespace: std::path::PathBuf,
     state: Mutex<State>,
@@ -377,6 +380,8 @@ impl JobRuntime {
         Arc::new(Self {
             #[cfg(any(test, feature = "test-support"))]
             test_inline_budget: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            test_inline_budget_set: AtomicBool::new(false),
             scopes: Arc::new(super::ScopeCoordinator::default()),
             namespace,
             state: Mutex::new(State {
@@ -660,6 +665,19 @@ impl JobRuntime {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_inline_budget(&self, budget: Option<Duration>) {
         *self.test_inline_budget.lock().unwrap() = Some(budget);
+        self.test_inline_budget_set.store(true, Ordering::Release);
+    }
+
+    /// The inline budget of a submit: `budget`, unless a test replaced it with
+    /// [`Self::set_test_inline_budget`].
+    fn inline_budget(&self, budget: Duration) -> Option<Duration> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.test_inline_budget_set.load(Ordering::Acquire) {
+            if let Some(budget) = *self.test_inline_budget.lock().unwrap() {
+                return budget;
+            }
+        }
+        Some(budget)
     }
 
     #[cfg(test)]
@@ -673,14 +691,7 @@ impl JobRuntime {
         F: Future<Output = (JobStatus, JobResult)> + Send + 'static,
         Make: FnOnce(Arc<AtomicBool>) -> F,
     {
-        #[cfg(any(test, feature = "test-support"))]
-        let budget = self
-            .test_inline_budget
-            .lock()
-            .unwrap()
-            .unwrap_or(Some(budget));
-        #[cfg(not(any(test, feature = "test-support")))]
-        let budget = Some(budget);
+        let budget = self.inline_budget(budget);
         self.submit_owned(binding, budget, false, false, None, None, |flag, _| make(flag))
             .await
     }
@@ -698,14 +709,7 @@ impl JobRuntime {
         F: Future<Output = (JobStatus, JobResult)> + Send + 'static,
         Make: FnOnce(Arc<AtomicBool>, CancellationToken) -> F,
     {
-        #[cfg(any(test, feature = "test-support"))]
-        let budget = self
-            .test_inline_budget
-            .lock()
-            .unwrap()
-            .unwrap_or(Some(budget));
-        #[cfg(not(any(test, feature = "test-support")))]
-        let budget = Some(budget);
+        let budget = self.inline_budget(budget);
         self.submit_owned(
             binding,
             budget,
@@ -1294,6 +1298,19 @@ mod tests {
         wire["scoped_authorization"] = serde_json::json!({"mode":"agent", "publication":9});
         let decoded: JobBinding = serde_json::from_value(wire).unwrap();
         assert!(decoded.scoped_authorization.is_none());
+    }
+
+    #[test]
+    fn inline_budget_is_the_submitted_one_until_a_test_sets_it() {
+        let runtime = JobRuntime::new(4, 65536);
+        let budget = Duration::from_secs(7);
+        // Unarmed: a submit keeps its own budget and never takes the override's lock.
+        assert!(!runtime.test_inline_budget_set.load(Ordering::Acquire));
+        assert_eq!(runtime.inline_budget(budget), Some(budget));
+        runtime.set_test_inline_budget(None);
+        assert_eq!(runtime.inline_budget(budget), None);
+        runtime.set_test_inline_budget(Some(Duration::from_millis(5)));
+        assert_eq!(runtime.inline_budget(budget), Some(Duration::from_millis(5)));
     }
 
     fn result() -> JobResult {

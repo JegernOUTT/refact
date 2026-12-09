@@ -39,6 +39,10 @@ pub(crate) use generation::{
 };
 #[cfg(test)]
 mod generation_retry_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod generation_retry_fixture;
+#[cfg(any(test, feature = "test-support"))]
+pub mod preamble_install_fixture;
 #[cfg(test)]
 mod goal_disagreement_gate_tests;
 pub(crate) mod goal_validation_hook;

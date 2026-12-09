@@ -66,9 +66,28 @@ def run_lane(data, lane, executor=subprocess.run):
     return results
 
 
+def lane_block_reason(result):
+    """Why a required lane whose job ended with `result` blocks qualification.
+
+    GitHub ends a reusable lane 'abandoned' when it never handed one of the lane's jobs to a runner,
+    even if other jobs of the lane failed: the macOS arm64 platform job does whenever hosted
+    capacity runs out (see agent_engine_check.yml).
+    """
+    if result == 'abandoned':
+        return ("job result 'abandoned': GitHub ended a job of this lane without running it (no hosted "
+                "runner acquired it); re-run that job and check the lane's other jobs")
+    return f'job result {result!r}' if result else 'job reported no result'
+
+
 def qualification(data, needs):
-    return [{'id': lane, 'status': 'PASS' if needs.get(lane, {}).get('result') == 'success' else 'BLOCKED'}
-            for lane in data['required_jobs']]
+    results = []
+    for lane in data['required_jobs']:
+        result = needs.get(lane, {}).get('result')
+        row = {'id': lane, 'status': 'PASS' if result == 'success' else 'BLOCKED'}
+        if result != 'success':
+            row['reason'] = lane_block_reason(result)
+        results.append(row)
+    return results
 
 
 def report_identity():

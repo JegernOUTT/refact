@@ -234,8 +234,6 @@ pub struct BackgroundAgentRegistry {
     storage_write: Mutex<()>,
     questions: QuestionRegistry,
     quarantine: Option<storage::QuarantineReport>,
-    #[cfg(any(test, feature = "test-support"))]
-    list_all_calls: std::sync::atomic::AtomicUsize,
 }
 
 // Publish after mutable access, while the original write lock is still held.
@@ -405,8 +403,6 @@ impl BackgroundAgentRegistry {
             storage_write: Mutex::new(()),
             questions,
             quarantine,
-            #[cfg(any(test, feature = "test-support"))]
-            list_all_calls: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
 
@@ -1756,8 +1752,6 @@ impl BackgroundAgentRegistry {
     }
 
     pub async fn list_all(&self) -> Vec<BackgroundAgent> {
-        #[cfg(any(test, feature = "test-support"))]
-        self.list_all_calls.fetch_add(1, Ordering::Relaxed);
         let mut records: Vec<BackgroundAgent> =
             self.records.read().await.values().cloned().collect();
         records.sort_by(|a, b| {
@@ -1801,11 +1795,6 @@ impl BackgroundAgentRegistry {
         let agent_id = records.by_child.get(chat_id)?;
         let record = records.by_id.get(agent_id)?;
         Some((agent_id.clone(), record.status, record.run_generation))
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn list_all_calls_for_test(&self) -> usize {
-        self.list_all_calls.load(Ordering::Relaxed)
     }
 
     pub fn try_child_chat_index(&self) -> Option<HashMap<String, String>> {

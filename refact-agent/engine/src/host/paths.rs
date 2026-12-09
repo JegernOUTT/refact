@@ -9,10 +9,20 @@ fn home_dir() -> PathBuf {
     home::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// A test's replacement root from `var`. Honoured only in test mode: binaries built with
+/// `test-support` (the engines end-to-end tests start) keep the release locations.
+#[cfg(any(test, feature = "test-support"))]
+fn test_root_override(var: &str) -> Option<PathBuf> {
+    if !crate::test_mode::active() {
+        return None;
+    }
+    std::env::var(var).ok().map(PathBuf::from)
+}
+
 fn daemon_cache_root() -> PathBuf {
     #[cfg(any(test, feature = "test-support"))]
-    if let Ok(path) = std::env::var("REFACT_DAEMON_CACHE_DIR") {
-        return PathBuf::from(path);
+    if let Some(path) = test_root_override("REFACT_DAEMON_CACHE_DIR") {
+        return path;
     }
     home_dir().join(".cache").join("refact")
 }
@@ -23,8 +33,8 @@ pub fn cache_root() -> PathBuf {
 
 fn daemon_config_root() -> PathBuf {
     #[cfg(any(test, feature = "test-support"))]
-    if let Ok(path) = std::env::var("REFACT_DAEMON_CONFIG_DIR") {
-        return PathBuf::from(path);
+    if let Some(path) = test_root_override("REFACT_DAEMON_CONFIG_DIR") {
+        return path;
     }
     home_dir().join(".config").join("refact")
 }

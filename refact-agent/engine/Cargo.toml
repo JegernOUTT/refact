@@ -276,7 +276,9 @@ test-support = [
 ]
 default = ["voice"]
 voice = ["refact-voice/voice"]
-bench = []
+# The benchmark binary (refact-app's concurrent_chat_bench) drives core through the test contexts,
+# which are test-support code.
+bench = ["test-support"]
 perf-tests = []
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

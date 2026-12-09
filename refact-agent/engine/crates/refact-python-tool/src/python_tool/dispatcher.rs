@@ -309,7 +309,8 @@ impl NestedDispatcher {
                 let direct_result =
                     can_capture_gui_native_result(&call, &self.native_bytes).then(|| {
                         Arc::new({
-                            // Core's capture counter exists whenever core is built for tests.
+                            // Only this crate's tests attach a capture counter; without one,
+                            // capturing counts nothing.
                             let result = GuiDirectResult::default();
                             #[cfg(test)]
                             let result =
