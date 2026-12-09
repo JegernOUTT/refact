@@ -76,7 +76,7 @@ fn registry_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(Default::default)
 }
 
-async fn lock_file(path: &Path) -> Result<std::fs::File, String> {
+async fn lock_file(path: &Path) -> Result<super::persistence::SourceLock, String> {
     let parent = path.parent().ok_or("chat mail registry has no folder")?;
     tokio::fs::create_dir_all(parent)
         .await

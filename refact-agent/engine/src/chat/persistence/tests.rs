@@ -182,42 +182,96 @@ async fn shutdown_reports_exact_unflushed_source_without_blocking_other_writers(
 #[test]
 fn verification_rejects_an_in_place_edit_after_publish() {
     use std::os::unix::fs::MetadataExt;
-    let root = tempfile::tempdir().unwrap();
-    let relative = Path::new("chat.json");
-    let path = root.path().join(relative);
-    let mut pin = None;
-    publish_snapshot(
-        root.path(),
-        relative,
-        &mut pin,
-        encode(1),
-        |_| true,
-        sync_directory,
-    )
-    .unwrap();
-    let pin = pin.unwrap();
-    let stamp = verified_commit_stamp(&path, pin)
-        .unwrap()
-        .expect("writer bytes matched");
-    let original = path.metadata().unwrap();
-    let file = OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .unwrap();
-    serde_json::to_writer_pretty(&file, &json!({"version": 2})).unwrap();
-    file.set_modified(original.modified().unwrap()).unwrap();
-    assert_eq!(path.metadata().unwrap().ino(), original.ino());
-    assert_eq!(path.metadata().unwrap().len(), original.len());
-    assert_eq!(
-        path.metadata().unwrap().modified().unwrap(),
-        original.modified().unwrap()
-    );
-    assert!(verified_commit_stamp(&path, pin).unwrap().is_none());
-    assert!(
-        !stamp.matches(&path.metadata().unwrap()),
-        "a same-size in-place edit must not be suppressed"
-    );
+    // File change times tick with a coarse clock (once per scheduler tick on Linux). Without the
+    // directory sync the edit below lands in the commit's tick almost every round, as it does on
+    // fast storage with the sync, and keeps every metadata field the stamp holds.
+    let no_sync = |_: &Path| -> io::Result<()> { Ok(()) };
+    for round in 0..20 {
+        let sync: &dyn Fn(&Path) -> io::Result<()> =
+            if round == 0 { &sync_directory } else { &no_sync };
+        let root = tempfile::tempdir().unwrap();
+        let relative = Path::new("chat.json");
+        let path = root.path().join(relative);
+        let mut pin = None;
+        publish_snapshot(root.path(), relative, &mut pin, encode(1), |_| true, sync).unwrap();
+        let pin = pin.unwrap();
+        let stamp = verified_commit_stamp(&path, pin)
+            .unwrap()
+            .expect("writer bytes matched");
+        assert!(stamp.unchanged(&path), "round {round}: the commit is unchanged");
+        let original = path.metadata().unwrap();
+        let file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        serde_json::to_writer_pretty(&file, &json!({"version": 2})).unwrap();
+        file.set_modified(original.modified().unwrap()).unwrap();
+        assert_eq!(path.metadata().unwrap().ino(), original.ino());
+        assert_eq!(path.metadata().unwrap().len(), original.len());
+        assert_eq!(
+            path.metadata().unwrap().modified().unwrap(),
+            original.modified().unwrap()
+        );
+        assert!(verified_commit_stamp(&path, pin).unwrap().is_none());
+        assert!(
+            !stamp.unchanged(&path),
+            "round {round}: a same-size in-place edit must not be suppressed"
+        );
+    }
+}
+
+/// A file system that keeps whole seconds (fixed timestamps here) gives a rewrite within that
+/// second the very same metadata: only the bytes, read through a handle that is still the stamped
+/// file, can vouch for a stamp taken in that window.
+#[cfg(unix)]
+#[test]
+fn racy_stamp_compares_bytes_where_metadata_cannot_tell() {
+    let second = 1_700_000_000;
+    let identity = (1, 2, 64, second, 0, second, 0);
+    let replaced = (1, 3, 64, second, 0, second, 0);
+    let touched = (1, 2, 64, second, 0, second + 1, 0);
+    let at = |seconds: i64, nanos: i64| StampTime(Some((seconds, nanos)));
+    let committed = [1; 32];
+    let rewritten = [2; 32];
+    let unread = || -> Option<HandleRead> { panic!("a settled stamp must not read the file") };
+    let read = |opened, pin, read| move || Some(HandleRead { opened, pin, read });
+    // Within the granularity of the change time or at its edge, before the change (a clock stepped
+    // back, a remote clock ahead), or without a clock reading: racy, so equal metadata is not enough.
+    for verified_at in [
+        at(second, 500_000_000),
+        at(second + 2, 0),
+        at(second - 5, 0),
+        StampTime(None),
+    ] {
+        let stamp = CommitStamp::from_identity(identity, committed, verified_at);
+        assert!(stamp.racy);
+        assert!(stamp.verify_with(|| Some(identity), read(identity, committed, identity)).is_some());
+        assert!(stamp.verify_with(|| Some(identity), read(identity, rewritten, identity)).is_none());
+        assert!(stamp.verify_with(|| Some(identity), || None).is_none());
+        // A file put in its place between the path check and the open.
+        assert!(stamp.verify_with(|| Some(identity), read(replaced, committed, replaced)).is_none());
+        // Changed while it was read.
+        assert!(stamp.verify_with(|| Some(identity), read(identity, committed, touched)).is_none());
+        // Replaced at the path after the read.
+        let checks = std::cell::Cell::new(0);
+        let moved_after_read = || {
+            checks.set(checks.get() + 1);
+            Some(if checks.get() == 1 { identity } else { replaced })
+        };
+        assert!(stamp.verify_with(moved_after_read, read(identity, committed, identity)).is_none());
+        assert!(stamp.verify_with(|| Some(touched), unread).is_none());
+    }
+    // Change times that cannot be compared are racy too.
+    for odd in [(1, 2, 64, -1, 0, -1, 0), (1, 2, 64, second, 1_000_000_000, second, 0)] {
+        assert!(CommitStamp::from_identity(odd, committed, at(second + 10, 0)).racy);
+    }
+    // Verified more than the granularity after both change times: later writes get later ones,
+    // so metadata vouches without reading the file.
+    let settled = CommitStamp::from_identity(identity, committed, at(second + 2, 1));
+    assert!(!settled.racy);
+    assert!(settled.verify_with(|| Some(identity), unread).is_some());
+    assert!(settled.verify_with(|| Some(touched), unread).is_none());
 }
 
 #[test]
@@ -279,6 +333,22 @@ fn publication_is_atomic_and_uncertain_sync_does_not_lose_ownership() {
     );
 }
 
+#[test]
+fn source_lock_is_released_on_drop_while_a_duplicate_descriptor_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.trajectory.lock");
+    let held = source_lock(&path).unwrap();
+    // What a child that another thread forks holds until its exec closes the descriptor.
+    let inherited = held.0.try_clone().unwrap();
+    assert!(matches!(source_lock(&path), Err(Failure::SourceBusy)));
+    drop(held);
+    let reacquired = source_lock(&path).unwrap();
+    drop(inherited);
+    assert!(matches!(source_lock(&path), Err(Failure::SourceBusy)));
+    drop(reacquired);
+    source_lock(&path).unwrap();
+}
+
 #[tokio::test]
 async fn lock_contention_retries_and_a_stale_pin_never_replaces_the_winner() {
     let dir = tempfile::tempdir().unwrap();
@@ -310,4 +380,141 @@ async fn lock_contention_retries_and_a_stale_pin_never_replaces_the_winner() {
     assert_eq!(disk_version(&key.root.join(relative)), 1);
     assert_eq!(stale.status().live_version, 2);
     assert_eq!(stale.status().saved_version, None);
+}
+
+/// A file written just now, a racy stamp of it, and its pin.
+#[cfg(unix)]
+fn racy_file(dir: &Path, len: usize) -> (PathBuf, CommitStamp, [u8; 32]) {
+    let path = dir.join("chat.json");
+    let bytes = vec![b'a'; len];
+    std::fs::write(&path, &bytes).unwrap();
+    let pin = pin_for_bytes(&bytes).unwrap();
+    let metadata = std::fs::symlink_metadata(&path).unwrap();
+    let stamp = CommitStamp::observed(&metadata, pin, StampTime::now()).unwrap();
+    assert!(stamp.racy, "a file written just now has a racy stamp");
+    (path, stamp, pin)
+}
+
+/// Whether the racy check `check` accepts `path`, with `hook` run at each stage of its read.
+#[cfg(unix)]
+fn racy_check(
+    check: &str,
+    path: &Path,
+    stamp: &CommitStamp,
+    pin: [u8; 32],
+    hook: impl FnMut(RacyReadStage) + 'static,
+) -> bool {
+    RACY_READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    let accepted = match check {
+        "verify" => stamp.verify(path).is_some(),
+        _ => verified_commit_stamp(path, pin).unwrap().is_some(),
+    };
+    RACY_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+    accepted
+}
+
+/// A FIFO, or a symlink to one, put where the stamped file was makes a racy check fail at once:
+/// it neither waits for a writer nor follows the link.
+#[cfg(unix)]
+#[test]
+fn racy_reads_do_not_block_on_a_fifo_or_follow_a_symlink_put_in_place() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    for swap in ["fifo", "symlink to a fifo"] {
+        for check in ["verify", "commit stamp"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, stamp, pin) = racy_file(dir.path(), 64);
+            let fifo = dir.path().join("fifo");
+            let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let (done, finished) = std::sync::mpsc::channel();
+            let (target, source) = (path.clone(), fifo.clone());
+            std::thread::spawn(move || {
+                let put_in_place = move |stage| {
+                    if stage != RacyReadStage::BeforeOpen {
+                        return;
+                    }
+                    if swap == "fifo" {
+                        std::fs::rename(&source, &target).unwrap();
+                    } else {
+                        std::fs::remove_file(&target).unwrap();
+                        std::os::unix::fs::symlink(&source, &target).unwrap();
+                    }
+                };
+                let accepted = racy_check(check, &path, &stamp, pin, put_in_place);
+                let _ = done.send(accepted);
+            });
+            match finished.recv_timeout(Duration::from_secs(10)) {
+                Ok(accepted) => assert!(!accepted, "{check}: a {swap} put in place passed"),
+                Err(_) => {
+                    // Let the blocked open finish (a writer opens and closes the FIFO), then fail.
+                    let fifo_now = if swap == "fifo" {
+                        dir.path().join("chat.json")
+                    } else {
+                        fifo
+                    };
+                    let _ = OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(fifo_now);
+                    panic!("{check}: the racy read blocked on a {swap} put in place of the file");
+                }
+            }
+        }
+    }
+}
+
+/// A racy read hashes at most one byte past the stamped length, however much the file grows
+/// while it is read.
+#[cfg(unix)]
+#[test]
+fn racy_reads_stop_one_byte_past_the_stamped_length() {
+    const LEN: usize = 64 * 1024;
+    for check in ["verify", "commit stamp"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, stamp, pin) = racy_file(dir.path(), LEN);
+        let grow = path.clone();
+        PINNED_BYTES.with(|pinned| pinned.set(0));
+        let accepted = racy_check(check, &path, &stamp, pin, move |stage| {
+            if stage == RacyReadStage::BeforeRead {
+                let mut file = OpenOptions::new().append(true).open(&grow).unwrap();
+                file.write_all(&vec![b'b'; 8 << 20]).unwrap();
+            }
+        });
+        assert!(
+            !accepted,
+            "{check}: a file that grew while it was read passed"
+        );
+        let hashed = PINNED_BYTES.with(|pinned| pinned.get());
+        assert!(
+            hashed <= LEN as u64 + 1,
+            "{check}: hashed {hashed} bytes for a {LEN}-byte stamp"
+        );
+    }
+}
+
+/// A racy read compares the opened file with the stamped one before it hashes anything: a
+/// replacement put in place before the open costs no read.
+#[cfg(unix)]
+#[test]
+fn racy_reads_check_the_opened_file_before_hashing_it() {
+    for check in ["verify", "commit stamp"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, stamp, pin) = racy_file(dir.path(), 64 * 1024);
+        let replacement = dir.path().join("replacement.json");
+        std::fs::write(&replacement, vec![b'c'; 1 << 20]).unwrap();
+        let target = path.clone();
+        PINNED_BYTES.with(|pinned| pinned.set(0));
+        let accepted = racy_check(check, &path, &stamp, pin, move |stage| {
+            if stage == RacyReadStage::BeforeOpen {
+                std::fs::rename(&replacement, &target).unwrap();
+            }
+        });
+        assert!(!accepted, "{check}: a replacement put in place passed");
+        assert_eq!(
+            PINNED_BYTES.with(|pinned| pinned.get()),
+            0,
+            "{check}: hashed a replacement its metadata already ruled out"
+        );
+    }
 }

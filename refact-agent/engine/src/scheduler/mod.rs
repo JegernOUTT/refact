@@ -176,6 +176,8 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn durable_store_open_signals_automation_change_only_for_a_legacy_import() {
+        // No test context opens this store: keep its private runtime state out of the user's cache.
+        crate::test_mode::activate();
         let signal = crate::event_bus::keyed::ChangeSignal::new();
         let fresh = crate::test_paths::tempdir();
         let untouched = signal.subscribe();

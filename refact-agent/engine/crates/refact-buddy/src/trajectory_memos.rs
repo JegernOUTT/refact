@@ -813,6 +813,17 @@ struct MemoExtractionClaim {
     _file: std::fs::File,
 }
 
+impl Drop for MemoExtractionClaim {
+    /// Releases the claim explicitly: the lock belongs to the open file description, which a child
+    /// that another thread forks shares until its exec, so closing only this descriptor could keep
+    /// the trajectory claimed and make the next sweep skip it.
+    fn drop(&mut self) {
+        if let Err(error) = self._file.unlock() {
+            tracing::warn!("failed to release a trajectory memo claim: {error}");
+        }
+    }
+}
+
 fn claim_lock_path(path: &Path) -> Option<PathBuf> {
     let canonical = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let locks_dir = match trajectory_project_root(&canonical) {
@@ -1671,6 +1682,20 @@ mod tests {
         collect_trajectory_scan(vec![workspace.to_path_buf()], &threshold)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn released_claim_is_free_while_a_duplicate_descriptor_is_open() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join(TRAJECTORIES_FOLDER).join("claimed.json");
+        let claim = try_claim_extraction(&path).await.unwrap().unwrap();
+        // What a child that another thread forks holds until its exec closes the descriptor.
+        let inherited = claim._file.try_clone().unwrap();
+        assert!(try_claim_extraction(&path).await.unwrap().is_none());
+        drop(claim);
+        let reclaimed = try_claim_extraction(&path).await.unwrap();
+        assert!(reclaimed.is_some());
+        drop(inherited);
     }
 
     #[tokio::test]

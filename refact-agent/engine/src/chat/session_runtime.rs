@@ -3228,6 +3228,9 @@ mod tests {
         let (app, _config) = test_app_with_workspace(workspace.path()).await;
         let id = "ordinary-restore-race";
         let mut session = ChatSession::new(id.into());
+        // A placeholder title makes each save start a background title rewrite of the file,
+        // which would race the restores below as an unrelated change on disk.
+        session.thread.is_title_generated = true;
         session.add_message(ChatMessage::new("user".into(), "before".into()));
         let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
         super::super::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot).await.unwrap();
@@ -3310,6 +3313,9 @@ mod tests {
         session.thread.link_type = Some("subagent".into());
         session.thread.parent_id = Some(parent.into());
         session.thread.root_chat_id = Some(parent.into());
+        // A placeholder title makes the save start a background title rewrite of the file,
+        // which would race the reopen below as an unrelated change on disk.
+        session.thread.is_title_generated = true;
         session.add_message(ChatMessage::new("user".into(), "registered native history".into()));
         let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
         super::super::trajectories::save_trajectory_snapshot(gcx, snapshot).await.unwrap();
@@ -3436,6 +3442,9 @@ mod tests {
             agent_id: Some(id.into()), planner_chat_id: Some("planner".into()),
         });
         session.thread.link_type = Some("task_agent".into());
+        // A placeholder title makes the save start a background title rewrite of the file,
+        // which would race the restore below as an unrelated change on disk.
+        session.thread.is_title_generated = true;
         session.add_message(ChatMessage::new("user".into(), "saved input".into()));
         let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
         super::super::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot).await.unwrap();
@@ -3516,6 +3525,9 @@ mod tests {
             agent_id: Some(id.into()), planner_chat_id: Some("planner".into()),
         });
         session.thread.link_type = Some("task_agent".into());
+        // A placeholder title makes the save start a background title rewrite of the file,
+        // which would race the restore below as an unrelated change on disk.
+        session.thread.is_title_generated = true;
         session.add_message(ChatMessage::new("user".into(), "saved input".into()));
         let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
         super::super::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot).await.unwrap();
@@ -3657,6 +3669,9 @@ mod tests {
         let mut session = ChatSession::new(id.into());
         session.thread.task_meta = Some(meta.clone());
         session.thread.link_type = Some("task_agent".into());
+        // A placeholder title makes the save start a background title rewrite of the file,
+        // which would race the restore below as an unrelated change on disk.
+        session.thread.is_title_generated = true;
         session.add_message(ChatMessage::new("user".into(), "historical worker output".into()));
         let snapshot = super::super::trajectories::trajectory_snapshot_from_session(&session);
         super::super::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot).await.unwrap();

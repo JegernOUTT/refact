@@ -246,8 +246,22 @@ impl ExecTranscript {
         chat_id: Option<String>,
         spill_threshold_bytes: usize,
     ) -> Self {
+        Self::new_with_spill_root(process_id, max_bytes, chat_id, spill_threshold_bytes, None)
+    }
+
+    /// Like [`Self::new_with_spill`], with spill logs under `spill_root` instead of the user's
+    /// cache directory when it is set.
+    pub fn new_with_spill_root(
+        process_id: ExecProcessId,
+        max_bytes: usize,
+        chat_id: Option<String>,
+        spill_threshold_bytes: usize,
+        spill_root: Option<&std::path::Path>,
+    ) -> Self {
         let spill = chat_id.as_deref().and_then(|chat_id| {
-            SpillTarget::new(chat_id, &process_id)
+            spill_root
+                .map(|root| Ok(SpillTarget::with_root(root.to_path_buf(), chat_id, &process_id)))
+                .unwrap_or_else(|| SpillTarget::new(chat_id, &process_id))
                 .map(|target| {
                     Arc::new(Mutex::new(SpillState {
                         target,

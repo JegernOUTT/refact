@@ -87,6 +87,9 @@ impl Engine {
         callback: Option<&str>,
         listener: std::net::TcpListener,
     ) -> Self {
+        // The engine runs in this process like the binary, test mode off; only its private
+        // automation runtime state goes under the test process root instead of the user's cache.
+        refact_lsp::test_mode::isolate_private_runtime();
         let workspace = dirs.path().join("workspace");
         let config = dirs.path().join(".config/refact");
         std::fs::create_dir_all(workspace.join(".refact/integrations.d")).unwrap();

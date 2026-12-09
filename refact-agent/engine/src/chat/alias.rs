@@ -82,7 +82,7 @@ fn registry_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 /// Engines sharing a project serialize alias assignment on a lock file next to the registry.
-async fn lock_registry(path: &Path) -> Result<std::fs::File, String> {
+async fn lock_registry(path: &Path) -> Result<super::persistence::SourceLock, String> {
     let parent = path.parent().ok_or("chat alias registry has no folder")?;
     tokio::fs::create_dir_all(parent)
         .await

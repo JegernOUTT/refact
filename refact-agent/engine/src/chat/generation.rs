@@ -1975,8 +1975,9 @@ tokio::task_local! {
     pub(super) static KNOWLEDGE_PREPARATION_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     static KNOWLEDGE_LOOKUP_STARTED: Arc<std::sync::atomic::AtomicUsize>;
     static KNOWLEDGE_LOOKUP_RESULT: std::cell::RefCell<Option<futures::future::BoxFuture<'static, Option<ChatMessage>>>>;
-    /// Notified once the spawned work-context lookup has finished.
-    static WORK_LOOKUP_DONE: Arc<tokio::sync::Notify>;
+    /// Replaces the lookup lifetime for a test that checks something other than expiry, so the
+    /// wall-clock time a loaded machine takes cannot expire its lookups.
+    static LOOKUP_LIFETIME_FOR_TEST: std::time::Duration;
 }
 
 /// Test hooks run at points of a chat's turn, in whichever task runs it (the queue processor
@@ -2280,7 +2281,13 @@ async fn prepare_automatic_enrichment(
     snapshot.finish(PerfOutcome::Success, None, None, None, None);
     let (ticket, chat_id, knowledge, work) = inputs?;
 
-    let expires = tokio::time::Instant::now() + instant_enrichment::LOOKUP_LIFETIME;
+    #[cfg(test)]
+    let lifetime = LOOKUP_LIFETIME_FOR_TEST
+        .try_with(|lifetime| *lifetime)
+        .unwrap_or(instant_enrichment::LOOKUP_LIFETIME);
+    #[cfg(not(test))]
+    let lifetime = instant_enrichment::LOOKUP_LIFETIME;
+    let expires = tokio::time::Instant::now() + lifetime;
     let lookups = &app.gcx.enrichment_cache.lookups;
     let knowledge = knowledge.and_then(|(turn, input)| {
         #[cfg(test)]
@@ -2306,17 +2313,11 @@ async fn prepare_automatic_enrichment(
     });
     let work = work.and_then(|input| {
         let app = app.clone();
-        #[cfg(test)]
-        let done = WORK_LOOKUP_DONE.try_with(Clone::clone).ok();
         instant_enrichment::spawn_lookup(lookups, expires, async move {
             let span = perf_diagnostics::span(PerfComponent::PreambleWorkContext, None, None);
             let result =
                 instant_enrichment::with_fresh_privacy(&app, input.lookup(&app, &chat_id)).await;
             span.finish(PerfOutcome::Success, None, None, None, None);
-            #[cfg(test)]
-            if let Some(done) = done {
-                done.notify_one();
-            }
             result
         })
     });
@@ -7109,6 +7110,11 @@ mod tests {
             .workspace_folders
             .lock()
             .unwrap() = vec![root.path().to_path_buf()];
+        // The tool catalog stays empty until the project's modes are committed. A background load
+        // commits them at some point during the turns, which changed the availability the turns
+        // compared; commit them before the first turn.
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, root.path())
+            .await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let router = Router::new().route("/v1/chat/completions", post(
             |State(tx): State<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>, Json(body): Json<serde_json::Value>| async move {
@@ -10588,16 +10594,27 @@ mod tests {
             [(None, false, true), (Some("y/b"), true, false)]
         {
             let (app, _dir, session) = work_capsule_fixture(model_override).await;
-            let done = Arc::new(tokio::sync::Notify::new());
-            let enrichment = WORK_LOOKUP_DONE
+            // Expiry is not under test here: the lookup must not expire however long a loaded
+            // machine takes between preparing it and publishing at the boundary.
+            let enrichment = LOOKUP_LIFETIME_FOR_TEST
                 .scope(
-                    done.clone(),
+                    std::time::Duration::from_secs(3600),
                     prepare_automatic_enrichment(&app, &session, None, true, None),
                 )
                 .await
                 .expect("the turn has work-context input");
-            // The lookup cleared its capsule while the default alias resolved to provider x.
-            done.notified().await;
+            // The lookup clears its capsule while the default alias resolves to provider x. Wait
+            // for its task to finish, result published: a lookup still running at the boundary
+            // would take the late-delivery path, which never sends the capsule. The bound is a
+            // diagnostic far above what a loaded machine needs.
+            let work = enrichment.work.as_ref().expect("the turn has a work lookup");
+            tokio::time::timeout(std::time::Duration::from_secs(120), async {
+                while !work.is_finished() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("watchdog: the work lookup task did not finish within 120 s");
             if move_default {
                 // The default now resolves to provider y, where the override lives.
                 install_destination_caps(&app.gcx, "y/b").await;

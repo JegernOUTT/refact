@@ -654,6 +654,50 @@ async fn status_or_timed_out(
     }
 }
 
+/// What the monitor of a timed process did, for tests that drive a paused clock.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MonitorTrace {
+    /// The deadline of the timer the monitor armed last: the very `Sleep` it waits on.
+    pub armed: Option<tokio::time::Instant>,
+    /// The clock when the monitor last polled its waits (its abort check runs every 50 ms of the
+    /// clock, so it polls once the clock passes each such step). A timer due by then fires in the
+    /// same poll.
+    pub polled: Option<tokio::time::Instant>,
+    /// The clock when that timer fired.
+    pub fired: Option<tokio::time::Instant>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static MONITOR_TRACES: std::sync::Mutex<Vec<(ExecProcessId, MonitorTrace)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "test-support"))]
+fn trace_monitor(process_id: &ExecProcessId, update: impl FnOnce(&mut MonitorTrace)) {
+    let mut traces = MONITOR_TRACES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match traces.iter_mut().find(|(id, _)| id == process_id) {
+        Some((_, trace)) => update(trace),
+        None => {
+            let mut trace = MonitorTrace::default();
+            update(&mut trace);
+            traces.push((process_id.clone(), trace));
+        }
+    }
+}
+
+/// What the monitor of `process_id` has done so far, once it has done anything (test support).
+#[cfg(any(test, feature = "test-support"))]
+pub fn monitor_trace_for_test(process_id: &ExecProcessId) -> Option<MonitorTrace> {
+    MONITOR_TRACES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(id, _)| id == process_id)
+        .map(|(_, trace)| *trace)
+}
+
 fn next_owner_warning_interval(interval: Duration) -> Duration {
     (interval * 2).min(MAX_OWNER_WARNING_INTERVAL)
 }
@@ -675,6 +719,12 @@ async fn monitor_process(
         let abort_wait = async {
             loop {
                 tokio::time::sleep(ABORT_POLL_INTERVAL).await;
+                #[cfg(any(test, feature = "test-support"))]
+                if timeout.is_some() {
+                    trace_monitor(&process_id, |trace| {
+                        trace.polled = Some(tokio::time::Instant::now())
+                    });
+                }
                 if abort_flag
                     .as_ref()
                     .map(|flag| flag.load(Ordering::Relaxed))
@@ -687,6 +737,10 @@ async fn monitor_process(
 
         match timeout {
             Some(timeout) => {
+                let deadline = tokio::time::sleep(timeout);
+                #[cfg(any(test, feature = "test-support"))]
+                trace_monitor(&process_id, |trace| trace.armed = Some(deadline.deadline()));
+                tokio::pin!(deadline);
                 tokio::select! {
                     result = wait_child(&child) => {
                         break (
@@ -697,7 +751,11 @@ async fn monitor_process(
                             None,
                         );
                     }
-                    _ = tokio::time::sleep(timeout) => {
+                    _ = &mut deadline => {
+                        #[cfg(any(test, feature = "test-support"))]
+                        trace_monitor(&process_id, |trace| {
+                            trace.fired = Some(tokio::time::Instant::now())
+                        });
                         break (status_or_timed_out(&child).await, None);
                     }
                     _ = abort_wait => {

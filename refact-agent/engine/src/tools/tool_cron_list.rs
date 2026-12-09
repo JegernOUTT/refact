@@ -309,6 +309,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cron_list_scope_all_sees_session_and_durable() {
+        // No test context opens this store: keep its private runtime state out of the user's cache.
+        crate::test_mode::activate();
         let session_store: Arc<dyn CronStore> = Arc::new(InMemoryCronStore::new());
         session_store
             .add(session_task("cron_list_all_sess"))

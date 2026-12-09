@@ -361,7 +361,9 @@ async fn custody_to_saved_receiver(
     .await?
 }
 
-async fn try_lock_goal_source(lock_path: PathBuf) -> Result<Option<std::fs::File>, String> {
+async fn try_lock_goal_source(
+    lock_path: PathBuf,
+) -> Result<Option<super::persistence::SourceLock>, String> {
     use refact_runtime_api::event_bus::payload::ChatPersistenceFailure;
     match tokio::task::spawn_blocking(move || super::persistence::source_lock(&lock_path))
         .await
@@ -373,18 +375,24 @@ async fn try_lock_goal_source(lock_path: PathBuf) -> Result<Option<std::fs::File
     }
 }
 
-async fn try_lock_custody_lifecycle(path: &Path) -> Result<Option<std::fs::File>, String> {
+async fn try_lock_custody_lifecycle(
+    path: &Path,
+) -> Result<Option<super::persistence::SourceLock>, String> {
     try_lock_goal_source(path.with_extension("trajectory-custody.lock")).await
 }
 
-pub(super) async fn lock_custody_lifecycle(path: &Path) -> Result<std::fs::File, String> {
+pub(super) async fn lock_custody_lifecycle(
+    path: &Path,
+) -> Result<super::persistence::SourceLock, String> {
     try_lock_custody_lifecycle(path)
         .await?
         .ok_or_else(|| "The goal custody guard is unavailable: SourceBusy".into())
 }
 
 /// Like `lock_custody_lifecycle`, but rides out a save or wake briefly holding the guard.
-pub(super) async fn wait_custody_lifecycle(path: &Path) -> Result<std::fs::File, String> {
+pub(super) async fn wait_custody_lifecycle(
+    path: &Path,
+) -> Result<super::persistence::SourceLock, String> {
     for delay_ms in [10, 20, 40, 80, 160, 320, 640] {
         if let Some(guard) = try_lock_custody_lifecycle(path).await? {
             return Ok(guard);
@@ -2242,7 +2250,10 @@ pub(super) struct LegacyGoalSource {
 
 pub(super) enum LegacyGoalAdmission {
     Current {
-        guard: (std::fs::File, Option<std::fs::File>),
+        guard: (
+            super::persistence::SourceLock,
+            Option<super::persistence::SourceLock>,
+        ),
         missing: bool,
     },
     Retained,

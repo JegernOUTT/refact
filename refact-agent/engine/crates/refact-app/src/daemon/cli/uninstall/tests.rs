@@ -200,6 +200,27 @@ async fn apply_holds_the_first_daemon_lease_until_cleanup_finishes() {
 }
 
 #[tokio::test]
+async fn dropping_the_fence_releases_the_lease_while_a_duplicate_descriptor_is_open() {
+    let (_root, setup) = fixture();
+    let binary = setup.home.join(INSTALL_BIN);
+    let daemon_dir = setup.home.join(".cache/refact/daemon");
+    let (stopped, fence) = stop_install_daemon(&daemon_dir, &binary, setup.running, setup.uid)
+        .await
+        .unwrap();
+    assert!(!stopped);
+    // What a child that another thread forks holds until its exec closes the descriptor.
+    let inherited = fence.lock.try_clone().unwrap();
+    let mut startup = crate::daemon::lock::open_lock(&daemon_dir.join("daemon.lock")).unwrap();
+    assert!(matches!(
+        crate::daemon::lock::try_lock(&mut startup),
+        Err(error) if crate::daemon::lock::is_already_locked(&error)
+    ));
+    drop(fence);
+    assert!(crate::daemon::lock::try_lock(&mut startup).is_ok());
+    drop(inherited);
+}
+
+#[tokio::test]
 async fn active_daemon_from_another_binary_is_refused_before_contact() {
     let (_root, setup) = fixture();
     let binary = setup.home.join(INSTALL_BIN);

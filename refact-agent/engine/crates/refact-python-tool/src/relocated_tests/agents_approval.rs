@@ -93,32 +93,49 @@ async fn board_tool_loop_relays_exact_command_and_executes_only_after_parent_dec
         "task_agent",
         Some("test/model"),
     ));
-    let pending = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    // Keep the step polled while checking it: it can hold the session lock (or a queued claim on
+    // it) across an await, and waiting for that lock without polling the step would hang. Stop
+    // polling only once its approval request waits for nothing but the decision. The watchdog,
+    // far above what a loaded machine needs, turns a step that never gets there into a failure
+    // (dropping the step as the test unwinds) instead of a hang.
+    const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(120);
+    let approval = async {
         loop {
-            if futures::poll!(step.as_mut()).is_ready() {
-                panic!(
+            let waiting_user = tokio::select! {
+                _ = &mut step => panic!(
                     "child tool step ended before approval: {:?}",
                     session.lock().await.messages
-                );
-            }
-            if session.lock().await.runtime.state
-                == crate::chat::types::SessionState::WaitingUserInput
-            {
+                ),
+                child = session.lock() => {
+                    child.runtime.state == crate::chat::types::SessionState::WaitingUserInput
+                }
+            };
+            if waiting_user {
                 if let Some(pending) = fixture
                     .app
                     .agent_approvals
                     .list_for_parent("parent", now_ms())
                     .first()
                     .cloned()
+                    .filter(|pending| crate::agents::approval::awaiting_decision(&pending.id))
                 {
                     break pending;
                 }
             }
-            tokio::task::yield_now().await;
+            tokio::select! {
+                _ = &mut step => panic!(
+                    "child tool step ended before approval: {:?}",
+                    session.lock().await.messages
+                ),
+                _ = tokio::task::yield_now() => {}
+            }
         }
-    })
-    .await
-    .unwrap();
+    };
+    let pending = tokio::time::timeout(WATCHDOG, approval)
+        .await
+        .unwrap_or_else(|_| {
+            panic!("watchdog: the child tool step did not reach its approval decision wait within {WATCHDOG:?}")
+        });
     assert_eq!(pending.child_work_id, fixture.agent_id);
     assert_eq!(pending.run_generation, fixture.generation);
     assert_eq!(pending.tool_name, "shell");

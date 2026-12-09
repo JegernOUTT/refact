@@ -958,8 +958,8 @@ fn legacy_trajectory_index_cache() -> &'static AMutex<HashMap<PathBuf, CachedLeg
 
 async fn cache_legacy_trajectory_index(dir: &Path, index: TrajectoryIndex) {
     let generation = match directory_generation(dir, index_file_names(&index)).await {
-        Ok(generation) => generation,
-        Err(_) => {
+        Ok(generation) if generation_describes_rows(&generation, &index) => generation,
+        _ => {
             invalidate_legacy_trajectory_index_cache(dir).await;
             return;
         }
@@ -1711,9 +1711,16 @@ impl TrajectoryIndexCoordinator {
             }
             let index = Arc::new(index);
             self.sync_entry_locations(&state_guard.key, &index.entries);
+            // A file edited while no coordinator had the index loaded leaves it unverified.
+            let current = generation_describes_rows(&loaded.generation, &index);
             state_guard.set_index(index);
-            state_guard.generation = Some(loaded.generation.clone());
-            state_guard.generation_verified_at = Some(loaded.verified_at);
+            if current {
+                state_guard.generation = Some(loaded.generation.clone());
+                state_guard.generation_verified_at = Some(loaded.verified_at);
+            } else {
+                state_guard.generation = None;
+                state_guard.generation_verified_at = None;
+            }
             self.sync_generation_verified_at(&state_guard);
             state_guard.loaded = true;
             state_guard.journal_cursor = Some(loaded.cursor.clone());
@@ -1841,7 +1848,7 @@ impl TrajectoryIndexCoordinator {
             return Ok(false);
         }
         state_guard.apply_mutation(&TrajectoryIndexMutation::Upsert(entry.clone()))?;
-        refresh_generation_for_entry(&mut state_guard, dir, &entry.file_name);
+        refresh_generation_for_entry(&mut state_guard, dir, &entry);
         self.entry_locations_mut().register(
             &state_guard.key,
             &entry.id,
@@ -1937,8 +1944,18 @@ impl TrajectoryIndexCoordinator {
         drop(state_guard);
         let generation = directory_generation(dir.as_path(), index_file_names(&index)).await?;
         let mut state_guard = state.lock().await;
-        state_guard.generation = Some(generation);
-        state_guard.generation_verified_at = Some(Instant::now());
+        // A file edited after the reconcile read it leaves the cache unverified.
+        if state_guard
+            .index
+            .as_deref()
+            .is_some_and(|current| generation_describes_rows(&generation, current))
+        {
+            state_guard.generation = Some(generation);
+            state_guard.generation_verified_at = Some(Instant::now());
+        } else {
+            state_guard.generation = None;
+            state_guard.generation_verified_at = None;
+        }
         self.sync_generation_verified_at(&state_guard);
         drop(state_guard);
         Ok((*index).clone())
@@ -2424,6 +2441,55 @@ struct FileGeneration {
     file_modified_at: SystemTime,
 }
 
+/// Whether `generation` is the state of the file a row was built from: the length and the
+/// modification time (to the millisecond) the row recorded.
+fn file_generation_describes(
+    generation: &FileGeneration,
+    file_len: u64,
+    file_modified_unix_ms: i64,
+) -> bool {
+    generation.file_len == file_len
+        && generation
+            .file_modified_at
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|since| i64::try_from(since.as_millis()).ok())
+            == Some(file_modified_unix_ms)
+}
+
+/// Whether `generation` records, for every row of `index`, the file state the row was built
+/// from. A generation taken after a file changed under its row (an edit between the read or check
+/// that produced the row and the stat) must not vouch for the row: the next freshness check would
+/// compare the disk with the new state and keep serving the old row.
+fn generation_describes_rows(generation: &DirectoryGeneration, index: &TrajectoryIndex) -> bool {
+    let mut rows = index
+        .entries
+        .iter()
+        .map(|entry| {
+            (
+                &entry.file_name,
+                entry.file_len,
+                entry.file_modified_unix_ms,
+            )
+        })
+        .chain(index.skipped_files.iter().map(|skipped| {
+            (
+                &skipped.file_name,
+                skipped.file_len,
+                skipped.file_modified_unix_ms,
+            )
+        }));
+    rows.all(|(file_name, file_len, file_modified_unix_ms)| {
+        // `indexed_files` is sorted by name (`index_file_names` order).
+        generation
+            .indexed_files
+            .binary_search_by(|(name, _)| name.as_str().cmp(file_name.as_str()))
+            .ok()
+            .and_then(|position| generation.indexed_files[position].1.as_ref())
+            .is_some_and(|file| file_generation_describes(file, file_len, file_modified_unix_ms))
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DirectoryContentsGeneration {
     metadata: FileGeneration,
@@ -2580,9 +2646,13 @@ async fn directory_generation(
     indexed_file_names: Vec<String>,
 ) -> Result<DirectoryGeneration, String> {
     let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || directory_generation_sync(&dir, indexed_file_names))
-        .await
-        .map_err(|error| format!("Trajectory index generation task failed: {error}"))?
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        wait_for_index_test_io(&dir, "generation");
+        directory_generation_sync(&dir, indexed_file_names)
+    })
+    .await
+    .map_err(|error| format!("Trajectory index generation task failed: {error}"))?
 }
 
 fn cached_index_is_fresh_sync(
@@ -2615,8 +2685,9 @@ async fn cached_index_is_fresh(
 fn refresh_generation_for_entry(
     state: &mut TrajectoryIndexDirectoryState,
     dir: &Path,
-    file_name: &str,
+    entry: &TrajectoryIndexEntry,
 ) {
+    let file_name = entry.file_name.as_str();
     let Some(generation) = state.generation.as_mut() else {
         state.generation_verified_at = None;
         return;
@@ -2629,6 +2700,17 @@ fn refresh_generation_for_entry(
         state.generation_verified_at = None;
         return;
     };
+    // Record the file's generation only if it is the state the row was built from. A file that
+    // changed after the check that accepted the row (an external writer does not take this lock)
+    // leaves the cache unverified, so the next listing re-reads it instead of pairing the old row
+    // with the new file.
+    if !file_generation.as_ref().is_some_and(|file| {
+        file_generation_describes(file, entry.file_len, entry.file_modified_unix_ms)
+    }) {
+        state.generation = None;
+        state.generation_verified_at = None;
+        return;
+    }
     let expected_names = |previous: Option<&DirectoryContentsGeneration>, added: &str| {
         let mut names = previous.map_or_else(Vec::new, |previous| previous.names.clone());
         names.push(std::ffi::OsString::from(added));
@@ -5286,9 +5368,7 @@ mod tests {
         (perf_diagnostics::install_test_recorder(recorder), sink)
     }
 
-    async fn write_trajectory(dir: &Path, id: &str, title: &str, mode: &str) -> PathBuf {
-        fs::create_dir_all(dir).await.unwrap();
-        let path = dir.join(format!("{id}.json"));
+    fn trajectory_text(id: &str, title: &str, mode: &str) -> String {
         let value = json!({
             "id": id,
             "title": title,
@@ -5300,7 +5380,13 @@ mod tests {
             "messages": [{"role":"user","content":"hello"}],
             "root_chat_id": id
         });
-        fs::write(&path, serde_json::to_string_pretty(&value).unwrap())
+        serde_json::to_string_pretty(&value).unwrap()
+    }
+
+    async fn write_trajectory(dir: &Path, id: &str, title: &str, mode: &str) -> PathBuf {
+        fs::create_dir_all(dir).await.unwrap();
+        let path = dir.join(format!("{id}.json"));
+        fs::write(&path, trajectory_text(id, title, mode))
             .await
             .unwrap();
         path
@@ -5313,7 +5399,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let path = write_trajectory(dir, "chat-1", "Old", "agent").await;
-        let stamp = CommitStamp::at(&path).unwrap();
+        let stamp = CommitStamp::observed(
+            &std::fs::symlink_metadata(&path).unwrap(),
+            crate::chat::persistence::file_pin(&path).unwrap().unwrap(),
+            crate::chat::persistence::StampTime::now(),
+        )
+        .unwrap();
         let old_entry = entry_for_path(dir, &path).await;
         let replacement = write_trajectory(dir, "staged", "New", "agent").await;
         let value = fs::read_to_string(&replacement)
@@ -5325,13 +5416,142 @@ mod tests {
         let new_entry = entry_for_path(dir, &path).await;
         let coordinator = TrajectoryIndexCoordinator::new();
         coordinator.upsert(dir, new_entry).await.unwrap();
+        let verified = stamp.verify(&path);
+        assert!(
+            verified.is_none(),
+            "the replaced file no longer holds the stamped bytes"
+        );
         assert!(!coordinator
-            .upsert_if(dir, old_entry, || CommitStamp::at(&path) == Some(stamp))
+            .upsert_if(dir, old_entry, || {
+                verified.is_some_and(|verified| verified.still_current(&path))
+            })
             .await
             .unwrap());
         let state = coordinator.directory_state(dir).await.unwrap();
         let state = state.lock().await;
         assert_eq!(state.pending.len(), 1);
+    }
+
+    /// The row a conditional upsert accepted describes the file as its check saw it. An external
+    /// edit right after that check must not leave the new file's generation vouching for the old
+    /// row: listings stop trusting the cache, and once the upsert is flushed the file is read
+    /// again.
+    #[tokio::test]
+    async fn an_edit_after_a_conditional_upsert_is_reindexed() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = write_trajectory(dir, "one", "Old", "agent").await;
+        let scope = TrajectoryIndexListingCounterScope::local();
+        let coordinator = TrajectoryIndexCoordinator::with_listing_counter_scope(scope.clone())
+            .with_generation_ttl(Duration::from_secs(30));
+        coordinator
+            .list_metadata_entries_shared(dir, None)
+            .await
+            .unwrap();
+        let checked = entry_for_path(dir, &path).await;
+        let edited = trajectory_text("one", "Edited right after the check", "agent");
+        assert!(
+            coordinator
+                .upsert_if(dir, checked, || {
+                    std::fs::write(&path, &edited).unwrap();
+                    true
+                })
+                .await
+                .unwrap()
+        );
+        let hits = scope.snapshot().cache_hits;
+        coordinator
+            .list_metadata_entries_shared(dir, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            scope.snapshot().cache_hits,
+            hits,
+            "the cache vouched for the old row after its file changed"
+        );
+        // The accepted upsert stays pending (and wins over the disk) until it is flushed.
+        coordinator.flush_directory(dir).await.unwrap();
+        let listed = coordinator
+            .list_metadata_entries_shared(dir, None)
+            .await
+            .unwrap();
+        assert_eq!(listed[0].title, "Edited right after the check");
+    }
+
+    /// A reconcile builds rows from the bytes it read. An edit that lands before it records the
+    /// files' generation must not leave those rows looking current for the edited file.
+    #[tokio::test]
+    async fn an_edit_during_a_reconcile_is_reindexed() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = write_trajectory(dir, "one", "Old", "agent").await;
+        // With no TTL every listing compares the cached generation with the disk.
+        let coordinator = TrajectoryIndexCoordinator::new().with_generation_ttl(Duration::ZERO);
+        coordinator
+            .list_metadata_entries_shared(dir, None)
+            .await
+            .unwrap();
+        std::fs::write(&path, trajectory_text("one", "First edit", "agent")).unwrap();
+        let (gate, release) = gate_index_io(dir, "generation");
+        let mut release = Some(release);
+        let mut listing = Box::pin(coordinator.list_metadata_entries_shared(dir, None));
+        drive_until_gated_io_started(&mut listing, &gate, "the reconciling listing").await;
+        std::fs::write(
+            &path,
+            trajectory_text(
+                "one",
+                "Second edit, before the generation was taken",
+                "agent",
+            ),
+        )
+        .unwrap();
+        drop(release.take());
+        let reconciled = tokio::time::timeout(GATE_WATCHDOG, listing)
+            .await
+            .expect("watchdog: the reconciling listing did not finish after the gate opened")
+            .unwrap();
+        assert_eq!(reconciled[0].title, "First edit");
+        index_test_io_gates()
+            .lock()
+            .unwrap()
+            .remove(&(dir.to_path_buf(), "generation"));
+        let listed = coordinator
+            .list_metadata_entries_shared(dir, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed[0].title,
+            "Second edit, before the generation was taken"
+        );
+    }
+
+    /// A persisted index is not current for a file edited while no coordinator had it loaded.
+    #[tokio::test]
+    async fn a_file_edited_while_unloaded_is_reindexed_on_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = write_trajectory(dir, "one", "Old", "agent").await;
+        write_trajectory_index_atomic_sync(
+            dir,
+            &TrajectoryIndex {
+                schema_version: TRAJECTORY_INDEX_SCHEMA_VERSION,
+                entries: vec![entry_for_path(dir, &path).await],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            trajectory_text("one", "Edited while unloaded", "agent"),
+        )
+        .unwrap();
+        let coordinator =
+            TrajectoryIndexCoordinator::new().with_generation_ttl(Duration::from_secs(30));
+        let listed = coordinator
+            .list_metadata_entries_shared(dir, None)
+            .await
+            .unwrap();
+        assert_eq!(listed[0].title, "Edited while unloaded");
     }
 
     #[tokio::test]
@@ -5725,6 +5945,58 @@ mod tests {
         (gate, release)
     }
 
+    /// Diagnostic bound for a gated step: a stall fails the test with a
+    /// message instead of hanging it. It is not a budget the step must meet.
+    const GATE_WATCHDOG: Duration = Duration::from_secs(120);
+
+    /// Polls `operation` until its gated index I/O has started.
+    ///
+    /// One `futures::poll!` is not enough. The first poll can stop at a
+    /// contended await before the operation spawns its gated I/O (a
+    /// checkpoint first locks the process-wide `TRAJECTORY_INDEX_LOCKS`
+    /// registry, which concurrent tests use), and then nothing polls it while
+    /// the test waits for the gate. The operation cannot finish while its gate
+    /// is closed, so finishing first fails the test.
+    async fn drive_until_gated_io_started<F>(operation: &mut F, gate: &IndexTestIoGate, what: &str)
+    where
+        F: std::future::Future + Unpin,
+    {
+        let finished_first = tokio::time::timeout(GATE_WATCHDOG, async {
+            tokio::select! {
+                biased;
+                _ = gate.started.notified() => false,
+                _ = operation => true,
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("watchdog: {what} did not reach its gated index I/O within {GATE_WATCHDOG:?}")
+        });
+        assert!(
+            !finished_first,
+            "{what} finished before its gated index I/O started"
+        );
+    }
+
+    /// Runs `operation`, which must finish while a gate is closed. If it stalls, the gate is
+    /// opened (its release sender dropped) before the test fails, so the gated I/O can finish and
+    /// the test reports instead of hanging.
+    async fn finish_while_gated<T>(
+        release: &mut Option<std::sync::mpsc::Sender<()>>,
+        what: &str,
+        operation: impl std::future::Future<Output = T>,
+    ) -> T {
+        match tokio::time::timeout(GATE_WATCHDOG, operation).await {
+            Ok(value) => value,
+            Err(_) => {
+                drop(release.take());
+                panic!(
+                    "watchdog: {what} did not finish within {GATE_WATCHDOG:?} with the gate closed"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn coordinator_cold_load_is_shared_after_waiter_cancellation() {
         let temp = tempfile::tempdir().unwrap();
@@ -5733,13 +6005,7 @@ mod tests {
         let coordinator = TrajectoryIndexCoordinator::new_with_local_listing_counters();
         let (gate, release) = gate_index_io(dir, "load");
         let mut first = Box::pin(coordinator.ensure_loaded(dir, None));
-        assert!(matches!(
-            futures::poll!(&mut first),
-            std::task::Poll::Pending
-        ));
-        tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
-            .await
-            .unwrap();
+        drive_until_gated_io_started(&mut first, &gate, "the first cold load").await;
         let mut sibling = Box::pin(coordinator.ensure_loaded(dir, None));
         assert!(matches!(
             futures::poll!(&mut sibling),
@@ -5754,9 +6020,9 @@ mod tests {
         ));
         assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
         drop(release);
-        let state = tokio::time::timeout(Duration::from_secs(5), replacement)
+        let state = tokio::time::timeout(GATE_WATCHDOG, replacement)
             .await
-            .unwrap()
+            .expect("watchdog: the replacement load did not finish after the gate opened")
             .unwrap();
         assert!(state.lock().await.loaded);
         assert_eq!(
@@ -5798,45 +6064,36 @@ mod tests {
         assert_eq!(scope.snapshot().directory_scans, 0);
         assert_eq!(scope.snapshot().checkpoint_writes, 0);
         let (gate, release) = gate_index_io(dir, "projection");
+        let mut release = Some(release);
         let mut strict = Box::pin(coordinator.list_entries_shared(dir, None));
-        assert!(matches!(
-            futures::poll!(&mut strict),
-            std::task::Poll::Pending
-        ));
-        tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
-            .await
-            .unwrap();
+        drive_until_gated_io_started(&mut strict, &gate, "the strict listing").await;
         drop(strict);
-        assert_eq!(
-            coordinator
-                .list_metadata_entries_shared(dir, None)
-                .await
-                .unwrap()[0],
-            entry
-        );
-        let local_path = write_trajectory(dir, "local", "Local", "agent").await;
-        coordinator
-            .upsert(dir, entry_for_path(dir, &local_path).await)
-            .await
-            .unwrap();
-        coordinator.flush_directory(dir).await.unwrap();
-        assert_eq!(
-            read_trajectory_index(dir)
-                .await
-                .unwrap()
-                .unwrap()
-                .entries
-                .len(),
-            2
-        );
-        drop(release);
-        let hydrated = tokio::time::timeout(
-            Duration::from_secs(5),
-            coordinator.list_entries_shared(dir, None),
+        let (listed, persisted) = finish_while_gated(
+            &mut release,
+            "the metadata listing, upsert and flush",
+            async {
+                let listed = coordinator
+                    .list_metadata_entries_shared(dir, None)
+                    .await
+                    .unwrap();
+                let local_path = write_trajectory(dir, "local", "Local", "agent").await;
+                coordinator
+                    .upsert(dir, entry_for_path(dir, &local_path).await)
+                    .await
+                    .unwrap();
+                coordinator.flush_directory(dir).await.unwrap();
+                (listed, read_trajectory_index(dir).await.unwrap().unwrap())
+            },
         )
-        .await
-        .unwrap()
-        .unwrap();
+        .await;
+        assert_eq!(listed[0], entry);
+        assert_eq!(persisted.entries.len(), 2);
+        drop(release.take());
+        let hydrated =
+            tokio::time::timeout(GATE_WATCHDOG, coordinator.list_entries_shared(dir, None))
+                .await
+                .expect("watchdog: the hydrating listing did not finish after the gate opened")
+                .unwrap();
         assert_eq!(hydrated.len(), 2);
         assert!(hydrated
             .iter()
@@ -6033,17 +6290,12 @@ mod tests {
             .await
             .unwrap();
         let (gate, release) = gate_index_io(dir, "flush");
+        let mut release = Some(release);
         let mut older = Box::pin(coordinator.checkpoint_directory(dir));
-        assert!(matches!(
-            futures::poll!(&mut older),
-            std::task::Poll::Pending
-        ));
-        tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
-            .await
-            .unwrap();
+        drive_until_gated_io_started(&mut older, &gate, "the older checkpoint").await;
         let mut hydrated = original.clone();
         hydrated.recovery_projection_version = RECOVERY_PROJECTION_VERSION;
-        {
+        finish_while_gated(&mut release, "the projection update", async {
             let mut guard = state.lock().await;
             let mutation = TrajectoryIndexMutation::RecoveryProjection(Arc::new(vec![(
                 original,
@@ -6052,9 +6304,13 @@ mod tests {
             guard.apply_mutation(&mutation).unwrap();
             push_pending_mutation(&mut guard, mutation);
             guard.recovery_checkpoint_required = true;
-        }
-        drop(release);
-        older.await.unwrap();
+        })
+        .await;
+        drop(release.take());
+        tokio::time::timeout(GATE_WATCHDOG, older)
+            .await
+            .expect("watchdog: the older checkpoint did not finish after the gate opened")
+            .unwrap();
         assert!(state.lock().await.recovery_checkpoint_required);
         index_test_io_gates()
             .lock()
@@ -6099,18 +6355,12 @@ mod tests {
             .unwrap();
         let (gate, release) = gate_index_io(dir, "projection");
         let mut strict = Box::pin(coordinator.list_entries_shared(dir, None));
-        assert!(matches!(
-            futures::poll!(&mut strict),
-            std::task::Poll::Pending
-        ));
-        tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
-            .await
-            .unwrap();
+        drive_until_gated_io_started(&mut strict, &gate, "the strict listing").await;
         write_trajectory(dir, "one", "New longer title from file", "agent").await;
         drop(release);
-        let entries = tokio::time::timeout(Duration::from_secs(5), strict)
+        let entries = tokio::time::timeout(GATE_WATCHDOG, strict)
             .await
-            .unwrap()
+            .expect("watchdog: the strict listing did not finish after the gate opened")
             .unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].source, TrajectoryIndexSource::Buddy);
@@ -6162,22 +6412,21 @@ mod tests {
             .await
             .unwrap();
         let (gate, release) = gate_index_io(dir, "projection");
+        let mut release = Some(release);
         let mut strict = Box::pin(coordinator.list_entries_shared(dir, None));
-        assert!(matches!(
-            futures::poll!(&mut strict),
-            std::task::Poll::Pending
-        ));
-        tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
-            .await
-            .unwrap();
-        write_trajectory(dir, "one", "New authoritative title", "agent").await;
-        let newer = entry_for_path(dir, &path).await;
-        coordinator.upsert(dir, newer.clone()).await.unwrap();
-        drop(release);
+        drive_until_gated_io_started(&mut strict, &gate, "the strict listing").await;
+        let newer = finish_while_gated(&mut release, "the newer upsert", async {
+            write_trajectory(dir, "one", "New authoritative title", "agent").await;
+            let newer = entry_for_path(dir, &path).await;
+            coordinator.upsert(dir, newer.clone()).await.unwrap();
+            newer
+        })
+        .await;
+        drop(release.take());
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), strict)
+            tokio::time::timeout(GATE_WATCHDOG, strict)
                 .await
-                .unwrap()
+                .expect("watchdog: the strict listing did not finish after the gate opened")
                 .unwrap()[0],
             newer
         );

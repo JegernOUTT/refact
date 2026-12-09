@@ -2484,7 +2484,8 @@ pub mod tests {
             shutdown: CancellationToken::new(),
             goal_report_archives: Default::default(),
             lsp_tcp_client_count: Arc::new(AtomicUsize::new(0)),
-            exec_registry: Arc::new(ExecRegistry::new()),
+            // Output logs spill into this context's cache directory, never the user's.
+            exec_registry: Arc::new(ExecRegistry::with_spill_root(cache_dir.join("exec"))),
         tool_jobs: crate::tool_jobs::JobRuntime::with_namespace(cache_dir.clone(), 256, crate::tool_jobs::RESULT_RETENTION_BYTES),
         python_tool: Arc::new(crate::python_tool::PythonToolRuntime {
             registry: crate::python_tool::registry::KernelRegistry::new(
@@ -2566,7 +2567,11 @@ pub mod tests {
             trajectory_index_coordinator: Arc::new(
                 crate::chat::trajectory_index::TrajectoryIndexCoordinator::new(),
             ),
-            performance_telemetry: crate::chat::perf_diagnostics::process_telemetry(),
+            // A context of its own: spans of concurrently running tests go to the process
+            // telemetry, so a test that turns telemetry on counts only what it records.
+            performance_telemetry: Arc::new(crate::chat::perf_telemetry::PerformanceTelemetry::new(
+                false,
+            )),
             voice_service: crate::voice::VoiceService::new(),
             project_registry_cache: Arc::new(StdRwLock::new(RegistryCacheManager::new())),
             provider_dispatch_authority: providers.dispatch_authority(),

@@ -20,6 +20,56 @@ tokio::task_local! {
     static BEFORE_APPROVAL_SETTLEMENT: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
+/// Approval requests that are waiting for nothing but their decision. A test that stops polling
+/// a request must wait for this point: stopped earlier, the request could keep a lock (or a
+/// queued claim on one) that the test's next step needs, and hang it.
+#[cfg(any(test, feature = "test-support"))]
+static AWAITING_DECISION: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether the approval request `request_id` is waiting for nothing but its decision right now
+/// (test mode only).
+#[cfg(any(test, feature = "test-support"))]
+pub fn awaiting_decision(request_id: &str) -> bool {
+    AWAITING_DECISION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|id| id == request_id)
+}
+
+/// Lists its request in [`awaiting_decision`] while it lives (test mode only). The decision wait
+/// creates it when it starts and drops it when the wait settles or the request is dropped.
+#[cfg(any(test, feature = "test-support"))]
+struct AwaitingDecision(Option<String>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl AwaitingDecision {
+    fn mark(request_id: &str) -> Self {
+        Self(crate::test_mode::active().then(|| {
+            AWAITING_DECISION
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request_id.to_owned());
+            request_id.to_owned()
+        }))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for AwaitingDecision {
+    fn drop(&mut self) {
+        let Some(request_id) = self.0.take() else {
+            return;
+        };
+        let mut awaiting = AWAITING_DECISION
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(index) = awaiting.iter().position(|id| *id == request_id) {
+            awaiting.swap_remove(index);
+        }
+    }
+}
+
 struct PendingApprovalGuard {
     registry: refact_work_core::ApprovalRegistry,
     questions: refact_chat_api::QuestionRegistry,
@@ -358,6 +408,9 @@ pub async fn request_with_parking(
         return Err(error);
     }
     let decision = async {
+        // From its first poll this future waits for nothing but the decision.
+        #[cfg(any(test, feature = "test-support"))]
+        let _awaiting = AwaitingDecision::mark(&request_id);
         if escalate {
             user::wait(app, &pending, &pending_guard.question_id).await?;
         }
@@ -918,61 +971,91 @@ pub mod tests {
 
         pub async fn waiting<F: std::future::Future<Output = Result<bool, String>>>(
             &self,
-            mut future: std::pin::Pin<&mut F>,
+            future: std::pin::Pin<&mut F>,
         ) -> PendingApproval {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                tokio::select! {
-                    result = future.as_mut() => panic!("approval ended before decision: {result:?}"),
-                    pending = async {
-                        loop {
-                            if let Some(pending) = self
-                                .app
-                                .agent_approvals
-                                .list_for_parent("parent", now_ms())
-                                .first()
-                                .cloned()
-                            {
-                                let waiting = if self.agent_id.starts_with("board:") {
-                                    let id = self.ccx.lock().await.chat_id.clone();
-                                    let child = self
-                                        .app
-                                        .chat
-                                        .sessions
-                                        .read()
-                                        .await
-                                        .get(&id)
-                                        .cloned()
-                                        .unwrap();
-                                    let waiting = child.lock().await.runtime.state
-                                        == crate::chat::types::SessionState::WaitingUserInput;
-                                    waiting
-                                } else {
-                                    self.app
-                                        .agents
-                                        .get_any(&self.agent_id)
-                                        .await
-                                        .unwrap()
-                                        .status
-                                        == crate::agents::types::BgAgentStatus::WaitingForApproval
-                                };
-                                if waiting {
-                                    if !self.agent_id.starts_with("board:") {
-                                        self.app
-                                            .agents
-                                            .flush_pending_writes_for_test()
-                                            .await
-                                            .unwrap();
-                                    }
-                                    break pending;
-                                }
-                            }
-                            tokio::task::yield_now().await;
-                        }
-                    } => pending,
-                }
-            })
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                self.waiting_until(future, false),
+            )
             .await
             .unwrap()
+        }
+
+        /// Like [`Self::waiting`], but keeps polling the request until it waits only for the
+        /// decision. A test that then decides through the parent without polling the request
+        /// needs this: suspended earlier, the request could hold a lock, or a queued claim on
+        /// one, that the decision path waits for, and hang the test. The request either gets
+        /// there or ends, and ending first fails the test at once.
+        pub async fn waiting_for_decision<F: std::future::Future<Output = Result<bool, String>>>(
+            &self,
+            future: std::pin::Pin<&mut F>,
+        ) -> PendingApproval {
+            // A diagnostic bound far above what a loaded machine needs: a request that never
+            // reaches its decision wait fails here instead of hanging the test, which drops the
+            // request (cancelling it) as it unwinds.
+            const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(120);
+            tokio::time::timeout(WATCHDOG, self.waiting_until(future, true))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("watchdog: the approval request did not reach its decision wait within {WATCHDOG:?}")
+                })
+        }
+
+        async fn waiting_until<F: std::future::Future<Output = Result<bool, String>>>(
+            &self,
+            mut future: std::pin::Pin<&mut F>,
+            decision_wait: bool,
+        ) -> PendingApproval {
+            tokio::select! {
+                result = future.as_mut() => panic!("approval ended before decision: {result:?}"),
+                pending = async {
+                    loop {
+                        if let Some(pending) = self
+                            .app
+                            .agent_approvals
+                            .list_for_parent("parent", now_ms())
+                            .first()
+                            .cloned()
+                            .filter(|pending| !decision_wait || super::awaiting_decision(&pending.id))
+                        {
+                            let waiting = if self.agent_id.starts_with("board:") {
+                                let id = self.ccx.lock().await.chat_id.clone();
+                                let child = self
+                                    .app
+                                    .chat
+                                    .sessions
+                                    .read()
+                                    .await
+                                    .get(&id)
+                                    .cloned()
+                                    .unwrap();
+                                let waiting = child.lock().await.runtime.state
+                                    == crate::chat::types::SessionState::WaitingUserInput;
+                                waiting
+                            } else {
+                                self.app
+                                    .agents
+                                    .get_any(&self.agent_id)
+                                    .await
+                                    .unwrap()
+                                    .status
+                                    == crate::agents::types::BgAgentStatus::WaitingForApproval
+                            };
+                            if waiting {
+                                if !self.agent_id.starts_with("board:") {
+                                    self.app
+                                        .agents
+                                        .flush_pending_writes_for_test()
+                                        .await
+                                        .unwrap();
+                                }
+                                break pending;
+                            }
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                } => pending,
+            }
         }
 
         #[cfg(test)]
@@ -1008,7 +1091,7 @@ pub mod tests {
         let call = fixture.call("shell");
         let mut request_future =
             Box::pin(request(&fixture.app, &fixture.ccx, &call, "needs decision"));
-        let pending = fixture.waiting(request_future.as_mut()).await;
+        let pending = fixture.waiting_for_decision(request_future.as_mut()).await;
         assert_eq!(
             fixture.execution.state(),
             crate::agents::execution::ExecutionState::Parked
@@ -1144,8 +1227,13 @@ pub mod tests {
         let fixture = fixture().await;
         let call = fixture.call("process_start");
         let mut future = Box::pin(request(&fixture.app, &fixture.ccx, &call, "needs decision"));
-        let pending = fixture.waiting(future.as_mut()).await;
+        let pending = fixture.waiting_for_decision(future.as_mut()).await;
+        assert!(super::awaiting_decision(&pending.id));
         drop(future);
+        assert!(
+            !super::awaiting_decision(&pending.id),
+            "a dropped request no longer waits for its decision"
+        );
         assert_eq!(
             fixture.execution.state(),
             crate::agents::execution::ExecutionState::Gone
@@ -1165,7 +1253,7 @@ pub mod tests {
             let fixture = fixture().await;
             let call = fixture.call("shell");
             let mut future = Box::pin(request(&fixture.app, &fixture.ccx, &call, "needs decision"));
-            let pending = fixture.waiting(future.as_mut()).await;
+            let pending = fixture.waiting_for_decision(future.as_mut()).await;
             fixture
                 .app
                 .agent_approvals
@@ -1325,7 +1413,7 @@ pub mod tests {
         let fixture = fixture().await;
         let call = fixture.call("shell");
         let mut waiting = Box::pin(request(&fixture.app, &fixture.ccx, &call, "user decision"));
-        let pending = fixture.waiting(waiting.as_mut()).await;
+        let pending = fixture.waiting_for_decision(waiting.as_mut()).await;
         let parent = fixture
             .app
             .chat
@@ -1402,7 +1490,7 @@ pub mod tests {
             let fixture = fixture().await;
             let call = fixture.call("shell");
             let mut waiting = Box::pin(request(&fixture.app, &fixture.ccx, &call, "user decision"));
-            let pending = fixture.waiting(waiting.as_mut()).await;
+            let pending = fixture.waiting_for_decision(waiting.as_mut()).await;
             let parent = fixture
                 .app
                 .chat
@@ -1495,7 +1583,7 @@ pub mod tests {
                     let call = fixture.call(tool);
                     let mut waiting =
                         Box::pin(request(&fixture.app, &fixture.ccx, &call, "exact binding"));
-                    let pending = fixture.waiting(waiting.as_mut()).await;
+                    let pending = fixture.waiting_for_decision(waiting.as_mut()).await;
                     fixture
                         .app
                         .agent_approvals
@@ -1578,8 +1666,17 @@ pub mod tests {
             .unwrap();
             assert!(fixture.execution.holds_permit());
             assert_eq!(fixture.execution.active_operations(), 1);
+            assert!(
+                fixture
+                    .app
+                    .agent_approvals
+                    .list_for_parent("parent", now_ms())
+                    .iter()
+                    .all(|pending| !super::awaiting_decision(&pending.id)),
+                "a request still parking does not wait for its decision yet"
+            );
             drop(operation);
-            let pending = fixture.waiting(waiting.as_mut()).await;
+            let pending = fixture.waiting_for_decision(waiting.as_mut()).await;
             assert!(!fixture.execution.holds_permit());
             fixture
                 .app
@@ -1587,6 +1684,10 @@ pub mod tests {
                 .decide("parent", fixture.generation, &pending.id, false, now_ms())
                 .unwrap();
             assert!(!waiting.await.unwrap());
+            assert!(
+                !super::awaiting_decision(&pending.id),
+                "a settled request no longer waits for its decision"
+            );
             assert!(fixture.execution.holds_permit());
             assert!(!fixture.dir.path().join("approval.txt").exists());
             if board {
@@ -1656,7 +1757,7 @@ pub mod tests {
             let fixture = fixture().await;
             let call = fixture.call("shell");
             let mut waiting = Box::pin(request(&fixture.app, &fixture.ccx, &call, "decision"));
-            let first = fixture.waiting(waiting.as_mut()).await;
+            let first = fixture.waiting_for_decision(waiting.as_mut()).await;
             let mut second = first.clone();
             second.id = uuid::Uuid::new_v4().to_string();
             second.tool_call_id = "second-command".into();
@@ -1765,7 +1866,7 @@ pub mod tests {
             let fixture = fixture().await;
             let call = fixture.call("shell");
             let mut waiting = Box::pin(request(&fixture.app, &fixture.ccx, &call, "decision"));
-            let pending = fixture.waiting(waiting.as_mut()).await;
+            let pending = fixture.waiting_for_decision(waiting.as_mut()).await;
             let (parent, _, wrappers) = pause_wrappers(&fixture, &[&pending]).await;
             let decisions: Vec<_> = [!reject_first, reject_first, true]
                 .into_iter()
@@ -1808,7 +1909,7 @@ pub mod tests {
         let fixture = fixture().await;
         let call = fixture.call("shell");
         let mut waiting = Box::pin(request(&fixture.app, &fixture.ccx, &call, "decision"));
-        let pending = fixture.waiting(waiting.as_mut()).await;
+        let pending = fixture.waiting_for_decision(waiting.as_mut()).await;
         let (parent, _, wrappers) = pause_wrappers(&fixture, &[&pending]).await;
         {
             let mut session = parent.lock().await;
@@ -1995,7 +2096,7 @@ pub mod tests {
         let fixture = fixture().await;
         let call = fixture.call("shell");
         let mut future = Box::pin(request(&fixture.app, &fixture.ccx, &call, "needs decision"));
-        let pending = fixture.waiting(future.as_mut()).await;
+        let pending = fixture.waiting_for_decision(future.as_mut()).await;
         let parent_ccx = Arc::new(Mutex::new(
             AtCommandsContext::new_from_app(
                 fixture.app.clone(),

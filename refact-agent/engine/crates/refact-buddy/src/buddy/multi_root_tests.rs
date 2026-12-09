@@ -247,17 +247,23 @@ async fn diagnostics_projection_and_resolve_use_buddys_bound_root() {
         fixture.own
     );
     let gcx = &fixture.app.gcx;
-    crate::event_bus::start(gcx).await;
-    let mut probe = crate::event_bus::buddy::common::test_support::Probe::open(gcx, "diagnostics").await;
-    probe.subscribe(gcx, &[Topic::BuddyState]).await.unwrap();
-    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // A diagnostic bound, as in `native_snapshot`: under load the snapshot can take longer than
+    // the old 5 s budget, while a connection that never sends it fails here instead of hanging.
+    const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(120);
+    let (snapshot, _probe) = tokio::time::timeout(WATCHDOG, async {
+        crate::event_bus::start(gcx).await;
+        let mut probe =
+            crate::event_bus::buddy::common::test_support::Probe::open(gcx, "diagnostics").await;
+        probe.subscribe(gcx, &[Topic::BuddyState]).await.unwrap();
         loop {
             let frame = probe.next_data().await;
             if frame.data_type == refact_runtime_api::event_bus::DataType::Snapshot {
-                break frame.payload;
+                break (frame.payload, probe);
             }
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| panic!("watchdog: no BuddyState snapshot within {WATCHDOG:?}"));
     let messages: Vec<_> = snapshot["diagnostics"].as_array().unwrap().iter()
         .map(|value| value["error_message"].as_str().unwrap()).collect();
     assert_eq!(messages, vec!["own failure"]);

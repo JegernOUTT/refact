@@ -678,7 +678,7 @@ async fn runtime_network_holds_no_global_locks_and_postcheck_reports_cache_uncer
     let router = f
         .router()
         .layer(axum::Extension(Transport(network.clone())));
-    let task = tokio::spawn(async move {
+    let mut task = tokio::spawn(async move {
         send(
             router,
             "POST",
@@ -688,9 +688,21 @@ async fn runtime_network_holds_no_global_locks_and_postcheck_reports_cache_uncer
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(5), network.entered.notified())
-        .await
-        .unwrap();
+    // However long a loaded machine takes to reach the network, the stage either pauses there or
+    // answers without it; the latter fails here at once. The watchdog, far above what a loaded
+    // machine needs, turns a stage that does neither into a failure instead of a hang.
+    const WATCHDOG: Duration = Duration::from_secs(120);
+    tokio::select! {
+        _ = network.entered.notified() => {}
+        response = &mut task => panic!(
+            "the stage answered without reaching the network: {:?}",
+            response.map(|response| response.status())
+        ),
+        _ = tokio::time::sleep(WATCHDOG) => {
+            task.abort();
+            panic!("watchdog: the stage neither reached the network nor answered within {WATCHDOG:?}");
+        }
+    }
     // Other tests may hold this process-wide gate briefly; the paused stage must never hold it.
     let execution = tokio::time::timeout(
         Duration::from_secs(30),
@@ -708,7 +720,13 @@ async fn runtime_network_holds_no_global_locks_and_postcheck_reports_cache_uncer
     drop(update);
     drop(execution);
     network.release.notify_one();
-    let r = task.await.unwrap();
+    let r = match tokio::time::timeout(WATCHDOG, &mut task).await {
+        Ok(response) => response.unwrap(),
+        Err(_) => {
+            task.abort();
+            panic!("watchdog: the released stage did not answer within {WATCHDOG:?}");
+        }
+    };
     assert_eq!(r.status(), StatusCode::CONFLICT);
     assert!(value(r).await["error"]
         .as_str()

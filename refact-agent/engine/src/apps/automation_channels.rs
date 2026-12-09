@@ -389,6 +389,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn trusted_publication_replay_is_durable_but_equal_independent_updates_survive() {
+        // No test context opens this store: keep its private runtime state out of the user's cache.
+        crate::test_mode::activate();
         let temp = crate::test_paths::tempdir();
         let service = AutomationService::new(temp.path()).unwrap();
         for invalid_seq in [i64::MIN, -1, 0] {

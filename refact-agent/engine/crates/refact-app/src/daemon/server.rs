@@ -2716,10 +2716,13 @@ mod tests {
     }
 
     async fn test_state(dir: &tempfile::TempDir) -> Arc<DaemonState> {
-        let state = DaemonState::new(
+        // Worker logs and daemon state stay in the test's directory, not the user's cache.
+        let state = DaemonState::new_with_daemon_dir(
             DaemonConfig::default(),
             EventBus::new(dir.path().join("events.jsonl")),
             None,
+            dir.path().join("daemon"),
+            0,
         );
         *state.projects.write().await = ProjectRegistry::empty(dir.path().join("projects.json"));
         state

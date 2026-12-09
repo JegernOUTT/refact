@@ -216,13 +216,21 @@ async fn preempting_an_attached_python_turn_does_not_deliver_or_wake_later() {
         .await
         .insert(SENDER.into(), Arc::new(Mutex::new(sender)));
 
-    let old_turn = AbortOnDropHandle::new(tokio::spawn(crate::chat::start_generation(
+    let mut old_turn = AbortOnDropHandle::new(tokio::spawn(crate::chat::start_generation(
         app.clone(),
         target.clone(),
     )));
-    tokio::time::timeout(Duration::from_secs(10), entered.notified())
-        .await
-        .expect("the old turn never reached the nested wait");
+    // However long a loaded machine takes, the old turn either reaches the nested wait or ends
+    // without it; the latter fails here at once. The watchdog, far above what a loaded machine
+    // needs, turns a turn that does neither into a failure (aborting it) instead of a hang.
+    const WATCHDOG: Duration = Duration::from_secs(120);
+    tokio::select! {
+        _ = entered.notified() => {}
+        ended = &mut old_turn => panic!("the old turn ended before the nested wait: {ended:?}"),
+        _ = tokio::time::sleep(WATCHDOG) => panic!(
+            "watchdog: the old turn neither reached the nested wait nor ended within {WATCHDOG:?}"
+        ),
+    }
     let jobs = app.runtime.tool_jobs.clone();
     let old = jobs
         .list(Some(CHAT))

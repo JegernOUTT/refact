@@ -326,7 +326,7 @@ async fn provenance_proof(
     app: &AppState,
     task: &str,
     guard: &BoardLockGuard,
-) -> Result<(Request, (String, String), std::fs::File), ApiError> {
+) -> Result<(Request, (String, String), crate::chat::persistence::SourceLock), ApiError> {
     let conflict = |message| error(StatusCode::CONFLICT, "provenance_repair_refused", message);
     let (board, fingerprint) = storage::stale_bootstrap_board(&app.gcx, guard)
         .await

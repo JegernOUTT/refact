@@ -243,7 +243,12 @@ async fn remove_spill_file(path: Option<std::path::PathBuf>) {
 }
 
 impl ExecProcessRecord {
-    fn new(meta: ExecProcessMeta, transcript_limit_bytes: usize, capture_raw: bool) -> Self {
+    fn new(
+        meta: ExecProcessMeta,
+        transcript_limit_bytes: usize,
+        capture_raw: bool,
+        spill_root: Option<&std::path::Path>,
+    ) -> Self {
         let process_id = meta.process_id.clone();
         let chat_id = meta.owner.chat_id.clone();
         let raw_capture = (capture_raw || meta.tty).then(|| {
@@ -256,11 +261,12 @@ impl ExecProcessRecord {
         });
         Self {
             snapshot: ExecProcessSnapshot::new(meta),
-            transcript: ExecTranscript::new_with_spill(
+            transcript: ExecTranscript::new_with_spill_root(
                 process_id,
                 transcript_limit_bytes,
                 chat_id,
                 DEFAULT_SPILL_THRESHOLD_BYTES,
+                spill_root,
             ),
             raw_capture,
             child: None,
@@ -279,8 +285,9 @@ impl ExecProcessRecord {
         meta: ExecProcessMeta,
         transcript_limit_bytes: usize,
         child: tokio::process::Child,
+        spill_root: Option<&std::path::Path>,
     ) -> Self {
-        let mut record = Self::new(meta, transcript_limit_bytes, false);
+        let mut record = Self::new(meta, transcript_limit_bytes, false, spill_root);
         record.child = Some(child);
         record.process_group_isolated = true;
         record
@@ -291,8 +298,9 @@ impl ExecProcessRecord {
         transcript_limit_bytes: usize,
         runtime: ExecProcessRuntime,
         capture_raw: bool,
+        spill_root: Option<&std::path::Path>,
     ) -> Self {
-        let mut record = Self::new(meta, transcript_limit_bytes, capture_raw);
+        let mut record = Self::new(meta, transcript_limit_bytes, capture_raw, spill_root);
         record.runtime = Some(runtime);
         record
     }
@@ -598,6 +606,8 @@ struct ExecRemoveTarget {
 #[derive(Clone)]
 pub struct ExecRegistry {
     records: Arc<Mutex<HashMap<ExecProcessId, ExecProcessRecord>>>,
+    /// Where transcripts spill output logs; the user's cache directory when unset.
+    spill_root: Option<Arc<std::path::Path>>,
     completion_tx: ProcessCompletionTx,
     spawn_tx: ProcessSpawnTx,
     #[cfg(test)]
@@ -616,6 +626,7 @@ impl Default for ExecRegistry {
         let (output_tx, _) = broadcast::channel(PROCESS_OUTPUT_CHANNEL_CAPACITY);
         Self {
             records: Arc::new(Mutex::new(HashMap::new())),
+            spill_root: None,
             completion_tx,
             spawn_tx,
             #[cfg(test)]
@@ -731,6 +742,14 @@ impl ExecRegistry {
         Self::default()
     }
 
+    /// A registry whose transcripts spill output logs under `root`.
+    pub fn with_spill_root(root: std::path::PathBuf) -> Self {
+        Self {
+            spill_root: Some(root.into()),
+            ..Self::default()
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub async fn register_test_process(&self, meta: ExecProcessMeta) -> TestProcessRuntime {
         let process_id = meta.process_id.clone();
@@ -828,7 +847,8 @@ impl ExecRegistry {
         transcript_limit_bytes: usize,
     ) -> ExecProcessSnapshot {
         let process_id = meta.process_id.clone();
-        let record = ExecProcessRecord::new(meta, transcript_limit_bytes, false);
+        let record =
+            ExecProcessRecord::new(meta, transcript_limit_bytes, false, self.spill_root.as_deref());
         let snapshot = record.snapshot.clone();
         let mut records = self.records.lock().await;
         match records.get(&process_id) {
@@ -854,7 +874,8 @@ impl ExecRegistry {
         transcript_limit_bytes: usize,
     ) -> Result<ExecProcessSnapshot, String> {
         let process_id = meta.process_id.clone();
-        let record = ExecProcessRecord::new(meta, transcript_limit_bytes, false);
+        let record =
+            ExecProcessRecord::new(meta, transcript_limit_bytes, false, self.spill_root.as_deref());
         let snapshot = record.snapshot.clone();
         let mut records = self.records.lock().await;
         match records.get(&process_id) {
@@ -882,8 +903,13 @@ impl ExecRegistry {
         capture_raw: bool,
     ) -> Result<ExecProcessSnapshot, String> {
         let process_id = meta.process_id.clone();
-        let record =
-            ExecProcessRecord::with_runtime(meta, transcript_limit_bytes, runtime, capture_raw);
+        let record = ExecProcessRecord::with_runtime(
+            meta,
+            transcript_limit_bytes,
+            runtime,
+            capture_raw,
+            self.spill_root.as_deref(),
+        );
         let snapshot = record.snapshot.clone();
         let mut records = self.records.lock().await;
         match records.get(&process_id) {
@@ -937,7 +963,12 @@ impl ExecRegistry {
                 return Ok(snapshot);
             }
         }
-        let mut record = ExecProcessRecord::with_child(meta, transcript_limit_bytes, child);
+        let mut record = ExecProcessRecord::with_child(
+            meta,
+            transcript_limit_bytes,
+            child,
+            self.spill_root.as_deref(),
+        );
         record.process_group_isolated = process_group_isolated;
         let snapshot = record.snapshot.clone();
         records.insert(process_id, record);
@@ -2318,6 +2349,34 @@ mod tests {
         assert_eq!(stored.status, ExecStatus::Running);
         assert_eq!(stored.meta.command, "sleep 1");
         assert_eq!(stored.meta.owner.chat_id.as_deref(), Some("chat-a"));
+    }
+
+    #[tokio::test]
+    async fn spill_logs_go_under_the_registry_spill_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("exec");
+        let registry = ExecRegistry::with_spill_root(root.clone());
+        let process = registry
+            .register(
+                meta("exec_spill_root", ExecMode::Background, "noisy").with_chat_id("chat-root"),
+                16,
+            )
+            .await;
+        let process_id = process.meta.process_id.clone();
+        let text = "z".repeat(DEFAULT_SPILL_THRESHOLD_BYTES + 1);
+        registry
+            .append_output(&process_id, ExecOutputStream::Stdout, text.clone())
+            .await
+            .unwrap();
+        let path = registry
+            .disk_log_path(&process_id)
+            .await
+            .expect("spill path");
+        assert_eq!(
+            path,
+            SpillTarget::with_root(root, "chat-root", &process_id).path()
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
     }
 
     #[tokio::test]

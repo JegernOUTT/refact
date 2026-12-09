@@ -625,7 +625,9 @@ async fn append_audit_inner(gcx: Arc<GlobalContext>, entry: AuditEntry) -> Resul
         .map_err(|e| e.to_string())?;
     let mut line = serde_json::to_vec(&entry).map_err(|e| e.to_string())?;
     line.push(b'\n');
-    file.write_all(&line).await.map_err(|e| e.to_string())
+    file.write_all(&line).await.map_err(|e| e.to_string())?;
+    // A tokio file finishes writes in the background; flush so a following read sees the entry.
+    file.flush().await.map_err(|e| e.to_string())
 }
 
 pub async fn read_audit(gcx: Arc<GlobalContext>, limit: usize) -> Vec<AuditEntry> {

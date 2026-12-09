@@ -13,8 +13,22 @@ static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// nothing in production does.
 #[cfg(any(test, feature = "test-support"))]
 pub fn activate() {
+    // Set up before test mode is switched on, so no thread sees test mode while the user's
+    // cache is in use.
+    isolate_private_runtime();
     #[cfg(not(test))]
     ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Keeps the private automation runtime state (journals, leases, credentials) of this test
+/// process under its own temporary root, never in the user's cache directory, without switching
+/// to test behaviour. [`activate`] does this too; a test binary whose in-process engines must
+/// otherwise behave like production calls this instead.
+#[cfg(any(test, feature = "test-support"))]
+pub fn isolate_private_runtime() {
+    refact_scheduler_core::automation::use_test_cache_base(
+        &crate::test_tmp::process_root().join("automation-runtime"),
+    );
 }
 
 /// Whether production code takes its test branches: always in core's own tests, after

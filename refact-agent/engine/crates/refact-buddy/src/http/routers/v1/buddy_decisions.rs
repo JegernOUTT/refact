@@ -329,14 +329,23 @@ pub async fn handle_question_answer(
 #[cfg(test)]
 pub(crate) async fn native_snapshot(app: &AppState, topic: refact_runtime_api::event_bus::Topic) -> serde_json::Value {
     use crate::event_bus::buddy::common::test_support::Probe;
-    crate::event_bus::start(&app.gcx).await;
-    let mut probe = Probe::open(&app.gcx, "native-test").await;
-    probe.subscribe(&app.gcx, &[topic]).await.unwrap();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let record = tokio::time::timeout_at(deadline, probe.next_data()).await.expect("native snapshot");
-        if record.data_type == refact_runtime_api::event_bus::DataType::Snapshot { return record.payload; }
-    }
+    // A diagnostic bound far above what a loaded machine needs: a live connection that never
+    // sends the snapshot fails here (closing the probe) instead of hanging the test.
+    const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(120);
+    let snapshot = async {
+        crate::event_bus::start(&app.gcx).await;
+        let mut probe = Probe::open(&app.gcx, "native-test").await;
+        probe.subscribe(&app.gcx, &[topic]).await.unwrap();
+        // A subscription starts with the topic's snapshot; wait for it however long a loaded
+        // machine takes (a closed connection fails the probe at once).
+        loop {
+            let record = probe.next_data().await;
+            if record.data_type == refact_runtime_api::event_bus::DataType::Snapshot { return record.payload; }
+        }
+    };
+    tokio::time::timeout(WATCHDOG, snapshot)
+        .await
+        .unwrap_or_else(|_| panic!("watchdog: no {topic:?} snapshot within {WATCHDOG:?}"))
 }
 
 #[cfg(test)]

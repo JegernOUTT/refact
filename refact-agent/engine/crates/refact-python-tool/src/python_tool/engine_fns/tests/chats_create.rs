@@ -94,6 +94,8 @@ async fn create_makes_a_saved_root_chat_with_its_settings_and_messages() {
             s.messages[1].tool_calls.as_ref().unwrap()[0].id
         );
     }
+    // The create saves the new chat in the background.
+    crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
     let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), &id)
         .await
         .expect("the new chat was not saved");
@@ -178,12 +180,14 @@ async fn create_preserves_reviewed_approval_flags_with_auto_edit_mode_defaults()
         assert_eq!(out["ok"], true, "{out}");
         assert_eq!(out["data"]["started"], start, "{out}");
         let id = out["data"]["chat_id"].as_str().unwrap();
+        let session = new_session(&app, &out).await;
+        // The create saves the new chat in the background.
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), id)
             .await
             .expect("the new chat was not saved");
         assert!(saved.auto_approve_editing_tools_present);
         assert!(saved.auto_approve_dangerous_commands_present);
-        let session = new_session(&app, &out).await;
         let live = session.lock().await;
         assert_eq!(live.thread.mode, "agent");
         let engine = request;
