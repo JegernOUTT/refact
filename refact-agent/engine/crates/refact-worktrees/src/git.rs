@@ -1342,12 +1342,38 @@ pub fn operation_in_progress(repo: &Repository) -> Option<GitOperation> {
     }
 }
 
+/// The branch a detached operation was started from, as git recorded it in
+/// the checkout's own git dir: `rebase-merge/head-name` or
+/// `rebase-apply/head-name` (`refs/heads/<branch>`) for a rebase, and
+/// `BISECT_START` (the branch name, or a commit when started detached) for a
+/// bisect. Merge, cherry-pick, revert and am record no branch: detached, they
+/// were not started from one this checkout can prove.
+pub fn operation_origin_branch(repo: &Repository, operation: GitOperation) -> Option<String> {
+    let read = |name: &str| {
+        std::fs::read_to_string(repo.path().join(name))
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+    };
+    match operation {
+        GitOperation::Rebase | GitOperation::ApplyMailboxOrRebase => read("rebase-merge/head-name")
+            .or_else(|| read("rebase-apply/head-name"))
+            .and_then(|name| name.strip_prefix("refs/heads/").map(str::to_string)),
+        GitOperation::Bisect => read("BISECT_START"),
+        GitOperation::Merge
+        | GitOperation::CherryPick
+        | GitOperation::Revert
+        | GitOperation::ApplyMailbox => None,
+    }
+}
+
 /// Branch custody for saving work in progress. Identical to
-/// `ensure_repo_on_branch`, except that a detached HEAD while a git operation
-/// is in progress is that operation's intermediate state, not a changed
-/// checkout: it is returned as a warning (`Ok(Some(..))`) instead of an error.
-/// A different branch, or a detached HEAD with nothing in progress, is still
-/// refused.
+/// `ensure_repo_on_branch`, except for a detached HEAD in the middle of a
+/// rebase or bisect that git records as started from `expected_branch`: that
+/// is the operation's intermediate state, not a changed checkout, and is
+/// returned as a warning (`Ok(Some(..))`) instead of an error. A different
+/// branch, a detached HEAD with nothing in progress, and an operation started
+/// elsewhere (or recording no branch) are still refused.
 pub fn ensure_repo_on_branch_or_operation(
     repo: &Repository,
     label: &str,
@@ -1355,13 +1381,15 @@ pub fn ensure_repo_on_branch_or_operation(
 ) -> Result<Option<String>, String> {
     if current_branch(repo).is_none() {
         if let Some(operation) = operation_in_progress(repo) {
-            return Ok(Some(format!(
-                "{} is on detached HEAD {} while a {} is in progress; expected branch '{}' must be checked out again before the work is finished",
-                label,
-                head_commit(repo)?,
-                operation.label(),
-                expected_branch
-            )));
+            if operation_origin_branch(repo, operation).as_deref() == Some(expected_branch) {
+                return Ok(Some(format!(
+                    "{} is on detached HEAD {} while a {} of branch '{}' is in progress; the branch must be checked out again before the work is finished",
+                    label,
+                    head_commit(repo)?,
+                    operation.label(),
+                    expected_branch
+                )));
+            }
         }
     }
     ensure_repo_on_branch(repo, label, expected_branch).map(|()| None)
@@ -3401,6 +3429,60 @@ mod operation_custody_tests {
         assert!(run_git(&checkout, &["merge", "main"]).is_err());
         let other = check(&checkout).unwrap_err();
         assert!(other.contains("different branch 'other'"), "{other}");
+    }
+
+    #[test]
+    fn progress_custody_needs_the_operation_to_come_from_the_registered_branch() {
+        let (_temp, _source, checkout) = linked_agent_worktree();
+        let check = |root: &Path| {
+            ensure_repo_on_branch_or_operation(&discover_repo(root).unwrap(), "Source worktree", "agent")
+        };
+        let refused = |root: &Path| {
+            let error = check(root).unwrap_err();
+            assert!(error.contains("detached HEAD"), "{error}");
+        };
+        let git_dir = discover_repo(&checkout).unwrap().path().to_path_buf();
+
+        // A rebase of another branch, started from this checkout.
+        git(&checkout, &["branch", "elsewhere", "HEAD~2"]);
+        git(&checkout, &["checkout", "elsewhere"]);
+        std::fs::write(checkout.join("elsewhere.txt"), "elsewhere\n").unwrap();
+        git(&checkout, &["add", "."]);
+        git(&checkout, &["commit", "-m", "elsewhere"]);
+        git(&checkout, &["checkout", "agent"]);
+        assert!(run_git(&checkout, &["rebase", "--exec", "false", "agent", "elsewhere"]).is_err());
+        let repo = discover_repo(&checkout).unwrap();
+        assert_eq!(operation_in_progress(&repo), Some(GitOperation::Rebase));
+        assert_eq!(operation_origin_branch(&repo, GitOperation::Rebase).as_deref(), Some("elsewhere"));
+        refused(&checkout);
+        git(&checkout, &["rebase", "--abort"]);
+        git(&checkout, &["checkout", "agent"]);
+
+        // A bisect started from a detached HEAD records a commit, not a branch.
+        git(&checkout, &["checkout", "--detach"]);
+        git(&checkout, &["bisect", "start", "HEAD", "HEAD~3"]);
+        refused(&checkout);
+        git(&checkout, &["bisect", "reset"]);
+
+        // Detached merges, picks and reverts record no branch at all.
+        assert!(run_git(&checkout, &["merge", "main"]).is_err());
+        assert_eq!(operation_in_progress(&discover_repo(&checkout).unwrap()), Some(GitOperation::Merge));
+        refused(&checkout);
+        git(&checkout, &["merge", "--abort"]);
+
+        // Hand-made markers prove nothing either.
+        std::fs::create_dir_all(git_dir.join("rebase-merge")).unwrap();
+        refused(&checkout);
+        std::fs::write(git_dir.join("rebase-merge/head-name"), "refs/heads/elsewhere\n").unwrap();
+        refused(&checkout);
+        std::fs::remove_dir_all(git_dir.join("rebase-merge")).unwrap();
+        let head = git(&checkout, &["rev-parse", "HEAD"]);
+        std::fs::write(git_dir.join("MERGE_HEAD"), head).unwrap();
+        refused(&checkout);
+        std::fs::remove_file(git_dir.join("MERGE_HEAD")).unwrap();
+
+        git(&checkout, &["checkout", "agent"]);
+        assert_eq!(check(&checkout), Ok(None));
     }
 
     #[test]

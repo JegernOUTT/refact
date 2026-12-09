@@ -4299,8 +4299,8 @@ fn registered_branch(meta: &WorktreeMeta) -> Result<&str, String> {
 /// How a runner saving its own checkout asserts the registered branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunnerCheckoutCustody {
-    /// Saving work in progress: a detached HEAD while a git operation (rebase,
-    /// merge, cherry-pick, revert, bisect, am) is in progress is that
+    /// Saving work in progress: a detached HEAD in the middle of a rebase or
+    /// bisect that git records as started from the registered branch is that
     /// operation's intermediate state; it is reported as a warning, not
     /// refused. Any other branch mismatch is refused as by the strict check.
     Progress,
