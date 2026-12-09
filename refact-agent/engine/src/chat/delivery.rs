@@ -193,6 +193,35 @@ enum DeliveryTarget<'a> {
     RunnerOrSession(Arc<AMutex<ChatSession>>, Option<&'a refact_agents_core::registry::ParentRun>),
 }
 
+/// A background child whose accepted run has not leased its session yet takes
+/// this delivery when the run starts. Routing it into the runner queue now
+/// would change the child the run was accepted on, failing the queued run;
+/// the replay goes through this hub again, so it lands in the started run.
+fn park_for_pending_run(
+    app: &AppState,
+    chat_id: &str,
+    delivery: &PendingDelivery,
+) -> Option<DeliveryReceipt> {
+    let (replay_app, chat, parked) = (app.clone(), chat_id.to_string(), delivery.clone());
+    let replay: crate::agents::execution::ParkedChatEvent = Box::new(move || {
+        Box::pin(async move {
+            if let Err(error) = deliver_to_chat_with_receipt(replay_app, &chat, parked).await {
+                tracing::warn!(chat_id = %chat, %error, "delivery held for the child's run was not delivered");
+            }
+        })
+    });
+    app.agent_executions
+        .park_until_leased(chat_id, replay)
+        .ok()
+        .map(|()| DeliveryReceipt {
+            outcome: DeliveryOutcome::Queued,
+            delivery_id: delivery.id.clone(),
+            trajectory_persistence: TrajectoryPersistence::Unknown,
+            outbox_durable: false,
+            note: Some("held until the child's accepted run starts".into()),
+        })
+}
+
 async fn deliver_to_chat_internal(
     app: AppState,
     chat_id: &str,
@@ -240,6 +269,11 @@ async fn deliver_to_chat_internal_body(
         && !planner_reply
         && (!delivery.wake || !crate::agents::seal::is_sealed(&app, chat_id).await)
     {
+        if matches!(&target, DeliveryTarget::ById) {
+            if let Some(receipt) = park_for_pending_run(&app, chat_id, &delivery) {
+                return Ok(receipt);
+            }
+        }
         let routed = match &target {
             DeliveryTarget::RunnerOrSession(session, runner) => {
                 crate::agents::delivery::route_to_expected_runner(

@@ -400,11 +400,40 @@ pub(crate) async fn handle_process_completion(
     }
 }
 
+fn replay_process_completion(
+    app: crate::app_state::AppState,
+    event: ProcessCompletionEvent,
+) -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        if let Err(error) = deliver_process_completion(app, &event).await {
+            tracing::warn!(
+                process_id = %event.process_id,
+                chat_id = %event.chat_id,
+                "held process completion notification was not delivered: {error}"
+            );
+        }
+    })
+}
+
 pub(crate) async fn deliver_process_completion(
     app: crate::app_state::AppState,
     event: &ProcessCompletionEvent,
 ) -> Result<DeliveryOutcome, String> {
     let chat_id = event.chat_id.clone();
+    // A child whose accepted run has not leased its session yet gets the
+    // completion (and its goal-wait settlement) when the run starts, or as a
+    // finished child's notice if the run never does.
+    let (replay_app, replayed) = (app.clone(), event.clone());
+    if app
+        .agent_executions
+        .park_until_leased(
+            &chat_id,
+            Box::new(move || replay_process_completion(replay_app, replayed)),
+        )
+        .is_ok()
+    {
+        return Ok(DeliveryOutcome::Queued);
+    }
     let sealed = crate::agents::seal::is_sealed(&app, &chat_id).await;
     let mut delivery = process_completion_delivery(event);
     if sealed {

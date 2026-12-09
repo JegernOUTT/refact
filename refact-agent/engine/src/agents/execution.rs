@@ -488,8 +488,41 @@ pub struct ExecutionRegistry {
     path_scopes: Mutex<HashMap<String, crate::agents::path_scope::PathScope>>,
     launch_intents: Mutex<HashMap<String, LaunchIntentSlot>>,
     resume_intents: Mutex<std::collections::HashSet<String>>,
-    held_chats: Mutex<HashMap<String, usize>>,
+    held_chats: Mutex<HashMap<String, HeldChat>>,
     pub(crate) board_admission_closed: std::sync::atomic::AtomicBool,
+}
+
+/// Engine-generated work addressed to a child whose accepted run has not
+/// leased its session yet (see `ExecutionRegistry::park_until_leased`).
+pub type ParkedChatEvent =
+    Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
+
+#[derive(Default)]
+struct HeldChat {
+    holds: usize,
+    leased: bool,
+    parked: Vec<ParkedChatEvent>,
+}
+
+/// Replays parked events in arrival order, off the caller's stack.
+fn replay_parked(chat_id: &str, parked: Vec<ParkedChatEvent>) {
+    if parked.is_empty() {
+        return;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn(async move {
+                for event in parked {
+                    event().await;
+                }
+            });
+        }
+        Err(_) => tracing::warn!(
+            chat_id,
+            count = parked.len(),
+            "parked chat events dropped: no runtime to replay them"
+        ),
+    }
 }
 
 #[derive(Default)]
@@ -542,24 +575,46 @@ impl Drop for ResumeIntent {
 }
 
 /// Keeps the idle-session cleanup from closing a child chat that an accepted
-/// resume is going to run on. See `ExecutionRegistry::hold_chat`.
+/// resume is going to run on, and parks engine events for it until its run
+/// leases the session. See `ExecutionRegistry::hold_chat`.
 pub struct ChatHold {
     registry: Arc<ExecutionRegistry>,
     chat_id: String,
+    on_release: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl ChatHold {
+    /// Runs once this hold is released, after any events still parked for the
+    /// chat were handed back for replay.
+    pub fn on_release(&mut self, hook: impl FnOnce() + Send + 'static) {
+        self.on_release.push(Box::new(hook));
+    }
 }
 
 impl Drop for ChatHold {
     fn drop(&mut self) {
-        let mut held = self
-            .registry
-            .held_chats
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(count) = held.get_mut(&self.chat_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                held.remove(&self.chat_id);
+        let parked = {
+            let mut held = self
+                .registry
+                .held_chats
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let released = held.get_mut(&self.chat_id).is_some_and(|entry| {
+                entry.holds = entry.holds.saturating_sub(1);
+                entry.holds == 0
+            });
+            if released {
+                held.remove(&self.chat_id)
+                    .map(|entry| entry.parked)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
             }
+        };
+        // A run that never leased its session releases what waited for it.
+        replay_parked(&self.chat_id, parked);
+        for hook in self.on_release.drain(..) {
+            hook();
         }
     }
 }
@@ -587,16 +642,24 @@ impl ExecutionRegistry {
     /// cleanup checks `chat_held` under the session registry's write lock, so
     /// it either closed the session before the resume read it (the resume then
     /// works from the saved trajectory) or leaves it alone.
+    ///
+    /// Until `mark_chat_leased`, the held chat's run is pending: engine events
+    /// for it are parked (`park_until_leased`) instead of editing the session
+    /// the run was accepted on.
     pub fn hold_chat(self: &Arc<Self>, chat_id: &str) -> ChatHold {
-        *self
-            .held_chats
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .entry(chat_id.to_string())
-            .or_default() += 1;
+        {
+            let mut held = self
+                .held_chats
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let entry = held.entry(chat_id.to_string()).or_default();
+            entry.holds += 1;
+            entry.leased = false;
+        }
         ChatHold {
             registry: self.clone(),
             chat_id: chat_id.to_string(),
+            on_release: Vec::new(),
         }
     }
 
@@ -605,6 +668,56 @@ impl ExecutionRegistry {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .contains_key(chat_id)
+    }
+
+    /// The chat's accepted run has not leased its session yet.
+    pub fn chat_run_pending(&self, chat_id: &str) -> bool {
+        self.held_chats
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(chat_id)
+            .is_some_and(|entry| !entry.leased)
+    }
+
+    /// Engine events (process completions, goal-wait settlements, notices)
+    /// must not edit a child whose accepted run has not leased its session:
+    /// that run was validated against the session as it was accepted. Park
+    /// the event until the lease (or until the run ends without one); when
+    /// nothing is pending the event is handed back for the caller to run now.
+    pub fn park_until_leased(
+        &self,
+        chat_id: &str,
+        event: ParkedChatEvent,
+    ) -> Result<(), ParkedChatEvent> {
+        let mut held = self
+            .held_chats
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match held.get_mut(chat_id) {
+            Some(entry) if !entry.leased => {
+                entry.parked.push(event);
+                Ok(())
+            }
+            _ => Err(event),
+        }
+    }
+
+    /// The held chat's run now owns its session; replay what was parked.
+    pub fn mark_chat_leased(&self, chat_id: &str) {
+        let parked = {
+            let mut held = self
+                .held_chats
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match held.get_mut(chat_id) {
+                Some(entry) => {
+                    entry.leased = true;
+                    std::mem::take(&mut entry.parked)
+                }
+                None => Vec::new(),
+            }
+        };
+        replay_parked(chat_id, parked);
     }
 
     pub fn reserve_resume(self: &Arc<Self>, agent_id: &str) -> Result<ResumeIntent, String> {
@@ -1001,6 +1114,75 @@ mod tests {
             .map(|t| t.park_count)
             .max()
             .unwrap_or(0)
+    }
+
+    fn recording_event(
+        log: &Arc<std::sync::Mutex<Vec<&'static str>>>,
+        name: &'static str,
+    ) -> ParkedChatEvent {
+        let log = log.clone();
+        Box::new(move || {
+            Box::pin(async move {
+                log.lock().unwrap().push(name);
+            })
+        })
+    }
+
+    async fn wait_for_log(log: &Arc<std::sync::Mutex<Vec<&'static str>>>, len: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while log.lock().unwrap().len() < len {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("parked events replayed");
+    }
+
+    #[tokio::test]
+    async fn held_chat_parks_engine_events_until_its_run_leases_it() {
+        let registry = Arc::new(ExecutionRegistry::default());
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        assert!(registry
+            .park_until_leased("chat", recording_event(&log, "unheld"))
+            .is_err(),
+            "nothing is pending without a hold");
+
+        let released = Arc::new(AtomicBool::new(false));
+        let mut hold = registry.hold_chat("chat");
+        {
+            let released = released.clone();
+            hold.on_release(move || released.store(true, Ordering::SeqCst));
+        }
+        assert!(registry.chat_run_pending("chat"));
+        for name in ["first", "second"] {
+            assert!(registry
+                .park_until_leased("chat", recording_event(&log, name))
+                .is_ok());
+        }
+        assert!(log.lock().unwrap().is_empty());
+
+        registry.mark_chat_leased("chat");
+        wait_for_log(&log, 2).await;
+        assert_eq!(*log.lock().unwrap(), ["first", "second"]);
+        assert!(!registry.chat_run_pending("chat"));
+        assert!(registry.chat_held("chat"));
+        assert!(registry
+            .park_until_leased("chat", recording_event(&log, "late"))
+            .is_err(),
+            "a leased run takes events directly");
+        drop(hold);
+        assert!(released.load(Ordering::SeqCst));
+        assert!(!registry.chat_held("chat"));
+
+        // A run that never leases its session hands parked events back when its
+        // hold is released.
+        let hold = registry.hold_chat("chat");
+        assert!(registry
+            .park_until_leased("chat", recording_event(&log, "unstarted"))
+            .is_ok());
+        drop(hold);
+        wait_for_log(&log, 3).await;
+        assert_eq!(log.lock().unwrap()[2], "unstarted");
     }
 
     #[tokio::test]

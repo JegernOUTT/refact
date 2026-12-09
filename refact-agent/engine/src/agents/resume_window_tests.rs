@@ -41,17 +41,30 @@ struct FakeChild {
     _runner: TestRunnerGuard,
     attempts: Arc<AtomicUsize>,
     resumed_with: Arc<Mutex<Vec<ChatMessage>>>,
+    /// A resumed run waits for this before it finishes.
+    finish_resumed: Arc<tokio::sync::Semaphore>,
 }
 
 fn install_fake_child(first: FirstRun) -> FakeChild {
+    let child = install_gated_fake_child(first);
+    child.finish_resumed.add_permits(1024);
+    child
+}
+
+/// Like `install_fake_child`, but a resumed run holds until the test adds a
+/// permit to `finish_resumed`.
+fn install_gated_fake_child(first: FirstRun) -> FakeChild {
     let attempts = Arc::new(AtomicUsize::new(0));
     let resumed_with = Arc::new(Mutex::new(Vec::new()));
+    let finish_resumed = Arc::new(tokio::sync::Semaphore::new(0));
     let runner = crate::agents::spawn::install_test_runner({
         let attempts = attempts.clone();
         let resumed_with = resumed_with.clone();
+        let finish_resumed = finish_resumed.clone();
         Arc::new(move |gcx, mut messages, config| {
             let attempts = attempts.clone();
             let resumed_with = resumed_with.clone();
+            let finish_resumed = finish_resumed.clone();
             Box::pin(async move {
                 let app = AppState::from_gcx(gcx.clone()).await;
                 let id = config.chat_id.clone().unwrap();
@@ -72,6 +85,7 @@ fn install_fake_child(first: FirstRun) -> FakeChild {
                 } else {
                     if attempt > 0 {
                         *resumed_with.lock().await = messages.clone();
+                        finish_resumed.acquire().await.unwrap().forget();
                     }
                     messages.push(ChatMessage::new(
                         "assistant".into(),
@@ -97,6 +111,7 @@ fn install_fake_child(first: FirstRun) -> FakeChild {
         _runner: runner,
         attempts,
         resumed_with,
+        finish_resumed,
     }
 }
 
@@ -474,4 +489,342 @@ async fn queued_recovery_still_refuses_another_actors_goal_ledger_or_queue_edit(
         );
         fixture.app.agent_executions.shutdown().await;
     }
+}
+
+async fn wait_for_generation(
+    app: &AppState,
+    agent_id: &str,
+    generation: u64,
+    reached: impl Fn(&BackgroundAgent) -> bool,
+) -> BackgroundAgent {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let record = app.agents.get_any(agent_id).await.unwrap();
+            if record.run_generation == generation
+                && (reached(&record) || record.status.is_terminal())
+            {
+                return record;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("queued run did not move")
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn delayed_process_completion_waits_for_the_queued_run_to_lease_the_child() {
+    use crate::exec::{ExecMode, ExecProcessId, ExecStatus, ProcessCompletionEvent};
+    use crate::chat::types::{GoalWait, GoalWaitSubject};
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "queued-recovery-process-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_gated_fake_child(FirstRun::DiesMidTool);
+    let (failed, session) = stopped_child(&fixture, parent_id, true).await;
+    assert_eq!(failed.status, BgAgentStatus::Failed);
+    let child_chat_id = failed.child_chat_id.clone().unwrap();
+    let process = GoalWaitSubject::Process {
+        process_id: "late-build".into(),
+    };
+    // The child left a background build running and its goal waiting on it.
+    assert!(session
+        .lock()
+        .await
+        .goal_begin_wait(GoalWait::new(process.clone(), None), 1));
+    let failed = app.agents.get_any(&failed.agent_id).await.unwrap();
+
+    let (queued, start) = accept_queued_run(
+        &app,
+        parent_id,
+        &failed,
+        "Inspect the interrupted rebase before continuing.",
+        true,
+    )
+    .await;
+    let mut destinations = app.runtime.tool_jobs.delivery_destinations.subscribe();
+    let before = goal_surface(&*session.lock().await);
+    let record_before = app.agents.get_any(&failed.agent_id).await.unwrap();
+    // The build finishes while the accepted run waits for admission.
+    let outcome = crate::chat::notifications::deliver_process_completion(
+        app.clone(),
+        &ProcessCompletionEvent {
+            process_id: ExecProcessId("late-build".into()),
+            chat_id: child_chat_id.clone(),
+            status: ExecStatus::Exited {
+                exit_code: Some(0),
+            },
+            exit_code: Some(0),
+            duration_ms: Some(5),
+            short_description: "late build".into(),
+            mode: ExecMode::Background,
+            push: PushMode::Append,
+        },
+    )
+    .await;
+    assert_eq!(outcome, Ok(crate::chat::types::DeliveryOutcome::Queued));
+    assert_eq!(
+        goal_surface(&*session.lock().await),
+        before,
+        "nothing edits the child the run was accepted on"
+    );
+    let record_now = app.agents.get_any(&failed.agent_id).await.unwrap();
+    assert_eq!(record_now.change_seq, record_before.change_seq);
+    assert!(record_now.pending_deliveries.is_empty());
+    start.send(()).unwrap();
+
+    let running = wait_for_generation(&app, &failed.agent_id, queued.run_generation, |record| {
+        record.status == BgAgentStatus::Running
+    })
+    .await;
+    assert_eq!(
+        running.status,
+        BgAgentStatus::Running,
+        "the accepted recovery must start, not fail: {:?}",
+        running.error
+    );
+    // Once the run owns the child, the held completion and settlement land.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let settled = session.lock().await.goal_wait().is_none();
+            let delivered = app
+                .agents
+                .pending_deliveries(&failed.agent_id)
+                .await
+                .iter()
+                .any(|delivery| delivery.source == "exec.registry");
+            if settled && delivered {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the held completion reaches the running child");
+    let woke = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if destinations.recv().await.unwrap() == child_chat_id {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(woke.is_ok(), "the job bridge is woken for the leased child");
+    child.finish_resumed.add_permits(1);
+    let done = wait_for_generation_end(&app, &failed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn goal_nudge_that_crosses_a_resume_acceptance_does_not_apply() {
+    use crate::chat::goal_monitor::BEFORE_GOAL_NUDGE_APPLY;
+    use crate::chat::types::GoalBudget;
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    let workspace = tempfile::tempdir().unwrap();
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace.path().to_path_buf()];
+    let app = AppState::from_gcx(gcx).await;
+    let chat_id = format!("crossing-nudge-{}", uuid::Uuid::new_v4());
+    let mut session = ChatSession::new(chat_id.clone());
+    session.add_message(ChatMessage::new("user".into(), "ship the fix".into()));
+    session.add_message(ChatMessage::new("assistant".into(), "done".into()));
+    session.install_goal("agent", "ship the fix", true, GoalBudget::default());
+    stall_for_goal_monitor(&mut session);
+    let session = Arc::new(Mutex::new(session));
+    app.chat
+        .sessions
+        .write()
+        .await
+        .insert(chat_id.clone(), session.clone());
+    let (agent, _, _) = app
+        .agents
+        .create(crate::agents::types::CreateAgentRequest {
+            parent_chat_id: "crossing-nudge-parent".into(),
+            parent_root_chat_id: Some("crossing-nudge-parent".into()),
+            parent_tool_call_id: None,
+            kind: BgAgentKind::Subagent,
+            config_name: "test".into(),
+            title: "crossing nudge".into(),
+            prompt: "test".into(),
+            target_files: vec![],
+            model: "test".into(),
+            model_type: None,
+            goal_summary: None,
+            plan_present: false,
+            worktree_id: None,
+            worktree_branch: None,
+        })
+        .await
+        .unwrap();
+    // The previous run has let go of the session but not yet reported its end:
+    // the nudge's unlocked checks see a live, unleased, unsealed child.
+    app.agents
+        .mark_running(&agent.agent_id, chat_id.clone())
+        .await
+        .unwrap();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let nudge = tokio::spawn(BEFORE_GOAL_NUDGE_APPLY.scope(
+        (entered.clone(), release.clone()),
+        dispatch_goal_nudge(app.clone(), session.clone(), GoalNudgeTrigger::Monitor),
+    ));
+    entered.notified().await;
+    // Meanwhile the run ends and the parent continues the child: the accepted
+    // run holds the chat before it reads the session.
+    let completed = app
+        .agents
+        .mark_completed(
+            &agent.agent_id,
+            crate::agents::types::AgentCompletion {
+                result_summary: "done".into(),
+                edited_files: vec![],
+                diff_summary: None,
+                conflict_summary: None,
+                child_chat_id: Some(chat_id.clone()),
+                deliverable_status: None,
+                handoff: None,
+            },
+        )
+        .await
+        .unwrap();
+    let hold = app.agent_executions.hold_chat(&chat_id);
+    app.agents
+        .reopen_for_parent_run(
+            &agent.agent_id,
+            "crossing-nudge-parent",
+            completed.change_seq,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let before = goal_surface(&*session.lock().await);
+    release.notify_one();
+    let outcome = nudge.await.unwrap();
+
+    assert_eq!(
+        outcome,
+        GoalNudgeOutcome::Skipped(GoalNudgeSkip::IntentionallyWaiting)
+    );
+    assert_eq!(goal_surface(&*session.lock().await), before);
+    drop(hold);
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn abandoned_queued_run_hands_its_child_back_to_idle_cleanup() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "abandoned-turn-idle-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let child_chat_id = completed.child_chat_id.clone().unwrap();
+    crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
+    let (_queued, start) = accept_queued_run(
+        &app,
+        parent_id,
+        &completed,
+        "Now do the second half.",
+        false,
+    )
+    .await;
+    let changed = session.lock().await.state_changed.clone();
+    session.lock().await.last_activity =
+        Instant::now() - crate::chat::types::session_idle_timeout() - Duration::from_secs(1);
+    drop(session);
+    let notified = changed.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    // The parent's call never acknowledges: the accepted run ends unstarted.
+    drop(start);
+    // An idle cleanup refused while the run held the chat waits for a state
+    // change; the released hold must be one, or it waits forever.
+    tokio::time::timeout(Duration::from_secs(10), notified)
+        .await
+        .expect("releasing the hold wakes the child's idle cleanup");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while app.agent_executions.chat_held(&child_chat_id)
+            || app.agent_executions.task_active(&child_chat_id)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let session = app
+        .chat
+        .sessions
+        .read()
+        .await
+        .get(&child_chat_id)
+        .cloned()
+        .unwrap();
+    assert!(
+        crate::chat::session_runtime::cleanup_idle_session_for_test(
+            app.clone(),
+            &child_chat_id,
+            session,
+        )
+        .await
+    );
+    assert!(!app.chat.sessions.read().await.contains_key(&child_chat_id));
+    assert_eq!(child.attempts.load(Ordering::SeqCst), 1);
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn idle_cleanup_never_fences_the_jobs_of_a_held_child() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "held-turn-jobs-parent";
+    install_parent(&fixture, parent_id).await;
+    let _child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let child_chat_id = completed.child_chat_id.clone().unwrap();
+    crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
+    let (_queued, start) = accept_queued_run(
+        &app,
+        parent_id,
+        &completed,
+        "Now do the second half.",
+        false,
+    )
+    .await;
+    // A job the child started is still running in its scope.
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let job = app
+        .runtime
+        .tool_jobs
+        .scopes
+        .acquire(
+            &[app.runtime.tool_jobs.chat_scope_key(&child_chat_id)],
+            cancel.clone(),
+        )
+        .unwrap();
+    session.lock().await.last_activity =
+        Instant::now() - crate::chat::types::session_idle_timeout() - Duration::from_secs(1);
+    let cleaned = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::chat::session_runtime::cleanup_idle_session_for_test(
+            app.clone(),
+            &child_chat_id,
+            session,
+        ),
+    )
+    .await;
+    assert_eq!(
+        cleaned,
+        Ok(false),
+        "a held child is left alone, without fencing"
+    );
+    assert!(
+        !cancel.load(Ordering::SeqCst),
+        "the held child's job was not asked to stop"
+    );
+    drop(job);
+    drop(start);
 }

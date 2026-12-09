@@ -2628,7 +2628,9 @@ async fn close_session_when(
     idle: fn(&ChatSession) -> bool,
     held: impl Fn() -> bool,
 ) -> bool {
-    if session_arc.lock().await.trajectory_dirty {
+    // Before the scope fence: entering it cancels the chat's jobs, and a held
+    // chat is not closed anyway (rechecked under the registry lock below).
+    if held() || session_arc.lock().await.trajectory_dirty {
         return false;
     }
     let key = app.runtime.tool_jobs.chat_scope_key(chat_id);
