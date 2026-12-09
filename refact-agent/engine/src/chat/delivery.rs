@@ -83,11 +83,27 @@ tokio::task_local! {
 }
 
 /// Barriers after a delivery to the named chat is stored and before the lock that accepts it:
-/// `(chat id, entered, release)`; each is passed once.
+/// `(chat id, entered, release)`; each is passed once. Tests add them with [`arm_accept_gate`].
 #[cfg(any(test, feature = "test-support"))]
-pub static ACCEPT_GATE: std::sync::Mutex<
+static ACCEPT_GATE: std::sync::Mutex<
     Vec<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 > = std::sync::Mutex::new(Vec::new());
+
+/// Set once a test armed [`ACCEPT_GATE`]; until then a delivery never takes its lock, so engines
+/// built with `test-support` deliver exactly like release ones.
+#[cfg(any(test, feature = "test-support"))]
+static ACCEPT_GATE_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stops the next delivery to `chat_id` after it is stored and before the lock that accepts it:
+/// that delivery notifies `entered` and waits for `release`. Returns `(entered, release)`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn arm_accept_gate(chat_id: &str) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    ACCEPT_GATE.lock().unwrap().push((chat_id.to_string(), entered.clone(), release.clone()));
+    ACCEPT_GATE_ARMED.store(true, std::sync::atomic::Ordering::Release);
+    (entered, release)
+}
 
 /// Deliver a batch of messages to `chat_id`.
 ///
@@ -279,7 +295,7 @@ async fn deliver_to_chat_internal_body(
     let causal_event = crate::coordination::causal::delivery_event(chat_id, &delivery);
     let audit_delivery = delivery.clone();
     #[cfg(any(test, feature = "test-support"))]
-    {
+    if ACCEPT_GATE_ARMED.load(std::sync::atomic::Ordering::Acquire) {
         let gate = {
             let mut gates = ACCEPT_GATE.lock().unwrap();
             gates
@@ -760,9 +776,7 @@ mod tests {
             assert_eq!(original.lock().await.messages[0].content.content_text_only(), "accepted");
         }
 
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        ACCEPT_GATE.lock().unwrap().push((id.clone(), entered.clone(), release.clone()));
+        let (entered, release) = arm_accept_gate(&id);
         let mut send = std::pin::pin!(deliver_to_open_chat_with_receipt(
             app.clone(), &id, delivery("stale"),
         ));

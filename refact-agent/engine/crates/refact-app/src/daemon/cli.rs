@@ -2323,6 +2323,7 @@ fn write_error(error: io::Error) -> CliError {
     CliError::runtime(format!("failed to write output: {error}"))
 }
 
+#[cfg(test)]
 fn drain_complete_sse_frames(buffer: &mut Vec<u8>) -> Result<Vec<String>, CliError> {
     let mut frames = Vec::new();
     loop {
@@ -2338,6 +2339,7 @@ fn drain_complete_sse_frames(buffer: &mut Vec<u8>) -> Result<Vec<String>, CliErr
     Ok(frames)
 }
 
+#[cfg(test)]
 fn parse_sse_events(text: &str) -> Vec<DaemonEvent> {
     text.split("\n\n")
         .filter_map(|block| {
@@ -3187,6 +3189,8 @@ mod tests {
 
     impl EnvGuard {
         fn set_basic(cache: &Path, config: &Path) -> Self {
+            // Core honours the daemon root overrides only in test mode.
+            refact_lsp::test_mode::activate();
             let guard = Self {
                 daemon_dir: std::env::var_os(crate::daemon::paths::DAEMON_DIR_ENV),
                 cache: std::env::var("REFACT_DAEMON_CACHE_DIR").ok(),
@@ -3212,6 +3216,8 @@ mod tests {
             {
                 return None;
             }
+            // Core honours the daemon root overrides only in test mode.
+            refact_lsp::test_mode::activate();
             let guard = Self {
                 daemon_dir: std::env::var_os(crate::daemon::paths::DAEMON_DIR_ENV),
                 cache: std::env::var("REFACT_DAEMON_CACHE_DIR").ok(),

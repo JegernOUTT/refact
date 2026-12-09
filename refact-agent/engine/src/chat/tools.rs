@@ -962,6 +962,18 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn gui_direct_result_counts_capture_passes_only_with_an_attached_counter() {
+        // Unarmed (every capture outside the dispatcher's tests): no counter, nothing allocated.
+        assert!(GuiDirectResult::default().passes.is_none());
+        let passes = Arc::new(AtomicUsize::new(0));
+        let result = GuiDirectResult::default().with_capture_counter(passes.clone());
+        assert!(result
+            .passes
+            .as_ref()
+            .is_some_and(|attached| Arc::ptr_eq(attached, &passes)));
+    }
+
     fn install_perf_recorder() -> (perf_diagnostics::TestRecorderGuard, Arc<MemoryPerfSink>) {
         let sink = Arc::new(MemoryPerfSink::new());
         let recorder = Arc::new(PerfRecorder::with_salt(
@@ -6207,15 +6219,16 @@ fn strip_tool_output(messages: &mut [ChatMessage], structured_output: bool) {
 #[derive(Default)]
 pub struct GuiDirectResult {
     pub message: std::sync::OnceLock<ChatMessage>,
+    /// Counts capture passes once a test attached a counter; `None` (the default) counts nothing.
     #[cfg(any(test, feature = "test-support"))]
-    pub passes: Arc<std::sync::atomic::AtomicUsize>,
+    pub passes: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl GuiDirectResult {
     /// Counts the capture passes in `passes` (tests).
     pub fn with_capture_counter(mut self, passes: Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        self.passes = passes;
+        self.passes = Some(passes);
         self
     }
 }
@@ -6243,7 +6256,9 @@ impl DirectResultCapture {
             return;
         }
         #[cfg(any(test, feature = "test-support"))]
-        self.result.passes.fetch_add(1, Ordering::Relaxed);
+        if let Some(passes) = &self.result.passes {
+            passes.fetch_add(1, Ordering::Relaxed);
+        }
         let mut messages = messages.to_vec();
         strip_tool_output(&mut messages, false);
         let search_history = (call.function.name == "web_search").then(|| {

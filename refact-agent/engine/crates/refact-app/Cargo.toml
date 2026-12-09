@@ -2,6 +2,9 @@
 name = "refact-app"
 version = "0.1.0"
 edition = "2021"
+# `cargo run` from the workspace root starts the engine binary; refact-app also ships `refact`,
+# `mcp_echo_server` and the bench-only `concurrent_chat_bench`.
+default-run = "refact-lsp"
 
 [lib]
 name = "refact_app"

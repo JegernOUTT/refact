@@ -586,16 +586,7 @@ async fn the_queue_latches_the_origin_of_the_turn_it_starts() {
 }
 
 fn accept_gate(id: &str) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
-    let (entered, release) = (
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-    );
-    crate::chat::delivery::ACCEPT_GATE.lock().unwrap().push((
-        id.into(),
-        entered.clone(),
-        release.clone(),
-    ));
-    (entered, release)
+    crate::chat::delivery::arm_accept_gate(id)
 }
 
 fn has_text(s: &ChatSession, text: &str) -> bool {

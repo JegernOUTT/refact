@@ -1,7 +1,6 @@
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+#[cfg(test)]
+use std::path::PathBuf;
+use std::{collections::BTreeMap, path::Path};
 use serde_json::{json, Value};
 use refact_python_kernel::protocol::WriteOriginal;
 use crate::call_validation::DiffChunk;

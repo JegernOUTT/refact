@@ -762,6 +762,8 @@ mod tests {
 
     impl EnvGuard {
         fn set(cache: &std::path::Path, config: &std::path::Path) -> Self {
+            // Core honours the daemon root overrides only in test mode.
+            refact_lsp::test_mode::activate();
             let guard = Self {
                 cache: std::env::var("REFACT_DAEMON_CACHE_DIR").ok(),
                 config: std::env::var("REFACT_DAEMON_CONFIG_DIR").ok(),

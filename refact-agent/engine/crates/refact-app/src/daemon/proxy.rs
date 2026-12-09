@@ -15,7 +15,7 @@ use crate::daemon::projects::ProjectEntry;
 use crate::daemon::state::DaemonState;
 use crate::daemon::supervisor::{WorkerInfo, WorkerState};
 use refact_lsp::http::routers::v1::client_state::INDEXING_REFRESH_PATH;
-pub(crate) use refact_lsp::host::worker_forward::{WORKER_FORWARD_HEADER, WORKER_FORWARD_ENV, WORKER_FORWARD_TOKEN, read_worker_forward_token_at_startup, worker_forward_token_from_env, RECOVERY_OPERATOR_HEADER, RecoveryOperatorCheck};
+pub(crate) use refact_lsp::host::worker_forward::{WORKER_FORWARD_HEADER, WORKER_FORWARD_ENV, RECOVERY_OPERATOR_HEADER, RecoveryOperatorCheck};
 
 pub const PROXY_BODY_LIMIT: usize = 15 * 1024 * 1024;
 #[cfg(not(test))]

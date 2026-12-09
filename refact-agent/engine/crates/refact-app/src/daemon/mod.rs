@@ -1,10 +1,7 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use tracing_subscriber::filter::EnvFilter;
 use tracing_subscriber::prelude::__tracing_subscriber_SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Layer;
@@ -461,7 +458,10 @@ async fn wait_for_sigterm() {
 mod tests {
     use super::*;
 
+    use std::fs;
+    use std::io::{self, Write};
     use std::sync::{Arc, Mutex};
+    use std::time::SystemTime;
     use tracing_subscriber::fmt::MakeWriter;
 
     #[derive(Clone)]

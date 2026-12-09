@@ -10,10 +10,8 @@ use crate::chat::types::{ChatSession, TaskMeta};
 use crate::python_tool::registry::{KernelRegistry, WorkerBackend};
 use crate::python_tool::PythonToolRuntime;
 use crate::tasks::storage;
+use crate::tools::merge_agent_target_checkout_fixture::{git, Fixture, TARGET};
 use crate::worktrees::types::CreateWorktreeRequest;
-#[path = "tool_python_planner_fixture.rs"]
-mod merge_fixture;
-use merge_fixture::{git, Fixture, TARGET};
 
 #[tokio::test]
 #[serial_test::serial(runtime_settings, coordination_metrics)]
@@ -23,6 +21,8 @@ async fn python_merges_a_completed_task_agent_in_the_bound_planner_checkout() {
     const CARD: &str = "T-1";
     const CALL: &str = "python-merge";
 
+    // `Fixture` is core's: install the Python runtime and the builtin tools this test runs.
+    crate::install_for_tests();
     let fixture = Fixture::new(false).await;
     crate::yaml_configs::customization_registry::tests::commit_project_registry(
         &fixture.gcx,

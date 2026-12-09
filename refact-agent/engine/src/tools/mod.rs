@@ -20,6 +20,8 @@ mod merge_agent_force_stop_tests;
 mod merge_agent_legacy_conflict_tests;
 #[cfg(test)]
 mod merge_agent_target_checkout_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod merge_agent_target_checkout_fixture;
 #[cfg(test)]
 mod restart_capture_followup_tests;
 #[cfg(test)]
