@@ -6,7 +6,7 @@ use axum::http::HeaderMap;
 use crate::app_state::AppState;
 use crate::coordination::error::WorkError;
 
-pub(crate) fn authorize(app: &AppState, headers: &HeaderMap) -> Result<(), WorkError> {
+pub fn authorize(app: &AppState, headers: &HeaderMap) -> Result<(), WorkError> {
     let Some(expected) = app.gcx.cmdline.daemon_auth_token.as_deref() else {
         return Ok(());
     };

@@ -76,7 +76,7 @@ pub(crate) fn instance_id(cmdline: &CommandLine) -> String {
     }
 }
 
-pub(crate) fn project_id(gcx: &GlobalContext) -> &str {
+pub fn project_id(gcx: &GlobalContext) -> &str {
     if gcx.cmdline.project_id.is_empty() {
         "local"
     } else {
@@ -84,14 +84,14 @@ pub(crate) fn project_id(gcx: &GlobalContext) -> &str {
     }
 }
 
-pub(crate) fn identity(gcx: &GlobalContext) -> Identity {
+pub fn identity(gcx: &GlobalContext) -> Identity {
     Identity::Worker {
         instance_id: gcx.event_bus_instance_id.clone(),
         project_id: project_id(gcx).into(),
     }
 }
 
-pub(crate) fn project_key(gcx: &GlobalContext, topic: Topic) -> TopicKey {
+pub fn project_key(gcx: &GlobalContext, topic: Topic) -> TopicKey {
     TopicKey {
         topic,
         scope: Scope::project(project_id(gcx)),

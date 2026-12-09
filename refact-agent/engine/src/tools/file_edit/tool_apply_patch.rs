@@ -3,7 +3,7 @@ use crate::call_validation::{ChatContent, ChatMessage, ContextEnum, DiffChunk};
 use crate::files_correction::{check_if_its_inside_a_workspace_or_config, get_unscoped_project_dirs};
 use crate::files_in_workspace::get_file_text_from_memory_or_disk;
 use crate::global_context::GlobalContext;
-use crate::integrations::integr_abstract::IntegrationConfirmation;
+use crate::wiring::integrations::integr_abstract::IntegrationConfirmation;
 use crate::privacy::{check_file_privacy, FilePrivacyLevel};
 use crate::tools::file_edit::auxiliary::{
     check_scope_guard, convert_edit_to_diffchunks, normalize_line_endings, resolve_path_with_scope,

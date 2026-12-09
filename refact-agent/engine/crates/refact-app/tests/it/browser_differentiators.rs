@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use headless_chrome::Tab;
 use refact_core::image_policy::ImagePolicy;
-use refact_lsp::integrations::browser_controller::{
+use refact_integrations_rt::integrations::browser_controller::{
     execute_request_with_runtime, execute_steps_with_runtime,
 };
-use refact_lsp::integrations::browser_models::{
+use refact_integrations_rt::integrations::browser_models::{
     AccessibilitySnapshotOptions, BrowserActionRequest, BrowserAuthenticatorProtocol,
     BrowserAuthenticatorTransport, BrowserLocator, BrowserStep, FieldKind, FillStrategy,
     HarContentPolicy, HarMode, HarNotFound, NetworkReportMode, SessionPolicy, TabTarget,
@@ -78,7 +78,7 @@ fn websocket_inspection_and_har_replay_contracts_are_additive_and_masked() {
         refact_lsp::refact_browser::har::HarReplay::load(&path, None, HarNotFound::Abort).unwrap();
     assert!(matches!(
         replay.match_request("GET", "https://example.test/missing", None),
-        Some(refact_lsp::integrations::browser_models::RouteHandler::Abort { .. })
+        Some(refact_integrations_rt::integrations::browser_models::RouteHandler::Abort { .. })
     ));
 }
 

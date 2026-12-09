@@ -9,12 +9,13 @@ path = "src/lib.rs"
 
 [features]
 default = ["voice"]
-voice = ["refact-lsp/voice"]
-bench = ["refact-lsp/bench"]
-perf-tests = ["refact-lsp/perf-tests"]
+voice = ["refact-lsp/voice", "refact-integrations-rt/voice"]
+bench = ["refact-lsp/bench", "refact-integrations-rt/bench"]
+perf-tests = ["refact-lsp/perf-tests", "refact-integrations-rt/perf-tests"]
 
 [dependencies]
 refact-lsp = { path = "../..", default-features = false }
+refact-integrations-rt = { path = "../refact-integrations-rt", default-features = false }
 refact-chat-api = { path = "../refact-chat-api" }
 refact-chat-history = { path = "../refact-chat-history" }
 refact-core = { path = "../refact-core" }
@@ -57,6 +58,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 refact-lsp = { path = "../..", default-features = false, features = ["test-support"] }
+refact-integrations-rt = { path = "../refact-integrations-rt", default-features = false, features = ["test-support"] }
 refact-llm = { path = "../refact-llm" }
 # The builtin tools, which every catalog these tests build needs (`install_for_tests`).
 refact-tools = { path = "../refact-tools", default-features = false }

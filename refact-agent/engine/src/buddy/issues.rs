@@ -287,7 +287,7 @@ async fn detect_provider(
 ) -> Result<Option<IssueProvider>, String> {
     let active = crate::files_correction::get_active_project_path(gcx.gcx.clone()).await;
     let (config_dirs, global_config_dir) =
-        crate::integrations::setting_up_integrations::get_config_dirs(gcx.gcx.clone(), &active)
+        crate::wiring::integrations::config::get_config_dirs(gcx.gcx.clone(), &active)
             .await;
     let mut search_dirs: Vec<PathBuf> = config_dirs;
     search_dirs.push(global_config_dir);

@@ -8,7 +8,7 @@ use serde_json::json;
 use crate::call_validation::{ChatContent, ChatMessage, MultimodalElement};
 use crate::chat::internal_roles::{event, EventSubkind};
 use crate::global_context::GlobalContext;
-use crate::integrations::browser_types::{
+use refact_integrations::browser_types::{
     ConsoleEntry, MutationSummaryEntry, NetworkEntry, RecorderEvent,
 };
 
@@ -259,7 +259,7 @@ pub async fn get_browser_context_for_chat(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
 ) -> Option<BrowserContextSnapshot> {
-    let (_, runtime_arc) = crate::integrations::browser_runtime::find_runtime_by_chat_id(
+    let (_, runtime_arc) = crate::wiring::integrations::find_browser_runtime(
         crate::app_state::AppState::from_gcx(gcx).await,
         chat_id,
     )
@@ -305,7 +305,7 @@ pub async fn get_browser_context_for_chat(
 }
 
 pub async fn commit_browser_cursors(gcx: Arc<GlobalContext>, chat_id: &str) {
-    if let Some((_, runtime_arc)) = crate::integrations::browser_runtime::find_runtime_by_chat_id(
+    if let Some((_, runtime_arc)) = crate::wiring::integrations::find_browser_runtime(
         crate::app_state::AppState::from_gcx(gcx).await,
         chat_id,
     )
@@ -349,7 +349,7 @@ async fn capture_browser_screenshot_with(
     }
     let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
     let (_, runtime_arc) =
-        crate::integrations::browser_runtime::find_runtime_by_chat_id(app, chat_id).await?;
+        crate::wiring::integrations::find_browser_runtime(app, chat_id).await?;
     let policy = image_policy_for_chat(gcx, chat_id).await;
     let rt = runtime_arc.lock().await;
     let tab = rt.get_active_tab()?;
@@ -365,7 +365,7 @@ pub async fn capture_browser_screenshot(
         chat_id,
         true,
         true,
-        &crate::integrations::browser_controller::capture_viewport_screenshot_png,
+        &crate::wiring::integrations::capture_viewport_screenshot_png,
     )
     .await
 }
@@ -422,7 +422,7 @@ pub async fn maybe_insert_browser_context(
         chat_id,
         attach_screenshot_on_send,
         snapshot.page_changed,
-        &crate::integrations::browser_controller::capture_viewport_screenshot_png,
+        &crate::wiring::integrations::capture_viewport_screenshot_png,
     )
     .await;
 

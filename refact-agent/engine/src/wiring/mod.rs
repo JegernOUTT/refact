@@ -5,16 +5,38 @@
 //! refuses to start while any of them is missing.
 
 pub mod http;
+pub mod integrations;
 pub mod python;
 pub mod tools;
+
+/// Guards a seam's answer for a runtime that is not installed.
+///
+/// A seam may answer a query with an empty default ("nothing is configured") while its runtime is
+/// not installed, but only in a test context: core's own unit tests, and engines whose test
+/// fixtures switched [`crate::test_mode`] on. Anywhere else a missing install is a wiring bug that
+/// the startup check ([`require_installed`]) should have stopped, so this panics with `message`
+/// instead of letting an empty answer pass for an empty configuration.
+///
+/// Call it first in every fallback branch of a seam's forwarders, with the seam's name and its
+/// "not installed" message; forwarders that act on something keep returning their own error.
+#[track_caller]
+pub fn uninstalled_fallback(seam: &'static str, message: &'static str) {
+    if !crate::test_mode::active() {
+        panic!("{message} (the {seam} seam answers without its runtime only in test mode)");
+    }
+}
 
 /// Checks that every subsystem a full engine needs is installed; `run_engine` calls it first.
 /// The error names every missing install, one per line.
 pub fn require_installed() -> Result<(), String> {
-    let missing: Vec<String> = [python::require_installed(), tools::require_installed()]
-        .into_iter()
-        .filter_map(Result::err)
-        .collect();
+    let missing: Vec<String> = [
+        python::require_installed(),
+        tools::require_installed(),
+        integrations::require_installed(),
+    ]
+    .into_iter()
+    .filter_map(Result::err)
+    .collect();
     if missing.is_empty() {
         Ok(())
     } else {
@@ -24,14 +46,22 @@ pub fn require_installed() -> Result<(), String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    /// The startup diagnostic in core's own tests, which install neither subsystem: both missing
-    /// installs, one per line, the Python tool runtime first.
+    /// The startup diagnostic in core's own tests, which install no subsystem: every missing
+    /// install, one per line, the Python tool runtime first.
     pub(crate) fn nothing_installed() -> String {
         format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
             super::python::require_installed().unwrap_err(),
-            super::tools::require_installed().unwrap_err()
+            super::tools::require_installed().unwrap_err(),
+            super::integrations::require_installed().unwrap_err()
         )
+    }
+
+    #[test]
+    fn core_tests_may_use_uninstalled_fallbacks() {
+        // Core's own tests always run in test mode; the refusal outside it is checked by a test
+        // binary of its own (`refact-integrations-rt/tests/uninstalled_outside_test_mode.rs`).
+        super::uninstalled_fallback("test", "never shown");
     }
 
     #[test]
@@ -39,5 +69,6 @@ pub(crate) mod tests {
         assert_eq!(super::require_installed(), Err(nothing_installed()));
         assert!(nothing_installed().contains("refact_python_tool::install()"));
         assert!(nothing_installed().contains("refact_tools::install()"));
+        assert!(nothing_installed().contains("refact_integrations_rt::install()"));
     }
 }

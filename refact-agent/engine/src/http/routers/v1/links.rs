@@ -8,7 +8,7 @@ use crate::call_validation::{ChatMessage, ChatMeta, is_agentic_mode_id, validate
 use crate::custom_error::ScratchError;
 use crate::caps::resolve_chat_model;
 use crate::global_context::try_load_caps_quickly_if_not_present;
-use crate::integrations::go_to_configuration_message;
+use crate::wiring::integrations::config::go_to_configuration_message;
 use crate::agentic::generate_follow_up_message::generate_follow_up_message;
 use crate::git::commit_info::{get_commit_information_from_current_changes, generate_commit_messages};
 // use crate::http::routers::v1::git::GitCommitPost;
@@ -96,11 +96,8 @@ pub async fn handle_v1_links(
 
     let integration_yaml_errors = if is_agentic_mode_id(&canonical_mode) {
         let (_integrations_map, integration_yaml_errors) =
-            crate::integrations::running_integrations::load_integrations(
-                gcx.clone(),
-                &["**/*".to_string()],
-            )
-            .await;
+            crate::wiring::integrations::load_integrations(gcx.clone(), &["**/*".to_string()])
+                .await;
         integration_yaml_errors
     } else {
         Vec::new()

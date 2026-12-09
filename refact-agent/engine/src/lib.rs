@@ -6,7 +6,6 @@ use std::panic;
 use std::time::Duration;
 
 use files_correction::canonical_path;
-use integrations::running_integrations;
 use tokio::task::JoinHandle;
 use tracing::{info, Level};
 use tracing_appender;
@@ -132,7 +131,6 @@ pub mod exec;
 pub mod ext;
 pub mod files_correction_cache;
 pub mod git;
-pub mod integrations;
 pub mod knowledge_graph;
 pub mod knowledge_index;
 pub mod memories;
@@ -379,7 +377,7 @@ async fn run_engine(cmdline: global_context::CommandLine, foreground_workspace: 
     crate::codegraph::cg_highlev::codegraph_init(gcx.clone()).await;
 
     // Start or connect to mcp servers
-    let _ = running_integrations::load_integrations(gcx.clone(), &["**/*".to_string()]).await;
+    let _ = wiring::integrations::load_integrations(gcx.clone(), &["**/*".to_string()]).await;
 
     let mut background_tasks = start_background_tasks(gcx.clone(), &config_dir).await;
 
@@ -429,11 +427,7 @@ async fn run_engine(cmdline: global_context::CommandLine, foreground_workspace: 
     gcx.goal_report_archives.shutdown().await;
     background_tasks.abort().await;
     let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-    let (_, named_cleanup) = tokio::join!(
-        integrations::browser_runtime::project_browser::shutdown_project_runtimes(&app),
-        integrations::browser_runtime::named_sessions::shutdown_named_sessions(&app),
-    );
-    if let Err(error) = named_cleanup {
+    if let Err(error) = wiring::integrations::shutdown_browsers(&app).await {
         tracing::error!("named browser shutdown cleanup unconfirmed: {error}");
     }
     gcx.git_operations_abort_flag
@@ -454,7 +448,7 @@ async fn run_engine(cmdline: global_context::CommandLine, foreground_workspace: 
             exec_cleanup.child_timed_out_count
         );
     }
-    integrations::sessions::stop_sessions(gcx.clone()).await;
+    wiring::integrations::stop_sessions(gcx.clone()).await;
     info!("bb\n");
     http_result
 }

@@ -20,7 +20,6 @@ use refact_buddy_core::user_action::UserAction;
 use crate::files_correction::{canonical_path, resolve_codegraph_queue_path, CommandSimplifiedDirExt};
 use crate::git::operations::git_ls_files;
 use crate::global_context::{get_app_searchable_id, GlobalContext};
-use crate::integrations::running_integrations::load_integrations;
 use crate::file_filter::{is_valid_file, SOURCE_FILE_EXTENSIONS};
 use crate::privacy::{
     check_file_privacy, load_privacy_if_needed, LegacyPrivacyMatcher, FilePrivacyLevel,
@@ -2721,8 +2720,8 @@ pub async fn on_workspaces_init(gcx: Arc<GlobalContext>) -> i32 {
 
     crate::chat::start_trajectory_watcher(gcx.clone());
 
-    crate::providers::litellm_mcp::reconcile_all(gcx.clone()).await;
-    let _ = load_integrations(gcx.clone(), &["**/mcp_*".to_string()]).await;
+    crate::wiring::integrations::litellm_reconcile_all(gcx.clone()).await;
+    let _ = crate::wiring::integrations::load_integrations(gcx.clone(), &["**/mcp_*".to_string()]).await;
 
     files_enqueued
 }

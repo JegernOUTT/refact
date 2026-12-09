@@ -6,8 +6,9 @@ use std::sync::atomic::Ordering;
 use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
 use crate::custom_error::YamlError;
 use crate::global_context::{try_load_caps_quickly_if_not_present, GlobalContext};
-use crate::integrations::integr_abstract::IntegrationTrait;
-use crate::integrations::running_integrations::load_integrations;
+#[cfg(test)]
+use crate::wiring::integrations::integr_abstract::IntegrationTrait;
+use crate::wiring::integrations::load_integrations;
 use crate::yaml_configs::customization_registry::should_expose_subagent_as_config_tool;
 
 use super::tool_config_subagent::ToolConfigSubagent;
@@ -28,7 +29,7 @@ pub struct ToolGating {
 /// The tool list is FIXED for the entire session (cache-safe).
 const MCP_LAZY_THRESHOLD: usize = 15;
 
-pub(crate) type LoadedIntegrations = indexmap::IndexMap<String, Box<dyn IntegrationTrait + Send + Sync>>;
+pub use crate::wiring::integrations::LoadedIntegrations;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct IntegrationToolsCacheKey {
@@ -95,7 +96,7 @@ fn test_integration_factory(
     TEST_INTEGRATION_FACTORY.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
-pub(crate) async fn load_integrations_cached(gcx: Arc<GlobalContext>) -> Arc<LoadedIntegrations> {
+pub async fn load_integrations_cached(gcx: Arc<GlobalContext>) -> Arc<LoadedIntegrations> {
     let key = IntegrationToolsCacheKey {
         config_dir: gcx.config_dir.clone(),
         generation: gcx
@@ -213,7 +214,7 @@ pub fn mcp_tool_allowed(
     if provider.is_empty() {
         return false;
     }
-    let server = crate::integrations::mcp::mcp_interactions::server_name_from_config_path(
+    let server = crate::wiring::integrations::config::server_name_from_config_path(
         &desc.source.config_path,
     );
     policy.tool_access.mcp_allowed(provider, &server)
@@ -231,8 +232,7 @@ pub async fn mcp_config_allowed_for_model(
     if model_id.is_empty() {
         return false;
     }
-    let server =
-        crate::integrations::mcp::mcp_interactions::server_name_from_config_path(config_path);
+    let server = crate::wiring::integrations::config::server_name_from_config_path(config_path);
     policy
         .tool_access
         .mcp_allowed(provider_of_model(model_id), &server)
@@ -1248,7 +1248,7 @@ pub(crate) mod tests {
             serde_json::json!({})
         }
 
-        fn integr_common(&self) -> crate::integrations::integr_abstract::IntegrationCommon {
+        fn integr_common(&self) -> crate::wiring::integrations::integr_abstract::IntegrationCommon {
             Default::default()
         }
 
@@ -1273,7 +1273,7 @@ pub(crate) mod tests {
         async fn integr_settings_apply(&mut self, _: Arc<GlobalContext>, _: String,
             _: &serde_json::Value) -> Result<(), serde_json::Error> { Ok(()) }
         fn integr_settings_as_json(&self) -> serde_json::Value { serde_json::json!({}) }
-        fn integr_common(&self) -> crate::integrations::integr_abstract::IntegrationCommon {
+        fn integr_common(&self) -> crate::wiring::integrations::integr_abstract::IntegrationCommon {
             Default::default()
         }
         async fn integr_tools(&self, _: &str) -> Vec<Box<dyn Tool + Send>> {
@@ -1327,7 +1327,7 @@ pub(crate) mod tests {
         fn integr_settings_as_json(&self) -> serde_json::Value {
             serde_json::json!({})
         }
-        fn integr_common(&self) -> crate::integrations::integr_abstract::IntegrationCommon {
+        fn integr_common(&self) -> crate::wiring::integrations::integr_abstract::IntegrationCommon {
             Default::default()
         }
         async fn integr_tools(&self, _: &str) -> Vec<Box<dyn Tool + Send>> {
@@ -1572,7 +1572,7 @@ pub(crate) mod tests {
             serde_json::json!({})
         }
 
-        fn integr_common(&self) -> crate::integrations::integr_abstract::IntegrationCommon {
+        fn integr_common(&self) -> crate::wiring::integrations::integr_abstract::IntegrationCommon {
             Default::default()
         }
 

@@ -25,8 +25,6 @@ pub(crate) use refact_lsp::{
     files_blocklist,
     files_correction,
     files_in_workspace,
-    http,
-    integrations,
     knowledge_graph,
     knowledge_index,
     llm,
@@ -43,6 +41,8 @@ pub(crate) use refact_lsp::{
     worktrees,
     yaml_configs,
 };
+// Core's HTTP layer with the integration handlers, and the integrations themselves.
+pub(crate) use refact_integrations_rt::{http, integrations};
 // Used only by tests.
 #[cfg(test)]
 pub(crate) use refact_lsp::{file_filter, refact_browser};
@@ -51,7 +51,8 @@ pub(crate) use refact_lsp::{file_filter, refact_browser};
 pub(crate) use refact_lsp::global_context;
 
 /// Core's global context. In this crate's tests its gcx fixtures also install the builtin tools,
-/// which every catalog lookup in these tests needs and core cannot build without.
+/// which every catalog lookup in these tests needs and core cannot build without, and the
+/// integrations runtime.
 #[cfg(test)]
 pub(crate) mod global_context {
     pub(crate) use refact_lsp::global_context::*;
@@ -64,6 +65,7 @@ pub(crate) mod global_context {
 
         pub(crate) async fn make_test_gcx() -> Arc<super::GlobalContext> {
             crate::install();
+            refact_integrations_rt::install();
             refact_lsp::global_context::tests::make_test_gcx().await
         }
 
@@ -72,6 +74,7 @@ pub(crate) mod global_context {
             config_dir: PathBuf,
         ) -> Arc<super::GlobalContext> {
             crate::install();
+            refact_integrations_rt::install();
             refact_lsp::global_context::tests::make_test_gcx_with_dirs(cache_dir, config_dir).await
         }
     }

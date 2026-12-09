@@ -924,7 +924,7 @@ async fn queued_send_survives_equal_cap_writes_and_cap_aba() {
 
 fn oversized_browser_snapshot() -> crate::chat::browser_context::BrowserContextSnapshot {
     use crate::chat::browser_context::{compute_context_size, BrowserContextSnapshot};
-    let console = vec![crate::integrations::browser_types::ConsoleEntry {
+    let console = vec![refact_integrations::browser_types::ConsoleEntry {
         timestamp: 0.0,
         level: "log".into(),
         text: "fixture".repeat(20_000),

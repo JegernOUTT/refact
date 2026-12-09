@@ -27,8 +27,8 @@ use crate::providers::quota::ProviderQuotaCache;
 use crate::custom_error::ScratchError;
 use crate::exec::ExecRegistry;
 use crate::files_in_workspace::DocumentsState;
-use crate::integrations::browser_runtime::BrowserRuntime;
-use crate::integrations::sessions::IntegrationSession;
+use refact_browser::BrowserRuntime;
+use refact_integrations::sessions::IntegrationSession;
 use crate::privacy::PrivacySettings;
 use crate::ext::hooks_runner::HooksConfig;
 use crate::scheduler::SchedulerConfig;
@@ -520,8 +520,9 @@ pub struct GlobalContext {
     pub cmdline: CommandLine,
     pub http_client: reqwest::Client,
     goal_http_client: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>>,
-    pub(crate) event_bus: Arc<crate::event_bus_core::hub::Hub>,
-    pub(crate) mcp_events: crate::integrations::mcp::event_state::McpEventState,
+    pub event_bus: Arc<crate::event_bus_core::hub::Hub>,
+    /// State of the integrations runtime (`wiring::integrations`), owned by this engine.
+    pub integrations_state: crate::wiring::integrations::RuntimeState,
     pub(crate) hook_catalog: crate::ext::hooks_catalog::HookCatalog,
     pub(crate) provider_oauth_attempts: crate::event_bus_core::oauth_attempts::OAuthAttempts,
     pub event_bus_instance_id: String,
@@ -1689,7 +1690,7 @@ pub async fn create_global_context(
         http_client: http_client.clone(),
         goal_http_client: Default::default(),
         event_bus: Arc::new(crate::event_bus_core::hub::Hub::new()),
-        mcp_events: Default::default(),
+        integrations_state: Default::default(),
         hook_catalog: Default::default(),
         provider_oauth_attempts: Default::default(),
         event_bus_instance_id: crate::event_bus_core::instance_id(&cmdline),
@@ -2509,7 +2510,7 @@ pub mod tests {
             http_client,
             goal_http_client: Default::default(),
             event_bus: Arc::new(crate::event_bus_core::hub::Hub::new()),
-            mcp_events: Default::default(),
+            integrations_state: Default::default(),
             hook_catalog: Default::default(),
             provider_oauth_attempts: Default::default(),
             event_bus_started: AtomicBool::new(false),

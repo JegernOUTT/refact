@@ -11,9 +11,8 @@ use crate::global_context::GlobalContext;
 pub mod adapters;
 pub(crate) mod agent_rosters;
 pub(crate) mod apps_topics;
-pub(crate) mod browser_topics;
 pub(crate) mod buddy;
-pub(crate) mod device;
+pub mod device;
 pub(crate) mod exec_topics;
 pub(crate) mod insight_topics;
 pub(crate) mod metadata;
@@ -209,7 +208,7 @@ pub(crate) async fn start(gcx: &Arc<GlobalContext>) {
     for handle in providers::start(gcx) {
         gcx.event_bus.keep_producer(handle);
     }
-    crate::integrations::mcp::event_state::start(gcx);
+    crate::wiring::integrations::start_mcp_events(gcx);
     state_topics::start(gcx);
     buddy::start(gcx);
     device::start(app).await;

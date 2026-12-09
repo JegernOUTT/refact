@@ -2,8 +2,8 @@ use super::*;
 
 use std::time::Instant;
 
-use refact_lsp::integrations::browser_controller::execute_request_for_actor;
-use refact_lsp::integrations::browser_runtime::project_browser::open_project_tab;
+use refact_integrations_rt::integrations::browser_controller::execute_request_for_actor;
+use refact_integrations_rt::integrations::browser_runtime::project_browser::open_project_tab;
 use refact_lsp::refact_browser::shell::activity::AgentActor;
 use refact_lsp::refact_browser::shell::events::{
     AgentAccess, AgentPhase, Cursor, Dialog, DialogClosedBy, DialogKind, Read, ShellEvent,

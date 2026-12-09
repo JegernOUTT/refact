@@ -16,7 +16,7 @@ pub struct McpRuntimeAdapter {
     rights: Arc<dyn files::ResourceRights>,
     materials: Arc<dyn super::RecoveryMaterialStore>,
     gcx: Arc<crate::global_context::GlobalContext>,
-    owner: crate::integrations::operator_service::McpSessionOwner,
+    owner: Box<dyn crate::wiring::integrations::McpSessionOwner>,
     /// Probe receipts are ephemeral: they exist only to let `verify`/`recover` recognise a probe
     /// this adapter instance actually performed, keyed by action id.
     probe_receipts: tokio::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -44,10 +44,7 @@ impl McpRuntimeAdapter {
             project,
             drafts,
             rights,
-            owner: crate::integrations::operator_service::McpSessionOwner::new(
-                gcx.clone(),
-                materials.clone(),
-            ),
+            owner: crate::wiring::integrations::mcp_session_owner(gcx.clone(), materials.clone()),
             gcx,
             materials,
             runtime_identity,
@@ -92,15 +89,15 @@ impl super::AsyncResourceAdapter for McpRuntimeAdapter {
     }
     async fn preview(&self, spec: &ActionSpec) -> Result<super::ResourcePreview, ResourceError> {
         let draft = self.draft(spec)?;
-        let prepared = crate::integrations::operator_probe::prepare(spec, &draft)?;
-        Ok(super::ResourcePreview { resource_id: spec.resource.resource_id.clone(), expected_version: spec.expected_version.clone(), proposed_version: prepared.post, reload_needed: false, diff: Some("Exact-scoped MCP initialization and tools listing; no invocation. Enabled reload persists and publishes only approved tools.".into()) })
+        let (post, _requirement) = crate::wiring::integrations::prepare_mcp_probe(spec, &draft)?;
+        Ok(super::ResourcePreview { resource_id: spec.resource.resource_id.clone(), expected_version: spec.expected_version.clone(), proposed_version: post, reload_needed: false, diff: Some("Exact-scoped MCP initialization and tools listing; no invocation. Enabled reload persists and publishes only approved tools.".into()) })
     }
     async fn apply(&self, spec: &ActionSpec) -> Result<super::ResourceApplyReceipt, ResourceError> {
         let draft = self.draft(spec)?;
         if spec.kind == "mcp_enabled_reload" {
             return self.owner.reload(self.rights.as_ref(), spec, &draft).await;
         }
-        let tools = crate::integrations::operator_probe::probe_mcp(
+        let tools = crate::wiring::integrations::probe_mcp(
             self.gcx.clone(),
             self.rights.as_ref(),
             spec,
@@ -220,7 +217,7 @@ impl ResourcePreparation for McpPreparation {
             return Err(ResourceError::DraftDoesNotMatchResource);
         }
         let before = files::snapshot(&self.project, &relative)?;
-        let after = crate::integrations::operator_service::prepare_mcp(before.as_deref(), &draft)?;
+        let after = crate::wiring::integrations::prepare_mcp_config(before.as_deref(), &draft)?;
         Ok(PreparedResource {
             relative,
             before,

@@ -31,7 +31,7 @@ pub struct PrivacyPolicyResponse {
     pub has_project_overrides: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn handle_v1_privacy_policy_get(
     State(app): State<AppState>,
 ) -> Result<Json<PrivacyPolicyResponse>, ScratchError> {
@@ -96,7 +96,7 @@ pub(crate) async fn privacy_policy_projection(app: &AppState, reload: bool) -> O
     Some(projection)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 async fn build_policy_response(app: &AppState) -> Result<PrivacyPolicyResponse, ScratchError> {
     let load = app.gcx.privacy_policy_load.read().unwrap().clone();
     let effective = load.policy.as_ref().clone();
@@ -177,7 +177,7 @@ async fn collect_destinations_from_caps(
         }
     }
     let mut mcp_paths =
-        crate::integrations::setting_up_integrations::integrations_all(app.gcx.clone(), false)
+        crate::wiring::integrations::integrations_all(app.gcx.clone(), false)
             .await
             .integrations
             .into_iter()
@@ -189,7 +189,7 @@ async fn collect_destinations_from_caps(
         mcp_paths.extend(sessions.keys().cloned());
     }
     for path in mcp_paths {
-        let id = crate::integrations::mcp::mcp_interactions::server_name_from_config_path(&path);
+        let id = crate::wiring::integrations::config::server_name_from_config_path(&path);
         destinations.push(Destination {
             id: DestinationId(id.clone()),
             kind: DestinationKind::Mcp,

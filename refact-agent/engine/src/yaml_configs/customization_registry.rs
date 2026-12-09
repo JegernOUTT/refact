@@ -756,8 +756,10 @@ pub async fn get_project_registry_for_root(
     };
     #[cfg(test)]
     gcx.client_state_refresh.record_legacy_modes_load();
-    #[cfg(test)]
-    tests::pass_registry_load_gate(&gcx, &cache_key).await;
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::test_mode::active() {
+        load_gates::pass_registry_load_gate(&gcx, &cache_key).await;
+    }
     let loaded = load_merged_registry(&config_dir, project_root.as_deref()).await;
     #[cfg(test)]
     tests::before_registry_publication(&gcx, &cache_key, &loaded);
@@ -895,10 +897,45 @@ pub async fn commit_project_registry(gcx: &Arc<GlobalContext>, root: &Path) {
     );
 }
 
+/// Test hooks that hold registry loads; tests in crates above core use them too.
+#[cfg(any(test, feature = "test-support"))]
+pub mod load_gates {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use crate::global_context::GlobalContext;
+
+    type LoadGates = std::sync::Mutex<HashMap<(PathBuf, PathBuf), Arc<tokio::sync::Semaphore>>>;
+    static LOAD_GATES: std::sync::OnceLock<LoadGates> = std::sync::OnceLock::new();
+
+    /// Holds every later disk load of `root`'s registry in this context until the gate closes.
+    pub fn hold_registry_loads(gcx: &GlobalContext, root: &Path) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        LOAD_GATES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert((gcx.config_dir.clone(), root.to_path_buf()), gate.clone());
+        gate
+    }
+
+    pub(super) async fn pass_registry_load_gate(gcx: &GlobalContext, root: &Path) {
+        let key = (gcx.config_dir.clone(), root.to_path_buf());
+        let gate = LOAD_GATES
+            .get()
+            .and_then(|gates| gates.lock().unwrap().get(&key).cloned());
+        if let Some(gate) = gate {
+            let _ = gate.acquire().await;
+        }
+    }
+}
+
 /// The fixtures under the path core's own tests use them by.
 #[cfg(all(feature = "test-support", not(test)))]
 pub mod tests {
     pub use super::commit_project_registry;
+    pub use super::load_gates::hold_registry_loads;
 }
 
 #[cfg(test)]
@@ -925,32 +962,7 @@ pub(crate) mod tests {
         }
     }
 
-    type LoadGates = std::sync::Mutex<HashMap<(PathBuf, PathBuf), Arc<tokio::sync::Semaphore>>>;
-    static LOAD_GATES: std::sync::OnceLock<LoadGates> = std::sync::OnceLock::new();
-
-    /// Holds every later disk load of `root`'s registry in this context until the gate closes.
-    pub(crate) fn hold_registry_loads(
-        gcx: &GlobalContext,
-        root: &Path,
-    ) -> Arc<tokio::sync::Semaphore> {
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        LOAD_GATES
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap()
-            .insert((gcx.config_dir.clone(), root.to_path_buf()), gate.clone());
-        gate
-    }
-
-    pub(super) async fn pass_registry_load_gate(gcx: &GlobalContext, root: &Path) {
-        let key = (gcx.config_dir.clone(), root.to_path_buf());
-        let gate = LOAD_GATES
-            .get()
-            .and_then(|gates| gates.lock().unwrap().get(&key).cloned());
-        if let Some(gate) = gate {
-            let _ = gate.acquire().await;
-        }
-    }
+    pub(crate) use super::load_gates::hold_registry_loads;
 
     #[tokio::test(flavor = "current_thread")]
     async fn registry_load_returns_once_while_generations_keep_advancing() {

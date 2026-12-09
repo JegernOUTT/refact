@@ -96,10 +96,11 @@ async fn serve() -> TestResult {
     let cache = PathBuf::from("/scratch/cache");
     let config = PathBuf::from("/scratch/config");
     refact_lsp::yaml_configs::create_configs::yaml_configs_for_startup(&config, &cache, &cmd).await?;
-    // An in-process engine, like the binary: install the Python tool runtime and the builtin
-    // tools first.
+    // An in-process engine, like the binary: install the Python tool runtime, the builtin
+    // tools and the integrations runtime first.
     refact_python_tool::install();
     refact_tools::install();
+    refact_integrations_rt::install();
     let (gcx, _shutdown_receiver) = create_global_context(cache, config, cmd).await?;
     refact_lsp::privacy::initialize_privacy(gcx.clone()).await?;
     let app = AppState::from_gcx(gcx.clone()).await;

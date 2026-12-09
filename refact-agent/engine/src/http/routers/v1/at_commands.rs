@@ -15,7 +15,7 @@ use tracing::info;
 use crate::ext::config_dirs::{CommandSource, get_skill_roots, skill_execution_scope};
 use crate::ext::slash_commands::SlashCommand;
 use crate::ext::skills::{SkillIndex, resolve_skills};
-use crate::integrations::mcp::mcp_skills;
+use crate::wiring::integrations::mcp_skills;
 
 use crate::at_commands::execute_at::run_at_commands_locally;
 use crate::indexing_utils::wait_for_indexing_if_needed;

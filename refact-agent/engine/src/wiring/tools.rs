@@ -89,7 +89,7 @@ pub mod core_test_tools {
 
     use crate::at_commands::at_commands::AtCommandsContext;
     use crate::call_validation::ContextEnum;
-    use crate::integrations::integr_abstract::IntegrationConfirmation;
+    use crate::wiring::integrations::integr_abstract::IntegrationConfirmation;
     use crate::tools::tools_description::{
         Tool, ToolConfig, ToolDesc, ToolGroup, ToolGroupCategory,
     };
@@ -729,9 +729,10 @@ mod tests {
     async fn run_engine_refuses_to_start_without_the_builtin_tools() {
         let cmdline = crate::global_context::CommandLine::from_iter_safe(["refact-lsp"]).unwrap();
         let error = crate::run_engine(cmdline, false).await.unwrap_err();
-        // Core's tests install neither subsystem, so the diagnostic names the Python tool too.
+        // Core's tests install no subsystem, so the diagnostic names the Python tool and the
+        // integrations runtime too.
         assert_eq!(error, crate::wiring::tests::nothing_installed());
-        assert!(error.ends_with(&require_installed().unwrap_err()), "{error}");
+        assert!(error.contains(&require_installed().unwrap_err()), "{error}");
     }
 
     #[tokio::test]

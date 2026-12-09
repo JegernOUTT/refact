@@ -671,7 +671,7 @@ impl ManagedCacheDecision {
         }
         let gcx = ccx.lock().await.app.gcx.clone();
         let mut errors = Vec::new();
-        let current_env = crate::integrations::setting_up_integrations::get_vars_for_replacements(
+        let current_env = crate::wiring::integrations::config::get_vars_for_replacements(
             gcx.clone(),
             &mut errors,
         )

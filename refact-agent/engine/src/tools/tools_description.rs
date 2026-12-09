@@ -7,7 +7,7 @@ use tokio::sync::Mutex as AMutex;
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatUsage, ContextEnum};
 use crate::custom_error::MapErrToString;
-use crate::integrations::integr_abstract::IntegrationConfirmation;
+use crate::wiring::integrations::integr_abstract::IntegrationConfirmation;
 
 pub use refact_tool_api::{
     command_should_be_confirmed_by_user, command_should_be_confirmed_by_user_segment_aware,
@@ -179,7 +179,7 @@ pub struct ToolGroup {
     pub tools: Vec<Box<dyn Tool + Send>>,
 }
 
-pub(crate) fn match_command_against_confirm_deny(
+pub fn match_command_against_confirm_deny(
     command_to_match: String,
     rules: Option<IntegrationConfirmation>,
 ) -> Result<MatchConfirmDeny, String> {

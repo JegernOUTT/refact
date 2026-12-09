@@ -5785,7 +5785,7 @@ fn mcp_target_allowed(
     target: &crate::tool_jobs::McpJobTarget,
 ) -> bool {
     use crate::tools::tools_list::provider_of_model;
-    let server = crate::integrations::mcp::mcp_interactions::server_name_from_config_path(
+    let server = crate::wiring::integrations::config::server_name_from_config_path(
         &target.config_path,
     );
     let policy = &stamp.policy().tool_access;

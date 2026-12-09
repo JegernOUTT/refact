@@ -16,7 +16,7 @@ use tracing::{error, info};
 use crate::global_context::GlobalContext;
 use crate::http::routers::make_refact_http_server;
 
-pub(crate) mod oauth_transport;
+pub mod oauth_transport;
 pub mod routers;
 mod utils;
 
@@ -25,7 +25,7 @@ async fn handler_404(path: Uri) -> impl IntoResponse {
     (StatusCode::NOT_FOUND, format!("no handler for {}", path))
 }
 
-pub(crate) fn resolve_http_bind_addr(
+pub fn resolve_http_bind_addr(
     http_host: Option<&str>,
     inside_container: bool,
     port: u16,

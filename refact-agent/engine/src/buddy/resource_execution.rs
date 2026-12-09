@@ -1509,8 +1509,8 @@ pub async fn native_rights(
                     .as_deref()
                     .ok_or(ResourceError::ParameterReferenceMissing)?,
             )?;
-            let prepared = crate::integrations::operator_probe::prepare(&spec, &draft)?;
-            Ok(Some((prepared.post, prepared.requirement)))
+            let (post, requirement) = crate::wiring::integrations::prepare_mcp_probe(&spec, &draft)?;
+            Ok(Some((post, requirement)))
         })
         .await
         .map_err(|e| ResourceError::Io(e.to_string()))?;

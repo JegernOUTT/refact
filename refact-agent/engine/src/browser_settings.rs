@@ -318,7 +318,7 @@ pub fn current() -> Arc<BrowserSettings> {
 
 pub(crate) fn publish(settings: BrowserSettings) {
     if let Ok(mut guard) = cell().write() {
-        crate::integrations::browser_shell::history::set_enabled(settings.history_enabled);
+        crate::wiring::integrations::set_browser_history_enabled(settings.history_enabled);
         *guard = Arc::new(settings);
     }
 }

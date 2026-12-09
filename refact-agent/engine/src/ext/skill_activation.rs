@@ -20,7 +20,7 @@ use crate::app_state::AppState;
 use crate::chat::types::ChatSession;
 use crate::ext::config_dirs::{get_skill_roots, get_skill_roots_for_projects, skill_project_dirs};
 use crate::worktrees::scope::ExecutionScope;
-use crate::integrations::mcp::mcp_skills::{self, RemoteSkill};
+use crate::wiring::integrations::mcp_skills::{self, RemoteSkill};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -189,7 +189,7 @@ fn render(
 /// Engine-owned startup route. This is selected by the existing chat entry
 /// point, not by a skill manifest, activation pin, argument, or user message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct StartupWorkflow(&'static str);
+pub struct StartupWorkflow(&'static str);
 
 impl StartupWorkflow {
     /// Called by Refact's mode dispatch after it has selected a mode. Selection
@@ -654,7 +654,7 @@ pub(crate) async fn refresh_chat_skills_with_startup(
     refresh_chat_skills_for_generation(app, session, startup, None).await;
 }
 
-pub(crate) async fn refresh_chat_skills_for_generation(
+pub async fn refresh_chat_skills_for_generation(
     app: &AppState,
     session: &Arc<Mutex<ChatSession>>,
     startup: Option<StartupWorkflow>,

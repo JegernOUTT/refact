@@ -162,7 +162,7 @@ async fn project_skill_roots(
     roots
 }
 
-pub(crate) async fn skill_project_dirs(
+pub async fn skill_project_dirs(
     app: &AppState,
     scope: Option<&crate::worktrees::scope::ExecutionScope>,
 ) -> Vec<std::path::PathBuf> {
