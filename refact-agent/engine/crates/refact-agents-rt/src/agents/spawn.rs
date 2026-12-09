@@ -4200,6 +4200,11 @@ async fn accept_with_ownership(
     // Dropped instead of released (the queued run cancelled or panicking), the
     // lease still hands the chat's queue back to the agent's durable queue.
     lease.hand_off_on_drop(app, chat_id, Some(&old.agent_id));
+    if live_session.is_none() {
+        // Opened here rather than by the chat's open path: reconciled as an open
+        // is, so background jobs a restart orphaned are reported to the run.
+        crate::chat::delivery::report_orphaned_jobs(app, &session_arc).await;
+    }
     Ok(AcceptedOwnership {
         record,
         abort,
@@ -4284,9 +4289,9 @@ async fn release_ownership(
     lease: &mut Option<RunnerLeaseGuard>,
 ) {
     if let Some(mut lease) = lease.take() {
-        lease.release().await;
         // What reached the chat while it was owned goes to the agent's queue.
-        crate::chat::delivery::hand_off_released_runner_chat(app, chat_id, Some(agent_id)).await;
+        lease.hand_off_on_drop(app, chat_id, Some(agent_id));
+        lease.release_and_hand_back().await;
     }
 }
 

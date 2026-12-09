@@ -1290,6 +1290,7 @@ impl ChatSession {
             instant_enrichment_epoch: 0,
             instant_enrichment_results: VecDeque::new(),
             runner_lease: None,
+            runner_custody: Default::default(),
             runner_message_digest: None,
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
@@ -1502,6 +1503,7 @@ impl ChatSession {
             instant_enrichment_epoch: 0,
             instant_enrichment_results: VecDeque::new(),
             runner_lease: None,
+            runner_custody: Default::default(),
             runner_message_digest: None,
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
@@ -2994,7 +2996,13 @@ impl ChatSession {
         }
         self.refresh_runner_history()?;
         self.runner_lease = Some((token.clone(), abort));
+        self.runner_custody.epoch += 1;
         Ok(token)
+    }
+
+    /// The number of runner claims this chat has seen (see `RunnerCustody`).
+    pub fn runner_epoch(&self) -> u64 {
+        self.runner_custody.epoch
     }
 
     pub fn release_runner(&mut self, token: &str) {
@@ -4466,6 +4474,25 @@ impl ChatSession {
         while self.dropped_deliveries.len() > retention {
             self.dropped_deliveries.pop_front();
         }
+    }
+
+    /// Removes the chat's copy of delivery `id` once it was moved into its
+    /// agent's durable queue, where it lives on. Unlike a cancellation, nothing
+    /// refuses the move. Returns whether the chat still had it.
+    pub(crate) fn take_transferred_delivery(&mut self, id: &str) -> bool {
+        let Some(index) = self
+            .pending_deliveries
+            .iter()
+            .position(|pending| pending.id == id)
+        else {
+            return false;
+        };
+        self.pending_deliveries.remove(index);
+        self.delivery_capacity.notify_waiters();
+        self.record_dropped_delivery(id.to_string(), DeliveryStatus::Failed);
+        self.emit_queue_update();
+        self.mark_persisted_runtime_changed();
+        true
     }
 
     /// Truthful lifecycle of a delivery id from this session's point of view.

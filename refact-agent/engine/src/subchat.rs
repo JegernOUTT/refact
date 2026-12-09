@@ -196,7 +196,15 @@ async fn import_runner_local_deliveries(
     let Some(session) = session else {
         return;
     };
-    let deliveries = session.lock().await.pending_deliveries.clone();
+    // Edits of the queue wait for the move (see `update_pending_delivery_in_chat`).
+    let transfer = session.lock().await.runner_custody.transfer.clone();
+    let _transfer = transfer.lock().await;
+    let (deliveries, epoch) = {
+        let live = session.lock().await;
+        (live.pending_deliveries.clone(), live.runner_epoch())
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    crate::chat::test_gates::pass("runner_import", chat_id).await;
     for mut delivery in deliveries {
         // A tool job's envelope carries a reference, not its result: the runner
         // resolves it through the audited landing instead (see
@@ -223,11 +231,17 @@ async fn import_runner_local_deliveries(
         delivery.after_tool_call_id = None;
         let id = delivery.id.clone();
         match app.agents.enqueue_delivery(agent_id, delivery).await {
-            Ok(_) => {
-                let _ = session
-                    .lock()
-                    .await
-                    .update_pending_delivery(&id, None, true);
+            Ok(outcome) => {
+                // Moved only while no other claim of the chat came meanwhile.
+                crate::chat::delivery::settle_moved_delivery(
+                    app,
+                    &session,
+                    agent_id,
+                    &id,
+                    outcome == refact_chat_api::DeliveryOutcome::Queued,
+                    |live| !live.closed && live.runner_epoch() == epoch,
+                )
+                .await;
             }
             Err(error) => warn!(%agent_id, %id, %error, "Failed to import runner local delivery"),
         }
@@ -2582,9 +2596,11 @@ async fn refresh_context_window_for_thread(
 }
 
 /// Acknowledges what the runner's history `messages` holds once the chat's
-/// snapshot holding it is committed to disk: the agent's queued mail is
-/// consumed, and the chat's tool-job envelopes the runner landed are settled
-/// (removed, and their jobs acknowledged). Before that commit, or when it fails
+/// committed history is shown to hold it: the agent's queued mail is consumed,
+/// and the chat's tool-job envelopes the runner landed are settled (removed, and
+/// their jobs acknowledged). Proof is the committed snapshot itself, never its
+/// version alone: what a newer snapshot lacks (an edit took it out before the
+/// writer captured it) is not acknowledged. Before that commit, or when it fails
 /// (a save failure, a backing conflict), nothing is acknowledged: the mail stays
 /// claimable and each job keeps its result for whoever owns the chat next.
 /// Returns whether everything held was acknowledged.
@@ -2621,23 +2637,41 @@ pub async fn acknowledge_saved_runner_deliveries(
     };
     let mut acknowledged = true;
     if !mail.is_empty() || !envelopes.is_empty() {
+        let ids = mail
+            .iter()
+            .cloned()
+            .chain(envelopes.iter().map(|envelope| envelope.id.clone()))
+            .collect::<Vec<_>>();
         let committed = match session.as_ref() {
-            Some(session) => crate::chat::trajectories::wait_for_saved_snapshot(app, session).await,
+            Some(session) => {
+                crate::chat::trajectories::committed_deliveries(app, session, &ids).await
+            }
             None => Err("Runner chat is no longer open".to_string()),
         };
         match committed {
-            Ok(()) => {
-                for id in mail {
-                    if let Err(error) = app.agents.consume_delivery(agent_id, &id).await {
+            Ok(durable) => {
+                for id in mail.iter().filter(|id| durable.contains(*id)) {
+                    if let Err(error) = app.agents.consume_delivery(agent_id, id).await {
                         warn!(%agent_id, %id, %error, "Failed to mark durable runner delivery consumed");
                         acknowledged = false;
                     }
                 }
+                let durable_envelopes = envelopes
+                    .iter()
+                    .filter(|envelope| durable.contains(&envelope.id))
+                    .cloned()
+                    .collect::<Vec<_>>();
                 if let Some(session) = session.as_ref() {
                     crate::chat::tool_job_delivery::settle_runner_landed_envelopes(
-                        app, session, &envelopes,
+                        app,
+                        session,
+                        &durable_envelopes,
                     )
                     .await;
+                }
+                if durable.len() < ids.len() {
+                    warn!(%agent_id, %chat_id, "Runner deliveries the committed history lacks stay unacknowledged");
+                    acknowledged = false;
                 }
             }
             Err(error) => {
@@ -2963,8 +2997,8 @@ async fn run_subchat_with_lease_body(
 }
 
 /// Lets the chat go: releases this runner's lease on it, then hands back what
-/// reached the chat while the runner held it. Only a runner that holds the
-/// lease hands anything back; nothing else's chat is touched.
+/// reached the chat while the runner held it, unless another claim of the chat
+/// came since. Cancelled at any await, the guard's drop finishes both.
 pub(crate) async fn release_runner_chat(
     app: &AppState,
     chat_id: &str,
@@ -2974,13 +3008,10 @@ pub(crate) async fn release_runner_chat(
     let Some(mut guard) = runner_guard.take() else {
         return;
     };
-    guard.release().await;
-    crate::chat::delivery::hand_off_released_runner_chat(
-        app,
-        chat_id,
-        config.background_agent_id.as_deref(),
-    )
-    .await;
+    if guard.hand_off.is_none() {
+        guard.hand_off_on_drop(app, chat_id, config.background_agent_id.as_deref());
+    }
+    guard.release_and_hand_back().await;
 }
 
 async fn run_subchat_with_lease_scoped(
@@ -3253,13 +3284,20 @@ async fn run_subchat_with_lease_scoped(
 pub struct RunnerLeaseGuard {
     session: Arc<AMutex<crate::chat::types::ChatSession>>,
     token: String,
-    /// Where the chat goes back should this lease be dropped rather than
-    /// released (`hand_off_on_drop`).
+    /// The chat's runner claim this lease is (`ChatSession::runner_epoch`): what
+    /// it hands back, it hands back only while no later claim of the chat exists.
+    epoch: u64,
+    /// The lease was let go; what may remain is its hand-back.
+    released: bool,
+    /// Where the chat goes back once the lease is gone (`hand_off_on_drop`). It
+    /// stays armed until the hand-back has run to its end, so a release cancelled
+    /// at any await leaves the guard's drop to finish it.
     hand_off: Option<RunnerHandOff>,
 }
 
 /// A chat to hand back (`hand_off_released_runner_chat`) once its runner's
 /// lease is gone.
+#[derive(Clone)]
 struct RunnerHandOff {
     app: AppState,
     chat_id: String,
@@ -3267,13 +3305,32 @@ struct RunnerHandOff {
 }
 
 impl RunnerHandOff {
-    async fn run(self) {
+    async fn run(&self, epoch: u64) {
         crate::chat::delivery::hand_off_released_runner_chat(
             &self.app,
             &self.chat_id,
             self.agent_id.as_deref(),
+            epoch,
         )
         .await;
+    }
+
+    /// Runs the hand-back on its own task. A guard dropped outside a runtime
+    /// cannot: the chat's queue then waits for its next owner, or its next open.
+    fn spawn(self, epoch: u64) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            tracing::warn!(
+                chat_id = %self.chat_id,
+                "Dropped runner's chat not handed back: dropped outside a runtime"
+            );
+            return;
+        }
+        if let Err(error) = crate::agents::spawn_owners::track_spawn_owner(
+            async move { self.run(epoch).await },
+            true,
+        ) {
+            tracing::error!(%error, "Dropped runner's chat hand-back registration failed");
+        }
     }
 }
 
@@ -3302,6 +3359,8 @@ impl RunnerLeaseGuard {
         Ok(Self {
             session: session_arc.clone(),
             token,
+            epoch: session.runner_epoch(),
+            released: false,
             hand_off: None,
         })
     }
@@ -3317,52 +3376,91 @@ impl RunnerLeaseGuard {
         });
     }
 
-    /// Lets the chat go; whoever releases it hands it back.
+    /// Lets the chat go without handing it back, for an owner that hands it back
+    /// itself. Cancelled before the lease is let go, the guard's drop does both.
     pub async fn release(&mut self) {
-        self.hand_off = None;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::chat::test_gates::pass("lease_release", &self.token).await;
         self.session.lock().await.release_runner(&self.token);
+        self.released = true;
+        self.hand_off = None;
+    }
+
+    /// Lets the chat go and hands it back (`hand_off_on_drop`). Cancelled at any
+    /// await, the guard's drop finishes what is left: the lease, then the
+    /// hand-back.
+    pub async fn release_and_hand_back(&mut self) {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::chat::test_gates::pass("lease_release", &self.token).await;
+        self.session.lock().await.release_runner(&self.token);
+        self.released = true;
+        if let Some(hand_off) = self.hand_off.clone() {
+            hand_off.run(self.epoch).await;
+        }
+        self.hand_off = None;
     }
 }
 
+/// A guard is normally let go by `release_and_hand_back`; dropped instead (its
+/// run cancelled, failed early or panicked), it lets the lease go and hands the
+/// chat back itself, on a task of the current runtime. Constraint: dropped
+/// outside any runtime, it still lets the lease go (on a thread of its own if
+/// the chat is busy), but cannot hand the chat back; its queue then waits for
+/// the chat's next owner or open.
 impl Drop for RunnerLeaseGuard {
     fn drop(&mut self) {
-        // Only a lease this guard still held hands anything back.
         let hand_off = self.hand_off.take();
+        let epoch = self.epoch;
+        if self.released {
+            // Only the hand-back of a cancelled release is left.
+            if let Some(hand_off) = hand_off {
+                hand_off.spawn(epoch);
+            }
+            return;
+        }
         if let Ok(mut session) = self.session.try_lock() {
+            // Only a lease this guard still held hands anything back.
             let held = session.runner_owned_by(Some(&self.token));
             session.release_runner(&self.token);
             drop(session);
             if let Some(hand_off) = hand_off.filter(|_| held) {
-                if tokio::runtime::Handle::try_current().is_err() {
-                    tracing::warn!(
-                        chat_id = %hand_off.chat_id,
-                        "Dropped runner's chat not handed back: no runtime"
-                    );
-                } else if let Err(error) =
-                    crate::agents::spawn_owners::track_spawn_owner(hand_off.run(), true)
-                {
-                    tracing::error!(%error, "Dropped runner's chat hand-off registration failed");
+                hand_off.spawn(epoch);
+            }
+            return;
+        }
+        let session = self.session.clone();
+        let token = self.token.clone();
+        if tokio::runtime::Handle::try_current().is_err() {
+            if let Some(hand_off) = hand_off {
+                tracing::warn!(
+                    chat_id = %hand_off.chat_id,
+                    "Dropped runner's chat not handed back: dropped outside a runtime"
+                );
+            }
+            // No task to wait for the busy chat on: a thread of its own does.
+            if let Err(error) = std::thread::Builder::new()
+                .name("runner-lease-release".into())
+                .spawn(move || session.blocking_lock().release_runner(&token))
+            {
+                tracing::error!(%error, "Runner lease release thread failed to start");
+            }
+            return;
+        }
+        if let Err(error) = crate::agents::spawn_owners::track_spawn_owner(
+            async move {
+                let held = {
+                    let mut session = session.lock().await;
+                    let held = session.runner_owned_by(Some(&token));
+                    session.release_runner(&token);
+                    held
+                };
+                if let Some(hand_off) = hand_off.filter(|_| held) {
+                    hand_off.run(epoch).await;
                 }
-            }
-        } else {
-            let session = self.session.clone();
-            let token = self.token.clone();
-            if let Err(error) = crate::agents::spawn_owners::track_spawn_owner(
-                async move {
-                    let held = {
-                        let mut session = session.lock().await;
-                        let held = session.runner_owned_by(Some(&token));
-                        session.release_runner(&token);
-                        held
-                    };
-                    if let Some(hand_off) = hand_off.filter(|_| held) {
-                        hand_off.run().await;
-                    }
-                },
-                true,
-            ) {
-                tracing::error!(%error, "Runner lease cleanup registration failed");
-            }
+            },
+            true,
+        ) {
+            tracing::error!(%error, "Runner lease cleanup registration failed");
         }
     }
 }
@@ -3527,6 +3625,8 @@ pub async fn install_stateful_subchat_session(
         Some(RunnerLeaseGuard {
             session: session_arc.clone(),
             token,
+            epoch: session.runner_epoch(),
+            released: false,
             hand_off: None,
         })
     };
@@ -6498,6 +6598,10 @@ pub(crate) mod lazy_mcp_fixture {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "subchat_handback_tests.rs"]
+mod handback_tests;
 
 #[cfg(test)]
 mod subchat_tests {

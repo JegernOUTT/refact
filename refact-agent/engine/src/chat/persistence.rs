@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::future::Future;
 use std::io::{self, BufWriter, Read, Write};
@@ -91,6 +91,8 @@ type Capture = Box<dyn Fn() -> CaptureFuture + Send + Sync>;
 pub(super) struct SnapshotView {
     pub version: u64,
     pub encode: Encoder,
+    /// Stable delivery ids of the messages this snapshot writes.
+    pub delivery_ids: Arc<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -120,6 +122,8 @@ struct DirtyState {
     saved: Option<u64>,
     pending_since: Option<u64>,
     failure: Option<Failure>,
+    /// The version and delivery ids of the last snapshot known to be on disk.
+    committed: Option<(u64, Arc<HashSet<String>>)>,
 }
 
 impl DirtyState {
@@ -171,6 +175,20 @@ impl Source {
 
     pub(super) fn subscribe(&self) -> watch::Receiver<Status> {
         self.0.status.subscribe()
+    }
+
+    /// The version and stable delivery ids of the last snapshot this writer
+    /// committed to disk (or bound over, clean): what a commit proves is held.
+    pub(super) fn committed_deliveries(&self) -> Option<(u64, Arc<HashSet<String>>)> {
+        self.0.state.lock().unwrap().committed.clone()
+    }
+
+    /// Records what the file this writer was bound over, clean, holds.
+    pub(super) fn seed_committed_deliveries(&self, version: u64, ids: Arc<HashSet<String>>) {
+        let mut state = self.0.state.lock().unwrap();
+        if state.saved == Some(version) && state.committed.is_none() {
+            state.committed = Some((version, ids));
+        }
     }
 
     fn publish_status(&self) -> Status {
@@ -327,6 +345,7 @@ impl Registry {
             saved: saved.then_some(version),
             pending_since: (!saved).then(time_ms),
             failure: None,
+            committed: None,
         };
         let (status, _) = watch::channel(state.status(&id));
         let source = Source(Arc::new(Incarnation {
@@ -488,9 +507,11 @@ async fn run_source(registry: std::sync::Weak<RegistryInner>, key: SourceKey, sl
         };
         drop(wake);
         closing_attempted |= closing;
+        let mut written_ids = None;
         let (version, result) = match captured {
             Some(view) if view.version >= status.live_version => {
                 let version = view.version;
+                written_ids = Some(view.delivery_ids.clone());
                 let (tx, mut rx) = oneshot::channel();
                 let root = key.root.clone();
                 let source = source.clone();
@@ -548,6 +569,9 @@ async fn run_source(registry: std::sync::Weak<RegistryInner>, key: SourceKey, sl
             match result {
                 Ok(()) => {
                     state.saved = Some(version);
+                    if let Some(ids) = written_ids.take() {
+                        state.committed = Some((version, ids));
+                    }
                     state.live = state.live.max(version);
                     state.failure = None;
                     if state.saved == Some(state.live) {

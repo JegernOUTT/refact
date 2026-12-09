@@ -1,0 +1,512 @@
+//! Hand-back of a runner's chat and settlement of what the runner took: the
+//! interleavings a release, an import or a commit can cross, each forced with a
+//! gate (`crate::chat::test_gates`) at the point the race needs.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::Mutex as AMutex;
+
+use crate::app_state::AppState;
+use crate::call_validation::ChatMessage;
+use crate::chat::test_gates;
+use crate::chat::types::ChatSession;
+use refact_chat_api::{PendingDelivery, PushMode};
+
+use super::{RunnerLeaseGuard, SubchatConfig, ToolsPolicy};
+
+const WAIT: Duration = Duration::from_secs(20);
+
+async fn bounded<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(WAIT, future)
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {what}"))
+}
+
+fn note(text: &str) -> PendingDelivery {
+    PendingDelivery::new(
+        vec![ChatMessage::new("user".into(), text.into())],
+        PushMode::Append,
+        "test",
+        true,
+    )
+}
+
+fn has_text(messages: &[ChatMessage], text: &str) -> bool {
+    messages
+        .iter()
+        .any(|message| message.content.content_text_only() == text)
+}
+
+struct OwnedChild {
+    _temp: tempfile::TempDir,
+    app: AppState,
+    session: Arc<AMutex<ChatSession>>,
+    agent_id: String,
+    config: SubchatConfig,
+    guard: RunnerLeaseGuard,
+}
+
+/// A background child running in this engine whose run holds its chat (`guard`),
+/// with nothing queued yet.
+async fn owned_child(chat: &'static str) -> OwnedChild {
+    let (temp, app, session, _receipt) =
+        crate::chat::tool_job_delivery::tests::policy_race_fixture(chat).await;
+    session.lock().await.pending_deliveries.clear();
+    let (agent, _, _) = app
+        .agents
+        .create(crate::agents::types::CreateAgentRequest {
+            parent_chat_id: format!("{chat}-parent"),
+            parent_root_chat_id: None,
+            parent_tool_call_id: None,
+            kind: crate::agents::types::BgAgentKind::Subagent,
+            config_name: "subagent".into(),
+            title: chat.into(),
+            prompt: "test".into(),
+            target_files: vec![],
+            model: "model".into(),
+            model_type: None,
+            goal_summary: None,
+            plan_present: false,
+            worktree_id: None,
+            worktree_branch: None,
+        })
+        .await
+        .unwrap();
+    app.agents
+        .mark_running(&agent.agent_id, chat.into())
+        .await
+        .unwrap();
+    let mut config = super::test_support::minimal_config(chat, &format!("{chat}-parent"));
+    config.parent_id = None;
+    config.root_chat_id = None;
+    config.link_type = None;
+    config.model = "model".into();
+    config.tools = ToolsPolicy::Only(vec!["cat".into()]);
+    config.background_agent_id = Some(agent.agent_id.clone());
+    config.abort_flag = Some(Arc::new(AtomicBool::new(false)));
+    config.runner_lease_token = Some(format!("{chat}-runner"));
+    app.agent_executions
+        .remember_config(&agent.agent_id, config.clone());
+    let mut guard = {
+        let mut live = session.lock().await;
+        RunnerLeaseGuard::claim(&session, &mut live, &config).unwrap()
+    };
+    guard.hand_off_on_drop(&app, chat, Some(&agent.agent_id));
+    OwnedChild {
+        _temp: temp,
+        app,
+        session,
+        agent_id: agent.agent_id,
+        config,
+        guard,
+    }
+}
+
+/// Whether the agent's durable queue (its pending deliveries or its follow-up
+/// input for the next run) holds `id`.
+async fn durably_queued(app: &AppState, agent_id: &str, id: &str) -> bool {
+    let record = app.agents.get_any(agent_id).await.unwrap();
+    record
+        .pending_deliveries
+        .iter()
+        .chain(&record.followups)
+        .any(|pending| pending.id == id)
+}
+
+fn queued_here(session: &ChatSession, id: &str) -> bool {
+    session
+        .pending_deliveries
+        .iter()
+        .any(|pending| pending.id == id)
+}
+
+/// Lets a spawned edit of the chat's queue run inside a held move: it either
+/// finishes there, or waits for the move to end (`delivery_update_waits`).
+async fn edit_reached_the_move<T>(
+    edit: &tokio::task::JoinHandle<T>,
+    waiting: &Arc<tokio::sync::Notify>,
+) {
+    bounded("the edit ran, or waits for the move", async {
+        loop {
+            if edit.is_finished() {
+                return;
+            }
+            if tokio::time::timeout(Duration::from_millis(5), waiting.notified())
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_sealed_agents_chat_hands_its_local_queue_back_as_follow_up_input() {
+    let chat = "sealed-hand-back";
+    let child = owned_child(chat).await;
+    let OwnedChild {
+        app,
+        session,
+        agent_id,
+        config,
+        guard,
+        _temp,
+    } = child;
+    // The run's final drain seals the agent's delivery turn.
+    let mut history = session.lock().await.messages.clone();
+    {
+        let live = session.lock().await;
+        super::append_authorized_runner_batch(
+            &app,
+            &agent_id,
+            chat,
+            config.runner_lease_token.as_deref(),
+            Some((&session, &*live)),
+            true,
+            true,
+            &mut history,
+        )
+        .await
+        .unwrap();
+    }
+    // An ordinary delivery reaches the chat's own queue after that drain.
+    let late = note("After the last import.");
+    let late_id = late.id.clone();
+    session.lock().await.enqueue_delivery(late).unwrap();
+
+    super::release_runner_chat(&app, chat, &config, &mut Some(guard)).await;
+
+    // It is the agent's follow-up input for its next run, and no longer the chat's.
+    let record = app.agents.get_any(&agent_id).await.unwrap();
+    assert!(
+        record.followups.iter().any(|pending| pending.id == late_id),
+        "the delivery became follow-up input: {:?}",
+        record.followups
+    );
+    assert!(!queued_here(&*session.lock().await, &late_id));
+    assert!(!session.lock().await.has_runner_lease());
+}
+
+#[tokio::test]
+async fn cancelling_a_delivery_while_the_runner_imports_it_never_resurrects_it() {
+    let chat = "cancel-during-import";
+    let OwnedChild {
+        app,
+        session,
+        agent_id,
+        guard,
+        _temp,
+        ..
+    } = owned_child(chat).await;
+    let moving = note("Cancel me while I move.");
+    let id = moving.id.clone();
+    session.lock().await.enqueue_delivery(moving).unwrap();
+    let history = session.lock().await.messages.clone();
+
+    // The runner's import is held after it picked the delivery to move.
+    let (entered, release) = test_gates::arm("runner_import", chat);
+    let import = tokio::spawn({
+        let (app, agent_id) = (app.clone(), agent_id.clone());
+        async move {
+            super::import_runner_local_deliveries(&app, &agent_id, chat, &history).await;
+        }
+    });
+    bounded("the import picked the delivery", entered.notified()).await;
+    let (waiting, _) = test_gates::arm("delivery_update_waits", chat);
+    let cancel = tokio::spawn({
+        let (app, id) = (app.clone(), id.clone());
+        async move {
+            crate::chat::delivery::update_pending_delivery_in_chat(app, chat, &id, None, true).await
+        }
+    });
+    edit_reached_the_move(&cancel, &waiting).await;
+    release.notify_one();
+    bounded("the import ended", import).await.unwrap();
+    let cancelled = bounded("the cancellation ended", cancel).await.unwrap();
+
+    // The cancellation succeeded, so the delivery is nowhere: not in the chat,
+    // and not in the agent's durable queue, where the run would take it.
+    assert!(cancelled.is_ok(), "{cancelled:?}");
+    assert!(!queued_here(&*session.lock().await, &id));
+    assert!(
+        !durably_queued(&app, &agent_id, &id).await,
+        "a cancelled delivery was moved into the agent's queue"
+    );
+    drop(guard);
+}
+
+#[tokio::test]
+async fn cancelling_a_delivery_while_the_chat_is_handed_back_never_resurrects_it() {
+    let chat = "cancel-during-hand-back";
+    let OwnedChild {
+        app,
+        session,
+        agent_id,
+        config,
+        guard,
+        _temp,
+    } = owned_child(chat).await;
+    let moving = note("Cancel me while I am handed back.");
+    let id = moving.id.clone();
+    session.lock().await.enqueue_delivery(moving).unwrap();
+
+    // The run lets the chat go; its hand-back is held after it picked the delivery.
+    let (entered, release) = test_gates::arm("hand_back", chat);
+    let releasing = tokio::spawn({
+        let app = app.clone();
+        async move {
+            super::release_runner_chat(&app, chat, &config, &mut Some(guard)).await;
+        }
+    });
+    bounded("the hand-back picked the delivery", entered.notified()).await;
+    let (waiting, _) = test_gates::arm("delivery_update_waits", chat);
+    let cancel = tokio::spawn({
+        let (app, id) = (app.clone(), id.clone());
+        async move {
+            crate::chat::delivery::update_pending_delivery_in_chat(app, chat, &id, None, true).await
+        }
+    });
+    edit_reached_the_move(&cancel, &waiting).await;
+    release.notify_one();
+    bounded("the release ended", releasing).await.unwrap();
+    let cancelled = bounded("the cancellation ended", cancel).await.unwrap();
+
+    assert!(cancelled.is_ok(), "{cancelled:?}");
+    assert!(!queued_here(&*session.lock().await, &id));
+    assert!(
+        !durably_queued(&app, &agent_id, &id).await,
+        "a cancelled delivery was handed to the agent's queue"
+    );
+}
+
+#[tokio::test]
+async fn a_hand_back_crossing_a_new_acceptance_leaves_the_new_owner_its_queue() {
+    let chat = "hand-back-vs-acceptance";
+    let OwnedChild {
+        app,
+        session,
+        agent_id,
+        config,
+        guard,
+        _temp,
+    } = owned_child(chat).await;
+    let waiting = note("Queued for whoever owns the chat.");
+    let id = waiting.id.clone();
+    session.lock().await.enqueue_delivery(waiting).unwrap();
+
+    let (entered, release) = test_gates::arm("hand_back", chat);
+    let releasing = tokio::spawn({
+        let app = app.clone();
+        async move {
+            super::release_runner_chat(&app, chat, &config, &mut Some(guard)).await;
+        }
+    });
+    bounded("the old run's hand-back started", entered.notified()).await;
+    // A new acceptance takes the chat before that hand-back moves anything.
+    let new_owner = session
+        .lock()
+        .await
+        .claim_runner("new-acceptance".into(), Arc::new(AtomicBool::new(false)))
+        .unwrap();
+    release.notify_one();
+    bounded("the old release ended", releasing).await.unwrap();
+
+    // The old hand-back moved nothing out from under the new owner.
+    assert!(
+        queued_here(&*session.lock().await, &id),
+        "the new owner's queue was emptied by the old run's hand-back"
+    );
+    assert!(!durably_queued(&app, &agent_id, &id).await);
+    assert!(session.lock().await.runner_owned_by(Some(&new_owner)));
+    session.lock().await.release_runner(&new_owner);
+}
+
+#[tokio::test]
+async fn runner_mail_is_consumed_only_once_a_committed_snapshot_holds_it() {
+    let chat = "mail-committed-proof";
+    let OwnedChild {
+        app,
+        session,
+        agent_id,
+        config,
+        guard,
+        _temp,
+    } = owned_child(chat).await;
+    let mail = note("Mail the run took.");
+    let mail_id = mail.id.clone();
+    crate::agents::delivery::deliver_to_agent(app.clone(), &agent_id, mail)
+        .await
+        .unwrap();
+    let ccx = Arc::new(AMutex::new(
+        crate::at_commands::at_commands::AtCommandsContext::new_from_app(
+            app.clone(),
+            4096,
+            1,
+            false,
+            vec![],
+            chat.into(),
+            None,
+            "model".into(),
+            None,
+            None,
+        )
+        .await,
+    ));
+    {
+        let mut ccx = ccx.lock().await;
+        ccx.background_agent_id = Some(agent_id.clone());
+        ccx.runner_delivery_lease = config.runner_lease_token.clone();
+    }
+    let before = session.lock().await.messages.clone();
+    let mut taken = before.clone();
+    super::drain_background_agent_inbox(&ccx, &mut taken).await;
+    assert!(has_text(&taken, "Mail the run took."));
+
+    // The chat's committed snapshot is a newer one that does not hold the mail
+    // (what the run took never reached it).
+    super::mirror_subchat_messages_into_session(&app, chat, &before).await;
+    session.lock().await.increment_version();
+    crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
+    super::acknowledge_saved_runner_deliveries(&app, &agent_id, chat, &taken).await;
+    assert!(
+        app.agents
+            .pending_deliveries(&agent_id)
+            .await
+            .iter()
+            .any(|pending| pending.id == mail_id),
+        "mail was consumed by a snapshot that does not hold it"
+    );
+
+    // Committed with the mail, it is consumed, once.
+    super::mirror_subchat_messages_into_session(&app, chat, &taken).await;
+    session.lock().await.increment_version();
+    crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
+    super::acknowledge_saved_runner_deliveries(&app, &agent_id, chat, &taken).await;
+    super::acknowledge_saved_runner_deliveries(&app, &agent_id, chat, &taken).await;
+    assert!(!app
+        .agents
+        .pending_deliveries(&agent_id)
+        .await
+        .iter()
+        .any(|pending| pending.id == mail_id));
+    assert_eq!(
+        app.agents.delivery_status(&agent_id, &mail_id).await,
+        refact_chat_api::DeliveryStatus::Consumed
+    );
+    drop(guard);
+}
+
+/// A stateful runner of no background agent holding a chat with a user's
+/// message queued for after its run.
+async fn runner_with_a_queued_message(
+    chat: &'static str,
+) -> (
+    tempfile::TempDir,
+    AppState,
+    Arc<AMutex<ChatSession>>,
+    SubchatConfig,
+    RunnerLeaseGuard,
+) {
+    let (temp, app, session, _receipt) =
+        crate::chat::tool_job_delivery::tests::policy_race_fixture(chat).await;
+    session.lock().await.pending_deliveries.clear();
+    let mut config = super::test_support::minimal_config(chat, &format!("{chat}-parent"));
+    config.runner_lease_token = Some(format!("{chat}-runner"));
+    config.abort_flag = Some(Arc::new(AtomicBool::new(false)));
+    let mut guard = {
+        let mut live = session.lock().await;
+        RunnerLeaseGuard::claim(&session, &mut live, &config).unwrap()
+    };
+    guard.hand_off_on_drop(&app, chat, None);
+    session
+        .lock()
+        .await
+        .enqueue_delivery(PendingDelivery::new(
+            vec![ChatMessage::new(
+                "user".into(),
+                "Answer after the run.".into(),
+            )],
+            PushMode::Append,
+            "user",
+            true,
+        ))
+        .unwrap();
+    (temp, app, session, config, guard)
+}
+
+#[tokio::test]
+async fn a_release_cancelled_while_it_waits_for_the_chat_still_hands_the_chat_back() {
+    let chat = "release-cancelled";
+    let (_temp, app, session, config, guard) = runner_with_a_queued_message(chat).await;
+    let token = config.runner_lease_token.clone().unwrap();
+    // The run's release is cancelled at its first wait.
+    let (entered, _release) = test_gates::arm("lease_release", &token);
+    let releasing = tokio::spawn({
+        let app = app.clone();
+        async move {
+            super::release_runner_chat(&app, chat, &config, &mut Some(guard)).await;
+        }
+    });
+    bounded("the release reached its wait", entered.notified()).await;
+    releasing.abort();
+    let _ = releasing.await;
+
+    // The lease is let go all the same, and the chat takes its queue as an idle
+    // chat does.
+    bounded("the cancelled release handed the chat back", async {
+        loop {
+            {
+                let live = session.lock().await;
+                if !live.has_runner_lease() && has_text(&live.messages, "Answer after the run.") {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+#[test]
+fn a_lease_dropped_outside_a_runtime_on_a_busy_chat_is_released_without_a_panic() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let session = Arc::new(AMutex::new(ChatSession::new(
+        "dropped-outside-a-runtime".into(),
+    )));
+    let mut config = super::test_support::minimal_config("dropped-outside-a-runtime", "parent");
+    config.runner_lease_token = Some("outside-runtime-runner".into());
+    config.abort_flag = Some(Arc::new(AtomicBool::new(false)));
+    let guard = runtime.block_on(async {
+        let mut live = session.lock().await;
+        RunnerLeaseGuard::claim(&session, &mut live, &config).unwrap()
+    });
+    // Something holds the chat when the guard goes.
+    let held = runtime.block_on(session.clone().lock_owned());
+    let dropped = std::thread::spawn(move || drop(guard)).join();
+    assert!(
+        dropped.is_ok(),
+        "dropping a lease outside a runtime panicked"
+    );
+    drop(held);
+    // The lease is let go once the chat is free.
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        if !session.blocking_lock().has_runner_lease() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dropped lease was never released"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(runtime);
+}

@@ -62,6 +62,7 @@ impl Gate {
                                 wait.recv_timeout(BOUND).unwrap();
                                 encode(version)(out)
                             }),
+                            delivery_ids: Default::default(),
                         })
                     })
                 },

@@ -302,6 +302,20 @@ pub enum WorkerRestoreAuthority {
     RetiredHistorical,
 }
 
+/// What fences a chat's queued deliveries against the runners that own the chat
+/// in turn.
+#[derive(Default)]
+pub struct RunnerCustody {
+    /// Counts runner claims of the chat: a runner hands its chat back only while
+    /// no later claim has been made.
+    pub(crate) epoch: u64,
+    /// Held across a move of the chat's queued deliveries into its agent's
+    /// durable queue (a runner's import, a released chat's hand-back), and across
+    /// an edit of a queued delivery, so that the edit finds the delivery in
+    /// exactly one of the two queues.
+    pub transfer: Arc<tokio::sync::Mutex<()>>,
+}
+
 pub struct ChatSession {
     pub worker_restore_authority: WorkerRestoreAuthority,
     pub(crate) settings: std::sync::Mutex<super::handlers::instant_settings::SettingsState>,
@@ -327,6 +341,8 @@ pub struct ChatSession {
     pub turn_origin: Option<refact_chat_history::history_gates::TurnOrigin>,
     pub goal_wake_turn: bool,
     pub runner_lease: Option<(String, Arc<AtomicBool>)>,
+    /// Claims of this chat by runners, and moves of its queue (see `RunnerCustody`).
+    pub runner_custody: RunnerCustody,
     pub(crate) runner_message_digest: Option<[u8; 32]>,
     pub recovery_policy_source: refact_core::recovery::RecoveryPolicySource,
     pub recovery_notify: Arc<Notify>,

@@ -1577,3 +1577,63 @@ async fn a_delivery_queued_in_an_owned_child_can_be_cancelled_before_the_run_tak
     assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
     assert!(!has_text(&child.resumed_with.lock().await, "Local note."));
 }
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn a_child_resumed_unloaded_after_a_restart_reports_the_jobs_the_restart_orphaned() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "orphan-reconcile-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let child_chat_id = completed.child_chat_id.clone().unwrap();
+    // The child's saved history ends with the receipt of a background job that
+    // the engine before a restart accepted: this engine does not know the job.
+    let (thread, mut messages) = {
+        let live = session.lock().await;
+        (live.thread.clone(), live.messages.clone())
+    };
+    messages.extend(crate::chat::tool_job_test_support::orphaned_job_messages(
+        &child_chat_id,
+        "shell",
+        "orphaned-call",
+        "orphaned-turn",
+        "orphaned-job",
+    ));
+    // After the restart the child is not loaded.
+    app.chat.sessions.write().await.remove(&child_chat_id);
+    drop(session);
+    save_trajectory_as(app.gcx.clone(), &thread, &messages).await;
+
+    let (queued, start) = accept_queued_run(&app, parent_id, &completed, "Go on.", false)
+        .await
+        .unwrap();
+    // Taking the unloaded child opened it from its saved trajectory, reconciled
+    // as any open is: the orphaned job is reported to the run that owns it.
+    let reopened = session_of(&app, &child_chat_id).await;
+    assert!(reopened.lock().await.has_runner_lease());
+    let reported = |pending: &PendingDelivery| {
+        pending.source == crate::chat::tool_job_test_support::ORPHAN_NOTICE_SOURCE
+    };
+    let in_chat = reopened
+        .lock()
+        .await
+        .pending_deliveries
+        .iter()
+        .any(reported);
+    let in_queue = app
+        .agents
+        .pending_deliveries(&completed.agent_id)
+        .await
+        .iter()
+        .any(reported);
+    assert!(
+        in_chat || in_queue,
+        "the orphaned job was never reported to the resumed run"
+    );
+    start.send(()).unwrap();
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+    assert_eq!(child.attempts.load(Ordering::SeqCst), 2);
+}

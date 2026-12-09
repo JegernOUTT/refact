@@ -772,6 +772,205 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_landed_result_is_settled_only_once_a_committed_snapshot_holds_it() {
+        let chat = "landed-result-settlement";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        let is_result = |message: &ChatMessage| {
+            message
+                .content
+                .content_text_only()
+                .contains("native race result")
+        };
+        let envelope_queued = |session: &super::super::types::ChatSession| {
+            session
+                .pending_deliveries
+                .iter()
+                .any(|pending| pending.deferred_job.is_some())
+        };
+        // A runner landed the result in its history, saved that history to the
+        // chat, and let the chat go before settling the envelope.
+        let lease = session
+            .lock()
+            .await
+            .claim_runner(
+                "landing-runner".into(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .unwrap();
+        let landed = land_deferred_jobs_for_runner(&app, &session, &lease).await;
+        assert_eq!(landed.len(), 1);
+        let mut with_result = session.lock().await.messages.clone();
+        with_result.extend(crate::chat::delivery::delivery_tail(&landed[0]));
+        crate::subchat::mirror_subchat_messages_into_session(&app, chat, &with_result).await;
+        session.lock().await.release_runner(&lease);
+        assert!(session.lock().await.messages.iter().any(|m| is_result(m)));
+
+        // The bridge sees the result in the history; before the writer captures
+        // that history, an edit takes the result out of it.
+        let (entered, release) = crate::chat::test_gates::arm("landed_settlement", chat);
+        let settling = tokio::spawn({
+            let (app, session) = (app.clone(), session.clone());
+            async move { land_deferred_jobs(&app, &session).await }
+        });
+        tokio::time::timeout(Duration::from_secs(20), entered.notified())
+            .await
+            .expect("the bridge found the landed result");
+        {
+            let mut live = session.lock().await;
+            let without: Vec<ChatMessage> = live
+                .messages
+                .iter()
+                .filter(|m| !is_result(m))
+                .cloned()
+                .collect();
+            live.replace_messages(without);
+        }
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(20), settling)
+            .await
+            .expect("the bridge pass ended")
+            .unwrap();
+        // A newer snapshot without the result settles nothing.
+        assert!(
+            envelope_queued(&*session.lock().await),
+            "the envelope was settled by a snapshot that does not hold its result"
+        );
+        assert!(app
+            .runtime
+            .tool_jobs
+            .background_terminal_ref(chat, &receipt.job_id)
+            .is_some());
+        assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 0);
+
+        // Committed with the result, it is settled exactly once, and never landed again.
+        session.lock().await.replace_messages(with_result.clone());
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
+        land_deferred_jobs(&app, &session).await;
+        land_deferred_jobs(&app, &session).await;
+        assert!(!envelope_queued(&*session.lock().await));
+        assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1);
+        assert_eq!(
+            session
+                .lock()
+                .await
+                .messages
+                .iter()
+                .filter(|m| is_result(m))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_agents_job_result_parked_behind_its_runners_last_step_lands_once_after_release() {
+        let chat = "released-agent-job-result";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        let is_result = |message: &ChatMessage| {
+            message
+                .content
+                .content_text_only()
+                .contains("native race result")
+        };
+        // A background child whose run holds the chat, its last step's tool call
+        // still open in the history it mirrors there.
+        let (agent, _, _) = app
+            .agents
+            .create(crate::agents::types::CreateAgentRequest {
+                parent_chat_id: "released-agent-parent".into(),
+                parent_root_chat_id: None,
+                parent_tool_call_id: None,
+                kind: crate::agents::types::BgAgentKind::Subagent,
+                config_name: "subagent".into(),
+                title: "released agent job".into(),
+                prompt: "test".into(),
+                target_files: vec![],
+                model: "model".into(),
+                model_type: None,
+                goal_summary: None,
+                plan_present: false,
+                worktree_id: None,
+                worktree_branch: None,
+            })
+            .await
+            .unwrap();
+        app.agents
+            .mark_running(&agent.agent_id, chat.into())
+            .await
+            .unwrap();
+        let mut config =
+            crate::subchat::test_support::minimal_config(chat, "released-agent-parent");
+        config.tools = crate::subchat::ToolsPolicy::Only(vec!["cat".into()]);
+        config.background_agent_id = Some(agent.agent_id.clone());
+        config.runner_lease_token = Some("released-agent-runner".into());
+        config.abort_flag = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        app.agent_executions
+            .remember_config(&agent.agent_id, config.clone());
+        let mut guard = {
+            let mut live = session.lock().await;
+            let mut step = ChatMessage::new("assistant".into(), String::new());
+            step.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+                "id": "runner-last-step",
+                "type": "function",
+                "function": {"name": "cat", "arguments": "{}"},
+            }))
+            .unwrap()]);
+            live.add_message(step);
+            Some(crate::subchat::RunnerLeaseGuard::claim(&session, &mut live, &config).unwrap())
+        };
+        if let Some(guard) = guard.as_mut() {
+            guard.hand_off_on_drop(&app, chat, Some(&agent.agent_id));
+        }
+        // The job's result comes behind that step: the bridge parks it, and the
+        // runner takes no further boundary.
+        let _reset = HookReset;
+        let scanned = Arc::new(tokio::sync::Notify::new());
+        BRIDGE_SCAN_DONE.with(|slot| *slot.borrow_mut() = Some(scanned.clone()));
+        ensure_bridge(&app);
+        tokio::time::timeout(Duration::from_secs(10), scanned.notified())
+            .await
+            .expect("the bridge looked at the runner's chat");
+        {
+            let mut live = session.lock().await;
+            let mut answer = ChatMessage::new("tool".into(), "step done".into());
+            answer.tool_call_id = "runner-last-step".into();
+            live.add_message(answer);
+            assert!(!live.messages.iter().any(|message| is_result(message)));
+            assert!(live
+                .pending_deliveries
+                .iter()
+                .any(|pending| pending.deferred_job.is_some()));
+        }
+        assert!(app
+            .runtime
+            .tool_jobs
+            .background_terminal_ref(chat, &receipt.job_id)
+            .is_some());
+
+        // The run lets the chat go: the result lands in the agent's chat, once.
+        crate::subchat::release_runner_chat(&app, chat, &config, &mut guard).await;
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
+        {
+            let live = session.lock().await;
+            assert_eq!(
+                live.messages
+                    .iter()
+                    .filter(|message| is_result(message))
+                    .count(),
+                1
+            );
+            assert!(live
+                .pending_deliveries
+                .iter()
+                .all(|pending| pending.deferred_job.is_none()));
+        }
+        assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn scoped_job_authorization_uses_current_owner_policy_not_active_project() {
         use crate::yaml_configs::mode_scope::ModeScope;
         let (temp, app, session, receipt) = policy_fixture("scoped-job-authority").await;
@@ -7037,8 +7236,8 @@ async fn land_deferred_job_into(
             return outcome;
         }
         // A result a runner already landed in this history (it let the chat go
-        // before settling the envelope) is settled once that history is saved,
-        // never landed twice.
+        // before settling the envelope) is settled once a committed snapshot holds
+        // it, never landed twice.
         if runner_lease.is_none()
             && session.messages.iter().any(|message| {
                 refact_core::chat_types::delivery_id_of_message(message)
@@ -7047,14 +7246,23 @@ async fn land_deferred_job_into(
         {
             drop(session);
             drop(session_owner);
-            return match crate::chat::trajectories::wait_for_saved_snapshot(app, session_arc).await
+            #[cfg(any(test, feature = "test-support"))]
+            crate::chat::test_gates::pass("landed_settlement", &reference.chat_id).await;
+            // Proof is the committed history, not its version: a newer snapshot
+            // without the result (an edit took it out first) leaves it to land again.
+            return match crate::chat::trajectories::committed_deliveries(
+                app,
+                session_arc,
+                std::slice::from_ref(&pending.id),
+            )
+            .await
             {
-                Ok(()) => {
+                Ok(durable) if durable.contains(&pending.id) => {
                     settle_runner_landed_envelopes(app, session_arc, std::slice::from_ref(pending))
                         .await;
                     Reconcile::None
                 }
-                Err(_) => Reconcile::Timed,
+                Ok(_) | Err(_) => Reconcile::Timed,
             };
         }
         // A result whose turn left the history never lands, wherever the boundary is.
@@ -7575,7 +7783,7 @@ fn not_kept_notice(
     }
 }
 
-const ORPHAN_NOTICE_SOURCE: &str = "tool_job.orphaned";
+pub(crate) const ORPHAN_NOTICE_SOURCE: &str = "tool_job.orphaned";
 const ORPHAN_NOTICE_MAX_CALLS: usize = 20;
 const ORPHAN_NOTICE_MAX_FIELD: usize = 80;
 

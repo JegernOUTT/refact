@@ -217,6 +217,31 @@ pub async fn update_runner_delivery(
     Some(result)
 }
 
+/// Edits a delivery the agent owning `chat_id` holds in its durable queue (its
+/// pending deliveries, or follow-up input for its next run) while no run of it
+/// is live in this engine. `None` when the chat is no agent's, or its agent
+/// holds no such delivery.
+pub async fn update_agent_held_delivery(
+    app: &AppState,
+    chat_id: &str,
+    id: &str,
+    push: Option<PushMode>,
+    cancel: bool,
+) -> Option<Result<(), String>> {
+    let agent_id = app.agents.find_agent_id_by_child_chat_id(chat_id).await?;
+    if !app.agents.holds_delivery(&agent_id, id).await {
+        return None;
+    }
+    let result = app
+        .agents
+        .update_pending_delivery(&agent_id, id, push, cancel)
+        .await;
+    if result.is_ok() {
+        publish_runner_queue(app, &agent_id).await;
+    }
+    Some(result)
+}
+
 pub async fn publish_runner_queue(app: &AppState, agent_id: &str) {
     loop {
         let revision = app.agents.revision();

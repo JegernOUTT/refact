@@ -2381,19 +2381,24 @@ impl BackgroundAgentRegistry {
             return Err("delivery is already being applied".to_string());
         }
         self.update_record(agent_id, |record, _| {
-            let index = record
-                .pending_deliveries
+            // Follow-up input kept for the agent's next run is edited the same way.
+            let queue = if record.pending_deliveries.iter().any(|delivery| delivery.id == id) {
+                &mut record.pending_deliveries
+            } else {
+                &mut record.followups
+            };
+            let index = queue
                 .iter()
                 .position(|delivery| delivery.id == id)
                 .ok_or_else(|| "pending delivery not found".to_string())?;
-            if record.pending_deliveries[index].runner_recipient.is_some() {
+            if queue[index].runner_recipient.is_some() {
                 return Err("runner-owned approval notices cannot be edited by chat ID".into());
             }
             if cancel {
-                let cancelled = record.pending_deliveries.remove(index);
+                let cancelled = queue.remove(index);
                 record_dropped_delivery(record, cancelled.id, DeliveryStatus::Failed);
             } else if let Some(push) = push {
-                record.pending_deliveries[index].push = push;
+                queue[index].push = push;
             }
             Ok(())
         })
@@ -2404,6 +2409,52 @@ impl BackgroundAgentRegistry {
             }
         }
         Ok(())
+    }
+
+    /// Whether this agent's durable queue holds delivery `id`: pending, or as
+    /// follow-up input for its next run.
+    pub async fn holds_delivery(&self, agent_id: &str, id: &str) -> bool {
+        self.records
+            .read()
+            .await
+            .get(agent_id)
+            .is_some_and(|record| {
+                record
+                    .pending_deliveries
+                    .iter()
+                    .chain(&record.followups)
+                    .any(|delivery| delivery.id == id)
+            })
+    }
+
+    /// Takes back delivery `id`, which a move out of a chat's queue made here and
+    /// which the chat kept after all (it changed hands, or its copy was gone):
+    /// removed from the pending deliveries or the follow-ups, with no status of
+    /// its own, unless a run claimed it already. Returns whether it was here.
+    pub async fn withdraw_delivery(&self, agent_id: &str, id: &str) -> Result<bool, String> {
+        let runtime = self.runtime.read().await.get(agent_id).cloned();
+        let state = match runtime.as_ref() {
+            Some(runtime) => Some(runtime.delivery_state.lock().await),
+            None => None,
+        };
+        if state
+            .as_ref()
+            .is_some_and(|state| state.claimed.contains(id))
+        {
+            return Err("delivery is already being applied".to_string());
+        }
+        if !self.holds_delivery(agent_id, id).await {
+            return Ok(false);
+        }
+        self.update_record(agent_id, |record, _| {
+            record
+                .pending_deliveries
+                .retain(|delivery| delivery.id != id);
+            record.followups.retain(|delivery| delivery.id != id);
+            Ok(())
+        })
+        .await?;
+        Ok(true)
     }
 
     pub async fn acknowledge_delivery(&self, agent_id: &str, id: &str) -> Result<(), String> {

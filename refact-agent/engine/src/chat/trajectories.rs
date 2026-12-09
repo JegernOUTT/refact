@@ -5233,29 +5233,33 @@ pub(crate) async fn publish_transition_source(
     }
 }
 
+/// Which of `ids` (stable delivery ids) the chat's committed history holds.
 /// Waits until the chat's live writer has committed the snapshot the chat holds
-/// now (its current `trajectory_version`) to disk. A backing conflict, a closed
-/// writer or a timeout is an error: what that snapshot holds is not durable yet,
-/// and must not be acknowledged anywhere else.
-pub async fn wait_for_saved_snapshot(
+/// now (its current `trajectory_version`) or a later one, then answers from what
+/// that commit wrote: a newer snapshot that lacks a delivery (an edit took it
+/// out before the writer captured it) does not prove it. A backing conflict, a
+/// closed writer or a timeout is an error: nothing is known to be durable, and
+/// nothing may be acknowledged anywhere else.
+pub async fn committed_deliveries(
     app: &AppState,
     owner: &Arc<AMutex<ChatSession>>,
-) -> Result<(), String> {
+    ids: &[String],
+) -> Result<std::collections::HashSet<String>, String> {
     #[cfg(any(test, feature = "test-support"))]
     if let Ok(refusal) = FAIL_SAVED_SNAPSHOT_WAIT.try_with(Clone::clone) {
         return Err(refusal);
     }
     bind_live_writer(app, owner).await?;
-    let (mut status, version) = {
+    let (source, version) = {
         let live = owner.lock().await;
         (
             live.persistence_source
-                .as_ref()
-                .ok_or("Trajectory writer unavailable")?
-                .subscribe(),
+                .clone()
+                .ok_or("Trajectory writer unavailable")?,
             live.trajectory_version,
         )
     };
+    let mut status = source.subscribe();
     use refact_runtime_api::event_bus::payload::{ChatPersistenceFailure, ChatPersistenceState};
     let outcome = tokio::time::timeout(
         TRAJECTORY_FLUSH_TIMEOUT,
@@ -5272,16 +5276,39 @@ pub async fn wait_for_saved_snapshot(
     .await
     .map_err(|_| "Trajectory snapshot save timed out")?
     .map_err(|_| "Trajectory writer closed")?;
-    if outcome.saved_version.is_some_and(|saved| saved >= version) {
-        Ok(())
-    } else {
-        Err("Trajectory backing changed before the snapshot was saved".into())
+    if !outcome.saved_version.is_some_and(|saved| saved >= version) {
+        return Err("Trajectory backing changed before the snapshot was saved".into());
     }
+    let (committed, held) = source
+        .committed_deliveries()
+        .ok_or("Trajectory writer has not committed a snapshot it can vouch for")?;
+    if committed < version {
+        return Err("Trajectory writer's last commit predates the snapshot".into());
+    }
+    Ok(ids
+        .iter()
+        .filter(|id| held.contains(id.as_str()))
+        .cloned()
+        .collect())
+}
+
+/// Stable delivery ids of the messages a snapshot of `history` writes.
+fn snapshot_delivery_ids(
+    history: &super::persistence::history::History,
+) -> Arc<std::collections::HashSet<String>> {
+    Arc::new(
+        history
+            .iter()
+            .filter(|message| retain_in_snapshot(message))
+            .filter_map(|message| refact_core::chat_types::delivery_id_of_message(message))
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 #[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
-    /// Makes `wait_for_saved_snapshot` fail with this error, as a save failure or
+    /// Makes `committed_deliveries` fail with this error, as a save failure or
     /// a crash between a runner's append and its commit would.
     pub static FAIL_SAVED_SNAPSHOT_WAIT: String;
 }
@@ -6940,8 +6967,10 @@ fn register_live_writer(
                         (snapshot, session.persistence_history.clone())
                     };
                     let version = snapshot.version;
+                    let delivery_ids = snapshot_delivery_ids(&history);
                     Some(SnapshotView {
                         version,
+                        delivery_ids,
                         encode: Box::new(move |out| {
                             let mut value = trajectory_value_from_snapshot(&snapshot, Vec::new())
                                 .map_err(|err| serde_json::Error::io(std::io::Error::other(err)))?;
@@ -6969,6 +6998,13 @@ fn register_live_writer(
             },
         )
         .ok_or("Trajectory writer is closing")?;
+    if pin.is_some() && !session.trajectory_dirty {
+        // Bound clean over a committed file: that file holds this history.
+        source.seed_committed_deliveries(
+            session.trajectory_version,
+            snapshot_delivery_ids(&session.persistence_history),
+        );
+    }
     use crate::event_bus_core::{chat_key, hub::Partition};
     use refact_runtime_api::event_bus::Topic;
 
@@ -21256,6 +21292,7 @@ mod tests {
             instant_enrichment_epoch: 0,
             instant_enrichment_results: Default::default(),
             runner_lease: None,
+            runner_custody: Default::default(),
             runner_message_digest: None,
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
@@ -21502,6 +21539,7 @@ mod tests {
             instant_enrichment_epoch: 0,
             instant_enrichment_results: Default::default(),
             runner_lease: None,
+            runner_custody: Default::default(),
             runner_message_digest: None,
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
