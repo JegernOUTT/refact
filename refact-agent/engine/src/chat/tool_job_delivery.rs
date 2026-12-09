@@ -607,24 +607,31 @@ pub(crate) mod tests {
             messages.iter().filter(|message| is_result(message)).count(),
             1
         );
+        let envelope_queued = |session: &super::super::types::ChatSession| {
+            session
+                .pending_deliveries
+                .iter()
+                .any(|pending| pending.deferred_job.is_some())
+        };
         {
+            // In the runner's history only: nothing is settled before its commit.
             let live = session.lock().await;
             assert_eq!(
                 live.messages.len(),
                 history.len(),
                 "the runner owns the history"
             );
-            assert!(live
-                .pending_deliveries
-                .iter()
-                .all(|pending| pending.deferred_job.is_none()));
+            assert!(
+                envelope_queued(&live),
+                "the envelope stays until the commit"
+            );
         }
         assert!(
             app.runtime
                 .tool_jobs
                 .background_terminal_ref(chat, &receipt.job_id)
-                .is_none(),
-            "the job is acknowledged"
+                .is_some(),
+            "the job keeps its result until the commit"
         );
         assert!(app
             .agents
@@ -632,7 +639,7 @@ pub(crate) mod tests {
             .await
             .iter()
             .all(|pending| pending.deferred_job.is_none()));
-        // A later boundary, and the bridge, find nothing left to land.
+        // A later boundary lands nothing twice.
         crate::subchat::drain_background_agent_inbox(&ccx, &mut messages).await;
         land_deferred_jobs(&app, &session).await;
         assert_eq!(
@@ -645,9 +652,47 @@ pub(crate) mod tests {
             .messages
             .iter()
             .any(|message| is_result(message)));
+
+        // The runner saves its history; once that snapshot is committed, the
+        // envelope is settled and the job acknowledged, exactly once.
+        crate::subchat::mirror_subchat_messages_into_session(&app, chat, &messages).await;
+        session.lock().await.increment_version();
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
+        assert!(
+            crate::subchat::acknowledge_saved_runner_deliveries(
+                &app,
+                &agent.agent_id,
+                chat,
+                &messages,
+            )
+            .await
+        );
+        assert!(!envelope_queued(&*session.lock().await));
+        assert!(
+            app.runtime
+                .tool_jobs
+                .background_terminal_ref(chat, &receipt.job_id)
+                .is_none(),
+            "the job is acknowledged after the commit"
+        );
+        crate::subchat::drain_background_agent_inbox(&ccx, &mut messages).await;
+        land_deferred_jobs(&app, &session).await;
+        assert_eq!(
+            messages.iter().filter(|message| is_result(message)).count(),
+            1
+        );
+        assert_eq!(
+            session
+                .lock()
+                .await
+                .messages
+                .iter()
+                .filter(|message| is_result(message))
+                .count(),
+            1
+        );
         session.lock().await.release_runner(&lease);
     }
-
     #[tokio::test]
     async fn scoped_job_authorization_uses_current_owner_policy_not_active_project() {
         use crate::yaml_configs::mode_scope::ModeScope;
@@ -6824,6 +6869,51 @@ pub(crate) async fn land_deferred_jobs_for_runner(
     landed
 }
 
+/// Settles tool-job envelopes whose results a runner landed in its history,
+/// once the snapshot holding that history is committed: each envelope leaves
+/// the chat's queue as delivered, and its job is acknowledged. An envelope no
+/// longer queued was settled already.
+pub(crate) async fn settle_runner_landed_envelopes(
+    app: &AppState,
+    session_arc: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
+    envelopes: &[super::types::PendingDelivery],
+) {
+    let settled = {
+        let mut session = session_arc.lock().await;
+        let mut settled = Vec::new();
+        for envelope in envelopes {
+            let Some(reference) = envelope.deferred_job.as_ref() else {
+                continue;
+            };
+            if !session
+                .pending_deliveries
+                .iter()
+                .any(|pending| pending.id == envelope.id)
+            {
+                continue;
+            }
+            session
+                .pending_deliveries
+                .retain(|pending| pending.id != envelope.id);
+            session.delivered_delivery_ids.insert(envelope.id.clone());
+            settled.push(reference.clone());
+        }
+        if !settled.is_empty() {
+            session.delivery_capacity.notify_waiters();
+            session.emit_queue_update();
+            session.mark_persisted_runtime_changed();
+        }
+        settled
+    };
+    for reference in settled {
+        let _ = app
+            .runtime
+            .tool_jobs
+            .ack_delivered(&reference.chat_id, &reference.job_id, reference.revision)
+            .await;
+    }
+}
+
 /// Lands one envelope: into the chat's history, or, with `runner`, into the
 /// runner's list. A chat a runner owns is never landed into: its runner
 /// resolves the envelope at its boundary.
@@ -6867,6 +6957,27 @@ async fn land_deferred_job_into(
         }
         if let Some(outcome) = runner_refusal(&*session) {
             return outcome;
+        }
+        // A result a runner already landed in this history (it let the chat go
+        // before settling the envelope) is settled once that history is saved,
+        // never landed twice.
+        if runner_lease.is_none()
+            && session.messages.iter().any(|message| {
+                refact_core::chat_types::delivery_id_of_message(message)
+                    == Some(pending.id.as_str())
+            })
+        {
+            drop(session);
+            drop(session_owner);
+            return match crate::chat::trajectories::wait_for_saved_snapshot(app, session_arc).await
+            {
+                Ok(()) => {
+                    settle_runner_landed_envelopes(app, session_arc, std::slice::from_ref(pending))
+                        .await;
+                    Reconcile::None
+                }
+                Err(_) => Reconcile::Timed,
+            };
         }
         // A result whose turn left the history never lands, wherever the boundary is.
         if !originating_call_present(&session, reference) {
@@ -7177,12 +7288,14 @@ async fn land_deferred_job_into(
         if released {
             landed.wake = false;
         }
-        session.pending_deliveries.retain(|d| d.id != pending.id);
-        session.delivery_capacity.notify_waiters();
         match runner_landed.as_mut() {
-            // The runner appends it to the history it owns.
+            // The runner appends it to the history it owns. The envelope stays,
+            // and the job keeps its result, until the runner's snapshot holding
+            // it is committed (`settle_runner_landed_envelopes`).
             Some(landed_for_runner) => landed_for_runner.push(landed),
             None => {
+                session.pending_deliveries.retain(|d| d.id != pending.id);
+                session.delivery_capacity.notify_waiters();
                 session.append_delivery(&landed);
             }
         }
@@ -7200,6 +7313,10 @@ async fn land_deferred_job_into(
     let appended = commit();
     if !appended {
         return outcome;
+    }
+    if runner_lease.is_some() {
+        // Handed to the runner: nothing is settled or acknowledged before its commit.
+        return Reconcile::None;
     }
     session.emit_queue_update();
     session.mark_persisted_runtime_changed();

@@ -1531,3 +1531,49 @@ async fn drained_mail_is_acknowledged_only_after_a_durable_save() {
         1
     );
 }
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn a_delivery_queued_in_an_owned_child_can_be_cancelled_before_the_run_takes_it() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "owned-turn-cancel-local-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let child_chat_id = completed.child_chat_id.clone().unwrap();
+    let (queued, start) = accept_queued_run(&app, parent_id, &completed, "Carry on.", false)
+        .await
+        .unwrap();
+    // An engine update to the owned chat itself waits in the chat's queue.
+    let local = note("Local note.");
+    let local_id = local.id.clone();
+    assert_eq!(
+        session.lock().await.enqueue_delivery(local).unwrap(),
+        crate::chat::types::DeliveryOutcome::Queued
+    );
+    // It is cancelled where it waits, as any queued delivery is.
+    bounded(
+        "cancel the chat's queued delivery",
+        crate::chat::delivery::update_pending_delivery_in_chat(
+            app.clone(),
+            &child_chat_id,
+            &local_id,
+            None,
+            true,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(session
+        .lock()
+        .await
+        .pending_deliveries
+        .iter()
+        .all(|pending| pending.id != local_id));
+    start.send(()).unwrap();
+
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+    assert!(!has_text(&child.resumed_with.lock().await, "Local note."));
+}

@@ -3325,7 +3325,7 @@ async fn resume_agent_for_parent_run_body(
     )
     .await
     {
-        release_ownership(&mut lease).await;
+        release_ownership(&app, agent_id, &child_chat_id, &mut lease).await;
         launch_intent.settle().await;
         let rollback = app
             .agents
@@ -3357,7 +3357,7 @@ async fn resume_agent_for_parent_run_body(
     {
         Ok(attempt) => attempt,
         Err(error) => {
-            release_ownership(&mut lease).await;
+            release_ownership(&app, agent_id, &child_chat_id, &mut lease).await;
             launch_intent.settle().await;
             finish_resume_error(&app, agent_id, generation, &abort, error.clone(), true).await;
             return Err(error);
@@ -3371,7 +3371,7 @@ async fn resume_agent_for_parent_run_body(
         })
         .await
     {
-        release_ownership(&mut lease).await;
+        release_ownership(&app, agent_id, &child_chat_id, &mut lease).await;
         launch_intent.settle().await;
         finish_resume_error(&app, agent_id, generation, &abort, error.clone(), true).await;
         return Err(error);
@@ -3407,7 +3407,7 @@ async fn resume_agent_for_parent_run_body(
             // Owned from acceptance; released before the record is settled.
             let mut runner_guard = lease;
             if !wait_for_acceptance(start_receive, &abort, &notify).await {
-                release_ownership(&mut runner_guard).await;
+                release_ownership(&app, &agent_id, &child_chat_id, &mut runner_guard).await;
                 task_intent.settle().await;
                 app.agent_executions.forget_launch_intent(&child_chat_id);
                 finish_resume_error(
@@ -3438,7 +3438,7 @@ async fn resume_agent_for_parent_run_body(
             let permit = match admission {
                 Ok(permit) => permit,
                 Err(error) => {
-                    release_ownership(&mut runner_guard).await;
+                    release_ownership(&app, &agent_id, &child_chat_id, &mut runner_guard).await;
                     task_intent.settle().await;
                     app.agent_executions.forget_launch_intent(&child_chat_id);
                     finish_resume_error(
@@ -3463,7 +3463,7 @@ async fn resume_agent_for_parent_run_body(
                     .await
                     .is_err()
             {
-                release_ownership(&mut runner_guard).await;
+                release_ownership(&app, &agent_id, &child_chat_id, &mut runner_guard).await;
                 task_intent.settle().await;
                 app.agent_executions.forget_launch_intent(&child_chat_id);
                 finish_resume_error(
@@ -3480,7 +3480,7 @@ async fn resume_agent_for_parent_run_body(
             let execution = match app.agent_executions.install(&child_chat_id, permit) {
                 Ok(execution) => execution,
                 Err(error) => {
-                    release_ownership(&mut runner_guard).await;
+                    release_ownership(&app, &agent_id, &child_chat_id, &mut runner_guard).await;
                     task_intent.settle().await;
                     app.agent_executions.forget_launch_intent(&child_chat_id);
                     finish_resume_error(&app, &agent_id, generation, &abort, error, true).await;
@@ -3739,7 +3739,7 @@ async fn resume_agent_for_parent_run_body(
             }
             .await;
             if let Err(error) = validation {
-                release_ownership(&mut runner_guard).await;
+                release_ownership(&app, &agent_id, &child_chat_id, &mut runner_guard).await;
                 task_intent.settle().await;
                 app.agent_executions.forget_launch_intent(&child_chat_id);
                 finish_resume_error(&app, &agent_id, generation, &abort, error, false).await;
@@ -3776,7 +3776,7 @@ async fn resume_agent_for_parent_run_body(
                 Err(error) => Err(error),
             };
             progress_task.finish().await;
-            release_ownership(&mut runner_guard).await;
+            release_ownership(&app, &agent_id, &child_chat_id, &mut runner_guard).await;
             let (mut edited, diff, conflicts) =
                 collect_workspace_changes(worktree.as_ref(), &baseline, &old.target_files).await;
             edited.extend(old.edited_files.clone());
@@ -4000,7 +4000,11 @@ pub(super) fn resume_session_revision(
 ///   unreconciled tool calls, or a chat that lost this lease or its
 ///   registration. Narrowed authority narrows the run instead of refusing it.
 /// - Cancellation, a failed admission or start, and a panic before the run
-///   starts release the lease and then settle the record.
+///   starts release the lease and then settle the record. Released, the chat's
+///   queue goes back to the agent's durable queue (`hand_off_released_runner_chat`).
+/// - Nothing the run takes is acknowledged before the snapshot holding it is
+///   committed to disk: drained mail stays claimed in the agent's queue, and a
+///   tool job's envelope and result stay with the chat and the job, until then.
 struct AcceptedOwnership {
     record: BackgroundAgent,
     abort: Arc<AtomicBool>,
@@ -4270,9 +4274,16 @@ async fn settle_panicked_resume(
 
 /// Gives up the accepted run's ownership of its child before its record is
 /// settled, so a parent acting on the settlement finds the child free.
-async fn release_ownership(lease: &mut Option<RunnerLeaseGuard>) {
+async fn release_ownership(
+    app: &AppState,
+    agent_id: &str,
+    chat_id: &str,
+    lease: &mut Option<RunnerLeaseGuard>,
+) {
     if let Some(mut lease) = lease.take() {
         lease.release().await;
+        // What reached the chat while it was owned goes to the agent's queue.
+        crate::chat::delivery::hand_off_released_runner_chat(app, chat_id, Some(agent_id)).await;
     }
 }
 

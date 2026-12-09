@@ -5233,6 +5233,59 @@ pub(crate) async fn publish_transition_source(
     }
 }
 
+/// Waits until the chat's live writer has committed the snapshot the chat holds
+/// now (its current `trajectory_version`) to disk. A backing conflict, a closed
+/// writer or a timeout is an error: what that snapshot holds is not durable yet,
+/// and must not be acknowledged anywhere else.
+pub async fn wait_for_saved_snapshot(
+    app: &AppState,
+    owner: &Arc<AMutex<ChatSession>>,
+) -> Result<(), String> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Ok(refusal) = FAIL_SAVED_SNAPSHOT_WAIT.try_with(Clone::clone) {
+        return Err(refusal);
+    }
+    bind_live_writer(app, owner).await?;
+    let (mut status, version) = {
+        let live = owner.lock().await;
+        (
+            live.persistence_source
+                .as_ref()
+                .ok_or("Trajectory writer unavailable")?
+                .subscribe(),
+            live.trajectory_version,
+        )
+    };
+    use refact_runtime_api::event_bus::payload::{ChatPersistenceFailure, ChatPersistenceState};
+    let outcome = tokio::time::timeout(
+        TRAJECTORY_FLUSH_TIMEOUT,
+        status.wait_for(|status| {
+            status.saved_version.is_some_and(|saved| saved >= version)
+                || matches!(
+                    status.state,
+                    ChatPersistenceState::Failed {
+                        reason: ChatPersistenceFailure::SourceConflict
+                    }
+                )
+        }),
+    )
+    .await
+    .map_err(|_| "Trajectory snapshot save timed out")?
+    .map_err(|_| "Trajectory writer closed")?;
+    if outcome.saved_version.is_some_and(|saved| saved >= version) {
+        Ok(())
+    } else {
+        Err("Trajectory backing changed before the snapshot was saved".into())
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+tokio::task_local! {
+    /// Makes `wait_for_saved_snapshot` fail with this error, as a save failure or
+    /// a crash between a runner's append and its commit would.
+    pub static FAIL_SAVED_SNAPSHOT_WAIT: String;
+}
+
 pub async fn save_trajectory_snapshot(
     gcx: Arc<GlobalContext>,
     snapshot: TrajectorySnapshot,

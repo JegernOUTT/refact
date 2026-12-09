@@ -166,7 +166,7 @@ async fn message_to_completed_child_is_saved_and_delivered_on_continue() {
                     // Saved, the run acknowledges what it consumed, as a runner does.
                     if let Some(agent_id) = config.background_agent_id.as_deref() {
                         crate::subchat::acknowledge_saved_runner_deliveries(
-                            &app, agent_id, &messages,
+                            &app, agent_id, chat, &messages,
                         )
                         .await;
                     }

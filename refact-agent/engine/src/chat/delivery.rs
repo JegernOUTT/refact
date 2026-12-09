@@ -470,17 +470,35 @@ pub async fn update_pending_delivery_in_chat(
     push: Option<PushMode>,
     cancel: bool,
 ) -> Result<(), String> {
-    if let Some(result) =
-        crate::agents::delivery::update_runner_delivery(&app, chat_id, delivery_id, push, cancel)
-            .await
-    {
-        return result;
-    }
-
     let session_arc = {
         let sessions = app.chat.sessions.read().await;
         sessions.get(chat_id).cloned()
     };
+    // A delivery queued in the chat itself (a runner-owned chat keeps the ones
+    // made to it until its runner imports them) is edited there, even when the
+    // chat's agent has a runner queue of its own.
+    let queued_here = match session_arc.as_ref() {
+        Some(session) => session
+            .lock()
+            .await
+            .pending_deliveries
+            .iter()
+            .any(|pending| pending.id == delivery_id),
+        None => false,
+    };
+    if !queued_here {
+        if let Some(result) = crate::agents::delivery::update_runner_delivery(
+            &app,
+            chat_id,
+            delivery_id,
+            push,
+            cancel,
+        )
+        .await
+        {
+            return result;
+        }
+    }
     let Some(session_arc) = session_arc else {
         return Err(format!("chat '{chat_id}' is not active"));
     };
@@ -615,6 +633,57 @@ async fn record_drained_statuses(
     for (delivery_id, status) in statuses {
         record_outbox_status(Some(&outbox), &delivery_id, status).await;
     }
+}
+
+/// Hands a chat back from a runner that let it go. What was queued in the chat
+/// while the runner owned it goes where it would have gone had nobody owned the
+/// chat: into the agent's durable queue when the chat is a background agent's
+/// (its next run takes it), and otherwise into the chat itself, landing and
+/// waking its turn as an idle chat does. Deferred tool-job results get a
+/// destination wake, so the completion bridge lands them in the free chat.
+pub async fn hand_off_released_runner_chat(app: &AppState, chat_id: &str, agent_id: Option<&str>) {
+    let Some(session_arc) = app.chat.sessions.committed_session(chat_id) else {
+        return;
+    };
+    {
+        let session = session_arc.lock().await;
+        if session.closed || session.has_runner_lease() {
+            return;
+        }
+    }
+    let Some(agent_id) = agent_id else {
+        drain_deliveries_at_boundary(app.clone(), session_arc).await;
+        return;
+    };
+    let queued = session_arc
+        .lock()
+        .await
+        .pending_deliveries
+        .iter()
+        .filter(|pending| pending.deferred_job.is_none())
+        .cloned()
+        .collect::<Vec<_>>();
+    for mut delivery in queued {
+        let id = delivery.id.clone();
+        delivery.after_tool_call_id = None;
+        match app.agents.enqueue_delivery(agent_id, delivery).await {
+            Ok(_) => {
+                let _ = session_arc
+                    .lock()
+                    .await
+                    .update_pending_delivery(&id, None, true);
+            }
+            Err(error) => {
+                tracing::warn!(%agent_id, %id, %error, "Released chat's delivery stays in its queue")
+            }
+        }
+    }
+    crate::agents::delivery::publish_runner_queue(app, agent_id).await;
+    let _ = app
+        .runtime
+        .tool_jobs
+        .delivery_destinations
+        .send(chat_id.to_owned());
 }
 
 /// Land ordinary deliveries at the boundary and signal the background tool-result bridge.
