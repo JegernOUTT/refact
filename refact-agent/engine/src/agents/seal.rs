@@ -7,19 +7,6 @@ pub async fn is_sealed(app: &AppState, chat_id: &str) -> bool {
     seal_reason(app, chat_id).await.is_some()
 }
 
-/// The child's agent accepted a run that has not started yet: a launch,
-/// resume or continued turn still queued for admission. Accepting the run
-/// lifts the terminal seal, but its runner leases the idle session only when
-/// it starts, so until then the session looks unowned. Automation that would
-/// drive or edit the chat (goal nudges) must leave it alone: the queued run
-/// validated this history and is the child's next turn.
-pub async fn run_pending(app: &AppState, chat_id: &str) -> bool {
-    matches!(
-        app.agents.child_chat_status(chat_id).await,
-        Some((_, crate::agents::types::BgAgentStatus::Queued, _))
-    )
-}
-
 pub async fn seal_reason(app: &AppState, chat_id: &str) -> Option<SealReason> {
     if let Some((agent_id, status, run_generation)) = app.agents.child_chat_status(chat_id).await {
         return status.is_terminal().then(|| SealReason::AgentTerminal {

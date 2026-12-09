@@ -95,35 +95,6 @@ pub fn settle_goal_wait_in_session(
     Some(settled)
 }
 
-/// A child whose accepted run has not leased its session yet settles the wait
-/// when the run starts: settling now would edit the goal, ledger and queue the
-/// run was accepted on. Returns whether the settlement was parked.
-fn park_settlement(
-    app: &AppState,
-    chat_id: &str,
-    subject: &GoalWaitSubject,
-    resume: GoalWaitResume,
-) -> bool {
-    let (replay_app, chat, subject) = (app.clone(), chat_id.to_string(), subject.clone());
-    app.agent_executions
-        .park_until_leased(
-            chat_id,
-            Box::new(move || replay_settlement(replay_app, chat, subject, resume)),
-        )
-        .is_ok()
-}
-
-fn replay_settlement(
-    app: AppState,
-    chat_id: String,
-    subject: GoalWaitSubject,
-    resume: GoalWaitResume,
-) -> futures::future::BoxFuture<'static, ()> {
-    Box::pin(async move {
-        settle_goal_wait(app, &chat_id, &subject, resume).await;
-    })
-}
-
 /// Recheck on event, not on a timer: whoever observes the subject settling calls
 /// this, and only the first observation wakes the goal.
 pub async fn settle_goal_wait(
@@ -133,9 +104,6 @@ pub async fn settle_goal_wait(
     resume: GoalWaitResume,
 ) -> bool {
     if crate::agents::seal::is_sealed(&app, chat_id).await {
-        return false;
-    }
-    if park_settlement(&app, chat_id, subject, resume) {
         return false;
     }
     let session_arc = {
@@ -154,12 +122,6 @@ pub async fn settle_goal_wait(
     }
     let settled = {
         let mut session = session_arc.lock().await;
-        // A resume accepted meanwhile holds the chat before reading it.
-        if app.agent_executions.chat_run_pending(chat_id)
-            && park_settlement(&app, chat_id, subject, resume)
-        {
-            return false;
-        }
         settle_goal_wait_in_session(&mut session, Some(subject), resume, epoch_ms_now()).is_some()
     };
     if settled {

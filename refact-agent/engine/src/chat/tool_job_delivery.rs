@@ -3349,52 +3349,6 @@ pub(crate) mod tests {
         app.runtime.tool_jobs.shutdown().await;
     }
 
-    /// A background child accepted for another run is validated against its
-    /// session as accepted; a job result must not land before that run leases it.
-    #[tokio::test(flavor = "current_thread")]
-    async fn job_result_for_a_chat_with_a_pending_run_lands_once_the_run_leases_it() {
-        let chat = "job-result-for-a-pending-run";
-        let (_temp, app, session, receipt) = policy_fixture(chat).await;
-        {
-            let mut live = session.lock().await;
-            live.pending_deliveries.clear();
-            live.queue_processor_running
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        let _reset = HookReset;
-        let hold = app.agent_executions.hold_chat(chat);
-        bridge_scan(&app).await;
-        {
-            let live = session.lock().await;
-            assert_eq!(live.messages.len(), 2, "nothing lands while the run is pending");
-            assert!(live.pending_deliveries.is_empty());
-        }
-        assert!(
-            app.runtime
-                .tool_jobs
-                .background_terminal_ref(chat, &receipt.job_id)
-                .is_some(),
-            "the result stays retained for the run"
-        );
-
-        app.agent_executions.mark_chat_leased(chat);
-        app.runtime
-            .tool_jobs
-            .delivery_destinations
-            .send(chat.into())
-            .unwrap();
-        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
-        let live = session.lock().await;
-        assert_eq!(live.messages.len(), 3);
-        assert_eq!(
-            live.messages[2].content.content_text_only(),
-            "native race result"
-        );
-        drop(live);
-        drop(hold);
-        app.runtime.tool_jobs.shutdown().await;
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn send_reaches_provider_while_deferred_result_audit_is_held() {
         use axum::extract::{Path, State};
@@ -6283,12 +6237,6 @@ async fn run_bridge_work(
     chat: String,
     work: BridgeWork,
 ) -> (String, Vec<(String, Reconcile)>, bool) {
-    if app.agent_executions.chat_run_pending(&chat) {
-        // A child whose accepted run has not leased its session takes job
-        // results when the run starts; the lease (or the run ending without
-        // one) sends this chat a destination wake. Nothing is forgotten here.
-        return (chat, Vec::new(), false);
-    }
     let (outcomes, complete) = match &work {
         BridgeWork::Terminal {
             job_id,

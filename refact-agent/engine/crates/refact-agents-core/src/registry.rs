@@ -885,9 +885,13 @@ impl BackgroundAgentRegistry {
             .get(&setup.record.agent_id)
             .ok_or("child unavailable")?;
         let runtime = self.runtime.read().await;
+        // The accepted run's lifecycle identity, not every record change: mail,
+        // progress and delivery bookkeeping recorded while the run waits for
+        // admission are inputs to that run, not a conflict with its checkout.
         if current.run_generation != setup.record.run_generation
-            || current.change_seq != setup.record.change_seq
             || current.status != BgAgentStatus::Queued
+            || current.parent_chat_id != setup.record.parent_chat_id
+            || current.child_chat_id != setup.record.child_chat_id
             || current.worktree_id != setup.record.worktree_id
             || current.worktree_branch != setup.record.worktree_branch
             || setup.abort.load(Ordering::Acquire)
@@ -940,7 +944,12 @@ impl BackgroundAgentRegistry {
                     true,
                 )
             })?;
-        let mut updated = setup.record.clone();
+        // Publish the checkout onto the record as it is now, keeping whatever was
+        // recorded for the run since the setup began.
+        let mut updated = records
+            .get(&setup.record.agent_id)
+            .cloned()
+            .ok_or_else(|| failure("child unavailable; published checkout setup retained".into(), true))?;
         updated.worktree_id = Some(worktree_id);
         updated.worktree_branch = worktree_branch;
         touch_record(&mut updated, Utc::now());
@@ -5194,10 +5203,13 @@ mod tests {
             .update_progress(&record.agent_id, "concurrent edit".into(), 3)
             .await
             .unwrap();
+        // A run cancelled during its checkout setup never publishes it.
+        abort.store(true, Ordering::Release);
         let refused = registry
             .commit_checkout_setup(&setup, "wt-stale".into(), None, &payload, |_| {})
             .await
             .unwrap_err();
+        abort.store(false, Ordering::Release);
         assert!(!refused.retain_checkout);
         assert_eq!(registry.get_any(&record.agent_id).await.unwrap(), changed);
         assert!(
@@ -5216,6 +5228,12 @@ mod tests {
                 None,
                 operation,
             )
+            .await
+            .unwrap();
+        // Progress and mail recorded while the accepted run waits for admission
+        // are the run's inputs, not a conflict; publication keeps them.
+        registry
+            .update_progress(&record.agent_id, "waiting for admission".into(), 4)
             .await
             .unwrap();
         let remembered = std::sync::atomic::AtomicBool::new(false);
@@ -5272,6 +5290,7 @@ mod tests {
         drop(disk);
         let published = publication.await.unwrap();
         assert_eq!(published.worktree_id.as_deref(), Some("wt-fresh"));
+        assert_eq!(published.progress.as_deref(), Some("waiting for admission"));
         assert_eq!(published.previous_runs, continued.previous_runs);
         let result_path = completed.result_payload_path.as_ref().unwrap();
         let result = std::fs::read(result_path).unwrap();

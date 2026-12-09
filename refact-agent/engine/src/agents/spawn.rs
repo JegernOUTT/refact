@@ -3267,26 +3267,9 @@ async fn resume_agent_for_parent_run_body(
     {
         return Err("max_steps must exceed lifetime usage and stay within the Settings subagent step ceiling; inspect the cap before raising it".into());
     }
-    // Held until the queued run ends, so the idle cleanup cannot close the
-    // session this resume validates now and starts on after admission, and
-    // engine events for the child wait until the run leases that session.
-    let mut chat_hold = app.agent_executions.hold_chat(&child_chat_id);
-    {
-        // Wake the tool-job bridge for what it held back meanwhile.
-        let destinations = app.runtime.tool_jobs.delivery_destinations.clone();
-        let chat = child_chat_id.clone();
-        chat_hold.on_release(move || {
-            let _ = destinations.send(chat);
-        });
-    }
     let mut live_session = app.chat.sessions.read().await.get(&child_chat_id).cloned();
     let mut live_revision = if let Some(session) = &live_session {
-        let session = session.lock().await;
-        let revision = resume_session_revision(&session)?;
-        // An idle cleanup refused while the hold was held waits for a state
-        // change; releasing the hold is one.
-        let changed = session.state_changed.clone();
-        chat_hold.on_release(move || changed.notify_waiters());
+        let revision = resume_session_revision(&*session.lock().await)?;
         Some(revision)
     } else {
         None
@@ -3536,7 +3519,6 @@ async fn resume_agent_for_parent_run_body(
     }
     let registration =
         executions.spawn_owned(task_chat, abort.clone(), notify.clone(), async move {
-            let _chat_hold = chat_hold;
             if !wait_for_acceptance(start_receive, &abort, &notify).await {
                 task_intent.settle().await;
                 app.agent_executions.forget_launch_intent(&child_chat_id);
@@ -3954,14 +3936,6 @@ async fn resume_agent_for_parent_run_body(
                     if let Some(intent) = app.agent_executions.launch_intent(&child_chat_id) {
                         intent.acknowledged().await;
                     }
-                    // The runner owns the session now: what waited for it lands
-                    // in this run like any event arriving while it runs.
-                    app.agent_executions.mark_chat_leased(&child_chat_id);
-                    let _ = app
-                        .runtime
-                        .tool_jobs
-                        .delivery_destinations
-                        .send(child_chat_id.clone());
                     emit_subagent_hook(&app, HookEvent::SubagentStart, &running, true).await;
                     emit_background_agent_update(app.clone(), &running).await;
                     if abort.load(Ordering::Acquire) || launch_stopping(&app) {
