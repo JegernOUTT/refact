@@ -1840,7 +1840,10 @@ fn http_transition_reserved(session: &ChatSession) -> bool {
 
 pub(super) struct GoalWakeCustody {
     source: Option<super::goal_retention::LegacyGoalSource>,
-    _guard: Option<(std::fs::File, Option<std::fs::File>)>,
+    _guard: Option<(
+        super::persistence::SourceLock,
+        Option<super::persistence::SourceLock>,
+    )>,
     missing: bool,
 }
 

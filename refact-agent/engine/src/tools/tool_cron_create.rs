@@ -956,6 +956,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn durable_writes_to_disk() {
+        // No test context opens this store: keep its private runtime state out of the user's cache.
+        crate::test_mode::activate();
         let temp = crate::test_paths::tempdir();
         let session_store: Arc<dyn CronStore> = Arc::new(InMemoryCronStore::new());
         let durable_store: Arc<dyn CronStore> =
@@ -1000,6 +1002,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn omitted_durable_defaults_to_project_store() {
+        // No test context opens this store: keep its private runtime state out of the user's cache.
+        crate::test_mode::activate();
         let temp = crate::test_paths::tempdir();
         let session_store: Arc<dyn CronStore> = Arc::new(InMemoryCronStore::new());
         let durable_store: Arc<dyn CronStore> =
@@ -1028,6 +1032,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn explicit_session_only_overrides_project_store_default() {
+        // No test context opens this store: keep its private runtime state out of the user's cache.
+        crate::test_mode::activate();
         let temp = crate::test_paths::tempdir();
         let session_store: Arc<dyn CronStore> = Arc::new(InMemoryCronStore::new());
         let durable_store: Arc<dyn CronStore> =

@@ -28,5 +28,10 @@ uuid.workspace = true
 [target.'cfg(windows)'.dependencies]
 cap-primitives = "=3.4.6"
 
+[features]
+# Lets test fixtures keep private automation runtime state out of the user's cache directory.
+# Enabled only through dev-dependencies.
+test-support = []
+
 [dev-dependencies]
 tempfile.workspace = true

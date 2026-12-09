@@ -299,8 +299,8 @@ async fn ordinary_activity_preserves_immutable_page_rows_and_fresh_view_advances
     assert_eq!(retry.next_cursor, second.next_cursor);
 }
 
-#[serial(coordination_work_overview)]
-#[serial(runtime_settings)]
+// One attribute: serial_test takes its keys in sorted order, like every other test holding both.
+#[serial(coordination_work_overview, runtime_settings)]
 #[tokio::test]
 async fn denied_titles_paths_counts_and_changes_do_not_affect_visible_pages() {
     use refact_privacy::{PrivacyPolicy, Zone};

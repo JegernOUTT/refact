@@ -283,6 +283,7 @@ path = "build_support/gui_artifact_tests.rs"
 test-support = [
     "refact-agents-core/test-support",
     "refact-exec/test-support",
+    "refact-scheduler-core/test-support",
     "refact-worktrees/test-support",
     "dep:tower",
 ]
@@ -459,6 +460,7 @@ ignored = ["aws-lc-sys", "tokio-util", "proptest", "astral-tokio-tar"]
 [dev-dependencies]
 refact-agents-core = { path = "crates/refact-agents-core", features = ["test-support"] }
 refact-exec = { path = "crates/refact-exec", features = ["test-support"] }
+refact-scheduler-core = { path = "crates/refact-scheduler-core", features = ["test-support"] }
 refact-worktrees = { path = "crates/refact-worktrees", features = ["test-support"] }
 serde_json.workspace = true
 tempfile.workspace = true

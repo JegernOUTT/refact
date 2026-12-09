@@ -42,12 +42,28 @@ fn copy_legacy_runtime(target: &mut crate::types::Job, source: &crate::types::Jo
 fn json<T: serde::Serialize>(v: &T) -> Result<String, String> {
     serde_json::to_string(v).map_err(err)
 }
-/// Local runtime state is intentionally outside the project-controlled tree.
-/// This boundary excludes an attacker with arbitrary write access to the user's private cache.
-pub fn journal_path(root: impl AsRef<Path>) -> Result<PathBuf, String> {
-    let _ = root_dir(root.as_ref())?;
-    let root = std::fs::canonicalize(root.as_ref()).map_err(err)?;
-    let scope = digest_json(&serde_json::json!({"canonical_root":root.to_string_lossy()}))?;
+/// The cache directory a test process keeps its private automation runtime state under instead
+/// of the user's. Test fixtures set it before they open a runtime; nothing in production does.
+#[cfg(any(test, feature = "test-support"))]
+static TEST_CACHE_BASE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Keeps this process's private automation runtime state under `base` (created when missing)
+/// rather than the user's cache directory. The first base wins; it is returned.
+#[cfg(any(test, feature = "test-support"))]
+pub fn use_test_cache_base(base: &Path) -> &'static Path {
+    TEST_CACHE_BASE.get_or_init(|| {
+        std::fs::create_dir_all(base).expect("create the test automation runtime base");
+        std::fs::canonicalize(base).expect("canonical test automation runtime base")
+    })
+}
+
+fn private_cache_base() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    let _ = use_test_cache_base(&crate::test_support::process_cache_base());
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(base) = TEST_CACHE_BASE.get() {
+        return Ok(base.clone());
+    }
     let base = if let Some(cache) = std::env::var_os("XDG_CACHE_HOME") {
         PathBuf::from(cache)
     } else {
@@ -57,6 +73,16 @@ pub fn journal_path(root: impl AsRef<Path>) -> Result<PathBuf, String> {
         )
         .join(".cache")
     };
+    Ok(base)
+}
+
+/// Local runtime state is intentionally outside the project-controlled tree.
+/// This boundary excludes an attacker with arbitrary write access to the user's private cache.
+pub fn journal_path(root: impl AsRef<Path>) -> Result<PathBuf, String> {
+    let _ = root_dir(root.as_ref())?;
+    let root = std::fs::canonicalize(root.as_ref()).map_err(err)?;
+    let scope = digest_json(&serde_json::json!({"canonical_root":root.to_string_lossy()}))?;
+    let base = private_cache_base()?;
     if !base.is_absolute() {
         return Err("private runtime cache must be absolute".into());
     }

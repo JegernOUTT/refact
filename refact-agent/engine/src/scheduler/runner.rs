@@ -2211,56 +2211,153 @@ mod tests {
             let argv = vec![
                 "sh".to_string(),
                 "-c".to_string(),
-                r#"printf 'attempt\n' >> "$1"; printf '429 Too Many Requests\n'; exec sleep 60"#
+                // The command runs until it is killed: it cannot end on its own, even after a
+                // host stall longer than the configured deadline.
+                r#"printf 'attempt\n' >> "$1"; printf '429 Too Many Requests\n'; exec tail -f /dev/null"#
                     .to_string(),
                 "timeout-fixture".to_string(),
                 attempts.to_string_lossy().into_owned(),
             ];
             let mut job = one_shot_command_due_task("actual_pending_timeout", now, argv);
+            // The tokio clock is paused from before the runner starts, and only this test moves it,
+            // so the command's deadline passes exactly when the test crosses it.
+            const DEADLINE: Duration = Duration::from_secs(60);
             if let Action::Command {
                 timeout_secs, ..
             } = &mut job.action
             {
-                *timeout_secs = Some(2);
+                *timeout_secs = Some(DEADLINE.as_secs());
             }
             store.add(job).await.unwrap();
+            // A diagnostic wall-clock bound for each wait below, far above what a loaded machine
+            // needs: a runner that hangs fails the test (its task aborted) instead of hanging it.
+            const WATCHDOG: Duration = Duration::from_secs(120);
+            let registry = app.runtime.exec_registry.clone();
+            let owned_process = move || {
+                let registry = registry.clone();
+                async move {
+                    registry
+                        .list(Default::default())
+                        .await
+                        .into_iter()
+                        .find(|process| {
+                            process.meta.owner.tool_call_id.as_deref()
+                                == Some("cron:actual_pending_timeout")
+                        })
+                }
+            };
+            // Polls `ready` on the paused clock, bounded by the wall clock.
+            async fn poll_until<T, F: std::future::Future<Output = Option<T>>>(
+                what: &str,
+                mut ready: impl FnMut() -> F,
+            ) -> Result<T, String> {
+                let started = std::time::Instant::now();
+                loop {
+                    if let Some(value) = ready().await {
+                        return Ok(value);
+                    }
+                    if started.elapsed() > WATCHDOG {
+                        return Err(format!("watchdog: {what} within {WATCHDOG:?}"));
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
             let mut runner = CronRunner::new(store.clone(), gcx);
+            tokio::time::pause();
+            let armed_from = tokio::time::Instant::now();
+            // Always ready, so the paused clock never auto-advances while this test waits.
+            let busy = tokio::spawn(async {
+                loop {
+                    tokio::task::yield_now().await;
+                }
+            });
+            let mut paused = true;
             let mut running = tokio::spawn(async move {
                 runner.fire_due_tasks(now).await;
                 runner
             });
             let mut joined = false;
             let outcome: Result<CronRunner, String> = async {
-                tokio::time::timeout(Duration::from_secs(20), async {
-                    loop {
-                        if running.is_finished() {
-                            return Err(
-                                "runner completed before pending child was observed".to_string()
-                            );
-                        }
-                        if tokio::fs::read_to_string(&attempts)
-                            .await
-                            .unwrap_or_default()
-                            == "attempt\n"
-                        {
-                            return if running.is_finished() {
-                                Err("child handshake did not observe pending runner".to_string())
-                            } else {
-                                Ok(())
-                            };
-                        }
-                        tokio::task::yield_now().await;
+                // The child records its attempt first. The runner must still wait for it then:
+                // with the clock stopped its deadline cannot have passed, so a run that is over
+                // ended without it.
+                poll_until("the child did not start", || {
+                    let started = std::fs::read_to_string(&attempts).unwrap_or_default() == "attempt\n";
+                    let finished = running.is_finished();
+                    async move { (started || finished).then_some(()) }
+                })
+                .await?;
+                if running.is_finished() {
+                    return Err("runner completed before its child's attempt was observed".to_string());
+                }
+                // Its monitor arms the configured deadline on the stopped clock.
+                let process = poll_until("the command did not register", &owned_process).await?;
+                let process_id = process.meta.process_id.clone();
+                let trace = || {
+                    let trace = crate::exec::spawn::monitor_trace_for_test(&process_id);
+                    async move { trace }
+                };
+                // The deadline of the timer the monitor waits on, not one computed beside it.
+                let armed = poll_until("the monitor did not arm its deadline", || {
+                    let trace = trace();
+                    async move { trace.await.and_then(|trace| trace.armed) }
+                })
+                .await?;
+                if armed != armed_from + DEADLINE {
+                    return Err(format!(
+                        "the monitor armed {:?} instead of the configured {DEADLINE:?}",
+                        armed.saturating_duration_since(armed_from)
+                    ));
+                }
+                // A second short of the deadline the command still runs: once the monitor has
+                // polled its waits at that clock (it does every 50 ms of it), a timer due by then
+                // would have fired in that same poll.
+                let short = armed_from + DEADLINE - Duration::from_secs(1);
+                tokio::time::advance(DEADLINE - Duration::from_secs(1)).await;
+                let seen = poll_until("the monitor did not poll its waits at 59s", || {
+                    let trace = trace();
+                    async move {
+                        trace.await.filter(|trace| {
+                            trace.fired.is_some()
+                                || trace.polled.is_some_and(|polled| polled >= short)
+                        })
                     }
                 })
-                .await
-                .map_err(|error| format!("child handshake: {error}"))??;
-                let result = tokio::time::timeout(Duration::from_secs(20), &mut running)
+                .await?;
+                let status = owned_process().await.map(|process| process.status);
+                if let Some(fired) = seen.fired {
+                    return Err(format!(
+                        "the monitor's timer fired at {:?}, before the configured {DEADLINE:?}",
+                        fired.saturating_duration_since(armed_from)
+                    ));
+                }
+                if running.is_finished() || !matches!(status, Some(crate::exec::ExecStatus::Running)) {
+                    return Err(format!("the run ended before its configured deadline: {status:?}"));
+                }
+                // ...and once the clock crosses it, the configured timeout ends it.
+                tokio::time::advance(Duration::from_secs(2)).await;
+                poll_until("the crossed deadline did not time the command out", || {
+                    let owned_process = owned_process();
+                    async move {
+                        owned_process
+                            .await
+                            .filter(|process| matches!(process.status, crate::exec::ExecStatus::TimedOut))
+                    }
+                })
+                .await?;
+                tokio::time::resume();
+                paused = false;
+                let result = tokio::time::timeout(WATCHDOG, &mut running)
                     .await
-                    .map_err(|error| format!("configured timeout: {error}"))?;
+                    .map_err(|_| format!("watchdog: the timed-out run did not end within {WATCHDOG:?}"))?;
                 joined = true;
                 result.map_err(|error| format!("runner task: {error}"))
             }
             .await;
+            busy.abort();
+            if paused {
+                tokio::time::resume();
+            }
             if !joined {
                 running.abort();
                 let _ = (&mut running).await;
@@ -2289,21 +2386,26 @@ mod tests {
             let absent_after_timeout = store.get("actual_pending_timeout").await.is_none();
             let mut first_error = None;
             let mut second_error = None;
-            if let Ok(mut runner) = outcome {
-                let mut second = tokio::spawn(async move {
-                    runner.fire_due_tasks(now + 600_000).await;
-                });
-                match tokio::time::timeout(Duration::from_secs(20), &mut second).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => second_error = Some(format!("second runner task: {error}")),
-                    Err(error) => {
-                        second.abort();
-                        let _ = (&mut second).await;
-                        second_error = Some(format!("second runner timeout: {error}"));
+            match outcome {
+                Ok(mut runner) => {
+                    let mut second = tokio::spawn(async move {
+                        runner.fire_due_tasks(now + 600_000).await;
+                    });
+                    match tokio::time::timeout(WATCHDOG, &mut second).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            second_error = Some(format!("second runner task: {error}"))
+                        }
+                        Err(_) => {
+                            second.abort();
+                            let _ = (&mut second).await;
+                            second_error = Some(format!(
+                                "watchdog: the second runner drive did not finish within {WATCHDOG:?}"
+                            ));
+                        }
                     }
                 }
-            } else if let Err(error) = outcome {
-                first_error = Some(error);
+                Err(error) => first_error = Some(error),
             }
             for process in app.runtime.exec_registry.list(Default::default()).await {
                 if process.meta.owner.tool_call_id.as_deref() == Some("cron:actual_pending_timeout")
@@ -2325,7 +2427,8 @@ mod tests {
             );
             assert!(
                 first_error.is_none(),
-                "actual child handshake and configured timeout must finish: {first_error:?}"
+                "the runner must still wait when its child has started, and the configured \
+                 timeout must then end the run: {first_error:?}"
             );
             assert!(
                 second_error.is_none(),
@@ -3483,6 +3586,8 @@ mod tests {
     async fn durable_runner_refreshes_selected_controls_and_discovers_new_jobs() {
         let now = now_ms();
         let temp = crate::test_paths::tempdir();
+        // The store opens before any test context: keep its private runtime state out of the user's cache.
+        crate::test_mode::activate();
         let store: Arc<dyn CronStore> = Arc::new(JsonFileCronStore::new(temp.path()).unwrap());
         let controls = JsonFileCronStore::new(temp.path()).unwrap();
         let (_workspace, gcx) = gcx_with_session(SessionState::Idle).await;
@@ -3665,6 +3770,8 @@ mod tests {
     async fn durable_completion_preserves_edits_and_deleted_jobs() {
         let now = now_ms();
         let temp = crate::test_paths::tempdir();
+        // The store opens before any test context: keep its private runtime state out of the user's cache.
+        crate::test_mode::activate();
         let store: Arc<dyn CronStore> = Arc::new(JsonFileCronStore::new(temp.path()).unwrap());
         let controls = JsonFileCronStore::new(temp.path()).unwrap();
         controls.add(due_task("completion", now)).await.unwrap();

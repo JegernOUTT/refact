@@ -454,6 +454,8 @@ mod tests {
     struct TestJournalStorage(std::path::PathBuf);
     impl TestJournalStorage {
         fn create(root: &std::path::Path) -> Self {
+            // Keeps the journal in this test process's private cache, not the user's.
+            refact_lsp::test_mode::activate();
             let path = refact_scheduler_core::automation::journal_path(root).unwrap();
             assert!(!path.exists(), "test journal must not preexist");
             drop(AutomationJournal::open(root).unwrap());
@@ -1147,10 +1149,13 @@ mod tests {
         due.recurring = false;
         due.auto_expire_after_ms = 0;
         write_tasks(&root, &[due]).await;
-        let state = DaemonState::new(
+        // The worker's log stays in the test's directory, not the user's cache.
+        let state = DaemonState::new_with_daemon_dir(
             DaemonConfig::default(),
             EventBus::new(dir.path().join("events.jsonl")),
             None,
+            dir.path().join("daemon"),
+            0,
         );
         state.load_projects(dir.path().join("projects.json")).await;
         let entry = {

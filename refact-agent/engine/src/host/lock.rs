@@ -578,54 +578,78 @@ mod tests {
         assert!(holder.is_none());
     }
 
+    /// Kills and reaps the lease holder however the test ends.
+    struct HolderChild(std::process::Child);
+
+    impl Drop for HolderChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     #[test]
     fn workspace_lease_survives_holder_crash() {
+        use std::io::BufRead;
+
+        // A diagnostic bound far above what a loaded machine needs to start the child.
+        const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(120);
         let locks_dir = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "host::lock::tests::workspace_lease_holder_child",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(ENGINE_LOCKS_DIR_ENV, locks_dir.path())
-            .env(LEASE_HOLDER_ROOT_ENV, root.path())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            if probe_workspace_lease_in(locks_dir.path(), root.path()).is_some() {
-                break;
+        let mut child = HolderChild(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "host::lock::tests::workspace_lease_holder_child",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(ENGINE_LOCKS_DIR_ENV, locks_dir.path())
+                .env(LEASE_HOLDER_ROOT_ENV, root.path())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        // Wait for the child to report the lease instead of probing for it: a probe takes the
+        // lock for a moment and could make the child's one non-blocking attempt fail. The reader
+        // keeps draining the child's output until it exits, so the child never writes into a
+        // closed pipe.
+        let output = child.0.stdout.take().unwrap();
+        let (reported, report) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut taken = false;
+            for line in std::io::BufReader::new(output).lines() {
+                let Ok(line) = line else { break };
+                if !taken && line.contains("lease taken") {
+                    taken = true;
+                    let _ = reported.send(true);
+                }
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "child never took the workspace lease"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            if !taken {
+                let _ = reported.send(false);
+            }
+        });
+        match report.recv_timeout(WATCHDOG) {
+            Ok(true) => {}
+            Ok(false) => panic!(
+                "child exited without taking the workspace lease: {:?}",
+                child.0.wait()
+            ),
+            // Dropping the child kills and reaps it.
+            Err(_) => panic!("watchdog: the child did not report the workspace lease within {WATCHDOG:?}"),
         }
+        assert!(probe_workspace_lease_in(locks_dir.path(), root.path()).is_some());
         assert!(
             try_acquire_workspace_lease_in(locks_dir.path(), root.path(), &test_info()).is_err()
         );
-        child.kill().unwrap();
-        let _ = child.wait().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            if let Ok(lease) =
-                try_acquire_workspace_lease_in(locks_dir.path(), root.path(), &test_info())
-            {
-                drop(lease);
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "lease was not released after the holder was killed"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        child.0.kill().unwrap();
+        let _ = child.0.wait().unwrap();
+        // The kernel drops a dead holder's lock before its parent can reap it.
+        let lease = try_acquire_workspace_lease_in(locks_dir.path(), root.path(), &test_info())
+            .expect("lease was not released after the holder was killed");
+        drop(lease);
     }
 
     #[test]

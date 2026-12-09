@@ -510,6 +510,21 @@ struct DaemonFence {
 }
 
 impl DaemonFence {
+    /// Takes the daemon lease without waiting. Only a taken lease becomes a fence, which owns it
+    /// and releases it when dropped; while another process holds the lease, the lock file comes
+    /// back unchanged.
+    fn try_take(directory: Identity, lock: File) -> Result<Result<Self, File>, String> {
+        Ok(if try_daemon_lock(&lock)? {
+            Ok(Self {
+                directory,
+                lock,
+                stale: None,
+            })
+        } else {
+            Err(lock)
+        })
+    }
+
     fn recheck(&self, path: &Path, uid: u32) -> Result<(), String> {
         let changed = "daemon directory, lock or metadata changed; retry after it settles";
         let dir = real_dir(path, uid).map_err(|_| changed)?;
@@ -521,6 +536,17 @@ impl DaemonFence {
             return Err(changed.into());
         }
         Ok(())
+    }
+}
+
+impl Drop for DaemonFence {
+    /// Releases the lease explicitly. `flock` belongs to the open file description, and a child
+    /// that another thread forks shares it until its exec closes the close-on-exec descriptor, so
+    /// closing only this descriptor could keep the daemon lease after the fence is gone.
+    fn drop(&mut self) {
+        if let Err(error) = self.lock.unlock() {
+            tracing::warn!("failed to release the daemon lease after uninstall: {error}");
+        }
     }
 }
 
@@ -601,34 +627,31 @@ async fn stop_local(
 ) -> Result<(bool, DaemonFence), String> {
     let dir = daemon_dir_for_apply(path, uid)
         .map_err(|e| format!("cannot safely access the daemon directory: {e}"))?;
-    let mut fence = DaemonFence {
-        directory: identity(
-            &dir.metadata()
-                .map_err(|_| "cannot inspect daemon directory")?,
-        ),
-        lock: open_daemon_lock(&dir, uid)?,
-        stale: None,
+    let directory = identity(
+        &dir.metadata()
+            .map_err(|_| "cannot inspect daemon directory")?,
+    );
+    let lock = open_daemon_lock(&dir, uid)?;
+    check_lock_path(&dir, &lock, uid)?;
+    let lock = match DaemonFence::try_take(directory, lock)? {
+        Ok(mut fence) => {
+            let Some(info) = daemon_info_at(&dir, uid)? else {
+                return Ok((false, fence));
+            };
+            if !pid_exists(info.pid)? {
+                fence.stale = Some(info);
+                return Ok((false, fence));
+            }
+            return Err("daemon.json has a live PID without a matching daemon lease".into());
+        }
+        Err(lock) => lock,
     };
-    let lock = &fence.lock;
-    check_lock_path(&dir, lock, uid)?;
-    let locked = try_daemon_lock(lock)?;
     let Some(info) = daemon_info_at(&dir, uid)? else {
-        return if locked {
-            Ok((false, fence))
-        } else {
-            Err("daemon.lock is held but daemon.json is missing".into())
-        };
+        return Err("daemon.lock is held but daemon.json is missing".into());
     };
-    if locked && !pid_exists(info.pid)? {
-        fence.stale = Some(info);
-        return Ok((false, fence));
-    }
-    if locked {
-        return Err("daemon.json has a live PID without a matching daemon lease".into());
-    }
     verify_daemon(&info, binary, running)?;
     let process = daemon_pidfd(info.pid)?;
-    verify_lock_owner(lock, info.pid)?;
+    verify_lock_owner(&lock, info.pid)?;
     let status = verified_status(daemon_socket(&info)?, &info).await?;
     if (
         status.pid,
@@ -637,20 +660,24 @@ async fn stop_local(
         &status.version,
     ) != (info.pid, info.port, info.started_at_ms, &info.version)
         || daemon_info_at(&dir, uid)?.as_ref() != Some(&info)
-        || try_daemon_lock(lock)?
     {
         return Err("daemon identity changed before shutdown".into());
     }
+    let lock = match DaemonFence::try_take(directory, lock)? {
+        // The lease came free before shutdown was asked for: the fence releases it again.
+        Ok(_fence) => return Err("daemon identity changed before shutdown".into()),
+        Err(lock) => lock,
+    };
     if identity(
         &real_dir(path, uid)
             .and_then(|d| d.metadata())
             .map_err(|_| "daemon directory changed before shutdown")?,
-    ) != fence.directory
+    ) != directory
     {
         return Err("daemon directory changed before shutdown".into());
     }
-    check_lock_path(&dir, lock, uid)?;
-    verify_lock_owner(lock, info.pid)?;
+    check_lock_path(&dir, &lock, uid)?;
+    verify_lock_owner(&lock, info.pid)?;
     verify_daemon(&info, binary, running)?;
     // Unlike an HTTP shutdown, this cannot signal a replacement on the old listener port.
     if unsafe {
@@ -669,15 +696,23 @@ async fn stop_local(
         ));
     }
     let deadline = tokio::time::Instant::now() + STOP_TIMEOUT;
-    loop {
-        if try_daemon_lock(lock)? && process_exited(&process)? {
-            break;
+    let mut lock = Some(lock);
+    let mut taken = None;
+    let fence = loop {
+        if let Some(waiting) = lock.take() {
+            match DaemonFence::try_take(directory, waiting)? {
+                Ok(fence) => taken = Some(fence),
+                Err(waiting) => lock = Some(waiting),
+            }
+        }
+        if taken.is_some() && process_exited(&process)? {
+            break taken.take().expect("the lease was taken");
         }
         if tokio::time::Instant::now() >= deadline {
             return Err("the daemon did not exit and release its lease".into());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    };
     if daemon_info_at(&dir, uid)?.is_some() {
         return Err("daemon state still exists after shutdown".into());
     }

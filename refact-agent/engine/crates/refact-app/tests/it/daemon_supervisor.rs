@@ -559,20 +559,26 @@ async fn open_project_returns_bad_gateway_when_crash_loop_exhausts() {
     }))
     .unwrap();
 
-    let response = tokio::time::timeout(
-        Duration::from_secs(15),
-        router.oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/daemon/v1/projects/open")
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    // The open answers once the supervisor's crash budget, with its real restart backoff, is
+    // spent; wait for that however long a loaded machine takes. The watchdog, far above what a
+    // loaded machine needs for those restarts, turns an open that never answers into a failure
+    // and stops the workers it started.
+    const WATCHDOG: Duration = Duration::from_secs(300);
+    let open = router.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/daemon/v1/projects/open")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap(),
+    );
+    let response = match tokio::time::timeout(WATCHDOG, open).await {
+        Ok(response) => response.unwrap(),
+        Err(_) => {
+            let _ = tokio::time::timeout(Duration::from_secs(30), state.supervisor.stop_all()).await;
+            panic!("watchdog: the crash-loop open did not answer within {WATCHDOG:?}");
+        }
+    };
 
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     let bytes = hyper::body::to_bytes(response.into_body()).await.unwrap();

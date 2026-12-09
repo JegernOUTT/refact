@@ -142,7 +142,11 @@ async fn work_changes_on_session_publication_and_model_switch_without_polling() 
     assert_eq!(health["coverage"], "partial");
     assert_eq!(health["unavailable"], true);
     assert_eq!(health["retry"], "backoff_or_source_change");
-    assert!(health["retry_after_ms"].as_u64().unwrap() <= 1000);
+    // The hint follows the read-retry backoff (1 s after the first failure, doubling up to 60 s).
+    // A loaded machine can take past the first second before this snapshot, and a read then
+    // retries and fails again, so only the cap holds here; the first-failure bound is checked
+    // deterministically in coordination::board_index.
+    assert!(health["retry_after_ms"].as_u64().unwrap() <= 60_000, "{health}");
     assert_eq!(health.as_object().unwrap().len(), 5);
     assert!(!health.to_string().contains("hidden-board"));
     let assert_redacted = |body: &Value| {

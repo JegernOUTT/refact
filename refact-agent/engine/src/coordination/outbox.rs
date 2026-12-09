@@ -300,7 +300,10 @@ pub fn note_durability_unavailable(path: &Path, reason: String) {
     let mut warnings = degraded_warnings()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !warnings.contains(&warning) && warnings.len() < MAX_DEGRADED_WARNINGS {
+    // A test process runs many contexts' stores side by side; their reports must not crowd out
+    // the one a test checks.
+    let room = warnings.len() < MAX_DEGRADED_WARNINGS || crate::test_mode::active();
+    if !warnings.contains(&warning) && room {
         warnings.push(warning);
     }
 }

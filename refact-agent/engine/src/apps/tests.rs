@@ -691,8 +691,12 @@ async fn next_apps_snapshot(
     expected: refact_runtime_api::event_bus::Topic,
     predicate: impl Fn(&serde_json::Value) -> bool,
 ) -> serde_json::Value {
+    // A diagnostic bound, not a budget: with the other apps tests running in the process on a
+    // loaded machine, even the first catalog snapshot took longer than the old 8 s. A bus that
+    // never sends the frame still fails here, with the last frame it did send.
+    const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(120);
     let mut last = None;
-    let result = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+    let result = tokio::time::timeout(WATCHDOG, async {
         loop {
             let record = conn.next().await.expect("bus remains open");
             if let WireRecord::Data(frame) = record {
@@ -704,7 +708,9 @@ async fn next_apps_snapshot(
         }
     })
     .await;
-    result.unwrap_or_else(|_| panic!("Apps bus snapshot {label}: last frame {last:?}"))
+    result.unwrap_or_else(|_| {
+        panic!("watchdog: no Apps bus snapshot {label} within {WATCHDOG:?}; last frame {last:?}")
+    })
 }
 
 #[tokio::test]

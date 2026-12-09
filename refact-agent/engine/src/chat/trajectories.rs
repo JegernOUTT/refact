@@ -75,7 +75,9 @@ async fn replace_canonical_trajectory(
     Ok(())
 }
 
-pub(crate) async fn lock_trajectory_backing(path: &Path) -> Result<std::fs::File, String> {
+pub(crate) async fn lock_trajectory_backing(
+    path: &Path,
+) -> Result<super::persistence::SourceLock, String> {
     let path = path.with_extension("trajectory.lock");
     tokio::task::spawn_blocking(move || super::persistence::source_lock(&path))
         .await
@@ -89,7 +91,7 @@ pub(super) async fn lock_restore_backing_for_publication(
     path: &Path,
     staged: super::persistence::FilePin,
     expected: Option<&TrajectoryDiskPin>,
-) -> Result<Option<std::fs::File>, String> {
+) -> Result<Option<super::persistence::SourceLock>, String> {
     let guard = wait_trajectory_backing(path).await?;
     if let Some(expected) = expected {
         if expected.path() != Some(path) || expected.refreshed().await != *expected {
@@ -104,7 +106,9 @@ pub(super) async fn lock_restore_backing_for_publication(
 }
 
 /// Like `lock_trajectory_backing`, but rides out a save that briefly holds the backing.
-pub(crate) async fn wait_trajectory_backing(path: &Path) -> Result<std::fs::File, String> {
+pub(crate) async fn wait_trajectory_backing(
+    path: &Path,
+) -> Result<super::persistence::SourceLock, String> {
     use refact_runtime_api::event_bus::payload::ChatPersistenceFailure;
     let lock = path.with_extension("trajectory.lock");
     for delay_ms in [10, 20, 40, 80, 160, 320, 640] {
@@ -294,6 +298,32 @@ const TRAJECTORY_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const TITLE_GENERATION_LLM_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 #[cfg(not(test))]
 const TITLE_GENERATION_LLM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Chats whose title generation waits for the provider's answer instead of the short test
+/// deadline: a test that serves the title request needs it to arrive whatever the machine load.
+#[cfg(test)]
+pub(crate) static TITLE_GENERATION_WAITS_FOR_PROVIDER: StdMutex<Vec<String>> =
+    StdMutex::new(Vec::new());
+
+/// How long such a chat waits for the provider: a diagnostic bound, far above what a loaded
+/// machine needs, so a connected but stalled provider still fails the test.
+#[cfg(test)]
+pub(crate) const TITLE_GENERATION_PROVIDER_BOUND: std::time::Duration =
+    std::time::Duration::from_secs(120);
+
+fn title_generation_timeout(chat_id: &str) -> std::time::Duration {
+    #[cfg(test)]
+    if TITLE_GENERATION_WAITS_FOR_PROVIDER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|id| id == chat_id)
+    {
+        return TITLE_GENERATION_PROVIDER_BOUND;
+    }
+    let _ = chat_id;
+    TITLE_GENERATION_LLM_TIMEOUT
+}
 const TRAJECTORY_META_TITLE_MAX_CHARS: usize = 120;
 
 pub const TRAJECTORY_LABEL_MAX_CHARS: usize = TRAJECTORY_META_TITLE_MAX_CHARS;
@@ -442,9 +472,40 @@ fn count_test_trajectory_self_write_reads(path: &Path) -> Arc<AtomicUsize> {
     reads
 }
 
+/// Where whole-file hashes for watcher self-write matching and index refreshes ran, for tests:
+/// (what was hashed, path, thread).
+#[cfg(test)]
+type HashThreads = std::sync::Mutex<Vec<(&'static str, PathBuf, std::thread::ThreadId)>>;
+
+#[cfg(test)]
+fn test_hash_threads() -> &'static HashThreads {
+    static THREADS: std::sync::OnceLock<HashThreads> = std::sync::OnceLock::new();
+    THREADS.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+fn note_hash_thread_for_test(what: &'static str, path: &Path) {
+    test_hash_threads()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((what, path.to_path_buf(), std::thread::current().id()));
+}
+
+#[cfg(test)]
+fn hash_threads_for_test(what: &str, path: &Path) -> Vec<std::thread::ThreadId> {
+    test_hash_threads()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|(hashed, hashed_path, _)| *hashed == what && hashed_path == path)
+        .map(|(_, _, thread)| *thread)
+        .collect()
+}
+
 /// The only place the self-write machinery reads trajectory bytes back off disk, and it sits on
-/// the watcher side: the write path fingerprints from the hash streamed while writing.
-async fn read_trajectory_file_for_fingerprint(path: &Path) -> Option<Vec<u8>> {
+/// the watcher side: the write path fingerprints from the hash streamed while writing. Blocking:
+/// it runs on the blocking pool.
+fn read_trajectory_file_for_fingerprint(path: &Path) -> Option<Vec<u8>> {
     #[cfg(test)]
     if let Some(reads) = test_trajectory_self_write_read_counters()
         .lock()
@@ -454,49 +515,48 @@ async fn read_trajectory_file_for_fingerprint(path: &Path) -> Option<Vec<u8>> {
     {
         reads.fetch_add(1, Ordering::Relaxed);
     }
-    fs::read(path).await.ok()
+    std::fs::read(path).ok()
 }
 
-async fn trajectory_fingerprint_matches(
+/// The fingerprint of the file at `path`, to match against self-write `candidates`: read and
+/// hashed once for all of them, on the blocking pool. `None` when no candidate has the file's
+/// length and modification time (the file is then not read), or when it changed while read.
+fn observe_trajectory_file_for_fingerprints(
     path: &Path,
-    expected: &TrajectoryWriteFingerprint,
-) -> bool {
-    let before = match fs::symlink_metadata(path).await {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => metadata,
-        _ => return false,
+    candidates: &[TrajectoryWriteFingerprint],
+) -> Option<TrajectoryWriteFingerprint> {
+    let regular = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
     };
-    let before_modified = match before
-        .modified()
-        .ok()
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
-    {
-        Some(modified) => modified,
-        None => return false,
+    let modified_ms = |metadata: &std::fs::Metadata| {
+        metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .and_then(|duration| i64::try_from(duration.as_millis()).ok())
     };
-    if before.len() != expected.file_len || before_modified != expected.file_modified_unix_ms {
-        return false;
+    let before = regular(path)?;
+    let before_modified = modified_ms(&before)?;
+    if !candidates.iter().any(|candidate| {
+        candidate.file_len == before.len() && candidate.file_modified_unix_ms == before_modified
+    }) {
+        return None;
     }
-    let content = match read_trajectory_file_for_fingerprint(path).await {
-        Some(content) if md5::compute(&content).0 == expected.content_hash => content,
-        _ => return false,
-    };
-    let after = match fs::symlink_metadata(path).await {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => metadata,
-        _ => return false,
-    };
-    let after_modified = match after
-        .modified()
-        .ok()
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
-    {
-        Some(modified) => modified,
-        None => return false,
-    };
-    after.len() == before.len()
-        && after_modified == before_modified
-        && content.len() as u64 == after.len()
+    let content = read_trajectory_file_for_fingerprint(path)?;
+    #[cfg(test)]
+    note_hash_thread_for_test("fingerprint", path);
+    let content_hash = md5::compute(&content).0;
+    let after = regular(path)?;
+    (after.len() == before.len()
+        && modified_ms(&after) == Some(before_modified)
+        && content.len() as u64 == after.len())
+    .then_some(TrajectoryWriteFingerprint {
+        file_len: before.len(),
+        file_modified_unix_ms: before_modified,
+        content_hash,
+    })
 }
 
 async fn register_trajectory_self_write(
@@ -607,14 +667,23 @@ async fn consume_trajectory_self_write(path: &Path, source: &TrajectorySourceIde
             })
             .unwrap_or_default()
     };
-    let matched = futures::future::join_all(
+    if fingerprints.is_empty() {
+        return false;
+    }
+    let observed = {
+        let (path, candidates) = (key.0.clone(), fingerprints.clone());
+        tokio::task::spawn_blocking(move || {
+            observe_trajectory_file_for_fingerprints(&path, &candidates)
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let matched = observed.and_then(|observed| {
         fingerprints
             .iter()
-            .map(|fingerprint| trajectory_fingerprint_matches(&key.0, fingerprint)),
-    )
-    .await
-    .into_iter()
-    .position(|matches| matches);
+            .position(|fingerprint| *fingerprint == observed)
+    });
     let Some(matched) = matched else {
         return false;
     };
@@ -2437,6 +2506,7 @@ pub(super) struct ValidTrajectoryCandidate {
     path: PathBuf,
     content: String,
     json: serde_json::Value,
+    pin: super::persistence::FilePin,
     stamp: Option<super::persistence::CommitStamp>,
 }
 
@@ -2444,17 +2514,31 @@ async fn read_valid_trajectory_candidate(
     path: PathBuf,
     chat_id: &str,
 ) -> Option<ValidTrajectoryCandidate> {
-    let stamp = if cfg!(unix) {
-        fs::symlink_metadata(&path)
-            .await
-            .ok()
-            .as_ref()
-            .and_then(super::persistence::CommitStamp::from_metadata)
-    } else {
-        None
+    use tokio::io::AsyncReadExt;
+    let verified_at = super::persistence::StampTime::now();
+    let metadata = |path: &Path| {
+        let path = path.to_path_buf();
+        async move {
+            if cfg!(unix) {
+                fs::symlink_metadata(path).await.ok()
+            } else {
+                None
+            }
+        }
     };
-    let content = match fs::read_to_string(&path).await {
-        Ok(content) => content,
+    let before = metadata(&path).await;
+    // The bytes are read through a handle whose metadata matches the path's before and after the
+    // read, so the stamp below describes the bytes read and not a file put in their place.
+    let read = async {
+        let mut file = fs::File::open(&path).await?;
+        let opened = if cfg!(unix) { file.metadata().await.ok() } else { None };
+        let mut content = String::new();
+        file.read_to_string(&mut content).await?;
+        let read = if cfg!(unix) { file.metadata().await.ok() } else { None };
+        Ok::<_, std::io::Error>((content, opened, read))
+    };
+    let (content, opened, read) = match read.await {
+        Ok(read) => read,
         Err(e) => {
             warn!(
                 "Skipping trajectory candidate {} for chat {}: failed to read: {}",
@@ -2465,21 +2549,21 @@ async fn read_valid_trajectory_candidate(
             return None;
         }
     };
-    let stamp = match stamp {
-        Some(stamp)
-            if fs::symlink_metadata(&path)
-                .await
-                .is_ok_and(|metadata| stamp.matches(&metadata)) =>
-        {
-            Some(stamp)
-        }
-        _ => None,
+    let after = metadata(&path).await;
+    let same = |state: &Option<std::fs::Metadata>| {
+        before
+            .as_ref()
+            .zip(state.as_ref())
+            .is_some_and(|(before, state)| super::persistence::CommitStamp::same_state(before, state))
     };
+    let consistent = same(&opened) && same(&read) && same(&after);
+    let before = before.filter(|_| consistent);
     let parsed = tokio::task::spawn_blocking(move || {
-        serde_json::from_str(&content).map(|json| (content, json))
+        let pin = super::persistence::pin_for_bytes(content.as_bytes());
+        serde_json::from_str(&content).map(|json| (content, json, pin))
     })
     .await;
-    let (content, json): (String, serde_json::Value) = match parsed {
+    let (content, json, pin): (String, serde_json::Value, super::persistence::FilePin) = match parsed {
         Ok(Ok(parsed)) => parsed,
         Ok(Err(e)) => {
             warn!(
@@ -2503,10 +2587,14 @@ async fn read_valid_trajectory_candidate(
     if !trajectory_candidate_has_minimum_schema(&json, chat_id, &path) {
         return None;
     }
+    let stamp = before.zip(pin).and_then(|(before, pin)| {
+        super::persistence::CommitStamp::observed(&before, pin, verified_at)
+    });
     Some(ValidTrajectoryCandidate {
         path,
         content,
         json,
+        pin,
         stamp,
     })
 }
@@ -3814,15 +3902,12 @@ async fn load_trajectory_candidate_with_delivery_view(
     load_pinned_trajectory(gcx, chat_id, path, value, pin, durable_deliveries).await
 }
 
+/// The candidate's path, document and the pin of the bytes it was read from (hashed once, when
+/// they were read).
 async fn pin_trajectory_candidate(
     candidate: ValidTrajectoryCandidate,
 ) -> Option<(PathBuf, Value, super::persistence::FilePin)> {
-    tokio::task::spawn_blocking(move || {
-        let pin = super::persistence::pin_for_bytes(candidate.content.as_bytes());
-        (candidate.path, candidate.json, pin)
-    })
-    .await
-    .ok()
+    Some((candidate.path, candidate.json, candidate.pin))
 }
 
 async fn load_pinned_trajectory(
@@ -4488,10 +4573,12 @@ pub(super) async fn load_goal_source_at(
         {
             return Err("Saved goal source does not match the ordinary chat".into());
         }
+        let pin = super::persistence::pin_for_bytes(content.as_bytes());
         Ok::<_, String>(ValidTrajectoryCandidate {
             path,
             content,
             json,
+            pin,
             stamp: None,
         })
     })
@@ -7064,15 +7151,33 @@ fn register_live_writer(
     Ok(())
 }
 
+/// Takes the backing lock of `chat_id`'s trajectory as an external writer would. A cooperating
+/// writer (a save, a publication, the live writer's own checks) may hold it for a moment, so wait
+/// for it like `wait_trajectory_backing` does, however long a loaded machine takes; the generous
+/// watchdog only turns a lock that is never released into a failure.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn hold_live_writer_for_test(
     app: &AppState,
     chat_id: &str,
-) -> (std::fs::File, PathBuf) {
+) -> (impl Send + Sync, PathBuf) {
+    use refact_runtime_api::event_bus::payload::ChatPersistenceFailure;
     let path = snapshot_target_path(app.gcx.clone(), chat_id, None, false, None, None)
         .await
         .unwrap();
-    let lock = super::persistence::source_lock(&path.with_extension("trajectory.lock")).unwrap();
+    let lock_path = path.with_extension("trajectory.lock");
+    let lock = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            match super::persistence::source_lock(&lock_path) {
+                Ok(lock) => return lock,
+                Err(ChatPersistenceFailure::SourceBusy) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await
+                }
+                Err(reason) => panic!("trajectory backing unavailable: {reason:?}"),
+            }
+        }
+    })
+    .await
+    .expect("watchdog: the trajectory backing stayed busy for 120 s");
     (lock, path)
 }
 
@@ -8402,17 +8507,35 @@ async fn index_live_commit(
     })
     .await
     .map_err(|error| format!("Trajectory index projection task failed: {error}"))??;
+    // Verify on the blocking pool (a racy stamp reads the file), then re-check only the verified
+    // metadata under the index directory lock.
+    let Some(verified) = verify_stamp(stamp, path).await else {
+        return Ok(());
+    };
     if trajectory_index::upsert_current_trajectory_index_entry(
         &app.chat.trajectory_index_coordinator,
         &dir,
         entry,
-        || source.owns_commit(pin) && super::persistence::CommitStamp::at(path) == Some(stamp),
+        || source.owns_commit(pin) && verified.still_current(path),
     )
     .await?
     {
         source.mark_indexed(pin, stamp);
     }
     Ok(())
+}
+
+/// Checks on the blocking pool that `path` still holds `stamp`'s bytes; `None` when it does not
+/// (or the check could not run), which callers treat as a changed file.
+async fn verify_stamp(
+    stamp: super::persistence::CommitStamp,
+    path: &Path,
+) -> Option<super::persistence::VerifiedFile> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || stamp.verify(&path))
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn refresh_trajectory_index_entry_for_path(
@@ -8428,16 +8551,21 @@ async fn refresh_trajectory_index_entry_for_path(
     let content = fs::read_to_string(path)
         .await
         .map_err(|e| format!("Failed to read trajectory for index refresh: {}", e))?;
-    let source_hash = trajectory_index::source_sha256(content.as_bytes());
     let parse_path = path.to_path_buf();
-    let value = tokio::task::spawn_blocking(move || {
-        serde_json::from_str::<serde_json::Value>(&content).map_err(|e| {
-            format!(
-                "Failed to parse trajectory '{}' for index refresh: {}",
-                parse_path.display(),
-                e
-            )
-        })
+    // Hash and parse on the blocking pool, not on this async worker.
+    let (value, source_hash) = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        note_hash_thread_for_test("index refresh", &parse_path);
+        let source_hash = trajectory_index::source_sha256(content.as_bytes());
+        serde_json::from_str::<serde_json::Value>(&content)
+            .map(|value| (value, source_hash))
+            .map_err(|e| {
+                format!(
+                    "Failed to parse trajectory '{}' for index refresh: {}",
+                    parse_path.display(),
+                    e
+                )
+            })
     })
     .await
     .map_err(|e| format!("Trajectory index refresh parse task failed: {}", e))??;
@@ -8655,16 +8783,18 @@ async fn process_trajectory_change_for_source(
                     .await;
             if loaded.is_some() {
                 let result = match projection {
-                    Some((dir, Ok(entry), stamp)) => {
-                        trajectory_index::upsert_current_trajectory_index_entry(
+                    Some((dir, Ok(entry), stamp)) => match verify_stamp(stamp, &path).await {
+                        // Changed since it was read: its own watcher event publishes it.
+                        None => Ok(()),
+                        Some(verified) => trajectory_index::upsert_current_trajectory_index_entry(
                             &app.chat.trajectory_index_coordinator,
                             &dir,
                             entry,
-                            || super::persistence::CommitStamp::at(&path) == Some(stamp),
+                            || verified.still_current(&path),
                         )
                         .await
-                        .map(|_| ())
-                    }
+                        .map(|_| ()),
+                    },
                     Some((_, Err(error), _)) => Err(error),
                     None if !cfg!(unix) => {
                         refresh_trajectory_index_entry_for_path(
@@ -9073,9 +9203,11 @@ async fn process_trajectory_watcher_change(
             None
         };
         if let Some(stamp) = stamp {
-            if fs::symlink_metadata(&path)
+            // A racy stamp reads the file to compare its bytes.
+            let stamped = path.clone();
+            if tokio::task::spawn_blocking(move || stamp.unchanged(&stamped))
                 .await
-                .is_ok_and(|metadata| stamp.matches(&metadata))
+                .unwrap_or(false)
             {
                 return;
             }
@@ -9805,7 +9937,7 @@ async fn choose_generated_title(
         biased;
         _ = gcx.shutdown.cancelled() => return None,
         result = tokio::time::timeout(
-            TITLE_GENERATION_LLM_TIMEOUT,
+            title_generation_timeout(id),
             generate_title_llm(gcx.clone(), messages, Some(id), lookup),
         ) => result,
     };
@@ -25047,6 +25179,70 @@ mod tests {
         assert!(!consume_trajectory_self_write(&path, &TrajectorySourceIdentity::Normal).await);
         assert_eq!(reads.load(Ordering::Relaxed), 1);
         clear_all_trajectory_self_writes();
+    }
+
+    /// Several self-write candidates for one file share one read and one digest, computed on the
+    /// blocking pool rather than on the watcher's async thread.
+    #[serial(trajectory_perf, runtime_settings)]
+    #[tokio::test]
+    async fn self_write_candidates_share_one_digest_off_the_async_thread() {
+        crate::runtime_settings::reset_for_test();
+        clear_all_trajectory_self_writes();
+        let dir = tempfile::tempdir().unwrap();
+        let path = canonical_trajectory_write_path(&dir.path().join("shared-digest.json"))
+            .await
+            .unwrap();
+        let on_disk = "{\"id\":\"on-disk-bytes\"}";
+        let other = "{\"id\":\"other-write-1\"}";
+        assert_eq!(on_disk.len(), other.len());
+        let reads = count_test_trajectory_self_write_reads(&path);
+        fs::write(&path, on_disk).await.unwrap();
+        // Both complete against the same file metadata, so both are candidates for its event.
+        for content in [other, on_disk] {
+            let handle = register_trajectory_self_write(
+                &path,
+                TrajectorySourceIdentity::Normal,
+                content.len() as u64,
+                md5::compute(content).0,
+            )
+            .await
+            .unwrap();
+            complete_trajectory_self_write(Some(handle)).await;
+        }
+        assert!(consume_trajectory_self_write(&path, &TrajectorySourceIdentity::Normal).await);
+        let reads = reads.load(Ordering::Relaxed);
+        let threads = hash_threads_for_test("fingerprint", &path);
+        let async_thread = std::thread::current().id();
+        assert!(
+            reads == 1 && threads.len() == 1 && threads[0] != async_thread,
+            "want one read and one digest off the async thread {async_thread:?}; got {reads} \
+             reads and digests on {threads:?}"
+        );
+        clear_all_trajectory_self_writes();
+    }
+
+    /// The index refresh (the non-Unix commit path and the watcher's fallback) hashes the
+    /// trajectory on the blocking pool.
+    #[tokio::test]
+    async fn index_refresh_hashes_the_trajectory_off_the_async_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gcx, _app) = make_app_with_workspace(dir.path()).await;
+        let chat_id = "refresh-hash-thread";
+        let path = dir
+            .path()
+            .join(".refact")
+            .join("trajectories")
+            .join(format!("{chat_id}.json"));
+        write_trajectory_file_with_user_message(&path, chat_id, "Refresh", "hello").await;
+        refresh_trajectory_index_entry_for_path(gcx, &path, None)
+            .await
+            .unwrap();
+        let threads = hash_threads_for_test("index refresh", &path);
+        let async_thread = std::thread::current().id();
+        assert!(
+            threads.len() == 1 && threads[0] != async_thread,
+            "want one hash off the async thread {async_thread:?}; got hashes on {threads:?}"
+        );
     }
 
     #[serial(trajectory_perf, runtime_settings)]

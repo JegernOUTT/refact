@@ -1995,6 +1995,29 @@ async fn g_queued_send_rebinds_policy_without_rewriting_sent_history() {
     app.gcx.tool_jobs.shutdown().await;
 }
 
+/// Lets one chat's title generation wait for the test's provider instead of the short test
+/// deadline, for as long as the guard lives.
+struct TitleWaitsForProvider(String);
+
+impl TitleWaitsForProvider {
+    fn register(chat_id: &str) -> Self {
+        super::super::trajectories::TITLE_GENERATION_WAITS_FOR_PROVIDER
+            .lock()
+            .unwrap()
+            .push(chat_id.to_owned());
+        Self(chat_id.to_owned())
+    }
+}
+
+impl Drop for TitleWaitsForProvider {
+    fn drop(&mut self) {
+        super::super::trajectories::TITLE_GENERATION_WAITS_FOR_PROVIDER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id| id != &self.0);
+    }
+}
+
 #[tokio::test]
 async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
     use crate::client_state::refresh;
@@ -2015,6 +2038,8 @@ async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
             &app.gcx, caps, std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
         ).await;
         let id = uuid::Uuid::new_v4().to_string();
+        // The loop below answers the title request whenever it arrives.
+        let _title_waits = opened.then(|| TitleWaitsForProvider::register(&id));
         super::super::trajectories::save_trajectory_as_checked(app.gcx.clone(), &ThreadParams {
             id: id.clone(), model: "test/first".into(), mode: "ask".into(),
             include_project_info: false, auto_enrichment_enabled: Some(false),
@@ -2075,12 +2100,21 @@ async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
         let live = app.chat.sessions.committed_session(&id).unwrap();
         let mut seen_prompt = false;
         let mut seen_title = false;
+        // The engine waits for the title answer as long as the provider fixture may take
+        // (`trajectories::TITLE_GENERATION_PROVIDER_BOUND`); the same diagnostic bound covers each
+        // request's accept and read here, so a stalled request fails instead of hanging.
+        let bound = super::super::trajectories::TITLE_GENERATION_PROVIDER_BOUND;
         while !seen_prompt || (opened && !seen_title) {
-            let (mut socket, _) = tokio::time::timeout(std::time::Duration::from_secs(20), listener.accept())
+            let (mut socket, _) = tokio::time::timeout(bound, listener.accept())
                 .await
                 .unwrap_or_else(|_| panic!("provider did not receive both requests: opened={opened}, chat={seen_prompt}, title={seen_title}"))
                 .unwrap();
-            let bytes = super::super::generation_retry_tests::read_provider_request(&mut socket).await;
+            let bytes = tokio::time::timeout(
+                bound,
+                super::super::generation_retry_tests::read_provider_request(&mut socket),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("a provider request did not arrive in full: opened={opened}, chat={seen_prompt}, title={seen_title}"));
             let wire: Value = serde_json::from_slice(&bytes).unwrap();
             let messages = wire["messages"].to_string();
             match wire["model"].as_str() {

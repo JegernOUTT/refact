@@ -703,6 +703,11 @@ async fn append_memory_access_audit(task_dir: &Path, record: &Value) -> Result<(
         .map_err(|e| format!("Failed to open memory access audit: {}", e))?;
     file.write_all(format!("{}\n", record).as_bytes())
         .await
+        .map_err(|e| format!("Failed to append memory access audit: {}", e))?;
+    // A tokio file finishes writes in the background: without the flush a reader right after the
+    // grant could miss the record.
+    file.flush()
+        .await
         .map_err(|e| format!("Failed to append memory access audit: {}", e))
 }
 

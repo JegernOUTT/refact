@@ -196,6 +196,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cron_delete_removes_durable_task() {
+        // No test context opens this store: keep its private runtime state out of the user's cache.
+        crate::test_mode::activate();
         let temp = crate::test_paths::tempdir();
         let durable_store: Arc<dyn CronStore> =
             Arc::new(JsonFileCronStore::new(temp.path()).unwrap());
@@ -222,6 +224,8 @@ mod tests {
     async fn cron_delete_uses_same_durable_path_as_list() {
         use crate::tools::tool_cron_list::CronListRuntime;
 
+        // No test context opens this store: keep its private runtime state out of the user's cache.
+        crate::test_mode::activate();
         let temp = crate::test_paths::tempdir();
         let durable_store: Arc<dyn CronStore> =
             Arc::new(JsonFileCronStore::new(temp.path()).unwrap());

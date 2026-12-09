@@ -356,6 +356,9 @@ async fn bug_bundle_writes_a_redacted_zip_under_the_cache_dir() {
 async fn session_status_says_when_the_variables_could_not_be_listed() {
     let (_dir, app, _) = fixture().await;
     run(&app, "def locals():\n    return {}").await;
+    // The status reads the variables the last run's state save listed.
+    let saved = app.python_tool.registry.wait_for_state_publication("python-test").await;
+    assert_eq!(saved, "saved");
     let m = run(
         &app,
         "s = await engine('session.status')\n[s['data'].get('variables_unknown'), s['text']]",
@@ -377,6 +380,9 @@ async fn session_status_and_runs_describe_this_chat() {
     let (_dir, app, _) = fixture().await;
     run(&app, "token = 'sk-abcdefghijklmnopqrstuvwxyz0123'\nn = 1").await;
     run(&app, "n = 2").await;
+    // The status reads the variables the last run's state save listed.
+    let saved = app.python_tool.registry.wait_for_state_publication("python-test").await;
+    assert_eq!(saved, "saved");
     let m = run(
         &app,
         "s = await engine('session.status')\nq = await engine('session.status', variables=False)\nr = await engine('session.runs', limit=1)\n[s['data'], q['data'], r['data']]",

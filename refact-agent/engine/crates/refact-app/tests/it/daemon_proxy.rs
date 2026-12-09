@@ -67,6 +67,52 @@ impl Drop for EnvGuard {
     }
 }
 
+/// Points the home directory of this process (HOME on Unix, USERPROFILE on Windows, which is
+/// what `home::home_dir()` reads) and the XDG base directories, and so those of the workers its
+/// daemon starts, at a temporary home until dropped: a real worker writes its default
+/// configuration there instead of the user's home. Serial tests only.
+struct TempHome {
+    _home: TempDir,
+    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl TempHome {
+    fn set() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        const HOMES: [&str; 2] = ["HOME", "USERPROFILE"];
+        const KEYS: [&str; 6] = [
+            "HOME",
+            "USERPROFILE",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+        ];
+        let previous = KEYS.iter().map(|key| (*key, std::env::var_os(key))).collect();
+        for key in HOMES {
+            std::env::set_var(key, home.path());
+        }
+        for key in &KEYS[HOMES.len()..] {
+            std::env::remove_var(key);
+        }
+        Self {
+            _home: home,
+            previous,
+        }
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        for (key, value) in self.previous.drain(..) {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
 struct Harness {
     _dir: TempDir,
     state: Arc<DaemonState>,
@@ -309,6 +355,7 @@ async fn proxy_roundtrip_preserves_method_query_headers_body_and_auto_wakes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn proxy_replaces_a_client_forward_marker_and_admits_a_lan_gui_to_a_real_worker() {
+    let _home = TempHome::set();
     let _env = EnvGuard::set().expect("python3 test tools are required");
     std::env::set_var(
         "REFACT_DAEMON_WORKER_CMD",

@@ -143,6 +143,9 @@ pub mod test_paths;
 #[cfg(any(test, feature = "bench", feature = "test-support"))]
 pub mod test_tmp;
 
+#[cfg(test)]
+mod home_isolation_tests;
+
 const EXEC_SHUTDOWN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn workspace_lease_info_for(

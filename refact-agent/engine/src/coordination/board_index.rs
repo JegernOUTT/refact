@@ -317,7 +317,7 @@ impl WorkBoardIndex {
             settings.max_work_history_rows,
             settings.max_work_history_bytes,
         );
-        let now = std::time::Instant::now();
+        let now = board_now();
         let source = {
             let state = project.state.lock().unwrap_or_else(|e| e.into_inner());
             state
@@ -388,7 +388,7 @@ impl WorkBoardIndex {
         }
         let state = project.state.lock().unwrap_or_else(|e| e.into_inner());
         let settings = crate::file_activity::settings();
-        let health = state.health(&settings, std::time::Instant::now());
+        let health = state.health(&settings, board_now());
         if health.unavailable {
             return BoardIndexSnapshot {
                 rows: vec![],
@@ -533,7 +533,7 @@ impl State {
             loaded.into_iter().filter(|(path, _)| !self.task_reload_pending(path)).collect()
         };
         self.bootstrap(loaded, failure.is_some(), settings);
-        self.record_failure(failure, std::time::Instant::now());
+        self.record_failure(failure, board_now());
         self.initialized = true;
         self.entries.retain(|_, entry| entry.failed || !entry.rows.is_empty());
         // A writer may have recreated the source after enumeration. Reload it rather
@@ -729,6 +729,17 @@ tokio::task_local! {
     pub(super) static AFTER_BOOTSTRAP_LOAD: Box<dyn Fn() + Send + Sync>;
     pub(crate) static AFTER_BOOTSTRAP_LOAD_GATE:
         (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    /// The instant the board index reads as now, for tests that pin backoff timing.
+    pub(super) static BOARD_INDEX_NOW: std::time::Instant;
+}
+
+/// The clock the board index times retries with (a test can pin it).
+fn board_now() -> std::time::Instant {
+    #[cfg(test)]
+    if let Ok(now) = BOARD_INDEX_NOW.try_with(|now| *now) {
+        return now;
+    }
+    std::time::Instant::now()
 }
 
 #[cfg(test)]
@@ -1182,13 +1193,39 @@ mod tests {
             .await
             .unwrap();
         let index = WorkBoardIndex::default();
-        let first = index.snapshot(root.path()).await;
+        // The first bootstrap fails at a pinned instant, so its backoff is checked as recorded.
+        let failed_at = std::time::Instant::now();
+        let first = BOARD_INDEX_NOW
+            .scope(failed_at, index.snapshot(root.path()))
+            .await;
         assert!(first.rows.is_empty());
         assert_eq!(first.health.reason, Some(BoardIndexFailure::Parse));
         assert_eq!(first.health.retry, "backoff_or_source_change");
-        assert!(first.health.retry_after_ms.unwrap() <= 1000);
         let project = index.project(root.path()).unwrap();
-        assert!(index.rows(root.path()).await.1);
+        {
+            // Before anything changes the state: the failed bootstrap counted one attempt and
+            // backs off one second from the instant it failed.
+            let state = project.state.lock().unwrap();
+            assert_eq!(
+                state.retry_attempt, 1,
+                "the failed bootstrap counts one attempt"
+            );
+            assert!(state.failure.is_some());
+            assert_eq!(
+                state.retry_at,
+                Some(failed_at + std::time::Duration::from_secs(1)),
+                "the bootstrap's retry time is one second after its failure"
+            );
+        }
+        assert_eq!(first.health.retry_after_ms, Some(1000));
+        // A read half a second later serves the failure without retrying.
+        let early = BOARD_INDEX_NOW
+            .scope(
+                failed_at + std::time::Duration::from_millis(500),
+                index.rows(root.path()),
+            )
+            .await;
+        assert!(early.1);
         assert_eq!(project.state.lock().unwrap().retry_attempt, 1);
         for _ in 0..10 {
             project.state.lock().unwrap().retry_at = Some(std::time::Instant::now());

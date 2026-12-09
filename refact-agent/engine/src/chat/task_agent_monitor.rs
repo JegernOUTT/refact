@@ -2229,9 +2229,11 @@ pub(crate) mod tests {
         let card = board.get_card("T-1").unwrap();
         assert!(card.started_at.is_some());
         let id = card.agent_chat_id.as_deref().unwrap();
+        let worker = app.chat.sessions.committed_session(id).unwrap();
+        // The launch saves the worker's trajectory in the background.
+        super::super::trajectories::wait_live_writer_for_test(&app, &worker).await;
         let published = super::super::trajectories::load_trajectory_for_chat(gcx.clone(), id)
             .await.unwrap().thread.code_mode_enabled;
-        let worker = app.chat.sessions.committed_session(id).unwrap();
         let command = super::super::queue::take_test_command(&worker)
             .await.expect("the auto-dispatched command is queued");
         assert!(command.priority && matches!(command.command, ChatCommand::Regenerate {}));

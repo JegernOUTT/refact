@@ -589,7 +589,8 @@ async fn capsule_projection_errors_are_failures_but_dropped_futures_are_cancelle
     }
 }
 
-#[serial_test::serial(runtime_settings)]
+// The row limit below is process-wide: the work overview tests would hit it as well.
+#[serial_test::serial(runtime_settings, coordination_work_overview)]
 #[tokio::test(flavor = "current_thread")]
 async fn capsule_inventory_capacity_error_records_failure_without_consuming_cadence() {
     use crate::chat::perf_diagnostics::{install_test_recorder, MemoryPerfSink, PerfRecorder};
