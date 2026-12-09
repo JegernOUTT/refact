@@ -111,6 +111,7 @@ impl Engine {
             refact_tools::install();
             refact_integrations_rt::install();
             refact_agents_rt::install();
+            refact_buddy::install();
             let (gcx, _) = create_global_context(cache, config, cmd).await.unwrap();
             refact_lsp::privacy::initialize_privacy(gcx.clone()).await.unwrap();
             assert!(gcx.privacy_policy_load.read().unwrap().error.is_none());
@@ -130,7 +131,7 @@ impl Engine {
                     "failed to reload persisted MCP integration"
                 );
             }
-            refact_lsp::buddy::start_event_bus_for_operator_worker(&gcx).await;
+            refact_buddy::buddy::start_event_bus_for_operator_worker(&gcx).await;
             AppState::from_gcx(gcx).await
         })
         .await

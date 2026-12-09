@@ -946,7 +946,7 @@ impl Hub {
         self.publish(partition, key, snapshot, None::<&Value>)
     }
 
-    pub(crate) fn publish(
+    pub fn publish(
         &self,
         partition: Partition,
         key: TopicKey,

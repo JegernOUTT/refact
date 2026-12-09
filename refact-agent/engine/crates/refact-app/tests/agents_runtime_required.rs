@@ -8,6 +8,7 @@ async fn an_otherwise_wired_engine_refuses_to_start_without_the_agents_runtime()
     refact_python_tool::install();
     refact_tools::install();
     refact_integrations_rt::install();
+    refact_buddy::install();
     assert!(refact_lsp::wiring::agents::runtime().is_none());
 
     let missing = refact_lsp::wiring::agents::require_installed().unwrap_err();

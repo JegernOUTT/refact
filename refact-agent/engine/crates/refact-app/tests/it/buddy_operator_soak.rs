@@ -1,7 +1,7 @@
 //! Deterministic scratch-only growth/restart soak. No network or wall-clock assertions.
-use refact_lsp::buddy::operator_observability::CapacityPolicy;
-use refact_lsp::buddy::operator_store::OperatorStore;
-use refact_lsp::buddy::outcome_runtime::{OutcomeRuntime, WorkflowTerminal};
+use refact_buddy::buddy::operator_observability::CapacityPolicy;
+use refact_buddy::buddy::operator_store::OperatorStore;
+use refact_buddy::buddy::outcome_runtime::{OutcomeRuntime, WorkflowTerminal};
 use refact_buddy_core::operator_types::{ProjectIdentity, WorkerIdentity, RunStatus};
 
 fn identity(root: &std::path::Path) -> ProjectIdentity {
@@ -23,7 +23,7 @@ fn worker() -> WorkerIdentity {
 
 fn install_document_policy_fixture(
     root: &std::path::Path,
-    policy: &refact_lsp::buddy::operator_observability::DocumentGrowthPolicy,
+    policy: &refact_buddy::buddy::operator_observability::DocumentGrowthPolicy,
 ) {
     let connection =
         rusqlite::Connection::open(root.join(".refact/buddy/operator.sqlite")).unwrap();
@@ -103,8 +103,8 @@ fn install_document_policy_fixture(
 
 #[test]
 fn editorial_counter_churn_preserves_delivery_history_and_resolves_at_capacity() {
-    use refact_lsp::buddy::editorial::{self, Candidate, Decision, Surface};
-    use refact_lsp::buddy::operator_observability::DocumentGrowthPolicy;
+    use refact_buddy::buddy::editorial::{self, Candidate, Decision, Surface};
+    use refact_buddy::buddy::operator_observability::DocumentGrowthPolicy;
     let root = tempfile::tempdir().unwrap();
     let project = identity(root.path());
     let mut store = OperatorStore::open(root.path(), &project).unwrap();
@@ -193,8 +193,8 @@ fn editorial_counter_churn_preserves_delivery_history_and_resolves_at_capacity()
 
 #[test]
 fn fixed_spec_owner_admission_is_bounded_and_duplicate_safe() {
-    use refact_lsp::buddy::improvement_evaluation::{register_spec, Criterion, EvaluationSpec};
-    use refact_lsp::buddy::operator_observability::DocumentGrowthPolicy;
+    use refact_buddy::buddy::improvement_evaluation::{register_spec, Criterion, EvaluationSpec};
+    use refact_buddy::buddy::operator_observability::DocumentGrowthPolicy;
     let root = tempfile::tempdir().unwrap();
     let project = identity(root.path());
     let mut store = OperatorStore::open(root.path(), &project).unwrap();
@@ -331,7 +331,7 @@ async fn repeated_material_runs_restart_partial_failure_and_paginated_history() 
     owner
         .checkpoint_workflow(
             interrupted.clone(),
-            refact_lsp::buddy::outcome_runtime::WorkflowOutcomeCheckpoint::from_evidence([
+            refact_buddy::buddy::outcome_runtime::WorkflowOutcomeCheckpoint::from_evidence([
                 evidence.clone(),
             ]),
         )
@@ -366,7 +366,7 @@ async fn repeated_material_runs_restart_partial_failure_and_paginated_history() 
     owner
         .checkpoint_workflow(
             interrupted.clone(),
-            refact_lsp::buddy::outcome_runtime::WorkflowOutcomeCheckpoint::from_evidence([
+            refact_buddy::buddy::outcome_runtime::WorkflowOutcomeCheckpoint::from_evidence([
                 evidence.clone(),
             ]),
         )
@@ -498,7 +498,7 @@ async fn policy_rescue_router_saturation_exact_consent_atomic_receipt_and_reopen
     wrong_project.project_id.push_str("-other");
     assert!(matches!(
         OperatorStore::open(&entry.root, &wrong_project),
-        Err(refact_lsp::buddy::operator_store::OperatorStoreError::ProjectMismatch)
+        Err(refact_buddy::buddy::operator_store::OperatorStoreError::ProjectMismatch)
     ));
     let other_root = temp.path().join("other-project");
     std::fs::create_dir(&other_root).unwrap();
@@ -509,7 +509,7 @@ async fn policy_rescue_router_saturation_exact_consent_atomic_receipt_and_reopen
         .into_owned();
     assert!(matches!(
         OperatorStore::open(&entry.root, &wrong_project),
-        Err(refact_lsp::buddy::operator_store::OperatorStoreError::ProjectMismatch)
+        Err(refact_buddy::buddy::operator_store::OperatorStoreError::ProjectMismatch)
     ));
     drop(OperatorStore::open(&entry.root, &project).unwrap());
     let router = refact_app::daemon::server::make_router(state.clone(), 0);

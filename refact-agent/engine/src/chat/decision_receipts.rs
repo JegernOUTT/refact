@@ -130,7 +130,7 @@ fn notify_changed(session: &ChatSession) {
     }
 }
 
-pub(crate) fn recent_visible<'a>(
+pub fn recent_visible<'a>(
     session: &'a ChatSession,
     root: &'a str,
     engine: &'a str,

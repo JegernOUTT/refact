@@ -1178,7 +1178,7 @@ pub fn preference_statement_is_safe(statement: &str, confidence: f32) -> bool {
     if trimmed.chars().count() < 12 {
         return false;
     }
-    let redacted = crate::buddy::actor::redact_sensitive(trimmed);
+    let redacted = refact_core::string_utils::redact_sensitive(trimmed);
     if redacted != trimmed || redacted.contains("[REDACTED") {
         return false;
     }
@@ -1240,7 +1240,7 @@ pub fn preference_statement_is_safe(statement: &str, confidence: f32) -> bool {
 
 #[cfg(test)]
 fn redact_and_cap_preference_text(text: &str, max_chars: usize) -> String {
-    let redacted = crate::buddy::actor::redact_sensitive(text);
+    let redacted = refact_core::string_utils::redact_sensitive(text);
     let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     crate::llm::safe_truncate(&collapsed, max_chars)
         .trim()

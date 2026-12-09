@@ -1,3 +1,4 @@
+use crate::buddy::slot::BuddySlotExt;
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
 
@@ -98,7 +99,7 @@ async fn plan(ctx: &EngineCtx, args: &Value) -> Result<(BuddyPage, String), Engi
     };
     let page = serde_json::from_value(page_value)
         .map_err(|e| EngineError::Type(format!("invalid page: {e}")))?;
-    if ctx.app.buddy.buddy.lock().await.is_none() {
+    if ctx.app.buddy.buddy.service().lock().await.is_none() {
         return Err(EngineError::Failed(
             "buddy service not initialized: no GUI is attached through the buddy channel".into(),
         ));
@@ -133,7 +134,7 @@ fn open_page<'a>(
         previewed::take(ctx, "gui.open_page", &json!(label))?;
         let name = args["page"].as_str().unwrap_or_default().to_string();
         {
-            let buddy = ctx.app.buddy.buddy.lock().await;
+            let buddy = ctx.app.buddy.buddy.service().lock().await;
             let service = buddy
                 .as_ref()
                 .ok_or_else(|| EngineError::Failed("buddy service not initialized".into()))?;

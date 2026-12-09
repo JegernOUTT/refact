@@ -1022,7 +1022,7 @@ async fn try_refresh_claude_code(
         Ok(Some(_)) => {
             tracing::info!("{}: OAuth token refreshed successfully", display_name);
             if clear_oauth_failure(&instance_id) {
-                let ev = crate::buddy::actor::make_runtime_event(
+                let ev = refact_buddy_core::types::make_runtime_event(
                     "connection_restored",
                     &format!("{}: OAuth token refreshed", display_name),
                     "provider",
@@ -1030,11 +1030,11 @@ async fn try_refresh_claude_code(
                     "completed",
                     None,
                 );
-                crate::buddy::actor::buddy_enqueue_event(
-                    crate::app_state::AppState::from_gcx((*gcx).clone()).await,
-                    ev,
-                )
-                .await;
+                crate::app_state::AppState::from_gcx((*gcx).clone())
+                    .await
+                    .buddy_event_sink
+                    .enqueue_event_unattributed(ev)
+                    .await;
             }
         }
         Ok(None) => {}
@@ -1056,7 +1056,7 @@ async fn try_refresh_claude_code(
                     );
                 }
                 if first_failure {
-                    let ev = crate::buddy::actor::make_runtime_event(
+                    let ev = refact_buddy_core::types::make_runtime_event(
                         "connection_lost",
                         &format!("{} OAuth expired — please log in again", display_name),
                         "provider",
@@ -1064,17 +1064,17 @@ async fn try_refresh_claude_code(
                         "failed",
                         Some("high"),
                     );
-                    crate::buddy::actor::buddy_enqueue_event(
-                        crate::app_state::AppState::from_gcx((*gcx).clone()).await,
-                        ev,
-                    )
-                    .await;
+                    crate::app_state::AppState::from_gcx((*gcx).clone())
+                        .await
+                        .buddy_event_sink
+                        .enqueue_event_unattributed(ev)
+                        .await;
                 }
                 return;
             }
             if first_failure {
                 tracing::warn!("{}: OAuth token refresh failed: {}", display_name, e);
-                let ev = crate::buddy::actor::make_runtime_event(
+                let ev = refact_buddy_core::types::make_runtime_event(
                     "connection_lost",
                     &format!("{}: OAuth refresh failed", display_name),
                     "provider",
@@ -1082,11 +1082,11 @@ async fn try_refresh_claude_code(
                     "failed",
                     Some("high"),
                 );
-                crate::buddy::actor::buddy_enqueue_event(
-                    crate::app_state::AppState::from_gcx((*gcx).clone()).await,
-                    ev,
-                )
-                .await;
+                crate::app_state::AppState::from_gcx((*gcx).clone())
+                    .await
+                    .buddy_event_sink
+                    .enqueue_event_unattributed(ev)
+                    .await;
             } else {
                 tracing::debug!("{}: OAuth token refresh still failing: {}", display_name, e);
             }
@@ -1820,7 +1820,7 @@ async fn try_refresh_openai_codex(
                 }
             };
             if saved && clear_oauth_failure(&instance_id) {
-                let ev = crate::buddy::actor::make_runtime_event(
+                let ev = refact_buddy_core::types::make_runtime_event(
                     "connection_restored",
                     &format!("{}: OAuth token refreshed", display_name),
                     "provider",
@@ -1828,11 +1828,11 @@ async fn try_refresh_openai_codex(
                     "completed",
                     None,
                 );
-                crate::buddy::actor::buddy_enqueue_event(
-                    crate::app_state::AppState::from_gcx((*gcx).clone()).await,
-                    ev,
-                )
-                .await;
+                crate::app_state::AppState::from_gcx((*gcx).clone())
+                    .await
+                    .buddy_event_sink
+                    .enqueue_event_unattributed(ev)
+                    .await;
             }
         }
         Err(e) => {
@@ -1875,7 +1875,7 @@ async fn try_refresh_openai_codex(
                     }
                 };
                 if first_failure && cleared {
-                    let ev = crate::buddy::actor::make_runtime_event(
+                    let ev = refact_buddy_core::types::make_runtime_event(
                         "connection_lost",
                         &format!(
                             "{} OAuth expired — please log in again if needed",
@@ -1886,17 +1886,17 @@ async fn try_refresh_openai_codex(
                         "failed",
                         Some("high"),
                     );
-                    crate::buddy::actor::buddy_enqueue_event(
-                        crate::app_state::AppState::from_gcx((*gcx).clone()).await,
-                        ev,
-                    )
-                    .await;
+                    crate::app_state::AppState::from_gcx((*gcx).clone())
+                        .await
+                        .buddy_event_sink
+                        .enqueue_event_unattributed(ev)
+                        .await;
                 }
                 return;
             }
             if first_failure {
                 tracing::warn!("{}: OAuth token refresh failed: {}", display_name, e);
-                let ev = crate::buddy::actor::make_runtime_event(
+                let ev = refact_buddy_core::types::make_runtime_event(
                     "connection_lost",
                     &format!("{}: OAuth refresh failed", display_name),
                     "provider",
@@ -1904,11 +1904,11 @@ async fn try_refresh_openai_codex(
                     "failed",
                     Some("high"),
                 );
-                crate::buddy::actor::buddy_enqueue_event(
-                    crate::app_state::AppState::from_gcx((*gcx).clone()).await,
-                    ev,
-                )
-                .await;
+                crate::app_state::AppState::from_gcx((*gcx).clone())
+                    .await
+                    .buddy_event_sink
+                    .enqueue_event_unattributed(ev)
+                    .await;
             } else {
                 tracing::debug!("{}: OAuth token refresh still failing: {}", display_name, e);
             }
@@ -2032,7 +2032,7 @@ async fn try_refresh_xai_oauth(
                 }
             };
             if saved && clear_oauth_failure(&instance_id) {
-                let ev = crate::buddy::actor::make_runtime_event(
+                let ev = refact_buddy_core::types::make_runtime_event(
                     "connection_restored",
                     &format!("{}: OAuth token refreshed", display_name),
                     "provider",
@@ -2040,11 +2040,11 @@ async fn try_refresh_xai_oauth(
                     "completed",
                     None,
                 );
-                crate::buddy::actor::buddy_enqueue_event(
-                    crate::app_state::AppState::from_gcx((*gcx).clone()).await,
-                    ev,
-                )
-                .await;
+                crate::app_state::AppState::from_gcx((*gcx).clone())
+                    .await
+                    .buddy_event_sink
+                    .enqueue_event_unattributed(ev)
+                    .await;
             }
         }
         Err(e) => {
@@ -2086,7 +2086,7 @@ async fn try_refresh_xai_oauth(
                     }
                 };
                 if first_failure && cleared {
-                    let ev = crate::buddy::actor::make_runtime_event(
+                    let ev = refact_buddy_core::types::make_runtime_event(
                         "connection_lost",
                         &format!(
                             "{} OAuth expired — please log in again if needed",
@@ -2097,17 +2097,17 @@ async fn try_refresh_xai_oauth(
                         "failed",
                         Some("high"),
                     );
-                    crate::buddy::actor::buddy_enqueue_event(
-                        crate::app_state::AppState::from_gcx((*gcx).clone()).await,
-                        ev,
-                    )
-                    .await;
+                    crate::app_state::AppState::from_gcx((*gcx).clone())
+                        .await
+                        .buddy_event_sink
+                        .enqueue_event_unattributed(ev)
+                        .await;
                 }
                 return;
             }
             if first_failure {
                 tracing::warn!("{}: OAuth token refresh failed: {}", display_name, e);
-                let ev = crate::buddy::actor::make_runtime_event(
+                let ev = refact_buddy_core::types::make_runtime_event(
                     "connection_lost",
                     &format!("{}: OAuth refresh failed", display_name),
                     "provider",
@@ -2115,11 +2115,11 @@ async fn try_refresh_xai_oauth(
                     "failed",
                     Some("high"),
                 );
-                crate::buddy::actor::buddy_enqueue_event(
-                    crate::app_state::AppState::from_gcx((*gcx).clone()).await,
-                    ev,
-                )
-                .await;
+                crate::app_state::AppState::from_gcx((*gcx).clone())
+                    .await
+                    .buddy_event_sink
+                    .enqueue_event_unattributed(ev)
+                    .await;
             } else {
                 tracing::debug!("{}: OAuth token refresh still failing: {}", display_name, e);
             }
@@ -2253,7 +2253,7 @@ async fn try_refresh_google_antigravity(
                 }
             };
             if saved && clear_oauth_failure(&instance_id) {
-                let ev = crate::buddy::actor::make_runtime_event(
+                let ev = refact_buddy_core::types::make_runtime_event(
                     "connection_restored",
                     &format!("{}: OAuth token refreshed", display_name),
                     "provider",
@@ -2261,11 +2261,11 @@ async fn try_refresh_google_antigravity(
                     "completed",
                     None,
                 );
-                crate::buddy::actor::buddy_enqueue_event(
-                    crate::app_state::AppState::from_gcx((*gcx).clone()).await,
-                    ev,
-                )
-                .await;
+                crate::app_state::AppState::from_gcx((*gcx).clone())
+                    .await
+                    .buddy_event_sink
+                    .enqueue_event_unattributed(ev)
+                    .await;
             }
         }
         Err(e) => {
@@ -2311,7 +2311,7 @@ async fn try_refresh_google_antigravity(
                     }
                 };
                 if first_failure && cleared {
-                    let ev = crate::buddy::actor::make_runtime_event(
+                    let ev = refact_buddy_core::types::make_runtime_event(
                         "connection_lost",
                         &format!(
                             "{} OAuth expired — please log in again if needed",
@@ -2322,17 +2322,17 @@ async fn try_refresh_google_antigravity(
                         "failed",
                         Some("high"),
                     );
-                    crate::buddy::actor::buddy_enqueue_event(
-                        crate::app_state::AppState::from_gcx((*gcx).clone()).await,
-                        ev,
-                    )
-                    .await;
+                    crate::app_state::AppState::from_gcx((*gcx).clone())
+                        .await
+                        .buddy_event_sink
+                        .enqueue_event_unattributed(ev)
+                        .await;
                 }
                 return;
             }
             if first_failure {
                 tracing::warn!("{}: OAuth token refresh failed: {}", display_name, e);
-                let ev = crate::buddy::actor::make_runtime_event(
+                let ev = refact_buddy_core::types::make_runtime_event(
                     "connection_lost",
                     &format!("{}: OAuth refresh failed", display_name),
                     "provider",
@@ -2340,11 +2340,11 @@ async fn try_refresh_google_antigravity(
                     "failed",
                     Some("high"),
                 );
-                crate::buddy::actor::buddy_enqueue_event(
-                    crate::app_state::AppState::from_gcx((*gcx).clone()).await,
-                    ev,
-                )
-                .await;
+                crate::app_state::AppState::from_gcx((*gcx).clone())
+                    .await
+                    .buddy_event_sink
+                    .enqueue_event_unattributed(ev)
+                    .await;
             } else {
                 tracing::debug!("{}: OAuth token refresh still failing: {}", display_name, e);
             }

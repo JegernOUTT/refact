@@ -442,7 +442,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     let supports_tools = options.supports_tools && model_record.supports_tools;
     let tools = if companion { vec![] } else { tools };
     let messages = if companion {
-        let mut messages = crate::buddy::companion::prepare_context(
+        let mut messages = crate::wiring::buddy::companion_context(
             gcx.clone(), &meta.chat_id, thread, messages, &model_record.base.id,
             options.delivery_reconciliation,
         )

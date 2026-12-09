@@ -48,8 +48,9 @@ crates/
   refact-python-kernel/      — Monty worker, framed protocol, HostFs, client and snapshots
   refact-agents-rt/          — background-agent runtime: launching, resuming, monitoring and closing agents (`agents::{spawn, monitor, progress_monitor, lifecycle}`), the agent and task-board tools built on it (merging and restarting task agents, A/B variants, background-agent controls, peer messaging, waiting for task agents) and their tests; re-exports core's `agents` and `tools` so the crates above use one path; depends on refact-lsp, which keeps the agents' state, the runtime pieces its own code calls and the LLM sub-call engine (`subchat`) and reaches the runtime through `src/wiring/agents.rs`; installed by `refact_agents_rt::install()`
   refact-integrations-rt/    — integrations: MCP (clients, OAuth, prompts, skills, interactions, marketplace, config sharing, LiteLLM MCP gateway), the browser runtime, controller and project shell, cmdline tools and services, notifiers, buddy operator MCP resources, their HTTP routes and the browser event-bus topics; depends on refact-lsp, which reaches it through `src/wiring/integrations.rs`; installed by `refact_integrations_rt::install()`
+  refact-buddy/              — Buddy (actor, jobs, observers, chat reactions, supervision mandates, operator store), organization, trajectory memos, Buddy's tools, HTTP routes and event-bus topics; depends on refact-lsp, refact-integrations-rt and refact-buddy-core, reached from core only through `src/wiring/buddy.rs`, installed by `refact_buddy::install()`
   refact-tools/              — builtin tool implementations (tree/search/AST, web/browser/design, subagent, knowledge and trajectory search, task board, agent inspection, team, metrics and disagreements, MCP management) and the builtin tool factory; depends on refact-lsp, registered by `refact_tools::install()`
-  refact-app/                — binaries (refact-lsp, refact, mcp_echo_server, concurrent_chat_bench), daemon, CLI dispatch and the Rust `tests/it` harness; depends on refact-lsp, refact-agents-rt, refact-integrations-rt, refact-python-tool and refact-tools
+  refact-app/                — binaries (refact-lsp, refact, mcp_echo_server, concurrent_chat_bench), daemon, CLI dispatch and the Rust `tests/it` harness; depends on refact-lsp, refact-agents-rt, refact-integrations-rt, refact-buddy, refact-python-tool and refact-tools
 src/
   lib.rs               — refact-lsp library root: worker startup (`run_with_cmdline`), CLI flags wiring
   host/                — host utilities shared by the worker and the daemon (locks, paths, logging, auth tokens, worker-forward headers)
@@ -73,7 +74,7 @@ src/
   yaml_configs/        — defaults for modes, providers, toolbox commands, prompts
   postprocessing/      — token-aware truncation and context-file prioritization
   agentic/             — commit messages, agentic edit flows
-  buddy/               — Buddy agent runtime (actor, jobs, observers, chat_reactions, diagnostics)
+  wiring/              — registration seams for the crates above core (python, tools, http routes, buddy); `run_engine` refuses to start while one is missing
   event_bus_core/      — event-bus hub, topic keys, change signals and the publish helpers core calls (topic producers, broker and routes stay in event_bus/)
   client_state/        — client-state hub, caps/modes/indexing projections and their refresh workers (the SSE route stays in http/)
   supervision/         — live supervision authority: mandate grants guarding supervised chats, native jobs and edit scopes

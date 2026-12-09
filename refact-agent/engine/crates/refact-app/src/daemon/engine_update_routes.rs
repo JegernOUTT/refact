@@ -149,7 +149,7 @@ async fn engine_confirm(State((state, _)): State<RouteState>, request: Request<B
         Ok(staged) => staged,
         Err(e) => return error(StatusCode::UNPROCESSABLE_ENTITY, e),
     };
-    let _execution = refact_lsp::buddy::resource_execution::execution_gate()
+    let _execution = refact_buddy::buddy::resource_execution::execution_gate()
         .lock()
         .await;
     let update = state.update_state.lock().await;

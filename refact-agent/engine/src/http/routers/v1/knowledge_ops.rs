@@ -10,7 +10,7 @@ use chrono::Local;
 
 use crate::app_state::AppState;
 use crate::global_context::GlobalContext;
-use crate::buddy::memory_lifecycle::parse_memory_lifecycle_status;
+use refact_buddy_core::memory_lifecycle_model::parse_memory_lifecycle_status;
 use crate::custom_error::ScratchError;
 use crate::file_filter::KNOWLEDGE_FOLDER_NAME;
 use crate::knowledge_graph::{KnowledgeFrontmatter, build_knowledge_graph};

@@ -17,11 +17,12 @@ use refact_skills::{
         TriggerObservation, Variant,
     },
 };
+use refact_buddy_core::drafts::DraftTarget;
+use refact_buddy_core::types::DraftKind;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     app_state::AppState,
-    buddy::{drafts::DraftTarget, types::DraftKind},
     call_validation::{ChatMessage, ChatUsage},
     chat::{
         stream_core::{run_llm_stream, LlmStreamOutcome, StreamCollector, StreamRunParams},

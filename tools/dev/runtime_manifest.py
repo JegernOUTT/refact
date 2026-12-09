@@ -60,6 +60,7 @@ CONFIG_FILES = (
     "refact-agent/engine/build_support/gui_artifact/trusted_controller.rs",
     "refact-agent/engine/crates/refact-agents-rt/Cargo.toml",
     "refact-agent/engine/crates/refact-app/Cargo.toml",
+    "refact-agent/engine/crates/refact-buddy/Cargo.toml",
     "refact-agent/engine/crates/refact-integrations-rt/Cargo.toml",
     "refact-agent/engine/crates/refact-python-tool/Cargo.toml",
     "refact-agent/engine/crates/refact-tools/Cargo.toml",

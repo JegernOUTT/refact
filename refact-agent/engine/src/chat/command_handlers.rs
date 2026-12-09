@@ -1,5 +1,5 @@
 use super::*;
-use crate::buddy::chat_reactions::{maybe_enqueue_chat_reaction, AcceptedUserMessage};
+use crate::wiring::buddy::{chat_reaction as maybe_enqueue_chat_reaction, AcceptedUserMessage};
 use crate::call_validation::ContextFile;
 use crate::chat::browser_context;
 use crate::chat::generation::{prepare_session_preamble_and_knowledge, start_generation_with_enrichment};

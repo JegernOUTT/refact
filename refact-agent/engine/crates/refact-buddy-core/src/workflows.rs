@@ -308,9 +308,189 @@ pub async fn append_workflow_entry_with_failure(
     true
 }
 
+
+/// Whether `id` can name a Buddy workflow (moved from `buddy::actor`).
+pub fn validate_workflow_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// How a Buddy-wrapped workflow run ended (moved from `buddy::outcome_runtime`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WorkflowTerminal {
+    NoChange,
+    Partial { failure_class: Option<String> },
+    Blocked { failure_class: Option<String> },
+    Cancelled { failure_class: Option<String> },
+    Failed { failure_class: Option<String> },
+    Completed,
+    Inconclusive,
+}
+
+pub fn terminal_from_workflow_result(result: &Result<(), String>) -> WorkflowTerminal {
+    match result {
+        Ok(()) => WorkflowTerminal::Inconclusive,
+        Err(error) => {
+            let category = WorkflowFailureCategory::classify(error);
+            let failure_class = Some(category.as_str().to_string());
+            if category == WorkflowFailureCategory::Cancelled {
+                WorkflowTerminal::Cancelled {
+                    failure_class,
+                }
+            } else {
+                WorkflowTerminal::Failed {
+                    failure_class,
+                }
+            }
+        }
+    }
+}
+
+pub fn workflow_failure_summary(category: &WorkflowFailureCategory, error: &str) -> String {
+    let detail = redact_and_cap_text(error, 240);
+    match category {
+        WorkflowFailureCategory::ModelUnavailable => format!(
+            "Model unavailable — check Buddy/default model settings. {}",
+            detail
+        ),
+        WorkflowFailureCategory::ContextTooLarge => {
+            "Context too large — Buddy needs a smaller prompt or compaction before retrying."
+                .to_string()
+        }
+        WorkflowFailureCategory::ToolUnavailable => format!(
+            "Tool unavailable — the workflow referenced a tool that is not registered. {}",
+            detail
+        ),
+        WorkflowFailureCategory::ToolFailed => format!("Tool failed during workflow. {}", detail),
+        WorkflowFailureCategory::InvalidRequest => format!("Invalid provider request. {}", detail),
+        WorkflowFailureCategory::ProviderTransient => {
+            format!("Provider temporarily unavailable. {}", detail)
+        }
+        WorkflowFailureCategory::ProviderRateLimit => {
+            format!("Provider rate limit reached. {}", detail)
+        }
+        WorkflowFailureCategory::AuthenticationFailed => {
+            format!("Authentication failed. {}", detail)
+        }
+        WorkflowFailureCategory::BillingQuota => {
+            format!("Billing or quota limit reached. {}", detail)
+        }
+        WorkflowFailureCategory::ContentPolicy => {
+            format!("Content policy blocked the request. {}", detail)
+        }
+        WorkflowFailureCategory::Privacy => {
+            format!("Local privacy check blocked the request. {}", detail)
+        }
+        WorkflowFailureCategory::Cancelled => "Workflow cancelled before completion.".to_string(),
+        WorkflowFailureCategory::Unknown => format!("Workflow failed. {}", detail),
+    }
+}
+
+pub fn workflow_failure_report(
+    workflow_id: &str,
+    error: &str,
+    chat_id: Option<String>,
+) -> WorkflowFailureReport {
+    let category = WorkflowFailureCategory::classify(error);
+    WorkflowFailureReport {
+        workflow_id: workflow_id.to_string(),
+        summary: workflow_failure_summary(&category, error),
+        detail: redact_and_cap_text(error, 1_000),
+        category,
+        chat_id,
+    }
+}
+
+const REDACTION_SCAN_MULTIPLIER: usize = 4;
+const REDACTION_SCAN_EXTRA_CHARS: usize = 4_096;
+const TRUNCATED_MARKER: &str = "\n...[truncated]";
+
+/// Redacts secrets from `text` and caps it at `max_chars` bytes with a truncation marker
+/// (moved from `buddy::jobs::autonomous_chats`).
+pub fn redact_and_cap_text(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let scan_cap = redaction_scan_cap(max_chars);
+    let (scan_text, truncated) = bounded_redaction_window(text, scan_cap);
+    let mut redacted = refact_core::string_utils::redact_sensitive(scan_text);
+    if truncated {
+        redacted.push_str(TRUNCATED_MARKER);
+    }
+    cap_text(&redacted, max_chars)
+}
+
+fn redaction_scan_cap(max_chars: usize) -> usize {
+    max_chars
+        .saturating_mul(REDACTION_SCAN_MULTIPLIER)
+        .max(max_chars.saturating_add(REDACTION_SCAN_EXTRA_CHARS))
+}
+
+fn bounded_redaction_window(text: &str, scan_cap: usize) -> (&str, bool) {
+    if text.len() <= scan_cap {
+        return (text, false);
+    }
+
+    let prefix = refact_core::string_utils::safe_truncate(text, scan_cap);
+    if prefix
+        .chars()
+        .last()
+        .map(is_redaction_boundary)
+        .unwrap_or(true)
+        || text[prefix.len()..]
+            .chars()
+            .next()
+            .map(is_redaction_boundary)
+            .unwrap_or(false)
+    {
+        return (prefix, true);
+    }
+
+    let end = prefix
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| is_redaction_boundary(*ch))
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .unwrap_or(0);
+
+    (&prefix[..end], true)
+}
+
+fn is_redaction_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            ',' | ';' | ')' | ']' | '}' | '"' | '\'' | '`' | '<' | '>'
+        )
+}
+
+fn cap_text(text: &str, max_chars: usize) -> String {
+    if text.len() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= TRUNCATED_MARKER.len() {
+        return refact_core::string_utils::safe_truncate(TRUNCATED_MARKER, max_chars).to_string();
+    }
+    let keep = max_chars - TRUNCATED_MARKER.len();
+    let prefix = refact_core::string_utils::safe_truncate(text, keep).trim_end().to_string();
+    format!("{}{}", prefix, TRUNCATED_MARKER)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_redaction_window_does_not_split_secret_tokens() {
+        let raw = format!("{} sk-{}", "x".repeat(32), "a".repeat(128));
+        let (window, truncated) = bounded_redaction_window(&raw, 48);
+
+        assert!(truncated);
+        assert!(!window.contains("sk-"));
+    }
 
     #[test]
     fn workflow_failure_category_classifies_model_tool_and_cancellation_errors() {

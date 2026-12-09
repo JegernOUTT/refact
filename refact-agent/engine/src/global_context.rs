@@ -17,7 +17,7 @@ use tracing::{error, info};
 
 use crate::agents::registry::BackgroundAgentRegistry;
 use crate::app_state::{
-    AppActivitySink, AppBuddyEventSink, AppState, AppToolRegistry, BuddyServices, CapsState,
+    AppActivitySink, AppState, AppToolRegistry, BuddyServices, CapsState,
     ChatServices, EngineChatSessionFacade, IntegrationServices, ModelServices, PathServices,
     RuntimeServices, TokenizerState, ToolCatalogCache, WorkspaceServices,
 };
@@ -531,7 +531,6 @@ pub struct GlobalContext {
     pub(crate) http_listening: tokio::sync::watch::Sender<bool>,
     pub(crate) event_bus_notifications:
         parking_lot::Mutex<crate::event_bus_core::notifications::Notifications>,
-    pub(crate) event_bus_buddy: crate::event_bus_core::BuddyBusTasks,
     pub client_state: Arc<crate::client_state::ClientStateHub>,
     pub client_state_refresh: Arc<crate::client_state::MetadataRefresh>,
     pub cache_dir: PathBuf,
@@ -590,10 +589,10 @@ pub struct GlobalContext {
     pub(crate) skill_review_stages: Arc<crate::ext::skill_review::InstallStages>,
     pub tool_catalog_generations: Arc<ToolCatalogGenerations>,
     pub tool_catalog_cache: Arc<ToolCatalogCache>,
-    pub buddy: Arc<AMutex<Option<crate::buddy::actor::BuddyService>>>,
+    /// Buddy's state, owned by `refact-buddy` (see `crate::wiring::buddy`).
+    pub buddy: Arc<crate::wiring::buddy::BuddySlot>,
     pub operator_signal_projection:
         Arc<AMutex<refact_buddy_core::operator_events::OperatorSignalProjection>>,
-    pub(crate) buddy_sink_attribution: Arc<crate::buddy::attribution::SinkAttribution>,
     pub buddy_events_tx: Option<
         tokio::sync::broadcast::Sender<
             refact_buddy_core::events::BuddyEvent<refact_buddy_core::diagnostics::DiagnosticContext>,
@@ -615,7 +614,7 @@ pub struct GlobalContext {
     pub apps: Arc<crate::apps::AppRuntimes>,
     pub scheduler_config: SchedulerConfig,
     pub hooks_config: HooksConfig,
-    pub(crate) preamble_cache: crate::chat::preamble_cache::PreambleCache,
+    pub preamble_cache: crate::chat::preamble_cache::PreambleCache,
     pub committed_registries: crate::yaml_configs::mode_scope::CommittedRegistries,
     pub prompt_hook_metadata: Arc<crate::ext::hooks_runner::PromptHookMetadataCache>,
     pub terminal_security_config: TerminalSecurityConfig,
@@ -643,11 +642,7 @@ impl GlobalContext {
 
     pub fn app_state(&self, gcx: SharedGlobalContext) -> AppState {
         let activity_sink = Arc::new(AppActivitySink::new(self.user_activity.clone()));
-        let buddy_event_sink = Arc::new(AppBuddyEventSink::new(
-            gcx.clone(),
-            self.buddy.clone(),
-            self.operator_signal_projection.clone(),
-        ));
+        let buddy_event_sink = crate::wiring::buddy::event_sink(gcx.clone());
         let tool_registry = Arc::new(AppToolRegistry::new(gcx.clone()));
         AppState {
             python_tool: self.python_tool.clone(),
@@ -1698,7 +1693,6 @@ pub async fn create_global_context(
         event_bus_started: AtomicBool::new(false),
         http_listening: tokio::sync::watch::channel(false).0,
         event_bus_notifications: parking_lot::Mutex::default(),
-        event_bus_buddy: Default::default(),
         client_state: Arc::new(crate::client_state::ClientStateHub::new()),
         client_state_refresh: Arc::default(),
         cache_dir,
@@ -1769,9 +1763,8 @@ pub async fn create_global_context(
         skill_review_stages: Default::default(),
         tool_catalog_generations: Arc::new(ToolCatalogGenerations::default()),
         tool_catalog_cache: Arc::new(ToolCatalogCache::default()),
-        buddy: Arc::new(AMutex::new(None)),
+        buddy: Default::default(),
         operator_signal_projection: Arc::new(AMutex::new(Default::default())),
-        buddy_sink_attribution: Default::default(),
         buddy_events_tx: Some(tokio::sync::broadcast::channel(256).0),
         user_activity: Arc::new(AMutex::new(user_activity)),
         agents,
@@ -2516,7 +2509,6 @@ pub mod tests {
             event_bus_started: AtomicBool::new(false),
             http_listening: tokio::sync::watch::channel(false).0,
             event_bus_notifications: parking_lot::Mutex::default(),
-            event_bus_buddy: Default::default(),
             client_state: Arc::new(crate::client_state::ClientStateHub::new()),
             client_state_refresh: Arc::default(),
             cache_dir,
@@ -2589,9 +2581,8 @@ pub mod tests {
             skill_review_stages: Default::default(),
             tool_catalog_generations: Arc::new(ToolCatalogGenerations::default()),
             tool_catalog_cache: Arc::new(ToolCatalogCache::default()),
-            buddy: Arc::new(AMutex::new(None)),
+            buddy: Default::default(),
             operator_signal_projection: Arc::new(AMutex::new(Default::default())),
-            buddy_sink_attribution: Default::default(),
             buddy_events_tx: Some(tokio::sync::broadcast::channel(256).0),
             user_activity: Arc::new(AMutex::new(user_activity)),
             agents,

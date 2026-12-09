@@ -276,7 +276,7 @@ async fn runtime_select(State((state, _)): State<RouteState>, request: Request<B
     };
     // Lock order stays execution -> update. SelectionStore's own filesystem CAS
     // remains authoritative even if a disconnected caller drops these async guards.
-    let execution = refact_lsp::buddy::resource_execution::execution_gate()
+    let execution = refact_buddy::buddy::resource_execution::execution_gate()
         .lock()
         .await;
     let update = state.update_state.lock().await;
@@ -324,7 +324,7 @@ async fn prepare(state: Arc<DaemonState>, request: Request<Body>, stage: bool) -
         Err(r) => return r,
     };
     {
-        let _execution = refact_lsp::buddy::resource_execution::execution_gate()
+        let _execution = refact_buddy::buddy::resource_execution::execution_gate()
             .lock()
             .await;
         if let Err(e) = check_idle(&state).await {
@@ -348,7 +348,7 @@ async fn prepare(state: Arc<DaemonState>, request: Request<Body>, stage: bool) -
             .await
             .map(|r| (json!(r), None))
     };
-    let _execution = refact_lsp::buddy::resource_execution::execution_gate()
+    let _execution = refact_buddy::buddy::resource_execution::execution_gate()
         .lock()
         .await;
     if let Err(e) = check_idle(&state).await {

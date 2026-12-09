@@ -9,12 +9,13 @@ path = "src/lib.rs"
 
 [features]
 default = ["voice"]
-voice = ["refact-lsp/voice", "refact-agents-rt/voice", "refact-integrations-rt/voice"]
-bench = ["refact-lsp/bench", "refact-agents-rt/bench", "refact-integrations-rt/bench"]
-perf-tests = ["refact-lsp/perf-tests", "refact-agents-rt/perf-tests", "refact-integrations-rt/perf-tests"]
+voice = ["refact-lsp/voice", "refact-agents-rt/voice", "refact-integrations-rt/voice", "refact-buddy/voice"]
+bench = ["refact-lsp/bench", "refact-agents-rt/bench", "refact-integrations-rt/bench", "refact-buddy/bench"]
+perf-tests = ["refact-lsp/perf-tests", "refact-agents-rt/perf-tests", "refact-integrations-rt/perf-tests", "refact-buddy/perf-tests"]
 
 [dependencies]
 refact-lsp = { path = "../..", default-features = false }
+refact-buddy = { path = "../refact-buddy", default-features = false }
 refact-agents-core = { path = "../refact-agents-core" }
 refact-agents-rt = { path = "../refact-agents-rt", default-features = false }
 refact-at-web = { path = "../refact-at-web" }

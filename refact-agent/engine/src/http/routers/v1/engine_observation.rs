@@ -81,7 +81,7 @@ pub async fn identity(
     guard(&headers, capability.as_deref())?;
     Ok(Json(EngineIdentity {
         schema_version: 1,
-        instance_id: super::buddy_native_approvals::native_engine_identity().into(),
+        instance_id: crate::chat::native_decisions::native_engine_identity().into(),
         pid: std::process::id(),
         managed_instance_digest: (!app.gcx.cmdline.project_id.is_empty()).then(|| {
             format!(
@@ -169,7 +169,7 @@ pub async fn live(
     chats.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(Json(LiveSnapshot {
         schema_version: 1,
-        instance_id: super::buddy_native_approvals::native_engine_identity().into(),
+        instance_id: crate::chat::native_decisions::native_engine_identity().into(),
         coverage: "loaded_sessions".into(),
         observed_at_ms: now,
         chats,

@@ -285,7 +285,7 @@ async fn publish_supervision_projection(
     let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
     // Includes the store scan in the bound; this is not a worker localhost API call.
     tokio::time::timeout(DAEMON_LINK_POST_TIMEOUT, async {
-        let supervision = crate::buddy::supervision::daemon_projection(&app).await?;
+        let supervision = crate::wiring::buddy::supervision_daemon_projection(&app).await?;
         let crate::chat::native_decisions::BuddyRootScope::Bound(canonical_root) =
             crate::chat::native_decisions::buddy_root_scope(&app).await
         else {

@@ -2,6 +2,7 @@
 //! owners they call: apply states, receipts, recovery descriptors, draft/material registries and
 //! the resource error (moved from the engine's `buddy::resources`; the adapter traits stay there).
 
+pub mod customization;
 pub mod hooks;
 pub mod integrations;
 

@@ -156,13 +156,10 @@ async fn emit_buddy_import_events(app: AppState, summary: &ImportSummary) {
     if reports.is_empty() {
         return;
     }
-    let buddy_arc = app.buddy.buddy.clone();
-    let mut buddy = buddy_arc.lock().await;
-    let Some(service) = buddy.as_mut() else {
-        return;
-    };
     for report in reports {
-        service.enqueue_runtime_event(buddy_runtime_event_for_import_report(&report));
+        app.buddy_event_sink
+            .enqueue_event_unattributed(buddy_runtime_event_for_import_report(&report))
+            .await;
     }
 }
 
@@ -220,7 +217,7 @@ pub(crate) fn buddy_runtime_event_for_import_report(report: &ImportReport) -> Bu
         unsupported,
         errors
     );
-    let mut event = crate::buddy::actor::make_runtime_event(
+    let mut event = refact_buddy_core::types::make_runtime_event(
         "competitor_import",
         &title,
         "competitor_import",

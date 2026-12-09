@@ -1063,54 +1063,6 @@ async fn a_just_published_root_never_waits_for_its_own_registry_load() {
     held.close();
 }
 
-#[tokio::test]
-async fn a_warm_scope_serves_its_persona_without_waiting_for_the_buddy_service() {
-    let (_temp, app, workspace) = fixture().await;
-    write_mode(
-        &workspace,
-        "persona_warm_fixture",
-        "WARM %BUDDY_PERSONALITY%",
-        &[],
-    );
-    write_mode(
-        &workspace,
-        "persona_other_fixture",
-        "OTHER %BUDDY_PERSONALITY%",
-        &[],
-    );
-    publish(&app).await;
-    install_buddy(&app, workspace.clone()).await;
-    crate::chat::prompts::clear_buddy_persona_cache_for_tests();
-    let mut provider = provider(&app, "r5-persona").await;
-    let warm = persona_prompt(
-        &app,
-        &mut provider,
-        "r5-persona-warm",
-        "persona_warm_fixture",
-        &workspace,
-        None,
-    )
-    .await;
-    assert!(warm.starts_with("WARM "), "{warm}");
-    assert!(warm.contains(PERSONA_TEXT), "{warm}");
-    // Another mode in the same scope while the service is busy for the whole turn: a persona in
-    // its prompt can only come from what the scope already knows.
-    let busy = persona_prompt(
-        &app,
-        &mut provider,
-        "r5-persona-other",
-        "persona_other_fixture",
-        &workspace,
-        Some(std::time::Duration::ZERO),
-    )
-    .await;
-    assert!(busy.starts_with("OTHER "), "{busy}");
-    assert!(
-        busy.contains(PERSONA_TEXT),
-        "a warm scope lost its persona: {busy}"
-    );
-}
-
 // ---- Item 5: a subagent resolves in its caller's scope ----
 
 fn write_subagent(root: &Path, id: &str, autonomous: bool) {

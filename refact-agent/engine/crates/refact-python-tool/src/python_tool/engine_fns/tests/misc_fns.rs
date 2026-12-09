@@ -1,3 +1,4 @@
+use crate::buddy::slot::BuddySlotExt;
 use super::*;
 
 fn stats_event(id: &str, chat: &str, day: &str, success: bool) -> String {
@@ -210,7 +211,7 @@ async fn install_buddy(
         tx,
         None,
     );
-    *app.buddy.buddy.lock().await = Some(service);
+    *app.buddy.buddy.service().lock().await = Some(service);
     rx
 }
 
@@ -280,7 +281,7 @@ async fn gui_open_page_previews_sends_and_refuses() {
         "r = await engine('gui.open_page', page='stats')\n[r['ok'], r['error']]",
     );
     let request = next_request(&app, &task).await;
-    *app.buddy.buddy.lock().await = None;
+    *app.buddy.buddy.service().lock().await = None;
     decide(&app, &request.request_id, Decision::AllowOnce)
         .await
         .unwrap();

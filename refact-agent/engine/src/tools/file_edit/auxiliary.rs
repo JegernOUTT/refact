@@ -2353,7 +2353,7 @@ mod tests {
             let supervised = native_scope_ccx(
                 &f,
                 "chat",
-                crate::buddy::supervision_authority::SUPERVISED_WORKTREE_KIND,
+                crate::supervision::authority::SUPERVISED_WORKTREE_KIND,
             )
             .await;
             assert!(
@@ -2731,7 +2731,7 @@ mod tests {
             let ccx = native_scope_ccx(
                 &f,
                 "chat",
-                crate::buddy::supervision_authority::SUPERVISED_WORKTREE_KIND,
+                crate::supervision::authority::SUPERVISED_WORKTREE_KIND,
             )
             .await;
             fs::write(f.root.join("src/allowed.rs"), "old\n").unwrap();

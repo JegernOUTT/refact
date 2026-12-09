@@ -5,7 +5,7 @@ pub mod worker;
 
 use std::path::Path;
 
-use refact_lsp::buddy::{
+use refact_buddy::buddy::{
     actor::BuddyService, runtime_queue::RuntimeQueue, settings::BuddySettings,
     state::default_buddy_state, storage::load_drafts,
 };

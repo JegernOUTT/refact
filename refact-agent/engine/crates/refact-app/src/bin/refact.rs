@@ -4,6 +4,7 @@ fn main() {
     refact_tools::install();
     refact_integrations_rt::install();
     refact_agents_rt::install();
+    refact_buddy::install();
     let command = refact_app::cli_dispatch::parse_from_env().unwrap_or_else(|error| error.exit());
     match refact_app::cli_dispatch::dispatch(command) {
         refact_app::cli_dispatch::DispatchResult::Foreground => {

@@ -49,12 +49,12 @@ const TOOL_PTY_COLS: u16 = 120;
 const TTY_DESCRIPTION: &str = "If true, run the command attached to a pseudo-terminal (PTY). Enables interactive stdin via process_write_stdin and merges stdout+stderr into a single combined stream. Defeats some pipe-only output buffering. Defaults to true, except on Windows, where a pty cannot currently deliver output and pipes are used instead.";
 
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
     static CHECKOUT_BEFORE_SPAWN: std::cell::RefCell<Option<Box<dyn FnOnce() + Send>>>;
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn checkout_before_spawn() {
     let _ = CHECKOUT_BEFORE_SPAWN.try_with(|hook| {
         if let Some(change) = hook.borrow_mut().take() {
@@ -434,7 +434,7 @@ impl Tool for ToolProcessStart {
         )
         .await?;
         if let Some(checkout) = &checkout {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             checkout_before_spawn();
             checkout.revalidate(&ccx, args, &request).await?;
         }
@@ -1965,9 +1965,1066 @@ fn collect_combined(chunks: &[ExecOutputChunk]) -> String {
         .collect::<String>()
 }
 
+/// The checkout fixture of this module's tests, shared with Buddy's native-approval test, whose body
+/// is here too: `refact-buddy`'s tests run it with Buddy's approval surface ([`NativeApprovals`]).
+#[cfg(any(test, feature = "test-support"))]
+pub mod checkout_fixture {
+    use super::*;
+
+    use crate::app_state::AppState;
+    use crate::custom_error::ScratchError;
+
+    /// Buddy's native approval surface, as the approval test drives it.
+    #[async_trait::async_trait]
+    pub trait NativeApprovals: Send + Sync {
+        /// The `buddy_approvals` topic snapshot of `app`'s engine.
+        async fn snapshot(&self, app: &AppState) -> Value;
+
+        /// Answers a native approval of `chat_id` through Buddy's approval route.
+        async fn respond(
+            &self,
+            app: AppState,
+            chat_id: String,
+            request: Value,
+        ) -> Result<hyper::Response<hyper::Body>, ScratchError>;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn task_meta(role: &str) -> crate::chat::types::TaskMeta {
+        crate::chat::types::TaskMeta {
+            task_id: "task".to_string(),
+            role: role.to_string(),
+            agent_id: None,
+            card_id: None,
+            planner_chat_id: None,
+        }
+    }
+
+    pub(super) async fn run_tool<T: Tool>(
+        tool: &mut T,
+        ccx: Arc<AMutex<AtCommandsContext>>,
+        args: HashMap<String, Value>,
+    ) -> Result<ChatMessage, String> {
+        let (_, messages) = tool
+            .tool_execute(ccx, &"tool_call".to_string(), &args)
+            .await?;
+        Ok(only_message(messages))
+    }
+
+    pub(super) fn only_message(messages: Vec<ContextEnum>) -> ChatMessage {
+        match messages.into_iter().next().unwrap() {
+            ContextEnum::ChatMessage(message) => message,
+            ContextEnum::ContextFile(_) => panic!("expected chat message"),
+        }
+    }
+
+    pub(super) fn exec(message: &ChatMessage) -> &Value {
+        message.extra.get("exec").unwrap()
+    }
+
+    pub(super) fn process_id(message: &ChatMessage) -> ExecProcessId {
+        ExecProcessId(exec(message)["process_id"].as_str().unwrap().to_string())
+    }
+
+    pub(super) fn wait_completion_timeout_ms() -> u64 {
+        if cfg!(target_os = "windows") {
+            60_000
+        } else {
+            2_000
+        }
+    }
+
+    pub(super) struct CheckoutFixture {
+        pub(super) _temp: tempfile::TempDir,
+        pub(super) app: AppState,
+        pub(super) ccx: Arc<AMutex<AtCommandsContext>>,
+        pub(super) source: PathBuf,
+        pub(super) root: PathBuf,
+        pub(super) selector: Value,
+    }
+
+    pub(super) struct CheckoutAttempt {
+        pub(super) ccx: Arc<AMutex<AtCommandsContext>>,
+        pub(super) admission: crate::tasks::admission::Attempt,
+    }
+
+    impl Drop for CheckoutAttempt {
+        fn drop(&mut self) {
+            self.admission.end();
+        }
+    }
+
+    impl CheckoutFixture {
+        pub(super) async fn new() -> Self {
+            use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
+            use crate::chat::types::{ChatSession, TaskMeta};
+            use crate::worktrees::types::CreateWorktreeRequest;
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join("repo");
+            std::fs::create_dir(&source).unwrap();
+            let source = dunce::canonicalize(&source).unwrap();
+            let git = |args: &[&str]| crate::worktrees::git::run_git(&source, args).unwrap();
+            git(&["init"]);
+            git(&["config", "core.autocrlf", "false"]);
+            git(&["checkout", "-b", "main"]);
+            git(&["config", "user.name", "Test User"]);
+            git(&["config", "user.email", "test@example.com"]);
+            std::fs::write(source.join("file"), "base").unwrap();
+            std::fs::create_dir_all(source.join("refact-agent/engine")).unwrap();
+            std::fs::write(
+                source.join("refact-agent/engine/Cargo.toml"),
+                "[workspace]\n",
+            )
+            .unwrap();
+            git(&["add", "file", "refact-agent/engine/Cargo.toml"]);
+            git(&["commit", "-m", "base"]);
+            let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+                temp.path().join("cache"),
+                temp.path().join("config"),
+            )
+            .await;
+            *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
+            crate::yaml_configs::customization_registry::tests::commit_project_registry(
+                &gcx, &source,
+            )
+            .await;
+            crate::privacy::save_privacy_policy(gcx.clone(), Default::default())
+                .await
+                .unwrap();
+            let service = crate::worktrees::service::WorktreeService::new(
+                gcx.cache_dir.clone(),
+                source.clone(),
+            )
+            .unwrap();
+            let view = service
+                .create_worktree(CreateWorktreeRequest {
+                    kind: Some("task_agent".into()),
+                    task_id: Some("task".into()),
+                    card_id: Some("T-1".into()),
+                    agent_id: Some("worker".into()),
+                    chat_id: Some("worker-chat".into()),
+                    branch: Some("refact/task/task/card/T-1/worker".into()),
+                    base_branch: Some("main".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .worktree;
+            let root = view.meta.root.clone();
+            std::fs::create_dir(root.join("child")).unwrap();
+            let board: crate::tasks::types::TaskBoard = serde_json::from_value(json!({
+                "rev":7,"owner_chat_id":"planner","cards":[{
+                    "id":"T-1","title":"Checkout","column":"done","created_at":"now",
+                    "assignee":"worker","agent_chat_id":"worker-chat",
+                    "agent_worktree":root,"agent_worktree_name":view.meta.id,
+                    "agent_branch":view.meta.branch
+                }]
+            }))
+            .unwrap();
+            let task_dir = source.join(".refact/tasks/task");
+            std::fs::create_dir_all(&task_dir).unwrap();
+            std::fs::write(
+                task_dir.join("board.yaml"),
+                serde_yaml::to_string(&board).unwrap(),
+            )
+            .unwrap();
+            let task = TaskMeta {
+                task_id: "task".into(),
+                role: "planner".into(),
+                ..Default::default()
+            };
+            let app = AppState::from_gcx(gcx.clone()).await;
+            let mut parent = ChatSession::new("planner".into());
+            parent.thread.task_meta = Some(task.clone());
+            parent.thread.mode = "task_planner".into();
+            parent.thread.model = "model".into();
+            parent.work_project_root = Some(source.clone());
+            let mut child = ChatSession::new("worker-chat".into());
+            child.thread = crate::tools::task_tool_helpers::build_agent_thread_params(
+                "worker-chat",
+                "Checkout",
+                "model",
+                "task",
+                "worker",
+                "T-1",
+                "planner",
+                view.meta.clone(),
+            );
+            child.runtime.state = refact_runtime_api::SessionState::Completed;
+            child
+                .queue_processor_running
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            {
+                let mut sessions = app.chat.sessions.write().await;
+                sessions.insert("planner".into(), Arc::new(AMutex::new(parent)));
+                sessions.insert("worker-chat".into(), Arc::new(AMutex::new(child)));
+            }
+            let mut caps = CodeAssistantCaps::default();
+            caps.chat_models.insert(
+                "model".into(),
+                Arc::new(ChatModelRecord {
+                    base: BaseModelRecord {
+                        id: "model".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            );
+            {
+                crate::global_context::tests::install_stamped_caps(
+                    &gcx,
+                    Arc::new(caps),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs(),
+                )
+                .await;
+            }
+            let ccx = Arc::new(AMutex::new(
+                AtCommandsContext::new_from_app(
+                    app.clone(),
+                    4096,
+                    20,
+                    false,
+                    vec![],
+                    "planner".into(),
+                    None,
+                    "model".into(),
+                    Some(task),
+                    None,
+                )
+                .await,
+            ));
+            let selector = json!({
+                "kind":"task_card","card_id":"T-1","expected_board_rev":7,
+                "expected_agent_chat_id":"worker-chat","expected_worktree_id":view.meta.id,
+                "expected_head":view.status.head_commit,"expected_cwd":root,
+            });
+            Self {
+                _temp: temp,
+                app,
+                ccx,
+                source,
+                root,
+                selector,
+            }
+        }
+
+        pub(super) async fn retained_attempt(&self) -> CheckoutAttempt {
+            let creator = self.app.chat.sessions.read().await["worker-chat"].clone();
+            let worktree = creator.lock().await.thread.worktree.clone().unwrap();
+            let chat = format!("retained-cache-{}", uuid::Uuid::new_v4());
+            let agent = format!("retained-agent-{chat}");
+            let thread = crate::tools::task_tool_helpers::build_agent_thread_params(
+                &chat,
+                "Retained checkout",
+                "model",
+                "task",
+                &agent,
+                "T-1",
+                "planner",
+                worktree.clone(),
+            );
+            assert!(!worktree.agent_id.as_deref().unwrap().is_empty());
+            assert!(!thread
+                .task_meta
+                .as_ref()
+                .unwrap()
+                .agent_id
+                .as_deref()
+                .unwrap()
+                .is_empty());
+            assert_ne!(
+                thread.task_meta.as_ref().unwrap().agent_id,
+                worktree.agent_id
+            );
+            crate::chat::worktree_lifecycle::check_managed_attachment(&self.app, &chat, &thread)
+                .await
+                .unwrap();
+            self.change_board(|board| {
+                let card = board.get_card_mut("T-1").unwrap();
+                card.column = "doing".into();
+                card.assignee = Some(agent);
+                card.agent_chat_id = Some(chat.clone());
+            })
+            .await;
+            let mut session = crate::chat::types::ChatSession::new(chat.clone());
+            session.thread = thread.clone();
+            session.work_project_root = Some(self.source.clone());
+            session
+                .queue_processor_running
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.app
+                .chat
+                .sessions
+                .write()
+                .await
+                .insert(chat.clone(), Arc::new(AMutex::new(session)));
+            let ccx = Arc::new(AMutex::new(
+                AtCommandsContext::new_from_app(
+                    self.app.clone(),
+                    4096,
+                    20,
+                    false,
+                    vec![],
+                    chat.clone(),
+                    thread.root_chat_id,
+                    thread.model,
+                    thread.task_meta,
+                    thread.worktree,
+                )
+                .await,
+            ));
+            crate::tasks::admission::reserve(
+                &self.app,
+                &chat,
+                &crate::coordination::roots::project_identity(&self.source),
+                "planner",
+                0,
+            )
+            .await
+            .unwrap();
+            let attempt = CheckoutAttempt {
+                ccx,
+                admission: crate::tasks::admission::current_attempt(&chat).unwrap(),
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::tasks::admission::wait_for_permit(&chat),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(crate::tasks::admission::current_execution(&self.app, &chat)
+                .unwrap()
+                .holds_permit());
+            assert_eq!(
+                attempt.ccx.lock().await.execution_scope_worktree(),
+                Some(worktree)
+            );
+            attempt
+        }
+
+        pub(super) fn command_args(&self) -> HashMap<String, Value> {
+            make_args_map(vec![
+                (
+                    "command",
+                    json!(if cfg!(windows) {
+                        "[Console]::Out.Write((Get-Location).Path)"
+                    } else {
+                        "pwd -P"
+                    }),
+                ),
+                ("description", json!("Report checkout cwd")),
+                ("checkout", self.selector.clone()),
+                ("tty", json!(false)),
+            ])
+        }
+
+        pub(super) async fn change_board(&self, change: impl FnOnce(&mut crate::tasks::types::TaskBoard)) {
+            let path = self.source.join(".refact/tasks/task/board.yaml");
+            let mut board = serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            change(&mut board);
+            std::fs::write(path, serde_yaml::to_string(&board).unwrap()).unwrap();
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(super) async fn assert_refused(&self, args: HashMap<String, Value>, expected: &str) {
+            let mut tool = ToolProcessStart {
+                config_path: String::new(),
+            };
+            let error = tool
+                .tool_execute(self.ccx.clone(), &"denied".into(), &args)
+                .await
+                .unwrap_err();
+            assert_eq!(error, expected);
+            assert!(self
+                .app
+                .runtime
+                .exec_registry
+                .list(Default::default())
+                .await
+                .is_empty());
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(super) async fn assert_refused_before_spawn(
+            &self,
+            args: HashMap<String, Value>,
+            change: impl FnOnce() + Send + 'static,
+            expected: &str,
+        ) {
+            let (request, candidate, _) = approval_request(&self.ccx, &args).await.unwrap();
+            let candidate = candidate.unwrap();
+            assert_eq!(candidate.root(), self.root);
+            assert_eq!(Some(candidate.cwd()), request.cwd.as_deref());
+            assert!(self
+                .app
+                .runtime
+                .exec_registry
+                .list(Default::default())
+                .await
+                .is_empty());
+            let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let changed = reached.clone();
+            CHECKOUT_BEFORE_SPAWN
+                .scope(
+                    std::cell::RefCell::new(Some(Box::new(move || {
+                        change();
+                        changed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }))),
+                    self.assert_refused(args, expected),
+                )
+                .await;
+            assert_eq!(reached.load(std::sync::atomic::Ordering::Relaxed), 1);
+        }
+    }
+
+    impl CheckoutAttempt {
+        pub(super) async fn approve_process(&self, args: &HashMap<String, Value>, call_id: &str) {
+            let app = self.ccx.lock().await.app.clone();
+            let parent = app.chat.sessions.read().await["planner"].clone();
+            {
+                let mut parent = parent.lock().await;
+                parent.set_runtime_state(refact_runtime_api::SessionState::Generating, None);
+                parent
+                    .queue_processor_running
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let call: crate::call_validation::ChatToolCall = serde_json::from_value(json!({
+                "id":call_id, "type":"function", "function":{
+                    "name":"process_start", "arguments":serde_json::to_string(args).unwrap()
+                }
+            }))
+            .unwrap();
+            let mut waiting = Box::pin(crate::agents::approval::request(
+                &app,
+                &self.ccx,
+                &call,
+                "saved managed-cache execution",
+            ));
+            let pending = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let polled = futures::poll!(waiting.as_mut());
+                    assert!(
+                        polled.is_pending(),
+                        "approval ended before decision: {polled:?}"
+                    );
+                    if let Some(pending) = app
+                        .agent_approvals
+                        .list_for_parent("planner", crate::agents::approval::now_ms())
+                        .into_iter()
+                        .find(|pending| pending.tool_call_id == call_id)
+                    {
+                        let execution = crate::tasks::admission::current_execution(
+                            &app,
+                            &self.ccx.lock().await.chat_id,
+                        )
+                        .unwrap();
+                        let chat = self.ccx.lock().await.chat_id.clone();
+                        let child = app.chat.sessions.read().await[&chat].clone();
+                        if execution.state() == crate::agents::execution::ExecutionState::Parked
+                            && child.lock().await.runtime.state
+                                == refact_runtime_api::SessionState::WaitingUserInput
+                        {
+                            assert!(!execution.holds_permit());
+                            break pending;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let target =
+                crate::agents::approval_target::ApprovalTarget::from_context(&app, &self.ccx)
+                    .await
+                    .unwrap();
+            target.check(&pending).unwrap();
+            assert_eq!(pending.child_work_id, target.work_id);
+            assert!(pending.execution.is_some());
+            assert!(!self
+                .ccx
+                .lock()
+                .await
+                .approved_executions
+                .contains_key(call_id));
+            let chat = self.ccx.lock().await.chat_id.clone();
+            let execution = crate::tasks::admission::current_execution(&app, &chat).unwrap();
+            let mut start = ToolProcessStart {
+                config_path: String::new(),
+            };
+            let error = start
+                .tool_execute(self.ccx.clone(), &call_id.to_string(), args)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error,
+                "managed task execution requires a held current permit"
+            );
+            assert!(!self
+                .ccx
+                .lock()
+                .await
+                .approved_executions
+                .contains_key(call_id));
+            let parent_thread = parent.lock().await.thread.clone();
+            let parent_ccx = Arc::new(AMutex::new(
+                AtCommandsContext::new_from_app(
+                    app.clone(),
+                    4096,
+                    20,
+                    false,
+                    vec![],
+                    target.parent_id.clone(),
+                    parent_thread.root_chat_id,
+                    parent_thread.model,
+                    parent_thread.task_meta,
+                    None,
+                )
+                .await,
+            ));
+            let wrapper_id = format!("approve-{call_id}");
+            let wrapper_args = json!({"action":"approve", "request_id":pending.id})
+                .as_object()
+                .unwrap()
+                .clone();
+            let decide = || {
+                app.tool_registry.execute_tool(
+                    &parent_ccx,
+                    "task_planner",
+                    Some("model"),
+                    &wrapper_id,
+                    "agent_approval",
+                    wrapper_args.clone(),
+                )
+            };
+            assert_eq!(
+                app.agent_approvals
+                    .wait_now(&pending.id, crate::agents::approval::now_ms()),
+                Err(refact_work_core::ApprovalError::NotApproved),
+            );
+            assert!(app
+                .runtime
+                .exec_registry
+                .list(Default::default())
+                .await
+                .is_empty());
+            app.agent_approvals
+                .grant_user_once(
+                    &target.parent_id,
+                    &pending.id,
+                    target.generation,
+                    &wrapper_id,
+                    crate::agents::approval::now_ms(),
+                )
+                .unwrap();
+            let output = decide()
+                .await
+                .unwrap()
+                .expect("public approval tool unavailable");
+            let response: Value =
+                serde_json::from_str(&output.messages[0].content.content_text_only()).unwrap();
+            assert_eq!(response["request_id"], pending.id);
+            assert_eq!(response["decision"], "approved");
+            assert_eq!(response["approval_source"], "user_once");
+            assert_eq!(
+                execution.state(),
+                crate::agents::execution::ExecutionState::Parked
+            );
+            assert!(!execution.holds_permit());
+            assert!(app
+                .runtime
+                .exec_registry
+                .list(Default::default())
+                .await
+                .is_empty());
+            assert!(tokio::time::timeout(Duration::from_secs(10), waiting)
+                .await
+                .unwrap()
+                .unwrap());
+            let context = self.ccx.lock().await;
+            let saved = &context.approved_executions[call_id];
+            assert_eq!(saved.agent_id, target.work_id);
+            assert_eq!(saved.generation, target.generation);
+            assert_eq!(Some(&saved.execution), pending.execution.as_ref());
+            assert!(!saved.consumed);
+            assert!(
+                crate::tasks::admission::current_execution(&app, &context.chat_id)
+                    .unwrap()
+                    .holds_permit()
+            );
+        }
+    }
+
+    pub async fn command_checkout_process_confirmation_approval_and_spawn_preserve_child_cwd(buddy: &dyn NativeApprovals) {
+        let fixture = CheckoutFixture::new().await;
+        let mut args = fixture.command_args();
+        if cfg!(target_os = "linux") {
+            args.insert(
+                "command".into(),
+                json!("pwd -P; printf '%s' \"$CARGO_TARGET_DIR\""),
+            );
+        }
+        args.insert("workdir".into(), json!("child"));
+        args.insert("needs_confirmation".into(), json!(true));
+        args.get_mut("checkout").unwrap()["expected_cwd"] = json!(fixture.root.join("child"));
+        let mut start = ToolProcessStart {
+            config_path: String::new(),
+        };
+        let matched = start
+            .match_against_confirm_deny(fixture.ccx.clone(), &args)
+            .await
+            .unwrap();
+        assert_eq!(matched.command, args["command"].as_str().unwrap());
+        assert_eq!(
+            matched.result,
+            crate::tools::tools_description::MatchConfirmDenyResult::CONFIRMATION
+        );
+        let call: crate::call_validation::ChatToolCall = serde_json::from_value(json!({
+            "id":"tool_call", "type":"function",
+            "function":{"name":"process_start", "arguments":serde_json::to_string(&args).unwrap()}
+        }))
+        .unwrap();
+        let approved = crate::agents::command_approval::prepare(&fixture.ccx, &call, "cwd parity")
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut request, candidate, cache) = approval_request(&fixture.ccx, &args).await.unwrap();
+        crate::agents::command_approval::freeze(&mut request).unwrap();
+        assert_eq!(approved.cwd, fixture.root.join("child").to_str().unwrap());
+        assert_ne!(
+            approved.fingerprint,
+            crate::agents::command_approval::descriptor(&request, "cwd parity")
+                .unwrap()
+                .fingerprint
+        );
+        let mut changed = request.clone();
+        changed.cwd = Some(fixture.root.clone());
+        assert!(candidate
+            .as_ref()
+            .unwrap()
+            .bind_approval(&mut approved.clone(), &changed)
+            .is_err());
+        assert_eq!(
+            request.cwd.as_deref(),
+            Some(fixture.root.join("child").as_path())
+        );
+        let candidate = candidate.unwrap();
+        assert_eq!(candidate.cwd(), request.cwd.as_deref().unwrap());
+        let mut actual =
+            crate::agents::command_approval::descriptor(&request, "cwd parity").unwrap();
+        candidate.bind_approval(&mut actual, &request).unwrap();
+        cache.as_ref().unwrap().bind_approval(&mut actual);
+        assert_eq!(approved, actual);
+        assert!(!request.env.contains_key("RUSTC_WRAPPER"));
+        assert!(!request.env.keys().any(|key| key.starts_with("SCCACHE_")));
+        {
+            let session = fixture.app.chat.sessions.read().await["planner"].clone();
+            let mut session = session.lock().await;
+            session
+                .queue_processor_running
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            session.add_message(ChatMessage {
+                role: "assistant".into(),
+                tool_calls: Some(vec![call.clone()]),
+                ..Default::default()
+            });
+            let index = session.messages.len() - 1;
+            session.set_paused_with_reasons_and_auto_approved(
+                vec![crate::chat::types::PauseReason {
+                    reason_type: "confirmation".into(),
+                    tool_name: "process_start".into(),
+                    command: matched.command,
+                    rule: matched.rule,
+                    tool_call_id: call.id.clone(),
+                    integr_config_path: None,
+                }],
+                vec![],
+                Some(index),
+            );
+            drop(session);
+            let snapshot = buddy.snapshot(&fixture.app).await;
+            let pending = snapshot["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|session| session["chat_id"] == "planner")
+                .unwrap();
+            assert_eq!(pending["tools"][0]["tool_call_id"], call.id);
+            let respond = || async {
+                buddy
+                    .respond(
+                        fixture.app.clone(),
+                        "planner".into(),
+                        json!({
+                            "project_root":snapshot["project_root"],
+                            "engine_identity":snapshot["engine_identity"],
+                            "source_version":pending["source_version"],
+                            "client_request_id":"checkout-confirmation",
+                            "response":{"kind":"tool", "tool_call_id":call.id, "accepted":true}
+                        }),
+                    )
+                    .await
+            };
+            let mut changed_args = args.clone();
+            changed_args.insert("tty".into(), json!(true));
+            let session = fixture.app.chat.sessions.read().await["planner"].clone();
+            let mut session = session.lock().await;
+            session.messages[index].tool_calls.as_mut().unwrap()[0]
+                .function
+                .arguments = serde_json::to_string(&changed_args).unwrap();
+            drop(session);
+            let error = respond().await.unwrap_err();
+            assert_eq!(error.status_code, hyper::StatusCode::CONFLICT);
+            assert_eq!(
+                error.message,
+                "Native approval source changed; refresh before responding"
+            );
+            let mut removed_checkout = args.clone();
+            removed_checkout.remove("checkout");
+            let session = fixture.app.chat.sessions.read().await["planner"].clone();
+            let mut session = session.lock().await;
+            assert!(session.command_queue.is_empty());
+            session.messages[index].tool_calls.as_mut().unwrap()[0]
+                .function
+                .arguments = serde_json::to_string(&removed_checkout).unwrap();
+            drop(session);
+            let error = respond().await.unwrap_err();
+            assert_eq!(error.status_code, hyper::StatusCode::CONFLICT);
+            assert_eq!(
+                error.message,
+                "Native approval source changed; refresh before responding"
+            );
+            assert!(fixture
+                .app
+                .runtime
+                .exec_registry
+                .list(Default::default())
+                .await
+                .is_empty());
+            let session = fixture.app.chat.sessions.read().await["planner"].clone();
+            let mut session = session.lock().await;
+            assert!(session.command_queue.is_empty());
+            session.messages[index].tool_calls.as_mut().unwrap()[0] = call.clone();
+            drop(session);
+            assert_eq!(
+                respond().await.unwrap().status(),
+                hyper::StatusCode::ACCEPTED
+            );
+            let session = fixture.app.chat.sessions.read().await["planner"].clone();
+            let mut session = session.lock().await;
+            let queued = session.command_queue.pop_front().unwrap();
+            assert_eq!(
+                queued.native_approval_guard.unwrap().source_version,
+                pending["source_version"].as_str().unwrap()
+            );
+            let crate::chat::types::ChatCommand::ToolDecision {
+                tool_call_id,
+                accepted,
+            } = queued.command
+            else {
+                panic!("expected native tool decision");
+            };
+            assert_eq!(tool_call_id, call.id);
+            assert!(accepted);
+            let decision =
+                session.process_tool_decisions(&[crate::chat::types::ToolDecisionItem {
+                    tool_call_id,
+                    accepted,
+                }]);
+            assert_eq!(decision.accepted_ids, vec![call.id]);
+            assert!(decision.denied_ids.is_empty());
+            session.set_runtime_state(refact_runtime_api::SessionState::Idle, None);
+            session
+                .queue_processor_running
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        assert!(fixture.ccx.lock().await.approved_executions.is_empty());
+        let message = run_tool(&mut start, fixture.ccx.clone(), args)
+            .await
+            .unwrap();
+        let id = process_id(&message);
+        let completed = fixture.app.runtime.exec_registry.wait(&id).await.unwrap();
+        let output = fixture.app.runtime.exec_registry.read(&id, 0, None).await;
+        assert_eq!(completed.meta.cwd, request.cwd);
+        let expected = if cfg!(target_os = "linux") {
+            assert_eq!(
+                request.env["CARGO_TARGET_DIR"],
+                fixture
+                    .root
+                    .join("refact-agent/engine/target")
+                    .to_str()
+                    .unwrap()
+            );
+            format!(
+                "{}\n{}",
+                candidate.cwd().display(),
+                request.env["CARGO_TARGET_DIR"]
+            )
+        } else {
+            candidate.cwd().to_str().unwrap().to_string()
+        };
+        assert_eq!(collect_combined(&output.chunks).trim(), expected);
+
+        let fixture = CheckoutFixture::new().await;
+        let attempt = fixture.retained_attempt().await;
+        let mut args = fixture.command_args();
+        args.remove("checkout");
+        args.insert("workdir".into(), json!(fixture.root.join("child")));
+        args.insert("needs_confirmation".into(), json!(true));
+        if cfg!(target_os = "linux") {
+            args.insert(
+                "command".into(),
+                json!("pwd -P; printf '%s' \"$CARGO_TARGET_DIR\""),
+            );
+        }
+        let (request, checkout, cache) = approval_request(&attempt.ccx, &args).await.unwrap();
+        assert!(checkout.is_none());
+        assert!(cache.is_some());
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                request.env["CARGO_TARGET_DIR"],
+                fixture
+                    .root
+                    .join("refact-agent/engine/target")
+                    .to_str()
+                    .unwrap()
+            );
+        }
+        attempt.approve_process(&args, "stale-context").await;
+        attempt.ccx.lock().await.current_model = "changed/model".into();
+        let error = start
+            .tool_execute(attempt.ccx.clone(), &"stale-context".into(), &args)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "approved command, working directory, environment or privilege changed; request approval again"
+        );
+        assert!(attempt.ccx.lock().await.approved_executions["stale-context"].consumed);
+        assert!(fixture
+            .app
+            .runtime
+            .exec_registry
+            .list(Default::default())
+            .await
+            .is_empty());
+        attempt.ccx.lock().await.current_model = "model".into();
+        attempt.approve_process(&args, "saved-child").await;
+        let chat = attempt.ccx.lock().await.chat_id.clone();
+        let execution = crate::tasks::admission::current_execution(&fixture.app, &chat).unwrap();
+        execution.park().await.unwrap();
+        let error = start
+            .tool_execute(attempt.ccx.clone(), &"saved-child".into(), &args)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "managed task execution requires a held current permit"
+        );
+        assert!(!attempt.ccx.lock().await.approved_executions["saved-child"].consumed);
+        assert!(fixture
+            .app
+            .runtime
+            .exec_registry
+            .list(Default::default())
+            .await
+            .is_empty());
+        execution.resume().await.unwrap();
+        let (request, checkout, cache) = approval_request(&attempt.ccx, &args).await.unwrap();
+        assert!(checkout.is_none());
+        assert!(cache.is_some());
+        let (_, messages) = start
+            .tool_execute(attempt.ccx.clone(), &"saved-child".into(), &args)
+            .await
+            .unwrap();
+        assert!(attempt.ccx.lock().await.approved_executions["saved-child"].consumed);
+        let id = process_id(&only_message(messages));
+        let completed = tokio::time::timeout(
+            Duration::from_millis(wait_completion_timeout_ms().max(10_000)),
+            fixture.app.runtime.exec_registry.wait(&id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            completed.status,
+            ExecStatus::Exited {
+                exit_code: Some(0)
+            }
+        );
+        assert_eq!(completed.meta.cwd, request.cwd);
+        let output = fixture.app.runtime.exec_registry.read(&id, 0, None).await;
+        let expected = if cfg!(target_os = "linux") {
+            let target = fixture.root.join("refact-agent/engine/target");
+            assert_eq!(request.env["CARGO_TARGET_DIR"], target.to_str().unwrap());
+            format!(
+                "{}\n{}",
+                fixture.root.join("child").display(),
+                target.display()
+            )
+        } else {
+            fixture.root.join("child").to_str().unwrap().to_string()
+        };
+        assert_eq!(collect_combined(&output.chunks).trim(), expected);
+        let error = start
+            .tool_execute(attempt.ccx.clone(), &"saved-child".into(), &args)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "command approval has already been used");
+        assert_eq!(
+            fixture
+                .app
+                .runtime
+                .exec_registry
+                .list(Default::default())
+                .await
+                .len(),
+            1
+        );
+
+        let fixture = CheckoutFixture::new().await;
+        let attempt = fixture.retained_attempt().await;
+        let mut args = fixture.command_args();
+        args.remove("checkout");
+        args.insert("workdir".into(), json!(fixture.root.join("child")));
+        args.insert("needs_confirmation".into(), json!(true));
+        let call: crate::call_validation::ChatToolCall = serde_json::from_value(json!({
+            "id":"changed-pending", "type":"function", "function":{
+                "name":"process_start", "arguments":serde_json::to_string(&args).unwrap()
+            }
+        }))
+        .unwrap();
+        let parent = fixture.app.chat.sessions.read().await["planner"].clone();
+        parent
+            .lock()
+            .await
+            .set_runtime_state(refact_runtime_api::SessionState::Generating, None);
+        let mut waiting = Box::pin(crate::agents::approval::request(
+            &fixture.app,
+            &attempt.ccx,
+            &call,
+            "pending changes",
+        ));
+        let chat = attempt.ccx.lock().await.chat_id.clone();
+        let execution = crate::tasks::admission::current_execution(&fixture.app, &chat).unwrap();
+        let pending = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                assert!(futures::poll!(waiting.as_mut()).is_pending());
+                if execution.state() == crate::agents::execution::ExecutionState::Parked {
+                    if let Some(pending) = fixture
+                        .app
+                        .agent_approvals
+                        .list_for_parent("planner", crate::agents::approval::now_ms())
+                        .into_iter()
+                        .find(|pending| pending.tool_call_id == call.id)
+                    {
+                        let child = fixture.app.chat.sessions.read().await[&chat].clone();
+                        if child.lock().await.runtime.state
+                            == refact_runtime_api::SessionState::WaitingUserInput
+                        {
+                            break pending;
+                        }
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!execution.holds_permit());
+        assert!(pending.execution.is_some());
+        fixture
+            .app
+            .agent_approvals
+            .grant_user_once(
+                "planner",
+                &pending.id,
+                pending.run_generation,
+                "stale-pending-wrapper",
+                crate::agents::approval::now_ms(),
+            )
+            .unwrap();
+        let wrapper_args = json!({"action":"approve", "request_id":pending.id})
+            .as_object()
+            .unwrap()
+            .clone();
+        let decide = || {
+            fixture.app.tool_registry.execute_tool(
+                &fixture.ccx,
+                "task_planner",
+                Some("model"),
+                "stale-pending-wrapper",
+                "agent_approval",
+                wrapper_args.clone(),
+            )
+        };
+        if cfg!(target_os = "linux") {
+            let manifest = fixture.root.join("refact-agent/engine/Cargo.toml");
+            let original = std::fs::read(&manifest).unwrap();
+            std::fs::write(&manifest, "[workspace]\nmembers = []\n").unwrap();
+            let error = decide().await.err().expect("changed cache input approved");
+            assert_eq!(error, "child approval execution binding changed");
+            std::fs::write(&manifest, original).unwrap();
+            let child = fixture.app.chat.sessions.read().await[&chat].clone();
+            child.lock().await.thread.model = "changed/model".into();
+            let error = decide().await.err().expect("changed model approved");
+            assert_eq!(error, "child approval execution binding changed");
+            child.lock().await.thread.model = "model".into();
+        }
+        assert_eq!(
+            crate::agents::command_approval::validate_pending(&attempt.ccx, &call, &pending)
+                .await
+                .unwrap(),
+            pending.execution,
+        );
+        assert!(!execution.holds_permit());
+        assert!(fixture
+            .app
+            .runtime
+            .exec_registry
+            .list(Default::default())
+            .await
+            .is_empty());
+        fixture
+            .change_board(|board| {
+                board.get_card_mut("T-1").unwrap().agent_chat_id = Some("replacement".into());
+            })
+            .await;
+        let error = decide().await.err().expect("reassigned card approved");
+        assert_eq!(error, "board approval belongs to a stale card attempt");
+        fixture
+            .change_board(|board| {
+                board.get_card_mut("T-1").unwrap().agent_chat_id = Some(chat.clone());
+            })
+            .await;
+        attempt.admission.end();
+        assert!(decide().await.is_err());
+        drop(waiting);
+        assert_eq!(
+            fixture
+                .app
+                .agent_approvals
+                .wait_now(&pending.id, crate::agents::approval::now_ms()),
+            Ok(refact_work_core::ApprovalDecision::Cancelled),
+        );
+        assert!(attempt.ccx.lock().await.approved_executions.is_empty());
+        assert!(fixture
+            .app
+            .runtime
+            .exec_registry
+            .list(Default::default())
+            .await
+            .is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::checkout_fixture::*;
 
     use crate::app_state::AppState;
     use crate::exec::spill::SpillTarget;
@@ -2006,16 +3063,6 @@ mod tests {
         Arc::new(AMutex::new(ccx))
     }
 
-    fn task_meta(role: &str) -> crate::chat::types::TaskMeta {
-        crate::chat::types::TaskMeta {
-            task_id: "task".to_string(),
-            role: role.to_string(),
-            agent_id: None,
-            card_id: None,
-            planner_chat_id: None,
-        }
-    }
-
     async fn test_ccx_for_workspace(
         gcx: Arc<GlobalContext>,
         workspace: PathBuf,
@@ -2043,30 +3090,12 @@ mod tests {
         Arc::new(AMutex::new(ccx))
     }
 
-    async fn run_tool<T: Tool>(
-        tool: &mut T,
-        ccx: Arc<AMutex<AtCommandsContext>>,
-        args: HashMap<String, Value>,
-    ) -> Result<ChatMessage, String> {
-        let (_, messages) = tool
-            .tool_execute(ccx, &"tool_call".to_string(), &args)
-            .await?;
-        Ok(only_message(messages))
-    }
-
     async fn run_process_wait(
         ccx: Arc<AMutex<AtCommandsContext>>,
         args: HashMap<String, Value>,
     ) -> Result<ChatMessage, String> {
         let (_, messages) = execute_process_wait(ccx, &"tool_call".to_string(), &args).await?;
         Ok(only_message(messages))
-    }
-
-    fn only_message(messages: Vec<ContextEnum>) -> ChatMessage {
-        match messages.into_iter().next().unwrap() {
-            ContextEnum::ChatMessage(message) => message,
-            ContextEnum::ContextFile(_) => panic!("expected chat message"),
-        }
     }
 
     fn text(message: &ChatMessage) -> String {
@@ -2076,27 +3105,11 @@ mod tests {
         }
     }
 
-    fn exec(message: &ChatMessage) -> &Value {
-        message.extra.get("exec").unwrap()
-    }
-
-    fn process_id(message: &ChatMessage) -> ExecProcessId {
-        ExecProcessId(exec(message)["process_id"].as_str().unwrap().to_string())
-    }
-
     fn long_running_command(output: &str) -> String {
         if cfg!(target_os = "windows") {
             format!("[Console]::Out.Write('{output}'); Start-Sleep -Seconds 30")
         } else {
             format!("printf {output:?}; sleep 30")
-        }
-    }
-
-    fn wait_completion_timeout_ms() -> u64 {
-        if cfg!(target_os = "windows") {
-            60_000
-        } else {
-            2_000
         }
     }
 
@@ -3133,997 +4146,6 @@ mod tests {
             config_path: String::new(),
         };
         assert!(kill.confirm_deny_rules().is_none());
-    }
-
-    struct CheckoutFixture {
-        _temp: tempfile::TempDir,
-        app: AppState,
-        ccx: Arc<AMutex<AtCommandsContext>>,
-        source: PathBuf,
-        root: PathBuf,
-        selector: Value,
-    }
-
-    struct CheckoutAttempt {
-        ccx: Arc<AMutex<AtCommandsContext>>,
-        admission: crate::tasks::admission::Attempt,
-    }
-
-    impl Drop for CheckoutAttempt {
-        fn drop(&mut self) {
-            self.admission.end();
-        }
-    }
-
-    impl CheckoutFixture {
-        async fn new() -> Self {
-            use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
-            use crate::chat::types::{ChatSession, TaskMeta};
-            use crate::worktrees::types::CreateWorktreeRequest;
-            let temp = tempfile::tempdir().unwrap();
-            let source = temp.path().join("repo");
-            std::fs::create_dir(&source).unwrap();
-            let source = dunce::canonicalize(&source).unwrap();
-            let git = |args: &[&str]| crate::worktrees::git::run_git(&source, args).unwrap();
-            git(&["init"]);
-            git(&["config", "core.autocrlf", "false"]);
-            git(&["checkout", "-b", "main"]);
-            git(&["config", "user.name", "Test User"]);
-            git(&["config", "user.email", "test@example.com"]);
-            std::fs::write(source.join("file"), "base").unwrap();
-            std::fs::create_dir_all(source.join("refact-agent/engine")).unwrap();
-            std::fs::write(
-                source.join("refact-agent/engine/Cargo.toml"),
-                "[workspace]\n",
-            )
-            .unwrap();
-            git(&["add", "file", "refact-agent/engine/Cargo.toml"]);
-            git(&["commit", "-m", "base"]);
-            let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-                temp.path().join("cache"),
-                temp.path().join("config"),
-            )
-            .await;
-            *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
-            crate::yaml_configs::customization_registry::tests::commit_project_registry(
-                &gcx, &source,
-            )
-            .await;
-            crate::privacy::save_privacy_policy(gcx.clone(), Default::default())
-                .await
-                .unwrap();
-            let service = crate::worktrees::service::WorktreeService::new(
-                gcx.cache_dir.clone(),
-                source.clone(),
-            )
-            .unwrap();
-            let view = service
-                .create_worktree(CreateWorktreeRequest {
-                    kind: Some("task_agent".into()),
-                    task_id: Some("task".into()),
-                    card_id: Some("T-1".into()),
-                    agent_id: Some("worker".into()),
-                    chat_id: Some("worker-chat".into()),
-                    branch: Some("refact/task/task/card/T-1/worker".into()),
-                    base_branch: Some("main".into()),
-                    ..Default::default()
-                })
-                .await
-                .unwrap()
-                .worktree;
-            let root = view.meta.root.clone();
-            std::fs::create_dir(root.join("child")).unwrap();
-            let board: crate::tasks::types::TaskBoard = serde_json::from_value(json!({
-                "rev":7,"owner_chat_id":"planner","cards":[{
-                    "id":"T-1","title":"Checkout","column":"done","created_at":"now",
-                    "assignee":"worker","agent_chat_id":"worker-chat",
-                    "agent_worktree":root,"agent_worktree_name":view.meta.id,
-                    "agent_branch":view.meta.branch
-                }]
-            }))
-            .unwrap();
-            let task_dir = source.join(".refact/tasks/task");
-            std::fs::create_dir_all(&task_dir).unwrap();
-            std::fs::write(
-                task_dir.join("board.yaml"),
-                serde_yaml::to_string(&board).unwrap(),
-            )
-            .unwrap();
-            let task = TaskMeta {
-                task_id: "task".into(),
-                role: "planner".into(),
-                ..Default::default()
-            };
-            let app = AppState::from_gcx(gcx.clone()).await;
-            let mut parent = ChatSession::new("planner".into());
-            parent.thread.task_meta = Some(task.clone());
-            parent.thread.mode = "task_planner".into();
-            parent.thread.model = "model".into();
-            parent.work_project_root = Some(source.clone());
-            let mut child = ChatSession::new("worker-chat".into());
-            child.thread = crate::tools::task_tool_helpers::build_agent_thread_params(
-                "worker-chat",
-                "Checkout",
-                "model",
-                "task",
-                "worker",
-                "T-1",
-                "planner",
-                view.meta.clone(),
-            );
-            child.runtime.state = refact_runtime_api::SessionState::Completed;
-            child
-                .queue_processor_running
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            {
-                let mut sessions = app.chat.sessions.write().await;
-                sessions.insert("planner".into(), Arc::new(AMutex::new(parent)));
-                sessions.insert("worker-chat".into(), Arc::new(AMutex::new(child)));
-            }
-            let mut caps = CodeAssistantCaps::default();
-            caps.chat_models.insert(
-                "model".into(),
-                Arc::new(ChatModelRecord {
-                    base: BaseModelRecord {
-                        id: "model".into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-            );
-            {
-                crate::global_context::tests::install_stamped_caps(
-                    &gcx,
-                    Arc::new(caps),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs(),
-                )
-                .await;
-            }
-            let ccx = Arc::new(AMutex::new(
-                AtCommandsContext::new_from_app(
-                    app.clone(),
-                    4096,
-                    20,
-                    false,
-                    vec![],
-                    "planner".into(),
-                    None,
-                    "model".into(),
-                    Some(task),
-                    None,
-                )
-                .await,
-            ));
-            let selector = json!({
-                "kind":"task_card","card_id":"T-1","expected_board_rev":7,
-                "expected_agent_chat_id":"worker-chat","expected_worktree_id":view.meta.id,
-                "expected_head":view.status.head_commit,"expected_cwd":root,
-            });
-            Self {
-                _temp: temp,
-                app,
-                ccx,
-                source,
-                root,
-                selector,
-            }
-        }
-
-        async fn retained_attempt(&self) -> CheckoutAttempt {
-            let creator = self.app.chat.sessions.read().await["worker-chat"].clone();
-            let worktree = creator.lock().await.thread.worktree.clone().unwrap();
-            let chat = format!("retained-cache-{}", uuid::Uuid::new_v4());
-            let agent = format!("retained-agent-{chat}");
-            let thread = crate::tools::task_tool_helpers::build_agent_thread_params(
-                &chat,
-                "Retained checkout",
-                "model",
-                "task",
-                &agent,
-                "T-1",
-                "planner",
-                worktree.clone(),
-            );
-            assert!(!worktree.agent_id.as_deref().unwrap().is_empty());
-            assert!(!thread
-                .task_meta
-                .as_ref()
-                .unwrap()
-                .agent_id
-                .as_deref()
-                .unwrap()
-                .is_empty());
-            assert_ne!(
-                thread.task_meta.as_ref().unwrap().agent_id,
-                worktree.agent_id
-            );
-            crate::chat::worktree_lifecycle::check_managed_attachment(&self.app, &chat, &thread)
-                .await
-                .unwrap();
-            self.change_board(|board| {
-                let card = board.get_card_mut("T-1").unwrap();
-                card.column = "doing".into();
-                card.assignee = Some(agent);
-                card.agent_chat_id = Some(chat.clone());
-            })
-            .await;
-            let mut session = crate::chat::types::ChatSession::new(chat.clone());
-            session.thread = thread.clone();
-            session.work_project_root = Some(self.source.clone());
-            session
-                .queue_processor_running
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            self.app
-                .chat
-                .sessions
-                .write()
-                .await
-                .insert(chat.clone(), Arc::new(AMutex::new(session)));
-            let ccx = Arc::new(AMutex::new(
-                AtCommandsContext::new_from_app(
-                    self.app.clone(),
-                    4096,
-                    20,
-                    false,
-                    vec![],
-                    chat.clone(),
-                    thread.root_chat_id,
-                    thread.model,
-                    thread.task_meta,
-                    thread.worktree,
-                )
-                .await,
-            ));
-            crate::tasks::admission::reserve(
-                &self.app,
-                &chat,
-                &crate::coordination::roots::project_identity(&self.source),
-                "planner",
-                0,
-            )
-            .await
-            .unwrap();
-            let attempt = CheckoutAttempt {
-                ccx,
-                admission: crate::tasks::admission::current_attempt(&chat).unwrap(),
-            };
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                crate::tasks::admission::wait_for_permit(&chat),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert!(crate::tasks::admission::current_execution(&self.app, &chat)
-                .unwrap()
-                .holds_permit());
-            assert_eq!(
-                attempt.ccx.lock().await.execution_scope_worktree(),
-                Some(worktree)
-            );
-            attempt
-        }
-
-        fn command_args(&self) -> HashMap<String, Value> {
-            make_args_map(vec![
-                (
-                    "command",
-                    json!(if cfg!(windows) {
-                        "[Console]::Out.Write((Get-Location).Path)"
-                    } else {
-                        "pwd -P"
-                    }),
-                ),
-                ("description", json!("Report checkout cwd")),
-                ("checkout", self.selector.clone()),
-                ("tty", json!(false)),
-            ])
-        }
-
-        async fn change_board(&self, change: impl FnOnce(&mut crate::tasks::types::TaskBoard)) {
-            let path = self.source.join(".refact/tasks/task/board.yaml");
-            let mut board = serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            change(&mut board);
-            std::fs::write(path, serde_yaml::to_string(&board).unwrap()).unwrap();
-        }
-
-        async fn assert_refused(&self, args: HashMap<String, Value>, expected: &str) {
-            let mut tool = ToolProcessStart {
-                config_path: String::new(),
-            };
-            let error = tool
-                .tool_execute(self.ccx.clone(), &"denied".into(), &args)
-                .await
-                .unwrap_err();
-            assert_eq!(error, expected);
-            assert!(self
-                .app
-                .runtime
-                .exec_registry
-                .list(Default::default())
-                .await
-                .is_empty());
-        }
-
-        async fn assert_refused_before_spawn(
-            &self,
-            args: HashMap<String, Value>,
-            change: impl FnOnce() + Send + 'static,
-            expected: &str,
-        ) {
-            let (request, candidate, _) = approval_request(&self.ccx, &args).await.unwrap();
-            let candidate = candidate.unwrap();
-            assert_eq!(candidate.root(), self.root);
-            assert_eq!(Some(candidate.cwd()), request.cwd.as_deref());
-            assert!(self
-                .app
-                .runtime
-                .exec_registry
-                .list(Default::default())
-                .await
-                .is_empty());
-            let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let changed = reached.clone();
-            CHECKOUT_BEFORE_SPAWN
-                .scope(
-                    std::cell::RefCell::new(Some(Box::new(move || {
-                        change();
-                        changed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }))),
-                    self.assert_refused(args, expected),
-                )
-                .await;
-            assert_eq!(reached.load(std::sync::atomic::Ordering::Relaxed), 1);
-        }
-    }
-
-    impl CheckoutAttempt {
-        async fn approve_process(&self, args: &HashMap<String, Value>, call_id: &str) {
-            let app = self.ccx.lock().await.app.clone();
-            let parent = app.chat.sessions.read().await["planner"].clone();
-            {
-                let mut parent = parent.lock().await;
-                parent.set_runtime_state(refact_runtime_api::SessionState::Generating, None);
-                parent
-                    .queue_processor_running
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            let call: crate::call_validation::ChatToolCall = serde_json::from_value(json!({
-                "id":call_id, "type":"function", "function":{
-                    "name":"process_start", "arguments":serde_json::to_string(args).unwrap()
-                }
-            }))
-            .unwrap();
-            let mut waiting = Box::pin(crate::agents::approval::request(
-                &app,
-                &self.ccx,
-                &call,
-                "saved managed-cache execution",
-            ));
-            let pending = tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let polled = futures::poll!(waiting.as_mut());
-                    assert!(
-                        polled.is_pending(),
-                        "approval ended before decision: {polled:?}"
-                    );
-                    if let Some(pending) = app
-                        .agent_approvals
-                        .list_for_parent("planner", crate::agents::approval::now_ms())
-                        .into_iter()
-                        .find(|pending| pending.tool_call_id == call_id)
-                    {
-                        let execution = crate::tasks::admission::current_execution(
-                            &app,
-                            &self.ccx.lock().await.chat_id,
-                        )
-                        .unwrap();
-                        let chat = self.ccx.lock().await.chat_id.clone();
-                        let child = app.chat.sessions.read().await[&chat].clone();
-                        if execution.state() == crate::agents::execution::ExecutionState::Parked
-                            && child.lock().await.runtime.state
-                                == refact_runtime_api::SessionState::WaitingUserInput
-                        {
-                            assert!(!execution.holds_permit());
-                            break pending;
-                        }
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            let target =
-                crate::agents::approval_target::ApprovalTarget::from_context(&app, &self.ccx)
-                    .await
-                    .unwrap();
-            target.check(&pending).unwrap();
-            assert_eq!(pending.child_work_id, target.work_id);
-            assert!(pending.execution.is_some());
-            assert!(!self
-                .ccx
-                .lock()
-                .await
-                .approved_executions
-                .contains_key(call_id));
-            let chat = self.ccx.lock().await.chat_id.clone();
-            let execution = crate::tasks::admission::current_execution(&app, &chat).unwrap();
-            let mut start = ToolProcessStart {
-                config_path: String::new(),
-            };
-            let error = start
-                .tool_execute(self.ccx.clone(), &call_id.to_string(), args)
-                .await
-                .unwrap_err();
-            assert_eq!(
-                error,
-                "managed task execution requires a held current permit"
-            );
-            assert!(!self
-                .ccx
-                .lock()
-                .await
-                .approved_executions
-                .contains_key(call_id));
-            let parent_thread = parent.lock().await.thread.clone();
-            let parent_ccx = Arc::new(AMutex::new(
-                AtCommandsContext::new_from_app(
-                    app.clone(),
-                    4096,
-                    20,
-                    false,
-                    vec![],
-                    target.parent_id.clone(),
-                    parent_thread.root_chat_id,
-                    parent_thread.model,
-                    parent_thread.task_meta,
-                    None,
-                )
-                .await,
-            ));
-            let wrapper_id = format!("approve-{call_id}");
-            let wrapper_args = json!({"action":"approve", "request_id":pending.id})
-                .as_object()
-                .unwrap()
-                .clone();
-            let decide = || {
-                app.tool_registry.execute_tool(
-                    &parent_ccx,
-                    "task_planner",
-                    Some("model"),
-                    &wrapper_id,
-                    "agent_approval",
-                    wrapper_args.clone(),
-                )
-            };
-            assert_eq!(
-                app.agent_approvals
-                    .wait_now(&pending.id, crate::agents::approval::now_ms()),
-                Err(refact_work_core::ApprovalError::NotApproved),
-            );
-            assert!(app
-                .runtime
-                .exec_registry
-                .list(Default::default())
-                .await
-                .is_empty());
-            app.agent_approvals
-                .grant_user_once(
-                    &target.parent_id,
-                    &pending.id,
-                    target.generation,
-                    &wrapper_id,
-                    crate::agents::approval::now_ms(),
-                )
-                .unwrap();
-            let output = decide()
-                .await
-                .unwrap()
-                .expect("public approval tool unavailable");
-            let response: Value =
-                serde_json::from_str(&output.messages[0].content.content_text_only()).unwrap();
-            assert_eq!(response["request_id"], pending.id);
-            assert_eq!(response["decision"], "approved");
-            assert_eq!(response["approval_source"], "user_once");
-            assert_eq!(
-                execution.state(),
-                crate::agents::execution::ExecutionState::Parked
-            );
-            assert!(!execution.holds_permit());
-            assert!(app
-                .runtime
-                .exec_registry
-                .list(Default::default())
-                .await
-                .is_empty());
-            assert!(tokio::time::timeout(Duration::from_secs(10), waiting)
-                .await
-                .unwrap()
-                .unwrap());
-            let context = self.ccx.lock().await;
-            let saved = &context.approved_executions[call_id];
-            assert_eq!(saved.agent_id, target.work_id);
-            assert_eq!(saved.generation, target.generation);
-            assert_eq!(Some(&saved.execution), pending.execution.as_ref());
-            assert!(!saved.consumed);
-            assert!(
-                crate::tasks::admission::current_execution(&app, &context.chat_id)
-                    .unwrap()
-                    .holds_permit()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn command_checkout_process_confirmation_approval_and_spawn_preserve_child_cwd() {
-        let fixture = CheckoutFixture::new().await;
-        let mut args = fixture.command_args();
-        if cfg!(target_os = "linux") {
-            args.insert(
-                "command".into(),
-                json!("pwd -P; printf '%s' \"$CARGO_TARGET_DIR\""),
-            );
-        }
-        args.insert("workdir".into(), json!("child"));
-        args.insert("needs_confirmation".into(), json!(true));
-        args.get_mut("checkout").unwrap()["expected_cwd"] = json!(fixture.root.join("child"));
-        let mut start = ToolProcessStart {
-            config_path: String::new(),
-        };
-        let matched = start
-            .match_against_confirm_deny(fixture.ccx.clone(), &args)
-            .await
-            .unwrap();
-        assert_eq!(matched.command, args["command"].as_str().unwrap());
-        assert_eq!(
-            matched.result,
-            crate::tools::tools_description::MatchConfirmDenyResult::CONFIRMATION
-        );
-        let call: crate::call_validation::ChatToolCall = serde_json::from_value(json!({
-            "id":"tool_call", "type":"function",
-            "function":{"name":"process_start", "arguments":serde_json::to_string(&args).unwrap()}
-        }))
-        .unwrap();
-        let approved = crate::agents::command_approval::prepare(&fixture.ccx, &call, "cwd parity")
-            .await
-            .unwrap()
-            .unwrap();
-        let (mut request, candidate, cache) = approval_request(&fixture.ccx, &args).await.unwrap();
-        crate::agents::command_approval::freeze(&mut request).unwrap();
-        assert_eq!(approved.cwd, fixture.root.join("child").to_str().unwrap());
-        assert_ne!(
-            approved.fingerprint,
-            crate::agents::command_approval::descriptor(&request, "cwd parity")
-                .unwrap()
-                .fingerprint
-        );
-        let mut changed = request.clone();
-        changed.cwd = Some(fixture.root.clone());
-        assert!(candidate
-            .as_ref()
-            .unwrap()
-            .bind_approval(&mut approved.clone(), &changed)
-            .is_err());
-        assert_eq!(
-            request.cwd.as_deref(),
-            Some(fixture.root.join("child").as_path())
-        );
-        let candidate = candidate.unwrap();
-        assert_eq!(candidate.cwd(), request.cwd.as_deref().unwrap());
-        let mut actual =
-            crate::agents::command_approval::descriptor(&request, "cwd parity").unwrap();
-        candidate.bind_approval(&mut actual, &request).unwrap();
-        cache.as_ref().unwrap().bind_approval(&mut actual);
-        assert_eq!(approved, actual);
-        assert!(!request.env.contains_key("RUSTC_WRAPPER"));
-        assert!(!request.env.keys().any(|key| key.starts_with("SCCACHE_")));
-        {
-            use crate::http::routers::v1::buddy_native_approvals::{
-                handle_approval_response, NativeApprovalRequest,
-            };
-            let session = fixture.app.chat.sessions.read().await["planner"].clone();
-            let mut session = session.lock().await;
-            session
-                .queue_processor_running
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            session.add_message(ChatMessage {
-                role: "assistant".into(),
-                tool_calls: Some(vec![call.clone()]),
-                ..Default::default()
-            });
-            let index = session.messages.len() - 1;
-            session.set_paused_with_reasons_and_auto_approved(
-                vec![crate::chat::types::PauseReason {
-                    reason_type: "confirmation".into(),
-                    tool_name: "process_start".into(),
-                    command: matched.command,
-                    rule: matched.rule,
-                    tool_call_id: call.id.clone(),
-                    integr_config_path: None,
-                }],
-                vec![],
-                Some(index),
-            );
-            drop(session);
-            let snapshot = crate::http::routers::v1::buddy_decisions::native_snapshot(
-                &fixture.app, refact_runtime_api::event_bus::Topic::BuddyApprovals,
-            ).await;
-            let pending = snapshot["sessions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|session| session["chat_id"] == "planner")
-                .unwrap();
-            assert_eq!(pending["tools"][0]["tool_call_id"], call.id);
-            let respond = || async {
-                let response: NativeApprovalRequest = serde_json::from_value(json!({
-                    "project_root":snapshot["project_root"],
-                    "engine_identity":snapshot["engine_identity"],
-                    "source_version":pending["source_version"],
-                    "client_request_id":"checkout-confirmation",
-                    "response":{"kind":"tool", "tool_call_id":call.id, "accepted":true}
-                }))
-                .unwrap();
-                handle_approval_response(
-                    axum::extract::State(fixture.app.clone()),
-                    axum::extract::Path("planner".into()),
-                    axum::Json(response),
-                )
-                .await
-            };
-            let mut changed_args = args.clone();
-            changed_args.insert("tty".into(), json!(true));
-            let session = fixture.app.chat.sessions.read().await["planner"].clone();
-            let mut session = session.lock().await;
-            session.messages[index].tool_calls.as_mut().unwrap()[0]
-                .function
-                .arguments = serde_json::to_string(&changed_args).unwrap();
-            drop(session);
-            let error = respond().await.unwrap_err();
-            assert_eq!(error.status_code, hyper::StatusCode::CONFLICT);
-            assert_eq!(
-                error.message,
-                "Native approval source changed; refresh before responding"
-            );
-            let mut removed_checkout = args.clone();
-            removed_checkout.remove("checkout");
-            let session = fixture.app.chat.sessions.read().await["planner"].clone();
-            let mut session = session.lock().await;
-            assert!(session.command_queue.is_empty());
-            session.messages[index].tool_calls.as_mut().unwrap()[0]
-                .function
-                .arguments = serde_json::to_string(&removed_checkout).unwrap();
-            drop(session);
-            let error = respond().await.unwrap_err();
-            assert_eq!(error.status_code, hyper::StatusCode::CONFLICT);
-            assert_eq!(
-                error.message,
-                "Native approval source changed; refresh before responding"
-            );
-            assert!(fixture
-                .app
-                .runtime
-                .exec_registry
-                .list(Default::default())
-                .await
-                .is_empty());
-            let session = fixture.app.chat.sessions.read().await["planner"].clone();
-            let mut session = session.lock().await;
-            assert!(session.command_queue.is_empty());
-            session.messages[index].tool_calls.as_mut().unwrap()[0] = call.clone();
-            drop(session);
-            assert_eq!(
-                respond().await.unwrap().status(),
-                hyper::StatusCode::ACCEPTED
-            );
-            let session = fixture.app.chat.sessions.read().await["planner"].clone();
-            let mut session = session.lock().await;
-            let queued = session.command_queue.pop_front().unwrap();
-            assert_eq!(
-                queued.native_approval_guard.unwrap().source_version,
-                pending["source_version"].as_str().unwrap()
-            );
-            let crate::chat::types::ChatCommand::ToolDecision {
-                tool_call_id,
-                accepted,
-            } = queued.command
-            else {
-                panic!("expected native tool decision");
-            };
-            assert_eq!(tool_call_id, call.id);
-            assert!(accepted);
-            let decision =
-                session.process_tool_decisions(&[crate::chat::types::ToolDecisionItem {
-                    tool_call_id,
-                    accepted,
-                }]);
-            assert_eq!(decision.accepted_ids, vec![call.id]);
-            assert!(decision.denied_ids.is_empty());
-            session.set_runtime_state(refact_runtime_api::SessionState::Idle, None);
-            session
-                .queue_processor_running
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-        }
-        assert!(fixture.ccx.lock().await.approved_executions.is_empty());
-        let message = run_tool(&mut start, fixture.ccx.clone(), args)
-            .await
-            .unwrap();
-        let id = process_id(&message);
-        let completed = fixture.app.runtime.exec_registry.wait(&id).await.unwrap();
-        let output = fixture.app.runtime.exec_registry.read(&id, 0, None).await;
-        assert_eq!(completed.meta.cwd, request.cwd);
-        let expected = if cfg!(target_os = "linux") {
-            assert_eq!(
-                request.env["CARGO_TARGET_DIR"],
-                fixture
-                    .root
-                    .join("refact-agent/engine/target")
-                    .to_str()
-                    .unwrap()
-            );
-            format!(
-                "{}\n{}",
-                candidate.cwd().display(),
-                request.env["CARGO_TARGET_DIR"]
-            )
-        } else {
-            candidate.cwd().to_str().unwrap().to_string()
-        };
-        assert_eq!(collect_combined(&output.chunks).trim(), expected);
-
-        let fixture = CheckoutFixture::new().await;
-        let attempt = fixture.retained_attempt().await;
-        let mut args = fixture.command_args();
-        args.remove("checkout");
-        args.insert("workdir".into(), json!(fixture.root.join("child")));
-        args.insert("needs_confirmation".into(), json!(true));
-        if cfg!(target_os = "linux") {
-            args.insert(
-                "command".into(),
-                json!("pwd -P; printf '%s' \"$CARGO_TARGET_DIR\""),
-            );
-        }
-        let (request, checkout, cache) = approval_request(&attempt.ccx, &args).await.unwrap();
-        assert!(checkout.is_none());
-        assert!(cache.is_some());
-        if cfg!(target_os = "linux") {
-            assert_eq!(
-                request.env["CARGO_TARGET_DIR"],
-                fixture
-                    .root
-                    .join("refact-agent/engine/target")
-                    .to_str()
-                    .unwrap()
-            );
-        }
-        attempt.approve_process(&args, "stale-context").await;
-        attempt.ccx.lock().await.current_model = "changed/model".into();
-        let error = start
-            .tool_execute(attempt.ccx.clone(), &"stale-context".into(), &args)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error,
-            "approved command, working directory, environment or privilege changed; request approval again"
-        );
-        assert!(attempt.ccx.lock().await.approved_executions["stale-context"].consumed);
-        assert!(fixture
-            .app
-            .runtime
-            .exec_registry
-            .list(Default::default())
-            .await
-            .is_empty());
-        attempt.ccx.lock().await.current_model = "model".into();
-        attempt.approve_process(&args, "saved-child").await;
-        let chat = attempt.ccx.lock().await.chat_id.clone();
-        let execution = crate::tasks::admission::current_execution(&fixture.app, &chat).unwrap();
-        execution.park().await.unwrap();
-        let error = start
-            .tool_execute(attempt.ccx.clone(), &"saved-child".into(), &args)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error,
-            "managed task execution requires a held current permit"
-        );
-        assert!(!attempt.ccx.lock().await.approved_executions["saved-child"].consumed);
-        assert!(fixture
-            .app
-            .runtime
-            .exec_registry
-            .list(Default::default())
-            .await
-            .is_empty());
-        execution.resume().await.unwrap();
-        let (request, checkout, cache) = approval_request(&attempt.ccx, &args).await.unwrap();
-        assert!(checkout.is_none());
-        assert!(cache.is_some());
-        let (_, messages) = start
-            .tool_execute(attempt.ccx.clone(), &"saved-child".into(), &args)
-            .await
-            .unwrap();
-        assert!(attempt.ccx.lock().await.approved_executions["saved-child"].consumed);
-        let id = process_id(&only_message(messages));
-        let completed = tokio::time::timeout(
-            Duration::from_millis(wait_completion_timeout_ms().max(10_000)),
-            fixture.app.runtime.exec_registry.wait(&id),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            completed.status,
-            ExecStatus::Exited {
-                exit_code: Some(0)
-            }
-        );
-        assert_eq!(completed.meta.cwd, request.cwd);
-        let output = fixture.app.runtime.exec_registry.read(&id, 0, None).await;
-        let expected = if cfg!(target_os = "linux") {
-            let target = fixture.root.join("refact-agent/engine/target");
-            assert_eq!(request.env["CARGO_TARGET_DIR"], target.to_str().unwrap());
-            format!(
-                "{}\n{}",
-                fixture.root.join("child").display(),
-                target.display()
-            )
-        } else {
-            fixture.root.join("child").to_str().unwrap().to_string()
-        };
-        assert_eq!(collect_combined(&output.chunks).trim(), expected);
-        let error = start
-            .tool_execute(attempt.ccx.clone(), &"saved-child".into(), &args)
-            .await
-            .unwrap_err();
-        assert_eq!(error, "command approval has already been used");
-        assert_eq!(
-            fixture
-                .app
-                .runtime
-                .exec_registry
-                .list(Default::default())
-                .await
-                .len(),
-            1
-        );
-
-        let fixture = CheckoutFixture::new().await;
-        let attempt = fixture.retained_attempt().await;
-        let mut args = fixture.command_args();
-        args.remove("checkout");
-        args.insert("workdir".into(), json!(fixture.root.join("child")));
-        args.insert("needs_confirmation".into(), json!(true));
-        let call: crate::call_validation::ChatToolCall = serde_json::from_value(json!({
-            "id":"changed-pending", "type":"function", "function":{
-                "name":"process_start", "arguments":serde_json::to_string(&args).unwrap()
-            }
-        }))
-        .unwrap();
-        let parent = fixture.app.chat.sessions.read().await["planner"].clone();
-        parent
-            .lock()
-            .await
-            .set_runtime_state(refact_runtime_api::SessionState::Generating, None);
-        let mut waiting = Box::pin(crate::agents::approval::request(
-            &fixture.app,
-            &attempt.ccx,
-            &call,
-            "pending changes",
-        ));
-        let chat = attempt.ccx.lock().await.chat_id.clone();
-        let execution = crate::tasks::admission::current_execution(&fixture.app, &chat).unwrap();
-        let pending = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                assert!(futures::poll!(waiting.as_mut()).is_pending());
-                if execution.state() == crate::agents::execution::ExecutionState::Parked {
-                    if let Some(pending) = fixture
-                        .app
-                        .agent_approvals
-                        .list_for_parent("planner", crate::agents::approval::now_ms())
-                        .into_iter()
-                        .find(|pending| pending.tool_call_id == call.id)
-                    {
-                        let child = fixture.app.chat.sessions.read().await[&chat].clone();
-                        if child.lock().await.runtime.state
-                            == refact_runtime_api::SessionState::WaitingUserInput
-                        {
-                            break pending;
-                        }
-                    }
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(!execution.holds_permit());
-        assert!(pending.execution.is_some());
-        fixture
-            .app
-            .agent_approvals
-            .grant_user_once(
-                "planner",
-                &pending.id,
-                pending.run_generation,
-                "stale-pending-wrapper",
-                crate::agents::approval::now_ms(),
-            )
-            .unwrap();
-        let wrapper_args = json!({"action":"approve", "request_id":pending.id})
-            .as_object()
-            .unwrap()
-            .clone();
-        let decide = || {
-            fixture.app.tool_registry.execute_tool(
-                &fixture.ccx,
-                "task_planner",
-                Some("model"),
-                "stale-pending-wrapper",
-                "agent_approval",
-                wrapper_args.clone(),
-            )
-        };
-        if cfg!(target_os = "linux") {
-            let manifest = fixture.root.join("refact-agent/engine/Cargo.toml");
-            let original = std::fs::read(&manifest).unwrap();
-            std::fs::write(&manifest, "[workspace]\nmembers = []\n").unwrap();
-            let error = decide().await.err().expect("changed cache input approved");
-            assert_eq!(error, "child approval execution binding changed");
-            std::fs::write(&manifest, original).unwrap();
-            let child = fixture.app.chat.sessions.read().await[&chat].clone();
-            child.lock().await.thread.model = "changed/model".into();
-            let error = decide().await.err().expect("changed model approved");
-            assert_eq!(error, "child approval execution binding changed");
-            child.lock().await.thread.model = "model".into();
-        }
-        assert_eq!(
-            crate::agents::command_approval::validate_pending(&attempt.ccx, &call, &pending)
-                .await
-                .unwrap(),
-            pending.execution,
-        );
-        assert!(!execution.holds_permit());
-        assert!(fixture
-            .app
-            .runtime
-            .exec_registry
-            .list(Default::default())
-            .await
-            .is_empty());
-        fixture
-            .change_board(|board| {
-                board.get_card_mut("T-1").unwrap().agent_chat_id = Some("replacement".into());
-            })
-            .await;
-        let error = decide().await.err().expect("reassigned card approved");
-        assert_eq!(error, "board approval belongs to a stale card attempt");
-        fixture
-            .change_board(|board| {
-                board.get_card_mut("T-1").unwrap().agent_chat_id = Some(chat.clone());
-            })
-            .await;
-        attempt.admission.end();
-        assert!(decide().await.is_err());
-        drop(waiting);
-        assert_eq!(
-            fixture
-                .app
-                .agent_approvals
-                .wait_now(&pending.id, crate::agents::approval::now_ms()),
-            Ok(refact_work_core::ApprovalDecision::Cancelled),
-        );
-        assert!(attempt.ccx.lock().await.approved_executions.is_empty());
-        assert!(fixture
-            .app
-            .runtime
-            .exec_registry
-            .list(Default::default())
-            .await
-            .is_empty());
     }
 
     #[tokio::test]

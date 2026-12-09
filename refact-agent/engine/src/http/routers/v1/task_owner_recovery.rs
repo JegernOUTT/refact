@@ -74,7 +74,7 @@ async fn authenticate(
     if storage::bound_task_active() || crate::file_activity::current_actor().is_some() {
         return Err(forbidden());
     }
-    crate::buddy::operator_runtime::authenticated_operator_request(app, headers)
+    crate::chat::native_decisions::authenticated_operator_request(app, headers)
         .map_err(|_| forbidden())?;
     storage::validate_task_id(task).map_err(|_| forbidden())?;
     let cmdline = &app.gcx.cmdline;

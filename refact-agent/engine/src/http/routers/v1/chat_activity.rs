@@ -86,7 +86,7 @@ pub(crate) struct GoalDeadline {
     pub(crate) saved_version: u64,
 }
 
-pub(crate) struct ActivitySessions {
+pub struct ActivitySessions {
     live: Mutex<BTreeMap<String, LiveChat>>,
     revisions: watch::Sender<()>,
     goals: Mutex<BTreeMap<String, GoalDeadline>>,
@@ -250,11 +250,11 @@ impl ActivitySessions {
         self.topology.subscribe()
     }
 
-    pub(crate) fn subscribe_native(&self) -> watch::Receiver<()> {
+    pub fn subscribe_native(&self) -> watch::Receiver<()> {
         self.native_revisions.subscribe()
     }
 
-    pub(crate) fn native_inputs_changed(&self) {
+    pub fn native_inputs_changed(&self) {
         self.native_revisions.send_replace(());
     }
 
@@ -262,7 +262,7 @@ impl ActivitySessions {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         let approval_source = (!session.runtime.pause_reasons.is_empty())
-            .then(|| super::buddy_native_approvals::source_version(session, ""));
+            .then(|| crate::chat::native_decisions::source_version(session, ""));
         let questions: Vec<_> = session.pending_questions.iter().map(|question| (
             &question.tool_call_id, question.asked_at_ms, &question.status, &question.resolution_id,
         )).collect();

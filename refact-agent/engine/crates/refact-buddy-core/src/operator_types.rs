@@ -9,6 +9,25 @@ pub struct ProjectIdentity {
     pub canonical_root: String,
 }
 
+/// The identity of the project at `project_root`, which must be its own canonical path (moved from
+/// `buddy::operator_runtime`).
+pub fn project_identity(project_root: &std::path::Path) -> Result<ProjectIdentity, String> {
+    let canonical = std::fs::canonicalize(project_root).map_err(|error| error.to_string())?;
+    let canonical = dunce::simplified(&canonical).to_path_buf();
+    if canonical != project_root {
+        return Err(format!(
+            "project root {project_root:?} is not its own canonical path {canonical:?}"
+        ));
+    }
+    let canonical_root = canonical.to_string_lossy().into_owned();
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut hasher, canonical_root.as_bytes());
+    Ok(ProjectIdentity {
+        project_id: hex::encode(sha2::Digest::finalize(hasher)),
+        canonical_root,
+    })
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct WorkerIdentity {

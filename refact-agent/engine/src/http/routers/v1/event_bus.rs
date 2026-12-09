@@ -256,7 +256,7 @@ async fn control(State(app): State<AppState>, request: Request<Body>) -> Respons
             {
                 return Err(ErrorCode::Unauthorized);
             }
-            if access == Access::Broker && event_bus::buddy::broker_denied(key.topic) {
+            if access == Access::Broker && event_bus::buddy_broker_denied(key.topic) {
                 return Err(ErrorCode::Unauthorized);
             }
             if let Some(result) = device.get(key) {

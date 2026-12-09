@@ -31,6 +31,10 @@ impl BuddyEventSink for EventSink {
         self.events.lock().await.push(event);
     }
 
+    async fn enqueue_event_unattributed(&self, event: BuddyRuntimeEvent) {
+        self.enqueue_event(event).await;
+    }
+
     async fn complete_event(&self, _dedupe_key: &str, _status: &str) {}
 
     async fn snapshot(&self) -> Option<BuddySnapshot> {
@@ -40,6 +44,14 @@ impl BuddyEventSink for EventSink {
     async fn apply_chat_completion(&self, event: BuddyRuntimeEvent, _xp: u64, _mood: String) {
         self.enqueue_event(event).await;
     }
+
+    async fn apply_mutation(&self, mutation: refact_buddy_core::types::BuddyMutation) {
+        if let Some(event) = mutation.runtime_event {
+            self.enqueue_event(event).await;
+        }
+    }
+
+    async fn add_diagnostic(&self, _diagnostic: refact_buddy_core::diagnostics::DiagnosticContext) {}
 
     async fn report_error(
         &self,

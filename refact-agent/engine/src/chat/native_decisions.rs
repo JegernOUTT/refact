@@ -13,7 +13,7 @@ use crate::app_state::AppState;
 use crate::chat::types::ChatSession;
 use crate::custom_error::ScratchError;
 
-pub(crate) fn same_native_project_root(source: &std::path::Path, root: &std::path::Path) -> bool {
+pub fn same_native_project_root(source: &std::path::Path, root: &std::path::Path) -> bool {
     let (Ok(source), Ok(root)) = (std::fs::canonicalize(source), std::fs::canonicalize(root))
     else {
         return false;
@@ -26,12 +26,12 @@ pub(crate) fn same_native_project_root(source: &std::path::Path, root: &std::pat
     dunce::simplified(&source) == dunce::simplified(&root)
 }
 
-pub(crate) fn native_engine_identity() -> &'static str {
+pub fn native_engine_identity() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
 }
 
-pub(crate) fn source_version(session: &ChatSession, root: &str) -> String {
+pub fn source_version(session: &ChatSession, root: &str) -> String {
     let source = serde_json::json!([
         root,
         native_engine_identity(),
@@ -71,7 +71,7 @@ pub(crate) fn source_version(session: &ChatSession, root: &str) -> String {
     format!("{:x}", Sha256::digest(source.to_string().as_bytes()))
 }
 
-pub(crate) fn validate_native_approval(
+pub fn validate_native_approval(
     session: &ChatSession,
     root: &str,
     engine_identity: &str,
@@ -88,7 +88,7 @@ pub(crate) fn validate_native_approval(
     Ok(())
 }
 
-pub(crate) fn request_identity(session: &ChatSession, target: &str) -> String {
+pub fn request_identity(session: &ChatSession, target: &str) -> String {
     crate::chat::decision_receipts::digest(&serde_json::json!([
         session.chat_id,
         session.created_at,
@@ -106,7 +106,7 @@ pub(crate) fn request_identity(session: &ChatSession, target: &str) -> String {
     ]))
 }
 
-pub(crate) async fn decision_root(app: &AppState) -> Result<String, ScratchError> {
+pub async fn decision_root(app: &AppState) -> Result<String, ScratchError> {
     let root = match buddy_root_scope(app).await {
         BuddyRootScope::Bound(root) => root,
         BuddyRootScope::Detached(_) => {
@@ -136,7 +136,7 @@ pub(crate) async fn decision_root(app: &AppState) -> Result<String, ScratchError
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum BuddyRootScope {
+pub enum BuddyRootScope {
     NoService,
     NoWorkspace,
     Detached(PathBuf),
@@ -150,7 +150,7 @@ fn canonical_dir(path: &Path) -> Option<PathBuf> {
         .then(|| dunce::simplified(&canonical).to_path_buf())
 }
 
-pub(crate) fn bound_project_root(buddy_root: &Path, workspace_roots: &[PathBuf]) -> BuddyRootScope {
+pub fn bound_project_root(buddy_root: &Path, workspace_roots: &[PathBuf]) -> BuddyRootScope {
     if workspace_roots.is_empty() {
         return BuddyRootScope::NoWorkspace;
     }
@@ -167,16 +167,41 @@ pub(crate) fn bound_project_root(buddy_root: &Path, workspace_roots: &[PathBuf])
     }
 }
 
-pub(crate) async fn buddy_root_scope(app: &AppState) -> BuddyRootScope {
-    let buddy_root = {
-        let buddy = app.buddy.buddy.lock().await;
-        match buddy.as_ref() {
-            Some(service) => service.project_root.clone(),
-            None => return BuddyRootScope::NoService,
-        }
+pub async fn buddy_root_scope(app: &AppState) -> BuddyRootScope {
+    let Some(buddy_root) = crate::wiring::buddy::service_project_root(&app.gcx).await else {
+        return BuddyRootScope::NoService;
     };
     let roots = crate::files_correction::get_unscoped_project_dirs(app.gcx.clone()).await;
     bound_project_root(&buddy_root, &roots)
+}
+
+/// The operator identity of a request that carries the worker's daemon credential (moved from
+/// `buddy::operator_runtime`).
+pub fn authenticated_operator_request(
+    app: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<refact_buddy_core::operator_types::NativeSourceIdentity, String> {
+    let expected = app
+        .gcx
+        .cmdline
+        .daemon_auth_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+        .ok_or("Authenticated operator transport is unavailable")?;
+    let actual = crate::host::auth_tokens::bearer_token_from_headers(headers)
+        .ok_or("Operator authorization required")?;
+    if !crate::host::auth_tokens::token_matches(actual, expected) {
+        return Err("Operator authorization required".into());
+    }
+    Ok(authenticated_operator_identity())
+}
+
+pub fn authenticated_operator_identity() -> refact_buddy_core::operator_types::NativeSourceIdentity {
+    refact_buddy_core::operator_types::NativeSourceIdentity {
+        source_kind: refact_buddy_core::operator_types::NativeSourceKind::External,
+        source_id: "authenticated-user".into(),
+        source_version: "operator-http-v1".into(),
+    }
 }
 
 #[cfg(test)]

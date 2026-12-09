@@ -1,6 +1,7 @@
 pub mod auth_tokens;
 pub mod clock;
 pub mod lock;
+pub mod log_files;
 pub mod logging;
 pub mod paths;
 pub mod resources;

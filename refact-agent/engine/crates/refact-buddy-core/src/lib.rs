@@ -10,6 +10,7 @@ pub mod memory_dedup;
 pub mod memory_lifecycle_model;
 pub mod operator_events;
 pub mod operator_types;
+pub mod organization;
 pub mod opportunities;
 pub mod policy;
 pub mod queue;

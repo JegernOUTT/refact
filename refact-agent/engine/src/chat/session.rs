@@ -500,7 +500,7 @@ pub type SessionsMap = Arc<SessionStore>;
 #[derive(Default)]
 pub struct SessionStore(
     ARwLock<HashMap<String, Arc<AMutex<ChatSession>>>>,
-    pub(crate) Arc<crate::coordination::catalog_cache::SessionPublications>,
+    pub Arc<crate::coordination::catalog_cache::SessionPublications>,
     pub(crate) super::session_runtime::RestoreTasks,
     pub(super) super::persistence::Registry,
     parking_lot::Mutex<HashMap<String, Arc<SessionOwnerSlot>>>,

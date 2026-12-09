@@ -178,10 +178,8 @@ async fn notify_buddy(
     severity: refact_buddy_core::diagnostics::DiagnosticSeverity,
 ) {
     let app = crate::app_state::AppState::from_gcx(gcx).await;
-    let buddy = app.buddy.buddy.clone();
-    let mut service = buddy.lock().await;
-    if let Some(service) = service.as_mut() {
-        service.add_diagnostic(refact_buddy_core::diagnostics::DiagnosticContext {
+    app.buddy_event_sink
+        .add_diagnostic(refact_buddy_core::diagnostics::DiagnosticContext {
             error_type: BUDDY_ERROR_TYPE.to_string(),
             error_message: message.to_string(),
             source_file: Some(BUDDY_SOURCE.to_string()),
@@ -191,8 +189,8 @@ async fn notify_buddy(
             collected_at: chrono::Utc::now().to_rfc3339(),
             severity,
             occurrences: None,
-        });
-    }
+        })
+        .await;
 }
 
 #[cfg(test)]

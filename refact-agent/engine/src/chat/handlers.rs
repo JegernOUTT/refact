@@ -32,6 +32,8 @@ pub(crate) mod instant_settings;
 
 #[cfg(test)]
 mod draft_settings_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod open_chat_buddy_fixture;
 #[cfg(test)]
 mod open_chat_tests;
 #[cfg(test)]

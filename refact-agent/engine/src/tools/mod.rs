@@ -55,7 +55,6 @@ pub(crate) use tool_shell::approval_request_without_cache as shell_approval_requ
 pub(crate) use tool_process::approval_request_without_cache as process_approval_request_without_cache;
 #[cfg(test)]
 mod plan_history_archive_tests;
-pub mod tool_organization;
 pub(crate) mod tool_sleep;
 pub mod tool_tool_job;
 pub mod tool_update_goal;
@@ -64,20 +63,11 @@ pub mod tool_wait;
 pub mod tool_work_inspect;
 pub mod tool_work_overview;
 
-pub mod buddy;
 pub mod file_edit;
 #[cfg(any(test, feature = "test-support"))]
 pub mod settings_guard;
 pub mod tool_ask_questions;
-pub mod tool_buddy_create_draft;
-pub mod tool_buddy_create_issue;
-pub mod tool_buddy_get_context;
-pub mod tool_buddy_get_logs;
-pub mod tool_buddy_launch_investigation;
-pub mod tool_buddy_open_setup_flow;
-pub mod tool_buddy_open_view;
-pub mod tool_buddy_say;
-pub(crate) mod tool_mcp_call;
+pub mod tool_mcp_call;
 pub mod tool_task_agent;
 pub mod tool_task_agent_finish;
 pub mod tool_task_check_agents;

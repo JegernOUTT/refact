@@ -57,7 +57,6 @@ pub mod app_state;
 pub mod apps;
 pub mod background_tasks;
 pub mod browser_settings;
-pub mod buddy;
 pub mod cache_maintenance;
 pub mod caps;
 pub mod client_state;
@@ -84,7 +83,6 @@ pub mod files_correction;
 pub mod files_in_jsonl;
 pub mod files_in_workspace;
 pub mod indexing_routing;
-pub mod organization;
 
 pub mod codegraph;
 pub mod postprocessing;
@@ -137,7 +135,6 @@ pub mod memories;
 pub mod privacy;
 pub mod stats;
 pub mod tasks;
-pub mod trajectory_memos;
 pub mod voice;
 
 #[cfg(any(test, feature = "test-support"))]

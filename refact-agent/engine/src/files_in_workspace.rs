@@ -3890,7 +3890,7 @@ pub async fn files_in_workspace_init_task(gcx: Arc<GlobalContext>) {
         .lock()
         .unwrap()
         .clone();
-    let ev = crate::buddy::actor::make_runtime_event(
+    let ev = refact_buddy_core::types::make_runtime_event(
         "indexing",
         "Indexing project files...",
         "indexer",
@@ -3898,11 +3898,11 @@ pub async fn files_in_workspace_init_task(gcx: Arc<GlobalContext>) {
         "started",
         None,
     );
-    crate::buddy::actor::buddy_enqueue_event(
-        crate::app_state::AppState::from_gcx(gcx.clone()).await,
-        ev,
-    )
-    .await;
+    crate::app_state::AppState::from_gcx(gcx.clone())
+        .await
+        .buddy_event_sink
+        .enqueue_event_unattributed(ev)
+        .await;
     let file_count = enqueue_all_files_from_workspace_folders(gcx.clone(), false).await;
     let current_folders = gcx
         .documents_state
@@ -3931,7 +3931,7 @@ pub async fn files_in_workspace_init_task(gcx: Arc<GlobalContext>) {
         };
     }
     enqueue_all_docs_from_jsonl_but_read_first(gcx.clone(), false).await;
-    let ev = crate::buddy::actor::make_runtime_event(
+    let ev = refact_buddy_core::types::make_runtime_event(
         "indexing",
         &format!("Workspace indexed: {} files", file_count),
         "indexer",
@@ -3939,7 +3939,10 @@ pub async fn files_in_workspace_init_task(gcx: Arc<GlobalContext>) {
         "completed",
         None,
     );
-    crate::buddy::actor::buddy_enqueue_event(crate::app_state::AppState::from_gcx(gcx).await, ev)
+    crate::app_state::AppState::from_gcx(gcx)
+        .await
+        .buddy_event_sink
+        .enqueue_event_unattributed(ev)
         .await;
 }
 

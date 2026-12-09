@@ -18,8 +18,8 @@ use crate::yaml_configs::customization_registry::{
 };
 
 use crate::yaml_configs::customization_types::ProjectRegistry;
-use crate::buddy::drafts::{draft_kind_str, DraftTarget, DraftValidationError};
-use crate::buddy::types::DraftKind;
+use refact_buddy_core::drafts::{draft_kind_str, DraftTarget, DraftValidationError};
+use refact_buddy_core::types::DraftKind;
 
 fn json_error(status: StatusCode, msg: &str) -> Result<Response<Body>, ScratchError> {
     let body = serde_json::json!({"error": msg});
@@ -86,13 +86,9 @@ async fn validate_draft_for_target(
     expected_kind: DraftKind,
     target_id: &str,
 ) -> std::result::Result<(), DraftValidationError> {
-    let buddy_arc = gcx.buddy.clone();
-    let lock = buddy_arc.lock().await;
-    let Some(svc) = lock.as_ref() else {
-        return Err(DraftValidationError::NotFound);
-    };
-    svc.draft_store
-        .get_validated(draft_id, expected_kind, DraftTarget::Id(target_id))
+    crate::wiring::buddy::validated_draft(&gcx, draft_id, expected_kind, DraftTarget::Id(target_id))
+        .await
+        .unwrap_or(Err(DraftValidationError::NotFound))
         .map(|_| ())
 }
 
@@ -102,12 +98,9 @@ async fn consume_draft_for_target(
     expected_kind: DraftKind,
     target_id: &str,
 ) -> std::result::Result<ConsumedDraft, DraftValidationError> {
-    let buddy_arc = gcx.buddy.clone();
-    let mut lock = buddy_arc.lock().await;
-    let Some(svc) = lock.as_mut() else {
-        return Err(DraftValidationError::NotFound);
-    };
-    svc.consume_validated_draft(draft_id, expected_kind, DraftTarget::Id(target_id))
+    crate::wiring::buddy::consume_draft(&gcx, draft_id, expected_kind, DraftTarget::Id(target_id))
+        .await
+        .unwrap_or(Err(DraftValidationError::NotFound))
         .map(|d| ConsumedDraft {
             draft_id: d.id,
         })
@@ -369,27 +362,24 @@ pub async fn handle_v1_customization_get(
         let Some(expected_kind) = customization_kind_to_draft_kind(&kind) else {
             return json_error(StatusCode::BAD_REQUEST, "drafts_not_supported_for_kind");
         };
-        let draft_data = {
-            let buddy_arc = gcx.buddy.clone();
-            let lock = buddy_arc.lock().await;
-            match lock.as_ref() {
-                Some(svc) => match svc.draft_store.get_validated(
-                    draft_id,
-                    expected_kind,
-                    DraftTarget::Id(&id),
-                ) {
-                    Ok(draft) => Ok((
-                        draft.id.clone(),
-                        draft.kind,
-                        draft.title.clone(),
-                        draft.explanation.clone(),
-                        draft.expires_at,
-                        draft.yaml_or_json.clone(),
-                    )),
-                    Err(err) => Err(err),
-                },
-                None => Err(DraftValidationError::NotFound),
-            }
+        let draft_data = match crate::wiring::buddy::validated_draft(
+            &gcx,
+            draft_id,
+            expected_kind,
+            DraftTarget::Id(&id),
+        )
+        .await
+        {
+            Some(Ok(draft)) => Ok((
+                draft.id,
+                draft.kind,
+                draft.title,
+                draft.explanation,
+                draft.expires_at,
+                draft.yaml_or_json,
+            )),
+            Some(Err(err)) => Err(err),
+            None => Err(DraftValidationError::NotFound),
         };
         return match draft_data {
             Err(err) => draft_error_response(err),
@@ -493,7 +483,7 @@ pub async fn handle_v1_customization_get(
         Err(e) => return json_error(StatusCode::BAD_REQUEST, &format!("yaml parse error: {}", e)),
     };
 
-    let version = crate::buddy::resources::customization::digest(raw_yaml.as_bytes());
+    let version = refact_buddy_core::resources::customization::digest(raw_yaml.as_bytes());
     let response = ConfigDetailResponse {
         config,
         version,
@@ -644,7 +634,7 @@ pub async fn handle_v1_customization_save(
     if let Some(expected) = &request.expected_version {
         let actual = previous
             .as_ref()
-            .map(|bytes| crate::buddy::resources::customization::digest(bytes));
+            .map(|bytes| refact_buddy_core::resources::customization::digest(bytes));
         if actual.as_ref() != Some(expected) {
             return json_error(StatusCode::CONFLICT, "customization version changed");
         }

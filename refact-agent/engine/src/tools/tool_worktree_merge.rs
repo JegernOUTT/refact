@@ -1118,7 +1118,7 @@ fn check_self_merge_caller(
         || context.subchat_depth != 0
         || context.background_agent_id.is_some()
         || context.task_meta.is_some()
-        || crate::buddy::supervision_authority::native_edit_scope_for_chat(&context.chat_id)
+        || crate::supervision::authority::native_edit_scope_for_chat(&context.chat_id)
             .is_some()
         || worktree.kind != "chat"
         || worktree.task_id.is_some()

@@ -23,5 +23,10 @@ if [ -n "$(pgrep -f 'cargo (test|build|check)' || true)" ]; then
 fi
 
 echo "▶ Running engine performance benchmarks (filter: $FILTER)"
-exec cargo test -p refact-lsp --lib --features perf-tests -- \
+cargo test -p refact-lsp --lib --features perf-tests -- \
+  "$FILTER" --test-threads=1 --nocapture
+# The full soak starts Buddy, which core's own tests cannot install: its fixture runs from
+# refact-app, which installs every runtime the binary does, and its Buddy-never-starts case runs in
+# a process of its own. Their tests keep the chat::perf_harness path, so the same filter selects them.
+cargo test -p refact-app --features perf-tests --test full_soak --test full_soak_without_buddy -- \
   "$FILTER" --test-threads=1 --nocapture

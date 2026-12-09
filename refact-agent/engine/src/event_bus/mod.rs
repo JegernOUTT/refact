@@ -11,7 +11,6 @@ use crate::global_context::GlobalContext;
 pub mod adapters;
 pub(crate) mod agent_rosters;
 pub(crate) mod apps_topics;
-pub(crate) mod buddy;
 pub mod device;
 pub(crate) mod exec_topics;
 pub(crate) mod insight_topics;
@@ -24,6 +23,8 @@ pub(crate) mod state_topics;
 pub(crate) mod task_state;
 pub(crate) mod voice_topics;
 pub(crate) mod work_topics;
+#[cfg(any(test, feature = "test-support"))]
+pub use work_topics::buddy_fixture as work_topics_buddy_fixture;
 pub(crate) mod workspace_topics;
 
 // moved to crate::event_bus_core
@@ -46,6 +47,11 @@ pub(crate) use crate::event_bus_core::{
     broker_authorized, capture_broker_secret, chat_key, identity, instance_id, project_id,
     project_key,
 };
+
+/// Buddy topics a broker connection may not read (moved from `event_bus::buddy`).
+pub fn buddy_broker_denied(topic: Topic) -> bool {
+    matches!(topic, Topic::BuddySupervision | Topic::BuddyEditorial)
+}
 
 pub fn validate_project_key(key: &TopicKey, expected: &str) -> Result<(), ErrorCode> {
     use Topic::*;
@@ -179,7 +185,7 @@ pub fn validate_project_key(key: &TopicKey, expected: &str) -> Result<(), ErrorC
     }
 }
 
-pub(crate) async fn start(gcx: &Arc<GlobalContext>) {
+pub async fn start(gcx: &Arc<GlobalContext>) {
     if gcx.event_bus_started.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -210,7 +216,7 @@ pub(crate) async fn start(gcx: &Arc<GlobalContext>) {
     }
     crate::wiring::integrations::start_mcp_events(gcx);
     state_topics::start(gcx);
-    buddy::start(gcx);
+    crate::wiring::buddy::start_event_bus(gcx);
     device::start(app).await;
 }
 

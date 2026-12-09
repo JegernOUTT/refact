@@ -14,10 +14,10 @@ struct Publications {
 }
 
 #[derive(Default)]
-pub(crate) struct SessionPublications {
+pub struct SessionPublications {
     publications: Mutex<Publications>,
     source_roots: Mutex<HashMap<String, Option<std::path::PathBuf>>>,
-    pub(crate) activity: crate::http::routers::v1::chat_activity::ActivitySessions,
+    pub activity: crate::http::routers::v1::chat_activity::ActivitySessions,
 }
 
 impl SessionPublications {
@@ -35,7 +35,7 @@ impl SessionPublications {
             .retain(|id, _| keep(id));
     }
 
-    pub(crate) fn source_root_hint(&self, id: &str) -> Option<Option<std::path::PathBuf>> {
+    pub fn source_root_hint(&self, id: &str) -> Option<Option<std::path::PathBuf>> {
         self.source_roots
             .lock()
             .unwrap_or_else(|e| e.into_inner())

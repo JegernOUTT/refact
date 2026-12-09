@@ -6,7 +6,7 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use crate::app_state::AppState;
-use crate::buddy::operator_runtime::project_identity;
+use refact_buddy_core::operator_types::project_identity;
 use crate::integrations::browser_runtime::project_browser::pinned_project_scope;
 
 use super::{body::SelectedStatusBody, SelectedStatusLease, StatusUnavailable};

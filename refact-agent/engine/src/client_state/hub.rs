@@ -200,7 +200,7 @@ impl ClientStateHub {
         }
     }
 
-    pub(crate) fn cancellation(&self) -> CancellationToken {
+    pub fn cancellation(&self) -> CancellationToken {
         self.closed.clone()
     }
 

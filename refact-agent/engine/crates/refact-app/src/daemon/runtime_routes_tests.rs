@@ -694,7 +694,7 @@ async fn runtime_network_holds_no_global_locks_and_postcheck_reports_cache_uncer
     // Other tests may hold this process-wide gate briefly; the paused stage must never hold it.
     let execution = tokio::time::timeout(
         Duration::from_secs(30),
-        refact_lsp::buddy::resource_execution::execution_gate().lock(),
+        refact_buddy::buddy::resource_execution::execution_gate().lock(),
     )
     .await
     .expect("network must not block buddy execution");

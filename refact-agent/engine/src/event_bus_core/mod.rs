@@ -2,23 +2,19 @@
 //! helpers that core code calls. Topic producers, the broker and the HTTP surface stay in
 //! `crate::event_bus`, which re-exports these items under their old paths.
 
-use std::future::Future;
-
-use parking_lot::Mutex;
 use refact_runtime_api::event_bus::{Identity, Scope, Topic, TopicKey};
 use sha2::{Digest, Sha256};
-use tokio::task::JoinSet;
 
 use crate::chat::types::ChatSession;
 use crate::global_context::{CommandLine, GlobalContext};
 
 pub mod hub;
-pub(crate) mod keyed;
+pub mod keyed;
 pub(crate) mod metadata;
 pub(crate) mod notifications;
 pub(crate) mod oauth_attempts;
 pub(crate) mod provider_quota;
-pub(crate) mod signals;
+pub mod signals;
 
 pub const BROKER_SECRET_ENV: &str = "REFACT_DAEMON_BROKER_SECRET";
 #[cfg(any(test, feature = "test-support"))]
@@ -67,7 +63,7 @@ pub(crate) fn broker_authorized(bearer: &str) -> bool {
         .is_some_and(|secret| crate::host::auth_tokens::token_matches(bearer, secret))
 }
 
-pub(crate) fn instance_id(cmdline: &CommandLine) -> String {
+pub fn instance_id(cmdline: &CommandLine) -> String {
     capture_broker_secret();
     if cmdline.project_id.is_empty() || cmdline.ping_message.is_empty() {
         uuid::Uuid::new_v4().to_string()
@@ -98,7 +94,7 @@ pub fn project_key(gcx: &GlobalContext, topic: Topic) -> TopicKey {
     }
 }
 
-pub(crate) fn chat_key(gcx: &GlobalContext, topic: Topic, chat_id: &str) -> TopicKey {
+pub fn chat_key(gcx: &GlobalContext, topic: Topic, chat_id: &str) -> TopicKey {
     TopicKey {
         topic,
         scope: Scope::Project {
@@ -118,16 +114,5 @@ pub(crate) fn in_project(session: &ChatSession, project_dirs: &[std::path::PathB
     match &session.work_project_root {
         Some(root) => project_dirs.iter().any(|dir| dir == root),
         None => project_dirs.is_empty() && session.thread.task_meta.is_none(),
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct BuddyBusTasks {
-    tasks: Mutex<JoinSet<()>>,
-}
-
-impl BuddyBusTasks {
-    pub(crate) fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
-        self.tasks.lock().spawn(future);
     }
 }

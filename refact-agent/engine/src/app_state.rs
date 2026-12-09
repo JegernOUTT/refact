@@ -5,10 +5,9 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
 use async_trait::async_trait;
 use axum::extract::FromRef;
-use refact_buddy_core::snapshot::BuddySnapshot;
-use refact_buddy_core::operator_events::{OperatorSignal, OperatorSignalProjection};
-use refact_buddy_core::types::{BuddyRuntimeEvent, BuddySuggestion};
+use refact_buddy_core::operator_events::OperatorSignalProjection;
 use refact_buddy_core::user_action::UserAction;
+#[cfg(test)]
 use refact_chat_api::ChatMessage;
 use refact_runtime_api::{
     ActivitySink, BuddyEventSink, ToolConfirmationCheck, ToolExecutionResult, ToolPolicyInfo,
@@ -19,7 +18,6 @@ pub const TOOL_CATALOG_SNAPSHOTS_ENV: &str = "REFACT_TOOL_CATALOG_SNAPSHOTS";
 use tokio::sync::{Mutex as AMutex, Notify, RwLock as ARwLock};
 
 use crate::agents::registry::BackgroundAgentRegistry;
-use crate::buddy::actor::BuddyService;
 use refact_buddy_core::user_activity::UserActivityRing;
 use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
 use crate::chat::trajectory_index::TrajectoryIndexCoordinator;
@@ -99,7 +97,8 @@ pub struct ChatServices {
 
 #[derive(Clone)]
 pub struct BuddyServices {
-    pub buddy: Arc<AMutex<Option<BuddyService>>>,
+    /// Buddy's state, owned by `refact-buddy` (see `crate::wiring::buddy`).
+    pub buddy: Arc<crate::wiring::buddy::BuddySlot>,
     pub buddy_events_tx: tokio::sync::broadcast::Sender<BuddyEvent>,
     pub user_activity: Arc<AMutex<UserActivityRing>>,
     pub operator_signal_projection: Arc<AMutex<OperatorSignalProjection>>,
@@ -2012,206 +2011,6 @@ impl ToolRegistry for AppToolRegistry {
             messages,
             context_files,
         }))
-    }
-}
-
-pub struct AppBuddyEventSink {
-    gcx: SharedGlobalContext,
-    buddy: Arc<AMutex<Option<BuddyService>>>,
-    operator_signal_projection: Arc<AMutex<OperatorSignalProjection>>,
-}
-
-impl AppBuddyEventSink {
-    pub fn new(
-        gcx: SharedGlobalContext,
-        buddy: Arc<AMutex<Option<BuddyService>>>,
-        operator_signal_projection: Arc<AMutex<OperatorSignalProjection>>,
-    ) -> Self {
-        Self {
-            gcx,
-            buddy,
-            operator_signal_projection,
-        }
-    }
-
-    async fn buddy_for_chat(
-        &self,
-        chat_id: Option<&str>,
-    ) -> Option<tokio::sync::MutexGuard<'_, Option<BuddyService>>> {
-        let root = self.buddy.lock().await.as_ref()?.project_root.clone();
-        if !self
-            .gcx
-            .buddy_sink_attribution
-            .admits(&self.gcx, &root, chat_id)
-            .await
-        {
-            return None;
-        }
-        let lock = self.buddy.lock().await;
-        lock.as_ref()
-            .is_some_and(|svc| svc.project_root == root)
-            .then_some(lock)
-    }
-}
-
-#[async_trait]
-impl BuddyEventSink for AppBuddyEventSink {
-    async fn enqueue_event(&self, event: BuddyRuntimeEvent) {
-        let Some(mut lock) = self.buddy_for_chat(event.chat_id.as_deref()).await else {
-            return;
-        };
-        if let Some(svc) = lock.as_mut() {
-            svc.enqueue_runtime_event(event);
-        }
-    }
-
-    async fn enqueue_operator_signal(&self, signal: OperatorSignal) -> Result<(), String> {
-        let attributed = self
-            .buddy_for_chat(signal.runtime_event.chat_id.as_deref())
-            .await
-            .is_some();
-        if !attributed && self.buddy.lock().await.is_some() {
-            return Ok(());
-        }
-        let accepted = {
-            let mut projection = self.operator_signal_projection.lock().await;
-            projection.accept(signal.clone())?
-        };
-        if !accepted {
-            return Ok(());
-        }
-
-        let mut lock = self.buddy.lock().await;
-        let Some(svc) = lock.as_mut() else {
-            return Err("buddy service is unavailable for operator signal correlation".to_string());
-        };
-        svc.enqueue_runtime_event(signal.runtime_event.clone());
-        let _ = svc.events_tx.send(BuddyEvent::OperatorSignal {
-            signal,
-        });
-        Ok(())
-    }
-
-    async fn complete_event(&self, dedupe_key: &str, status: &str) {
-        let buddy_arc = self.buddy.clone();
-        let mut lock = buddy_arc.lock().await;
-        if let Some(svc) = lock.as_mut() {
-            svc.complete_runtime_event(dedupe_key, status);
-        }
-    }
-
-    async fn snapshot(&self) -> Option<BuddySnapshot> {
-        let buddy_arc = self.buddy.clone();
-        let lock = buddy_arc.lock().await;
-        lock.as_ref().map(|svc| svc.snapshot())
-    }
-
-    fn snapshot_nowait(&self) -> Option<BuddySnapshot> {
-        self.buddy.try_lock().ok()?.as_ref().map(|svc| svc.snapshot())
-    }
-
-    async fn apply_chat_completion(&self, event: BuddyRuntimeEvent, xp: u64, mood: String) {
-        let Some(mut lock) = self.buddy_for_chat(event.chat_id.as_deref()).await else {
-            return;
-        };
-        let Some(svc) = lock.as_mut() else { return };
-        svc.enqueue_runtime_event(event);
-        if xp > 0 {
-            svc.grant_xp(xp);
-        }
-        svc.state.semantic.mood = mood;
-        svc.dirty = true;
-        let _ = svc.events_tx.send(BuddyEvent::StateUpdated {
-            state: svc.state.clone(),
-        });
-    }
-
-    async fn report_error(
-        &self,
-        error_type: &str,
-        error_msg: &str,
-        source: Option<&str>,
-        chat_id: Option<&str>,
-    ) {
-        let Some(mut lock) = self.buddy_for_chat(chat_id).await else {
-            return;
-        };
-        if let Some(svc) = lock.as_mut() {
-            svc.report_error(error_type, error_msg, source, chat_id);
-        }
-    }
-
-    async fn report_error_with_model(
-        &self,
-        error_type: &str,
-        error_msg: &str,
-        source: Option<&str>,
-        chat_id: Option<&str>,
-        model_id: Option<&str>,
-    ) {
-        let Some(mut lock) = self.buddy_for_chat(chat_id).await else {
-            return;
-        };
-        if let Some(svc) = lock.as_mut() {
-            svc.report_error_with_model(error_type, error_msg, source, chat_id, model_id);
-        }
-    }
-
-    async fn mark_chat_error(&self, event: BuddyRuntimeEvent) {
-        let Some(mut lock) = self.buddy_for_chat(event.chat_id.as_deref()).await else {
-            return;
-        };
-        if let Some(svc) = lock.as_mut() {
-            svc.enqueue_runtime_event(event);
-            svc.state.semantic.mood = "worried".to_string();
-            svc.dirty = true;
-            let _ = svc.events_tx.send(BuddyEvent::StateUpdated {
-                state: svc.state.clone(),
-            });
-        }
-    }
-
-    async fn maybe_add_suggestion(&self, suggestion: BuddySuggestion) {
-        let buddy_arc = self.buddy.clone();
-        let mut lock = buddy_arc.lock().await;
-        if let Some(svc) = lock.as_mut() {
-            svc.maybe_add_suggestion(suggestion);
-        }
-    }
-
-    async fn render_runtime_event_fast(
-        &self,
-        workflow_id: &str,
-        workflow_summary: &str,
-        status: &str,
-    ) -> Option<(String, Option<String>)> {
-        let app = AppState::from_gcx(self.gcx.clone()).await;
-        let snapshot = self.snapshot().await?;
-        let pulse_one_liner = format!(
-            "{} pending ops, {} recent stuck task alerts",
-            snapshot.pulse.memory.pending_ops,
-            snapshot.pulse.tasks.recent_stuck_alert_count_1h()
-        );
-        let voice_ctx = crate::buddy::voice_service::VoiceCtx {
-            persona: &snapshot.state.personality,
-            identity_name: snapshot.state.identity.name.as_str(),
-            pulse_one_liner,
-            workflow_id: Some(workflow_id),
-            workflow_summary: Some(workflow_summary),
-        };
-        Some(
-            crate::buddy::voice_service::voice_service()
-                .await
-                .render_runtime_event_fast(app, voice_ctx, status)
-                .await,
-        )
-    }
-
-    async fn build_pulse_message(&self) -> Option<ChatMessage> {
-        crate::buddy::pulse_inject::build_buddy_pulse_message(
-            AppState::from_gcx(self.gcx.clone()).await,
-        )
-        .await
     }
 }
 
