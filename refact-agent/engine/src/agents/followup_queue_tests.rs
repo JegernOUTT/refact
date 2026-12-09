@@ -163,6 +163,13 @@ async fn message_to_completed_child_is_saved_and_delivered_on_continue() {
                     session.lock().await.increment_version();
                     crate::subchat::finish_stateful_subchat_session(&app, chat, &config).await;
                     crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
+                    // Saved, the run acknowledges what it consumed, as a runner does.
+                    if let Some(agent_id) = config.background_agent_id.as_deref() {
+                        crate::subchat::acknowledge_saved_runner_deliveries(
+                            &app, agent_id, &messages,
+                        )
+                        .await;
+                    }
                     Ok(SubchatResult {
                         messages,
                         chat_id: config.chat_id,

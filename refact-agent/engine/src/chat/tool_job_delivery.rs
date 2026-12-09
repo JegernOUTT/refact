@@ -520,6 +520,135 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_runner_owned_chat_gets_its_job_result_at_its_own_boundary_exactly_once() {
+        let chat = "runner-owned-job-result";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        // The chat belongs to a background child whose run holds it.
+        let (agent, _, _) = app
+            .agents
+            .create(crate::agents::types::CreateAgentRequest {
+                parent_chat_id: "runner-job-parent".into(),
+                parent_root_chat_id: None,
+                parent_tool_call_id: None,
+                kind: crate::agents::types::BgAgentKind::Subagent,
+                config_name: "subagent".into(),
+                title: "runner job".into(),
+                prompt: "test".into(),
+                target_files: vec![],
+                model: "model".into(),
+                model_type: None,
+                goal_summary: None,
+                plan_present: false,
+                worktree_id: None,
+                worktree_branch: None,
+            })
+            .await
+            .unwrap();
+        app.agents
+            .mark_running(&agent.agent_id, chat.into())
+            .await
+            .unwrap();
+        let mut config = crate::subchat::test_support::minimal_config(chat, "runner-job-parent");
+        config.tools = crate::subchat::ToolsPolicy::Only(vec!["cat".into()]);
+        config.background_agent_id = Some(agent.agent_id.clone());
+        app.agent_executions
+            .remember_config(&agent.agent_id, config);
+        let lease = session
+            .lock()
+            .await
+            .claim_runner(
+                "job-runner".into(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .unwrap();
+        let history = session.lock().await.messages.clone();
+        let is_result = |message: &ChatMessage| {
+            message
+                .content
+                .content_text_only()
+                .contains("native race result")
+        };
+
+        // The completion bridge never lands into the history the runner owns.
+        land_deferred_jobs(&app, &session).await;
+        {
+            let live = session.lock().await;
+            assert_eq!(live.messages.len(), history.len());
+            assert!(live
+                .pending_deliveries
+                .iter()
+                .any(|pending| pending.deferred_job.is_some()));
+        }
+
+        // The runner's own boundary resolves it through the same audit.
+        let ccx = Arc::new(tokio::sync::Mutex::new(
+            crate::at_commands::at_commands::AtCommandsContext::new_from_app(
+                app.clone(),
+                4096,
+                1,
+                false,
+                vec![],
+                chat.into(),
+                None,
+                "model".into(),
+                None,
+                None,
+            )
+            .await,
+        ));
+        {
+            let mut ccx = ccx.lock().await;
+            ccx.background_agent_id = Some(agent.agent_id.clone());
+            ccx.runner_delivery_lease = Some(lease.clone());
+        }
+        let mut messages = history.clone();
+        crate::subchat::drain_background_agent_inbox(&ccx, &mut messages).await;
+        assert_eq!(
+            messages.iter().filter(|message| is_result(message)).count(),
+            1
+        );
+        {
+            let live = session.lock().await;
+            assert_eq!(
+                live.messages.len(),
+                history.len(),
+                "the runner owns the history"
+            );
+            assert!(live
+                .pending_deliveries
+                .iter()
+                .all(|pending| pending.deferred_job.is_none()));
+        }
+        assert!(
+            app.runtime
+                .tool_jobs
+                .background_terminal_ref(chat, &receipt.job_id)
+                .is_none(),
+            "the job is acknowledged"
+        );
+        assert!(app
+            .agents
+            .pending_deliveries(&agent.agent_id)
+            .await
+            .iter()
+            .all(|pending| pending.deferred_job.is_none()));
+        // A later boundary, and the bridge, find nothing left to land.
+        crate::subchat::drain_background_agent_inbox(&ccx, &mut messages).await;
+        land_deferred_jobs(&app, &session).await;
+        assert_eq!(
+            messages.iter().filter(|message| is_result(message)).count(),
+            1
+        );
+        assert!(!session
+            .lock()
+            .await
+            .messages
+            .iter()
+            .any(|message| is_result(message)));
+        session.lock().await.release_runner(&lease);
+    }
+
+    #[tokio::test]
     async fn scoped_job_authorization_uses_current_owner_policy_not_active_project() {
         use crate::yaml_configs::mode_scope::ModeScope;
         let (temp, app, session, receipt) = policy_fixture("scoped-job-authority").await;
@@ -6656,6 +6785,64 @@ async fn land_deferred_job(
     session_arc: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
     pending: &super::types::PendingDelivery,
 ) -> Reconcile {
+    land_deferred_job_into(app, session_arc, pending, None).await
+}
+
+/// Resolves the deferred tool-job envelopes of a chat for the runner that owns
+/// it, at the runner's boundary. Each result is audited exactly as a landing
+/// is, then removed from the chat's queue and acknowledged under the chat's
+/// lock, and returned for the runner to append to the history it owns:
+/// nothing is written to that history here, and nothing lands twice.
+pub(crate) async fn land_deferred_jobs_for_runner(
+    app: &AppState,
+    session_arc: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
+    lease: &str,
+) -> Vec<super::types::PendingDelivery> {
+    let envelopes = {
+        let session = session_arc.lock().await;
+        if session.closed || !session.runner_owned_by(Some(lease)) {
+            return Vec::new();
+        }
+        session
+            .pending_deliveries
+            .iter()
+            .filter(|pending| pending.deferred_job.is_some())
+            .filter(|pending| {
+                session.delivery_envelope_boundary_open(pending)
+                    || pending
+                        .deferred_job
+                        .as_ref()
+                        .is_some_and(|reference| !originating_call_present(&session, reference))
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mut landed = Vec::new();
+    for pending in envelopes {
+        land_deferred_job_into(app, session_arc, &pending, Some((lease, &mut landed))).await;
+    }
+    landed
+}
+
+/// Lands one envelope: into the chat's history, or, with `runner`, into the
+/// runner's list. A chat a runner owns is never landed into: its runner
+/// resolves the envelope at its boundary.
+async fn land_deferred_job_into(
+    app: &AppState,
+    session_arc: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
+    pending: &super::types::PendingDelivery,
+    runner: Option<(&str, &mut Vec<super::types::PendingDelivery>)>,
+) -> Reconcile {
+    let (runner_lease, mut runner_landed) = match runner {
+        Some((lease, landed)) => (Some(lease), Some(landed)),
+        None => (None, None),
+    };
+    let runner_refusal = |session: &super::types::ChatSession| match runner_lease {
+        // Retried until the runner has resolved it or let the chat go.
+        None if session.has_runner_lease() => Some(Reconcile::Contended),
+        Some(lease) if !session.runner_owned_by(Some(lease)) => Some(Reconcile::None),
+        _ => None,
+    };
     let Some(reference) = pending.deferred_job.as_ref() else {
         return Reconcile::None;
     };
@@ -6677,6 +6864,9 @@ async fn land_deferred_job(
             || !session.pending_deliveries.iter().any(|d| d == pending)
         {
             return Reconcile::None;
+        }
+        if let Some(outcome) = runner_refusal(&*session) {
+            return outcome;
         }
         // A result whose turn left the history never lands, wherever the boundary is.
         if !originating_call_present(&session, reference) {
@@ -6858,6 +7048,10 @@ async fn land_deferred_job(
     if session.closed || !session.pending_deliveries.iter().any(|d| d == pending) {
         return Reconcile::None;
     }
+    // The chat may have been claimed, or let go, since the audit began.
+    if let Some(outcome) = runner_refusal(&*session) {
+        return outcome;
+    }
     if !originating_call_present(&session, reference) {
         let source_root = void_envelope(&mut session, pending);
         drop(session);
@@ -6985,7 +7179,13 @@ async fn land_deferred_job(
         }
         session.pending_deliveries.retain(|d| d.id != pending.id);
         session.delivery_capacity.notify_waiters();
-        session.append_delivery(&landed);
+        match runner_landed.as_mut() {
+            // The runner appends it to the history it owns.
+            Some(landed_for_runner) => landed_for_runner.push(landed),
+            None => {
+                session.append_delivery(&landed);
+            }
+        }
         #[cfg(test)]
         tests::landing_hook("appended", &session);
         true
@@ -7014,7 +7214,7 @@ async fn land_deferred_job(
         vec![(pending.id.clone(), super::types::DeliveryStatus::Delivered)],
         vec![],
     );
-    if pending.wake && !released {
+    if pending.wake && !released && runner_lease.is_none() {
         notify.notify_one();
     }
     #[cfg(test)]

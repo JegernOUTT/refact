@@ -4293,7 +4293,13 @@ impl ChatSession {
             .iter()
             .filter(|pending| !delivery.supersedes(pending))
             .count();
-        let preempt_now = delivery.deferred_job.is_none()
+        // A runner owns this chat's history (its run executes, or an accepted
+        // one waits to start): a delivery never lands in it here. It waits in
+        // this queue until the runner's next boundary imports it into the
+        // runner's durable queue and appends it to the history it owns.
+        let runner_owned = self.runner_lease.is_some();
+        let preempt_now = !runner_owned
+            && delivery.deferred_job.is_none()
             && delivery.push == PushMode::Preempt
             && self.delivery_envelope_boundary_open(&delivery);
         if self.delivery_queue_at_capacity(pending_count) && !preempt_now {
@@ -4314,7 +4320,8 @@ impl ChatSession {
             return Ok(DeliveryOutcome::Delivered);
         }
 
-        if delivery.deferred_job.is_none()
+        if !runner_owned
+            && delivery.deferred_job.is_none()
             && self.delivery_envelope_boundary_open(&delivery)
             && !(self.wait_delivery_boundary && !self.pending_deliveries.is_empty())
         {
@@ -4355,9 +4362,13 @@ impl ChatSession {
         let mut delivered_ids = Vec::new();
         let mut wake = false;
         let expired = self.expire_pending_deliveries();
+        // A runner-owned chat's queue is imported by its runner, never landed here.
+        let runner_owned = self.runner_lease.is_some();
         loop {
             let Some(index) = self.pending_deliveries.iter().position(|pending| {
-                pending.deferred_job.is_none() && self.delivery_envelope_boundary_open(pending)
+                !runner_owned
+                    && pending.deferred_job.is_none()
+                    && self.delivery_envelope_boundary_open(pending)
             }) else {
                 break;
             };

@@ -3477,13 +3477,15 @@ async fn resume_agent_for_parent_run_body(
             "{error}; resume not accepted; inspect before retrying (metadata rollback: {rollback:?})"
         ));
     }
+    #[cfg(test)]
+    if let Ok((entered, release)) = AFTER_RESUME_ACCEPTANCE.try_with(Clone::clone) {
+        entered.notify_one();
+        release.notified().await;
+    }
     let attempt = match app
         .agents
         .begin_checkout_setup(
-            parent_chat_id,
-            agent_id,
-            generation,
-            record.change_seq,
+            &record,
             &abort,
             parent_run.as_ref(),
             replacement
@@ -3867,9 +3869,10 @@ async fn resume_agent_for_parent_run_body(
                 .await?;
                 config.max_steps = config.max_steps.min(remaining);
                 messages = started;
-                for delivery in deliveries {
-                    app.agents.consume_delivery(&agent_id, &delivery.id).await?;
-                }
+                // The drained mail stays claimed (neither cancellable nor drained
+                // again) and durable in the agent's queue until the run's first
+                // durable save acknowledges it: a crash or a failed start keeps
+                // it for the next run, whose start deduplicates it by id.
                 super::delivery::publish_runner_queue(&app, &agent_id).await;
                 Ok::<_, String>(())
             }
@@ -4116,11 +4119,18 @@ pub(super) fn resume_session_revision(
 ///   reason to refuse it. Deliveries addressed to the chat or the agent (the
 ///   parent's mail, the delivery hub and command facade, process and child
 ///   completion notices) go to the agent's durable runner queue, where they
-///   stay cancellable and reorderable; the run drains them when it starts.
-///   Engine updates to the chat itself (a tool job's result, a goal-wait
-///   settlement, a child's report on its goal lane) land in its history and
-///   goal state. Native chat commands, HTTP `DeliverMessages` among them, are
-///   refused as for a running child; goal nudges and idle cleanup skip it.
+///   stay cancellable and reorderable; the run takes them when it starts and
+///   acknowledges them once its history with them is durably saved. A
+///   delivery that missed its route before acceptance is handed to that queue
+///   when it reaches the chat. Nothing lands in the history the run owns:
+///   deliveries made to the chat itself (a goal-wait settlement, say) wait in
+///   the chat's queue, and a tool job's result in its envelope, until the
+///   run's next boundary imports them (the envelope through the audited
+///   landing, exactly once). Goal state (a goal-lane report) is updated in
+///   place. An external change to the chat's saved trajectory is reported as
+///   pending, never applied under the run. Native chat commands, HTTP
+///   `DeliverMessages` among them, are refused as for a running child; goal
+///   nudges and idle cleanup skip it.
 /// - At start the run takes the chat's history as it is then, followed by the
 ///   drained mail, the continuation notice and the instruction. It refuses only
 ///   what it cannot start from: cancellation, a saved configuration that no
@@ -4329,6 +4339,12 @@ async fn accept_with_ownership(
         session: session_arc,
         lease,
     })
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Parks an accepted resume after its acceptance, before its checkout setup begins.
+    pub(super) static AFTER_RESUME_ACCEPTANCE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
 #[cfg(test)]

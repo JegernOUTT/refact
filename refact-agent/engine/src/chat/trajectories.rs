@@ -7336,7 +7336,15 @@ fn external_delete_matches_session(
 }
 
 fn can_apply_external_reload(session: &ChatSession) -> bool {
+    // A chat a runner or a native command owns keeps its history, model, mode
+    // and goal: an external change to its backing file waits as
+    // `external_reload_pending` (reported, never silently applied under it).
     session.runtime.state == SessionState::Idle
+        && !session.has_runner_lease()
+        && session
+            .native_commands_in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
         && session.app_workspace_mutation_lock.try_lock().is_ok()
         && !session.trajectory_dirty
         && session.pending_deliveries.is_empty()
@@ -8413,6 +8421,15 @@ async fn remove_stale_trajectory_index_entries(gcx: Arc<GlobalContext>, chat_id:
 #[cfg(test)]
 async fn process_trajectory_change(gcx: Arc<GlobalContext>, chat_id: &str, is_remove: bool) {
     process_trajectory_change_for_source(gcx, chat_id, is_remove, None).await;
+}
+
+/// What the trajectory watcher does for an external update of `chat_id`'s file.
+#[cfg(test)]
+pub(crate) async fn process_external_trajectory_update_for_test(
+    gcx: Arc<GlobalContext>,
+    chat_id: &str,
+) {
+    process_trajectory_change(gcx, chat_id, false).await;
 }
 
 async fn process_trajectory_change_for_source(

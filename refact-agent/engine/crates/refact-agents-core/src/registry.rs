@@ -748,25 +748,36 @@ impl BackgroundAgentRegistry {
         Ok((config, setup))
     }
 
+    /// Begins the checkout setup of the resumed run accepted as `accepted` (the
+    /// record its reopen returned; the reopen's `change_seq` CAS is the strict
+    /// check). The setup binds to that run by lifecycle identity: its
+    /// generation, child chat and checkout, its queued status and its abort
+    /// flag. Mail, progress and delivery bookkeeping recorded for the run since
+    /// its acceptance change `change_seq` too, and are its inputs, not a
+    /// conflict with its checkout.
     pub async fn begin_checkout_setup(
         &self,
-        parent_chat_id: &str,
-        agent_id: &str,
-        generation: u64,
-        change_seq: u64,
+        accepted: &BackgroundAgent,
         abort: &Arc<AtomicBool>,
         parent: Option<&ParentRun>,
         operation: uuid::Uuid,
     ) -> Result<CheckoutSetup, String> {
+        let current = self
+            .get(&accepted.parent_chat_id, &accepted.agent_id)
+            .await?;
+        if current.run_generation != accepted.run_generation
+            || current.child_chat_id != accepted.child_chat_id
+            || current.worktree_id != accepted.worktree_id
+            || current.worktree_branch != accepted.worktree_branch
+        {
+            return Err("child changed before checkout setup".into());
+        }
         let setup = CheckoutSetup {
-            record: self.get(parent_chat_id, agent_id).await?,
+            record: current,
             abort: abort.clone(),
             parent: parent.cloned(),
             operation,
         };
-        if setup.record.run_generation != generation || setup.record.change_seq != change_seq {
-            return Err("child changed before checkout setup".into());
-        }
         let records = self.records.read().await;
         self.validate_checkout_setup(&records, &setup).await?;
         Ok(setup)
@@ -5170,28 +5181,36 @@ mod tests {
         assert!(legacy.merge_status.is_none());
         let abort = registry.abort_flag(&record.agent_id).await.unwrap();
         let operation = uuid::Uuid::new_v4();
+        let mut foreign = continued.clone();
+        foreign.parent_chat_id = "other-parent".into();
+        assert!(registry
+            .begin_checkout_setup(&foreign, &abort, None, operation)
+            .await
+            .is_err());
+        let mut elsewhere = continued.clone();
+        elsewhere.worktree_id = Some("wt-elsewhere".into());
+        assert!(registry
+            .begin_checkout_setup(&elsewhere, &abort, None, operation)
+            .await
+            .is_err());
         assert!(registry
             .begin_checkout_setup(
-                "other-parent",
-                &record.agent_id,
-                2,
-                continued.change_seq,
-                &abort,
+                &continued,
+                &Arc::new(AtomicBool::new(false)),
                 None,
                 operation
             )
             .await
             .is_err());
+        // Mail and progress recorded between the reopen and the setup are the
+        // accepted run's inputs: they change `change_seq`, not the run.
+        let waiting = registry
+            .update_progress(&record.agent_id, "waiting for setup".into(), 3)
+            .await
+            .unwrap();
+        assert_ne!(waiting.change_seq, continued.change_seq);
         let setup = registry
-            .begin_checkout_setup(
-                "parent",
-                &record.agent_id,
-                2,
-                continued.change_seq,
-                &abort,
-                None,
-                operation,
-            )
+            .begin_checkout_setup(&continued, &abort, None, operation)
             .await
             .unwrap();
         let payload = storage::AcceptedLaunchPayload::serialize(
@@ -5219,15 +5238,7 @@ mod tests {
                 .is_none()
         );
         let setup = registry
-            .begin_checkout_setup(
-                "parent",
-                &record.agent_id,
-                2,
-                changed.change_seq,
-                &abort,
-                None,
-                operation,
-            )
+            .begin_checkout_setup(&continued, &abort, None, operation)
             .await
             .unwrap();
         // Progress and mail recorded while the accepted run waits for admission

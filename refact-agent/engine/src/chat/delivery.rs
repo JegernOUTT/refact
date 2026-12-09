@@ -259,6 +259,15 @@ async fn deliver_to_chat_internal_body(
         }
     }
 
+    // A delivery that may go to a runner's durable queue. One that missed its
+    // route above can find the chat claimed by a runner (a resume accepted
+    // meanwhile) by the time it is accepted; it is handed to that runner below.
+    let reroutable =
+        admit.is_none() && !matches!(&target, DeliveryTarget::Open(_)) && !planner_reply;
+    let expected_runner = match &target {
+        DeliveryTarget::RunnerOrSession(_, runner) => Some(*runner),
+        _ => None,
+    };
     let pinned_session = !matches!(&target, DeliveryTarget::ById);
     let session_arc = match target {
         DeliveryTarget::Open(session) | DeliveryTarget::RunnerOrSession(session, _) => session,
@@ -389,7 +398,36 @@ async fn deliver_to_chat_internal_body(
         .await
     } else {
         let mut session = session_arc.lock().await;
-        let _owner = accept_session_owner()?;
+        let mut owner = accept_session_owner()?;
+        if reroutable && session.has_runner_lease() {
+            // The runner that owns the chat owns its inbound mail: the delivery
+            // goes to that runner's durable, cancellable queue, not its history.
+            drop(owner);
+            drop(session);
+            let routed = match expected_runner {
+                Some(runner) => {
+                    crate::agents::delivery::route_to_expected_runner(
+                        &app, chat_id, &session_arc, runner, delivery.clone(),
+                    )
+                    .await
+                }
+                None => crate::agents::delivery::route_to_runner(&app, chat_id, delivery.clone()).await,
+            };
+            if let Some(result) = routed {
+                return result.map(|outcome| DeliveryReceipt {
+                    outcome,
+                    delivery_id: delivery_id.clone(),
+                    trajectory_persistence: TrajectoryPersistence::Unknown,
+                    outbox_durable: false,
+                    note: None,
+                });
+            }
+            // A runner without an agent queue (a tool's own subchat) keeps the
+            // chat's queue, as before.
+            session = session_arc.lock().await;
+            owner = accept_session_owner()?;
+        }
+        let _owner = owner;
         Ok(enqueue(&mut session, delivery))
     };
     let (accepted, status, wake, should_start_processor, processor_running, queue_notify) = accepted_reply?;

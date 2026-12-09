@@ -198,6 +198,12 @@ async fn import_runner_local_deliveries(
     };
     let deliveries = session.lock().await.pending_deliveries.clone();
     for mut delivery in deliveries {
+        // A tool job's envelope carries a reference, not its result: the runner
+        // resolves it through the audited landing instead (see
+        // `land_deferred_jobs_for_runner`); importing it would lose the result.
+        if delivery.deferred_job.is_some() {
+            continue;
+        }
         if let Some(tool_id) = delivery.after_tool_call_id.as_deref() {
             let ready = projected.iter().enumerate().any(|(index, message)| {
                 message.role == "assistant"
@@ -251,6 +257,14 @@ pub(crate) async fn drain_background_agent_inbox(
     import_runner_local_deliveries(&app, &agent_id, &chat_id, messages).await;
     {
         let session_arc = app.chat.sessions.read().await.get(&chat_id).cloned();
+        // Tool-job results that reached the chat while the runner owns it: the
+        // audited landing hands them to the runner, which appends them here.
+        if let (Some(lease), Some(owner)) = (runner_lease.as_deref(), session_arc.as_ref()) {
+            let landed =
+                crate::chat::tool_job_delivery::land_deferred_jobs_for_runner(&app, owner, lease)
+                    .await;
+            append_runner_deliveries(messages, landed);
+        }
         let mut session = match session_arc.as_ref() {
             Some(session) => Some(session.lock().await),
             None => None,
@@ -2567,6 +2581,34 @@ async fn refresh_context_window_for_thread(
     ccx.lock().await.n_ctx = window;
 }
 
+/// Consumes the agent's queued deliveries that `messages`, just durably saved,
+/// hold: a delivery is acknowledged only once a saved history contains it.
+pub(crate) async fn acknowledge_saved_runner_deliveries(
+    app: &AppState,
+    agent_id: &str,
+    messages: &[ChatMessage],
+) {
+    let acknowledgements = app
+        .agents
+        .pending_deliveries(agent_id)
+        .await
+        .into_iter()
+        .filter(|delivery| {
+            messages.iter().any(|message| {
+                refact_core::chat_types::delivery_id_of_message(message)
+                    == Some(delivery.id.as_str())
+            })
+        })
+        .map(|delivery| delivery.id)
+        .collect::<Vec<_>>();
+    for id in acknowledgements {
+        if let Err(error) = app.agents.consume_delivery(agent_id, &id).await {
+            warn!(%agent_id, %id, %error, "Failed to mark durable runner delivery consumed");
+        }
+    }
+    crate::agents::delivery::publish_runner_queue(app, agent_id).await;
+}
+
 async fn persist_subchat_progress(
     ccx: &Arc<AMutex<AtCommandsContext>>,
     config: &SubchatConfig,
@@ -2585,22 +2627,6 @@ async fn persist_subchat_progress(
 
     let thread = trace_thread_from_config(&chat_id, config);
     let app = AppState::from_gcx(gcx.clone()).await;
-    let acknowledgements = if let Some(agent_id) = config.background_agent_id.as_deref() {
-        app.agents
-            .pending_deliveries(agent_id)
-            .await
-            .into_iter()
-            .filter(|delivery| {
-                messages.iter().any(|message| {
-                    refact_core::chat_types::delivery_id_of_message(message)
-                        == Some(delivery.id.as_str())
-                })
-            })
-            .map(|delivery| delivery.id)
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
     if !config.stateful {
         publish_subchat_trace(&app, &thread, progress, messages);
     }
@@ -2612,12 +2638,7 @@ async fn persist_subchat_progress(
     match accepted {
         Ok(()) => {
             if let Some(agent_id) = config.background_agent_id.as_deref() {
-                for id in acknowledgements {
-                    if let Err(error) = app.agents.consume_delivery(agent_id, &id).await {
-                        warn!(%agent_id, %id, %error, "Failed to mark durable runner delivery consumed");
-                    }
-                }
-                crate::agents::delivery::publish_runner_queue(&app, agent_id).await;
+                acknowledge_saved_runner_deliveries(&app, agent_id, messages).await;
             }
         }
         Err(error) => {
@@ -7907,6 +7928,198 @@ use crate::chat::trajectories::save_trajectory_as;
                 "{id}: {text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_goal_wait_settled_under_an_executing_runner_reaches_it_once_and_keeps_its_custody() {
+        let ccx = abort_test_ccx().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let chat_id = "runner-owned-goal-wait";
+        let gcx = ccx.lock().await.global_context.clone();
+        *gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![workspace.path().to_path_buf()];
+        ccx.lock().await.chat_id = chat_id.into();
+        *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            "model".into(),
+            Arc::new(crate::caps::ChatModelRecord {
+                base: crate::caps::BaseModelRecord {
+                    id: "model".into(),
+                    tokenizer: "fake".into(),
+                    n_ctx: 32_768,
+                    ..Default::default()
+                },
+                supports_tools: true,
+                supports_agent: true,
+                ..Default::default()
+            }),
+        );
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
+        let app = ccx.lock().await.app.clone();
+        // A background child whose goal waits on a build while its run executes.
+        let (agent, _, _) = app
+            .agents
+            .create(crate::agents::types::CreateAgentRequest {
+                parent_chat_id: "goal-wait-parent".into(),
+                parent_root_chat_id: None,
+                parent_tool_call_id: None,
+                kind: crate::agents::types::BgAgentKind::Subagent,
+                config_name: "subagent".into(),
+                title: "goal wait".into(),
+                prompt: "test".into(),
+                target_files: vec![],
+                model: "model".into(),
+                model_type: None,
+                goal_summary: None,
+                plan_present: false,
+                worktree_id: None,
+                worktree_branch: None,
+            })
+            .await
+            .unwrap();
+        app.agents
+            .mark_running(&agent.agent_id, chat_id.into())
+            .await
+            .unwrap();
+        let mut config = test_subchat_config();
+        config.stateful = true;
+        config.n_ctx = 32_768;
+        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(
+            &gcx,
+        ));
+        config.background_agent_id = Some(agent.agent_id.clone());
+        config.chat_id = Some(chat_id.into());
+        config.title = Some("Goal wait".into());
+        config.max_steps = 4;
+        let subject = crate::chat::types::GoalWaitSubject::Process {
+            process_id: "late-build".into(),
+        };
+        let mut session = crate::chat::types::ChatSession::new(chat_id.into());
+        session.thread = super::stateful_thread_from_config(chat_id, &config);
+        session.install_goal("agent", "ship it", true, Default::default());
+        assert!(
+            session.goal_begin_wait(crate::chat::types::GoalWait::new(subject.clone(), None), 1)
+        );
+        config.runner_lease_token = Some(
+            session
+                .claim_runner(
+                    "goal-wait-runner".into(),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                )
+                .unwrap(),
+        );
+        let mut initial = session.messages.clone();
+        initial.push(ChatMessage::new("user".into(), "work".into()));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.into(), Arc::new(tokio::sync::Mutex::new(session)));
+        {
+            let mut ccx = ccx.lock().await;
+            ccx.background_agent_id = Some(agent.agent_id.clone());
+            ccx.runner_delivery_lease = config.runner_lease_token.clone();
+        }
+        let usage = || crate::call_validation::ChatUsage {
+            total_tokens: 1,
+            completion_tokens: 1,
+            ..Default::default()
+        };
+        let call = |turn: usize| {
+            Ok(super::ChoiceFinal {
+                tool_calls_raw: vec![
+                    serde_json::json!({"id":format!("call-{turn}"),"type":"function","function":{"name":"cat","arguments":"{}"}}),
+                ],
+                finish_reason: Some("stop".into()),
+                usage: Some(usage()),
+                ..Default::default()
+            })
+        };
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        super::install_model_fixture_replies(
+            chat_id,
+            vec![
+                call(0),
+                call(1),
+                Ok(super::ChoiceFinal {
+                    content: "done".into(),
+                    finish_reason: Some("stop".into()),
+                    usage: Some(usage()),
+                    ..Default::default()
+                }),
+            ],
+            None,
+            Some(gate.clone()),
+        );
+        let run = {
+            let (ccx, config) = (ccx.clone(), config.clone());
+            tokio::spawn(async move {
+                let mut usage = crate::call_validation::ChatUsage::default();
+                let progress = new_subchat_progress(Vec::new());
+                super::run_subchat_loop(
+                    ccx,
+                    &config,
+                    initial,
+                    &ToolsPolicy::None,
+                    &mut usage,
+                    &progress,
+                )
+                .await
+            })
+        };
+        gate.add_permits(1);
+        // The runner took its first step and waits for its second reply.
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while super::model_fixture_requests(chat_id).len() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the runner reached its second model call");
+        // The build the goal waits on finishes now.
+        assert!(
+            crate::chat::goal_wait::settle_goal_wait(
+                app.clone(),
+                chat_id,
+                &subject,
+                crate::chat::types::GoalWaitResume::Settled,
+            )
+            .await
+        );
+        gate.add_permits(2);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+            .await
+            .expect("the run ended")
+            .unwrap();
+        let requests = super::model_fixture_requests(chat_id);
+        super::remove_model_fixture(chat_id);
+        let (messages, aborted) =
+            result.expect("an engine update under the runner does not break its custody");
+        assert!(!aborted);
+        let settled = |messages: &[ChatMessage]| {
+            messages
+                .iter()
+                .filter(|message| {
+                    message
+                        .content
+                        .content_text_only()
+                        .contains("Goal pursuit resumed")
+                })
+                .count()
+        };
+        assert_eq!(requests.len(), 3);
+        assert_eq!(settled(&requests[2].messages), 1);
+        assert_eq!(settled(&messages), 1);
+        assert_eq!(messages.last().unwrap().content.content_text_only(), "done");
     }
 
     #[tokio::test]

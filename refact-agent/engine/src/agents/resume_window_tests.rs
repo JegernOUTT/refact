@@ -640,111 +640,170 @@ async fn tool_job_result_in_flight_across_acceptance_is_kept_for_the_run() {
 #[serial(test_runner)]
 #[tokio::test]
 async fn nested_child_completion_is_input_to_its_queued_parent() {
-    let fixture = repo_fixture().await;
-    let app = fixture.app.clone();
-    let parent_id = "owned-turn-nested-parent";
-    install_parent(&fixture, parent_id).await;
-    let child = install_gated_fake_child(FirstRun::Answers);
-    child.finish_resumed.add_permits(1024);
-    let handle =
-        crate::agents::spawn::spawn_background_agent(app.clone(), goal_request(parent_id, true))
-            .await
-            .unwrap();
-    let child_chat_id = handle.child_chat_id.clone();
-    // The first run has saved its history and released its lease, but has not
-    // reported its end yet.
-    bounded("the child's first run reached its end", async {
-        loop {
-            let session = app.chat.sessions.read().await.get(&child_chat_id).cloned();
-            if let Some(session) = session {
-                if child.attempts.load(Ordering::SeqCst) == 1
-                    && !session.lock().await.has_runner_lease()
-                {
-                    return;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
-    // During that run the child launched an agent of its own, with a lane on
-    // its goal, which outlives the run.
-    let (grandchild, _, _) = app
-        .agents
-        .create(crate::agents::types::CreateAgentRequest {
-            parent_chat_id: child_chat_id.clone(),
-            parent_root_chat_id: Some(parent_id.into()),
-            parent_tool_call_id: None,
-            kind: BgAgentKind::Subagent,
-            config_name: "test".into(),
-            title: "grandchild".into(),
-            prompt: "test".into(),
-            target_files: vec![],
-            model: "test".into(),
-            model_type: None,
-            goal_summary: None,
-            plan_present: false,
-            worktree_id: None,
-            worktree_branch: None,
-        })
-        .await
-        .unwrap();
-    let grandchild = app
-        .agents
-        .mark_running(&grandchild.agent_id, "grandchild-chat".into())
-        .await
-        .unwrap();
-    crate::agents::push::mark_sub_goal_dispatched(&app, &grandchild).await;
-    child.finish_first.add_permits(1);
-    let completed = bounded("the child's first run completed", await_completion(handle)).await;
-    assert_eq!(completed.status, BgAgentStatus::Completed);
-    slot_released(&app, &child_chat_id).await;
-    let completed = app.agents.get_any(&completed.agent_id).await.unwrap();
-    let session = session_of(&app, &child_chat_id).await;
-    let ledger_before = session.lock().await.goal_ledger.len();
-
-    let (queued, start) = accept_queued_run(
-        &app,
-        parent_id,
-        &completed,
-        "Collect the grandchild.",
-        false,
-    )
-    .await
-    .unwrap();
-    // The grandchild finishes while its parent's run waits for admission: its
-    // report edits the parent's goal lane and its notice goes to the parent.
-    let finished = app
-        .agents
-        .mark_completed(
-            &grandchild.agent_id,
-            crate::agents::types::AgentCompletion {
-                result_summary: "grandchild done".into(),
-                edited_files: vec![],
-                diff_summary: None,
-                conflict_summary: None,
-                child_chat_id: Some("grandchild-chat".into()),
-                deliverable_status: None,
-                handoff: None,
-            },
+    // After the acceptance, and crossing it: the completion notice set out to
+    // the idle child before the acceptance and is accepted after it.
+    for crossing in [false, true] {
+        let fixture = repo_fixture().await;
+        let app = fixture.app.clone();
+        let parent_id = "owned-turn-nested-parent";
+        install_parent(&fixture, parent_id).await;
+        let child = install_gated_fake_child(FirstRun::Answers);
+        child.finish_resumed.add_permits(1024);
+        let handle = crate::agents::spawn::spawn_background_agent(
+            app.clone(),
+            goal_request(parent_id, true),
         )
         .await
         .unwrap();
-    bounded(
-        "the grandchild's completion was pushed",
-        crate::agents::push::push_completion_to_parent(app.clone(), &finished),
-    )
-    .await
-    .unwrap();
-    assert!(session.lock().await.goal_ledger.len() > ledger_before);
-    start.send(()).unwrap();
+        let child_chat_id = handle.child_chat_id.clone();
+        // The first run has saved its history and released its lease, but has not
+        // reported its end yet.
+        bounded("the child's first run reached its end", async {
+            loop {
+                let session = app.chat.sessions.read().await.get(&child_chat_id).cloned();
+                if let Some(session) = session {
+                    if child.attempts.load(Ordering::SeqCst) == 1
+                        && !session.lock().await.has_runner_lease()
+                    {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        // During that run the child launched an agent of its own, with a lane on
+        // its goal, which outlives the run.
+        let (grandchild, _, _) = app
+            .agents
+            .create(crate::agents::types::CreateAgentRequest {
+                parent_chat_id: child_chat_id.clone(),
+                parent_root_chat_id: Some(parent_id.into()),
+                parent_tool_call_id: None,
+                kind: BgAgentKind::Subagent,
+                config_name: "test".into(),
+                title: "grandchild".into(),
+                prompt: "test".into(),
+                target_files: vec![],
+                model: "test".into(),
+                model_type: None,
+                goal_summary: None,
+                plan_present: false,
+                worktree_id: None,
+                worktree_branch: None,
+            })
+            .await
+            .unwrap();
+        let grandchild = app
+            .agents
+            .mark_running(&grandchild.agent_id, "grandchild-chat".into())
+            .await
+            .unwrap();
+        crate::agents::push::mark_sub_goal_dispatched(&app, &grandchild).await;
+        child.finish_first.add_permits(1);
+        let completed = bounded("the child's first run completed", await_completion(handle)).await;
+        assert_eq!(completed.status, BgAgentStatus::Completed);
+        slot_released(&app, &child_chat_id).await;
+        let completed = app.agents.get_any(&completed.agent_id).await.unwrap();
+        let session = session_of(&app, &child_chat_id).await;
+        let ledger_before = session.lock().await.goal_ledger.len();
 
-    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
-    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
-    assert!(
-        has_text(&child.resumed_with.lock().await, "grandchild done"),
-        "the grandchild's completion reaches the parent's accepted run"
-    );
+        let finish_grandchild = || async {
+            app.agents
+                .mark_completed(
+                    &grandchild.agent_id,
+                    crate::agents::types::AgentCompletion {
+                        result_summary: "grandchild done".into(),
+                        edited_files: vec![],
+                        diff_summary: None,
+                        conflict_summary: None,
+                        child_chat_id: Some("grandchild-chat".into()),
+                        deliverable_status: None,
+                        handoff: None,
+                    },
+                )
+                .await
+                .unwrap()
+        };
+        let (queued, start) = if crossing {
+            // The grandchild finishes first: its report edits the idle parent's
+            // goal lane, and its notice, which no runner queue takes yet, stops
+            // right before the lock that accepts it.
+            let finished = finish_grandchild().await;
+            let (entered, release) = crate::chat::delivery::arm_accept_gate(&child_chat_id);
+            let push = {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    crate::agents::push::push_completion_to_parent(app, &finished).await
+                })
+            };
+            bounded("the completion notice is on its way", entered.notified()).await;
+            let completed = app.agents.get_any(&completed.agent_id).await.unwrap();
+            let accepted = accept_queued_run(
+                &app,
+                parent_id,
+                &completed,
+                "Collect the grandchild.",
+                false,
+            )
+            .await
+            .unwrap();
+            release.notify_one();
+            bounded("the completion was pushed", push)
+                .await
+                .unwrap()
+                .unwrap();
+            accepted
+        } else {
+            let accepted = accept_queued_run(
+                &app,
+                parent_id,
+                &completed,
+                "Collect the grandchild.",
+                false,
+            )
+            .await
+            .unwrap();
+            // The grandchild finishes while its parent's run waits for admission:
+            // its report edits the parent's goal lane and its notice goes to the
+            // parent.
+            let finished = finish_grandchild().await;
+            bounded(
+                "the grandchild's completion was pushed",
+                crate::agents::push::push_completion_to_parent(app.clone(), &finished),
+            )
+            .await
+            .unwrap();
+            accepted
+        };
+        assert!(session.lock().await.goal_ledger.len() > ledger_before);
+        // Either way the notice waits in the accepted run's durable queue.
+        {
+            let live = session.lock().await;
+            assert!(
+                !has_text(&live.messages, "grandchild done"),
+                "crossing={crossing}"
+            );
+            assert!(live.pending_deliveries.is_empty(), "crossing={crossing}");
+        }
+        assert!(
+            app.agents
+                .pending_deliveries(&completed.agent_id)
+                .await
+                .iter()
+                .any(|delivery| delivery.source == crate::agents::push::NOTICE_COMPLETION),
+            "crossing={crossing}"
+        );
+        start.send(()).unwrap();
+
+        let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+        assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+        assert!(
+            has_text(&child.resumed_with.lock().await, "grandchild done"),
+            "the grandchild's completion reaches the parent's accepted run; crossing={crossing}"
+        );
+        app.agent_executions.shutdown().await;
+    }
 }
 
 #[serial(test_runner)]
@@ -1236,5 +1295,271 @@ async fn a_panic_before_the_run_starts_frees_the_child_and_settles_the_record() 
         child.attempts.load(Ordering::SeqCst),
         1,
         "nothing was dispatched"
+    );
+}
+
+fn note(text: &str) -> PendingDelivery {
+    PendingDelivery::new(
+        vec![ChatMessage::new("user".into(), text.into())],
+        PushMode::Append,
+        "test",
+        true,
+    )
+}
+
+fn count_text(messages: &[ChatMessage], text: &str) -> usize {
+    messages
+        .iter()
+        .filter(|message| message.content.content_text_only() == text)
+        .count()
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn mail_between_acceptance_and_checkout_setup_is_input_to_the_run() {
+    use crate::agents::spawn::AFTER_RESUME_ACCEPTANCE;
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "owned-turn-setup-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_fake_child(FirstRun::Answers);
+    let (completed, _session) = stopped_child(&fixture, parent_id, false).await;
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (start, accepted) = oneshot::channel();
+    let resume = {
+        let (app, agent_id) = (app.clone(), completed.agent_id.clone());
+        let change_seq = completed.change_seq;
+        tokio::spawn(AFTER_RESUME_ACCEPTANCE.scope(
+            (entered.clone(), release.clone()),
+            async move {
+                crate::agents::spawn::resume_agent_inner(
+                    app,
+                    parent_id,
+                    &agent_id,
+                    None,
+                    change_seq,
+                    Some("Read the mail.".into()),
+                    false,
+                    accepted,
+                )
+                .await
+            },
+        ))
+    };
+    // The record is reopened and the child owned; the run has not begun its
+    // checkout setup yet when the parent's mail changes the record.
+    bounded("the resume was accepted", entered.notified()).await;
+    let reopened = app.agents.get_any(&completed.agent_id).await.unwrap();
+    bounded(
+        "mail to the accepted run",
+        crate::agents::delivery::deliver_to_agent(
+            app.clone(),
+            &completed.agent_id,
+            note("Mail before the setup."),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_ne!(
+        app.agents
+            .get_any(&completed.agent_id)
+            .await
+            .unwrap()
+            .change_seq,
+        reopened.change_seq
+    );
+    release.notify_one();
+    let queued = bounded("the resume returned", resume)
+        .await
+        .unwrap()
+        .expect("mail recorded for the accepted run does not refuse its setup");
+    start.send(()).unwrap();
+
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+    let resumed = child.resumed_with.lock().await;
+    assert_eq!(count_text(&resumed, "Mail before the setup."), 1);
+    assert!(has_text(&resumed, "Read the mail."));
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn a_delivery_that_missed_the_runner_route_goes_to_the_accepted_runs_queue() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "owned-turn-route-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let child_chat_id = completed.child_chat_id.clone().unwrap();
+    // A notice to the idle child: no runner queue takes it, so it is on its way
+    // to the chat itself, stopped right before the lock that accepts it.
+    let (entered, release) = crate::chat::delivery::arm_accept_gate(&child_chat_id);
+    let notice = note("Crossing notice.");
+    let notice_id = notice.id.clone();
+    let delivery = {
+        let (app, chat_id) = (app.clone(), child_chat_id.clone());
+        tokio::spawn(
+            async move { crate::chat::delivery::deliver_to_chat(app, &chat_id, notice).await },
+        )
+    };
+    bounded("the notice is on its way", entered.notified()).await;
+    let (queued, start) = accept_queued_run(&app, parent_id, &completed, "Carry on.", false)
+        .await
+        .unwrap();
+    release.notify_one();
+    bounded("the notice was accepted", delivery)
+        .await
+        .unwrap()
+        .unwrap();
+    // It was handed to the accepted run's durable queue, not the owned history.
+    assert!(app
+        .agents
+        .pending_deliveries(&completed.agent_id)
+        .await
+        .iter()
+        .any(|pending| pending.id == notice_id));
+    {
+        let live = session.lock().await;
+        assert!(!has_text(&live.messages, "Crossing notice."));
+        assert!(live
+            .pending_deliveries
+            .iter()
+            .all(|pending| pending.id != notice_id));
+    }
+    start.send(()).unwrap();
+
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+    assert_eq!(
+        count_text(&child.resumed_with.lock().await, "Crossing notice."),
+        1
+    );
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn an_external_trajectory_change_waits_while_the_child_is_owned() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "owned-turn-reload-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let child_chat_id = completed.child_chat_id.clone().unwrap();
+    crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
+    let (queued, start) = accept_queued_run(&app, parent_id, &completed, "Carry on.", false)
+        .await
+        .unwrap();
+    let model = session.lock().await.thread.model.clone();
+    // Another writer rewrites the child's saved trajectory: same chat, another
+    // model and an extra message.
+    let path = crate::chat::trajectories::find_trajectory_path(app.gcx.clone(), &child_chat_id)
+        .await
+        .expect("the child's trajectory is saved");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved["model"] = serde_json::json!("openai/gpt-4o-external");
+    saved["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "message_id": "external-edit", "role": "user", "content": "External edit."
+        }));
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    bounded(
+        "the watcher processed the change",
+        crate::chat::trajectories::process_external_trajectory_update_for_test(
+            app.gcx.clone(),
+            &child_chat_id,
+        ),
+    )
+    .await;
+    {
+        let live = session.lock().await;
+        assert!(!has_text(&live.messages, "External edit."));
+        assert_eq!(live.thread.model, model);
+        assert!(
+            live.external_reload_pending.is_some(),
+            "the backing change is reported, not applied under the owner"
+        );
+    }
+    start.send(()).unwrap();
+
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+    assert!(!has_text(
+        &child.resumed_with.lock().await,
+        "External edit."
+    ));
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn drained_mail_is_acknowledged_only_after_a_durable_save() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "owned-turn-ack-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_gated_fake_child(FirstRun::Answers);
+    child.finish_first.add_permits(1024);
+    let (completed, _session) = stopped_child(&fixture, parent_id, false).await;
+    let (queued, start) = accept_queued_run(&app, parent_id, &completed, "Second turn.", false)
+        .await
+        .unwrap();
+    let mail = note("Kept until saved.");
+    let mail_id = mail.id.clone();
+    bounded(
+        "mail to the accepted run",
+        crate::agents::delivery::deliver_to_agent(app.clone(), &completed.agent_id, mail),
+    )
+    .await
+    .unwrap();
+    start.send(()).unwrap();
+    // The run has started with the mail, and has saved nothing yet.
+    bounded("the resumed run started", async {
+        while child.resumed_with.lock().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        count_text(&child.resumed_with.lock().await, "Kept until saved."),
+        1
+    );
+    assert!(
+        app.agents
+            .pending_deliveries(&completed.agent_id)
+            .await
+            .iter()
+            .any(|pending| pending.id == mail_id),
+        "not acknowledged before a durable save"
+    );
+    assert!(
+        app.agents
+            .update_pending_delivery(&completed.agent_id, &mail_id, None, true)
+            .await
+            .is_err(),
+        "taken by the run, it can no longer be cancelled"
+    );
+    child.finish_resumed.add_permits(1);
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+
+    // The next turn starts from the saved history: the mail is in it once.
+    slot_released(&app, &completed.child_chat_id.clone().unwrap()).await;
+    let done = app.agents.get_any(&completed.agent_id).await.unwrap();
+    child.resumed_with.lock().await.clear();
+    let (again, start) = accept_queued_run(&app, parent_id, &done, "Third turn.", false)
+        .await
+        .unwrap();
+    start.send(()).unwrap();
+    child.finish_resumed.add_permits(1);
+    let done = generation_ends(&app, &completed.agent_id, again.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+    assert_eq!(
+        count_text(&child.resumed_with.lock().await, "Kept until saved."),
+        1
     );
 }
