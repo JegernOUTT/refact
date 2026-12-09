@@ -3371,9 +3371,8 @@ mod tests {
             discovery_path,
             cache_dir.path().join("daemon").join("daemon.json")
         );
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let mut stale = daemon_info(socket.local_addr().unwrap().port());
+        let (port, reservation) = crate::daemon::test_support::refused_loopback_port();
+        let mut stale = daemon_info(port);
         stale.pid = std::process::id();
         crate::daemon::state::write_daemon_info_atomic(&discovery_path, &stale)
             .await
@@ -3388,7 +3387,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(info, Some(stale));
-        drop(socket);
+        drop(reservation);
     }
 
     #[tokio::test]

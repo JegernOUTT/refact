@@ -2684,10 +2684,9 @@ mod tests {
     #[serial_test::serial(daemon, runtime_settings)]
     async fn worker_log_native_path_survives_command_dispatch_and_writing() {
         use crate::cli_dispatch::{parse_from, RefactCliCommand};
+        use crate::daemon::test_support::{keeps_native_marker, native_file_name};
         use refact_lsp::http::routers::v1::bug_report::{read_redacted_lines, resolve_engine_log};
-        use std::ffi::OsStr;
         use std::io::Write;
-        use std::os::unix::ffi::OsStrExt;
 
         let _worker_command = std::env::var("REFACT_DAEMON_WORKER_CMD").ok().map(|value| {
             std::env::remove_var("REFACT_DAEMON_WORKER_CMD");
@@ -2696,7 +2695,7 @@ mod tests {
             }
         });
         let dir = tempfile::tempdir().unwrap();
-        let daemon_dir = dir.path().join(OsStr::from_bytes(b"daemon-\xff"));
+        let daemon_dir = dir.path().join(native_file_name("daemon-", ""));
         let supervisor = Supervisor::new(
             EventBus::new(dir.path().join("events.jsonl")),
             daemon_dir.clone(),
@@ -2707,6 +2706,8 @@ mod tests {
         let logs_dir = daemon_dir.join("logs");
         assert_eq!(path.parent(), Some(logs_dir.as_path()));
         assert!(path.is_absolute());
+        assert!(keeps_native_marker(&path));
+        #[cfg(not(target_os = "macos"))]
         assert!(path.to_str().is_none());
 
         let command = supervisor

@@ -14,6 +14,14 @@ use crate::daemon::state::DaemonInfo;
 
 pub(crate) use refact_core::semver::compare_versions;
 
+/// Daemon control requests give up on a connect after this long. `ping_daemon` tells the
+/// stale discovery file of a dead daemon from a live daemon by a refused connect, so the
+/// bound must outlast the system's report of a refusal. Windows answers the RST from a
+/// loopback port nobody listens on by resending the SYN, and reports WSAECONNREFUSED only
+/// after about two seconds; other systems report it at once.
+#[cfg(windows)]
+const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(not(windows))]
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTROL_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_READINESS_TIMEOUT: Duration = Duration::from_secs(125);
@@ -671,12 +679,21 @@ async fn watch_discovery_file(path: &Path) -> Result<(notify::RecommendedWatcher
     let expected = path.to_path_buf();
     let (tx, rx) = tokio::sync::watch::channel(0u64);
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
-        Ok(event) if event.paths.contains(&expected) => tx.send_modify(|n| *n = n.wrapping_add(1)),
+        Ok(event) if concerns_discovery_file(&event, &expected) => tx.send_modify(|n| *n = n.wrapping_add(1)),
         Err(_) => tx.send_modify(|n| *n = n.wrapping_add(1)),
         _ => {}
     }).map_err(|e| format!("failed to initialize daemon discovery watcher: {e}"))?;
     watcher.watch(parent, notify::RecursiveMode::NonRecursive).map_err(|e| format!("failed to watch daemon discovery file: {e}"))?;
     Ok((watcher, rx))
+}
+
+/// Whether an event of the non-recursive watch on the discovery file's directory names the
+/// discovery file. Every event path is that directory or one of its entries, so compare entry
+/// names: FSEvents (macOS) reports canonical paths, `/private/var/...` for a discovery file
+/// configured under `/var/...`, which never equal the configured path.
+fn concerns_discovery_file(event: &notify::Event, discovery_path: &Path) -> bool {
+    let name = discovery_path.file_name();
+    event.paths.iter().any(|path| name.is_some() && path.file_name() == name)
 }
 
 fn spawn_detached_daemon(nonce: Option<&str>) -> Result<Option<tokio::process::Child>, String> {
@@ -791,6 +808,11 @@ mod tests {
 
     #[test]
     fn control_client_builds_with_bounded_timeouts() {
+        // Windows reports a refused loopback connect after about two seconds; the connect
+        // bound must outlast it there (see `ping_daemon_reports_a_refused_port_as_not_running`).
+        #[cfg(windows)]
+        assert_eq!(CONTROL_CONNECT_TIMEOUT, Duration::from_secs(5));
+        #[cfg(not(windows))]
         assert_eq!(CONTROL_CONNECT_TIMEOUT, Duration::from_secs(2));
         assert_eq!(CONTROL_TOTAL_TIMEOUT, Duration::from_secs(10));
         assert_eq!(CONTROL_READINESS_TIMEOUT, Duration::from_secs(125));
@@ -1339,6 +1361,33 @@ mod tests {
             .unwrap_or_default()
             .contains("invalid event bus JSON"));
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn ping_daemon_reports_a_refused_port_as_not_running() {
+        let (port, _reservation) = crate::daemon::test_support::refused_loopback_port();
+        let status = ping_daemon(&daemon_info(port, None)).await;
+        assert!(status.is_not_running(), "{status:?}");
+    }
+
+    #[test]
+    fn discovery_events_name_the_file_under_any_spelling_of_its_directory() {
+        let discovery = Path::new("/var/folders/t/T/.tmp1/daemon/daemon.json");
+        let event =
+            |path: &str| notify::Event::new(notify::EventKind::Any).add_path(PathBuf::from(path));
+        // FSEvents (macOS) spells the directory canonically: `/var` links to `/private/var`.
+        for named in [
+            "/private/var/folders/t/T/.tmp1/daemon/daemon.json",
+            "/var/folders/t/T/.tmp1/daemon/daemon.json",
+        ] {
+            assert!(concerns_discovery_file(&event(named), discovery), "{named}");
+        }
+        for other in [
+            "/private/var/folders/t/T/.tmp1/daemon/daemon.json.tmp",
+            "/private/var/folders/t/T/.tmp1/daemon",
+        ] {
+            assert!(!concerns_discovery_file(&event(other), discovery), "{other}");
+        }
     }
 
     #[tokio::test]

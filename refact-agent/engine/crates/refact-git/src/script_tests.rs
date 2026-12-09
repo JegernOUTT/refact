@@ -1061,26 +1061,27 @@ fn status_reads_only_the_scope_so_outside_entries_do_not_fill_its_cap() {
 fn names_that_cannot_be_checked_as_they_are_are_withheld() {
     use std::os::unix::ffi::OsStrExt;
     let (dir, repo) = init_repo();
-    let odd = [
-        std::ffi::OsStr::from_bytes(b"a\\secret.txt"),
-        std::ffi::OsStr::from_bytes(b"b\xff.txt"),
-    ];
-    for name in odd {
+    let mut odd = vec![std::ffi::OsStr::from_bytes(b"a\\secret.txt")];
+    // APFS (macOS) refuses a name that is not UTF-8 (EILSEQ), so no such file can exist there.
+    if !cfg!(target_os = "macos") {
+        odd.push(std::ffi::OsStr::from_bytes(b"b\xff.txt"));
+    }
+    for name in &odd {
         fs::write(dir.path().join(name), "secret\n").unwrap();
     }
     write(dir.path(), "plain.txt", "plain\n");
     let mut index = repo.index().unwrap();
-    for name in odd {
+    for name in &odd {
         index.add_path(Path::new(name)).unwrap();
     }
     index.add_path(Path::new("plain.txt")).unwrap();
     index.write().unwrap();
     commit(&repo, "init");
-    for name in odd {
+    for name in &odd {
         fs::write(dir.path().join(name), "secret changed\n").unwrap();
     }
     write(dir.path(), "plain.txt", "plain changed\n");
-    let blocked = [root(&dir).join(odd[0]), root(&dir).join(odd[1])];
+    let blocked = odd.iter().map(|name| root(&dir).join(name)).collect::<Vec<_>>();
     let may_read = move |path: &Path| !blocked.iter().any(|b| b == path);
     let cancel = AtomicBool::new(false);
     let folders = [root(&dir)];
@@ -1095,7 +1096,7 @@ fn names_that_cannot_be_checked_as_they_are_are_withheld() {
         files(&diff),
         vec![("plain.txt".to_string(), "MODIFIED".to_string())]
     );
-    assert_eq!(diff.data["withheld_count"], 2);
+    assert_eq!(diff.data["withheld_count"], odd.len());
     assert!(!diff.data.to_string().contains("secret"), "{}", diff.data);
     let log = run(
         &GitRequest::Log {

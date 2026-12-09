@@ -12676,15 +12676,35 @@ mod tests {
 
     #[tokio::test]
     async fn refused_port_retries_connection_setup_once_without_delay() {
-        // Keep an allocated but non-listening port reserved throughout both attempts.
+        // Keep an allocated but non-listening port reserved throughout both attempts. Only
+        // Linux refuses a connect to a bound but unlistened socket; XNU (macOS) drops the SYN,
+        // so elsewhere the port is released, as an exited server leaves it.
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let url = format!("http://{}/", socket.local_addr().unwrap());
+        let address = socket.local_addr().unwrap();
+        let _reservation = cfg!(target_os = "linux").then_some(socket);
+        // A refused connect is reported at once, except on Windows, which resends a SYN that
+        // was answered by RST and reports the refusal only after about two seconds. The retry
+        // may add nothing to that.
+        let refusal = if cfg!(windows) {
+            Duration::from_millis(2500)
+        } else {
+            Duration::ZERO
+        };
+        let preflight = tokio::time::timeout(
+            refusal + Duration::from_secs(1),
+            tokio::net::TcpStream::connect(address),
+        )
+        .await
+        .expect("the fixture port must answer a connect promptly")
+        .expect_err("the fixture port must not accept a connect");
+        assert_eq!(preflight.kind(), std::io::ErrorKind::ConnectionRefused);
+        let url = format!("http://{address}/");
         let executions = Arc::new(AtomicU64::new(0));
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let start = Instant::now();
         let outcome = tokio::time::timeout(
-            Duration::from_secs(1),
+            2 * refusal + Duration::from_secs(1),
             CONNECT_EXECUTIONS.scope(
                 executions.clone(),
                 send_llm_http_request(
@@ -12702,7 +12722,7 @@ mod tests {
             ),
         )
         .await
-        .expect("both refused connects must finish in under one second");
+        .expect("both refused connects must finish within a second of their refusals");
         assert!(outcome.is_err());
         assert_eq!(executions.load(Ordering::SeqCst), 2);
         eprintln!("refused-connect elapsed: {:?}", start.elapsed());
