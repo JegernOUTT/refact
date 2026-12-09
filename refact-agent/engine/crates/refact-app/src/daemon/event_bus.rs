@@ -1167,6 +1167,7 @@ async fn log_sources(state: Arc<DaemonState>) {
     let (changed, mut changes) = watch::channel(());
     let pending = Arc::new(parking_lot::Mutex::new((false, BTreeSet::new())));
     let notify_pending = pending.clone();
+    let watched = directory.clone();
     let watcher =
         notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
             Ok(event)
@@ -1178,14 +1179,7 @@ async fn log_sources(state: Arc<DaemonState>) {
                         | EventKind::Any
                 ) =>
             {
-                let (rescan, paths) = &mut *notify_pending.lock();
-                if !*rescan {
-                    paths.extend(event.paths);
-                    if paths.is_empty() || paths.len() > 256 {
-                        *rescan = true;
-                        paths.clear();
-                    }
-                }
+                note_log_event(&mut notify_pending.lock(), &watched, event.paths);
                 changed.send_replace(());
             }
             Err(_) => {
@@ -1243,6 +1237,30 @@ async fn log_sources(state: Arc<DaemonState>) {
             result = mutations.changed() => if result.is_err() { return; },
             event = updates.recv() => if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Closed)) { return; },
         }
+    }
+}
+
+/// Record the paths of one event of the non-recursive watch on the logs `directory` for the
+/// next `refresh_logs` pass, or fall back to a rescan. Each path is spelled the way
+/// `refresh_logs` names log files, as an entry of `directory` as configured: every event path
+/// is that directory or one of its entries, and FSEvents (macOS) reports canonical paths,
+/// `/private/var/...` for a daemon directory under `/var/...`, which never equal the
+/// configured log paths.
+fn note_log_event(
+    (rescan, paths): &mut (bool, BTreeSet<PathBuf>),
+    directory: &Path,
+    event_paths: Vec<PathBuf>,
+) {
+    if *rescan {
+        return;
+    }
+    paths.extend(event_paths.into_iter().map(|path| match path.file_name() {
+        Some(name) => directory.join(name),
+        None => path,
+    }));
+    if paths.is_empty() || paths.len() > 256 {
+        *rescan = true;
+        paths.clear();
     }
 }
 
@@ -1725,6 +1743,42 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_change_reported_under_the_canonical_directory_refreshes_its_log() {
+        let (_dir, state, _project) = fixture().await;
+        let daemon = local_key(Topic::DaemonLogs);
+        let mut prior = BTreeMap::new();
+        let mut connection = subscribe_logs(&state, &daemon, None).await;
+        log_ack(&mut connection).await;
+        refresh_logs(&state, &mut prior, false, &BTreeSet::new(), 0, |_| async {
+            log_payload("before the change")
+        })
+        .await;
+        let frame = log_frame(&mut connection).await;
+        assert_eq!(frame.payload["lines"], serde_json::json!(["before the change"]));
+
+        // FSEvents (macOS) names entries under the canonical spelling of a daemon directory
+        // reached through a symlink (`/private/var/...` for `/var/...`), not the configured one.
+        let canonical = PathBuf::from("/private/canonical/daemon/logs");
+        let directory = state.daemon_dir.join("logs");
+        let mut pending = (false, BTreeSet::new());
+        note_log_event(&mut pending, &directory, vec![canonical.join("worker-other.log")]);
+        refresh_logs(&state, &mut prior, pending.0, &pending.1, 0, |_| async {
+            panic!("an unrelated log change must not reread this log")
+        })
+        .await;
+        assert!(futures::poll!(std::pin::pin!(connection.next())).is_pending());
+
+        let mut pending = (false, BTreeSet::new());
+        note_log_event(&mut pending, &directory, vec![canonical.join("daemon.log")]);
+        refresh_logs(&state, &mut prior, pending.0, &pending.1, 0, |_| async {
+            log_payload("after the change")
+        })
+        .await;
+        let frame = log_frame(&mut connection).await;
+        assert_eq!(frame.payload["lines"], serde_json::json!(["after the change"]));
     }
 
     #[tokio::test]

@@ -1236,7 +1236,16 @@ pub async fn require_regular_task_file(path: &Path) -> Result<(), String> {
 }
 
 async fn check_regular_task_file(path: &Path) -> std::io::Result<()> {
-    let meta = fs::symlink_metadata(path).await?;
+    let observed = fs::symlink_metadata(path).await;
+    check_observed_task_file(path, observed).await
+}
+
+/// Judge the task file at `path` from `observed`, an lstat of it.
+async fn check_observed_task_file(
+    path: &Path,
+    observed: std::io::Result<std::fs::Metadata>,
+) -> std::io::Result<()> {
+    let meta = settled_task_file_observation(path, observed).await?;
     if !meta.is_file() || meta.file_type().is_symlink() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1246,6 +1255,12 @@ async fn check_regular_task_file(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        if meta.nlink() == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Accepted task file kept being replaced while it was checked",
+            ));
+        }
         if meta.nlink() != 1 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1261,6 +1276,33 @@ async fn check_regular_task_file(path: &Path) -> std::io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// lstat resolves a name before it reads the inode, so it can report the file that a writer's
+/// atomic rename has just replaced, with no links left. Such an observation says nothing about
+/// the file now named `path`: look again (bounded) rather than mistake it for a hard-link alias.
+#[cfg(unix)]
+async fn settled_task_file_observation(
+    path: &Path,
+    mut observed: std::io::Result<std::fs::Metadata>,
+) -> std::io::Result<std::fs::Metadata> {
+    use std::os::unix::fs::MetadataExt;
+    for pause_ms in [1, 4, 16] {
+        if !observed.as_ref().is_ok_and(|meta| meta.nlink() == 0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(pause_ms)).await;
+        observed = fs::symlink_metadata(path).await;
+    }
+    observed
+}
+
+#[cfg(not(unix))]
+async fn settled_task_file_observation(
+    _path: &Path,
+    observed: std::io::Result<std::fs::Metadata>,
+) -> std::io::Result<std::fs::Metadata> {
+    observed
 }
 
 async fn resolve_bound_task_dir(
@@ -4587,6 +4629,34 @@ mod tests {
         resume.notify_one();
         assert!(matches!(refresh.await.unwrap(), Err(ExecutionRefreshError::Invalid(_))));
         assert!(gcx.task_card_states.execution_at(&dir).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_task_file_observed_mid_replacement_is_judged_by_its_replacement() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("planner.json");
+        std::fs::write(&path, b"saved").unwrap();
+        // An lstat racing a writer's atomic rename reports the replaced inode, now unlinked.
+        let replaced = std::fs::File::open(&path).unwrap();
+        let staged = root.path().join(".planner.json.tmp");
+        std::fs::write(&staged, b"saved again").unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+        let stale = replaced.metadata().unwrap();
+        assert_eq!(stale.nlink(), 0);
+        check_observed_task_file(&path, Ok(stale.clone())).await.unwrap();
+
+        // Deleted rather than replaced: the file is reported missing, not as an alias.
+        std::fs::remove_file(&path).unwrap();
+        let error = check_observed_task_file(&path, Ok(stale)).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+
+        // A real second link is still refused.
+        std::fs::write(&path, b"saved").unwrap();
+        std::fs::hard_link(&path, root.path().join("alias.json")).unwrap();
+        let error = require_regular_task_file(&path).await.unwrap_err();
+        assert!(error.contains("unsafe hardlink alias"), "{error}");
     }
 
     #[tokio::test]

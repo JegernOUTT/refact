@@ -7,7 +7,15 @@ pub struct Store {
     pub project: String,
 }
 fn safe(path: &Path, directory: bool) -> Result<(), Error> {
-    match std::fs::symlink_metadata(path) {
+    safe_observed(path, directory, std::fs::symlink_metadata(path))
+}
+/// Judge `path` from `observed`, an lstat of it.
+pub(super) fn safe_observed(
+    path: &Path,
+    directory: bool,
+    observed: std::io::Result<std::fs::Metadata>,
+) -> Result<(), Error> {
+    match settled_observation(path, observed) {
         Ok(m) => {
             if m.file_type().is_symlink()
                 || (directory && !m.is_dir())
@@ -27,6 +35,32 @@ fn safe(path: &Path, directory: bool) -> Result<(), Error> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::storage(e)),
     }
+}
+/// lstat resolves a name before it reads the inode, so it can report a file that is being
+/// unlinked, with no links left: the rollback journal that another connection deletes when it
+/// commits (journal_mode=DELETE), for one. Such an observation says nothing about what the name
+/// holds now, so look again (bounded) rather than refuse the store as a linked file.
+#[cfg(unix)]
+fn settled_observation(
+    path: &Path,
+    mut observed: std::io::Result<std::fs::Metadata>,
+) -> std::io::Result<std::fs::Metadata> {
+    use std::os::unix::fs::MetadataExt;
+    for pause_ms in [1, 4, 16] {
+        if !observed.as_ref().is_ok_and(|m| m.nlink() == 0) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+        observed = std::fs::symlink_metadata(path);
+    }
+    observed
+}
+#[cfg(not(unix))]
+fn settled_observation(
+    _path: &Path,
+    observed: std::io::Result<std::fs::Metadata>,
+) -> std::io::Result<std::fs::Metadata> {
+    observed
 }
 impl Store {
     pub fn path(root: &Path) -> PathBuf {

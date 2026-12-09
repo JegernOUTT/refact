@@ -3111,17 +3111,76 @@ fn file_list_messages_without_glob_or_unlisted_still_parse() {
 #[cfg(unix)]
 #[tokio::test]
 async fn grep_under_a_root_that_is_not_utf8_raises_instead_of_panicking() {
-    use refact_python_kernel::client::ClientEvent;
     use std::os::unix::ffi::OsStrExt;
     let t = Temp::new();
     let root = t.0.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
-    std::fs::create_dir(&root).unwrap();
+    match std::fs::create_dir(&root) {
+        Ok(()) => {}
+        // A filesystem that stores only UTF-8 names (APFS on macOS, ZFS with utf8only) refuses
+        // the name itself, so no such root can exist there.
+        // `grep_listing_a_path_that_is_not_utf8_raises_without_such_a_file` covers the
+        // rejection without the filesystem.
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+            eprintln!("{} refuses a file name that is not UTF-8: {error}", t.0.display());
+            return;
+        }
+        Err(error) => panic!("cannot create the root that is not UTF-8: {error}"),
+    }
     std::fs::write(root.join("a.txt"), "needle\n").unwrap();
-    let mut client = helper_client(Box::new(HostFs::new(HostFsConfig {
+    let client = helper_client(Box::new(HostFs::new(HostFsConfig {
         project_root: root,
         ..Default::default()
     })))
     .await;
+    grep_raises_for_a_path_that_is_not_utf8(client).await;
+}
+
+/// Hands the kernel the listing request that grep makes under a project root that is not
+/// UTF-8, so the rejection is checked even where no such file name can exist.
+#[cfg(any(unix, windows))]
+struct ListsAPathThatIsNotUtf8;
+
+#[cfg(any(unix, windows))]
+impl OsBackend for ListsAPathThatIsNotUtf8 {
+    fn handle(&mut self, _: OsFunctionCall) -> Result<MontyObject, (String, String)> {
+        Err(("OSError".into(), "this backend has no filesystem".into()))
+    }
+
+    fn helper(&mut self, call: HelperCall<'_>) -> Result<Value, HelperError> {
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(b"/caf\xe9".to_vec())
+        };
+        #[cfg(windows)]
+        let path = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[u16::from(b'c'), u16::from(b'a'), u16::from(b'f'), 0xD800])
+        };
+        (call.list_files)(&FileListRequest {
+            path: PathBuf::from(path),
+            max_entries: 1,
+            glob: None,
+        })?;
+        Err(HelperError::Raise(
+            "RuntimeError".into(),
+            format!("{}() listed a path that is not UTF-8", call.name),
+        ))
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn grep_listing_a_path_that_is_not_utf8_raises_without_such_a_file() {
+    let client = helper_client(Box::new(ListsAPathThatIsNotUtf8)).await;
+    grep_raises_for_a_path_that_is_not_utf8(client).await;
+}
+
+#[cfg(any(unix, windows))]
+async fn grep_raises_for_a_path_that_is_not_utf8(
+    mut client: refact_python_kernel::client::KernelClient,
+) {
+    use refact_python_kernel::client::ClientEvent;
     feed_helpers(
         &client,
         "root",

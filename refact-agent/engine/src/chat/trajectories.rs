@@ -10936,26 +10936,38 @@ async fn canonical_child_path_under_root(root: &Path, child: &Path) -> Result<Pa
     if !is_real_dir(root).await {
         return Err(format!("Root is not a real directory: {}", root.display()));
     }
+    let observed = fs::symlink_metadata(child).await;
+    observed_child_path_under_root(&root_canonical, root, child, observed).await
+}
 
-    if is_real_file(child).await {
-        let child_canonical = fs::canonicalize(child)
-            .await
-            .map_err(|e| format!("Failed to resolve child {}: {}", child.display(), e))?;
-        if child_canonical.starts_with(&root_canonical) {
-            return Ok(child.to_path_buf());
-        }
-        return Err(format!(
-            "Child {} is outside root {}",
-            child.display(),
-            root.display()
-        ));
-    }
-
-    if let Ok(metadata) = fs::symlink_metadata(child).await {
-        if metadata.file_type().is_symlink() {
+/// Judge `child` from one observation of it. A second look could disagree with the first:
+/// a writer that publishes the file in between turns "absent" into "present", and judging
+/// each half from a different look reported a freshly saved trajectory as not a real file.
+async fn observed_child_path_under_root(
+    root_canonical: &Path,
+    root: &Path,
+    child: &Path,
+    observed: std::io::Result<std::fs::Metadata>,
+) -> Result<PathBuf, String> {
+    match observed {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(format!("Refusing symlink child file: {}", child.display()));
         }
-        return Err(format!("Child is not a real file: {}", child.display()));
+        Ok(metadata) if metadata.is_file() => {
+            let child_canonical = fs::canonicalize(child)
+                .await
+                .map_err(|e| format!("Failed to resolve child {}: {}", child.display(), e))?;
+            if child_canonical.starts_with(root_canonical) {
+                return Ok(child.to_path_buf());
+            }
+            return Err(format!(
+                "Child {} is outside root {}",
+                child.display(),
+                root.display()
+            ));
+        }
+        Ok(_) => return Err(format!("Child is not a real file: {}", child.display())),
+        Err(_) => {}
     }
 
     let parent = child
@@ -10964,7 +10976,7 @@ async fn canonical_child_path_under_root(root: &Path, child: &Path) -> Result<Pa
     let parent_canonical = fs::canonicalize(parent)
         .await
         .map_err(|e| format!("Failed to resolve child parent {}: {}", parent.display(), e))?;
-    if parent_canonical.starts_with(&root_canonical) {
+    if parent_canonical.starts_with(root_canonical) {
         Ok(child.to_path_buf())
     } else {
         Err(format!(
@@ -24785,6 +24797,35 @@ mod tests {
         assert_eq!(fs::read_to_string(&dest_path).await.unwrap(), "previous");
         assert!(!tmp_path.exists());
         assert_atomic_write_entries(dir.path(), &dest_path, None);
+    }
+
+    #[tokio::test]
+    async fn a_trajectory_published_after_it_was_observed_absent_is_not_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("trajectories").join("chat");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_canonical = std::fs::canonicalize(&root).unwrap();
+        let child = root.join("chat.json");
+        let observed = std::fs::symlink_metadata(&child);
+        assert_eq!(
+            observed.as_ref().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        // A cooperating writer publishes the trajectory before the observation is judged.
+        std::fs::write(&child, "{}").unwrap();
+        assert_eq!(
+            observed_child_path_under_root(&root_canonical, &root, &child, observed)
+                .await
+                .unwrap(),
+            child
+        );
+
+        std::fs::remove_file(&child).unwrap();
+        std::fs::create_dir(&child).unwrap();
+        let error = canonical_child_path_under_root(&root, &child)
+            .await
+            .unwrap_err();
+        assert!(error.contains("Child is not a real file"), "{error}");
     }
 
     #[tokio::test]

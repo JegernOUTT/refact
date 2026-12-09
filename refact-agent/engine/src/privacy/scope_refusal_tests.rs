@@ -12,10 +12,28 @@ pub fn link_workspace_dir(target: &Path, link: &Path) {
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).unwrap();
+    // cmd's built-ins read a `/` anywhere in an argument as a switch, so a path joined from
+    // `worktrees/0123456789abcdef/linked` fails with `Invalid switch - "0123456789abcdef"`.
+    // Rebuilding the paths from their components spells them with `\` only.
     #[cfg(windows)]
     assert!(std::process::Command::new("cmd")
         .args(["/D", "/C", "mklink", "/J"])
-        .arg(link).arg(target).status().unwrap().success(), "junction setup must succeed");
+        .arg(native_separators(link)).arg(native_separators(target))
+        .status().unwrap().success(), "junction setup must succeed");
+}
+
+/// `path` with every separator spelled as the platform's own (`\` on Windows).
+pub fn native_separators(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+#[cfg(windows)]
+#[test]
+fn junction_arguments_carry_no_forward_slash() {
+    let joined = Path::new(r"C:\Temp\.tmp1\cache").join("worktrees/0123456789abcdef/linked");
+    let native = native_separators(&joined);
+    assert_eq!(native, Path::new(r"C:\Temp\.tmp1\cache\worktrees\0123456789abcdef\linked"));
+    assert!(!native.to_str().unwrap().contains('/'));
 }
 
 fn destination() -> refact_privacy::Destination {

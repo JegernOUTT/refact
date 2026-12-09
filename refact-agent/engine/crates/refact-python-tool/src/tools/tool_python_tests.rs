@@ -4814,7 +4814,8 @@ async fn the_grep_listing_walks_only_the_requested_folder_and_globs_before_the_p
     );
 }
 
-#[cfg(unix)]
+// APFS (macOS) refuses a file name that is not UTF-8 (EILSEQ): there no such name can be listed.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[tokio::test]
 async fn the_grep_listing_leaves_out_and_counts_names_that_are_not_utf8() {
     use std::os::unix::ffi::OsStrExt;
@@ -5171,6 +5172,8 @@ async fn python_checks_the_resolved_source_alias_of_a_checkout_path() {
 
 // Temporary directory aliases only. Both directory junctions (Windows) and directory
 // symlinks (Unix) change canonical provenance without requiring symlinks on Windows CI.
+// cmd's built-ins read a `/` anywhere in an argument as a switch, so the junction paths
+// are rebuilt from their components to spell them with `\` only.
 #[cfg(any(unix, windows))]
 fn directory_alias(target: &std::path::Path, link: &std::path::Path) {
     #[cfg(unix)]
@@ -5178,8 +5181,8 @@ fn directory_alias(target: &std::path::Path, link: &std::path::Path) {
     #[cfg(windows)]
     assert!(std::process::Command::new("cmd")
         .args(["/D", "/C", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
+        .arg(link.components().collect::<std::path::PathBuf>())
+        .arg(target.components().collect::<std::path::PathBuf>())
         .status()
         .unwrap()
         .success());

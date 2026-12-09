@@ -338,12 +338,17 @@ async fn investigation_log_tail_reads_bounded_and_redacts() {
         settings.get_logs_max_tail_bytes = 256 * 1024;
     });
     let dir = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
+    // The log is read through its native path. Linux keeps a name that is not UTF-8. APFS
+    // (macOS) refuses such a name (EILSEQ), so there the name carries a decomposed (NFD) `é`,
+    // a non-ASCII name it accepts.
+    #[cfg(all(unix, not(target_os = "macos")))]
     let log_path = {
         use std::os::unix::ffi::OsStrExt;
         dir.path()
             .join(std::ffi::OsStr::from_bytes(b"refact-\xff.log"))
     };
+    #[cfg(target_os = "macos")]
+    let log_path = dir.path().join("refact-e\u{301}.log");
     #[cfg(not(unix))]
     let log_path = dir.path().join("refact.log");
     let mut content = String::from("old secret token=old-secret\n");

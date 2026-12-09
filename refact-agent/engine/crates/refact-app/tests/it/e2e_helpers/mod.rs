@@ -199,11 +199,16 @@ pub fn watch_file(
     tokio::sync::watch::Receiver<u64>,
 ) {
     use notify::{EventKind, RecursiveMode, Watcher};
-    let target = path.to_owned();
+    // The watch is non-recursive on the file's directory, so every event names that directory or
+    // one of its entries. Compare entry names: FSEvents (macOS) reports canonical paths
+    // (`/private/var/...` for a temporary directory under `/var/...`), never the spelling given.
+    let name = path.file_name().expect("watched file has a name").to_owned();
     let (changed, changes) = tokio::sync::watch::channel(0u64);
     let mut watch = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let event = event.expect("test filesystem watcher error");
-        if !matches!(event.kind, EventKind::Access(_)) && event.paths.contains(&target) {
+        if !matches!(event.kind, EventKind::Access(_))
+            && event.paths.iter().any(|path| path.file_name() == Some(name.as_os_str()))
+        {
             changed.send_modify(|revision| *revision += 1);
         }
     })

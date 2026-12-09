@@ -502,3 +502,77 @@ fn symlink_and_hardlink_storage_is_refused() {
     std::fs::hard_link(&db, foreign.path().join("linked.sqlite")).unwrap();
     assert!(Store::open(dir.path()).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_journal_observed_while_another_connection_deletes_it_is_not_refused() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("organization.sqlite-journal");
+    std::fs::write(&journal, b"journal").unwrap();
+    // What an lstat racing the commit that deletes the journal reports: the unlinked inode.
+    let deleted = std::fs::File::open(&journal).unwrap();
+    std::fs::remove_file(&journal).unwrap();
+    let stale = deleted.metadata().unwrap();
+    assert_eq!(stale.nlink(), 0);
+    assert!(safe_observed(&journal, false, Ok(stale.clone())).is_ok());
+    // The next transaction may already have created a new journal.
+    std::fs::write(&journal, b"next journal").unwrap();
+    assert!(safe_observed(&journal, false, Ok(stale)).is_ok());
+    // A journal with a second link is still refused.
+    std::fs::hard_link(&journal, dir.path().join("alias")).unwrap();
+    let observed = std::fs::symlink_metadata(&journal);
+    assert_eq!(safe_observed(&journal, false, observed).unwrap_err().code, "scope_denied");
+}
+
+/// A connection in journal_mode=DELETE creates its rollback journal at the start of each write
+/// transaction and deletes it at commit; opening the store meanwhile must not be refused. Unix
+/// only: the store's link-count check, which an lstat racing that deletion misled, is Unix only.
+#[cfg(unix)]
+#[test]
+fn opening_the_store_while_another_connection_commits_is_not_refused() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    drop(Store::open(dir.path()).unwrap());
+    let path = Store::path(&std::fs::canonicalize(dir.path()).unwrap());
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let writer = std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF;
+                CREATE TABLE IF NOT EXISTS churn (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
+            )
+            .unwrap();
+            let mut commits = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                conn.execute_batch(
+                    "BEGIN IMMEDIATE; INSERT OR REPLACE INTO churn VALUES (1, 'body'); COMMIT;",
+                )
+                .unwrap();
+                commits += 1;
+                // Leave the lock free between commits, as a real writer does.
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            commits
+        }
+    });
+    let started = std::time::Instant::now();
+    let mut opens = 0u64;
+    let refused = loop {
+        if started.elapsed() > std::time::Duration::from_secs(2) {
+            break None;
+        }
+        match Store::open(dir.path()) {
+            Ok(store) => drop(store),
+            Err(error) => break Some(error),
+        }
+        opens += 1;
+    };
+    stop.store(true, Ordering::Relaxed);
+    let commits = writer.join().unwrap();
+    assert_eq!(refused.map(|error| error.code), None, "after {opens} opens and {commits} commits");
+    assert!(opens > 0 && commits > 0, "{opens} opens, {commits} commits");
+}

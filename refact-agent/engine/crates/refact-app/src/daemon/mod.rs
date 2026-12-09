@@ -539,21 +539,31 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn oversized_log_rotation_preserves_native_basename() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
+        use super::test_support::native_file_name;
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(OsStr::from_bytes(b"worker-\xff.log"));
-        let first = dir.path().join(OsStr::from_bytes(b"worker-\xff.log.1"));
-        let second = dir.path().join(OsStr::from_bytes(b"worker-\xff.log.2"));
+        let path = dir.path().join(native_file_name("worker-", ".log"));
+        let first = dir.path().join(native_file_name("worker-", ".log.1"));
+        let second = dir.path().join(native_file_name("worker-", ".log.2"));
         fs::write(&path, b"large").unwrap();
         fs::write(&first, b"previous").unwrap();
 
         rotate_log_file_if_oversized(&path, 3).unwrap();
 
         assert!(!path.exists());
-        assert_eq!(fs::read(first).unwrap(), b"large");
-        assert_eq!(fs::read(second).unwrap(), b"previous");
+        assert_eq!(fs::read(&first).unwrap(), b"large");
+        assert_eq!(fs::read(&second).unwrap(), b"previous");
+        // The rotated files carry the exact native names. Compare the stored names rather than
+        // only open them: APFS (macOS) finds a file under any Unicode normalization of its name.
+        let mut names = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            [first.file_name().unwrap(), second.file_name().unwrap()].map(|name| name.to_owned())
+        );
     }
 
     #[test]
