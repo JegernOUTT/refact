@@ -440,6 +440,11 @@ def cargo_resolution_violations(text, workflow_name=None):
     return violations
 
 
+def jobs_override(flag):
+    """Whether a parsed cargo flag sets the job count (`--jobs N`, `--jobs=N`, `-j N`, `-jN`)."""
+    return flag in ('--jobs', '-j') or flag.startswith(('--jobs=', '-j'))
+
+
 def refact_app_tests():
     """refact-app's declared [[test]] targets. They link refact-app, so the plain refact-lsp library."""
     import tomllib
@@ -963,7 +968,14 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(jobs['platform-tests']['env']['CARGO_BUILD_JOBS'],
                          "${{ startsWith(matrix.os, 'windows') && '1' || '2' }}")
         self.assertIn(' --jobs 2 --no-run', steps['Compile workspace integration tests (Windows)']['run'])
-        self.assertNotIn('--jobs', steps['Compile workspace library tests (Windows)']['run'])
+        library_compile = steps['Compile workspace library tests (Windows)']['run']
+        [library_invocation] = cargo_invocations(library_compile)
+        self.assertEqual(sorted(flag for flag in library_invocation.flags if jobs_override(flag)), [], library_compile)
+        for spelling in ['--jobs 2', '--jobs=2', '-j 2', '-j2']:
+            mutated = library_compile.replace(' --no-run', f' {spelling} --no-run')
+            self.assertNotEqual(mutated, library_compile)
+            [invocation] = cargo_invocations(mutated)
+            self.assertTrue(any(jobs_override(flag) for flag in invocation.flags), spelling)
         for name in ['Run workspace library tests (macOS)', 'Run workspace library tests (Linux ARM)',
                      'Run workspace integration tests (macOS)', 'Run workspace integration tests (Linux ARM)']:
             self.assertEqual(steps[name]['env'], steps[precompile]['env'], name)
