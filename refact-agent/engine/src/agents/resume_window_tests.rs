@@ -1,15 +1,16 @@
 //! Regressions for the window between accepting a resume or continued turn and
-//! its runner starting on the child's session. The run is validated against the
-//! child's live session when it is accepted and starts on that session only
-//! after admission, so nothing the engine does on its own may change or close
-//! that session in between, while edits by another actor must still refuse it.
+//! its run starting. Acceptance takes ownership of the child (the runner lease,
+//! together with the `expected_change_seq` CAS), so from acceptance the child
+//! is an owned session: what lands in it, or in the agent's runner queue, is
+//! input to the accepted run, and nothing refuses that run except what it
+//! cannot start from (a paused goal, a lost owner, cancellation).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serial_test::serial;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, Notify, Semaphore};
 
 use crate::agents::spawn::{SpawnGoal, TestRunnerGuard};
 use crate::agents::spawn_lifecycle_tests::{await_completion, repo_fixture, spawn_request, RepoFixture};
@@ -20,12 +21,18 @@ use crate::chat::goal_monitor::{
     dispatch_goal_nudge, GoalNudgeOutcome, GoalNudgeSkip, GoalNudgeTrigger,
 };
 use crate::chat::trajectories::save_trajectory_as;
-use crate::chat::types::{
-    ChatSession, GoalLedgerOp, GoalStatus, PendingDelivery, PushMode, SessionState,
-};
+use crate::chat::types::{ChatSession, GoalStatus, PendingDelivery, PushMode, SessionState};
 use crate::subchat::{
     finish_stateful_subchat_session, mirror_subchat_messages_into_session, SubchatResult,
 };
+
+const WAIT: Duration = Duration::from_secs(30);
+
+async fn bounded<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(WAIT, future)
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {what}"))
+}
 
 /// How the first run of the fake child ends.
 #[derive(Clone, Copy, PartialEq)]
@@ -35,36 +42,43 @@ enum FirstRun {
     /// The runner dies after dispatching a tool (as when a progress save was
     /// refused mid-rebase): the agent fails with an incomplete tool call.
     DiesMidTool,
+    /// Starts a background tool job that outlives the run, then answers.
+    LeavesAJobRunning,
 }
 
 struct FakeChild {
     _runner: TestRunnerGuard,
     attempts: Arc<AtomicUsize>,
     resumed_with: Arc<Mutex<Vec<ChatMessage>>>,
-    /// A resumed run waits for this before it finishes.
-    finish_resumed: Arc<tokio::sync::Semaphore>,
+    /// The first run, once its lease is released, waits for a permit here.
+    finish_first: Arc<Semaphore>,
+    /// A resumed run waits for a permit here before it finishes.
+    finish_resumed: Arc<Semaphore>,
+    /// Released to let the job a `LeavesAJobRunning` child started finish.
+    job_release: Arc<Notify>,
 }
 
 fn install_fake_child(first: FirstRun) -> FakeChild {
     let child = install_gated_fake_child(first);
+    child.finish_first.add_permits(1024);
     child.finish_resumed.add_permits(1024);
     child
 }
 
-/// Like `install_fake_child`, but a resumed run holds until the test adds a
-/// permit to `finish_resumed`.
 fn install_gated_fake_child(first: FirstRun) -> FakeChild {
     let attempts = Arc::new(AtomicUsize::new(0));
     let resumed_with = Arc::new(Mutex::new(Vec::new()));
-    let finish_resumed = Arc::new(tokio::sync::Semaphore::new(0));
+    let finish_first = Arc::new(Semaphore::new(0));
+    let finish_resumed = Arc::new(Semaphore::new(0));
+    let job_release = Arc::new(Notify::new());
     let runner = crate::agents::spawn::install_test_runner({
-        let attempts = attempts.clone();
-        let resumed_with = resumed_with.clone();
-        let finish_resumed = finish_resumed.clone();
+        let (attempts, resumed_with) = (attempts.clone(), resumed_with.clone());
+        let (finish_first, finish_resumed) = (finish_first.clone(), finish_resumed.clone());
+        let job_release = job_release.clone();
         Arc::new(move |gcx, mut messages, config| {
-            let attempts = attempts.clone();
-            let resumed_with = resumed_with.clone();
-            let finish_resumed = finish_resumed.clone();
+            let (attempts, resumed_with) = (attempts.clone(), resumed_with.clone());
+            let (finish_first, finish_resumed) = (finish_first.clone(), finish_resumed.clone());
+            let job_release = job_release.clone();
             Box::pin(async move {
                 let app = AppState::from_gcx(gcx.clone()).await;
                 let id = config.chat_id.clone().unwrap();
@@ -83,6 +97,9 @@ fn install_gated_fake_child(first: FirstRun) -> FakeChild {
                     );
                     messages.push(call);
                 } else {
+                    if attempt == 0 && first == FirstRun::LeavesAJobRunning {
+                        messages.extend(start_background_job(&app, &id, job_release.clone()).await);
+                    }
                     if attempt > 0 {
                         *resumed_with.lock().await = messages.clone();
                         finish_resumed.acquire().await.unwrap().forget();
@@ -95,6 +112,15 @@ fn install_gated_fake_child(first: FirstRun) -> FakeChild {
                 save_trajectory_as(gcx, &thread, &messages).await;
                 mirror_subchat_messages_into_session(&app, &id, &messages).await;
                 finish_stateful_subchat_session(&app, &id, &config).await;
+                if attempt == 0 {
+                    // The run's lease is released but its end is not reported
+                    // yet: the gap a nudge's unlocked checks can see.
+                    session
+                        .lock()
+                        .await
+                        .release_runner(config.runner_lease_token.as_deref().unwrap());
+                    finish_first.acquire().await.unwrap().forget();
+                }
                 if dies {
                     return Err("child runner stopped after dispatching a tool".into());
                 }
@@ -111,8 +137,58 @@ fn install_gated_fake_child(first: FirstRun) -> FakeChild {
         _runner: runner,
         attempts,
         resumed_with,
+        finish_first,
         finish_resumed,
+        job_release,
     }
+}
+
+/// A background tool job bound to the child's call, accepted without
+/// finishing; it completes when `release` is notified.
+async fn start_background_job(
+    app: &AppState,
+    chat_id: &str,
+    release: Arc<Notify>,
+) -> Vec<ChatMessage> {
+    let binding = crate::tool_jobs::JobBinding {
+        scoped_authorization: None,
+        scope_keys: vec![],
+        chat_id: chat_id.into(),
+        tool_call_id: "job-call".into(),
+        tool_name: "unpublished_fixture_tool".into(),
+        model: "model".into(),
+        turn_id: "turn-job-call".into(),
+    };
+    let submission = app
+        .runtime
+        .tool_jobs
+        .submit(binding, Duration::from_millis(1), move |_| async move {
+            release.notified().await;
+            (
+                crate::tool_jobs::JobStatus::Succeeded,
+                crate::tool_jobs::JobResult {
+                    had_corrections: false,
+                    messages: vec![ChatMessage::new("tool".into(), "late job result".into())],
+                    context_files: vec![],
+                },
+            )
+        })
+        .await
+        .unwrap();
+    let crate::tool_jobs::Submission::Accepted(receipt) = submission else {
+        panic!("the job must outlive the run that started it");
+    };
+    let mut call = ChatMessage::new("assistant".into(), String::new());
+    call.message_id = "turn-job-call".into();
+    call.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+        "id": "job-call", "type": "function",
+        "function": {"name": "unpublished_fixture_tool", "arguments": "{}"},
+    }))
+    .unwrap()]);
+    vec![
+        call,
+        crate::chat::tool_job_delivery::receipt_message(&receipt),
+    ]
 }
 
 async fn install_parent(fixture: &RepoFixture, parent_id: &str) {
@@ -128,14 +204,8 @@ async fn install_parent(fixture: &RepoFixture, parent_id: &str) {
         .insert(parent_id.into(), Arc::new(Mutex::new(parent)));
 }
 
-/// Spawns the child, lets its first run end and its execution slot go, and
-/// returns the stopped record with the child's live session.
-async fn stopped_child(
-    fixture: &RepoFixture,
-    parent_id: &str,
-    with_goal: bool,
-) -> (BackgroundAgent, Arc<Mutex<ChatSession>>) {
-    let mut request = spawn_request(parent_id, BgAgentKind::Subagent);
+fn goal_request(fixture_parent: &str, with_goal: bool) -> crate::agents::spawn::SpawnRequest {
+    let mut request = spawn_request(fixture_parent, BgAgentKind::Subagent);
     if with_goal {
         request.goal = Some(SpawnGoal {
             content: "Keep the branch history clean".into(),
@@ -143,76 +213,102 @@ async fn stopped_child(
             budget: None,
         });
     }
-    let handle = crate::agents::spawn::spawn_background_agent(fixture.app.clone(), request)
-        .await
-        .unwrap();
-    let child = handle.child_chat_id.clone();
-    let stopped = await_completion(handle).await;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while fixture.app.agent_executions.get(&child).is_some()
-            || fixture.app.agent_executions.task_active(&child)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("child released its execution slot");
-    let session = fixture
-        .app
-        .chat
+    request
+}
+
+async fn session_of(app: &AppState, chat_id: &str) -> Arc<Mutex<ChatSession>> {
+    app.chat
         .sessions
         .read()
         .await
-        .get(&child)
+        .get(chat_id)
         .cloned()
-        .expect("the stopped child's session stays loaded");
+        .expect("the child's session stays loaded")
+}
+
+async fn slot_released(app: &AppState, chat_id: &str) {
+    bounded("child released its execution slot", async {
+        while app.agent_executions.get(chat_id).is_some()
+            || app.agent_executions.task_active(chat_id)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// Spawns the child, lets its first run end and its execution slot go, and
+/// returns the stopped record with the child's live session.
+async fn stopped_child(
+    fixture: &RepoFixture,
+    parent_id: &str,
+    with_goal: bool,
+) -> (BackgroundAgent, Arc<Mutex<ChatSession>>) {
+    let handle = crate::agents::spawn::spawn_background_agent(
+        fixture.app.clone(),
+        goal_request(parent_id, with_goal),
+    )
+    .await
+    .unwrap();
+    let child = handle.child_chat_id.clone();
+    let stopped = await_completion(handle).await;
+    slot_released(&fixture.app, &child).await;
+    let session = session_of(&fixture.app, &child).await;
     let stopped = fixture.app.agents.get_any(&stopped.agent_id).await.unwrap();
     (stopped, session)
 }
 
-/// Accepts a resume (or, for a completed child, a continued turn) and keeps it
-/// queued until the returned sender is used: the admission wait.
+/// Accepts a resume (for a completed child, a continued turn) and keeps the
+/// accepted run waiting until the returned sender is used: the admission wait.
 async fn accept_queued_run(
     app: &AppState,
     parent_id: &str,
     stopped: &BackgroundAgent,
     instruction: &str,
     reconcile_incomplete: bool,
-) -> (BackgroundAgent, oneshot::Sender<()>) {
+) -> Result<(BackgroundAgent, oneshot::Sender<()>), String> {
     let (start, accepted) = oneshot::channel();
-    let queued = crate::agents::spawn::resume_agent_inner(
-        app.clone(),
-        parent_id,
-        &stopped.agent_id,
-        None,
-        stopped.change_seq,
-        Some(instruction.into()),
-        reconcile_incomplete,
-        accepted,
+    let queued = bounded(
+        "the resume was accepted or refused",
+        crate::agents::spawn::resume_agent_inner(
+            app.clone(),
+            parent_id,
+            &stopped.agent_id,
+            None,
+            stopped.change_seq,
+            Some(instruction.into()),
+            reconcile_incomplete,
+            accepted,
+        ),
     )
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(queued.status, BgAgentStatus::Queued);
     assert_eq!(queued.run_generation, stopped.run_generation + 1);
-    (queued, start)
+    Ok((queued, start))
 }
 
-async fn wait_for_generation_end(
+async fn generation_reaches(
     app: &AppState,
     agent_id: &str,
     generation: u64,
+    reached: impl Fn(&BackgroundAgent) -> bool,
 ) -> BackgroundAgent {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    bounded("the accepted run moved", async {
         loop {
             let record = app.agents.get_any(agent_id).await.unwrap();
-            if record.run_generation == generation && record.status.is_terminal() {
+            if record.run_generation == generation
+                && (reached(&record) || record.status.is_terminal())
+            {
                 return record;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("queued run did not finish")
+}
+
+async fn generation_ends(app: &AppState, agent_id: &str, generation: u64) -> BackgroundAgent {
+    generation_reaches(app, agent_id, generation, |_| false).await
 }
 
 /// Makes the idle child look stalled to the goal monitor. No real queue
@@ -222,6 +318,11 @@ fn stall_for_goal_monitor(session: &mut ChatSession) {
     session
         .queue_processor_running
         .store(true, Ordering::SeqCst);
+}
+
+fn idle_for_cleanup(session: &mut ChatSession) {
+    session.last_activity =
+        Instant::now() - crate::chat::types::session_idle_timeout() - Duration::from_secs(1);
 }
 
 /// Everything a goal nudge would touch.
@@ -239,12 +340,18 @@ fn event_source(message: &ChatMessage) -> Option<&str> {
     message.extra.get("event")?.get("source")?.as_str()
 }
 
+fn has_text(messages: &[ChatMessage], text: &str) -> bool {
+    messages
+        .iter()
+        .any(|message| message.content.content_text_only().contains(text))
+}
+
 #[serial(test_runner)]
 #[tokio::test]
-async fn continued_turn_of_a_completed_child_with_an_active_goal_is_not_nudged_while_queued() {
+async fn continued_turn_owns_its_completed_child_from_acceptance() {
     let fixture = repo_fixture().await;
     let app = fixture.app.clone();
-    let parent_id = "queued-turn-goal-parent";
+    let parent_id = "owned-turn-goal-parent";
     install_parent(&fixture, parent_id).await;
     let child = install_fake_child(FirstRun::Answers);
     let (completed, session) = stopped_child(&fixture, parent_id, true).await;
@@ -259,11 +366,6 @@ async fn continued_turn_of_a_completed_child_with_an_active_goal_is_not_nudged_w
         );
         stall_for_goal_monitor(&mut live);
     }
-    assert_eq!(
-        dispatch_goal_nudge(app.clone(), session.clone(), GoalNudgeTrigger::Monitor).await,
-        GoalNudgeOutcome::Skipped(GoalNudgeSkip::Sealed),
-        "a finished child is sealed against goal nudges"
-    );
 
     let (queued, start) = accept_queued_run(
         &app,
@@ -272,36 +374,27 @@ async fn continued_turn_of_a_completed_child_with_an_active_goal_is_not_nudged_w
         "Now do the second half.",
         false,
     )
-    .await;
-    // Accepting the turn lifts the seal and publishes a registry revision,
-    // which is exactly when the goal monitor re-examines this idle child.
+    .await
+    .unwrap();
+    assert!(
+        session.lock().await.has_runner_lease(),
+        "acceptance owns the child"
+    );
+    // Accepting lifts the seal and publishes a registry revision, which is when
+    // the goal monitor re-examines this idle-looking child.
     let before = goal_surface(&*session.lock().await);
     let outcome =
         dispatch_goal_nudge(app.clone(), session.clone(), GoalNudgeTrigger::Monitor).await;
-    let after = goal_surface(&*session.lock().await);
+    assert_eq!(outcome, GoalNudgeOutcome::Skipped(GoalNudgeSkip::Busy));
+    assert_eq!(goal_surface(&*session.lock().await), before);
     start.send(()).unwrap();
 
-    let done = wait_for_generation_end(&app, &completed.agent_id, queued.run_generation).await;
-    assert_eq!(
-        done.status,
-        BgAgentStatus::Completed,
-        "the accepted continuation must run, not fail: {:?}",
-        done.error
-    );
-    assert_eq!(
-        outcome,
-        GoalNudgeOutcome::Skipped(GoalNudgeSkip::IntentionallyWaiting)
-    );
-    assert_eq!(
-        after, before,
-        "the queued turn's history was left untouched"
-    );
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
     assert_eq!(done.result_summary.as_deref(), Some("answer 1"));
     assert_eq!(child.attempts.load(Ordering::SeqCst), 2);
     let resumed = child.resumed_with.lock().await;
-    assert!(resumed
-        .iter()
-        .any(|message| message.content.content_text_only() == "Now do the second half."));
+    assert!(has_text(&resumed, "Now do the second half."));
     assert!(resumed
         .iter()
         .all(|message| event_source(message) != Some("chat.goal_monitor")));
@@ -309,14 +402,71 @@ async fn continued_turn_of_a_completed_child_with_an_active_goal_is_not_nudged_w
 
 #[serial(test_runner)]
 #[tokio::test]
-async fn idle_cleanup_leaves_a_continued_child_session_to_its_queued_turn() {
+async fn goal_nudge_that_crosses_the_acceptance_does_not_apply() {
+    use crate::chat::goal_monitor::BEFORE_GOAL_NUDGE_APPLY;
     let fixture = repo_fixture().await;
     let app = fixture.app.clone();
-    let parent_id = "queued-turn-idle-parent";
+    let parent_id = "crossing-nudge-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_gated_fake_child(FirstRun::Answers);
+    child.finish_resumed.add_permits(1);
+    let handle =
+        crate::agents::spawn::spawn_background_agent(app.clone(), goal_request(parent_id, true))
+            .await
+            .unwrap();
+    let agent_id = handle.agent_id.clone();
+    let chat_id = handle.child_chat_id.clone();
+    // The first run has released its lease but not reported its end yet.
+    let session = bounded("first run released its lease", async {
+        loop {
+            if let Some(session) = app.chat.sessions.read().await.get(&chat_id).cloned() {
+                if child.attempts.load(Ordering::SeqCst) == 1
+                    && !session.lock().await.has_runner_lease()
+                {
+                    return session;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    stall_for_goal_monitor(&mut *session.lock().await);
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let nudge = tokio::spawn(BEFORE_GOAL_NUDGE_APPLY.scope(
+        (entered.clone(), release.clone()),
+        dispatch_goal_nudge(app.clone(), session.clone(), GoalNudgeTrigger::Monitor),
+    ));
+    bounded("nudge passed its unlocked checks", entered.notified()).await;
+
+    // The run reports its end and the parent continues the child.
+    child.finish_first.add_permits(1);
+    let completed = bounded("first run completed", await_completion(handle)).await;
+    slot_released(&app, &chat_id).await;
+    let completed = app.agents.get_any(&completed.agent_id).await.unwrap();
+    let (queued, start) = accept_queued_run(&app, parent_id, &completed, "Carry on.", false)
+        .await
+        .unwrap();
+    let before = goal_surface(&*session.lock().await);
+    release.notify_one();
+    let outcome = bounded("nudge finished", nudge).await.unwrap();
+    assert_eq!(outcome, GoalNudgeOutcome::Skipped(GoalNudgeSkip::Busy));
+    assert_eq!(goal_surface(&*session.lock().await), before);
+
+    start.send(()).unwrap();
+    let done = generation_ends(&app, &agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn idle_cleanup_leaves_an_owned_child_session_alone() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "owned-turn-idle-parent";
     install_parent(&fixture, parent_id).await;
     let child = install_fake_child(FirstRun::Answers);
     let (completed, session) = stopped_child(&fixture, parent_id, false).await;
-    assert_eq!(completed.status, BgAgentStatus::Completed);
     let child_chat_id = completed.child_chat_id.clone().unwrap();
     crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
 
@@ -327,46 +477,31 @@ async fn idle_cleanup_leaves_a_continued_child_session_to_its_queued_turn() {
         "Now do the second half.",
         false,
     )
-    .await;
-    {
-        // The continuation waits for admission while the child's idle timeout runs out.
-        let mut live = session.lock().await;
-        assert!(!live.trajectory_dirty, "the stopped child is saved");
-        live.last_activity =
-            Instant::now() - crate::chat::types::session_idle_timeout() - Duration::from_secs(1);
-    }
-    // The idle scheduler passes the cleanup its own reference, so give up ours.
+    .await
+    .unwrap();
+    // The run waits for admission while the child's idle timeout runs out.
+    idle_for_cleanup(&mut *session.lock().await);
+    // The idle scheduler hands the cleanup its own reference.
     let evicted = crate::chat::session_runtime::cleanup_idle_session_for_test(
         app.clone(),
         &child_chat_id,
         session,
     )
     .await;
+    assert!(!evicted, "an owned child is not idle");
     start.send(()).unwrap();
 
-    let done = wait_for_generation_end(&app, &completed.agent_id, queued.run_generation).await;
-    assert_eq!(
-        done.status,
-        BgAgentStatus::Completed,
-        "the accepted continuation must run, not fail: {:?}",
-        done.error
-    );
-    assert!(!evicted, "a session held by a queued turn is not idle");
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
     assert_eq!(child.attempts.load(Ordering::SeqCst), 2);
-    assert!(child
-        .resumed_with
-        .lock()
-        .await
-        .iter()
-        .any(|message| message.content.content_text_only() == "Now do the second half."));
 }
 
 #[serial(test_runner)]
 #[tokio::test]
-async fn reconciled_recovery_is_not_failed_by_a_goal_nudge_while_queued() {
+async fn reconciled_recovery_runs_on_the_child_it_owns() {
     let fixture = repo_fixture().await;
     let app = fixture.app.clone();
-    let parent_id = "queued-recovery-goal-parent";
+    let parent_id = "owned-recovery-goal-parent";
     install_parent(&fixture, parent_id).await;
     let child = install_fake_child(FirstRun::DiesMidTool);
     let (failed, session) = stopped_child(&fixture, parent_id, true).await;
@@ -380,25 +515,17 @@ async fn reconciled_recovery_is_not_failed_by_a_goal_nudge_while_queued() {
         "Inspect the interrupted rebase before continuing.",
         true,
     )
-    .await;
+    .await
+    .unwrap();
     let before = goal_surface(&*session.lock().await);
     let outcome =
         dispatch_goal_nudge(app.clone(), session.clone(), GoalNudgeTrigger::Monitor).await;
-    let after = goal_surface(&*session.lock().await);
+    assert_eq!(outcome, GoalNudgeOutcome::Skipped(GoalNudgeSkip::Busy));
+    assert_eq!(goal_surface(&*session.lock().await), before);
     start.send(()).unwrap();
 
-    let done = wait_for_generation_end(&app, &failed.agent_id, queued.run_generation).await;
-    assert_eq!(
-        done.status,
-        BgAgentStatus::Completed,
-        "the accepted recovery must run, not fail: {:?}",
-        done.error
-    );
-    assert_eq!(
-        outcome,
-        GoalNudgeOutcome::Skipped(GoalNudgeSkip::IntentionallyWaiting)
-    );
-    assert_eq!(after, before);
+    let done = generation_ends(&app, &failed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
     let resumed = child.resumed_with.lock().await;
     assert_eq!(
         resumed
@@ -408,244 +535,149 @@ async fn reconciled_recovery_is_not_failed_by_a_goal_nudge_while_queued() {
         1,
         "the interrupted call is reconciled as unknown, not replayed"
     );
-    assert!(resumed
-        .iter()
-        .all(|message| event_source(message) != Some("chat.goal_monitor")));
 }
 
 #[serial(test_runner)]
 #[tokio::test]
-async fn queued_recovery_still_refuses_another_actors_goal_ledger_or_queue_edit() {
-    for edit in ["goal", "ledger", "chat_queue", "parent_mail"] {
-        let fixture = repo_fixture().await;
-        let app = fixture.app.clone();
-        let parent_id = "queued-recovery-edit-parent";
-        install_parent(&fixture, parent_id).await;
-        let child = install_fake_child(FirstRun::DiesMidTool);
-        let (failed, session) = stopped_child(&fixture, parent_id, true).await;
-
-        let (queued, start) = accept_queued_run(
-            &app,
-            parent_id,
-            &failed,
-            "Inspect the interrupted rebase before continuing.",
-            true,
-        )
-        .await;
-        if edit == "parent_mail" {
-            // Routed to the agent registry and mirrored into the child session.
-            crate::agents::delivery::deliver_to_agent(
-                app.clone(),
-                &failed.agent_id,
-                PendingDelivery::new(
-                    vec![ChatMessage::new("user".into(), "Parent note.".into())],
-                    PushMode::Append,
-                    "test",
-                    true,
-                ),
-            )
-            .await
-            .unwrap();
-        } else {
-            let mut live = session.lock().await;
-            match edit {
-                "goal" => assert!(live.goal_set_status(GoalStatus::Paused)),
-                "ledger" => {
-                    live.goal_ledger_append(GoalLedgerOp::NoProgressNoted);
-                }
-                "chat_queue" => {
-                    live.enqueue_delivery(PendingDelivery::new(
-                        vec![ChatMessage::new(
-                            "user".into(),
-                            "typed into the child".into(),
-                        )],
-                        PushMode::Append,
-                        "user",
-                        false,
-                    ))
-                    .unwrap();
-                }
-                _ => unreachable!(),
-            }
-        }
-        start.send(()).unwrap();
-
-        let done = wait_for_generation_end(&app, &failed.agent_id, queued.run_generation).await;
-        assert_eq!(
-            done.status,
-            BgAgentStatus::Failed,
-            "{edit}: {:?}",
-            done.error
-        );
-        let error = done.error.clone().unwrap_or_default();
-        assert!(
-            error.contains("child trajectory changed while resume was queued"),
-            "{edit}: {error}"
-        );
-        assert_eq!(
-            child.attempts.load(Ordering::SeqCst),
-            1,
-            "{edit}: nothing was dispatched"
-        );
-        fixture.app.agent_executions.shutdown().await;
-    }
-}
-
-async fn wait_for_generation(
-    app: &AppState,
-    agent_id: &str,
-    generation: u64,
-    reached: impl Fn(&BackgroundAgent) -> bool,
-) -> BackgroundAgent {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let record = app.agents.get_any(agent_id).await.unwrap();
-            if record.run_generation == generation
-                && (reached(&record) || record.status.is_terminal())
-            {
-                return record;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("queued run did not move")
-}
-
-#[serial(test_runner)]
-#[tokio::test]
-async fn delayed_process_completion_waits_for_the_queued_run_to_lease_the_child() {
-    use crate::exec::{ExecMode, ExecProcessId, ExecStatus, ProcessCompletionEvent};
-    use crate::chat::types::{GoalWait, GoalWaitSubject};
+async fn tool_job_result_in_flight_across_acceptance_is_kept_for_the_run() {
     let fixture = repo_fixture().await;
     let app = fixture.app.clone();
-    let parent_id = "queued-recovery-process-parent";
+    let parent_id = "owned-turn-job-parent";
     install_parent(&fixture, parent_id).await;
-    let child = install_gated_fake_child(FirstRun::DiesMidTool);
-    let (failed, session) = stopped_child(&fixture, parent_id, true).await;
-    assert_eq!(failed.status, BgAgentStatus::Failed);
-    let child_chat_id = failed.child_chat_id.clone().unwrap();
-    let process = GoalWaitSubject::Process {
-        process_id: "late-build".into(),
-    };
-    // The child left a background build running and its goal waiting on it.
-    assert!(session
-        .lock()
-        .await
-        .goal_begin_wait(GoalWait::new(process.clone(), None), 1));
-    let failed = app.agents.get_any(&failed.agent_id).await.unwrap();
+    let child = install_gated_fake_child(FirstRun::LeavesAJobRunning);
+    child.finish_first.add_permits(1024);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let child_chat_id = completed.child_chat_id.clone().unwrap();
+    assert!(has_text(
+        &session.lock().await.messages,
+        "Accepted background tool job"
+    ));
 
-    let (queued, start) = accept_queued_run(
-        &app,
-        parent_id,
-        &failed,
-        "Inspect the interrupted rebase before continuing.",
-        true,
+    // The job the previous run left behind finishes, and the bridge sets out to
+    // deliver its result to the idle child: it has chosen the open chat and is
+    // stopped right before the lock that accepts the result.
+    let (entered, release) = crate::chat::delivery::arm_accept_gate(&child_chat_id);
+    crate::chat::tool_job_delivery::ensure_bridge(&app);
+    child.job_release.notify_one();
+    bounded(
+        "the result is on its way to the idle child",
+        entered.notified(),
     )
     .await;
-    let mut destinations = app.runtime.tool_jobs.delivery_destinations.subscribe();
-    let before = goal_surface(&*session.lock().await);
-    let record_before = app.agents.get_any(&failed.agent_id).await.unwrap();
-    // The build finishes while the accepted run waits for admission.
-    let outcome = crate::chat::notifications::deliver_process_completion(
-        app.clone(),
-        &ProcessCompletionEvent {
-            process_id: ExecProcessId("late-build".into()),
-            chat_id: child_chat_id.clone(),
-            status: ExecStatus::Exited {
-                exit_code: Some(0),
-            },
-            exit_code: Some(0),
-            duration_ms: Some(5),
-            short_description: "late build".into(),
-            mode: ExecMode::Background,
-            push: PushMode::Append,
-        },
-    )
-    .await;
-    assert_eq!(outcome, Ok(crate::chat::types::DeliveryOutcome::Queued));
-    assert_eq!(
-        goal_surface(&*session.lock().await),
-        before,
-        "nothing edits the child the run was accepted on"
+    assert!(!session.lock().await.has_runner_lease());
+
+    // The parent continues the child while the result is in flight.
+    let (queued, start) =
+        accept_queued_run(&app, parent_id, &completed, "Use the job result.", false)
+            .await
+            .unwrap();
+    assert!(
+        session.lock().await.has_runner_lease(),
+        "acceptance owns the child"
     );
-    let record_now = app.agents.get_any(&failed.agent_id).await.unwrap();
-    assert_eq!(record_now.change_seq, record_before.change_seq);
-    assert!(record_now.pending_deliveries.is_empty());
-    start.send(()).unwrap();
-
-    let running = wait_for_generation(&app, &failed.agent_id, queued.run_generation, |record| {
-        record.status == BgAgentStatus::Running
+    release.notify_one();
+    // The result's envelope is taken by the owned child. The fixture publishes
+    // no catalog with the job's tool, so its landing stays withheld and the
+    // envelope waits in the chat for a publication that can clear it.
+    let envelope = bounded("the result reached the owned child", async {
+        loop {
+            let pending = session
+                .lock()
+                .await
+                .pending_deliveries
+                .iter()
+                .find(|delivery| delivery.deferred_job.is_some())
+                .cloned();
+            if let Some(pending) = pending {
+                return pending;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     })
     .await;
-    assert_eq!(
-        running.status,
-        BgAgentStatus::Running,
-        "the accepted recovery must start, not fail: {:?}",
-        running.error
-    );
-    // Once the run owns the child, the held completion and settlement land.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let settled = session.lock().await.goal_wait().is_none();
-            let delivered = app
-                .agents
-                .pending_deliveries(&failed.agent_id)
-                .await
-                .iter()
-                .any(|delivery| delivery.source == "exec.registry");
-            if settled && delivered {
-                break;
-            }
+    let job_id = envelope.deferred_job.as_ref().unwrap().job_id.clone();
+    start.send(()).unwrap();
+
+    // The run starts from the child as it is: the crossing result refuses
+    // nothing, and the start voids nothing (its call stays in the history).
+    bounded("the resumed run started", async {
+        while child.resumed_with.lock().await.is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
-    .await
-    .expect("the held completion reaches the running child");
-    let woke = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if destinations.recv().await.unwrap() == child_chat_id {
-                break;
-            }
-        }
-    })
     .await;
-    assert!(woke.is_ok(), "the job bridge is woken for the leased child");
+    {
+        let resumed = child.resumed_with.lock().await;
+        assert!(has_text(&resumed, "Use the job result."));
+        assert!(resumed
+            .iter()
+            .any(|message| message.message_id == "turn-job-call"));
+    }
+    {
+        let live = session.lock().await;
+        assert!(live.has_runner_lease());
+        assert!(live
+            .pending_deliveries
+            .iter()
+            .any(|pending| pending.id == envelope.id));
+        assert!(!live
+            .dropped_deliveries
+            .iter()
+            .any(|dropped| dropped.id == envelope.id));
+    }
+    assert!(
+        app.runtime
+            .tool_jobs
+            .background_terminal_ref(&child_chat_id, &job_id)
+            .is_some(),
+        "the job still holds the result for the envelope"
+    );
     child.finish_resumed.add_permits(1);
-    let done = wait_for_generation_end(&app, &failed.agent_id, queued.run_generation).await;
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
     assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
 }
 
 #[serial(test_runner)]
 #[tokio::test]
-async fn goal_nudge_that_crosses_a_resume_acceptance_does_not_apply() {
-    use crate::chat::goal_monitor::BEFORE_GOAL_NUDGE_APPLY;
-    use crate::chat::types::GoalBudget;
-    let gcx = crate::global_context::tests::make_test_gcx().await;
-    let workspace = tempfile::tempdir().unwrap();
-    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace.path().to_path_buf()];
-    let app = AppState::from_gcx(gcx).await;
-    let chat_id = format!("crossing-nudge-{}", uuid::Uuid::new_v4());
-    let mut session = ChatSession::new(chat_id.clone());
-    session.add_message(ChatMessage::new("user".into(), "ship the fix".into()));
-    session.add_message(ChatMessage::new("assistant".into(), "done".into()));
-    session.install_goal("agent", "ship the fix", true, GoalBudget::default());
-    stall_for_goal_monitor(&mut session);
-    let session = Arc::new(Mutex::new(session));
-    app.chat
-        .sessions
-        .write()
-        .await
-        .insert(chat_id.clone(), session.clone());
-    let (agent, _, _) = app
+async fn nested_child_completion_is_input_to_its_queued_parent() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "owned-turn-nested-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_gated_fake_child(FirstRun::Answers);
+    child.finish_resumed.add_permits(1024);
+    let handle =
+        crate::agents::spawn::spawn_background_agent(app.clone(), goal_request(parent_id, true))
+            .await
+            .unwrap();
+    let child_chat_id = handle.child_chat_id.clone();
+    // The first run has saved its history and released its lease, but has not
+    // reported its end yet.
+    bounded("the child's first run reached its end", async {
+        loop {
+            let session = app.chat.sessions.read().await.get(&child_chat_id).cloned();
+            if let Some(session) = session {
+                if child.attempts.load(Ordering::SeqCst) == 1
+                    && !session.lock().await.has_runner_lease()
+                {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    // During that run the child launched an agent of its own, with a lane on
+    // its goal, which outlives the run.
+    let (grandchild, _, _) = app
         .agents
         .create(crate::agents::types::CreateAgentRequest {
-            parent_chat_id: "crossing-nudge-parent".into(),
-            parent_root_chat_id: Some("crossing-nudge-parent".into()),
+            parent_chat_id: child_chat_id.clone(),
+            parent_root_chat_id: Some(parent_id.into()),
             parent_tool_call_id: None,
             kind: BgAgentKind::Subagent,
             config_name: "test".into(),
-            title: "crossing nudge".into(),
+            title: "grandchild".into(),
             prompt: "test".into(),
             target_files: vec![],
             model: "test".into(),
@@ -657,145 +689,284 @@ async fn goal_nudge_that_crosses_a_resume_acceptance_does_not_apply() {
         })
         .await
         .unwrap();
-    // The previous run has let go of the session but not yet reported its end:
-    // the nudge's unlocked checks see a live, unleased, unsealed child.
-    app.agents
-        .mark_running(&agent.agent_id, chat_id.clone())
+    let grandchild = app
+        .agents
+        .mark_running(&grandchild.agent_id, "grandchild-chat".into())
         .await
         .unwrap();
+    crate::agents::push::mark_sub_goal_dispatched(&app, &grandchild).await;
+    child.finish_first.add_permits(1);
+    let completed = bounded("the child's first run completed", await_completion(handle)).await;
+    assert_eq!(completed.status, BgAgentStatus::Completed);
+    slot_released(&app, &child_chat_id).await;
+    let completed = app.agents.get_any(&completed.agent_id).await.unwrap();
+    let session = session_of(&app, &child_chat_id).await;
+    let ledger_before = session.lock().await.goal_ledger.len();
 
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let nudge = tokio::spawn(BEFORE_GOAL_NUDGE_APPLY.scope(
-        (entered.clone(), release.clone()),
-        dispatch_goal_nudge(app.clone(), session.clone(), GoalNudgeTrigger::Monitor),
-    ));
-    entered.notified().await;
-    // Meanwhile the run ends and the parent continues the child: the accepted
-    // run holds the chat before it reads the session.
-    let completed = app
+    let (queued, start) = accept_queued_run(
+        &app,
+        parent_id,
+        &completed,
+        "Collect the grandchild.",
+        false,
+    )
+    .await
+    .unwrap();
+    // The grandchild finishes while its parent's run waits for admission: its
+    // report edits the parent's goal lane and its notice goes to the parent.
+    let finished = app
         .agents
         .mark_completed(
-            &agent.agent_id,
+            &grandchild.agent_id,
             crate::agents::types::AgentCompletion {
-                result_summary: "done".into(),
+                result_summary: "grandchild done".into(),
                 edited_files: vec![],
                 diff_summary: None,
                 conflict_summary: None,
-                child_chat_id: Some(chat_id.clone()),
+                child_chat_id: Some("grandchild-chat".into()),
                 deliverable_status: None,
                 handoff: None,
             },
         )
         .await
         .unwrap();
-    let hold = app.agent_executions.hold_chat(&chat_id);
-    app.agents
-        .reopen_for_parent_run(
-            &agent.agent_id,
-            "crossing-nudge-parent",
-            completed.change_seq,
-            false,
-            None,
-        )
-        .await
-        .unwrap();
-    let before = goal_surface(&*session.lock().await);
-    release.notify_one();
-    let outcome = nudge.await.unwrap();
+    bounded(
+        "the grandchild's completion was pushed",
+        crate::agents::push::push_completion_to_parent(app.clone(), &finished),
+    )
+    .await
+    .unwrap();
+    assert!(session.lock().await.goal_ledger.len() > ledger_before);
+    start.send(()).unwrap();
 
-    assert_eq!(
-        outcome,
-        GoalNudgeOutcome::Skipped(GoalNudgeSkip::IntentionallyWaiting)
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+    assert!(
+        has_text(&child.resumed_with.lock().await, "grandchild done"),
+        "the grandchild's completion reaches the parent's accepted run"
     );
-    assert_eq!(goal_surface(&*session.lock().await), before);
-    drop(hold);
 }
 
 #[serial(test_runner)]
 #[tokio::test]
-async fn abandoned_queued_run_hands_its_child_back_to_idle_cleanup() {
+async fn mail_and_chat_deliveries_after_acceptance_are_input_to_the_run() {
+    for delayed_publication in [false, true] {
+        let fixture = repo_fixture().await;
+        let app = fixture.app.clone();
+        let parent_id = "owned-turn-mail-parent";
+        install_parent(&fixture, parent_id).await;
+        let child = install_fake_child(FirstRun::DiesMidTool);
+        let (failed, session) = stopped_child(&fixture, parent_id, false).await;
+        let child_chat_id = failed.child_chat_id.clone().unwrap();
+        let (queued, start) = accept_queued_run(
+            &app,
+            parent_id,
+            &failed,
+            "Inspect the interrupted rebase before continuing.",
+            true,
+        )
+        .await
+        .unwrap();
+        let note = |text: &str| {
+            PendingDelivery::new(
+                vec![ChatMessage::new("user".into(), text.into())],
+                PushMode::Append,
+                "test",
+                true,
+            )
+        };
+        // Addressed to the chat: the delivery hub, which notices use, and the
+        // command facade route it to the agent's durable queue.
+        bounded(
+            "hub delivery",
+            crate::chat::delivery::deliver_to_chat(app.clone(), &child_chat_id, note("Hub note.")),
+        )
+        .await
+        .unwrap();
+        bounded(
+            "facade delivery",
+            app.chat.facade.push_command(
+                &child_chat_id,
+                refact_chat_api::ChatCommand::DeliverMessages {
+                    delivery: note("Facade note."),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        // Queued there, it can be cancelled as usual before the run starts.
+        let withdrawn = note("Withdrawn note.");
+        let withdrawn_id = withdrawn.id.clone();
+        bounded(
+            "withdrawn delivery",
+            crate::chat::delivery::deliver_to_chat(app.clone(), &child_chat_id, withdrawn),
+        )
+        .await
+        .unwrap();
+        bounded(
+            "cancel the queued delivery",
+            crate::chat::delivery::update_pending_delivery_in_chat(
+                app.clone(),
+                &child_chat_id,
+                &withdrawn_id,
+                None,
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+        let queued_ids: Vec<_> = app
+            .agents
+            .pending_deliveries(&failed.agent_id)
+            .await
+            .into_iter()
+            .map(|delivery| delivery.id)
+            .collect();
+        assert_eq!(
+            queued_ids.len(),
+            2,
+            "durable in the agent's queue: {queued_ids:?}"
+        );
+        assert!(session.lock().await.pending_deliveries.is_empty());
+        // Straight into the agent's queue, as the parent's agent_message does,
+        // optionally with its mirror publication held back past the run start.
+        let mail = {
+            let (app, agent_id, delivery) =
+                (app.clone(), failed.agent_id.clone(), note("Parent note."));
+            async move { crate::agents::delivery::deliver_to_agent(app, &agent_id, delivery).await }
+        };
+        if delayed_publication {
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let mail = tokio::spawn(
+                crate::agents::delivery::BEFORE_RUNNER_QUEUE_PUBLICATION
+                    .scope((entered.clone(), release.clone()), mail),
+            );
+            bounded("mail accepted before its publication", entered.notified()).await;
+            start.send(()).unwrap();
+            generation_reaches(&app, &failed.agent_id, queued.run_generation, |record| {
+                record.status == BgAgentStatus::Running
+            })
+            .await;
+            release.notify_one();
+            bounded("mail published", mail).await.unwrap().unwrap();
+        } else {
+            bounded("mail delivery", mail).await.unwrap();
+            start.send(()).unwrap();
+        }
+
+        let done = generation_ends(&app, &failed.agent_id, queued.run_generation).await;
+        assert_eq!(
+            done.status,
+            BgAgentStatus::Completed,
+            "delayed_publication={delayed_publication}: {:?}",
+            done.error
+        );
+        let resumed = child.resumed_with.lock().await;
+        for text in ["Hub note.", "Facade note.", "Parent note."] {
+            assert_eq!(
+                resumed
+                    .iter()
+                    .filter(|message| message.content.content_text_only() == text)
+                    .count(),
+                1,
+                "{text} reaches the run once; delayed_publication={delayed_publication}"
+            );
+        }
+        assert!(
+            !has_text(&resumed, "Withdrawn note."),
+            "delayed_publication={delayed_publication}"
+        );
+        drop(resumed);
+        assert!(app
+            .agents
+            .pending_deliveries(&failed.agent_id)
+            .await
+            .is_empty());
+        fixture.app.agent_executions.shutdown().await;
+    }
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn http_deliver_messages_to_an_owned_child_is_refused_like_a_running_one() {
     let fixture = repo_fixture().await;
     let app = fixture.app.clone();
-    let parent_id = "abandoned-turn-idle-parent";
+    let parent_id = "owned-turn-http-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let child_chat_id = completed.child_chat_id.clone().unwrap();
+    let (queued, start) = accept_queued_run(
+        &app,
+        parent_id,
+        &completed,
+        "Now do the second half.",
+        false,
+    )
+    .await
+    .unwrap();
+    let body = serde_json::json!({
+        "client_request_id": "http-note-1",
+        "type": "deliver_messages",
+        "delivery": PendingDelivery::new(
+            vec![ChatMessage::new("user".into(), "HTTP note.".into())],
+            PushMode::Append,
+            "user",
+            true,
+        ),
+    });
+    let refused = bounded(
+        "the chat command was answered",
+        crate::chat::handle_v1_chat_command(
+            axum::extract::State(app.clone()),
+            axum::extract::Path(child_chat_id.clone()),
+            axum::body::Bytes::from(serde_json::to_vec(&body).unwrap()),
+        ),
+    )
+    .await
+    .expect_err("the chat's command surface refuses an owned child");
+    assert_eq!(refused.status_code, axum::http::StatusCode::CONFLICT);
+    assert!(
+        refused
+            .message
+            .contains("Background runner owns this conversation"),
+        "{}",
+        refused.message
+    );
+    // Refused outright: nothing was kept anywhere, in memory or on disk.
+    assert!(app
+        .agents
+        .pending_deliveries(&completed.agent_id)
+        .await
+        .is_empty());
+    {
+        let live = session.lock().await;
+        assert!(live.pending_deliveries.is_empty());
+        assert!(!has_text(&live.messages, "HTTP note."));
+    }
+    start.send(()).unwrap();
+
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+    assert!(!has_text(&child.resumed_with.lock().await, "HTTP note."));
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn idle_cleanup_fence_never_cancels_an_accepted_runs_jobs() {
+    use crate::chat::session_runtime::IDLE_CLEANUP_BEFORE_FENCE;
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "owned-turn-fence-parent";
     install_parent(&fixture, parent_id).await;
     let child = install_fake_child(FirstRun::Answers);
     let (completed, session) = stopped_child(&fixture, parent_id, false).await;
     let child_chat_id = completed.child_chat_id.clone().unwrap();
     crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
-    let (_queued, start) = accept_queued_run(
-        &app,
-        parent_id,
-        &completed,
-        "Now do the second half.",
-        false,
-    )
-    .await;
-    let changed = session.lock().await.state_changed.clone();
-    session.lock().await.last_activity =
-        Instant::now() - crate::chat::types::session_idle_timeout() - Duration::from_secs(1);
-    drop(session);
-    let notified = changed.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-
-    // The parent's call never acknowledges: the accepted run ends unstarted.
-    drop(start);
-    // An idle cleanup refused while the run held the chat waits for a state
-    // change; the released hold must be one, or it waits forever.
-    tokio::time::timeout(Duration::from_secs(10), notified)
-        .await
-        .expect("releasing the hold wakes the child's idle cleanup");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while app.agent_executions.chat_held(&child_chat_id)
-            || app.agent_executions.task_active(&child_chat_id)
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let session = app
-        .chat
-        .sessions
-        .read()
-        .await
-        .get(&child_chat_id)
-        .cloned()
-        .unwrap();
-    assert!(
-        crate::chat::session_runtime::cleanup_idle_session_for_test(
-            app.clone(),
-            &child_chat_id,
-            session,
-        )
-        .await
-    );
-    assert!(!app.chat.sessions.read().await.contains_key(&child_chat_id));
-    assert_eq!(child.attempts.load(Ordering::SeqCst), 1);
-}
-
-#[serial(test_runner)]
-#[tokio::test]
-async fn idle_cleanup_never_fences_the_jobs_of_a_held_child() {
-    let fixture = repo_fixture().await;
-    let app = fixture.app.clone();
-    let parent_id = "held-turn-jobs-parent";
-    install_parent(&fixture, parent_id).await;
-    let _child = install_fake_child(FirstRun::Answers);
-    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
-    let child_chat_id = completed.child_chat_id.clone().unwrap();
-    crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
-    let (_queued, start) = accept_queued_run(
-        &app,
-        parent_id,
-        &completed,
-        "Now do the second half.",
-        false,
-    )
-    .await;
+    idle_for_cleanup(&mut *session.lock().await);
     // A job the child started is still running in its scope.
-    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
     let job = app
         .runtime
         .tool_jobs
@@ -805,10 +976,72 @@ async fn idle_cleanup_never_fences_the_jobs_of_a_held_child() {
             cancel.clone(),
         )
         .unwrap();
-    session.lock().await.last_activity =
-        Instant::now() - crate::chat::types::session_idle_timeout() - Duration::from_secs(1);
-    let cleaned = tokio::time::timeout(
-        Duration::from_secs(5),
+
+    // The idle cleanup decided the child is idle and is about to fence it.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let cleanup = {
+        let (app, chat_id) = (app.clone(), child_chat_id.clone());
+        tokio::spawn(IDLE_CLEANUP_BEFORE_FENCE.scope(
+            (entered.clone(), release.clone()),
+            async move {
+                crate::chat::session_runtime::cleanup_idle_session_for_test(app, &chat_id, session)
+                    .await
+            },
+        ))
+    };
+    bounded("cleanup reached its fence", entered.notified()).await;
+    // A continue issued now is refused up front: nothing is accepted that the
+    // fence could then take its jobs from.
+    let refused = accept_queued_run(&app, parent_id, &completed, "Too early.", false)
+        .await
+        .expect_err("a chat being fenced cannot be taken");
+    assert!(refused.contains("busy"), "{refused}");
+    assert_eq!(
+        app.agents
+            .get_any(&completed.agent_id)
+            .await
+            .unwrap()
+            .change_seq,
+        completed.change_seq,
+        "a refused acceptance leaves the record as inspected"
+    );
+    release.notify_one();
+    bounded("fence asked the idle chat's job to stop", async {
+        while !cancel.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    drop(job);
+    assert!(bounded("cleanup finished", cleanup).await.unwrap());
+
+    // The retried continue takes the unloaded child from its saved trajectory,
+    // and a cleanup now finds it owned and leaves it, and its jobs, alone.
+    let (queued, start) = accept_queued_run(
+        &app,
+        parent_id,
+        &completed,
+        "Now do the second half.",
+        false,
+    )
+    .await
+    .unwrap();
+    let session = session_of(&app, &child_chat_id).await;
+    assert!(session.lock().await.has_runner_lease());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let job = app
+        .runtime
+        .tool_jobs
+        .scopes
+        .acquire(
+            &[app.runtime.tool_jobs.chat_scope_key(&child_chat_id)],
+            cancel.clone(),
+        )
+        .unwrap();
+    idle_for_cleanup(&mut *session.lock().await);
+    let cleaned = bounded(
+        "cleanup of an owned child",
         crate::chat::session_runtime::cleanup_idle_session_for_test(
             app.clone(),
             &child_chat_id,
@@ -816,15 +1049,192 @@ async fn idle_cleanup_never_fences_the_jobs_of_a_held_child() {
         ),
     )
     .await;
-    assert_eq!(
-        cleaned,
-        Ok(false),
-        "a held child is left alone, without fencing"
-    );
+    assert!(!cleaned);
     assert!(
         !cancel.load(Ordering::SeqCst),
-        "the held child's job was not asked to stop"
+        "an owned child's job is not fenced"
     );
     drop(job);
+    start.send(()).unwrap();
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+    assert_eq!(child.attempts.load(Ordering::SeqCst), 2);
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn a_goal_paused_after_acceptance_still_refuses_the_run() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "owned-turn-pause-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_fake_child(FirstRun::DiesMidTool);
+    let (failed, session) = stopped_child(&fixture, parent_id, true).await;
+    let (queued, start) = accept_queued_run(
+        &app,
+        parent_id,
+        &failed,
+        "Inspect the interrupted rebase before continuing.",
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(session.lock().await.goal_set_status(GoalStatus::Paused));
+    start.send(()).unwrap();
+
+    let done = generation_ends(&app, &failed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Failed);
+    let error = done.error.unwrap_or_default();
+    assert!(error.contains("paused or stopped"), "{error}");
+    assert_eq!(
+        child.attempts.load(Ordering::SeqCst),
+        1,
+        "nothing was dispatched"
+    );
+    assert!(
+        !session.lock().await.has_runner_lease(),
+        "a refused run releases the child"
+    );
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn a_second_continue_from_the_same_inspect_is_refused() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "owned-turn-cas-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let (queued, start) = accept_queued_run(&app, parent_id, &completed, "First follow-up.", false)
+        .await
+        .unwrap();
+    let moved = app.agents.get_any(&completed.agent_id).await.unwrap();
+    let refused = accept_queued_run(&app, parent_id, &completed, "Second follow-up.", false)
+        .await
+        .expect_err("the record moved since that inspect");
+    assert!(refused.contains("does not match"), "{refused}");
+    let after = app.agents.get_any(&completed.agent_id).await.unwrap();
+    assert_eq!(
+        after.change_seq, moved.change_seq,
+        "a refusal changes nothing"
+    );
+    assert_eq!(after.run_generation, queued.run_generation);
+    assert!(
+        session.lock().await.has_runner_lease(),
+        "the accepted run keeps the child"
+    );
+    start.send(()).unwrap();
+
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+    let resumed = child.resumed_with.lock().await;
+    assert!(has_text(&resumed, "First follow-up."));
+    assert!(!has_text(&resumed, "Second follow-up."));
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn cancelling_a_queued_run_frees_its_child_and_keeps_its_mail() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "owned-turn-cancel-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let child_chat_id = completed.child_chat_id.clone().unwrap();
+    let (queued, start) = accept_queued_run(&app, parent_id, &completed, "Cancelled turn.", false)
+        .await
+        .unwrap();
+    let mail = PendingDelivery::new(
+        vec![ChatMessage::new("user".into(), "Kept note.".into())],
+        PushMode::Append,
+        "test",
+        true,
+    );
+    bounded(
+        "mail to the queued run",
+        crate::agents::delivery::deliver_to_agent(app.clone(), &completed.agent_id, mail),
+    )
+    .await
+    .unwrap();
+    bounded(
+        "cancel the queued run",
+        app.agents.cancel(
+            parent_id,
+            &completed.agent_id,
+            Some("changed course".into()),
+        ),
+    )
+    .await
+    .unwrap();
+    let cancelled = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(cancelled.status, BgAgentStatus::Cancelled);
+    slot_released(&app, &child_chat_id).await;
     drop(start);
+    {
+        let live = session.lock().await;
+        assert!(
+            !live.has_runner_lease(),
+            "the cancelled run released the child"
+        );
+        assert!(
+            !has_text(&live.messages, "Cancelled turn."),
+            "it never started"
+        );
+    }
+
+    let cancelled = app.agents.get_any(&completed.agent_id).await.unwrap();
+    let (again, start) = accept_queued_run(&app, parent_id, &cancelled, "Second try.", false)
+        .await
+        .unwrap();
+    start.send(()).unwrap();
+    let done = generation_ends(&app, &completed.agent_id, again.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+    assert_eq!(
+        child.attempts.load(Ordering::SeqCst),
+        2,
+        "the cancelled run never dispatched"
+    );
+    let resumed = child.resumed_with.lock().await;
+    assert!(
+        has_text(&resumed, "Kept note."),
+        "mail to the cancelled run is kept for the next"
+    );
+    assert!(has_text(&resumed, "Second try."));
+    assert!(!has_text(&resumed, "Cancelled turn."));
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn a_panic_before_the_run_starts_frees_the_child_and_settles_the_record() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "owned-turn-panic-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let child_chat_id = completed.child_chat_id.clone().unwrap();
+    let (queued, start) = accept_queued_run(&app, parent_id, &completed, "Never runs.", false)
+        .await
+        .unwrap();
+    crate::agents::spawn::panic_before_resumed_start(&completed.agent_id);
+    start.send(()).unwrap();
+
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Failed);
+    let error = done.error.unwrap_or_default();
+    assert!(error.contains("panicked"), "{error}");
+    slot_released(&app, &child_chat_id).await;
+    bounded("the panicked run released the child", async {
+        while session.lock().await.has_runner_lease() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        child.attempts.load(Ordering::SeqCst),
+        1,
+        "nothing was dispatched"
+    );
 }

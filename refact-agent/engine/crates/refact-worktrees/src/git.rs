@@ -3359,8 +3359,15 @@ mod operation_custody_tests {
         std::fs::write(source.join("shared.txt"), "main\n").unwrap();
         git(&source, &["commit", "-am", "main"]);
         let checkout = temp.path().join("agent");
-        git(&source, &["worktree", "add", checkout.to_str().unwrap(), "agent"]);
-        for (file, text) in [("own.txt", "own\n"), ("shared.txt", "agent\n"), ("shared.txt", "agent again\n")] {
+        git(
+            &source,
+            &["worktree", "add", checkout.to_str().unwrap(), "agent"],
+        );
+        for (file, text) in [
+            ("own.txt", "own\n"),
+            ("shared.txt", "agent\n"),
+            ("shared.txt", "agent again\n"),
+        ] {
             std::fs::write(checkout.join(file), text).unwrap();
             git(&checkout, &["add", "."]);
             git(&checkout, &["commit", "-m", text.trim()]);
@@ -3378,18 +3385,47 @@ mod operation_custody_tests {
         let (_temp, source, checkout) = linked_agent_worktree();
         assert_eq!(state(&checkout), (None, Some("agent".into())));
         let cases: [(&[&str], &[&str], GitOperation, bool); 5] = [
-            (&["rebase", "--exec", "false", "HEAD~1"], &["rebase", "--abort"], GitOperation::Rebase, true),
-            (&["merge", "main"], &["merge", "--abort"], GitOperation::Merge, false),
-            (&["cherry-pick", "main"], &["cherry-pick", "--abort"], GitOperation::CherryPick, false),
-            (&["revert", "--no-edit", "HEAD~1"], &["revert", "--abort"], GitOperation::Revert, false),
-            (&["bisect", "start", "HEAD", "HEAD~3"], &["bisect", "reset"], GitOperation::Bisect, true),
+            (
+                &["rebase", "--exec", "false", "HEAD~1"],
+                &["rebase", "--abort"],
+                GitOperation::Rebase,
+                true,
+            ),
+            (
+                &["merge", "main"],
+                &["merge", "--abort"],
+                GitOperation::Merge,
+                false,
+            ),
+            (
+                &["cherry-pick", "main"],
+                &["cherry-pick", "--abort"],
+                GitOperation::CherryPick,
+                false,
+            ),
+            (
+                &["revert", "--no-edit", "HEAD~1"],
+                &["revert", "--abort"],
+                GitOperation::Revert,
+                false,
+            ),
+            (
+                &["bisect", "start", "HEAD", "HEAD~3"],
+                &["bisect", "reset"],
+                GitOperation::Bisect,
+                true,
+            ),
         ];
         for (start, leave, operation, detaches) in cases {
             let _ = run_git(&checkout, start);
             let (found, branch) = state(&checkout);
             assert_eq!(found, Some(operation), "{start:?}");
             assert_eq!(branch.is_none(), detaches, "{start:?}");
-            assert_eq!(state(&source), (None, Some("main".into())), "{start:?} is not the source's");
+            assert_eq!(
+                state(&source),
+                (None, Some("main".into())),
+                "{start:?} is not the source's"
+            );
             git(&checkout, leave);
             assert_eq!(state(&checkout), (None, Some("agent".into())), "{leave:?}");
         }
@@ -3399,13 +3435,20 @@ mod operation_custody_tests {
     fn progress_custody_defers_only_a_detached_head_inside_an_operation() {
         let (_temp, _source, checkout) = linked_agent_worktree();
         let check = |root: &Path| {
-            ensure_repo_on_branch_or_operation(&discover_repo(root).unwrap(), "Source worktree", "agent")
+            ensure_repo_on_branch_or_operation(
+                &discover_repo(root).unwrap(),
+                "Source worktree",
+                "agent",
+            )
         };
         assert_eq!(check(&checkout), Ok(None));
 
         assert!(run_git(&checkout, &["rebase", "--exec", "false", "HEAD~1"]).is_err());
         let deferred = check(&checkout).unwrap().expect("deferred while rebasing");
-        assert!(deferred.contains("detached HEAD") && deferred.contains("rebase"), "{deferred}");
+        assert!(
+            deferred.contains("detached HEAD") && deferred.contains("rebase"),
+            "{deferred}"
+        );
         assert!(deferred.contains("'agent'"), "{deferred}");
         // A merge or pick started from that detached stop is in progress too.
         assert!(run_git(&checkout, &["cherry-pick", "main"]).is_err());
@@ -3414,7 +3457,9 @@ mod operation_custody_tests {
         git(&checkout, &["rebase", "--abort"]);
 
         git(&checkout, &["bisect", "start", "HEAD", "HEAD~3"]);
-        assert!(check(&checkout).unwrap().is_some_and(|w| w.contains("bisect")));
+        assert!(check(&checkout)
+            .unwrap()
+            .is_some_and(|w| w.contains("bisect")));
         git(&checkout, &["bisect", "reset"]);
 
         // On its branch mid-merge there is nothing to defer.
@@ -3435,7 +3480,11 @@ mod operation_custody_tests {
     fn progress_custody_needs_the_operation_to_come_from_the_registered_branch() {
         let (_temp, _source, checkout) = linked_agent_worktree();
         let check = |root: &Path| {
-            ensure_repo_on_branch_or_operation(&discover_repo(root).unwrap(), "Source worktree", "agent")
+            ensure_repo_on_branch_or_operation(
+                &discover_repo(root).unwrap(),
+                "Source worktree",
+                "agent",
+            )
         };
         let refused = |root: &Path| {
             let error = check(root).unwrap_err();
@@ -3450,10 +3499,17 @@ mod operation_custody_tests {
         git(&checkout, &["add", "."]);
         git(&checkout, &["commit", "-m", "elsewhere"]);
         git(&checkout, &["checkout", "agent"]);
-        assert!(run_git(&checkout, &["rebase", "--exec", "false", "agent", "elsewhere"]).is_err());
+        assert!(run_git(
+            &checkout,
+            &["rebase", "--exec", "false", "agent", "elsewhere"]
+        )
+        .is_err());
         let repo = discover_repo(&checkout).unwrap();
         assert_eq!(operation_in_progress(&repo), Some(GitOperation::Rebase));
-        assert_eq!(operation_origin_branch(&repo, GitOperation::Rebase).as_deref(), Some("elsewhere"));
+        assert_eq!(
+            operation_origin_branch(&repo, GitOperation::Rebase).as_deref(),
+            Some("elsewhere")
+        );
         refused(&checkout);
         git(&checkout, &["rebase", "--abort"]);
         git(&checkout, &["checkout", "agent"]);
@@ -3466,14 +3522,21 @@ mod operation_custody_tests {
 
         // Detached merges, picks and reverts record no branch at all.
         assert!(run_git(&checkout, &["merge", "main"]).is_err());
-        assert_eq!(operation_in_progress(&discover_repo(&checkout).unwrap()), Some(GitOperation::Merge));
+        assert_eq!(
+            operation_in_progress(&discover_repo(&checkout).unwrap()),
+            Some(GitOperation::Merge)
+        );
         refused(&checkout);
         git(&checkout, &["merge", "--abort"]);
 
         // Hand-made markers prove nothing either.
         std::fs::create_dir_all(git_dir.join("rebase-merge")).unwrap();
         refused(&checkout);
-        std::fs::write(git_dir.join("rebase-merge/head-name"), "refs/heads/elsewhere\n").unwrap();
+        std::fs::write(
+            git_dir.join("rebase-merge/head-name"),
+            "refs/heads/elsewhere\n",
+        )
+        .unwrap();
         refused(&checkout);
         std::fs::remove_dir_all(git_dir.join("rebase-merge")).unwrap();
         let head = git(&checkout, &["rev-parse", "HEAD"]);
@@ -3486,16 +3549,90 @@ mod operation_custody_tests {
     }
 
     #[test]
+    fn progress_custody_covers_the_apply_backend_and_mailbox_application() {
+        let (temp, _source, checkout) = linked_agent_worktree();
+        let check = |root: &Path| {
+            ensure_repo_on_branch_or_operation(
+                &discover_repo(root).unwrap(),
+                "Source worktree",
+                "agent",
+            )
+        };
+
+        // The apply backend records the rebased branch in `rebase-apply/head-name`.
+        assert!(run_git(&checkout, &["rebase", "--apply", "main"]).is_err());
+        assert_eq!(state(&checkout), (Some(GitOperation::Rebase), None));
+        let repo = discover_repo(&checkout).unwrap();
+        assert_eq!(
+            operation_origin_branch(&repo, GitOperation::Rebase).as_deref(),
+            Some("agent")
+        );
+        let deferred = check(&checkout)
+            .unwrap()
+            .expect("deferred while rebasing with the apply backend");
+        assert!(
+            deferred.contains("rebase") && deferred.contains("'agent'"),
+            "{deferred}"
+        );
+        git(&checkout, &["rebase", "--abort"]);
+        assert_eq!(state(&checkout), (None, Some("agent".into())));
+
+        // The same backend rebasing another branch proves nothing about this one.
+        git(&checkout, &["branch", "elsewhere", "HEAD~1"]);
+        assert!(run_git(&checkout, &["rebase", "--apply", "main", "elsewhere"]).is_err());
+        let repo = discover_repo(&checkout).unwrap();
+        assert_eq!(
+            operation_origin_branch(&repo, GitOperation::Rebase).as_deref(),
+            Some("elsewhere")
+        );
+        assert!(check(&checkout).unwrap_err().contains("detached HEAD"));
+        git(&checkout, &["rebase", "--abort"]);
+        git(&checkout, &["checkout", "agent"]);
+
+        // `git am` applies onto the checked-out branch: there is nothing to defer.
+        let mailbox = temp.path().join("main.mbox");
+        std::fs::write(
+            &mailbox,
+            git(&checkout, &["format-patch", "-1", "main", "--stdout"]),
+        )
+        .unwrap();
+        let mailbox = mailbox.to_str().unwrap();
+        assert!(run_git(&checkout, &["am", mailbox]).is_err());
+        assert_eq!(
+            state(&checkout),
+            (Some(GitOperation::ApplyMailbox), Some("agent".into()))
+        );
+        assert_eq!(check(&checkout), Ok(None));
+        git(&checkout, &["am", "--abort"]);
+
+        // Started from a detached HEAD, `am` records no branch and is refused.
+        git(&checkout, &["checkout", "--detach"]);
+        assert!(run_git(&checkout, &["am", mailbox]).is_err());
+        assert_eq!(state(&checkout), (Some(GitOperation::ApplyMailbox), None));
+        assert!(check(&checkout).unwrap_err().contains("detached HEAD"));
+        git(&checkout, &["am", "--abort"]);
+        git(&checkout, &["checkout", "agent"]);
+        assert_eq!(check(&checkout), Ok(None));
+    }
+
+    #[test]
     fn finishing_custody_refuses_off_branch_checkouts_with_the_way_back() {
         let (_temp, _source, checkout) = linked_agent_worktree();
         let check = |root: &Path| {
-            ensure_repo_on_branch_to_finish(&discover_repo(root).unwrap(), "Source worktree", "agent")
+            ensure_repo_on_branch_to_finish(
+                &discover_repo(root).unwrap(),
+                "Source worktree",
+                "agent",
+            )
         };
         assert_eq!(check(&checkout), Ok(()));
 
         assert!(run_git(&checkout, &["rebase", "--exec", "false", "HEAD~1"]).is_err());
         let rebasing = check(&checkout).unwrap_err();
-        assert!(rebasing.starts_with("Source worktree is checked out on detached HEAD"), "{rebasing}");
+        assert!(
+            rebasing.starts_with("Source worktree is checked out on detached HEAD"),
+            "{rebasing}"
+        );
         assert!(
             rebasing.contains("git rebase --continue") && rebasing.contains("git rebase --abort"),
             "{rebasing}"
@@ -3507,6 +3644,9 @@ mod operation_custody_tests {
         assert!(detached.contains("Check out 'agent' again"), "{detached}");
         git(&checkout, &["checkout", "-b", "other"]);
         let other = check(&checkout).unwrap_err();
-        assert!(other.contains("different branch 'other'") && other.contains("git switch agent"), "{other}");
+        assert!(
+            other.contains("different branch 'other'") && other.contains("git switch agent"),
+            "{other}"
+        );
     }
 }

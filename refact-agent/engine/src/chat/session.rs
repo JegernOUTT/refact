@@ -2306,7 +2306,7 @@ impl ChatSession {
         refact_chat_api::status_changed_since(&self.goal_ledger, seq)
     }
 
-    pub(super) fn clear_delivery_wake_sources(&mut self) {
+    pub(crate) fn clear_delivery_wake_sources(&mut self) {
         self.delivery_wake_sources.clear();
         self.landed_goal_wake = None;
     }
