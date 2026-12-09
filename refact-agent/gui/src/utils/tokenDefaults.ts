@@ -2,7 +2,7 @@
 export const DEFAULT_OUTPUT_TOKENS = 32768;
 
 /** Share of the effective context window where automatic compression starts. */
-export const DEFAULT_AUTO_COMPRESSION_CAP_PERCENT = 80;
+export const DEFAULT_AUTO_COMPRESSION_CAP_PERCENT = 60;
 
 /** Output slider ceiling for models that do not declare an output limit. */
 export const UNKNOWN_MODEL_MAX_OUTPUT_TOKENS = 16384;

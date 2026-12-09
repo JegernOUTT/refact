@@ -613,14 +613,14 @@ async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
         "data: [DONE]\n\n",
     );
-    // An unset cap is 80% of the 64,000 window (51,200): 55,000 reported input
-    // compacts there but would not at 90% (57,600) or at the window itself.
+    // An unset cap is 60% of the 64,000 window (38,400): 42,000 reported input
+    // compacts there but would not at 80% (51,200) or at the window itself.
     for (label, cap, reported, confirmed, stale, compacts) in [
         ("fresh", Some(30_000), 31_000, true, false, true),
         ("stale", Some(30_000), 31_000, true, true, false),
         ("restored", Some(30_000), 31_000, false, false, false),
-        ("default cap", None, 55_000, true, false, true),
-        ("below default cap", None, 46_000, true, false, false),
+        ("default cap", None, 42_000, true, false, true),
+        ("below default cap", None, 35_000, true, false, false),
         ("reply crosses cap", Some(30_000), 29_800, true, false, true),
         ("exactly at cap", Some(30_000), 29_600, true, false, false),
         ("only local estimate crosses cap", Some(2_000), 1_000, true, false, false),

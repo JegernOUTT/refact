@@ -5598,6 +5598,12 @@
             "minimum": 1,
             "description": "Optional child context limit in tokens, at most the selected model's window. Omit to inherit the parent's raw cap, clamped to the child window for requests."
           },
+          "auto_compression_cap_percent": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 100,
+            "description": "Share of the child's effective context window (its model window, bounded by context_tokens_cap) at which automatic compression starts. Omit for the default 60%; the parent's own cap is never copied."
+          },
           "temperature": {
             "type": "number",
             "description": "Override the inherited parent value.",

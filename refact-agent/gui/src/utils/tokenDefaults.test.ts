@@ -27,13 +27,13 @@ describe("tokenDefaults", () => {
   });
 
   test.each([
-    [200_000, 160_000],
-    [100_001, 80_000],
-    [8192, 6553],
-    [512, 409],
-    [19, 15],
+    [200_000, 120_000],
+    [100_001, 60_000],
+    [8192, 4915],
+    [512, 307],
+    [19, 11],
     [1, 0],
-  ])("compression cap for a %d window floors 80%% to %d", (window, cap) => {
+  ])("compression cap for a %d window floors 60%% to %d", (window, cap) => {
     expect(defaultAutoCompressionCap(window)).toBe(cap);
   });
 });

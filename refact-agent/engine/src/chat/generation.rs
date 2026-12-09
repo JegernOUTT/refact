@@ -10019,13 +10019,13 @@ mod tests {
         )
         .await
         .is_ok());
-        assert_eq!(thread.auto_compression_cap, Some(80_000));
+        assert_eq!(thread.auto_compression_cap, Some(60_000));
         assert!(!thread.auto_compression_cap_pending);
         crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let restored = crate::chat::trajectories::load_trajectory_for_chat(gcx, &thread.id)
             .await
             .unwrap();
-        assert_eq!(restored.thread.auto_compression_cap, Some(80_000));
+        assert_eq!(restored.thread.auto_compression_cap, Some(60_000));
         assert!(!restored.thread.auto_compression_cap_pending);
         assert!(session.lock().await.draft_message.is_none());
     }

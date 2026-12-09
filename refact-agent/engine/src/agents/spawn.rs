@@ -857,6 +857,8 @@ pub struct LaunchEffective {
     pub model: String,
     pub context_tokens_cap: Option<usize>,
     pub n_ctx: usize,
+    /// Proactive compression threshold the child thread starts with.
+    pub auto_compression_cap: Option<usize>,
     pub mode: String,
     pub tools: crate::subchat::ToolsPolicy,
     pub max_steps: Option<usize>,
@@ -1035,6 +1037,7 @@ pub async fn preview_launch(app: &AppState, req: &SpawnRequest) -> Result<Launch
         revision: prepared.revision,
         context_tokens_cap: config.context_tokens_cap(),
         n_ctx: config.n_ctx,
+        auto_compression_cap: crate::subchat::launch_auto_compression_cap(&config),
         model: config.model,
         mode: config.mode,
         tools: config.tools,

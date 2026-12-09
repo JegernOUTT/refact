@@ -229,7 +229,8 @@ trajectory immediately and auto-pushes completion. Omitted prompt, tools and raw
 parent chat, not `subagent.yaml`; explicit parameters override them. `system_prompt` replaces only the
 system text, preserving allowlisted project context. Approval overrides may only narrow parent flags.
 The child coordination toolset is always added; explicit `tools` must fit the parent ceiling.
-Callers can select `model_type` or `model_name`, install a goal (whose budget controls child steps) and
+The automatic compression cap is not inherited: the child starts at the 60% default of its own window,
+or at the share given by `auto_compression_cap_percent`. Callers can select `model_type` or `model_name`, install a goal (whose budget controls child steps) and
 plan, provide `target_files` collision hints, or request an isolated worktree with optional auto-merge.
 Use the registered agent interaction and lifecycle tools documented in the engine guide; new work must not
 use the retired `delegate` tool. Legacy delegate records remain displayable for trajectory compatibility.
