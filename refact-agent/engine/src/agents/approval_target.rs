@@ -6,7 +6,7 @@ use crate::at_commands::at_commands::AtCommandsContext;
 use crate::chat::types::{ChatSession, SessionState};
 use refact_work_core::PendingApproval;
 
-pub(crate) struct ApprovalTarget {
+pub struct ApprovalTarget {
     pub work_id: String,
     pub chat_id: String,
     pub parent_id: String,
@@ -204,7 +204,7 @@ impl ApprovalTarget {
                     .mark_running(&self.work_id, self.chat_id.clone())
                     .await?
             };
-            super::spawn::emit_background_agent_update(app.clone(), &updated).await;
+            super::updates::emit_background_agent_update(app.clone(), &updated).await;
         }
         Ok(())
     }

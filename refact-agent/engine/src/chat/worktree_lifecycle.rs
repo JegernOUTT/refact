@@ -12,7 +12,7 @@ pub struct AttachmentTransitionGuard {
 }
 
 impl AttachmentTransitionGuard {
-    pub(crate) fn is_for(&self, session: &Arc<AsyncMutex<ChatSession>>) -> bool {
+    pub fn is_for(&self, session: &Arc<AsyncMutex<ChatSession>>) -> bool {
         Arc::ptr_eq(&self.session, session)
     }
 }
@@ -170,7 +170,7 @@ pub(crate) fn has_managed_task_binding(thread: &ThreadParams) -> bool {
             .is_some_and(|worktree| worktree.kind == "task_agent")
 }
 
-pub(crate) async fn check_managed_attachment(
+pub async fn check_managed_attachment(
     app: &crate::app_state::AppState,
     chat_id: &str,
     thread: &ThreadParams,
@@ -271,7 +271,7 @@ pub(crate) fn check_idle_attachment(session: &ChatSession) -> Result<(), String>
     Ok(())
 }
 
-pub(crate) fn check_unchanged_attachment(
+pub fn check_unchanged_attachment(
     session: &ChatSession,
     before: &ThreadParams,
 ) -> Result<(), String> {

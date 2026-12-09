@@ -223,7 +223,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let (_temp, app, _task_id, _agent_id, agent, planner) =
-            crate::chat::task_agent_monitor::tests::setup_monitor_case(
+            crate::chat::task_agent_monitor_fixture::setup_monitor_case(
                 "doing",
                 SessionState::Generating,
                 std::time::Duration::ZERO,

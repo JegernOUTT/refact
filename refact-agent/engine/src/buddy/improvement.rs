@@ -497,13 +497,13 @@ pub fn spawn_request(
     record: &CandidateRecord,
     parent_chat_id: String,
     model: String,
-) -> Result<crate::agents::spawn::SpawnRequest, OperatorStoreError> {
+) -> Result<crate::agents::spawn_request::SpawnRequest, OperatorStoreError> {
     if parent_chat_id.trim().is_empty() || model.trim().is_empty() {
         return Err(OperatorStoreError::InvalidInput(
             "explicit parent and model are required; fallback is prohibited",
         ));
     }
-    Ok(crate::agents::spawn::SpawnRequest {
+    Ok(crate::agents::spawn_request::SpawnRequest {
         parent_inherited_launch: None,
         completion_push: Default::default(),
         kind: crate::agents::types::BgAgentKind::Subagent,
@@ -528,12 +528,12 @@ pub fn spawn_request(
         context_tokens_cap: None,
         goal: None,
         plan: None,
-        worktree_mode: crate::agents::spawn::SpawnWorktreeMode::Isolated { auto_merge: false },
+        worktree_mode: crate::agents::spawn_request::SpawnWorktreeMode::Isolated { auto_merge: false },
         parent_subchat_tx: None,
         parent_worktree: None,
         parent_task_meta: None,
         native_supervision_guard: None,
         subchat_depth: 0,
-        notify_parent: crate::agents::spawn::NotifyParent::Auto,
+        notify_parent: crate::agents::spawn_request::NotifyParent::Auto,
     })
 }

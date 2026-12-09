@@ -9,13 +9,14 @@ path = "src/lib.rs"
 
 [features]
 default = ["voice"]
-voice = ["refact-lsp/voice", "refact-integrations-rt/voice"]
-bench = ["refact-lsp/bench", "refact-integrations-rt/bench"]
-perf-tests = ["refact-lsp/perf-tests", "refact-integrations-rt/perf-tests"]
+voice = ["refact-lsp/voice", "refact-agents-rt/voice", "refact-integrations-rt/voice"]
+bench = ["refact-lsp/bench", "refact-agents-rt/bench", "refact-integrations-rt/bench"]
+perf-tests = ["refact-lsp/perf-tests", "refact-agents-rt/perf-tests", "refact-integrations-rt/perf-tests"]
 
 [dependencies]
 refact-lsp = { path = "../..", default-features = false }
 refact-agents-core = { path = "../refact-agents-core" }
+refact-agents-rt = { path = "../refact-agents-rt", default-features = false }
 refact-at-web = { path = "../refact-at-web" }
 refact-browser = { path = "../refact-browser" }
 refact-chat-api = { path = "../refact-chat-api" }
@@ -54,6 +55,7 @@ walkdir.workspace = true
 
 [dev-dependencies]
 refact-lsp = { path = "../..", default-features = false, features = ["test-support"] }
+refact-agents-rt = { path = "../refact-agents-rt", default-features = false, features = ["test-support"] }
 refact-llm = { path = "../refact-llm" }
 # Same pinned rev as refact-lsp's dependency.
 rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "e81f92432dd8411ee5f021707e998c4a08e68b12", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }

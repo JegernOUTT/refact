@@ -9,7 +9,7 @@ use crate::tasks::types::{TaskBoard, TaskMeta};
 use crate::tools::tools_description::Tool;
 
 use super::merge_agent_target_checkout_tests::git;
-use super::tool_agent_lifecycle::tests::{args, planner_ccx};
+use super::tool_agent_lifecycle::test_support::{args, planner_ccx};
 use super::tool_task_merge_agent::ToolTaskMergeAgent;
 
 const AGENT: &str = "refact/task/task-1/card/T-1/legacy";

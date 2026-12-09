@@ -3714,7 +3714,7 @@ impl PublishedProvider {
 
 /// Whether a published model can still dispatch: its own authority is unchanged, or the
 /// committed provider still provides it. Never waits and never reads configuration.
-pub(crate) fn committed_model_available(
+pub fn committed_model_available(
     gcx: &crate::global_context::GlobalContext,
     published: &crate::global_context::PublishedChatCaps,
     model: &BaseModelRecord,

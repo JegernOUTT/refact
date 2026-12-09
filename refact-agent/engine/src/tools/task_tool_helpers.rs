@@ -10,6 +10,10 @@ use crate::chat::types::TaskMeta;
 use crate::global_context::{GlobalContext, try_load_caps_quickly_if_not_present};
 use crate::tasks::storage;
 
+/// Status prefix of the update `task_merge_agent` records on a card it merged (moved down from
+/// `tool_task_merge_agent`; the verifier recognises merged cards by it).
+pub const MERGE_AGENT_STATUS_PREFIX: &str = "Merged by planner";
+
 pub fn required_string(args: &HashMap<String, Value>, key: &str) -> Result<String, String> {
     args.get(key)
         .and_then(|value| value.as_str())
@@ -130,7 +134,7 @@ pub(crate) async fn require_agent_task_meta(
     Ok(meta)
 }
 
-pub(crate) async fn preflight_agent_model(
+pub async fn preflight_agent_model(
     gcx: Arc<GlobalContext>,
     model_name: &str,
 ) -> Result<(), String> {
@@ -166,7 +170,7 @@ async fn preflight_agent_model_body(
     ))
 }
 
-pub(crate) async fn wait_for_agent_abort(
+pub async fn wait_for_agent_abort(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
     timeout: std::time::Duration,
@@ -228,18 +232,18 @@ pub(crate) async fn wait_for_agent_abort(
     }
 }
 
-pub(crate) const AGENT_ABORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const AGENT_ABORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) const CANCEL_AGENT_STOP_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(10);
 
-pub(crate) struct AgentStopReport {
+pub struct AgentStopReport {
     pub chat_id: String,
     pub prior_state: refact_runtime_api::SessionState,
     pub result: Result<(), String>,
 }
 
-pub(crate) async fn stop_live_card_sessions(
+pub async fn stop_live_card_sessions(
     gcx: &GlobalContext,
     chat_facade: &dyn refact_runtime_api::ChatSessionFacade,
     task_id: &str,

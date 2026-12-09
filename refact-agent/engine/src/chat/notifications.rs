@@ -160,7 +160,7 @@ pub fn spawn_notification_subscriber(gcx: SharedGlobalContext) -> JoinHandle<()>
     })
 }
 
-pub(crate) async fn stop_sealed_chat_processes(app: &crate::app_state::AppState) {
+pub async fn stop_sealed_chat_processes(app: &crate::app_state::AppState) {
     let mut processes = Vec::new();
     for status in [
         crate::exec::ExecStatusKind::Running,
@@ -194,7 +194,7 @@ pub(crate) async fn stop_sealed_chat_processes(app: &crate::app_state::AppState)
     }
 }
 
-pub(crate) enum ProcessCleanupOwner<'a> {
+pub enum ProcessCleanupOwner<'a> {
     Sealed,
     AgentTerminal {
         agent_id: &'a str,
@@ -206,15 +206,15 @@ pub(crate) enum ProcessCleanupOwner<'a> {
     },
 }
 
-pub(crate) struct ChatProcessCleanup {
+pub struct ChatProcessCleanup {
     chat_id: String,
     reason: crate::agents::seal::SealReason,
     targets: Vec<crate::exec::ExecProcessCleanupTarget>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl ChatProcessCleanup {
-    pub(crate) fn process_ids(&self) -> Vec<crate::exec::ExecProcessId> {
+    pub fn process_ids(&self) -> Vec<crate::exec::ExecProcessId> {
         self.targets
             .iter()
             .map(|target| target.process_id().clone())
@@ -222,7 +222,7 @@ impl ChatProcessCleanup {
     }
 }
 
-pub(crate) async fn prepare_sealed_chat_process_cleanup(
+pub async fn prepare_sealed_chat_process_cleanup(
     app: &crate::app_state::AppState,
     chat_id: &str,
     owner: ProcessCleanupOwner<'_>,
@@ -301,7 +301,7 @@ pub(crate) async fn stop_task_chat_processes(
     }
 }
 
-pub(crate) async fn stop_chat_processes(gcx: &SharedGlobalContext, cleanup: ChatProcessCleanup) {
+pub async fn stop_chat_processes(gcx: &SharedGlobalContext, cleanup: ChatProcessCleanup) {
     for target in cleanup.targets {
         match tokio::time::timeout(
             SEALED_PROCESS_KILL_TIMEOUT,
@@ -322,7 +322,7 @@ pub(crate) async fn stop_chat_processes(gcx: &SharedGlobalContext, cleanup: Chat
     }
 }
 
-pub(crate) async fn handle_process_spawn(gcx: SharedGlobalContext, event: ProcessSpawnEvent) {
+pub async fn handle_process_spawn(gcx: SharedGlobalContext, event: ProcessSpawnEvent) {
     let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
     if let Some(cleanup) =
         prepare_sealed_chat_process_cleanup(&app, &event.chat_id, ProcessCleanupOwner::Sealed).await
@@ -400,7 +400,7 @@ pub(crate) async fn handle_process_completion(
     }
 }
 
-pub(crate) async fn deliver_process_completion(
+pub async fn deliver_process_completion(
     app: crate::app_state::AppState,
     event: &ProcessCompletionEvent,
 ) -> Result<DeliveryOutcome, String> {

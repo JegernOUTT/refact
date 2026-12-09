@@ -11,7 +11,12 @@ use crate::coordination::peer_authority::PeerAuthority;
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static BEFORE_BOUND_RUNNER_ENQUEUE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
-    pub(crate) static BEFORE_RUNNER_QUEUE_PUBLICATION: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+tokio::task_local! {
+    /// Parks an accepted runner delivery before its queue is published to the chat.
+    pub static BEFORE_RUNNER_QUEUE_PUBLICATION: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
 /// Consent is re-checked here, not only when the message was prepared: a grant
@@ -186,7 +191,7 @@ fn validate_runner_delivery(delivery: &PendingDelivery) -> Result<(), String> {
 }
 
 async fn publish_accepted_runner_delivery(app: &AppState, agent_id: &str) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Ok((entered, release)) = BEFORE_RUNNER_QUEUE_PUBLICATION.try_with(Clone::clone) {
         entered.notify_one();
         release.notified().await;
@@ -264,7 +269,7 @@ mod tests {
     async fn runner_publication_does_not_mirror_a_cancelled_snapshot() {
         let chat_id = "runner-mirror-order";
         let (_gcx, app, session, _workspace) =
-            super::super::tests::app_with_parent_session(chat_id).await;
+            crate::agents::test_fixtures::app_with_parent_session(chat_id).await;
         let (record, _, _) = app
             .agents
             .create(CreateAgentRequest {

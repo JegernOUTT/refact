@@ -1,0 +1,52 @@
+[package]
+name = "refact-agents-rt"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "refact_agents_rt"
+path = "src/lib.rs"
+
+[features]
+default = ["voice"]
+voice = ["refact-lsp/voice"]
+bench = ["refact-lsp/bench"]
+perf-tests = ["refact-lsp/perf-tests"]
+# Test helpers other crates' tests use (fixtures, the synthetic test runner); only dev-dependencies
+# turn it on.
+test-support = ["refact-lsp/test-support"]
+
+[dependencies]
+refact-lsp = { path = "../..", default-features = false }
+refact-agents-core = { path = "../refact-agents-core" }
+refact-chat-api = { path = "../refact-chat-api" }
+refact-codewiki = { path = "../refact-codewiki" }
+refact-core = { path = "../refact-core" }
+refact-exec = { path = "../refact-exec" }
+refact-privacy = { path = "../refact-privacy" }
+refact-providers = { path = "../refact-providers" }
+refact-runtime-api = { path = "../refact-runtime-api" }
+refact-tool-api = { path = "../refact-tool-api" }
+refact-work-core = { path = "../refact-work-core" }
+refact-worktrees = { path = "../refact-worktrees" }
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+dunce.workspace = true
+futures.workspace = true
+git2.workspace = true
+hex.workspace = true
+hyper.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7.12", features = ["compat", "rt"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+refact-lsp = { path = "../..", default-features = false, features = ["test-support"] }
+serial_test = "3"

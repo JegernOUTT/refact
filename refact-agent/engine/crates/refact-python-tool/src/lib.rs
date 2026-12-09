@@ -6,7 +6,7 @@
 
 // The moved code keeps its `crate::…` paths: core's modules are visible here under their names.
 pub(crate) use refact_lsp::{
-    agents, app_state, apps, at_commands, buddy, call_validation, caps, chat, codegraph,
+    app_state, apps, at_commands, buddy, call_validation, caps, chat, codegraph,
     coordination, custom_error, exec, ext, file_activity, files_blocklist, files_correction,
     files_in_workspace, host, knowledge, knowledge_graph, llm, memories, privacy,
     runtime_settings, scheduler, stats, subchat, tasks, tool_jobs, version, voice, worktrees,
@@ -14,6 +14,8 @@ pub(crate) use refact_lsp::{
 };
 // Core's HTTP layer and providers with the integration handlers, and the integrations themselves.
 pub(crate) use refact_integrations_rt::{http, integrations, providers};
+// Core's agent modules with the background-agent runtime.
+pub(crate) use refact_agents_rt::agents;
 #[cfg(test)]
 pub(crate) use refact_lsp::{attention, test_paths};
 
@@ -22,9 +24,9 @@ pub mod python_tool;
 mod relocated_tests;
 
 pub mod tools {
-    //! Core's tools, with the Python tool's execution.
+    //! Core's tools and the agent tools, with the Python tool's execution.
+    pub use refact_agents_rt::tools::*;
     pub use refact_integrations_rt::tools::tool_manage_mcp;
-    pub use refact_lsp::tools::*;
     pub mod tool_python;
 }
 
@@ -89,12 +91,14 @@ pub fn install() {
 }
 
 /// What the engines in this crate's tests need from a binary: this crate's runtime, the builtin
-/// tools, without which core cannot build a tool catalog, and the integrations runtime.
+/// tools, without which core cannot build a tool catalog, the integrations runtime and the
+/// background-agent runtime.
 #[cfg(test)]
 pub(crate) fn install_for_tests() {
     install();
     refact_tools::install();
     refact_integrations_rt::install();
+    refact_agents_rt::install();
 }
 
 #[cfg(test)]
@@ -105,10 +109,11 @@ mod install_tests {
         super::install();
         assert_eq!(refact_lsp::wiring::python::require_installed(), Ok(()));
         assert!(refact_lsp::wiring::python::hooks().is_some());
-        // The engine's startup check also needs the builtin tools and the integrations runtime,
-        // which every binary installs.
+        // The engine's startup check also needs the builtin tools, the integrations runtime and
+        // the background-agent runtime, which every binary installs.
         refact_tools::install();
         refact_integrations_rt::install();
+        refact_agents_rt::install();
         assert_eq!(refact_lsp::wiring::require_installed(), Ok(()));
     }
 

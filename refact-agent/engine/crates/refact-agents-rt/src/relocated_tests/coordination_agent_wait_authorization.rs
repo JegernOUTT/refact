@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::at_commands::at_commands::AtCommandsContext;
-use crate::coordination::deadlock_identity_tests::{
+use super::coordination_deadlock_identity::{
     app_with_workspace, create_running_record, parked_run, parked_ticket, work_scope,
 };
 use crate::tools::tool_background_agents::execute_agents_wait;

@@ -886,7 +886,7 @@ pub(crate) struct TrajectoryRepairPatch {
 }
 
 impl LoadedTrajectory {
-    pub(crate) fn bind_resumed_session(&self, session: &mut ChatSession) {
+    pub fn bind_resumed_session(&self, session: &mut ChatSession) {
         session.persistence_binding = Some((self.source_path.clone(), self.source_pin));
         if let Some(metadata) = &self.persistence {
             session.trajectory_version = metadata.version;
@@ -903,7 +903,7 @@ impl LoadedTrajectory {
         }
     }
 
-    pub(crate) fn from_live(session: &ChatSession) -> Self {
+    pub fn from_live(session: &ChatSession) -> Self {
         Self {
             persistence: None,
             source_pin: None,
@@ -2102,7 +2102,7 @@ pub fn new_frozen_request_prefix(
     }
 }
 
-pub(crate) fn new_legacy_incomplete_frozen_request_prefix(
+pub fn new_legacy_incomplete_frozen_request_prefix(
     system_prompt: Option<String>,
 ) -> FrozenRequestPrefix {
     FrozenRequestPrefix {
@@ -4502,7 +4502,7 @@ pub(super) async fn load_goal_source_at(
         .ok_or_else(|| "The saved goal source is unavailable".into())
 }
 
-pub(crate) async fn load_trajectory_for_recovery(
+pub async fn load_trajectory_for_recovery(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
 ) -> Option<LoadedTrajectory> {
@@ -8424,12 +8424,12 @@ async fn process_trajectory_change(gcx: Arc<GlobalContext>, chat_id: &str, is_re
 }
 
 /// What the trajectory watcher does for an external update of `chat_id`'s file.
-#[cfg(test)]
-pub(crate) async fn process_external_trajectory_update_for_test(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn process_external_trajectory_update_for_test(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
 ) {
-    process_trajectory_change(gcx, chat_id, false).await;
+    process_trajectory_change_for_source(gcx, chat_id, false, None).await;
 }
 
 async fn process_trajectory_change_for_source(

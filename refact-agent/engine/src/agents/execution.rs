@@ -224,7 +224,7 @@ impl RunExecution {
         self.inner.wake();
     }
 
-    pub(crate) async fn operations_drained(&self) {
+    pub async fn operations_drained(&self) {
         loop {
             let changed = self.inner.notify.notified();
             tokio::pin!(changed);
@@ -488,7 +488,7 @@ pub struct ExecutionRegistry {
     path_scopes: Mutex<HashMap<String, crate::agents::path_scope::PathScope>>,
     launch_intents: Mutex<HashMap<String, LaunchIntentSlot>>,
     resume_intents: Mutex<std::collections::HashSet<String>>,
-    pub(crate) board_admission_closed: std::sync::atomic::AtomicBool,
+    pub board_admission_closed: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -865,8 +865,8 @@ impl ExecutionRegistry {
             .clear();
     }
 
-    #[cfg(test)]
-    pub(crate) async fn interrupt_tasks_for_test(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn interrupt_tasks_for_test(&self) {
         self.begin_shutdown();
         for task in self
             .tasks

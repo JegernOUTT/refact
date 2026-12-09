@@ -212,7 +212,7 @@ impl ChatSession {
         Arc::new(std::sync::Mutex::new(CompressionCapFence::capture(self)))
     }
 
-    pub(crate) fn settings_revision(&self) -> SettingsRevision {
+    pub fn settings_revision(&self) -> SettingsRevision {
         let mut state = self.settings.lock().unwrap();
         state.observe(&self.thread);
         state.cas.current()

@@ -297,13 +297,13 @@ pub struct ReviewReadinessContinuation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WorkerRestoreAuthority {
+pub enum WorkerRestoreAuthority {
     Current,
     RetiredHistorical,
 }
 
 pub struct ChatSession {
-    pub(crate) worker_restore_authority: WorkerRestoreAuthority,
+    pub worker_restore_authority: WorkerRestoreAuthority,
     pub(crate) settings: std::sync::Mutex<super::handlers::instant_settings::SettingsState>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_queue_capacity: Option<usize>,
@@ -339,9 +339,9 @@ pub struct ChatSession {
     pub(super) persistence_binding: Option<(std::path::PathBuf, super::persistence::FilePin)>,
     pub runtime: RuntimeState,
     pub(crate) planner_pause: Option<PlannerPause>,
-    pub(crate) planner_pause_revision: u64,
-    pub(crate) planner_pause_pending_tools: bool,
-    pub(crate) board_restored_pending_tools: bool,
+    pub planner_pause_revision: u64,
+    pub planner_pause_pending_tools: bool,
+    pub board_restored_pending_tools: bool,
     pub(crate) task_goal_messages: Option<Vec<ChatMessage>>,
     pub(crate) task_goal_partial_write: Option<Arc<crate::tasks::goal::TaskGoalPartialWrite>>,
     pub(super) project_goal_custody: Option<refact_work_core::store::goals::GoalWorkCustody>,
@@ -372,7 +372,7 @@ pub struct ChatSession {
     pub(super) ui_event_tx: broadcast::Sender<Arc<serde_json::Value>>,
     pub(super) ui_history_revision: String,
     pub delivery_capacity: Arc<Notify>,
-    pub(crate) state_changed: Arc<Notify>,
+    pub state_changed: Arc<Notify>,
     pub trajectory_events_tx: Option<broadcast::Sender<super::trajectories::TrajectoryEvent>>,
     pub recent_request_ids: VecDeque<String>,
     pub recent_request_ids_set: HashSet<String>,
@@ -415,7 +415,7 @@ pub struct ChatSession {
     pub(crate) live_diagnostics: super::live_diagnostics::RuntimeDiagnostics,
     pub stream_started_at: Option<Instant>,
     pub confirmation_paused_at: Option<(Instant, HashSet<String>)>,
-    pub(crate) approval_wrapper_calls: HashMap<String, crate::call_validation::ChatToolCall>,
+    pub approval_wrapper_calls: HashMap<String, crate::call_validation::ChatToolCall>,
     pub(crate) automation_approval_receipts:
         HashMap<String, crate::scheduler::automation_approval::AutomationApprovalReceipt>,
     pub(crate) app_workspace_mutation_lock: Arc<AMutex<()>>,

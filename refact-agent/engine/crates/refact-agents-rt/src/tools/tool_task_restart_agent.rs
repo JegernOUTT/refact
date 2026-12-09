@@ -2749,7 +2749,7 @@ mod tests {
             assert_eq!(app.work_scheduler.snapshot().outstanding, 0);
             return;
         }
-        use crate::chat::task_agent_monitor::tests::run_worker_generation_at_stream_claim;
+        use crate::chat::task_agent_monitor_fixture::run_worker_generation_at_stream_claim;
         let mutate_at_claim = async |change_mode| {
             use axum::extract::{Path, State};
 
@@ -2813,7 +2813,7 @@ mod tests {
                     "restart-fixture-regenerate",
                     json!({"type":"regenerate"}),
                 ));
-            crate::chat::task_agent_monitor::tests::run_worker_queue_at_stream_claims(
+            crate::chat::task_agent_monitor_fixture::run_worker_queue_at_stream_claims(
                 app.clone(),
                 seeded.clone(),
                 mutate_at_claim(false),

@@ -22,7 +22,7 @@ use crate::worktrees::service::WorktreeService;
 use refact_chat_api::{ChatCommand, TaskMeta, ThreadParams};
 use crate::worktrees::types::{CreateWorktreeRequest, WorktreeMeta};
 use refact_runtime_api::CreateSessionRequest;
-pub(crate) use crate::tools::task_tool_helpers::{build_agent_thread_params, resolve_agent_model};
+pub use crate::tools::task_tool_helpers::{build_agent_thread_params, resolve_agent_model};
 
 const FILES_TO_OPEN_PER_FILE_LIMIT: usize = 256 * 1024;
 const FILES_TO_OPEN_TOTAL_LIMIT: usize = 1024 * 1024;
@@ -63,7 +63,7 @@ async fn get_task_id(
 }
 
 #[derive(Debug)]
-pub(crate) struct PreparedWorktree {
+pub struct PreparedWorktree {
     meta: WorktreeMeta,
     source: AcceptedAgentSource,
     branch_was_created: bool,
@@ -73,27 +73,27 @@ pub(crate) struct PreparedWorktree {
 }
 
 impl PreparedWorktree {
-    pub(crate) fn branch_name(&self) -> Option<String> {
+    pub fn branch_name(&self) -> Option<String> {
         self.meta.branch.clone()
     }
 
-    pub(crate) fn worktree_name(&self) -> String {
+    pub fn worktree_name(&self) -> String {
         self.meta.id.clone()
     }
 
-    pub(crate) fn worktree_path(&self) -> PathBuf {
+    pub fn worktree_path(&self) -> PathBuf {
         self.meta.root.clone()
     }
 
-    pub(crate) fn source_workspace_root(&self) -> PathBuf {
+    pub fn source_workspace_root(&self) -> PathBuf {
         self.meta.source_workspace_root.clone()
     }
 
-    pub(crate) fn worktree_meta(&self) -> WorktreeMeta {
+    pub fn worktree_meta(&self) -> WorktreeMeta {
         self.meta.clone()
     }
 
-    pub(crate) async fn cleanup_unlinked(self, gcx: Arc<GlobalContext>) {
+    pub async fn cleanup_unlinked(self, gcx: Arc<GlobalContext>) {
         if let Err(error) = self.source.validate(gcx.clone()).await {
             tracing::warn!(%error, "Unlinked task-agent checkout retained; reconciliation required");
             return;
@@ -116,7 +116,7 @@ impl PreparedWorktree {
         tracing::warn!(worktree = %self.meta.id, "Unlinked task-agent checkout retained; cleanup identity could not be verified");
     }
 
-    pub(crate) async fn retain(self, _gcx: Arc<GlobalContext>) {
+    pub async fn retain(self, _gcx: Arc<GlobalContext>) {
         tracing::info!(
             "Retaining worktree '{}' / branch '{}' after spawn failure for inspection.",
             self.worktree_name(),
@@ -153,7 +153,7 @@ fn git_base_at(path: &Path) -> Result<(Option<String>, String), String> {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct AcceptedAgentSource {
+pub struct AcceptedAgentSource {
     root: PathBuf,
     project: String,
     git_dir: PathBuf,
@@ -167,7 +167,7 @@ pub(crate) struct AcceptedAgentSource {
 }
 
 impl AcceptedAgentSource {
-    pub(crate) async fn capture(
+    pub async fn capture(
         gcx: Arc<GlobalContext>,
         root: &Path,
         planner_worktree: Option<&WorktreeMeta>,
@@ -194,15 +194,15 @@ impl AcceptedAgentSource {
         Ok(source)
     }
 
-    pub(crate) fn root(&self) -> &Path {
+    pub fn root(&self) -> &Path {
         &self.root
     }
 
-    pub(crate) fn project(&self) -> &str {
+    pub fn project(&self) -> &str {
         &self.project
     }
 
-    pub(crate) async fn bind_task(
+    pub async fn bind_task(
         mut self,
         gcx: Arc<GlobalContext>,
         task_id: &str,
@@ -212,7 +212,7 @@ impl AcceptedAgentSource {
         Ok(self)
     }
 
-    pub(crate) fn task_binding(
+    pub fn task_binding(
         &self,
         task_id: &str,
     ) -> Result<&storage::TaskDirectoryBinding, String> {
@@ -224,7 +224,7 @@ impl AcceptedAgentSource {
         Ok(binding)
     }
 
-    pub(crate) fn with_attempt(
+    pub fn with_attempt(
         mut self,
         task_id: &str,
         original: &BoardCard,
@@ -247,13 +247,13 @@ impl AcceptedAgentSource {
         Ok(self)
     }
 
-    pub(crate) fn record_pre_session(&self, board: &crate::tasks::types::TaskBoard) {
+    pub fn record_pre_session(&self, board: &crate::tasks::types::TaskBoard) {
         if let Some(attempt) = &self.attempt {
             attempt.record_pre_session(board);
         }
     }
 
-    pub(crate) async fn before_session_creation(
+    pub async fn before_session_creation(
         &self,
         gcx: Arc<GlobalContext>,
         task_id: &str,
@@ -265,7 +265,7 @@ impl AcceptedAgentSource {
             .before_session_creation(&board)
     }
 
-    pub(crate) fn bind_restart_origin(
+    pub fn bind_restart_origin(
         &mut self,
         origin: crate::tasks::types::PreSessionFailure,
     ) -> Result<(), String> {
@@ -276,7 +276,7 @@ impl AcceptedAgentSource {
         Ok(())
     }
 
-    pub(crate) async fn reconcile(
+    pub async fn reconcile(
         &self,
         gcx: Arc<GlobalContext>,
         restore: bool,
@@ -289,7 +289,7 @@ impl AcceptedAgentSource {
         result
     }
 
-    pub(crate) async fn validate_task(
+    pub async fn validate_task(
         &self,
         gcx: Arc<GlobalContext>,
         task_id: &str,
@@ -298,7 +298,7 @@ impl AcceptedAgentSource {
         self.task_binding(task_id).map(|_| ())
     }
 
-    pub(crate) async fn validate(&self, gcx: Arc<GlobalContext>) -> Result<(), String> {
+    pub async fn validate(&self, gcx: Arc<GlobalContext>) -> Result<(), String> {
         let current = crate::coordination::roots::resolve_source_workspace_root(
             gcx.clone(),
             Some(&self.root.to_string_lossy()),
@@ -635,7 +635,7 @@ fn find_abandoned_worktrees(
     Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
 }
 
-pub(crate) async fn scoped_worktree_gate(
+pub async fn scoped_worktree_gate(
     board: &crate::tasks::types::TaskBoard,
     card_id: &str,
     root: &Path,
@@ -687,7 +687,7 @@ pub(crate) async fn scoped_worktree_gate(
     .map_err(|error| format!("Task worktree spawn check failed: {error}"))?
 }
 
-pub(crate) async fn prepare_agent_worktree(
+pub async fn prepare_agent_worktree(
     gcx: Arc<GlobalContext>,
     source: &AcceptedAgentSource,
     task_meta: &StoredTaskMeta,
@@ -709,7 +709,7 @@ pub(crate) async fn prepare_agent_worktree(
     .await
 }
 
-pub(crate) async fn prepare_agent_worktree_with_suffix(
+pub async fn prepare_agent_worktree_with_suffix(
     gcx: Arc<GlobalContext>,
     source: &AcceptedAgentSource,
     task_meta: &StoredTaskMeta,
@@ -1168,7 +1168,7 @@ impl ToolTaskSpawnAgent {
     }
 }
 
-pub(crate) fn mark_card_agent_started(
+pub fn mark_card_agent_started(
     card: &mut BoardCard,
     agent_id: &str,
     agent_chat_id: &str,
@@ -1191,7 +1191,7 @@ pub(crate) fn mark_card_agent_started(
     });
 }
 
-pub(crate) async fn mark_worker_dispatch_ready(
+pub async fn mark_worker_dispatch_ready(
     gcx: Arc<GlobalContext>,
     task: &str,
     card: &str,
@@ -1236,8 +1236,8 @@ pub(crate) async fn mark_worker_dispatch_ready(
     .map(|_| ())
 }
 
-#[cfg(test)]
-pub(crate) fn restore_original_card_if_current_agent(
+#[cfg(any(test, feature = "test-support"))]
+pub fn restore_original_card_if_current_agent(
     board: &mut crate::tasks::types::TaskBoard,
     original_card: &BoardCard,
     guard_chat_id: &str,
@@ -1269,13 +1269,13 @@ pub(crate) async fn rollback_retain(
 }
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct FirstLaunchWorkerSettings {
+pub struct FirstLaunchWorkerSettings {
     code_mode_enabled: Option<bool>,
     module_grants: Option<(bool, bool)>,
 }
 
 impl FirstLaunchWorkerSettings {
-    pub(crate) async fn capture(
+    pub async fn capture(
         app: &crate::app_state::AppState,
         planner_chat_id: &str,
         task_id: &str,
@@ -1298,7 +1298,7 @@ impl FirstLaunchWorkerSettings {
         }
     }
 
-    pub(crate) fn apply(self, thread: &mut ThreadParams) {
+    pub fn apply(self, thread: &mut ThreadParams) {
         // An explicit planner preference applies from the first published
         // worker snapshot. Unset leaves the worker-specific default intact.
         if let Some(enabled) = self.code_mode_enabled {
@@ -1311,7 +1311,7 @@ impl FirstLaunchWorkerSettings {
     }
 }
 
-pub(crate) async fn resolve_invoking_planner_chat_id(
+pub async fn resolve_invoking_planner_chat_id(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
     root_chat_id: &str,

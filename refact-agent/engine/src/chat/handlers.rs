@@ -1201,7 +1201,7 @@ async fn handle_read_goal_work(
     }
 }
 
-pub(crate) async fn handle_v1_chat_command_http(
+pub async fn handle_v1_chat_command_http(
     State(app): State<AppState>,
     Path(chat_id): Path<String>,
     headers: axum::http::HeaderMap,

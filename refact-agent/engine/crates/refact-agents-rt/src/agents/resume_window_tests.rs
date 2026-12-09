@@ -150,45 +150,16 @@ async fn start_background_job(
     chat_id: &str,
     release: Arc<Notify>,
 ) -> Vec<ChatMessage> {
-    let binding = crate::tool_jobs::JobBinding {
-        scoped_authorization: None,
-        scope_keys: vec![],
-        chat_id: chat_id.into(),
-        tool_call_id: "job-call".into(),
-        tool_name: "unpublished_fixture_tool".into(),
-        model: "model".into(),
-        turn_id: "turn-job-call".into(),
-    };
-    let submission = app
-        .runtime
-        .tool_jobs
-        .submit(binding, Duration::from_millis(1), move |_| async move {
-            release.notified().await;
-            (
-                crate::tool_jobs::JobStatus::Succeeded,
-                crate::tool_jobs::JobResult {
-                    had_corrections: false,
-                    messages: vec![ChatMessage::new("tool".into(), "late job result".into())],
-                    context_files: vec![],
-                },
-            )
-        })
-        .await
-        .unwrap();
-    let crate::tool_jobs::Submission::Accepted(receipt) = submission else {
-        panic!("the job must outlive the run that started it");
-    };
-    let mut call = ChatMessage::new("assistant".into(), String::new());
-    call.message_id = "turn-job-call".into();
-    call.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
-        "id": "job-call", "type": "function",
-        "function": {"name": "unpublished_fixture_tool", "arguments": "{}"},
-    }))
-    .unwrap()]);
-    vec![
-        call,
-        crate::chat::tool_job_delivery::receipt_message(&receipt),
-    ]
+    crate::chat::tool_job_test_support::start_background_job(
+        app,
+        chat_id,
+        "unpublished_fixture_tool",
+        "job-call",
+        "turn-job-call",
+        "late job result",
+        release,
+    )
+    .await
 }
 
 async fn install_parent(fixture: &RepoFixture, parent_id: &str) {
@@ -557,7 +528,7 @@ async fn tool_job_result_in_flight_across_acceptance_is_kept_for_the_run() {
     // deliver its result to the idle child: it has chosen the open chat and is
     // stopped right before the lock that accepts the result.
     let (entered, release) = crate::chat::delivery::arm_accept_gate(&child_chat_id);
-    crate::chat::tool_job_delivery::ensure_bridge(&app);
+    crate::chat::tool_job_test_support::ensure_bridge(&app);
     child.job_release.notify_one();
     bounded(
         "the result is on its way to the idle child",
@@ -626,10 +597,7 @@ async fn tool_job_result_in_flight_across_acceptance_is_kept_for_the_run() {
             .any(|dropped| dropped.id == envelope.id));
     }
     assert!(
-        app.runtime
-            .tool_jobs
-            .background_terminal_ref(&child_chat_id, &job_id)
-            .is_some(),
+        crate::chat::tool_job_test_support::holds_terminal_result(&app, &child_chat_id, &job_id),
         "the job still holds the result for the envelope"
     );
     child.finish_resumed.add_permits(1);

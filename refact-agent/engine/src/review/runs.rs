@@ -290,7 +290,7 @@ use crate::{
     app_state::AppState,
     at_commands::at_commands::AtCommandsContext,
     agents::{
-        spawn::{SpawnRequest, SpawnWorktreeMode},
+        spawn_request::{SpawnRequest, SpawnWorktreeMode},
         types::{BackgroundAgent, BgAgentStatus},
     },
     worktrees::{service::WorktreeService, types::WorktreeMeta},

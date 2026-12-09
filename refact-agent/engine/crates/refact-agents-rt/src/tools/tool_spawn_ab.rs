@@ -1766,7 +1766,7 @@ pub(crate) mod tests {
     #[serial_test::serial(runtime_settings)]
     async fn pick_ab_winner_verifies_success_even_if_loser_cleanup_fails() {
         let (gcx, _temp, source) = setup_repo_task().await;
-        crate::chat::verifier::tests::register_candidate(gcx.clone(), "task-1", "T-1", "model")
+        crate::chat::verifier::test_support::register_candidate(gcx.clone(), "task-1", "T-1", "model")
             .await;
         let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
         let worker = app

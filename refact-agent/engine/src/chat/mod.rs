@@ -34,13 +34,14 @@ pub(crate) use generation::{
 };
 pub use generation::effective_generation_model;
 pub mod live_diagnostics;
-pub(crate) use generation::{
-    length_stop_continue_instruction, normalize_stop_reason, LengthStopKind, NormalizedStopReason,
-};
+pub(crate) use generation::{length_stop_continue_instruction, LengthStopKind};
+pub use generation::{normalize_stop_reason, NormalizedStopReason};
 #[cfg(test)]
 mod generation_retry_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod generation_retry_fixture;
+#[cfg(any(test, feature = "test-support"))]
+pub mod task_agent_monitor_fixture;
 #[cfg(any(test, feature = "test-support"))]
 pub mod preamble_install_fixture;
 #[cfg(test)]
@@ -58,8 +59,8 @@ mod planner_pause_edge_tests;
 mod planner_pause_load_race_tests;
 #[cfg(test)]
 pub(crate) use generation::prepare_project_work_context;
-#[cfg(test)]
-pub(crate) use generation::maybe_recover_after_length_stop;
+#[cfg(any(test, feature = "test-support"))]
+pub use generation::maybe_recover_after_length_stop;
 pub use generation::start_generation;
 pub(crate) mod draft_settings;
 pub mod evidence;
@@ -131,6 +132,78 @@ mod tests;
 mod tool_call_recovery;
 mod tool_call_recovery_oss;
 pub(crate) mod tool_job_delivery;
+
+/// Narrow test support for the crates above core: the tool-job delivery fixtures
+/// their tests need, without exposing `tool_job_delivery` or the job runtime's
+/// internals.
+#[cfg(any(test, feature = "test-support"))]
+pub mod tool_job_test_support {
+    use std::sync::Arc;
+
+    use crate::app_state::AppState;
+    use crate::call_validation::ChatMessage;
+
+    /// Starts the completion bridge, as the first job submission does.
+    pub fn ensure_bridge(app: &AppState) {
+        super::tool_job_delivery::ensure_bridge(app);
+    }
+
+    /// Whether the job runtime still holds the terminal result of `job_id` for `chat_id`.
+    pub fn holds_terminal_result(app: &AppState, chat_id: &str, job_id: &str) -> bool {
+        app.runtime
+            .tool_jobs
+            .background_terminal_ref(chat_id, job_id)
+            .is_some()
+    }
+
+    /// A background job of `tool_name` bound to `chat_id`'s call `tool_call_id` in turn
+    /// `turn_id`, accepted without finishing; it completes with a tool message `result`
+    /// once `release` is notified. Returns the call and its receipt, as a run records them.
+    pub async fn start_background_job(
+        app: &AppState,
+        chat_id: &str,
+        tool_name: &str,
+        tool_call_id: &str,
+        turn_id: &str,
+        result: &str,
+        release: Arc<tokio::sync::Notify>,
+    ) -> Vec<ChatMessage> {
+        let binding = crate::tool_jobs::JobBinding {
+            scoped_authorization: None,
+            scope_keys: vec![],
+            chat_id: chat_id.into(),
+            tool_call_id: tool_call_id.into(),
+            tool_name: tool_name.into(),
+            model: "model".into(),
+            turn_id: turn_id.into(),
+        };
+        let result = result.to_string();
+        let receipt = app
+            .runtime
+            .tool_jobs
+            .submit_background(binding, move |_| async move {
+                release.notified().await;
+                (
+                    crate::tool_jobs::JobStatus::Succeeded,
+                    crate::tool_jobs::JobResult {
+                        had_corrections: false,
+                        messages: vec![ChatMessage::new("tool".into(), result)],
+                        context_files: vec![],
+                    },
+                )
+            })
+            .await
+            .expect("the job runtime accepts the background job");
+        let mut call = ChatMessage::new("assistant".into(), String::new());
+        call.message_id = turn_id.into();
+        call.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+            "id": tool_call_id, "type": "function",
+            "function": {"name": tool_name, "arguments": "{}"},
+        }))
+        .expect("a well-formed tool call")]);
+        vec![call, super::tool_job_delivery::receipt_message(&receipt)]
+    }
+}
 pub mod tools;
 pub mod trajectories;
 pub mod trajectory_archive;
@@ -145,6 +218,7 @@ mod verifier_diff;
 mod verifier_false_fail_tests;
 #[cfg(test)]
 mod verifier_infra_tests;
+pub mod verifier_merge_gate;
 pub mod verify_cmd;
 #[cfg(test)]
 mod verify_command_boundary_tests;
@@ -171,7 +245,7 @@ pub use trajectories::{
     find_trajectory_path_for_active_chat, list_all_trajectories_meta, list_trajectories_page,
     list_trajectories_page_for,
 };
-pub(crate) use handlers::handle_v1_chat_command_http;
+pub use handlers::handle_v1_chat_command_http;
 pub use handlers::{
     handle_v1_chats_subscribe_many, handle_v1_chat_subscribe, handle_v1_chat_command,
     handle_v1_create_chat, handle_v1_create_review_chat, handle_v1_create_setup_chat, handle_v1_chat_cancel_queued, handle_v1_chat_reprioritize_queued,

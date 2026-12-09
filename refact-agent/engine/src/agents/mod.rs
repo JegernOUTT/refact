@@ -1,59 +1,31 @@
+//! Background agents' state and the parts of their runtime that core's own code calls: the records
+//! (`types`, `registry`, `storage` from `refact-agents-core`), seal checks, the execution registry,
+//! tool authority, approvals, launch specs, spawn requests and owners, and record updates. The
+//! runtime that launches, runs, monitors, pauses and waits for agents lives in `refact-agents-rt`,
+//! which re-exports these modules under its own `agents` module; core reaches the runtime only
+//! through `crate::wiring::agents`.
+
 pub mod approval;
-pub(crate) mod approval_target;
+pub mod approval_target;
 pub mod command_approval;
 pub mod compression_context;
 pub mod delivery;
 pub mod execution;
 pub mod handoff;
 pub mod launch_spec;
-pub mod lifecycle;
-pub mod monitor;
 pub mod path_scope;
 pub mod profile;
-pub mod progress_monitor;
 pub mod push;
+pub mod roster;
 pub mod seal;
-pub mod spawn;
+pub mod spawn_owners;
+pub mod spawn_request;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fixtures;
 pub mod tool_authority;
+pub mod updates;
 
 pub use refact_agents_core::{registry, storage, types};
 
 #[cfg(test)]
-mod pause_tests;
-
-#[cfg(test)]
-mod spawn_lifecycle_tests;
-
-#[cfg(test)]
-mod resume_window_tests;
-
-#[cfg(test)]
-mod continue_after_merge_tests;
-
-#[cfg(test)]
-mod followup_queue_tests;
-
-#[cfg(test)]
-mod seal_tests;
-
-#[cfg(test)]
-mod seal_refusal_tests;
-
-#[cfg(test)]
-mod seal_wake_tests;
-
-#[cfg(test)]
 mod seal_lookup_tests;
-
-
-#[cfg(test)]
-mod launch_intent_spawn_tests;
-
-#[cfg(test)]
-mod launch_intent_resume_tests;
-
-#[cfg(test)]
-mod subagent_hook_tests;
-
-#[cfg(test)]
-mod tests;

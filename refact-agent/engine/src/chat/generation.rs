@@ -307,12 +307,12 @@ pub(crate) fn batch_stream_delta_ops(ops: Vec<DeltaOp>) -> Vec<Vec<DeltaOp>> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NormalizedStopReason {
+pub enum NormalizedStopReason {
     ProviderLengthStop,
     ContextLengthStop,
 }
 
-pub(crate) fn normalize_stop_reason(reason: &str) -> Option<NormalizedStopReason> {
+pub fn normalize_stop_reason(reason: &str) -> Option<NormalizedStopReason> {
     let lower = reason.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return None;
@@ -1961,9 +1961,15 @@ async fn deliver_deferred_memories(app: &AppState, session_arc: &Arc<AMutex<Chat
 
 type KnowledgeLookup = (EnrichmentTurnIdentity, ChatMessage);
 
+#[cfg(any(test, feature = "test-support"))]
+tokio::task_local! {
+    /// Parks a generation at its stream claim until the test that scoped it releases it; inert
+    /// outside such a scope. `refact-agents-rt`'s tests drive task agents through it too.
+    pub static STREAM_CLAIM_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
 #[cfg(test)]
 tokio::task_local! {
-    pub(super) static STREAM_CLAIM_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     pub(super) static KNOWLEDGE_PREPARATION_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     static KNOWLEDGE_LOOKUP_STARTED: Arc<std::sync::atomic::AtomicUsize>;
     static KNOWLEDGE_LOOKUP_RESULT: std::cell::RefCell<Option<futures::future::BoxFuture<'static, Option<ChatMessage>>>>;
@@ -2707,7 +2713,7 @@ pub(crate) fn length_stop_continue_instruction(kind: LengthStopKind) -> ChatMess
     }
 }
 
-pub(crate) async fn maybe_recover_after_length_stop(
+pub async fn maybe_recover_after_length_stop(
     gcx: Arc<crate::global_context::GlobalContext>,
     session_arc: &Arc<AMutex<ChatSession>>,
     thread: &ThreadParams,
@@ -3377,7 +3383,7 @@ async fn start_generation_iteration(
             Some(pin) => pin.check_custody(app, session_arc).await.ok(),
             None => None,
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Ok((entered, release)) = STREAM_CLAIM_GATE.try_with(Clone::clone) {
             entered.notify_one();
             release.notified().await;

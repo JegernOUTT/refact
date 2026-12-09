@@ -870,10 +870,14 @@ tokio::task_local! {
     pub(super) static DRAFT_OPEN_SCOPE_HOOK: Box<dyn Fn(bool) + Send>;
     pub(super) static DRAFT_INSERT_PROBE_LOCK_HELD: std::cell::Cell<Option<bool>>;
     static WORKER_RESTORE_BEFORE_PUBLISH: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
-    /// Parks an idle cleanup after its idle check and claim, before its scope fence.
-    pub(crate) static IDLE_CLEANUP_BEFORE_FENCE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     static FRESH_RESTORE_BEFORE_PUBLISH: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     static WORKER_RESTORE_BACKING_LOCKED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+tokio::task_local! {
+    /// Parks an idle cleanup after its idle check and claim, before its scope fence.
+    pub static IDLE_CLEANUP_BEFORE_FENCE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
 pub(super) async fn create_fresh_ordinary_chat(
@@ -2550,8 +2554,8 @@ async fn cleanup_idle_session(
 }
 
 /// One pass of the idle-timeout cleanup the scheduler runs for `chat_id`.
-#[cfg(test)]
-pub(crate) async fn cleanup_idle_session_for_test(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn cleanup_idle_session_for_test(
     app: AppState,
     chat_id: &str,
     session_arc: Arc<AMutex<ChatSession>>,
@@ -2663,7 +2667,7 @@ async fn close_session_when(
         }
         CleanupClaim::take(&session)
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Ok((entered, release)) = IDLE_CLEANUP_BEFORE_FENCE.try_with(Clone::clone) {
         entered.notify_one();
         release.notified().await;

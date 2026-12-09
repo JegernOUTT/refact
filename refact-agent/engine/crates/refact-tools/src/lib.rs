@@ -10,7 +10,6 @@
 
 // The moved code keeps its `crate::...` paths into core through these re-exports.
 pub(crate) use refact_lsp::{
-    agents,
     app_state,
     at_commands,
     background_tasks,
@@ -43,6 +42,8 @@ pub(crate) use refact_lsp::{
 };
 // Core's HTTP layer with the integration handlers, and the integrations themselves.
 pub(crate) use refact_integrations_rt::{http, integrations};
+// Core's agent modules with the background-agent runtime.
+pub(crate) use refact_agents_rt::agents;
 // Used only by tests.
 #[cfg(test)]
 pub(crate) use refact_lsp::{file_filter, refact_browser};
@@ -51,8 +52,8 @@ pub(crate) use refact_lsp::{file_filter, refact_browser};
 pub(crate) use refact_lsp::global_context;
 
 /// Core's global context. In this crate's tests its gcx fixtures also install the builtin tools,
-/// which every catalog lookup in these tests needs and core cannot build without, and the
-/// integrations runtime.
+/// which every catalog lookup in these tests needs and core cannot build without, the
+/// integrations runtime and the background-agent runtime.
 #[cfg(test)]
 pub(crate) mod global_context {
     pub(crate) use refact_lsp::global_context::*;
@@ -66,6 +67,7 @@ pub(crate) mod global_context {
         pub(crate) async fn make_test_gcx() -> Arc<super::GlobalContext> {
             crate::install();
             refact_integrations_rt::install();
+            refact_agents_rt::install();
             refact_lsp::global_context::tests::make_test_gcx().await
         }
 
@@ -75,6 +77,7 @@ pub(crate) mod global_context {
         ) -> Arc<super::GlobalContext> {
             crate::install();
             refact_integrations_rt::install();
+            refact_agents_rt::install();
             refact_lsp::global_context::tests::make_test_gcx_with_dirs(cache_dir, config_dir).await
         }
     }

@@ -222,8 +222,12 @@ pub(crate) fn goal_monitor_deadline(
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static MONITOR_ATTEMPTS: tokio::sync::mpsc::UnboundedSender<GoalNudgeOutcome>;
+}
+
+#[cfg(any(test, feature = "test-support"))]
+tokio::task_local! {
     /// Parks a nudge after its unlocked checks, before it locks the session to apply.
-    pub(crate) static BEFORE_GOAL_NUDGE_APPLY: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub static BEFORE_GOAL_NUDGE_APPLY: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
 pub async fn start_goal_monitor(app: AppState) {
@@ -410,7 +414,7 @@ pub async fn dispatch_goal_nudge(
     } else {
         None
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Ok((entered, release)) = BEFORE_GOAL_NUDGE_APPLY.try_with(Clone::clone) {
         entered.notify_one();
         release.notified().await;

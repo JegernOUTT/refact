@@ -11,7 +11,7 @@ use crate::chat::types::{ChatSession, TaskMeta};
 use crate::tasks::storage;
 
 use super::merge_agent_target_checkout_tests::{git, Fixture, TARGET};
-use super::tool_agent_lifecycle::tests::{args, planner_ccx, MockChatFacade};
+use super::tool_agent_lifecycle::test_support::{args, planner_ccx, MockChatFacade};
 use super::tool_task_merge_agent::merge_agent_with_git_probe;
 
 async fn doing_fixture(legacy: bool) -> Fixture {

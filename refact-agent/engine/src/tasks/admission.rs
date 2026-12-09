@@ -169,7 +169,7 @@ pub fn current_attempt(chat_id: &str) -> Option<Attempt> {
 }
 
 impl Attempt {
-    pub(crate) fn capture_for_app(app: &AppState, chat_id: &str) -> Result<Option<Self>, String> {
+    pub fn capture_for_app(app: &AppState, chat_id: &str) -> Result<Option<Self>, String> {
         let holders = global().holders();
         let tasks = global().tasks();
         let task = tasks
@@ -197,7 +197,7 @@ impl Attempt {
         }))
     }
 
-    pub(crate) fn verify_restart_admission(
+    pub fn verify_restart_admission(
         app: &AppState,
         chat: &str,
         expected: Option<&Self>,
@@ -221,7 +221,7 @@ impl Attempt {
         }
     }
 
-    pub(crate) fn same_attempt(&self, other: &Self) -> bool {
+    pub fn same_attempt(&self, other: &Self) -> bool {
         self.chat_id == other.chat_id && Arc::ptr_eq(&self.token, &other.token)
     }
 
@@ -232,7 +232,7 @@ impl Attempt {
             .is_some_and(|entry| Arc::ptr_eq(&entry.attempt, &self.token))
     }
 
-    pub(crate) fn belongs_to(&self, app: &AppState) -> bool {
+    pub fn belongs_to(&self, app: &AppState) -> bool {
         let holders = global().holders();
         if let Some(entry) = holders.get(&self.chat_id) {
             return Arc::ptr_eq(&entry.attempt, &self.token)
@@ -516,7 +516,7 @@ pub fn execution_state(agent_chat_id: &str) -> Option<crate::agents::execution::
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum StaleReason {
+pub enum StaleReason {
     RunnerConfigMismatch,
     SessionClosed,
     SourceRootMissing,
@@ -559,7 +559,7 @@ impl StaleReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExecutionUnavailable {
+pub enum ExecutionUnavailable {
     Missing,
     Queued,
     Acquiring,
@@ -604,7 +604,7 @@ impl ExecutionUnavailable {
         )
     }
 
-    pub(crate) fn recovery_message(self) -> String {
+    pub fn recovery_message(self) -> String {
         let condition = match self {
             Self::Missing => "needs_fresh_admission",
             Self::Queued => "admission_queued",
@@ -620,7 +620,7 @@ impl ExecutionUnavailable {
     }
 }
 
-pub(crate) fn current_execution(
+pub fn current_execution(
     app: &AppState,
     chat_id: &str,
 ) -> Result<Arc<crate::agents::execution::RunExecution>, ExecutionUnavailable> {

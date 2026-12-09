@@ -330,7 +330,7 @@ pub(crate) async fn drain_background_agent_inbox(
 /// cancellation, in which case the caller must not dispatch anything else.
 /// The messages the caller already holds (the in-flight outcome) are never
 /// touched. Agents without a live registry runtime never park.
-pub(crate) async fn hold_native_pause(
+pub async fn hold_native_pause(
     ccx: &Arc<AMutex<AtCommandsContext>>,
     config: &SubchatConfig,
 ) -> bool {
@@ -931,7 +931,7 @@ pub struct SubchatConfig {
 }
 
 impl SubchatConfig {
-    pub(crate) fn ordinary_background_has_unlimited_steps(&self) -> bool {
+    pub fn ordinary_background_has_unlimited_steps(&self) -> bool {
         (self.unlimited_configured_steps
             || (self.stateful
                 && self.background_agent_id.is_some()
@@ -1655,7 +1655,7 @@ async fn register_stateful_subchat_worktree(
     }
 }
 
-pub(crate) async fn resolve_subchat_config_with_parent_in_scope(
+pub async fn resolve_subchat_config_with_parent_in_scope(
     gcx: Arc<GlobalContext>,
     scope: &crate::yaml_configs::mode_scope::ModeScope,
     tool_name: &str,
@@ -2101,7 +2101,7 @@ fn subchat_request_window(config: &SubchatConfig) -> usize {
 }
 
 /// The proactive compression threshold a launched child thread starts with.
-pub(crate) fn launch_auto_compression_cap(config: &SubchatConfig) -> Option<usize> {
+pub fn launch_auto_compression_cap(config: &SubchatConfig) -> Option<usize> {
     stateful_thread_from_config("", config).auto_compression_cap
 }
 
@@ -2583,7 +2583,7 @@ async fn refresh_context_window_for_thread(
 
 /// Consumes the agent's queued deliveries that `messages`, just durably saved,
 /// hold: a delivery is acknowledged only once a saved history contains it.
-pub(crate) async fn acknowledge_saved_runner_deliveries(
+pub async fn acknowledge_saved_runner_deliveries(
     app: &AppState,
     agent_id: &str,
     messages: &[ChatMessage],
@@ -2650,8 +2650,8 @@ async fn persist_subchat_progress(
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) async fn mirror_subchat_messages_into_session(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn mirror_subchat_messages_into_session(
     app: &AppState,
     chat_id: &str,
     messages: &[ChatMessage],
@@ -2856,7 +2856,7 @@ pub async fn run_subchat(
     run_subchat_with_lease(gcx, messages, config, None).await
 }
 
-pub(crate) fn run_subchat_with_lease(
+pub fn run_subchat_with_lease(
     gcx: Arc<GlobalContext>,
     messages: Vec<ChatMessage>,
     config: SubchatConfig,
@@ -3179,7 +3179,7 @@ async fn run_subchat_with_lease_scoped(
     })
 }
 
-pub(crate) struct RunnerLeaseGuard {
+pub struct RunnerLeaseGuard {
     session: Arc<AMutex<crate::chat::types::ChatSession>>,
     token: String,
 }
@@ -3191,7 +3191,7 @@ impl std::fmt::Debug for RunnerLeaseGuard {
 }
 
 impl RunnerLeaseGuard {
-    pub(crate) fn claim(
+    pub fn claim(
         session_arc: &Arc<AMutex<crate::chat::types::ChatSession>>,
         session: &mut crate::chat::types::ChatSession,
         config: &SubchatConfig,
@@ -3212,7 +3212,7 @@ impl RunnerLeaseGuard {
         })
     }
 
-    pub(crate) async fn release(&mut self) {
+    pub async fn release(&mut self) {
         self.session.lock().await.release_runner(&self.token);
     }
 }
@@ -3224,7 +3224,7 @@ impl Drop for RunnerLeaseGuard {
         } else {
             let session = self.session.clone();
             let token = self.token.clone();
-            if let Err(error) = crate::agents::spawn::track_spawn_owner(
+            if let Err(error) = crate::agents::spawn_owners::track_spawn_owner(
                 async move {
                     session.lock().await.release_runner(&token);
                 },
@@ -3236,7 +3236,7 @@ impl Drop for RunnerLeaseGuard {
     }
 }
 
-pub(crate) async fn expand_subchat_artifacts(
+pub async fn expand_subchat_artifacts(
     app: &AppState,
     chat_id: &str,
     config: &SubchatConfig,
@@ -3296,7 +3296,7 @@ pub(crate) async fn expand_subchat_artifacts(
     }
 }
 
-pub(crate) async fn install_stateful_subchat_session(
+pub async fn install_stateful_subchat_session(
     app: &AppState,
     chat_id: &str,
     config: &SubchatConfig,
@@ -3401,7 +3401,7 @@ pub(crate) async fn install_stateful_subchat_session(
     Ok(guard)
 }
 
-pub(crate) async fn finish_stateful_subchat_session(
+pub async fn finish_stateful_subchat_session(
     app: &AppState,
     chat_id: &str,
     config: &SubchatConfig,
@@ -3994,7 +3994,7 @@ fn agent_resume_boundary(messages: &[ChatMessage], agent_id: Option<&str>) -> Op
     })
 }
 
-pub(crate) fn previous_agent_cap(
+pub fn previous_agent_cap(
     messages: &[ChatMessage],
     agent_id: Option<&str>,
 ) -> Option<crate::agents::types::CapStop> {
@@ -4016,7 +4016,7 @@ pub(crate) fn previous_agent_cap(
     })
 }
 
-pub(crate) fn agent_step_cap(
+pub fn agent_step_cap(
     messages: &[ChatMessage],
     agent_id: Option<&str>,
     remaining: usize,

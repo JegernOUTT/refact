@@ -135,7 +135,7 @@ impl BackgroundTasksHolder {
             .gcx
             .as_ref()
             .is_some_and(|gcx| gcx.shutdown_flag.load(std::sync::atomic::Ordering::Relaxed));
-        crate::agents::spawn::drain_spawn_owners(close_admission).await;
+        crate::agents::spawn_owners::drain_spawn_owners(close_admission).await;
         if let Some(presence) = self.presence.take() {
             if let Err(error) = presence.shutdown().await {
                 tracing::warn!("engine presence shutdown failed: {error}");
@@ -175,7 +175,7 @@ impl BackgroundTasksHolder {
         }
         // Aborting callers may have queued rollback finalizers after the first
         // drain; creation admission is already closed when shutting down.
-        crate::agents::spawn::drain_spawn_owners(close_admission).await;
+        crate::agents::spawn_owners::drain_spawn_owners(close_admission).await;
         if let Some(gcx) = &self.gcx {
             crate::wiring::integrations::drain_operator_cleanup(gcx).await;
         }
@@ -217,7 +217,7 @@ pub async fn start_full_soak_background_tasks(gcx: Arc<GlobalContext>) -> Backgr
                     trajectory_index_shutdown,
                 ),
             ),
-            tokio::spawn(crate::agents::monitor::run_background_agent_monitor(
+            tokio::spawn(crate::wiring::agents::run_background_agent_monitor(
                 background_agent_monitor_app,
                 background_agent_monitor_shutdown,
             )),
@@ -327,7 +327,7 @@ pub async fn start_background_tasks(
                     trajectory_index_shutdown,
                 ),
             ),
-            tokio::spawn(crate::agents::monitor::run_background_agent_monitor(
+            tokio::spawn(crate::wiring::agents::run_background_agent_monitor(
                 background_agent_monitor_app,
                 background_agent_monitor_shutdown,
             )),

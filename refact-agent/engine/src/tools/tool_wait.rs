@@ -95,8 +95,7 @@ impl Tool for ToolWait {
                 super::tool_process::execute_process_wait(ccx, tool_call_id, &operation).await
             }
             "agents" => {
-                super::tool_background_agents::execute_agents_wait(ccx, tool_call_id, &operation)
-                    .await
+                crate::wiring::agents::execute_agents_wait(ccx, tool_call_id, &operation).await
             }
             "task_agents" => {
                 if let Some(value) = operation.remove("timeout_ms") {
@@ -109,12 +108,8 @@ impl Tool for ToolWait {
                     }
                     operation.insert("wake_up_after_secs".into(), json!(ms / 1000));
                 }
-                super::tool_task_wait_for_agents::execute_task_agents_wait(
-                    ccx,
-                    tool_call_id,
-                    &operation,
-                )
-                .await
+                crate::wiring::agents::execute_task_agents_wait(ccx, tool_call_id, &operation)
+                    .await
             }
             _ => unreachable!(),
         }?;

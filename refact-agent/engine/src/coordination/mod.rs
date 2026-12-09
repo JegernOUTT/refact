@@ -1,12 +1,10 @@
 //! Local work discovery, cross-project-root catalog, privacy-gated views and
 //! the significant-change context capsule (M1-03 / M1-08 / M1-09).
 
-#[cfg(test)]
-mod agent_wait_authorization_tests;
 pub mod board_bootstrap;
 pub mod board_index;
 pub mod board_rows;
-pub(crate) mod bounds;
+pub mod bounds;
 pub mod broadcast;
 pub mod capsule;
 mod capsule_render;
@@ -17,10 +15,6 @@ pub mod catalog_cache;
 pub mod causal;
 pub mod causal_view;
 pub mod deadlock;
-#[cfg(test)]
-mod deadlock_identity_tests;
-#[cfg(test)]
-mod deadlock_snapshot_tests;
 pub mod decomposition;
 pub mod disagreement;
 #[cfg(test)]

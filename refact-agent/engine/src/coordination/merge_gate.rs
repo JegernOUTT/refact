@@ -500,7 +500,7 @@ pub type IntegratedCheck = Box<
 /// Where a repository declares its protected targets. The policy is read from the target's own
 /// commit, never from the candidate, so a candidate cannot weaken the checks it is held to, and a
 /// change of policy is itself a landed, reviewable commit.
-pub(crate) const LANDING_POLICY_PATH: &str = ".refact/landing.yaml";
+pub const LANDING_POLICY_PATH: &str = ".refact/landing.yaml";
 const MAX_TARGET_CHECKS: usize = 10;
 
 #[derive(serde::Deserialize)]
@@ -610,7 +610,7 @@ pub(crate) async fn refuse_unchecked_on_protected(
 
 /// A legacy task worktree lands without the integrated check, so it never lands on a protected
 /// target. Called under the merge lease, before anything is touched.
-pub(crate) async fn refuse_legacy_landing_on_protected(
+pub async fn refuse_legacy_landing_on_protected(
     service: &WorktreeService,
     target: &str,
 ) -> Result<(), String> {
@@ -1062,12 +1062,12 @@ where
                 Err(error) => Err(MergeGateError::Merge(error)),
             }
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let after_merge = match post_apply_fault::take(service.merge_checkout_root()) {
             true => Err("injected lease loss after the merge was applied".to_string()),
             false => service.checkpoint_merge_phase().await,
         };
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         let after_merge = service.checkpoint_merge_phase().await;
         let mut authority_ok = after_merge.is_ok();
         late(
@@ -1138,8 +1138,10 @@ where
     operation
 }
 
-#[cfg(test)]
-pub(crate) mod post_apply_fault {
+/// Injects a lease loss right after a merge applies, for the tests of the landings that run
+/// through it (core's and `refact-agents-rt`'s). Inert until a test installs a root.
+#[cfg(any(test, feature = "test-support"))]
+pub mod post_apply_fault {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
@@ -1149,7 +1151,7 @@ pub(crate) mod post_apply_fault {
         dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
     }
 
-    pub(crate) fn install(root: &Path) {
+    pub fn install(root: &Path) {
         ROOTS.lock().unwrap().push(key(root));
     }
 
@@ -1167,10 +1169,10 @@ pub(crate) mod post_apply_fault {
 }
 
 tokio::task_local! {
-    pub(crate) static MERGE_PHASE_SCOPE: WorktreeService;
+    pub static MERGE_PHASE_SCOPE: WorktreeService;
 }
 
-pub(crate) fn verification_service() -> Option<WorktreeService> {
+pub fn verification_service() -> Option<WorktreeService> {
     MERGE_PHASE_SCOPE.try_with(Clone::clone).ok()
 }
 

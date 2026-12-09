@@ -413,7 +413,7 @@ pub async fn handle_spawn(
         .await
         .map_err(error)?;
     let mut attempt = claim.value;
-    match crate::agents::spawn::spawn_background_agent(app, native).await {
+    match crate::wiring::agents::spawn_background_agent(app, native).await {
         Ok(handle) => {
             attempt.state = AttemptState::WorkerStarted;
             attempt.native_id = Some(handle.agent_id);
