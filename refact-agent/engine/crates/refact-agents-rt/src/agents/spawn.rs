@@ -4172,7 +4172,7 @@ async fn accept_with_ownership(
         .await?;
     config.runner_lease_token = Some(Uuid::new_v4().simple().to_string());
     config.abort_flag = Some(abort.clone());
-    let lease = match RunnerLeaseGuard::claim(&session_arc, &mut session, config) {
+    let mut lease = match RunnerLeaseGuard::claim(&session_arc, &mut session, config) {
         Ok(lease) => lease,
         Err(error) => {
             drop(session);
@@ -4197,6 +4197,9 @@ async fn accept_with_ownership(
         }
     };
     drop(session);
+    // Dropped instead of released (the queued run cancelled or panicking), the
+    // lease still hands the chat's queue back to the agent's durable queue.
+    lease.hand_off_on_drop(app, chat_id, Some(&old.agent_id));
     Ok(AcceptedOwnership {
         record,
         abort,

@@ -2965,7 +2965,7 @@ async fn run_subchat_with_lease_body(
 /// Lets the chat go: releases this runner's lease on it, then hands back what
 /// reached the chat while the runner held it. Only a runner that holds the
 /// lease hands anything back; nothing else's chat is touched.
-async fn release_runner_chat(
+pub(crate) async fn release_runner_chat(
     app: &AppState,
     chat_id: &str,
     config: &SubchatConfig,
@@ -3007,6 +3007,12 @@ async fn run_subchat_with_lease_scoped(
     let chat_id = stable_subchat_chat_id(&config, || format!("subchat-{}", Uuid::new_v4()));
 
     let app = AppState::from_gcx(gcx.clone()).await;
+    // However the run lets go of the chat, what reached it meanwhile is handed
+    // back: by `release_runner_chat` on the way out, or by the lease's drop when
+    // the run is cancelled, fails before that, or panics.
+    if let Some(guard) = runner_guard.as_mut() {
+        guard.hand_off_on_drop(&app, &chat_id, config.background_agent_id.as_deref());
+    }
     let mut messages = messages;
     let mut migrated = false;
     if let Some(guard) = runner_guard.as_ref().filter(|_| config.stateful) {
@@ -3087,6 +3093,9 @@ async fn run_subchat_with_lease_scoped(
                 source.as_deref(),
             )
             .await?;
+            if let Some(guard) = runner_guard.as_mut() {
+                guard.hand_off_on_drop(&app, &chat_id, config.background_agent_id.as_deref());
+            }
         }
         if !resuming {
             expand_subchat_artifacts(&app, &chat_id, &config, &mut messages).await;
@@ -3244,6 +3253,28 @@ async fn run_subchat_with_lease_scoped(
 pub struct RunnerLeaseGuard {
     session: Arc<AMutex<crate::chat::types::ChatSession>>,
     token: String,
+    /// Where the chat goes back should this lease be dropped rather than
+    /// released (`hand_off_on_drop`).
+    hand_off: Option<RunnerHandOff>,
+}
+
+/// A chat to hand back (`hand_off_released_runner_chat`) once its runner's
+/// lease is gone.
+struct RunnerHandOff {
+    app: AppState,
+    chat_id: String,
+    agent_id: Option<String>,
+}
+
+impl RunnerHandOff {
+    async fn run(self) {
+        crate::chat::delivery::hand_off_released_runner_chat(
+            &self.app,
+            &self.chat_id,
+            self.agent_id.as_deref(),
+        )
+        .await;
+    }
 }
 
 impl std::fmt::Debug for RunnerLeaseGuard {
@@ -3271,24 +3302,62 @@ impl RunnerLeaseGuard {
         Ok(Self {
             session: session_arc.clone(),
             token,
+            hand_off: None,
         })
     }
 
+    /// Hands the chat back, as `release_runner_chat` does, should this lease be
+    /// dropped instead of released: a run cancelled mid-step, failing before its
+    /// release, or panicking still lets the chat go with what reached it meanwhile.
+    pub fn hand_off_on_drop(&mut self, app: &AppState, chat_id: &str, agent_id: Option<&str>) {
+        self.hand_off = Some(RunnerHandOff {
+            app: app.clone(),
+            chat_id: chat_id.to_owned(),
+            agent_id: agent_id.map(str::to_owned),
+        });
+    }
+
+    /// Lets the chat go; whoever releases it hands it back.
     pub async fn release(&mut self) {
+        self.hand_off = None;
         self.session.lock().await.release_runner(&self.token);
     }
 }
 
 impl Drop for RunnerLeaseGuard {
     fn drop(&mut self) {
+        // Only a lease this guard still held hands anything back.
+        let hand_off = self.hand_off.take();
         if let Ok(mut session) = self.session.try_lock() {
+            let held = session.runner_owned_by(Some(&self.token));
             session.release_runner(&self.token);
+            drop(session);
+            if let Some(hand_off) = hand_off.filter(|_| held) {
+                if tokio::runtime::Handle::try_current().is_err() {
+                    tracing::warn!(
+                        chat_id = %hand_off.chat_id,
+                        "Dropped runner's chat not handed back: no runtime"
+                    );
+                } else if let Err(error) =
+                    crate::agents::spawn_owners::track_spawn_owner(hand_off.run(), true)
+                {
+                    tracing::error!(%error, "Dropped runner's chat hand-off registration failed");
+                }
+            }
         } else {
             let session = self.session.clone();
             let token = self.token.clone();
             if let Err(error) = crate::agents::spawn_owners::track_spawn_owner(
                 async move {
-                    session.lock().await.release_runner(&token);
+                    let held = {
+                        let mut session = session.lock().await;
+                        let held = session.runner_owned_by(Some(&token));
+                        session.release_runner(&token);
+                        held
+                    };
+                    if let Some(hand_off) = hand_off.filter(|_| held) {
+                        hand_off.run().await;
+                    }
                 },
                 true,
             ) {
@@ -3458,6 +3527,7 @@ pub async fn install_stateful_subchat_session(
         Some(RunnerLeaseGuard {
             session: session_arc.clone(),
             token,
+            hand_off: None,
         })
     };
     Ok(guard)
@@ -8147,9 +8217,21 @@ use crate::chat::trajectories::save_trajectory_as;
 
     #[tokio::test]
     async fn a_released_runner_hands_its_chat_queue_back_and_wakes_its_turn() {
+        runner_hands_its_chat_queue_back("released-runner-wake", false).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_runner_hands_its_chat_queue_back_and_wakes_its_turn() {
+        runner_hands_its_chat_queue_back("cancelled-runner-wake", true).await;
+    }
+
+    /// A user's message accepted while a stateful runner of no background agent
+    /// owns its chat waits in the chat's queue, and gets its turn once the runner
+    /// lets the chat go: when its run ends, or when the run is cancelled mid-step
+    /// and its lease is dropped with it.
+    async fn runner_hands_its_chat_queue_back(chat_id: &str, cancel: bool) {
         let ccx = abort_test_ccx().await;
         let workspace = tempfile::tempdir().unwrap();
-        let chat_id = "released-runner-wake";
         let gcx = ccx.lock().await.global_context.clone();
         *gcx.documents_state.workspace_folders.lock().unwrap() =
             vec![workspace.path().to_path_buf()];
@@ -8245,12 +8327,21 @@ use crate::chat::trajectories::save_trajectory_as;
         .await
         .unwrap();
         assert_eq!(outcome, refact_chat_api::DeliveryOutcome::Queued);
-        gate.add_permits(1);
-        tokio::time::timeout(std::time::Duration::from_secs(30), run)
-            .await
-            .expect("the run ended")
-            .unwrap()
-            .unwrap();
+        if cancel {
+            // Cancelled mid-step: the run's lease is dropped with it.
+            run.abort();
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+                .await
+                .expect("the run was dropped");
+            assert!(matches!(ended, Err(error) if error.is_cancelled()));
+        } else {
+            gate.add_permits(1);
+            tokio::time::timeout(std::time::Duration::from_secs(30), run)
+                .await
+                .expect("the run ended")
+                .unwrap()
+                .unwrap();
+        }
         super::remove_model_fixture(chat_id);
         // Released, the chat takes its queue as an idle chat does, and the
         // delivery's wake starts its turn.

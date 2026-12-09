@@ -693,6 +693,84 @@ pub(crate) mod tests {
         );
         session.lock().await.release_runner(&lease);
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_job_result_parked_behind_a_runners_last_step_lands_once_the_runner_lets_the_chat_go()
+    {
+        let chat = "released-runner-job-result";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        let is_result = |message: &ChatMessage| {
+            message
+                .content
+                .content_text_only()
+                .contains("native race result")
+        };
+        // A stateful runner of no background agent holds the chat; its last
+        // step's tool call is still open in the history it mirrors there.
+        let mut config = crate::subchat::test_support::minimal_config(chat, "released-job-parent");
+        config.runner_lease_token = Some("released-job-runner".into());
+        config.abort_flag = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let mut guard = {
+            let mut live = session.lock().await;
+            let mut step = ChatMessage::new("assistant".into(), String::new());
+            step.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+                "id": "runner-last-step",
+                "type": "function",
+                "function": {"name": "cat", "arguments": "{}"},
+            }))
+            .unwrap()]);
+            live.add_message(step);
+            Some(crate::subchat::RunnerLeaseGuard::claim(&session, &mut live, &config).unwrap())
+        };
+        // The job's result comes behind that step: the bridge parks it until a
+        // destination wake, and the runner takes no further boundary.
+        let _reset = HookReset;
+        let scanned = Arc::new(tokio::sync::Notify::new());
+        BRIDGE_SCAN_DONE.with(|slot| *slot.borrow_mut() = Some(scanned.clone()));
+        ensure_bridge(&app);
+        tokio::time::timeout(Duration::from_secs(10), scanned.notified())
+            .await
+            .expect("the bridge looked at the runner's chat");
+        {
+            let mut live = session.lock().await;
+            let mut answer = ChatMessage::new("tool".into(), "step done".into());
+            answer.tool_call_id = "runner-last-step".into();
+            live.add_message(answer);
+            assert!(!live.messages.iter().any(|message| is_result(message)));
+            assert!(live
+                .pending_deliveries
+                .iter()
+                .any(|pending| pending.deferred_job.is_some()));
+        }
+        assert!(app
+            .runtime
+            .tool_jobs
+            .background_terminal_ref(chat, &receipt.job_id)
+            .is_some());
+
+        // Letting the chat go hands the result to the bridge, which lands it once.
+        crate::subchat::release_runner_chat(&app, chat, &config, &mut guard).await;
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
+        {
+            let live = session.lock().await;
+            assert_eq!(
+                live.messages
+                    .iter()
+                    .filter(|message| is_result(message))
+                    .count(),
+                1
+            );
+            assert!(live
+                .pending_deliveries
+                .iter()
+                .all(|pending| pending.deferred_job.is_none()));
+        }
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
     #[tokio::test]
     async fn scoped_job_authorization_uses_current_owner_policy_not_active_project() {
         use crate::yaml_configs::mode_scope::ModeScope;
