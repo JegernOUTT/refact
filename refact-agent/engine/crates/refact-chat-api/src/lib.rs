@@ -871,21 +871,34 @@ impl refact_core::worktree_meta::WorktreeThread for ThreadParams {
 
 /// Share of the context window at which proactive compression starts when a chat
 /// has no explicit cap.
-pub const DEFAULT_AUTO_COMPRESSION_CAP_PERCENT: usize = 80;
+pub const DEFAULT_AUTO_COMPRESSION_CAP_PERCENT: usize = 60;
 
-/// Eighty percent of the smallest known positive context window. Unknown windows
-/// remain unset; integer arithmetic avoids rounding and overflow surprises.
-pub fn default_auto_compression_cap(
+/// `percent` (at most 100) of the smallest known positive context window. Unknown
+/// windows remain unset; integer arithmetic avoids rounding and overflow surprises.
+pub fn auto_compression_cap_at_percent(
+    percent: usize,
     model_window: Option<usize>,
     request_window: Option<usize>,
 ) -> Option<usize> {
-    const PERCENT: usize = DEFAULT_AUTO_COMPRESSION_CAP_PERCENT;
+    let percent = percent.min(100);
     [model_window, request_window]
         .into_iter()
         .flatten()
         .filter(|window| *window > 0)
         .min()
-        .map(|window| window / 100 * PERCENT + window % 100 * PERCENT / 100)
+        .map(|window| window / 100 * percent + window % 100 * percent / 100)
+}
+
+/// The default share of the smallest known positive context window.
+pub fn default_auto_compression_cap(
+    model_window: Option<usize>,
+    request_window: Option<usize>,
+) -> Option<usize> {
+    auto_compression_cap_at_percent(
+        DEFAULT_AUTO_COMPRESSION_CAP_PERCENT,
+        model_window,
+        request_window,
+    )
 }
 
 impl ThreadParams {
@@ -2688,28 +2701,29 @@ mod tests {
     }
 
     #[test]
-    fn new_chat_cap_is_80_percent_of_smallest_positive_window() {
+    fn new_chat_cap_is_60_percent_of_smallest_positive_window() {
+        assert_eq!(DEFAULT_AUTO_COMPRESSION_CAP_PERCENT, 60);
         assert_eq!(
             default_auto_compression_cap(Some(1000), Some(800)),
-            Some(640)
+            Some(480)
         );
-        assert_eq!(default_auto_compression_cap(Some(0), Some(1000)), Some(800));
+        assert_eq!(default_auto_compression_cap(Some(0), Some(1000)), Some(600));
         assert_eq!(default_auto_compression_cap(None, Some(0)), None);
         assert_eq!(default_auto_compression_cap(Some(1), None), Some(0));
         let mut params = ThreadParams::default();
         params.initialize_new_chat_compression_cap(Some(1000), None);
-        assert_eq!(params.auto_compression_cap, Some(800));
+        assert_eq!(params.auto_compression_cap, Some(600));
         params.initialize_new_chat_compression_cap(Some(2000), None);
         assert_eq!(
             params.auto_compression_cap,
-            Some(800),
+            Some(600),
             "model switch preserves stored cap"
         );
         params.auto_compression_cap = None;
         params.initialize_new_chat_compression_cap(Some(2000), None);
         assert_eq!(
             params.auto_compression_cap,
-            Some(1600),
+            Some(1200),
             "explicit reset recomputes"
         );
         params.auto_compression_cap = Some(0);
@@ -2753,16 +2767,37 @@ mod tests {
         let mut params: ThreadParams =
             serde_json::from_value(serde_json::to_value(params).unwrap()).unwrap();
         assert!(params.resolve_pending_compression_cap(Some(1000)));
-        assert_eq!(params.auto_compression_cap, Some(640));
+        assert_eq!(params.auto_compression_cap, Some(480));
         assert!(!params.auto_compression_cap_pending);
         assert!(!params.resolve_pending_compression_cap(Some(2000)));
-        assert_eq!(params.auto_compression_cap, Some(640));
-        assert_eq!(default_auto_compression_cap(Some(19), None), Some(15));
-        assert_eq!(default_auto_compression_cap(Some(512), None), Some(409));
-        assert_eq!(default_auto_compression_cap(Some(8192), None), Some(6553));
+        assert_eq!(params.auto_compression_cap, Some(480));
+        assert_eq!(default_auto_compression_cap(Some(19), None), Some(11));
+        assert_eq!(default_auto_compression_cap(Some(512), None), Some(307));
+        assert_eq!(default_auto_compression_cap(Some(8192), None), Some(4915));
         assert_eq!(
             default_auto_compression_cap(Some(usize::MAX), None),
-            Some(usize::MAX / 100 * 80 + usize::MAX % 100 * 80 / 100)
+            Some(usize::MAX / 100 * 60 + usize::MAX % 100 * 60 / 100)
+        );
+    }
+
+    #[test]
+    fn compression_cap_at_percent_uses_the_smallest_window_and_floors() {
+        assert_eq!(
+            auto_compression_cap_at_percent(25, Some(1000), Some(800)),
+            Some(200)
+        );
+        assert_eq!(
+            auto_compression_cap_at_percent(100, Some(1000), None),
+            Some(1000)
+        );
+        assert_eq!(
+            auto_compression_cap_at_percent(33, Some(8192), None),
+            Some(2703)
+        );
+        assert_eq!(auto_compression_cap_at_percent(50, None, Some(0)), None);
+        assert_eq!(
+            auto_compression_cap_at_percent(100, Some(usize::MAX), None),
+            Some(usize::MAX)
         );
     }
 
@@ -2782,20 +2817,20 @@ mod tests {
     }
 
     #[test]
-    fn effective_cap_defaults_unset_chats_to_80_percent_of_the_request_window() {
+    fn effective_cap_defaults_unset_chats_to_60_percent_of_the_request_window() {
         let unset = ThreadParams {
             auto_compression_cap: None,
             auto_compression_cap_pending: false,
             ..Default::default()
         };
-        assert_eq!(unset.effective_auto_compression_cap(1_000_000), 800_000);
+        assert_eq!(unset.effective_auto_compression_cap(1_000_000), 600_000);
         let request_capped = ThreadParams {
             context_tokens_cap: Some(200_000),
             ..unset.clone()
         };
         assert_eq!(
             request_capped.effective_auto_compression_cap(1_000_000),
-            160_000
+            120_000
         );
         let explicit = ThreadParams {
             auto_compression_cap: Some(665_600),

@@ -74,15 +74,15 @@ test("rebuilt disclosures, archive, legacy gate, cap reset and navigation", asyn
     .click();
   await page.getByRole("button", { name: "Token limits", exact: true }).click();
   await expect(
-    page.getByText(/New chats, Reset and unset caps use 80%/),
+    page.getByText(/New chats, Reset and unset caps use 60%/),
   ).toBeVisible();
   await page
     .getByRole("button", { name: "Reset auto-compression cap", exact: true })
     .click();
   await expect(
     page.getByRole("slider", { name: "Auto-compression cap", exact: true }),
-  ).toHaveAttribute("aria-valuenow", "102400");
-  await testInfo.attach("eighty-percent-reset", {
+  ).toHaveAttribute("aria-valuenow", "76800");
+  await testInfo.attach("sixty-percent-reset", {
     body: await page.locator("body").ariaSnapshot(),
     contentType: "text/plain",
   });

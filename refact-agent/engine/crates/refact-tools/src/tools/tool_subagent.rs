@@ -21,6 +21,10 @@ use crate::tools::tools_list::get_available_tools;
 
 use crate::agents::tool_authority::SUBAGENT_FORCE_TOOLS;
 
+/// Lowest accepted child compression share; below it the cap falls under a typical
+/// system prompt and tool schema, so every round would try to compress.
+const MIN_AUTO_COMPRESSION_CAP_PERCENT: usize = 10;
+
 const MODEL_TYPES: &[&str] = &[
     "default",
     "light",
@@ -53,6 +57,7 @@ struct SubagentArgs {
     model_type: Option<String>,
     model_name: Option<String>,
     context_tokens_cap: Option<usize>,
+    auto_compression_cap_percent: Option<usize>,
     goal: Option<SpawnGoal>,
     plan: Option<String>,
     worktree_mode: SpawnWorktreeMode,
@@ -139,6 +144,7 @@ impl Tool for ToolSubagent {
                     "model_type": {"type": "string", "enum": MODEL_TYPES, "description": "Configured model slot. Ignored when model_name is supplied."},
                     "model_name": {"type": "string", "description": "Concrete chat model id. Takes precedence over model_type."},
                     "context_tokens_cap": {"type": "integer", "minimum": 1, "description": "Optional child context limit in tokens, at most the selected model's window. Omit to inherit the parent's raw cap, clamped to the child window for requests."},
+                    "auto_compression_cap_percent": {"type": "integer", "minimum": MIN_AUTO_COMPRESSION_CAP_PERCENT, "maximum": 100, "description": format!("Share of the child's effective context window (its model window, bounded by context_tokens_cap) at which automatic compression starts. Omit for the default {}%; the parent's own cap is never copied.", refact_chat_api::DEFAULT_AUTO_COMPRESSION_CAP_PERCENT)},
                     "temperature": {"type": "number", "description": "Override the inherited parent value.", "minimum": 0},
                     "frequency_penalty": {"type": "number", "description": "Override the inherited parent value."},
                     "max_new_tokens": {"type": "integer", "description": "Override the inherited parent value.", "minimum": 1},
@@ -386,7 +392,13 @@ impl Tool for ToolSubagent {
             ),
             None => None,
         };
-        let inherited_settings = inherited_thread(&parent_thread, &args, resolved_profile.as_ref())?;
+        let mut inherited_settings =
+            inherited_thread(&parent_thread, &args, resolved_profile.as_ref())?;
+        apply_child_compression_cap(
+            &mut inherited_settings,
+            args.auto_compression_cap_percent,
+            child_model.base.n_ctx,
+        )?;
         let target_files = resolved_profile
             .as_ref()
             .map(|profile| profile.target_files.clone())
@@ -779,8 +791,6 @@ fn inherited_thread(
     thread.auto_enrichment_enabled = parent.auto_enrichment_enabled.clone();
     thread.code_mode_enabled = parent.code_mode_enabled;
     thread.auto_compact_enabled = parent.auto_compact_enabled.clone();
-    thread.auto_compression_cap = parent.auto_compression_cap.clone();
-    thread.auto_compression_cap_pending = parent.auto_compression_cap_pending.clone();
     thread.autonomous_no_confirm = parent.autonomous_no_confirm.clone();
     thread.auto_approve_editing_tools = parent.auto_approve_editing_tools.clone();
     thread.auto_approve_dangerous_commands = parent.auto_approve_dangerous_commands.clone();
@@ -838,6 +848,34 @@ fn inherited_thread(
         thread.context_tokens_cap = Some(cap);
     }
     Ok(thread)
+}
+
+/// The parent's compression cap is sized for the parent's window, so a child never
+/// copies it. An explicit share resolves here against the child window; otherwise
+/// the cap stays pending and the child thread resolves the default share of its
+/// launch window.
+fn apply_child_compression_cap(
+    thread: &mut crate::chat::types::ThreadParams,
+    percent: Option<usize>,
+    child_model_window: usize,
+) -> Result<(), String> {
+    let Some(percent) = percent else {
+        return Ok(());
+    };
+    let window = crate::chat::prepare::effective_context_window(
+        child_model_window,
+        thread.context_tokens_cap,
+    );
+    let cap = refact_chat_api::auto_compression_cap_at_percent(percent, Some(window), None)
+        .filter(|cap| *cap > 0)
+        .ok_or_else(|| {
+            format!(
+                "auto_compression_cap_percent {percent}% of the child context window ({window} tokens) is zero tokens"
+            )
+        })?;
+    thread.auto_compression_cap = Some(cap);
+    thread.auto_compression_cap_pending = false;
+    Ok(())
 }
 
 fn inherited_startup_context(messages: &[ChatMessage]) -> Vec<ChatMessage> {
@@ -901,6 +939,20 @@ fn parse_subagent_args_with_limits(
                 .filter(|cap| *cap > 0)
                 .and_then(|cap| usize::try_from(cap).ok())
                 .ok_or("argument `context_tokens_cap` must be a positive integer")?,
+        ),
+    };
+    let auto_compression_cap_percent = match args.get("auto_compression_cap_percent") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|percent| usize::try_from(percent).ok())
+                .filter(|percent| (MIN_AUTO_COMPRESSION_CAP_PERCENT..=100).contains(percent))
+                .ok_or_else(|| {
+                    format!(
+                        "argument `auto_compression_cap_percent` must be an integer from {MIN_AUTO_COMPRESSION_CAP_PERCENT} to 100"
+                    )
+                })?,
         ),
     };
     let system_prompt = match args.get("system_prompt") {
@@ -985,6 +1037,7 @@ fn parse_subagent_args_with_limits(
         model_type,
         model_name,
         context_tokens_cap,
+        auto_compression_cap_percent,
         goal,
         plan,
         worktree_mode,
@@ -1462,6 +1515,12 @@ fn build_launch_preview_tool_result(
                 .map_or("(not specified)".to_string(), |cap| cap.to_string())
         ),
         format!(
+            "- auto_compression_cap_percent: {}",
+            args.auto_compression_cap_percent
+                .map(|percent| format!("{percent}%"))
+                .unwrap_or_else(|| "(not specified)".to_string())
+        ),
+        format!(
             "- worktree_mode: {}",
             match &args.worktree_mode {
                 SpawnWorktreeMode::Inherit => "inherit".to_string(),
@@ -1505,6 +1564,12 @@ fn build_launch_preview_tool_result(
                     effective
                         .context_tokens_cap
                         .map_or("none (model window)".to_string(), |cap| cap.to_string())
+                ),
+                format!(
+                    "- auto_compression_cap: {}",
+                    effective
+                        .auto_compression_cap
+                        .map_or("unresolved".to_string(), |cap| cap.to_string())
                 ),
                 format!("- temperature: {:?}", effective.temperature),
                 format!("- frequency_penalty: {:?}", effective.frequency_penalty),
@@ -1833,6 +1898,85 @@ mod tests {
     }
 
     #[test]
+    fn child_compression_share_resolves_against_the_child_window_only() {
+        let parent = crate::chat::types::ThreadParams {
+            context_tokens_cap: Some(1_000_000),
+            auto_compression_cap: Some(800_000),
+            auto_compression_cap_pending: false,
+            ..Default::default()
+        };
+        let mut input = args();
+        let mut child =
+            inherited_thread(&parent, &parse_subagent_args(&input).unwrap(), None).unwrap();
+        apply_child_compression_cap(&mut child, None, 200_000).unwrap();
+        assert_eq!(child.auto_compression_cap, None);
+        assert!(
+            child.auto_compression_cap_pending,
+            "default resolves at launch"
+        );
+
+        input.insert("auto_compression_cap_percent".into(), json!(45));
+        let parsed = parse_subagent_args(&input).unwrap();
+        assert_eq!(parsed.auto_compression_cap_percent, Some(45));
+        let mut child = inherited_thread(&parent, &parsed, None).unwrap();
+        apply_child_compression_cap(&mut child, parsed.auto_compression_cap_percent, 200_000)
+            .unwrap();
+        assert_eq!(child.auto_compression_cap, Some(90_000));
+        assert!(!child.auto_compression_cap_pending);
+
+        input.insert("context_tokens_cap".into(), json!(64_000));
+        let parsed = parse_subagent_args(&input).unwrap();
+        let mut child = inherited_thread(&parent, &parsed, None).unwrap();
+        apply_child_compression_cap(&mut child, parsed.auto_compression_cap_percent, 200_000)
+            .unwrap();
+        assert_eq!(child.auto_compression_cap, Some(28_800));
+
+        let fallback = crate::chat::config::tokens().default_n_ctx;
+        let mut unknown_window = inherited_thread(&parent, &parsed, None).unwrap();
+        unknown_window.context_tokens_cap = Some(1_000_000);
+        apply_child_compression_cap(&mut unknown_window, Some(60), 0).unwrap();
+        assert_eq!(
+            unknown_window.auto_compression_cap,
+            refact_chat_api::auto_compression_cap_at_percent(60, Some(fallback), None),
+            "an unknown model window uses the request fallback, not the raw inherited cap"
+        );
+        let mut tiny_window = inherited_thread(&parent, &parsed, None).unwrap();
+        tiny_window.context_tokens_cap = Some(5);
+        let error = apply_child_compression_cap(&mut tiny_window, Some(10), 200_000).unwrap_err();
+        assert!(error.contains("is zero tokens"), "{error}");
+        assert_eq!(tiny_window.auto_compression_cap, None);
+    }
+
+    #[test]
+    fn auto_compression_cap_percent_rejects_out_of_range_values() {
+        for accepted in [
+            json!(MIN_AUTO_COMPRESSION_CAP_PERCENT),
+            json!(100),
+            Value::Null,
+        ] {
+            let mut input = args();
+            input.insert("auto_compression_cap_percent".into(), accepted.clone());
+            assert!(parse_subagent_args(&input).is_ok(), "{accepted}");
+        }
+        for rejected in [
+            json!(0),
+            json!(MIN_AUTO_COMPRESSION_CAP_PERCENT - 1),
+            json!(101),
+            json!(-60),
+            json!(60.5),
+            json!("60"),
+        ] {
+            let mut input = args();
+            input.insert("auto_compression_cap_percent".into(), rejected.clone());
+            let error = parse_subagent_args(&input).err().unwrap_or_default();
+            assert!(
+                error.contains("auto_compression_cap_percent"),
+                "{rejected}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn raw_hparams_inherit_and_overrides_replace_reasoning_as_a_unit() {
         let parent = crate::chat::types::ThreadParams {
             mode: "explore".into(),
@@ -1878,12 +2022,15 @@ mod tests {
             "auto_enrichment_enabled",
             "code_mode_enabled",
             "auto_compact_enabled",
-            "auto_compression_cap",
-            "auto_compression_cap_pending",
             "recovery_policy",
         ] {
             assert_eq!(p[field], c[field], "{field}");
         }
+        assert_eq!(
+            inherited.auto_compression_cap, None,
+            "parent cap is not copied"
+        );
+        assert!(inherited.auto_compression_cap_pending);
         assert!(inherited.active_skill.is_none());
         assert!(inherited.previous_response_id.is_none());
         assert_ne!(inherited.id, parent.id);

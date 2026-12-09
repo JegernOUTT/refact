@@ -480,16 +480,64 @@ async fn apply_subchat_reactive_compaction(
     attempt: usize,
     preserve_last_message: bool,
 ) -> bool {
-    if !subchat_retries_allowed(config) {
+    if !subchat_retries_allowed(config)
+        || refact_core::active_context::active_context(messages).is_err()
+    {
         return false;
     }
-    let input = match refact_core::active_context::active_context(messages) {
+    let compacted = rebuild_subchat_context(
+        gcx,
+        config,
+        messages,
+        "subchat_context_limit",
+        0,
+        config.n_ctx,
+    )
+    .await;
+
+    if !compacted && SUBCHAT_ERROR_CONTEXT.try_with(|_| ()).is_err() {
+        let last = preserve_last_message.then(|| messages.pop()).flatten();
+        append_error_message_deduped(messages, make_ui_only_error_message(error));
+        messages.extend(last);
+    }
+
+    emit_parent_compaction_diagnostics(config, error, attempt, compacted).await;
+    compacted
+}
+
+/// Reconstructs the active subchat context to fit `target_tokens` and appends its
+/// compression report. The last `carried` active messages are left out of the
+/// summarized input and carried verbatim at the end of the rebuilt context.
+async fn rebuild_subchat_context(
+    gcx: Arc<GlobalContext>,
+    config: &SubchatConfig,
+    messages: &mut Vec<ChatMessage>,
+    trigger: &str,
+    carried: usize,
+    target_tokens: usize,
+) -> bool {
+    let mut input = match refact_core::active_context::active_context(messages) {
         Ok(view) => view.messages,
         Err(_) => return false,
     };
+    if carried > 0 && carried >= input.len() {
+        return false;
+    }
+    let carried: Vec<_> = input
+        .split_off(input.len() - carried)
+        .into_iter()
+        .filter(|message| !refact_chat_api::diagnostics::is_ui_only_message(message))
+        .map(|mut message| {
+            if message.message_id.is_empty() {
+                message.message_id = uuid::Uuid::new_v4().to_string();
+            }
+            message
+        })
+        .collect();
     let preamble = subchat_compaction_preamble(&input);
     let preamble_symbols: usize = preamble
         .iter()
+        .chain(&carried)
         .map(crate::agentic::mode_transition::message_symbols)
         .sum();
     let owner = config.trace_parent.trace_folder_owner();
@@ -508,7 +556,7 @@ async fn apply_subchat_reactive_compaction(
                 abort_token: config.abort_token.clone(),
                 hints: None,
                 target_budget_symbols: Some(
-                    config.n_ctx.saturating_mul(2).saturating_sub(preamble_symbols),
+                    target_tokens.saturating_mul(2).saturating_sub(preamble_symbols),
                 ),
                 preserve_goal_messages: true,
                 live_agents_scope: config.chat_id.as_deref(),
@@ -518,10 +566,13 @@ async fn apply_subchat_reactive_compaction(
     };
     let compacted = match outcome {
         Ok(outcome) => match refact_core::active_context::make_reconstruction_report(
-            prepend_compaction_preamble(&preamble, outcome.messages),
+            prepend_compaction_preamble(&preamble, outcome.messages)
+                .into_iter()
+                .chain(carried)
+                .collect(),
             refact_core::active_context::ReconstructionMetadata {
                 model: Some(outcome.model),
-                trigger: Some("subchat_context_limit".into()),
+                trigger: Some(trigger.into()),
                 from_mode: Some(config.mode.clone()),
                 to_mode: Some(config.mode.clone()),
                 ..Default::default()
@@ -541,15 +592,133 @@ async fn apply_subchat_reactive_compaction(
             false
         }
     };
-
-    if !compacted && SUBCHAT_ERROR_CONTEXT.try_with(|_| ()).is_err() {
-        let last = preserve_last_message.then(|| messages.pop()).flatten();
-        append_error_message_deduped(messages, make_ui_only_error_message(error));
-        messages.extend(last);
-    }
-
-    emit_parent_compaction_diagnostics(config, error, attempt, compacted).await;
     compacted
+}
+
+/// Context size of a reply's own request when its usage also bills discarded attempts.
+const SUBCHAT_REQUEST_CONTEXT_TOKENS_KEY: &str = "subchat_request_context_tokens";
+
+/// Context size of one reply's own request, excluding discarded attempts billed onto it.
+fn reply_context_tokens(reply: &ChatMessage) -> Option<usize> {
+    match reply.extra.get(SUBCHAT_REQUEST_CONTEXT_TOKENS_KEY) {
+        Some(own) => usize::try_from(own.as_u64()?).ok(),
+        None => crate::chat::context_rebuild::reported_context_tokens(reply),
+    }
+}
+
+fn messages_since_compression(messages: &[ChatMessage]) -> &[ChatMessage] {
+    let start = messages
+        .iter()
+        .rposition(|m| m.role == refact_core::active_context::COMPRESSION_REPORT_KEY)
+        .map_or(0, |index| index + 1);
+    &messages[start..]
+}
+
+/// Size of the next subchat request for the proactive gate: the provider-reported
+/// input and output of the latest reply plus a local estimate of the messages
+/// appended after it. None until a reply after the latest compression reports
+/// usage, so each reply can trigger at most one proactive compaction.
+fn subchat_context_tokens(messages: &[ChatMessage]) -> Option<usize> {
+    let tail = messages_since_compression(messages);
+    let anchor = tail.iter().rposition(|m| m.role == "assistant")?;
+    let reported = reply_context_tokens(&tail[anchor])?;
+    let appended: usize = tail[anchor + 1..]
+        .iter()
+        .map(|m| {
+            crate::tokens::count_text_tokens_with_fallback(None, &m.content.content_text_only())
+        })
+        .sum();
+    Some(reported.saturating_add(appended))
+}
+
+/// Number of trailing messages the child has not answered yet: everything after its
+/// latest reply, or from that reply on while its tool calls are being answered, so a
+/// call is never separated from its results.
+fn subchat_unanswered_messages(messages: &[ChatMessage]) -> usize {
+    let start = match messages.iter().rposition(|m| m.role == "assistant") {
+        Some(reply)
+            if messages[reply]
+                .tool_calls
+                .as_ref()
+                .is_some_and(|c| !c.is_empty()) =>
+        {
+            reply
+        }
+        Some(reply) => reply + 1,
+        None => 0,
+    };
+    messages.len() - start
+}
+
+/// Compaction is due above the cap. When the first reply after the latest
+/// compaction was already above the cap, a rebuild could not get under it, so the
+/// next one waits until the context has grown by half the cap instead of firing on
+/// every reply; the reactive context-limit path still guards the window.
+fn subchat_auto_compaction_due(
+    thread: &ThreadParams,
+    request_window: usize,
+    messages: &[ChatMessage],
+) -> bool {
+    if !thread.auto_compact_enabled_effective() {
+        return false;
+    }
+    let cap = thread.effective_auto_compression_cap(request_window);
+    let Some(tokens) = subchat_context_tokens(messages) else {
+        return false;
+    };
+    let compacted = messages.len() != messages_since_compression(messages).len();
+    let floor = compacted
+        .then(|| {
+            messages_since_compression(messages)
+                .iter()
+                .find(|m| m.role == "assistant")
+                .and_then(reply_context_tokens)
+        })
+        .flatten();
+    tokens > cap && floor.is_none_or(|floor| floor <= cap || tokens >= floor + cap / 2)
+}
+
+/// Proactive counterpart of the reactive context-limit compaction: a stateful
+/// subagent runner compacts once its next request would exceed the child's own
+/// automatic compression cap, as the chat generation gate does for chats.
+async fn maybe_auto_compact_subchat(
+    ccx: &Arc<AMutex<AtCommandsContext>>,
+    config: &SubchatConfig,
+    messages: &mut Vec<ChatMessage>,
+) -> Result<bool, String> {
+    if !config.stateful || !subchat_retries_allowed(config) {
+        return Ok(false);
+    }
+    let Some(owner) = subchat_history_session(ccx, config).await? else {
+        return Ok(false);
+    };
+    let thread = owner.lock().await.thread.clone();
+    // The same window the next request is prepared with.
+    refresh_live_context_window(ccx, config).await;
+    let (gcx, live_window) = {
+        let context = ccx.lock().await;
+        (context.global_context.clone(), context.n_ctx)
+    };
+    let window = crate::chat::prepare::effective_context_window(live_window, None);
+    if !subchat_auto_compaction_due(&thread, window, messages) {
+        return Ok(false);
+    }
+    let carried = subchat_unanswered_messages(messages);
+    let cap = thread.effective_auto_compression_cap(window);
+    if !rebuild_subchat_context(
+        gcx,
+        config,
+        messages,
+        "subchat_auto_compression",
+        carried,
+        cap,
+    )
+    .await
+    {
+        return Ok(false);
+    }
+    reset_compacted_runner_history(ccx, config, messages).await?;
+    Ok(true)
 }
 
 fn get_context_files_from_messages(messages: &[ChatMessage]) -> Vec<String> {
@@ -1891,11 +2060,21 @@ fn stateful_thread_from_config(chat_id: &str, config: &SubchatConfig) -> ThreadP
         thread.auto_compression_cap = inherited.auto_compression_cap.clone();
         thread.auto_compression_cap_pending = inherited.auto_compression_cap_pending.clone();
         thread.tool_use = inherited.tool_use.clone();
-        return thread;
     }
-    // SubchatConfig carries the already model-normalized request window.
-    thread.resolve_pending_compression_cap(Some(config.n_ctx));
+    // A pending cap resolves against the child's own request window, never the
+    // parent's; an unknown model window falls back as it does for requests.
+    thread.resolve_pending_compression_cap(Some(subchat_request_window(config)));
     thread
+}
+
+/// The launch request window, with an unknown model window replaced as requests do.
+fn subchat_request_window(config: &SubchatConfig) -> usize {
+    crate::chat::prepare::effective_context_window(config.n_ctx, None)
+}
+
+/// The proactive compression threshold a launched child thread starts with.
+pub(crate) fn launch_auto_compression_cap(config: &SubchatConfig) -> Option<usize> {
+    stateful_thread_from_config("", config).auto_compression_cap
 }
 
 /// `scope` is the subagent's caller's.
@@ -2325,15 +2504,16 @@ async fn refresh_context_window_for_thread(
     };
     let model_n_ctx = match try_load_caps_quickly_if_not_present(app.gcx.clone(), 0).await {
         Ok(caps) => resolve_chat_model(caps, &live_model)
-            .map(|model| model.base.n_ctx)
-            .unwrap_or(0),
-        Err(_) => 0,
+            .ok()
+            .map(|model| model.base.n_ctx),
+        Err(_) => None,
     };
+    // A resolved model is normalized as request preparation does, so an unknown model
+    // window uses the fallback rather than a raw or stale cap.
     let window = match (live_cap.filter(|cap| *cap > 0), model_n_ctx) {
-        (Some(cap), 0) => cap,
-        (Some(cap), model) => cap.min(model),
-        (None, 0) => return,
-        (None, model) => model,
+        (_, Some(model)) => crate::chat::prepare::effective_context_window(model, live_cap),
+        (Some(cap), None) => cap,
+        (None, None) => return,
     };
     ccx.lock().await.n_ctx = window;
 }
@@ -3919,6 +4099,9 @@ async fn run_subchat_loop(
         emit_subchat_progress(config, SubchatProgress::Step(step + 1));
         drain_background_agent_inbox(&ccx, &mut messages).await;
         persist_subchat_progress(&ccx, config, progress, &messages).await?;
+        if maybe_auto_compact_subchat(&ccx, config, &mut messages).await? {
+            persist_subchat_progress(&ccx, config, progress, &messages).await?;
+        }
 
         // Reserve the entire possible input/output envelope before a provider
         // call. Unknown pricing/usage fails closed; retries and wrap-up calls
@@ -5832,10 +6015,7 @@ async fn subchat_stream_for_thread(
         }
         if let Ok(choices) = &mut attempt_result {
             if let Some(choice) = choices.first_mut() {
-                add_subchat_usage(
-                    choice.usage.get_or_insert_with(Default::default),
-                    &discarded_usage,
-                );
+                merge_discarded_attempt_usage(choice, &discarded_usage);
             }
         }
         break attempt_result;
@@ -5852,6 +6032,24 @@ async fn subchat_stream_for_thread(
         messages
     };
     convert_results_to_messages(results, history)
+}
+
+/// The reply's usage bills every attempt, so a reply that followed discarded
+/// attempts also records the context size of its own request for the proactive gate.
+fn merge_discarded_attempt_usage(choice: &mut ChoiceFinal, discarded: &ChatUsage) {
+    if discarded.total_tokens == 0 && discarded.prompt_tokens == 0 {
+        return;
+    }
+    let own = ChatMessage {
+        role: "assistant".into(),
+        usage: choice.usage.clone(),
+        ..Default::default()
+    };
+    choice.extra.insert(
+        SUBCHAT_REQUEST_CONTEXT_TOKENS_KEY.into(),
+        json!(crate::chat::context_rebuild::reported_context_tokens(&own)),
+    );
+    add_subchat_usage(choice.usage.get_or_insert_with(Default::default), discarded);
 }
 
 fn convert_results_to_messages(
@@ -7785,6 +7983,245 @@ use crate::chat::trajectories::save_trajectory_as;
     }
 
     #[tokio::test]
+    async fn stateful_runner_compacts_proactively_only_above_the_child_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // An unknown model window compacts at the default share of the request
+        // fallback, not of the raw 1M cap, as request preparation budgets it.
+        for (reported, compacts, model_window) in [
+            (70_000usize, true, 100_000usize),
+            (50_000, false, 100_000),
+            (25_000, true, 0),
+        ] {
+            let ccx = abort_test_ccx().await;
+            let chat_id = format!("proactive-subchat-{reported}");
+            let gcx = ccx.lock().await.global_context.clone();
+            ccx.lock().await.chat_id = chat_id.clone();
+            let workspace = tempfile::tempdir().unwrap();
+            let root = dunce::canonicalize(workspace.path()).unwrap();
+            *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+            crate::yaml_configs::customization_registry::tests::commit_project_registry(
+                &gcx, &root,
+            )
+            .await;
+            *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let rebuilds = Arc::new(AtomicU64::new(0));
+            let server = {
+                let rebuilds = rebuilds.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        rebuilds.fetch_add(1, Ordering::SeqCst);
+                        let mut request = Vec::new();
+                        let mut chunk = [0; 4096];
+                        loop {
+                            let n = socket.read(&mut chunk).await.unwrap();
+                            assert_ne!(n, 0);
+                            request.extend_from_slice(&chunk[..n]);
+                            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let headers = std::str::from_utf8(&request[..end]).unwrap();
+                                let length = headers
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        name.eq_ignore_ascii_case("content-length")
+                                            .then(|| value.trim().parse::<usize>().unwrap())
+                                    })
+                                    .unwrap();
+                                if request.len() >= end + 4 + length {
+                                    break;
+                                }
+                            }
+                        }
+                        let delta = serde_json::json!({"choices":[{"index":0,"delta":{"content":"<summary>Earlier work reviewed.</summary><handoff_message>Finish the task.</handoff_message>"},"finish_reason":null}]});
+                        let body = format!("data: {delta}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n");
+                        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
+                    }
+                })
+            };
+            let mut caps = CodeAssistantCaps::default();
+            caps.chat_models.insert(
+                "model".into(),
+                Arc::new(ChatModelRecord {
+                    base: BaseModelRecord {
+                        id: "model".into(),
+                        tokenizer: "fake".into(),
+                        n_ctx: model_window,
+                        endpoint: format!("http://{address}/v1/chat/completions"),
+                        ..Default::default()
+                    },
+                    supports_tools: true,
+                    supports_agent: true,
+                    ..Default::default()
+                }),
+            );
+            install_caps(gcx.clone(), caps).await;
+            let mut config = test_subchat_config();
+            config.stateful = true;
+            config.n_ctx = model_window;
+            config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::Project(root));
+            config.background_agent_id = Some("proactive-child".into());
+            config.parent_tool_call_id = Some("launch-call".into());
+            config.chat_id = Some(chat_id.clone());
+            config.max_steps = 1;
+            let app = ccx.lock().await.app.clone();
+            let mut session = crate::chat::types::ChatSession::new(chat_id.clone());
+            session.thread = super::stateful_thread_from_config(&chat_id, &config);
+            if model_window > 0 {
+                assert_eq!(session.thread.auto_compression_cap, Some(60_000));
+            } else {
+                session.thread.auto_compression_cap = None;
+                session.thread.auto_compression_cap_pending = false;
+                session.thread.context_tokens_cap = Some(1_000_000);
+            }
+            config.runner_lease_token = Some(
+                session
+                    .claim_runner("proactive-runner".into(), Arc::new(AtomicBool::new(false)))
+                    .unwrap(),
+            );
+            app.chat
+                .sessions
+                .write()
+                .await
+                .insert(chat_id.clone(), Arc::new(tokio::sync::Mutex::new(session)));
+            let mut fixture = super::SubchatModelFixture::default();
+            fixture.responses.push_back(Ok(super::ChoiceFinal {
+                content: "done".into(),
+                finish_reason: Some("stop".into()),
+                usage: Some(crate::call_validation::ChatUsage {
+                    total_tokens: 1,
+                    completion_tokens: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+            super::insert_model_fixture(&chat_id, fixture);
+            let mut earlier = ChatMessage::new("assistant".into(), "Reviewed the parser.".into());
+            earlier.usage = Some(crate::call_validation::ChatUsage {
+                prompt_tokens: reported,
+                completion_tokens: 0,
+                total_tokens: reported,
+                ..Default::default()
+            });
+            let mut usage = crate::call_validation::ChatUsage::default();
+            let progress = new_subchat_progress(Vec::new());
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                super::run_subchat_loop(
+                    ccx,
+                    &config,
+                    vec![
+                        ChatMessage::new("user".into(), "Inspect the parser".into()),
+                        earlier,
+                        ChatMessage::new("user".into(), "Continue".into()),
+                    ],
+                    &ToolsPolicy::None,
+                    &mut usage,
+                    &progress,
+                ),
+            )
+            .await
+            .expect("runner timeout");
+            server.abort();
+            let fixture = super::take_model_fixture(&chat_id).expect("fixture installed");
+            let (messages, aborted) = result.unwrap();
+            assert!(!aborted);
+            assert_eq!(fixture.requests.len(), 1, "{reported}");
+            assert_eq!(messages.last().unwrap().content.content_text_only(), "done");
+            let sent: Vec<_> = fixture.requests[0]
+                .messages
+                .iter()
+                .map(|m| (m.role.clone(), m.content.content_text_only()))
+                .collect();
+            assert_eq!(
+                sent.last(),
+                Some(&("user".to_string(), "Continue".to_string())),
+                "{reported}: the child's next request ends with its unanswered input"
+            );
+            assert_eq!(
+                sent.iter().any(|(_, text)| text == "Reviewed the parser."),
+                !compacts,
+                "{reported}: compaction replaces the answered history in the next request"
+            );
+            let triggers: Vec<_> = messages
+                .iter()
+                .filter(|m| m.role == refact_core::active_context::COMPRESSION_REPORT_KEY)
+                .map(|m| serde_json::to_string(&m.extra).unwrap())
+                .collect();
+            if compacts {
+                assert_eq!(triggers.len(), 1, "{reported}");
+                assert_eq!(
+                    messages[messages.len() - 2].role,
+                    refact_core::active_context::COMPRESSION_REPORT_KEY,
+                    "the reply follows the report directly"
+                );
+                let active = refact_core::active_context::active_context(&messages)
+                    .unwrap()
+                    .messages;
+                let carried = &active[active.len() - 2];
+                assert_eq!(
+                    (
+                        carried.role.as_str(),
+                        carried.content.content_text_only().as_str()
+                    ),
+                    ("user", "Continue"),
+                    "unanswered input is carried verbatim inside the rebuilt context"
+                );
+                assert!(
+                    triggers[0].contains("subchat_auto_compression"),
+                    "{}",
+                    triggers[0]
+                );
+                assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
+            } else {
+                assert!(triggers.is_empty(), "{reported}: {triggers:?}");
+                assert_eq!(rebuilds.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_window_refresh_normalizes_unknown_model_windows() {
+        let ccx = abort_test_ccx().await;
+        let chat_id = "unknown-window-refresh".to_string();
+        let gcx = ccx.lock().await.global_context.clone();
+        ccx.lock().await.chat_id = chat_id.clone();
+        let mut caps = CodeAssistantCaps::default();
+        caps.chat_models
+            .insert("model".into(), chat_model_record("model", 0, ""));
+        install_caps(gcx.clone(), caps).await;
+        let fallback = crate::chat::config::tokens().default_n_ctx;
+        let mut config = test_subchat_config();
+        config.stateful = true;
+        config.chat_id = Some(chat_id.clone());
+        let app = ccx.lock().await.app.clone();
+        let mut session = crate::chat::types::ChatSession::new(chat_id.clone());
+        session.thread = super::stateful_thread_from_config(&chat_id, &config);
+        config.runner_lease_token = Some(
+            session
+                .claim_runner("window-runner".into(), Arc::new(AtomicBool::new(false)))
+                .unwrap(),
+        );
+        let session = Arc::new(tokio::sync::Mutex::new(session));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.clone(), session.clone());
+        for (live_cap, expected) in [
+            (None, fallback),
+            (Some(1_000_000), fallback),
+            (Some(10_000), 10_000),
+        ] {
+            session.lock().await.thread.context_tokens_cap = live_cap;
+            ccx.lock().await.n_ctx = 7_777;
+            super::refresh_live_context_window(&ccx, &config).await;
+            assert_eq!(ccx.lock().await.n_ctx, expected, "{live_cap:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn public_runner_requests_use_live_persisted_settings_not_launch_snapshot() {
         let ccx = abort_test_ccx().await;
         let chat_id = "public-live-sampling";
@@ -9185,7 +9622,6 @@ use crate::chat::trajectories::save_trajectory_as;
             "parallel_tool_calls",
             "context_tokens_cap",
             "auto_compression_cap",
-            "auto_compression_cap_pending",
             "include_project_info",
             "auto_enrichment_enabled",
             "allow_mcp_tools",
@@ -9195,7 +9631,195 @@ use crate::chat::trajectories::save_trajectory_as;
         ] {
             assert_eq!(actual[field], expected[field], "{field}");
         }
+        assert_eq!(
+            actual["auto_compression_cap_pending"],
+            serde_json::json!(false)
+        );
         assert_eq!(config.context_tokens_cap(), Some(2_000_000));
+    }
+
+    fn replied(prompt_tokens: usize, completion_tokens: usize) -> ChatMessage {
+        let mut reply = ChatMessage::new("assistant".into(), "working".into());
+        reply.usage = Some(refact_core::chat_types::ChatUsage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+            ..Default::default()
+        });
+        reply
+    }
+
+    #[test]
+    fn subchat_auto_compaction_fires_above_the_child_cap_once_per_reply() {
+        let user = ChatMessage::new("user".into(), "Finish the task".into());
+        let tool_output = ChatMessage::new("tool".into(), "x".repeat(10_500));
+        let unset = ThreadParams {
+            auto_compression_cap: None,
+            auto_compression_cap_pending: false,
+            ..Default::default()
+        };
+        let below = vec![user.clone(), replied(58_000, 1_000)];
+        assert_eq!(super::subchat_context_tokens(&below), Some(59_000));
+        assert!(!super::subchat_auto_compaction_due(&unset, 100_000, &below));
+
+        let mut grown = below.clone();
+        grown.push(tool_output.clone());
+        let grown_tokens = super::subchat_context_tokens(&grown).unwrap();
+        assert!(grown_tokens > 60_000, "{grown_tokens}");
+        assert!(super::subchat_auto_compaction_due(&unset, 100_000, &grown));
+        assert!(
+            !super::subchat_auto_compaction_due(&unset, 200_000, &grown),
+            "the share applies to the child's own window"
+        );
+
+        let explicit = ThreadParams {
+            auto_compression_cap: Some(30_000),
+            ..unset.clone()
+        };
+        let mid = vec![user.clone(), replied(30_500, 0)];
+        assert!(super::subchat_auto_compaction_due(&explicit, 100_000, &mid));
+        assert!(!super::subchat_auto_compaction_due(&unset, 100_000, &mid));
+        let disabled = ThreadParams {
+            auto_compact_enabled: Some(false),
+            ..explicit.clone()
+        };
+        assert!(!super::subchat_auto_compaction_due(
+            &disabled, 100_000, &mid
+        ));
+
+        let mut retried = super::ChoiceFinal {
+            usage: Some(refact_core::chat_types::ChatUsage {
+                prompt_tokens: 35_000,
+                completion_tokens: 500,
+                total_tokens: 35_500,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        super::merge_discarded_attempt_usage(
+            &mut retried,
+            &refact_core::chat_types::ChatUsage {
+                prompt_tokens: 35_000,
+                total_tokens: 35_000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(retried.usage.as_ref().unwrap().prompt_tokens, 70_000);
+        let mut retried_reply = replied(70_000, 500);
+        retried_reply.extra = retried.extra.clone();
+        let retried_context = vec![user.clone(), retried_reply];
+        assert_eq!(
+            super::subchat_context_tokens(&retried_context),
+            Some(35_500)
+        );
+        assert!(
+            !super::subchat_auto_compaction_due(&unset, 100_000, &retried_context),
+            "discarded attempts are billed but not counted as context"
+        );
+        let mut single = super::ChoiceFinal::default();
+        super::merge_discarded_attempt_usage(&mut single, &Default::default());
+        assert!(single.extra.is_empty());
+
+        let mut retried_first = grown.clone();
+        retried_first.push(ChatMessage::new(
+            refact_core::active_context::COMPRESSION_REPORT_KEY.into(),
+            "rebuilt".into(),
+        ));
+        let mut first_after = replied(70_500, 0);
+        first_after.extra = retried.extra.clone();
+        retried_first.push(first_after);
+        retried_first.push(replied(61_000, 0));
+        assert!(
+            super::subchat_auto_compaction_due(&unset, 100_000, &retried_first),
+            "the growth floor measures the first reply's own request, not billed retries"
+        );
+
+        let mut compacted = grown.clone();
+        compacted.push(ChatMessage::new(
+            refact_core::active_context::COMPRESSION_REPORT_KEY.into(),
+            "rebuilt".into(),
+        ));
+        assert_eq!(super::subchat_context_tokens(&compacted), None);
+        assert!(!super::subchat_auto_compaction_due(
+            &unset, 100_000, &compacted
+        ));
+        let mut effective = compacted.clone();
+        effective.push(replied(40_000, 0));
+        effective.push(replied(61_000, 0));
+        assert!(super::subchat_auto_compaction_due(
+            &unset, 100_000, &effective
+        ));
+        compacted.push(replied(70_000, 0));
+        assert!(
+            !super::subchat_auto_compaction_due(&unset, 100_000, &compacted),
+            "a rebuild that stayed above the cap does not repeat on the next reply"
+        );
+        compacted.push(replied(85_000, 0));
+        assert!(!super::subchat_auto_compaction_due(
+            &unset, 100_000, &compacted
+        ));
+        compacted.push(replied(100_000, 0));
+        assert!(
+            super::subchat_auto_compaction_due(&unset, 100_000, &compacted),
+            "it repeats once the context grew by half the cap"
+        );
+
+        let no_usage = vec![
+            user.clone(),
+            ChatMessage::new("assistant".into(), "done".into()),
+            tool_output.clone(),
+        ];
+        assert_eq!(super::subchat_context_tokens(&no_usage), None);
+
+        assert_eq!(super::subchat_unanswered_messages(&below), 0);
+        assert_eq!(super::subchat_unanswered_messages(&grown), 1);
+        let mut calling = replied(10, 0);
+        calling.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+            "id": "call-1", "type": "function", "function": {"name": "cat", "arguments": "{}"}
+        }))
+        .unwrap()]);
+        let mut answered = tool_output;
+        answered.tool_call_id = "call-1".into();
+        assert_eq!(
+            super::subchat_unanswered_messages(&[user, calling, answered]),
+            2,
+            "a call is carried with its results"
+        );
+    }
+
+    #[test]
+    fn parent_inherited_child_resolves_default_cap_against_its_own_window() {
+        let mut config = super::test_support::minimal_config("public-child", "root");
+        config.parent_inherited_launch = Some(ThreadParams {
+            context_tokens_cap: Some(2_000_000),
+            ..Default::default()
+        });
+        config.n_ctx = 100_000;
+        let thread = stateful_thread_from_config("public-child", &config);
+        assert_eq!(thread.auto_compression_cap, Some(60_000));
+        assert!(!thread.auto_compression_cap_pending);
+        assert_eq!(super::launch_auto_compression_cap(&config), Some(60_000));
+
+        config.parent_inherited_launch = Some(ThreadParams {
+            context_tokens_cap: Some(50_000),
+            ..Default::default()
+        });
+        let thread = stateful_thread_from_config("public-child", &config);
+        assert_eq!(thread.auto_compression_cap, Some(30_000));
+
+        config.parent_inherited_launch = Some(ThreadParams {
+            context_tokens_cap: Some(1_000_000),
+            ..Default::default()
+        });
+        config.n_ctx = 0;
+        let fallback = crate::chat::config::tokens().default_n_ctx;
+        let thread = stateful_thread_from_config("public-child", &config);
+        assert_eq!(
+            thread.auto_compression_cap,
+            refact_chat_api::default_auto_compression_cap(Some(fallback), None),
+            "an unknown model window resolves like requests, not against the raw inherited cap"
+        );
+        assert!(!thread.auto_compression_cap_pending);
     }
 
     #[tokio::test]
@@ -9356,7 +9980,7 @@ use crate::chat::trajectories::save_trajectory_as;
         let thread = stateful_thread_from_config("child", &implicit);
         assert_eq!(implicit.n_ctx, 1_000_000);
         assert_eq!(thread.context_tokens_cap, None);
-        assert_eq!(thread.auto_compression_cap, Some(800_000));
+        assert_eq!(thread.auto_compression_cap, Some(600_000));
         let saved: SubchatConfig =
             serde_json::from_value(serde_json::to_value(&implicit).unwrap()).unwrap();
         assert_eq!(saved.context_tokens_cap(), None);
@@ -9364,7 +9988,7 @@ use crate::chat::trajectories::save_trajectory_as;
         let explicit = launched(Some(300_000)).unwrap();
         let thread = stateful_thread_from_config("child", &explicit);
         assert_eq!(thread.context_tokens_cap, Some(300_000));
-        assert_eq!(thread.auto_compression_cap, Some(240_000));
+        assert_eq!(thread.auto_compression_cap, Some(180_000));
         let mut legacy = serde_json::to_value(&explicit).unwrap();
         legacy
             .as_object_mut()
@@ -9629,9 +10253,9 @@ use crate::chat::trajectories::save_trajectory_as;
 
         assert_eq!(thread.id, "subchat-1");
         assert_eq!(thread.context_tokens_cap, Some(4096));
-        assert_eq!(thread.auto_compression_cap, Some(3276));
+        assert_eq!(thread.auto_compression_cap, Some(2457));
         assert!(!thread.auto_compression_cap_pending);
-        assert_eq!(thread.auto_compression_cap, Some(3276));
+        assert_eq!(thread.auto_compression_cap, Some(2457));
         assert!(!thread.auto_compression_cap_pending);
         assert_eq!(thread.task_meta, Some(task_meta));
         assert_eq!(thread.worktree, Some(worktree));

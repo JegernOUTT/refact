@@ -113,7 +113,7 @@ pub(crate) fn sampling_parameters_for_thread(
     }
 }
 
-pub(super) fn effective_context_window(model_n_ctx: usize, cap: Option<usize>) -> usize {
+pub fn effective_context_window(model_n_ctx: usize, cap: Option<usize>) -> usize {
     let model_n_ctx = if model_n_ctx > 0 {
         model_n_ctx
     } else {
