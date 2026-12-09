@@ -12,6 +12,12 @@ use crate::custom_error::ScratchError;
 use crate::files_correction::registered_worktree_path_mappings;
 use crate::files_in_workspace::strictest_zone_for_path;
 
+// moved to crate::privacy::status
+#[doc(hidden)]
+pub use crate::privacy::status::PrivacyStatusResponse;
+#[doc(hidden)]
+pub(crate) use crate::privacy::status::privacy_status_projection;
+
 #[derive(Debug, Serialize)]
 pub struct PrivacyPolicyResponse {
     pub policy: PrivacyPolicy,
@@ -23,12 +29,6 @@ pub struct PrivacyPolicyResponse {
     pub error: Option<String>,
     pub source_paths: Vec<String>,
     pub has_project_overrides: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PrivacyStatusResponse {
-    pub platform: String,
-    pub config_error: Option<String>,
 }
 
 #[cfg(test)]
@@ -72,20 +72,6 @@ pub async fn handle_v1_privacy_policy_post(
         .await
         .map_err(|error| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     Ok(Json(build_saved_policy_response(&app).await))
-}
-
-pub(crate) fn privacy_status_projection(app: &AppState) -> PrivacyStatusResponse {
-    let config_error = {
-        let load = app.gcx.privacy_policy_load.read().unwrap();
-        match &load.error {
-            Some(_) => Some("Privacy policy is invalid or unreadable".to_owned()),
-            None => crate::privacy::project_error_summary(&load),
-        }
-    };
-    PrivacyStatusResponse {
-        platform: std::env::consts::OS.to_string(),
-        config_error,
-    }
 }
 
 pub(crate) async fn privacy_policy_projection(app: &AppState, reload: bool) -> Option<PrivacyPolicyResponse> {

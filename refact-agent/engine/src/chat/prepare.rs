@@ -414,7 +414,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     sampling_parameters: &mut SamplingParameters,
     options: &ChatPrepareOptions,
 ) -> Result<PrepareOutcome, PrepareError> {
-    let companion = crate::buddy::companion::is_companion(thread);
+    let companion = crate::chat::companion::is_companion(thread);
     let companion_options;
     let options = if companion {
         companion_options = ChatPrepareOptions {
@@ -1575,7 +1575,7 @@ mod tests {
             }
             let project = tempfile::tempdir().unwrap();
             *gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.path().into()];
-            crate::http::routers::v1::client_state::refresh::publish_startup_modes(&gcx).await;
+            crate::client_state::refresh::publish_startup_modes(&gcx).await;
             let mode = if case == "no_mode" { "shell" } else { "agent" };
             let mut tools = crate::tools::tools_list::get_tools_for_mode(gcx.clone(), mode, None)
                 .await

@@ -4,7 +4,7 @@ use chrono::Utc;
 use refact_buddy_core::operator_types::{
     EvidenceRef, NativeSourceIdentity, NativeSourceKind, ProjectIdentity,
 };
-use refact_chat_api::{ChatCommand, GoalBudget, GoalCriterion, GoalSnapshot, GoalStatus};
+use refact_chat_api::{ChatCommand, GoalCriterion, GoalSnapshot, GoalStatus};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -15,6 +15,10 @@ use crate::app_state::AppState;
 use super::operator_store::{OperatorStore, OperatorStoreError, Stored};
 use super::outcome_runtime::{OutcomeRuntime, WorkflowOutcomeStart};
 use super::supervision_authority::{self as authority, MandateRecord};
+
+// moved to crate::supervision::authority
+#[doc(hidden)]
+pub use crate::supervision::authority::native_budget;
 
 pub const LINKS: &str = "supervision_links";
 static DISPATCH: OnceLock<Mutex<()>> = OnceLock::new();
@@ -168,33 +172,6 @@ pub struct SupervisionStatus {
 
 fn dispatch_lock() -> &'static Mutex<()> {
     DISPATCH.get_or_init(|| Mutex::new(()))
-}
-
-pub fn native_budget(record: &MandateRecord) -> Result<GoalBudget, String> {
-    let budget = record
-        .mandate
-        .budget_limit
-        .as_ref()
-        .ok_or("finite budget required")?;
-    if !matches!(budget.max_turns, Some(1..=100))
-        || !matches!(budget.max_tokens, Some(1..=1_000_000))
-        || !matches!(budget.max_duration_seconds, Some(60..=86_400))
-        || budget.max_duration_seconds.is_some_and(|v| v % 60 != 0)
-        || budget
-            .max_cost_micros
-            .is_some_and(|v| v == 0 || v % 10_000 != 0)
-    {
-        return Err("budget cannot be represented exactly by the native owner".into());
-    }
-    Ok(GoalBudget {
-        supervised: true,
-        max_turns: budget.max_turns,
-        max_tokens: budget.max_tokens,
-        max_minutes: budget.max_duration_seconds.map(|v| (v / 60) as u32),
-        max_cost_cents: budget.max_cost_micros.map(|v| v / 10_000),
-        explicit: true,
-        ..GoalBudget::default()
-    })
 }
 
 async fn authorized(

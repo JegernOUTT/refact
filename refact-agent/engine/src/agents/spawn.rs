@@ -167,7 +167,7 @@ pub struct ParentInheritedLaunch {
 #[derive(Clone)]
 pub struct SpawnRequest {
     pub parent_inherited_launch: Option<ParentInheritedLaunch>,
-    pub native_supervision_guard: Option<crate::buddy::supervision_authority::NativeSpawnGuard>,
+    pub native_supervision_guard: Option<crate::supervision::authority::NativeSpawnGuard>,
     pub kind: BgAgentKind,
     pub parent_chat_id: String,
     pub parent_root_chat_id: Option<String>,
@@ -2165,7 +2165,7 @@ mod accepted_launch_tests {
             parent.active_command.allowed_tools = vec!["cat".into(), "shell".into()];
             parent.thread.auto_approve_dangerous_commands = true;
         }
-        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&app.gcx).await;
+        crate::client_state::refresh::publish_startup_modes(&app.gcx).await;
         let initial_ceiling = super::super::tool_authority::child_launch_ceiling(
             &app, "narrow-parent", "model", "agent",
         ).await.unwrap();
@@ -2353,7 +2353,7 @@ mod accepted_launch_tests {
     async fn subtree_cancel_settles_unacknowledged_launch_and_rejects_prepared_descendant() {
         let (_gcx, app, _parent, workspace) =
             super::super::tests::app_with_parent_session("cancel-launcher").await;
-        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&app.gcx).await;
+        crate::client_state::refresh::publish_startup_modes(&app.gcx).await;
         let owner = app
             .agents
             .create(CreateAgentRequest {
@@ -4500,7 +4500,7 @@ async fn run_spawned_agent_body(
     // Install the opaque in-process capability before remember_config copies it.
     // Serde skips it: persisted/recovered configuration never restores authority.
     let native_owner = req.native_supervision_guard.as_ref().map(|guard| {
-        let (fence, owner) = crate::buddy::supervision_authority::NativeJobFence::new_owner(
+        let (fence, owner) = crate::supervision::authority::NativeJobFence::new_owner(
             guard.clone(),
             child_chat_id.clone(),
         );
@@ -4856,7 +4856,7 @@ async fn create_spawn_worktree(
     // file-edit runtime uses it only to fail closed: an editing context in
     // such a worktree without a live native edit scope is denied.
     let worktree_kind = if supervised {
-        crate::buddy::supervision_authority::SUPERVISED_WORKTREE_KIND
+        crate::supervision::authority::SUPERVISED_WORKTREE_KIND
     } else {
         "subagent"
     };

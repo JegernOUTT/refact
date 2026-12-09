@@ -421,7 +421,7 @@ async fn adopt_for_saved_receiver_inner(
         .await
         .filter(|root| root == authorized_root)
         .ok_or("The saved receiver is outside the authorized project")?;
-    if crate::buddy::supervision_authority::chat_is_supervised(&chat_id)?
+    if crate::supervision::authority::chat_is_supervised(&chat_id)?
         || app
             .agents
             .find_agent_id_by_child_chat_id(&chat_id)
@@ -1497,7 +1497,7 @@ async fn access_saved_receiver_goal(
             "task_agent" | "task_planner" | "buddy"
         )
         || ChatSession::has_local_goal_controls(&session.messages)
-        || crate::buddy::supervision_authority::chat_is_supervised(chat_id)?
+        || crate::supervision::authority::chat_is_supervised(chat_id)?
     {
         return Err("The receiver is not available for durable goal control".into());
     }

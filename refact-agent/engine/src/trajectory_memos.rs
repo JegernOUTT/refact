@@ -24,6 +24,9 @@ use crate::call_validation::{ChatContent, ChatMessage};
 use crate::chat::trajectories::{
     extract_text_with_image_placeholders_from_json, is_internal_trace_link_type,
 };
+// moved to crate::chat::trajectories
+#[doc(hidden)]
+pub(crate) use crate::chat::trajectories::trajectory_project_root;
 use crate::chat::trajectory_archive::with_trajectory_mutation_lock;
 use crate::file_filter::KNOWLEDGE_FOLDER_NAME;
 use crate::files_correction::get_project_dirs;
@@ -1520,21 +1523,6 @@ fn dedupe_memo_candidates(
             })
         })
         .collect()
-}
-
-pub(crate) fn trajectory_project_root(path: &Path) -> Option<PathBuf> {
-    let mut parent = path.parent();
-    while let Some(dir) = parent {
-        if dir.file_name().and_then(|name| name.to_str()) == Some("trajectories") {
-            let refact_dir = dir.parent()?;
-            if refact_dir.file_name().and_then(|name| name.to_str()) == Some(".refact") {
-                return refact_dir.parent().map(Path::to_path_buf);
-            }
-            return None;
-        }
-        parent = dir.parent();
-    }
-    None
 }
 
 fn sanitize_candidate_text(text: &str, max_chars: usize) -> String {

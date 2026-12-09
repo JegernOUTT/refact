@@ -43,9 +43,9 @@ pub struct AtCommandsContext {
     pub execution_scope: Option<ExecutionScope>,
     /// Scope captured when a detached subchat was admitted, independent of active workspace.
     pub subchat_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
-    native_edit_scope: Option<crate::buddy::supervision_authority::NativeEditScope>,
+    native_edit_scope: Option<crate::supervision::authority::NativeEditScope>,
     native_edit_required: bool,
-    pub(crate) native_job_fence: Option<crate::buddy::supervision_authority::NativeJobFence>,
+    pub(crate) native_job_fence: Option<crate::supervision::authority::NativeJobFence>,
     pub(crate) goal_execution: Option<Arc<crate::chat::goal_execution::GoalExecution>>,
     pub subchat_depth: usize,
     pub tool_access_bypass: bool,
@@ -214,12 +214,12 @@ impl AtCommandsContext {
                 .unwrap_or(crate::subchat::ToolsPolicy::None)
         });
         let native_edit_scope =
-            crate::buddy::supervision_authority::native_edit_scope_for_chat(&chat_id);
+            crate::supervision::authority::native_edit_scope_for_chat(&chat_id);
         let native_edit_required = chat_id.starts_with("subchat-supervised-")
             || native_edit_scope.is_some()
             || execution_scope.as_ref().is_some_and(|scope| {
                 scope.worktree().kind
-                    == crate::buddy::supervision_authority::SUPERVISED_WORKTREE_KIND
+                    == crate::supervision::authority::SUPERVISED_WORKTREE_KIND
             });
         AtCommandsContext {
             native_edit_scope,

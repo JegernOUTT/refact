@@ -1222,7 +1222,7 @@ pub(super) mod tests {
         crate::yaml_configs::customization_registry::get_project_registry(gcx.clone())
             .await
             .expect("load fixture global tool policy");
-        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
+        crate::client_state::refresh::publish_current_modes_for_test(&gcx).await;
         AppState::from_gcx(gcx).await
     }
 
@@ -1536,7 +1536,7 @@ pub(super) mod tests {
                 )
                 .unwrap();
                 base_app.gcx.client_state_refresh.modes_changed();
-                crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(
+                crate::client_state::refresh::publish_current_modes_for_test(
                     &base_app.gcx,
                 )
                 .await;
@@ -2511,7 +2511,7 @@ pub(super) mod tests {
             app.runtime.tool_jobs.set_test_inline_budget(None);
             let child = format!("subchat-supervised-{}", Uuid::new_v4());
             let (fence, _owner) =
-                crate::buddy::supervision_authority::test_native_job_owner(&child);
+                crate::supervision::authority::test_native_job_owner(&child);
             let thread = ThreadParams {
                 id: child.clone(),
                 model: "model".into(),
@@ -2544,7 +2544,7 @@ pub(super) mod tests {
                 .expect("opaque guard activates owned admission");
             gate.quiesced().await;
             if revoke {
-                crate::buddy::supervision_authority::invalidate_chat(&child).unwrap();
+                crate::supervision::authority::invalidate_chat(&child).unwrap();
             } else {
                 abort.store(true, Ordering::Release);
                 gate.wake_for_abort();
@@ -3600,7 +3600,7 @@ pub(super) mod tests {
         let (_guard, sink) = install_perf_recorder();
 
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
+        crate::client_state::refresh::publish_current_modes_for_test(&gcx).await;
         let app = AppState::from_gcx(gcx).await;
         let calls = vec![
             ChatToolCall {
@@ -4389,7 +4389,7 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
 
     let effective_model = model_id.unwrap_or(&thread.model);
     let supports_tools = crate::tools::tools_list::provider_model_supports_tools(&app, effective_model).await;
-    let companion = crate::buddy::companion::is_companion(&thread);
+    let companion = crate::chat::companion::is_companion(&thread);
     if companion && tool_calls.iter().all(|call| call.function.name != "python") {
         let finish = |session: &mut ChatSession| {
             for call in &tool_calls {
@@ -5789,8 +5789,8 @@ pub async fn execute_tools_with_session(
         return (vec![], false);
     }
 
-    let companion = crate::buddy::companion::is_companion(thread)
-        || crate::buddy::companion::is_companion(&session_arc.lock().await.thread);
+    let companion = crate::chat::companion::is_companion(thread)
+        || crate::chat::companion::is_companion(&session_arc.lock().await.thread);
     if companion && tool_calls.iter().any(|call| call.function.name != "python") {
         return context_error_results(tool_calls, "Buddy companions cannot execute tools".into());
     }

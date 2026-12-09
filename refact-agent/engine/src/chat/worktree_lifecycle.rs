@@ -99,7 +99,7 @@ pub(crate) async fn check_ordinary_worktree_ancestry(
                 .find_agent_id_by_child_chat_id(&id)
                 .await
                 .is_some()
-            || crate::buddy::supervision_authority::native_edit_scope_for_chat(&id).is_some()
+            || crate::supervision::authority::native_edit_scope_for_chat(&id).is_some()
         {
             return Err(refusal.into());
         }

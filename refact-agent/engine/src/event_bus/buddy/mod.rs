@@ -9,6 +9,9 @@ mod native;
 mod operator;
 mod state;
 
+// moved to crate::event_bus_core::BuddyBusTasks
+#[doc(hidden)]
+#[allow(unused_imports)]
 pub(crate) use common::BuddyBusTasks;
 
 pub(crate) fn broker_denied(topic: Topic) -> bool {

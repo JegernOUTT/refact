@@ -2056,7 +2056,7 @@ async fn legacy_open_tool_authority_migrates_to_the_concrete_parent_ceiling_on_r
     use sha2::Digest;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let fixture = repo_fixture().await;
-    crate::http::routers::v1::client_state::refresh::publish_startup_modes(&fixture.app.gcx).await;
+    crate::client_state::refresh::publish_startup_modes(&fixture.app.gcx).await;
     let parent_id = "legacy-authority-parent";
     let mut parent = crate::chat::types::ChatSession::new(parent_id.into());
     parent.work_project_root = Some(fixture.source.clone());

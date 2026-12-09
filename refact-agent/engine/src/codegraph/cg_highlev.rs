@@ -568,7 +568,7 @@ mod tests {
 
     use crate::app_state::AppState;
     use crate::http::routers::v1::client_state;
-    use crate::http::routers::v1::client_state::refresh::tests::next_axum_sse_frame;
+    use crate::client_state::refresh::tests::next_axum_sse_frame;
 
     const STREAM_TOKEN: &str = "codegraph-test-token";
 
@@ -713,9 +713,9 @@ mod tests {
         assert_eq!(before_epoch, initial_epoch);
         for caps_version in 0..65 {
             let caps = crate::caps::CodeAssistantCaps { caps_version, ..Default::default() };
-            let projection = client_state::CapsMetadata::from_caps(&caps);
+            let projection = crate::client_state::CapsMetadata::from_caps(&caps);
             let expected = serde_json::to_value(&projection).unwrap();
-            gcx.client_state.publish(client_state::SectionUpdate::Caps(projection));
+            gcx.client_state.publish(crate::client_state::SectionUpdate::Caps(projection));
             let frame = next_axum_sse_frame(&mut events, Duration::from_secs(5)).await;
             assert_eq!(frame.event, "change");
             assert_eq!(frame.id.as_deref(), Some(format!("{initial_epoch}:{}", before_seq + caps_version as u64 + 1).as_str()));

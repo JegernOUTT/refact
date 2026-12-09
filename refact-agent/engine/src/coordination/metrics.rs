@@ -408,12 +408,12 @@ impl MetricsRecorder {
         }
         if !series.contains_key(&key) && series.len() >= caps.max_series {
             bump(&mut series, SeriesKey::new(SERIES_DROPPED, Vec::new()), 1);
-            crate::event_bus::work_topics::METRICS_CHANGED.bump();
+            crate::event_bus_core::signals::work::METRICS_CHANGED.bump();
             return;
         }
         let updated = apply(series.get(&key).copied());
         series.insert(key, updated);
-        crate::event_bus::work_topics::METRICS_CHANGED.bump();
+        crate::event_bus_core::signals::work::METRICS_CHANGED.bump();
     }
 
     pub fn increment(&self, name: &'static str, labels: Vec<(&'static str, String)>, by: u64) {
@@ -508,7 +508,7 @@ impl MetricsRecorder {
             evicted += 1;
         }
         drop(explanations);
-        crate::event_bus::work_topics::METRICS_CHANGED.bump();
+        crate::event_bus_core::signals::work::METRICS_CHANGED.bump();
         if evicted > 0 {
             self.increment_with(caps, EXPLANATIONS_DROPPED, Vec::new(), evicted);
         }
@@ -556,7 +556,7 @@ impl MetricsRecorder {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        crate::event_bus::work_topics::METRICS_CHANGED.bump();
+        crate::event_bus_core::signals::work::METRICS_CHANGED.bump();
     }
 }
 

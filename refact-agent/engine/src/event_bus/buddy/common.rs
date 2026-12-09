@@ -1,15 +1,18 @@
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use refact_runtime_api::event_bus::{GapReason, Topic, TopicKey};
 use serde::Serialize;
-use tokio::task::JoinSet;
 
 use crate::event_bus::hub::{Partition, PublishError};
 use crate::event_bus::project_key;
 use crate::global_context::GlobalContext;
+
+// moved to crate::event_bus_core
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub(crate) use crate::event_bus_core::BuddyBusTasks;
 
 pub(crate) const SCHEMA_VERSION: u8 = 1;
 pub(crate) const COALESCE: Duration = Duration::from_millis(150);
@@ -127,17 +130,6 @@ impl TopicWriter {
         state.last = None;
         gcx.event_bus
             .invalidate(Partition::Project, self.key(gcx), reason);
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct BuddyBusTasks {
-    tasks: Mutex<JoinSet<()>>,
-}
-
-impl BuddyBusTasks {
-    pub(crate) fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
-        self.tasks.lock().spawn(future);
     }
 }
 

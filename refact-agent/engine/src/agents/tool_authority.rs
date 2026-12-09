@@ -358,7 +358,7 @@ mod tests {
             )).unwrap();
             commit_project_registry(&gcx, root).await;
         }
-        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
+        crate::client_state::refresh::publish_current_modes_for_test(&gcx).await;
         assert_eq!(ModeScope::for_new_chat(&gcx).root(), Some(a.as_path()));
         {
             let mut live = parent.lock().await;
@@ -374,7 +374,7 @@ mod tests {
     async fn public_child_ceiling_keeps_child_toolset_when_parent_revokes_other_tools() {
         let (_gcx, app, parent, _workspace) =
             crate::agents::tests::app_with_parent_session("public-tool-parent").await;
-        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&app.gcx).await;
+        crate::client_state::refresh::publish_startup_modes(&app.gcx).await;
         parent.lock().await.active_command.allowed_tools = vec!["cat".into()];
         let accepted = child_launch_ceiling(&app, "public-tool-parent", "model", "agent")
             .await
@@ -407,7 +407,7 @@ mod tests {
     async fn registered_dispatch_enforces_deny_all_and_exact_alias_target() {
         let (_gcx, app, parent, _workspace) =
             crate::agents::tests::app_with_parent_session("dispatch-parent").await;
-        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&app.gcx).await;
+        crate::client_state::refresh::publish_startup_modes(&app.gcx).await;
         let context = std::sync::Arc::new(tokio::sync::Mutex::new(
             crate::at_commands::at_commands::AtCommandsContext::new_from_app(
                 app.clone(),
@@ -521,7 +521,7 @@ mod tests {
     async fn parent_command_and_mode_are_independent_ceilings() {
         let (_gcx, app, parent, _workspace) =
             crate::agents::tests::app_with_parent_session("tools-parent").await;
-        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&app.gcx).await;
+        crate::client_state::refresh::publish_startup_modes(&app.gcx).await;
         parent.lock().await.thread.mode = "agent".into();
         let frozen = freeze(&app, "tools-parent", "model", "agent", &ToolsPolicy::All)
             .await
@@ -570,7 +570,7 @@ mod tests {
         use crate::agents::types::{BgAgentKind, CreateAgentRequest};
         let (_gcx, app, _parent, _workspace) =
             crate::agents::tests::app_with_parent_session("nested-root").await;
-        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&app.gcx).await;
+        crate::client_state::refresh::publish_startup_modes(&app.gcx).await;
         let (record, _, _) = app
             .agents
             .create(CreateAgentRequest {

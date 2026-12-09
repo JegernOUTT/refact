@@ -19,6 +19,7 @@ pub(crate) mod skill_invocation;
 pub mod skill_load_diagnostics;
 pub mod temporary_skills;
 pub mod skills_matcher;
+pub mod slash_cache;
 pub mod slash_commands;
 pub mod slash_expand;
 pub mod yaml_util;

@@ -174,7 +174,7 @@ impl CausalRecorder {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         drop(events);
-        crate::event_bus::work_topics::CAUSAL_CHANGED.bump();
+        crate::event_bus_core::signals::work::CAUSAL_CHANGED.bump();
         record
     }
 
@@ -376,7 +376,7 @@ pub async fn record(app: &AppState, event: CausalEvent) -> bool {
     if let Err(error) = ledger.retain(retention_cap()).await {
         tracing::warn!("causal event retention failed: {error}");
     }
-    crate::event_bus::work_topics::CAUSAL_CHANGED.bump();
+    crate::event_bus_core::signals::work::CAUSAL_CHANGED.bump();
     true
 }
 

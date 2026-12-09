@@ -4957,7 +4957,7 @@ async fn run_llm_generation_with_progress(
     // A removed or malformed saved policy must never run with an Agent catalog
     // (including a frozen provider schema). Keep the saved chat open for recovery.
     let saved_policy = crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&thread.mode);
-    if saved_policy != "agent" && !crate::buddy::companion::is_companion(&thread) {
+    if saved_policy != "agent" && !crate::chat::companion::is_companion(&thread) {
         use crate::yaml_configs::mode_scope::{committed_mode_config, ScopeBinding};
         let binding = ScopeBinding::of(&*session_arc.lock().await);
         let scope = binding.resolve(&gcx);
@@ -6536,7 +6536,7 @@ async fn finish_stream_attempt(
         }
     }
 
-    if crate::buddy::companion::is_companion(&session_arc.lock().await.thread)
+    if crate::chat::companion::is_companion(&session_arc.lock().await.thread)
         && result.tool_calls_raw.iter().any(|call| {
             normalize_tool_call(call).is_none_or(|call| call.function.name != "python")
         })
@@ -10150,7 +10150,7 @@ mod tests {
     async fn automatic_enrichment_fixture(warm: bool) -> (AppState, Arc<AMutex<ChatSession>>) {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
         crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
-        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx)
+        crate::client_state::refresh::publish_current_modes_for_test(&app.gcx)
             .await;
         let mut live = ChatSession::new(Uuid::new_v4().to_string());
         live.thread.mode = "agent".into();

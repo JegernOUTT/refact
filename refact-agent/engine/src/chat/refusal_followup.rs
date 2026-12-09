@@ -6,7 +6,7 @@ use crate::{
     call_validation::{ChatMessage, ChatContent},
 };
 use super::types::{ChatSession, SessionState};
-use crate::buddy::decision_receipts as receipts;
+use crate::chat::decision_receipts as receipts;
 
 fn safe_boundary(session: &ChatSession) -> bool {
     !session.closed
@@ -46,7 +46,7 @@ pub async fn after_refusal(app: AppState, session_arc: Arc<Mutex<ChatSession>>, 
             return;
         }
         if receipt.engine_identity
-            != crate::http::routers::v1::buddy_native_approvals::native_engine_identity()
+            != crate::chat::native_decisions::native_engine_identity()
         {
             return; // Restored pending evidence never authorizes automatic model dispatch.
         }

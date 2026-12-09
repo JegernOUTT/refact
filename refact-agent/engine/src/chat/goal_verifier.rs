@@ -1198,7 +1198,7 @@ pub async fn run_goal_verifier(
     let mut thread = thread;
     // The verifier uses the companion's filtered context when applicable, but not the
     // companion's request settings: this fork must keep its own instructions and budget.
-    let messages = if crate::buddy::companion::is_companion(&thread) {
+    let messages = if crate::chat::companion::is_companion(&thread) {
         let messages = crate::buddy::companion::prepare_context(
             gcx.clone(),
             &chat_id,
@@ -2201,7 +2201,7 @@ mod tests {
     async fn completion_request_only_emits_report_for_current_met_verdict() {
         use super::super::queue::take_test_command;
         use crate::chat::{enqueue_test_send, queued_user_message};
-        use crate::http::routers::v1::sidebar::NotificationEvent;
+        use refact_chat_api::NotificationEvent;
         use crate::knowledge_graph::kg_structs::KnowledgeFrontmatter;
         use crate::memories::{create_frontmatter, memories_add_dedup};
 

@@ -16,9 +16,9 @@ use serde_json::{json, value::RawValue, Value};
 use tokio::sync::Mutex;
 
 use crate::app_state::AppState;
-use crate::event_bus::adapters::is_visible;
+use crate::event_bus_core::is_visible;
 use crate::files_correction::get_unscoped_project_dirs;
-use crate::http::routers::v1::work::authorize;
+use crate::daemon_auth::authorize;
 
 use super::types::ChatSession;
 

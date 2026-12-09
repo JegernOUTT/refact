@@ -311,7 +311,7 @@ mod tests {
     };
     use serde_json::json;
 
-    use crate::event_bus::hub::{Connection, Principal};
+    use crate::event_bus_core::hub::{Connection, Principal};
 
     static PROBE: ChangeSignal = ChangeSignal::new();
     static COMPUTES: AtomicUsize = AtomicUsize::new(0);

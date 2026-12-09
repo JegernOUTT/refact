@@ -279,11 +279,11 @@ pub async fn flush() {
             {
                 UNRECORDED.fetch_add(taken as u64, Ordering::Relaxed);
                 super::outbox::note_durability_unavailable(sink.store.path(), error.to_string());
-                crate::event_bus::work_topics::WORK_CHANGED.bump();
+                crate::event_bus_core::signals::work::WORK_CHANGED.bump();
                 return;
             }
         }
-        crate::event_bus::work_topics::WORK_CHANGED.bump();
+        crate::event_bus_core::signals::work::WORK_CHANGED.bump();
     }
 }
 
@@ -297,7 +297,7 @@ pub async fn retain(max_records: usize) -> Result<usize, StoreError> {
         .prune_activity_observations(&sink.access, max_records)
         .await?;
     if removed > 0 {
-        crate::event_bus::work_topics::WORK_CHANGED.bump();
+        crate::event_bus_core::signals::work::WORK_CHANGED.bump();
     }
     Ok(removed)
 }
@@ -313,7 +313,7 @@ pub async fn forget(file_key: Option<&str>) -> Result<usize, StoreError> {
         .delete_activity_observations(&sink.access, file_key)
         .await?;
     if removed > 0 {
-        crate::event_bus::work_topics::WORK_CHANGED.bump();
+        crate::event_bus_core::signals::work::WORK_CHANGED.bump();
     }
     Ok(removed)
 }

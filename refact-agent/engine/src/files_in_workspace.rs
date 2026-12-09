@@ -1436,7 +1436,7 @@ fn global_config_event(root: &Path, event: &Event) -> u8 {
         if matches!(dir.to_str(), Some("hooks.yaml" | "settings.json" | "settings.local.json")) {
             return flags | GLOBAL_HOOK_METADATA;
         }
-        if crate::event_bus::metadata::config_filename(Path::new(dir)) {
+        if crate::event_bus_core::metadata::config_filename(Path::new(dir)) {
             return flags | GLOBAL_BUS_SETTINGS;
         }
         let (yaml, directory) = if dir == "providers.d" {
@@ -1574,7 +1574,7 @@ fn start_global_config_watcher(gcx: &Arc<GlobalContext>) {
                 gcx.client_state_refresh.provider_files_changed();
             }
             if flags & (GLOBAL_BUS_SETTINGS | GLOBAL_PROVIDER_YAML) != 0 {
-                crate::event_bus::metadata::changed(&gcx);
+                crate::event_bus_core::metadata::changed(&gcx);
             }
             if flags & GLOBAL_MODE_YAML != 0 {
                 reconcile_global_modes(&gcx, &root, &mut last_notified).await;
@@ -2590,7 +2590,7 @@ async fn enqueue_resolved_docs(
             gcx.documents_state.cache_dirty.clone()
         };
         crate::files_correction::mark_files_cache_dirty(&dirty_arc).await;
-        crate::event_bus::metadata::privacy_matches_changed(&gcx);
+        crate::event_bus_core::metadata::privacy_matches_changed(&gcx);
     }
 }
 
@@ -2671,7 +2671,7 @@ pub async fn enqueue_all_files_from_workspace_folders(
     };
 
     crate::files_correction::mark_files_cache_dirty(&cache_dirty).await;
-    crate::event_bus::metadata::privacy_matches_changed(&gcx);
+    crate::event_bus_core::metadata::privacy_matches_changed(&gcx);
 
     let current_paths = all_files.iter().cloned().collect::<HashSet<_>>();
     let removed_paths = old_workspace_files
@@ -2879,7 +2879,7 @@ pub async fn add_folder(gcx: Arc<GlobalContext>, fpath: &PathBuf) {
     if was_added {
         gcx.enrichment_generation.fetch_add(1, Ordering::SeqCst);
         gcx.knowledge_generation.fetch_add(1, Ordering::SeqCst);
-        crate::event_bus::insight_topics::KNOWLEDGE_CHANGED.bump();
+        crate::event_bus_core::signals::insight::KNOWLEDGE_CHANGED.bump();
         tracing::info!("Added folder {} to workspace", canonical_path.display());
         on_workspaces_init(gcx.clone()).await;
     } else {
@@ -2907,7 +2907,7 @@ pub async fn remove_folder(gcx: Arc<GlobalContext>, path: &PathBuf) {
     if was_removed {
         gcx.enrichment_generation.fetch_add(1, Ordering::SeqCst);
         gcx.knowledge_generation.fetch_add(1, Ordering::SeqCst);
-        crate::event_bus::insight_topics::KNOWLEDGE_CHANGED.bump();
+        crate::event_bus_core::signals::insight::KNOWLEDGE_CHANGED.bump();
         tracing::info!("Removed folder {} from workspace", path.display());
         on_workspaces_init(gcx.clone()).await;
     } else {
@@ -3687,9 +3687,9 @@ pub async fn file_watcher_event(event: Event, gcx_weak: Weak<GlobalContext>) {
         if event
             .paths
             .iter()
-            .any(|path| crate::event_bus::metadata::project_path_changed(path))
+            .any(|path| crate::event_bus_core::metadata::project_path_changed(path))
         {
-            crate::event_bus::metadata::changed(&gcx);
+            crate::event_bus_core::metadata::changed(&gcx);
         }
         if gcx.file_index.observe_event(&event.paths, structural) {
             let roots = crate::files_correction::get_unscoped_project_dirs(gcx.clone()).await;
@@ -3777,7 +3777,7 @@ pub async fn file_watcher_event(event: Event, gcx_weak: Weak<GlobalContext>) {
             .any(|path| !path_is_refact_internal(path) && path_is_knowledge_document(path))
         {
             gcx.knowledge_generation.fetch_add(1, Ordering::SeqCst);
-            crate::event_bus::insight_topics::KNOWLEDGE_CHANGED.bump();
+            crate::event_bus_core::signals::insight::KNOWLEDGE_CHANGED.bump();
         }
         let debounce_now = Instant::now();
         let is_remove_event = matches!(&event.kind, EventKind::Remove(_));
@@ -3843,7 +3843,7 @@ pub async fn file_watcher_event(event: Event, gcx_weak: Weak<GlobalContext>) {
         }
     }
 
-    crate::event_bus::state_topics::paths_changed(&event);
+    crate::event_bus_core::signals::state::paths_changed(&event);
     match event.kind {
         // We may receive specific event that a folder is being added/removed, but not the .git itself, this happens on Unix systems
         EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
@@ -5678,7 +5678,7 @@ mod tests {
     }
 
     async fn publish_has_mode(gcx: &Arc<GlobalContext>, id: &str) -> bool {
-        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(gcx).await;
+        crate::client_state::refresh::publish_current_modes_for_test(gcx).await;
         gcx.client_state_refresh
             .fresh_chat_modes()
             .unwrap()

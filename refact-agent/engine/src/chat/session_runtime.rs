@@ -906,7 +906,7 @@ async fn create_ordinary_chat(
 > {
     use std::collections::hash_map::Entry;
 
-    use crate::http::routers::v1::client_state::refresh::effective_fresh_chat_root;
+    use crate::client_state::refresh::effective_fresh_chat_root;
 
     if app.gcx.published_chat_caps.load().is_none() {
         crate::global_context::publish_startup_local_chat_caps(&app.gcx).await;
@@ -1782,7 +1782,7 @@ async fn get_or_create_session_under_transition(
         }
         session.pending_questions = loaded.pending_questions;
         session.native_decision_receipts =
-            crate::buddy::decision_receipts::restored(loaded.native_decision_receipts);
+            crate::chat::decision_receipts::restored(loaded.native_decision_receipts);
         if let Some(pending) = loaded.pending_browser_decision {
             super::browser_decisions::expire_restored_browser_decision(&mut session, pending);
         }
@@ -1941,7 +1941,7 @@ async fn get_or_create_session_under_transition(
             return Err(SessionOpenError::DraftStale);
         }
         let folders = gcx.documents_state.workspace_folders.lock().unwrap().clone();
-        let modes = crate::http::routers::v1::client_state::refresh::activate_fresh_chat_modes(
+        let modes = crate::client_state::refresh::activate_fresh_chat_modes(
             &gcx, &folders,
         )
         .await
@@ -2013,15 +2013,15 @@ async fn get_or_create_session_under_transition(
             observed.set(Some(super::trajectory_archive::trajectory_mutation_scope_held()));
         });
         let folders = workspace_folders.lock().unwrap().clone();
-        let publication = crate::http::routers::v1::client_state::refresh::ScopePublications::capture(&gcx);
-        let effective = crate::http::routers::v1::client_state::refresh::effective_fresh_chat_root(
+        let publication = crate::client_state::refresh::ScopePublications::capture(&gcx);
+        let effective = crate::client_state::refresh::effective_fresh_chat_root(
             &gcx, &folders,
         );
         (folders, effective, publication)
     });
     #[cfg(test)]
     if draft_open {
-        crate::http::routers::v1::client_state::refresh::before_scope_commit("insert").await;
+        crate::client_state::refresh::before_scope_commit("insert").await;
     }
     let insert_gcx = &gcx;
     let has_worker_identity = worker_identity.is_some();

@@ -3739,6 +3739,21 @@ pub(crate) fn trajectory_path_stem_matches_id(path: &Path, id: &str) -> bool {
     false
 }
 
+pub(crate) fn trajectory_project_root(path: &Path) -> Option<PathBuf> {
+    let mut parent = path.parent();
+    while let Some(dir) = parent {
+        if dir.file_name().and_then(|name| name.to_str()) == Some("trajectories") {
+            let refact_dir = dir.parent()?;
+            if refact_dir.file_name().and_then(|name| name.to_str()) == Some(".refact") {
+                return refact_dir.parent().map(Path::to_path_buf);
+            }
+            return None;
+        }
+        parent = dir.parent();
+    }
+    None
+}
+
 pub(crate) fn could_be_legacy_planner_copy(mode: &str, link_type: Option<&str>) -> bool {
     matches!(link_type, Some("mode_transition" | "handoff"))
         && !mode.trim().is_empty()
@@ -6901,7 +6916,7 @@ fn register_live_writer(
             },
         )
         .ok_or("Trajectory writer is closing")?;
-    use crate::event_bus::{chat_key, hub::Partition};
+    use crate::event_bus_core::{chat_key, hub::Partition};
     use refact_runtime_api::event_bus::Topic;
 
     let mut status = source.subscribe();
@@ -7568,7 +7583,7 @@ fn apply_loaded_external_update_to_session(
     session.goal_verification_blocked_until_ms = loaded.goal_verification_blocked_until_ms;
     session.pending_questions = loaded.pending_questions;
     session.native_decision_receipts =
-        crate::buddy::decision_receipts::restored(loaded.native_decision_receipts);
+        crate::chat::decision_receipts::restored(loaded.native_decision_receipts);
     session.pending_browser_message = None;
     if let Some(pending) = loaded.pending_browser_decision {
         super::browser_decisions::expire_restored_browser_decision(session, pending);
@@ -11133,7 +11148,7 @@ pub async fn list_trajectories_page_for(
     let roots: std::collections::HashMap<String, PathBuf> = candidates
         .iter()
         .filter_map(|candidate| {
-            crate::trajectory_memos::trajectory_project_root(&candidate.path)
+            trajectory_project_root(&candidate.path)
                 .map(|root| (candidate.id.clone(), root))
         })
         .collect();
@@ -17944,7 +17959,7 @@ mod tests {
 
     #[tokio::test]
     async fn g_title_lookup_uses_only_its_committed_scope_snapshot() {
-        use crate::http::routers::v1::client_state::refresh;
+        use crate::client_state::refresh;
         use crate::yaml_configs::customization_registry::committed_registry;
 
         let dir = tempfile::tempdir().unwrap();

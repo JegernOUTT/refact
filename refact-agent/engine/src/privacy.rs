@@ -21,6 +21,7 @@ pub mod filename_filter;
 pub mod records;
 #[cfg(any(test, feature = "test-support"))]
 pub mod scope_refusal_tests;
+pub mod status;
 
 pub use refact_core::privacy_types::{FilePrivacyLevel, FilePrivacySettings, PrivacySettings};
 pub use refact_privacy::{PolicyLoad, PrivacyPolicy};
@@ -759,7 +760,7 @@ async fn refresh_committed_policy(gcx: Arc<GlobalContext>) {
         gcx.tool_catalog_generations.notify_result_authority_changed();
     }
     // The settings projection reads committed state; it need not reload policy files.
-    crate::event_bus::metadata::privacy_matches_changed(&gcx);
+    crate::event_bus_core::metadata::privacy_matches_changed(&gcx);
 }
 
 // The deferred bridge must wake even when a new source or load error does not
@@ -908,7 +909,7 @@ pub async fn save_privacy_policy(
 
     drop(policy_io);
     reload_privacy(gcx.clone()).await?;
-    crate::event_bus::metadata::changed(&gcx);
+    crate::event_bus_core::metadata::changed(&gcx);
     Ok(())
 }
 
@@ -1222,7 +1223,7 @@ mod tests {
     async fn privacy_signal_observers_see_the_committed_policy() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let (tx, rx) = std::sync::mpsc::channel();
-        crate::event_bus::state_topics::ON_PRIVACY_CHANGED.with(|slot| {
+        crate::event_bus_core::signals::state::ON_PRIVACY_CHANGED.with(|slot| {
             let gcx = gcx.clone();
             *slot.borrow_mut() = Some(Box::new(move || {
                 tx.send(filename_filter::policy(&gcx).unwrap().blocked.clone()).unwrap();
@@ -1532,7 +1533,7 @@ mod tests {
     }
 
     async fn wait_for_blocked_rules(gcx: &GlobalContext, expected: &[&str]) {
-        let mut changed = crate::event_bus::state_topics::PRIVACY_CHANGED.subscribe();
+        let mut changed = crate::event_bus_core::signals::state::PRIVACY_CHANGED.subscribe();
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 {

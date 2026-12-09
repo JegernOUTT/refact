@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::app_state::AppState;
-use crate::buddy::drafts::{draft_kind_str, DraftTarget, DraftValidationError};
-use crate::buddy::types::DraftKind;
+use refact_buddy_core::drafts::{draft_kind_str, DraftTarget, DraftValidationError};
+use refact_buddy_core::types::DraftKind;
 use crate::caps::model_caps::get_model_caps;
 use crate::custom_error::ScratchError;
 use crate::global_context::GlobalContext;
@@ -39,12 +39,12 @@ fn json_response(
 
 pub async fn invalidate_caps(gcx: Arc<GlobalContext>) {
     gcx.client_state_refresh.caps_changed();
-    crate::event_bus::metadata::changed(&gcx);
+    crate::event_bus_core::metadata::changed(&gcx);
 }
 
 pub(crate) fn invalidate_provider_caps(gcx: &GlobalContext) {
     gcx.client_state_refresh.provider_caps_changed();
-    crate::event_bus::metadata::changed(gcx);
+    crate::event_bus_core::metadata::changed(gcx);
 }
 use crate::providers::config::ProviderDefaults;
 use refact_core::provider_types::{ProjectModelDefaults, project_model_defaults_path};
@@ -1135,7 +1135,7 @@ pub async fn handle_v1_provider_delete(
             let registry = gcx.providers.read().await;
             let mut cache = gcx.quota_cache.lock().await;
             let guard = cache.begin_delete(&params.name);
-            crate::event_bus::providers::publish_quota(&gcx, &registry, &cache, true);
+            crate::event_bus_core::provider_quota::publish_quota(&gcx, &registry, &cache, true);
             guard
         };
         delete_provider_config(&config_dir, &params.name)
@@ -2698,7 +2698,7 @@ async fn reload_provider_from_disk(
     let registry = gcx.providers.read().await;
     let mut cache = gcx.quota_cache.lock().await;
     if cache.forget_observations(provider_name) {
-        crate::event_bus::providers::publish_quota(&gcx, &registry, &cache, true);
+        crate::event_bus_core::provider_quota::publish_quota(&gcx, &registry, &cache, true);
     }
 
     Ok(())
@@ -2773,14 +2773,13 @@ pub async fn oauth_base_provider_for_instance(
 }
 
 fn authorize_oauth_operator(app: &AppState, headers: &HeaderMap) -> Result<(), ScratchError> {
-    use crate::http::routers::v1::work;
     if headers.contains_key("x-refact-observation") {
         return Err(ScratchError::new(
             StatusCode::FORBIDDEN,
             "OAuth operator authorization required".into(),
         ));
     }
-    work::authorize(app, headers).map_err(|_| {
+    crate::daemon_auth::authorize(app, headers).map_err(|_| {
         ScratchError::new(
             StatusCode::UNAUTHORIZED,
             "OAuth operator authorization required".into(),
@@ -2794,7 +2793,7 @@ async fn start_provider_device_login(
     base_provider: String,
     replace_callback: Option<String>,
 ) -> Result<Response<Body>, ScratchError> {
-    use crate::event_bus::provider_state::OAuthPhase;
+    use crate::event_bus_core::oauth_attempts::OAuthPhase;
     use refact_providers::oauth_device::{DeviceFailure, DeviceLogin, DeviceProvider};
 
     let device_provider = match base_provider.as_str() {
@@ -2869,7 +2868,7 @@ pub async fn handle_v1_provider_oauth_start(
                 resolve_provider_for_base(&gcx, &params.name, "claude_code").await?;
             let claude = downcast_provider::<ClaudeCodeProvider>(provider.as_ref(), "Claude Code")?;
             if claude.oauth_mode().is_none() {
-                use crate::event_bus::provider_state::OAuthPhase;
+                use crate::event_bus_core::oauth_attempts::OAuthPhase;
                 let transport = claude.resolved_transport();
                 let mut result =
                     super::native_auth::start(&params.name, &transport, gcx.shutdown_flag.clone())
@@ -3137,7 +3136,7 @@ pub async fn handle_v1_provider_oauth_start(
                     "GitHub Enterprise login requires enterprise_url".to_string(),
                 ));
             }
-            use crate::event_bus::provider_state::OAuthPhase;
+            use crate::event_bus_core::oauth_attempts::OAuthPhase;
             use crate::providers::github_copilot_oauth::{poll_oauth_session, DevicePollOutcome};
             let revision = gcx
                 .providers
@@ -5081,7 +5080,7 @@ where
             &snapshot,
             registry.instance_revisions().get(provider_name).copied(),
         );
-        crate::event_bus::providers::publish_quota(gcx, &registry, &cache, reset);
+        crate::event_bus_core::provider_quota::publish_quota(gcx, &registry, &cache, reset);
     }
     snapshot
 }

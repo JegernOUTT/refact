@@ -81,7 +81,7 @@ pub fn mode_tool_diagnostics(
     declared: &[String],
     registered: &HashSet<String>,
     gated: &HashMap<String, ToolGating>,
-) -> Vec<(String, crate::buddy::diagnostics::DiagnosticSeverity)> {
+) -> Vec<(String, refact_buddy_core::diagnostics::DiagnosticSeverity)> {
     let mut diagnostics = Vec::new();
     let unknown = unknown_tool_names(declared, registered, gated);
     if !unknown.is_empty() {
@@ -92,7 +92,7 @@ pub fn mode_tool_diagnostics(
                 unknown.len(),
                 summarize_tools(&unknown)
             ),
-            crate::buddy::diagnostics::DiagnosticSeverity::High,
+            refact_buddy_core::diagnostics::DiagnosticSeverity::High,
         ));
     }
     for ((capability, enablement), names) in gated_tool_names(declared, gated) {
@@ -112,7 +112,7 @@ pub fn mode_tool_diagnostics(
                 capability,
                 enablement,
             ),
-            crate::buddy::diagnostics::DiagnosticSeverity::Low,
+            refact_buddy_core::diagnostics::DiagnosticSeverity::Low,
         ));
     }
     diagnostics
@@ -131,7 +131,7 @@ pub async fn warn_unavailable_mode_tools(
             continue;
         }
         match severity {
-            crate::buddy::diagnostics::DiagnosticSeverity::High => tracing::warn!("{}", message),
+            refact_buddy_core::diagnostics::DiagnosticSeverity::High => tracing::warn!("{}", message),
             _ => tracing::info!("{}", message),
         }
         notify_buddy(gcx.clone(), &message, severity).await;
@@ -167,7 +167,7 @@ pub async fn warn_override_tool_drift(
     notify_buddy(
         gcx,
         &message,
-        crate::buddy::diagnostics::DiagnosticSeverity::High,
+        refact_buddy_core::diagnostics::DiagnosticSeverity::High,
     )
     .await;
 }
@@ -175,13 +175,13 @@ pub async fn warn_override_tool_drift(
 async fn notify_buddy(
     gcx: Arc<GlobalContext>,
     message: &str,
-    severity: crate::buddy::diagnostics::DiagnosticSeverity,
+    severity: refact_buddy_core::diagnostics::DiagnosticSeverity,
 ) {
     let app = crate::app_state::AppState::from_gcx(gcx).await;
     let buddy = app.buddy.buddy.clone();
     let mut service = buddy.lock().await;
     if let Some(service) = service.as_mut() {
-        service.add_diagnostic(crate::buddy::diagnostics::DiagnosticContext {
+        service.add_diagnostic(refact_buddy_core::diagnostics::DiagnosticContext {
             error_type: BUDDY_ERROR_TYPE.to_string(),
             error_message: message.to_string(),
             source_file: Some(BUDDY_SOURCE.to_string()),

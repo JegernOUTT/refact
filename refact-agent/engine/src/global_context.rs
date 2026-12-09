@@ -319,7 +319,7 @@ impl ToolCatalogGenerations {
     pub fn advance_privacy(&self) {
         self.privacy.fetch_add(1, Ordering::SeqCst);
         self.notify_result_authority_changed();
-        crate::event_bus::state_topics::privacy_changed();
+        crate::event_bus_core::signals::state::privacy_changed();
     }
 
     pub fn advance_capabilities(&self) {
@@ -520,19 +520,19 @@ pub struct GlobalContext {
     pub cmdline: CommandLine,
     pub http_client: reqwest::Client,
     goal_http_client: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>>,
-    pub(crate) event_bus: Arc<crate::event_bus::hub::Hub>,
+    pub(crate) event_bus: Arc<crate::event_bus_core::hub::Hub>,
     pub(crate) mcp_events: crate::integrations::mcp::event_state::McpEventState,
     pub(crate) hook_catalog: crate::ext::hooks_catalog::HookCatalog,
-    pub(crate) provider_oauth_attempts: crate::event_bus::provider_state::OAuthAttempts,
+    pub(crate) provider_oauth_attempts: crate::event_bus_core::oauth_attempts::OAuthAttempts,
     pub event_bus_instance_id: String,
     pub(crate) draft_settings: crate::chat::draft_settings::DraftReceipts,
     pub(crate) event_bus_started: AtomicBool,
     pub(crate) http_listening: tokio::sync::watch::Sender<bool>,
     pub(crate) event_bus_notifications:
-        parking_lot::Mutex<crate::event_bus::projections::Notifications>,
-    pub(crate) event_bus_buddy: crate::event_bus::buddy::BuddyBusTasks,
-    pub client_state: Arc<crate::http::routers::v1::client_state::ClientStateHub>,
-    pub client_state_refresh: Arc<crate::http::routers::v1::client_state::MetadataRefresh>,
+        parking_lot::Mutex<crate::event_bus_core::notifications::Notifications>,
+    pub(crate) event_bus_buddy: crate::event_bus_core::BuddyBusTasks,
+    pub client_state: Arc<crate::client_state::ClientStateHub>,
+    pub client_state_refresh: Arc<crate::client_state::MetadataRefresh>,
     pub cache_dir: PathBuf,
     pub config_dir: PathBuf,
     pub caps_state: Arc<ARwLock<CapsState>>,
@@ -568,7 +568,7 @@ pub struct GlobalContext {
     pub task_events_seq: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub(crate) task_monitor_changed: Arc<tokio::sync::Notify>,
     pub notification_events_tx: Option<
-        tokio::sync::broadcast::Sender<crate::http::routers::v1::sidebar::NotificationEvent>,
+        tokio::sync::broadcast::Sender<refact_chat_api::NotificationEvent>,
     >,
     pub chat_sessions: crate::chat::SessionsMap,
     pub trajectory_index_coordinator:
@@ -593,8 +593,12 @@ pub struct GlobalContext {
     pub operator_signal_projection:
         Arc<AMutex<refact_buddy_core::operator_events::OperatorSignalProjection>>,
     pub(crate) buddy_sink_attribution: Arc<crate::buddy::attribution::SinkAttribution>,
-    pub buddy_events_tx: Option<tokio::sync::broadcast::Sender<crate::buddy::events::BuddyEvent>>,
-    pub user_activity: Arc<AMutex<crate::buddy::user_activity::UserActivityRing>>,
+    pub buddy_events_tx: Option<
+        tokio::sync::broadcast::Sender<
+            refact_buddy_core::events::BuddyEvent<refact_buddy_core::diagnostics::DiagnosticContext>,
+        >,
+    >,
+    pub user_activity: Arc<AMutex<refact_buddy_core::user_activity::UserActivityRing>>,
     pub agents: Arc<BackgroundAgentRegistry>,
     pub attention: Arc<crate::attention::AttentionBudget>,
     pub work_scheduler: Arc<refact_work_core::AdmissionScheduler>,
@@ -1435,7 +1439,7 @@ async fn publish_caps_rebuild(
     let metadata = result
         .as_ref()
         .ok()
-        .map(|(caps, _, _)| crate::http::routers::v1::client_state::CapsMetadata::from_caps(caps));
+        .map(|(caps, _, _)| crate::client_state::CapsMetadata::from_caps(caps));
     let providers = gcx.providers.read().await;
     if providers.caps_revision() != probe.provider_revision {
         return Err(stale_caps_load());
@@ -1491,7 +1495,7 @@ async fn publish_caps_rebuild(
                     });
                     if let Some(metadata) = metadata {
                         gcx.client_state.publish(
-                            crate::http::routers::v1::client_state::SectionUpdate::Caps(metadata),
+                            crate::client_state::SectionUpdate::Caps(metadata),
                         );
                     }
                     published = true;
@@ -1646,7 +1650,7 @@ pub async fn create_global_context(
         .cloned()
         .unwrap_or_else(|| cache_dir.clone());
     let user_activity =
-        crate::buddy::user_activity::UserActivityRing::load(user_activity_project_root.as_path())
+        refact_buddy_core::user_activity::UserActivityRing::load(user_activity_project_root.as_path())
             .await;
     let agents_root = user_activity_project_root
         .join(".refact")
@@ -1684,17 +1688,17 @@ pub async fn create_global_context(
         cmdline: cmdline.clone(),
         http_client: http_client.clone(),
         goal_http_client: Default::default(),
-        event_bus: Arc::new(crate::event_bus::hub::Hub::new()),
+        event_bus: Arc::new(crate::event_bus_core::hub::Hub::new()),
         mcp_events: Default::default(),
         hook_catalog: Default::default(),
         provider_oauth_attempts: Default::default(),
-        event_bus_instance_id: crate::event_bus::instance_id(&cmdline),
+        event_bus_instance_id: crate::event_bus_core::instance_id(&cmdline),
             draft_settings: Default::default(),
         event_bus_started: AtomicBool::new(false),
         http_listening: tokio::sync::watch::channel(false).0,
         event_bus_notifications: parking_lot::Mutex::default(),
         event_bus_buddy: Default::default(),
-        client_state: Arc::new(crate::http::routers::v1::client_state::ClientStateHub::new()),
+        client_state: Arc::new(crate::client_state::ClientStateHub::new()),
         client_state_refresh: Arc::default(),
         cache_dir,
         config_dir: config_dir.clone(),
@@ -1802,7 +1806,7 @@ pub async fn create_global_context(
     }
     publish_startup_local_chat_caps(&gcx).await;
     crate::files_in_workspace::watcher_init(gcx.clone()).await;
-    crate::http::routers::v1::client_state::refresh::publish_startup_modes(&gcx).await;
+    crate::client_state::refresh::publish_startup_modes(&gcx).await;
     crate::ext::hooks_runner::start_prompt_hook_warming(&gcx);
     crate::tokens::start_selection_warming(&gcx);
     let app_state = crate::app_state::AppState::from_gcx(gcx.clone()).await;
@@ -2429,7 +2433,7 @@ pub mod tests {
         let _ = std::fs::create_dir_all(&config_dir);
         register_test_temp_dir(&cache_dir);
         register_test_temp_dir(&config_dir);
-        let user_activity = crate::buddy::user_activity::UserActivityRing::load(&cache_dir).await;
+        let user_activity = refact_buddy_core::user_activity::UserActivityRing::load(&cache_dir).await;
         let agents =
             BackgroundAgentRegistry::new(cache_dir.join(".refact").join("background_agents"))
                 .await
@@ -2499,12 +2503,12 @@ pub mod tests {
             card_verifiers_shutting_down: AtomicBool::new(false),
             card_verifier_shutdown: CancellationToken::new(),
             card_verifier_requests: StdMutex::new(HashMap::new()),
-            event_bus_instance_id: crate::event_bus::instance_id(&cmdline),
+            event_bus_instance_id: crate::event_bus_core::instance_id(&cmdline),
             draft_settings: Default::default(),
             cmdline,
             http_client,
             goal_http_client: Default::default(),
-            event_bus: Arc::new(crate::event_bus::hub::Hub::new()),
+            event_bus: Arc::new(crate::event_bus_core::hub::Hub::new()),
             mcp_events: Default::default(),
             hook_catalog: Default::default(),
             provider_oauth_attempts: Default::default(),
@@ -2512,7 +2516,7 @@ pub mod tests {
             http_listening: tokio::sync::watch::channel(false).0,
             event_bus_notifications: parking_lot::Mutex::default(),
             event_bus_buddy: Default::default(),
-            client_state: Arc::new(crate::http::routers::v1::client_state::ClientStateHub::new()),
+            client_state: Arc::new(crate::client_state::ClientStateHub::new()),
             client_state_refresh: Arc::default(),
             cache_dir,
             config_dir,

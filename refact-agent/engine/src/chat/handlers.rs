@@ -15,7 +15,7 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::app_state::AppState;
 use crate::call_validation::ChatMessage;
 use crate::custom_error::ScratchError;
-use crate::http::routers::v1::buddy_native_approvals::native_engine_identity;
+use crate::chat::native_decisions::native_engine_identity;
 
 use super::content::{validate_content_with_attachments, validate_context_files};
 use super::perf_diagnostics::{self, PerfComponent, PerfOutcome};
@@ -1257,7 +1257,7 @@ async fn dispatch_chat_command(
             ) {
                 let empty = axum::http::HeaderMap::new();
                 if let Err(error) =
-                    crate::http::routers::v1::work::authorize(&app, headers.unwrap_or(&empty))
+                    crate::daemon_auth::authorize(&app, headers.unwrap_or(&empty))
                 {
                     return Ok(command_error_response(
                         StatusCode::UNAUTHORIZED,
@@ -1333,7 +1333,7 @@ async fn dispatch_chat_command(
     {
         let empty = axum::http::HeaderMap::new();
         if let Err(error) =
-            crate::http::routers::v1::work::authorize(&app, headers.unwrap_or(&empty))
+            crate::daemon_auth::authorize(&app, headers.unwrap_or(&empty))
         {
             return Ok(command_error_response(
                 StatusCode::UNAUTHORIZED,
@@ -1495,8 +1495,8 @@ async fn dispatch_chat_command(
         super::session::NativeMutationGuard::enter_locked(&session_arc, &mut session)
             .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
 
-    if crate::buddy::companion::is_companion(&session.thread)
-        && !crate::buddy::companion::command_allowed(&request.command)
+    if crate::chat::companion::is_companion(&session.thread)
+        && !crate::chat::companion::command_allowed(&request.command)
     {
         let error =
             "Companion conversations cannot change execution settings or restore another session"
@@ -1603,7 +1603,7 @@ async fn dispatch_chat_command(
             .await;
             let mut session = session_arc.lock().await;
             let accepted = result.is_ok();
-            crate::buddy::decision_receipts::transition(
+            crate::chat::decision_receipts::transition(
                 &mut session,
                 &request.client_request_id,
                 if accepted { "applied" } else { "unknown" },
@@ -2476,15 +2476,15 @@ async fn admit_send(
     });
     let draft_scope = send.draft_settings_token.as_ref().map(|_| {
         let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
-        let publication = crate::http::routers::v1::client_state::refresh::ScopePublications::capture(&app.gcx);
-        let effective = crate::http::routers::v1::client_state::refresh::effective_fresh_chat_root(
+        let publication = crate::client_state::refresh::ScopePublications::capture(&app.gcx);
+        let effective = crate::client_state::refresh::effective_fresh_chat_root(
             &app.gcx, &folders,
         );
         (folders, effective, publication)
     });
     #[cfg(test)]
     if draft_scope.is_some() {
-        crate::http::routers::v1::client_state::refresh::before_scope_commit("admit").await;
+        crate::client_state::refresh::before_scope_commit("admit").await;
     }
     let transition = staged_reload.as_ref().and_then(|_| {
         super::worktree_lifecycle::try_transition_lock(&session_arc).ok()
@@ -2741,14 +2741,14 @@ async fn handle_versioned_settings_command(
         let _ = AFTER_VERSIONED_SETTINGS_STAGE.try_with(|hook| hook(&app.gcx));
         let model_scope = require_pin.then(|| {
             let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
-            let publication = crate::http::routers::v1::client_state::refresh::ScopePublications::capture(&app.gcx);
-            let effective = crate::http::routers::v1::client_state::refresh::effective_fresh_chat_root(
+            let publication = crate::client_state::refresh::ScopePublications::capture(&app.gcx);
+            let effective = crate::client_state::refresh::effective_fresh_chat_root(
                 &app.gcx, &folders,
             );
             (folders, effective, publication)
         });
         #[cfg(test)]
-        crate::http::routers::v1::client_state::refresh::before_scope_commit("set-params").await;
+        crate::client_state::refresh::before_scope_commit("set-params").await;
         let mut session = session_arc.clone().lock_owned().await;
         let busy = super::session_runtime::SessionOpenError::Busy;
         let live = sessions
@@ -2788,7 +2788,7 @@ async fn handle_versioned_settings_command(
             });
             json_command_response(status, payload)
         };
-        if crate::buddy::companion::is_companion(&session.thread)
+        if crate::chat::companion::is_companion(&session.thread)
             || !instant_settings::admission_scope_open(&session)
         {
             let payload = json!({"code":"settings_scope_not_allowed", "error":"Settings cannot be changed in this chat scope"});

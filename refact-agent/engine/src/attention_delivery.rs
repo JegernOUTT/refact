@@ -8,7 +8,7 @@ use refact_chat_api::{ChatCommand, PendingQuestionStatus, QuestionAnswer};
 
 use crate::app_state::AppState;
 use crate::attention::{AttentionLimits, PromptDelivery};
-use crate::http::routers::v1::sidebar::{NotificationEvent, NotificationQuestion};
+use refact_chat_api::{NotificationEvent, NotificationQuestion};
 
 const MAX_TICK: Duration = Duration::from_millis(500);
 const MIN_TICK: Duration = Duration::from_millis(50);
@@ -53,7 +53,7 @@ pub async fn deliver_due(app: &AppState, now: DateTime<Utc>) -> usize {
             questions,
             asked_at_ms: Some(asked_at_ms),
         };
-        crate::event_bus::projections::publish_notification(&app.gcx, &event);
+        crate::event_bus_core::notifications::publish_notification(&app.gcx, &event);
         if tx.send(event).is_ok() {
             sent += 1;
         }

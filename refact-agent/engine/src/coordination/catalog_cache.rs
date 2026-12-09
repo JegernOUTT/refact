@@ -51,12 +51,12 @@ impl SessionPublications {
         while state.sessions.len() > 4096 {
             state.sessions.pop_front();
         }
-        crate::event_bus::work_topics::session_changed();
+        crate::event_bus_core::signals::work::session_changed();
     }
     pub(crate) fn invalidate(&self) {
         let mut state = self.publications.lock().unwrap_or_else(|e| e.into_inner());
         state.epoch = state.epoch.wrapping_add(1);
-        crate::event_bus::work_topics::session_changed();
+        crate::event_bus_core::signals::work::session_changed();
     }
 }
 
@@ -72,8 +72,8 @@ pub fn invalidate_sources() {
 }
 
 pub(super) fn notify_source_change() {
-    crate::event_bus::work_topics::WORK_CHANGED.bump();
-    crate::event_bus::work_topics::ORGANIZATION_CHANGED.bump();
+    crate::event_bus_core::signals::work::WORK_CHANGED.bump();
+    crate::event_bus_core::signals::work::ORGANIZATION_CHANGED.bump();
 }
 
 pub(crate) fn publish_session(id: &str) {
@@ -84,7 +84,7 @@ pub(crate) fn publish_session(id: &str) {
     while state.sessions.len() > 4096 {
         state.sessions.pop_front();
     }
-    crate::event_bus::work_topics::session_changed();
+    crate::event_bus_core::signals::work::session_changed();
 }
 
 struct Entry {

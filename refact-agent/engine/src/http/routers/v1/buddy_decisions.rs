@@ -7,18 +7,10 @@ use tokio::sync::futures::OwnedNotified;
 
 use crate::{app_state::AppState, custom_error::ScratchError};
 
-pub(crate) fn same_native_project_root(source: &std::path::Path, root: &std::path::Path) -> bool {
-    let (Ok(source), Ok(root)) = (std::fs::canonicalize(source), std::fs::canonicalize(root))
-    else {
-        return false;
-    };
-    if !std::fs::metadata(&source).is_ok_and(|metadata| metadata.is_dir())
-        || !std::fs::metadata(&root).is_ok_and(|metadata| metadata.is_dir())
-    {
-        return false;
-    }
-    dunce::simplified(&source) == dunce::simplified(&root)
-}
+// moved to crate::chat::native_decisions
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub(crate) use crate::chat::native_decisions::{decision_root, same_native_project_root};
 
 pub(crate) enum NativeRow<'a> {
     Take(tokio::sync::MutexGuard<'a, crate::chat::types::ChatSession>),
@@ -80,36 +72,6 @@ struct RecentQuestionView {
     durable: bool,
     resolution_id: Option<String>,
     status: Option<PendingQuestionStatus>,
-}
-
-pub(crate) async fn decision_root(app: &AppState) -> Result<String, ScratchError> {
-    use crate::buddy::operator_runtime::BuddyRootScope;
-    let root = match crate::buddy::operator_runtime::buddy_root_scope(app).await {
-        BuddyRootScope::Bound(root) => root,
-        BuddyRootScope::Detached(_) => {
-            return Err(ScratchError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Buddy's project is no longer open in this workspace".into(),
-            ))
-        }
-        BuddyRootScope::NoWorkspace | BuddyRootScope::NoService => {
-            let roots = crate::files_correction::get_unscoped_project_dirs(app.gcx.clone()).await;
-            if roots.len() != 1 {
-                return Err(ScratchError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "native question aggregation requires one unambiguous project root".into(),
-                ));
-            }
-            roots[0].clone()
-        }
-    };
-    let root = tokio::fs::canonicalize(&root).await.map_err(|_| {
-        ScratchError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Native project root is unavailable".into(),
-        )
-    })?;
-    Ok(root.to_string_lossy().into_owned())
 }
 
 pub(crate) async fn loaded_sessions(app: &AppState) -> Vec<(String, std::sync::Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>)> {

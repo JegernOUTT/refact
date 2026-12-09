@@ -160,7 +160,7 @@ async fn approval_for_parent_without_agent_approval_escalates_to_user_immediatel
     );
     assert!(queue.waiting[0].presented);
     assert!(matches!(notifications.try_recv().unwrap(),
-        crate::http::routers::v1::sidebar::NotificationEvent::AskQuestions { chat_id, questions, .. }
+        refact_chat_api::NotificationEvent::AskQuestions { chat_id, questions, .. }
         if chat_id == "parent" && questions[0].id == pending.id
     ));
     assert!(parent.lock().await.messages.iter().any(|message| {

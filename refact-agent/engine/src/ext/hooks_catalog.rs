@@ -6,7 +6,7 @@ use refact_runtime_api::event_bus::{GapReason, Topic};
 use serde::Serialize;
 
 use crate::app_state::AppState;
-use crate::event_bus::{hub::Partition, project_key};
+use crate::event_bus_core::{hub::Partition, project_key};
 use crate::ext::hooks_runner::{
     read_hook_registrations, HookActivityRecord, HookOutcomeTag, HookRegistration, HookTrust,
     HookVerdictTag, HOOK_ACTIVITY_DEFAULT_LIMIT,

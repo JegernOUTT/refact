@@ -597,7 +597,7 @@ async fn x1b_scope_fixture() -> (tempfile::TempDir, tempfile::TempDir, AppState)
     *app.gcx.documents_state.workspace_folders.lock().unwrap() =
         vec![first.path().to_owned(), second.path().to_owned()];
     install_caps(&app, "test/first", 2048, 0.25, 0.75).await;
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     (first, second, app)
 }
 
@@ -607,7 +607,7 @@ fn x1b_publish_replacement_root_hook(
     boundary: &'static str,
     caps_only: bool,
 ) -> Box<dyn Fn(&'static str) -> futures::future::BoxFuture<'static, ()> + Send + Sync> {
-    use crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test;
+    use crate::client_state::refresh::publish_current_modes_for_test;
 
     let gcx = app.gcx.clone();
     let second = second.to_owned();
@@ -671,7 +671,7 @@ async fn x1c_draft_issuance_observes_caps_only_replacement() {
 }
 
 async fn x1b_draft_boundary(boundary: &'static str, caps_only: bool) {
-    use crate::http::routers::v1::client_state::refresh::BEFORE_SCOPE_COMMIT;
+    use crate::client_state::refresh::BEFORE_SCOPE_COMMIT;
 
     let (_first, second, app) = x1b_scope_fixture().await;
     let id = Uuid::new_v4().to_string();
@@ -715,7 +715,7 @@ async fn x1b_draft_boundary(boundary: &'static str, caps_only: bool) {
 
 #[tokio::test]
 async fn x1c_issuance_uses_publication_at_final_probe() {
-    use crate::http::routers::v1::client_state::refresh::{
+    use crate::client_state::refresh::{
         BEFORE_SCOPE_COMMIT, publish_current_modes_for_test,
     };
 
@@ -742,7 +742,7 @@ async fn x1c_issuance_uses_publication_at_final_probe() {
 
 #[tokio::test]
 async fn x1c_draft_refuses_modes_error_from_a_replacement_root() {
-    use crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test;
+    use crate::client_state::refresh::publish_current_modes_for_test;
 
     let (first, second, app) = x1b_scope_fixture().await;
     let send_id = Uuid::new_v4().to_string();
@@ -773,7 +773,7 @@ async fn x1c_draft_refuses_modes_error_from_a_replacement_root() {
 
 #[tokio::test]
 async fn x1c_same_root_caps_publication_keeps_admission_valid() {
-    use crate::http::routers::v1::client_state::refresh::BEFORE_SCOPE_COMMIT;
+    use crate::client_state::refresh::BEFORE_SCOPE_COMMIT;
 
     let (_first, _second, app) = x1b_scope_fixture().await;
     let id = Uuid::new_v4().to_string();
@@ -814,7 +814,7 @@ async fn x1c_set_params_refuses_caps_only_replacement() {
 }
 
 async fn x1b_set_params_scope(raw_only: bool, caps_only: bool) {
-    use crate::http::routers::v1::client_state::refresh::{
+    use crate::client_state::refresh::{
         BEFORE_SCOPE_COMMIT, publish_current_modes_for_test,
     };
 
@@ -864,7 +864,7 @@ async fn x1b_set_params_scope(raw_only: bool, caps_only: bool) {
 
 #[tokio::test]
 async fn x1d_set_params_accepts_same_root_modes_during_folder_aba() {
-    use crate::http::routers::v1::client_state::refresh::{
+    use crate::client_state::refresh::{
         BEFORE_SCOPE_COMMIT, publish_current_modes_for_test,
     };
 
@@ -967,7 +967,7 @@ async fn x1d_history_replayed_model_switch_preserves_history() {
 
 #[tokio::test]
 async fn x1d_history_refused_model_switch_preserves_history() {
-    use crate::http::routers::v1::client_state::refresh::BEFORE_SCOPE_COMMIT;
+    use crate::client_state::refresh::BEFORE_SCOPE_COMMIT;
 
     let (_first, second, app) = x1b_scope_fixture().await;
     let id = Uuid::new_v4().to_string();
@@ -1056,7 +1056,7 @@ async fn x1_r4_draft_insertion_probes_before_trajectory_mutation_scope() {
 
 #[tokio::test]
 async fn x1_r3_draft_reports_unreadable_modes_on_return_to_its_root() {
-    use crate::http::routers::v1::client_state::refresh::{MODE_LOAD_COUNT, publish_current_modes_for_test};
+    use crate::client_state::refresh::{MODE_LOAD_COUNT, publish_current_modes_for_test};
     use std::cell::Cell;
 
     let (primary, app) = fixture().await;
@@ -1116,7 +1116,7 @@ async fn x1_r3_receipt_refuses_effective_root_replacement() {
     let (status, body) = preview(&app, &id, json!({"mode":"ask"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     std::fs::remove_dir_all(&primary).unwrap();
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     let (status, response) = command(&app, &id, json!({
         "type":"user_message", "client_request_id":"send", "content":"hello",
         "draft_settings_token":body["draft_settings_token"],
@@ -1174,7 +1174,7 @@ async fn x1_r2_set_params_during_publication(change: bool, expected: StatusCode)
 async fn x1_r2_draft_sends_on_return_to_its_root() {
     use crate::chat::generation_retry_tests::serve_statuses;
     use crate::global_context::{publish_startup_local_chat_caps, tests::configure_local_test_models};
-    use crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test;
+    use crate::client_state::refresh::publish_current_modes_for_test;
 
     let (first, app) = fixture().await;
     let second = tempfile::tempdir().unwrap();

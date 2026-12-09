@@ -152,7 +152,7 @@ async fn aborted_before_start_generation(
 }
 
 pub(crate) fn reject_guard(session: &mut ChatSession, request_id: &str, error: String) {
-    crate::buddy::decision_receipts::transition(session, request_id, "stale", Some(error.clone()));
+    crate::chat::decision_receipts::transition(session, request_id, "stale", Some(error.clone()));
     session.emit(ChatEvent::Ack {
         client_request_id: request_id.to_string(),
         accepted: false,
@@ -301,7 +301,7 @@ pub(super) fn validate_guarded_command(
         if request.native_approval_guard.is_some() || request.priority {
             return Err("supervision cannot carry native approval or priority authority".into());
         }
-        crate::buddy::supervision_authority::validate_chat_command(
+        crate::supervision::authority::validate_chat_command(
             guard,
             &session.chat_id,
             &request.command,
@@ -342,7 +342,7 @@ pub(super) fn apply_guarded_command_authority(
                 | ChatCommand::PatchMessages { .. }
         )
     {
-        crate::buddy::supervision_authority::invalidate_chat(&session.chat_id)?;
+        crate::supervision::authority::invalidate_chat(&session.chat_id)?;
     }
     Ok(())
 }
@@ -356,7 +356,7 @@ fn consume_native_guard(
     let Some(guard) = guard else {
         return true;
     };
-    match crate::buddy::decision_receipts::find(session, request_id) {
+    match crate::chat::decision_receipts::find(session, request_id) {
         Err(_) => return false,
         Ok(Some(receipt))
             if receipt.status != "queued" || receipt.engine_identity != guard.engine_identity =>
@@ -368,7 +368,7 @@ fn consume_native_guard(
     let result = if root != Some(guard.project_root.as_str()) {
         Err("Native project changed; refresh before responding".into())
     } else {
-        crate::http::routers::v1::buddy_native_approvals::validate_native_approval(
+        crate::chat::native_decisions::validate_native_approval(
             session,
             root.unwrap_or_default(),
             &guard.engine_identity,
@@ -393,7 +393,7 @@ fn consume_tool_guard(
         return false;
     }
     if guard.is_some() {
-        if let Ok(Some(receipt)) = crate::buddy::decision_receipts::find(session, request_id) {
+        if let Ok(Some(receipt)) = crate::chat::decision_receipts::find(session, request_id) {
             if decisions.len() != 1
                 || decisions[0].tool_call_id != receipt.target_id
                 || Some(decisions[0].accepted) != receipt.accepted
@@ -439,7 +439,7 @@ async fn native_guard_root(
     if guard.is_none() {
         return None;
     }
-    crate::http::routers::v1::buddy_decisions::decision_root(app)
+    crate::chat::native_decisions::decision_root(app)
         .await
         .ok()
 }
@@ -2857,7 +2857,7 @@ pub(super) fn apply_sent_history_decision(
         session.sent_history_confirmation = None;
         session.drop_turn_settings();
     }
-    crate::buddy::decision_receipts::transition(session, request_id, "applied", None);
+    crate::chat::decision_receipts::transition(session, request_id, "applied", None);
     session.set_runtime_state(SessionState::Idle, None);
     session.release_turn_only_state();
     Some(accepted)
@@ -2908,7 +2908,7 @@ async fn handle_cache_guard_tool_decisions(
             .collect::<Vec<_>>();
         session.add_tool_decision_event("approve", approved_ids, "once");
         session.add_tool_decision_event("reject", rejected_ids, "once");
-        crate::buddy::decision_receipts::transition(&mut session, request_id, "applied", None);
+        crate::chat::decision_receipts::transition(&mut session, request_id, "applied", None);
         session.drain_post_tool_side_effects();
         session.runtime.pause_reasons.clear();
         session.runtime.accepted_tool_ids.clear();
@@ -2969,7 +2969,7 @@ async fn handle_regular_tool_decisions(
         let auto_approved = session.runtime.auto_approved_tool_ids.clone();
         let paused_msg_idx = session.runtime.paused_message_index;
         let outcome = session.process_tool_decisions_with_reasons(decisions, denial_reasons);
-        crate::buddy::decision_receipts::transition(&mut session, request_id, "applied", None);
+        crate::chat::decision_receipts::transition(&mut session, request_id, "applied", None);
         let any_rejected = !outcome.denied_ids.is_empty();
 
         for id in &outcome.denied_ids {
@@ -4643,7 +4643,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_refusal_receipt_commits_with_consumer_and_rejects_payload_reuse() {
-        use crate::buddy::decision_receipts as receipts;
+        use crate::chat::decision_receipts as receipts;
         let workspace = tempfile::tempdir().unwrap();
         let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             workspace.path().join("cache"),
@@ -4653,7 +4653,7 @@ mod tests {
         *gcx.documents_state.workspace_folders.lock().unwrap() =
             vec![workspace.path().to_path_buf()];
         let app = AppState::from_gcx(gcx.clone()).await;
-        let root = crate::http::routers::v1::buddy_decisions::decision_root(&app)
+        let root = crate::chat::native_decisions::decision_root(&app)
             .await
             .unwrap();
         let mut session = ChatSession::new("receipt-consumer".into());
@@ -4690,8 +4690,8 @@ mod tests {
         let guard = refact_chat_api::NativeApprovalGuard {
             project_root: root.clone(),
             engine_identity:
-                crate::http::routers::v1::buddy_native_approvals::native_engine_identity().into(),
-            source_version: crate::http::routers::v1::buddy_native_approvals::source_version(
+                crate::chat::native_decisions::native_engine_identity().into(),
+            source_version: crate::chat::native_decisions::source_version(
                 &session, &root,
             ),
         };
@@ -4704,7 +4704,7 @@ mod tests {
             client_request_id: "once".into(),
             target_id: "pending".into(),
             accepted: Some(false),
-            request_identity: crate::http::routers::v1::buddy_native_approvals::request_identity(
+            request_identity: crate::chat::native_decisions::request_identity(
                 &session, "pending",
             ),
             source_version: guard.source_version.clone(),
@@ -4787,7 +4787,7 @@ mod tests {
         *gcx.documents_state.workspace_folders.lock().unwrap() =
             vec![workspace.path().to_path_buf()];
         let app = AppState::from_gcx(gcx).await;
-        let root = crate::http::routers::v1::buddy_decisions::decision_root(&app)
+        let root = crate::chat::native_decisions::decision_root(&app)
             .await
             .unwrap();
         let session_arc = Arc::new(AMutex::new(ChatSession::new("guard-toctou".into())));
@@ -4813,8 +4813,8 @@ mod tests {
         let guard = refact_chat_api::NativeApprovalGuard {
             project_root: root.clone(),
             engine_identity:
-                crate::http::routers::v1::buddy_native_approvals::native_engine_identity().into(),
-            source_version: crate::http::routers::v1::buddy_native_approvals::source_version(
+                crate::chat::native_decisions::native_engine_identity().into(),
+            source_version: crate::chat::native_decisions::source_version(
                 &session, &root,
             ),
         };
@@ -4866,7 +4866,7 @@ mod tests {
         *gcx.documents_state.workspace_folders.lock().unwrap() =
             vec![workspace.path().to_path_buf()];
         let app = AppState::from_gcx(gcx).await;
-        let root = crate::http::routers::v1::buddy_decisions::decision_root(&app)
+        let root = crate::chat::native_decisions::decision_root(&app)
             .await
             .unwrap();
         let session_arc = Arc::new(AMutex::new(ChatSession::new("guard-browser".into())));
@@ -4884,8 +4884,8 @@ mod tests {
         let guard = refact_chat_api::NativeApprovalGuard {
             project_root: root.clone(),
             engine_identity:
-                crate::http::routers::v1::buddy_native_approvals::native_engine_identity().into(),
-            source_version: crate::http::routers::v1::buddy_native_approvals::source_version(
+                crate::chat::native_decisions::native_engine_identity().into(),
+            source_version: crate::chat::native_decisions::source_version(
                 &session, &root,
             ),
         };
@@ -6681,7 +6681,7 @@ mod tests {
         });
         tasks.0.push(server.abort_handle());
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
+        crate::client_state::refresh::publish_current_modes_for_test(&gcx).await;
         let app = AppState::from_gcx(gcx.clone()).await;
         *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
         let model_id = "test/queued-turn";
@@ -7248,7 +7248,7 @@ mod tests {
     #[tokio::test]
     async fn sequential_sends_keep_their_client_message_ids_during_caps_publication() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
+        crate::client_state::refresh::publish_current_modes_for_test(&gcx).await;
         let app = AppState::from_gcx(gcx.clone()).await;
         *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
         let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -20,8 +20,7 @@ use tokio::sync::{Mutex as AMutex, Notify, RwLock as ARwLock};
 
 use crate::agents::registry::BackgroundAgentRegistry;
 use crate::buddy::actor::BuddyService;
-use crate::buddy::events::BuddyEvent;
-use crate::buddy::user_activity::UserActivityRing;
+use refact_buddy_core::user_activity::UserActivityRing;
 use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
 use crate::chat::trajectory_index::TrajectoryIndexCoordinator;
 use crate::chat::types::EnqueueCommandOutcome;
@@ -31,7 +30,7 @@ use crate::exec::ExecRegistry;
 use crate::files_blocklist::IndexingEverywhere;
 use crate::files_in_workspace::DocumentsState;
 use crate::global_context::{AtCommandsPreviewCache, CommandLine, SharedGlobalContext};
-use crate::http::routers::v1::sidebar::NotificationEvent;
+use refact_chat_api::NotificationEvent;
 use crate::integrations::browser_runtime::BrowserRuntime;
 use crate::integrations::sessions::IntegrationSession;
 use crate::knowledge_index::KnowledgeIndex;
@@ -46,12 +45,16 @@ use refact_runtime_api::{
     ChatSessionFacade, ChatSessionSnapshot, ChatSessionUpdate, CreateSessionRequest,
 };
 
+// retargeted from crate::buddy::events::BuddyEvent (the same alias over refact_buddy_core types)
+type BuddyEvent =
+    refact_buddy_core::events::BuddyEvent<refact_buddy_core::diagnostics::DiagnosticContext>;
+
 #[derive(Clone)]
 pub struct RuntimeServices {
     pub shutdown_flag: Arc<AtomicBool>,
     pub cmdline: Arc<CommandLine>,
     pub http_client: reqwest::Client,
-    pub(crate) client_state: Arc<crate::http::routers::v1::client_state::ClientStateHub>,
+    pub(crate) client_state: Arc<crate::client_state::ClientStateHub>,
     pub ask_shutdown_sender: Arc<StdMutex<std::sync::mpsc::Sender<String>>>,
     pub exec_registry: Arc<ExecRegistry>,
     pub tool_jobs: Arc<crate::tool_jobs::JobRuntime>,
@@ -189,7 +192,7 @@ impl EngineChatSessionFacade {
             return Err("chat session is closed".into());
         }
         if let Some(guard) = &supervision_guard {
-            crate::buddy::supervision_authority::validate_chat_command(guard, chat_id, &command)?;
+            crate::supervision::authority::validate_chat_command(guard, chat_id, &command)?;
         }
         if priority && matches!(command, refact_chat_api::ChatCommand::Abort {}) {
             session.apply_priority_abort();
@@ -410,7 +413,7 @@ impl ChatSessionFacade for EngineChatSessionFacade {
         command: refact_chat_api::ChatCommand,
         guard: refact_chat_api::SupervisionCommandGuard,
     ) -> Result<(), String> {
-        crate::buddy::supervision_authority::validate_chat_command(&guard, chat_id, &command)?;
+        crate::supervision::authority::validate_chat_command(&guard, chat_id, &command)?;
         self.enqueue_guarded_command(chat_id, command, false, Some(guard), None)
             .await
     }
@@ -2690,7 +2693,7 @@ mod tests {
     #[serial(runtime_settings)]
     #[tokio::test]
     async fn g_catalog_does_not_reuse_another_committed_policy_in_the_same_scope() {
-        use crate::http::routers::v1::client_state::refresh;
+        use crate::client_state::refresh;
         use crate::yaml_configs::customization_registry::with_committed_modes;
         use refact_runtime_api::ToolCatalogIntent;
 

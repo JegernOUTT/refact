@@ -220,7 +220,7 @@ async fn publish(app: &AppState) {
     for folder in folders {
         commit_registry(app, &folder).await;
     }
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
 }
 
 /// Fixture setup for tests of already-committed policy, not part of Send.
@@ -1430,7 +1430,7 @@ async fn two_projects_cold_b() -> (tempfile::TempDir, AppState, PathBuf, PathBuf
     // Publish A without touching B's customization cache: the cold-scope test
     // holds B's first registry load and expects an immediate refusal.
     commit_registry(&app, &a).await;
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     (temp, app, a, b)
 }
 
@@ -1983,10 +1983,10 @@ async fn install_buddy(app: &AppState, root: PathBuf) {
     let (tx, _) = tokio::sync::broadcast::channel(16);
     *app.buddy.buddy.lock().await = Some(crate::buddy::actor::BuddyService::new(
         root,
-        crate::buddy::state::default_buddy_state(),
-        crate::buddy::settings::BuddySettings::default(),
+        refact_buddy_core::state::default_buddy_state(),
+        refact_buddy_core::settings::BuddySettings::default(),
         vec![],
-        crate::buddy::runtime_queue::RuntimeQueue::new(),
+        refact_buddy_core::runtime_queue::RuntimeQueue::new(),
         tx,
         None,
     ));
@@ -2537,12 +2537,12 @@ async fn cold_buddy_persona_never_waits_and_a_later_send_can_render_it() {
     publish(&app).await;
     let mut provider = provider(&app, "cold-persona").await;
 
-    let mut foreign = crate::buddy::state::default_buddy_state();
+    let mut foreign = refact_buddy_core::state::default_buddy_state();
     foreign.personality.prompt = "FOREIGN-COLD-PERSONA-VOICE".into();
     let (tx, _) = tokio::sync::broadcast::channel(16);
     *app.buddy.buddy.lock().await = Some(crate::buddy::actor::BuddyService::new(
-        foreign_root.clone(), foreign, crate::buddy::settings::BuddySettings::default(), vec![],
-        crate::buddy::runtime_queue::RuntimeQueue::new(), tx, None,
+        foreign_root.clone(), foreign, refact_buddy_core::settings::BuddySettings::default(), vec![],
+        refact_buddy_core::runtime_queue::RuntimeQueue::new(), tx, None,
     ));
     let foreign = persona_prompt(&app, &mut provider, "cold-persona-foreign", mode, &foreign_root, None).await;
     assert!(foreign.contains("FOREIGN-COLD-PERSONA-VOICE"), "{foreign}");
@@ -2641,14 +2641,14 @@ async fn stateless_child_provider_uses_its_parent_scope_not_the_active_project()
     // There is one live Buddy service; publish B's persona, then switch the service to A.
     // Both projects intentionally share the mode, archetype and Buddy identity name.
     for (root, marker) in [(&b, "WIRE-B"), (&a, "WIRE-A")] {
-        let mut buddy = crate::buddy::state::default_buddy_state();
+        let mut buddy = refact_buddy_core::state::default_buddy_state();
         buddy.identity.name = "Scoped Wire Buddy".into();
         buddy.personality.archetype_id = "helper_sprite".into();
         buddy.personality.prompt = format!("{marker}-PERSONA");
         let (tx, _) = tokio::sync::broadcast::channel(16);
         *app.buddy.buddy.lock().await = Some(crate::buddy::actor::BuddyService::new(
-            root.clone(), buddy, crate::buddy::settings::BuddySettings::default(), vec![],
-            crate::buddy::runtime_queue::RuntimeQueue::new(), tx, None,
+            root.clone(), buddy, refact_buddy_core::settings::BuddySettings::default(), vec![],
+            refact_buddy_core::runtime_queue::RuntimeQueue::new(), tx, None,
         ));
         let parent_id = format!("{marker}-parent");
         let session = chat(&app, &parent_id, MODE, &provider.model_id, false, Some(root)).await;
@@ -3197,7 +3197,7 @@ pub(super) mod confirmed {
 
     async fn exercise_wire(movement: Movement) {
         use crate::chat::generation_retry_tests::generation_fixture;
-        use crate::http::routers::v1::client_state::refresh::FreshChatModes;
+        use crate::client_state::refresh::FreshChatModes;
         use crate::yaml_configs::customization_registry::get_project_registry;
         use tokio::net::TcpListener;
 
@@ -3370,7 +3370,7 @@ pub(super) mod confirmed {
         use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
         use crate::global_context::tests::install_stamped_caps;
         use crate::providers::xai_oauth::XAIOAuthProvider;
-        use crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test;
+        use crate::client_state::refresh::publish_current_modes_for_test;
         use tokio::net::TcpListener;
 
         const MODEL: &str = "xai_oauth/model";
@@ -3620,7 +3620,7 @@ pub(super) mod confirmed {
                     *app.gcx.documents_state.workspace_folders.lock().unwrap() = folders.clone();
                 }
                 assert_eq!(
-                    crate::http::routers::v1::client_state::refresh::effective_fresh_chat_root(
+                    crate::client_state::refresh::effective_fresh_chat_root(
                         &app.gcx, &folders,
                     ),
                     folders.first().cloned(),

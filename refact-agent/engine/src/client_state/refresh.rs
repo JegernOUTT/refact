@@ -42,7 +42,7 @@ pub struct MetadataRefresh {
     pub(crate) privacy_matches_changed: Notify,
     pub(crate) project_projections: tokio::sync::Notify,
     pub(crate) project_projection_generation: parking_lot::Mutex<u64>,
-    pub(crate) quota_refresh: crate::event_bus::providers::RefreshQueue,
+    pub(crate) quota_refresh: crate::event_bus_core::provider_quota::RefreshQueue,
     discovered: Mutex<(u64, Option<Arc<crate::global_context::Discovery>>)>,
     #[cfg(test)]
     observed_provider_files: RefreshSection,
@@ -278,7 +278,7 @@ impl MetadataRefresh {
     pub(crate) fn workspace_changed(&self, gcx: &GlobalContext) {
         gcx.prompt_hook_metadata.changed();
         gcx.preamble_cache.invalidate_files();
-        crate::event_bus::projections::workspace_membership_changed(gcx);
+        crate::event_bus_core::notifications::workspace_membership_changed(gcx);
         let mut modes = self.modes.generation.write();
         let mut caps = self.caps.generation.write();
         *modes = modes.wrapping_add(1);
@@ -286,7 +286,7 @@ impl MetadataRefresh {
         self.full_discovery_generation.store(*caps, Ordering::Relaxed);
         self.caps_revisions.send_replace(());
         gcx.client_state.reset_workspace_with(|| {
-            use crate::event_bus::hub::Partition;
+            use crate::event_bus_core::hub::Partition;
             use refact_runtime_api::event_bus::{GapReason, Topic};
 
             for topic in [
@@ -296,12 +296,12 @@ impl MetadataRefresh {
             ] {
                 gcx.event_bus.invalidate(
                     Partition::Project,
-                    crate::event_bus::project_key(gcx, topic),
+                    crate::event_bus_core::project_key(gcx, topic),
                     GapReason::EpochChanged,
                 );
             }
         });
-        crate::event_bus::metadata::invalidate_workspace(gcx);
+        crate::event_bus_core::metadata::invalidate_workspace(gcx);
         self.modes.changed.notify_one();
         self.legacy_caps.update();
         self.project_projections.notify_one();

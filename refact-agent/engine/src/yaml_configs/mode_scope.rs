@@ -11,7 +11,7 @@ use refact_chat_api::{AdmissionScope, ThreadParams, WorktreeMeta};
 
 use crate::chat::types::ChatSession;
 use crate::global_context::GlobalContext;
-use crate::http::routers::v1::client_state::refresh::FreshChatModes;
+use crate::client_state::refresh::FreshChatModes;
 use crate::yaml_configs::customization_registry::{
     get_project_registry_for_root, map_legacy_mode_to_id, resolve_mode_for_model,
     resolve_subagent_for_model,
@@ -289,7 +289,7 @@ fn fresh_modes_for_folders(
     gcx: &GlobalContext,
     folders: &[PathBuf],
 ) -> (Option<PathBuf>, Option<Result<Arc<FreshChatModes>, String>>) {
-    let root = crate::http::routers::v1::client_state::refresh::effective_fresh_chat_root(gcx, folders);
+    let root = crate::client_state::refresh::effective_fresh_chat_root(gcx, folders);
     let committed = gcx
         .client_state_refresh
         .fresh_chat_modes_for_root(root.as_ref());

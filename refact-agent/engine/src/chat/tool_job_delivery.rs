@@ -343,7 +343,7 @@ pub(crate) mod tests {
             )
             .await;
         }
-        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&gcx).await;
+        crate::client_state::refresh::publish_startup_modes(&gcx).await;
         crate::yaml_configs::customization_registry::get_project_registry_for_root(
             gcx.clone(), Some(root.clone()), false,
         ).await.unwrap();
@@ -527,7 +527,7 @@ pub(crate) mod tests {
         let a = temp.path().join("active-a");
         std::fs::create_dir(&a).unwrap();
         *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![a.clone(), b.clone()];
-        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&app.gcx).await;
+        crate::client_state::refresh::publish_startup_modes(&app.gcx).await;
         let b_scope = ModeScope::Project(b.clone());
         let pin = receipt.binding.scoped_authorization.as_ref().unwrap();
         assert_eq!(pin.scope, b_scope);
@@ -857,7 +857,7 @@ pub(crate) mod tests {
         let root = scope.root().expect("the fixture is project-scoped");
         crate::yaml_configs::customization_registry::tests::commit_project_registry(gcx, root)
             .await;
-        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(gcx).await;
+        crate::client_state::refresh::publish_current_modes_for_test(gcx).await;
         assert_eq!(
             governing_fresh_modes(gcx, &scope).unwrap().registry.modes["agent"].tools,
             tools,
@@ -5630,7 +5630,7 @@ fn audit_native_result(
 async fn capture_current_clearance(
     app: &AppState,
 ) -> Result<(ClearanceStamp, Option<std::path::PathBuf>), String> {
-    use crate::http::routers::v1::client_state::refresh::effective_fresh_chat_root;
+    use crate::client_state::refresh::effective_fresh_chat_root;
     crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
     let gcx = app.gcx.clone();
     tokio::task::spawn_blocking(move || {

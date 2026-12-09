@@ -4,29 +4,16 @@ use refact_runtime_api::event_bus::{ErrorCode, Topic, TopicKey};
 
 use crate::global_context::GlobalContext;
 
-use super::keyed::ChangeSignal;
 use super::{apps_topics, insight_topics, review_topics, work_topics, workspace_topics};
 
-pub(crate) static PRIVACY_CHANGED: ChangeSignal = ChangeSignal::new();
-
+// moved to crate::event_bus_core::signals::state
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub(crate) use crate::event_bus_core::signals::state::{paths_changed, privacy_changed, PRIVACY_CHANGED};
 #[cfg(test)]
-std::thread_local! {
-    pub(crate) static ON_PRIVACY_CHANGED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-pub(crate) fn privacy_changed() {
-    PRIVACY_CHANGED.bump();
-    #[cfg(test)]
-    if let Some(observer) = ON_PRIVACY_CHANGED.with(|slot| slot.borrow_mut().take()) {
-        observer();
-    }
-}
-
-pub(crate) fn paths_changed(event: &notify::Event) {
-    workspace_topics::paths_changed(event);
-    work_topics::paths_changed(event);
-}
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub(crate) use crate::event_bus_core::signals::state::ON_PRIVACY_CHANGED;
 
 pub(crate) fn accepts_chat(topic: Topic) -> bool {
     matches!(

@@ -28,7 +28,8 @@ mod tests {
     use super::*;
     use crate::app_state::AppState;
     use crate::codegraph::cg_highlev::{codegraph_background_task, codegraph_init};
-    use crate::http::routers::v1::client_state::{self, refresh::tests::next_axum_sse_frame};
+    use crate::client_state::refresh::tests::next_axum_sse_frame;
+    use crate::http::routers::v1::client_state;
     use crate::privacy::{FilePrivacySettings, PrivacySettings};
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);

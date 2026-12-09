@@ -38,7 +38,7 @@ pub fn family_allows(thread: &ThreadParams, tool: &ToolDesc) -> bool {
 }
 
 pub fn python_only(thread: &ThreadParams, child: Option<&ToolsPolicy>) -> bool {
-    crate::buddy::companion::is_companion(thread) || matches!(child, Some(ToolsPolicy::None))
+    crate::chat::companion::is_companion(thread) || matches!(child, Some(ToolsPolicy::None))
 }
 
 /// Build both inventories from the already scoped mode catalog and pinned turn authority.

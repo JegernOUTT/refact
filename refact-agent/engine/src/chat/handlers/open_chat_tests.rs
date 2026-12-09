@@ -37,13 +37,13 @@ async fn thread_admission(app: &AppState, chat_id: &str) -> Admission {
         connection_id: "open-chat-test".into(),
         request_id: 1,
         replace: None,
-        reset: Some(vec![crate::event_bus::chat_key(
+        reset: Some(vec![crate::event_bus_core::chat_key(
             &app.gcx,
             Topic::ChatThread,
             chat_id,
         )]),
     };
-    let project = crate::event_bus::project_id(&app.gcx).to_owned();
+    let project = crate::event_bus_core::project_id(&app.gcx).to_owned();
     crate::event_bus::adapters::admission(app, &request, &project, &BTreeSet::new())
         .await
         .remove(chat_id)
@@ -240,7 +240,7 @@ async fn create_chat_publishes_and_updates_while_storage_and_archive_are_blocked
 
     let (workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     let writers = app.chat.sessions.3.block_writers().await;
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -325,7 +325,7 @@ async fn create_chat_reports_async_conflict_without_overwriting_destination() {
 
     let (_workspace, app) = app_with_workspace().await;
     seed_model(&app).await;
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     let writers = app.chat.sessions.3.block_writers().await;
     let (status, body) = create(&app, json!({"client_request_id": "correlation"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -371,7 +371,7 @@ async fn buddy_ledger_projection_preserves_live_writer_pin_and_rejects_competing
 
     // Exercise the full projection used by Buddy's ConversationsChanged event
     // after Open has pinned the file, independent of event scheduling.
-    let rows = crate::buddy::conversation_ledger::list_all_buddy_conversations(workspace.path(), None).await;
+    let rows = refact_buddy_core::conversation_ledger::list_all_buddy_conversations(workspace.path(), None).await;
     assert!(rows.iter().any(|row| row.id == chat_id));
     assert_eq!(tokio::fs::read(&path).await.unwrap(), initial);
 
@@ -412,7 +412,7 @@ async fn buddy_ledger_projection_preserves_live_writer_pin_and_rejects_competing
 
 #[tokio::test]
 async fn buddy_setup_create_projects_and_reopens_its_canonical_trajectory() {
-    use crate::buddy::conversation_ledger;
+    use refact_buddy_core::conversation_ledger;
     use crate::chat::trajectories;
 
     let (workspace, app) = app_with_workspace().await;
@@ -474,7 +474,7 @@ async fn buddy_setup_create_projects_and_reopens_its_canonical_trajectory() {
 
 #[tokio::test]
 async fn cold_create_never_loads_project_modes_and_recovers_on_publication() {
-    use crate::http::routers::v1::client_state::refresh::{self, MODE_LOAD_COUNT};
+    use crate::client_state::refresh::{self, MODE_LOAD_COUNT};
     use std::cell::Cell;
 
     let (root, app) = app_with_workspace().await;
@@ -558,14 +558,14 @@ async fn x1_r3_create_does_not_reuse_modes_after_effective_secondary_changes() {
     };
     switch(first.path());
     let model = seed_model(&app).await;
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     switch(second.path());
     let (status, body) = create(&app, json!({
         "client_request_id":"unpublished-effective-root","seed":{"model":model,"mode":"mode-c"},
     })).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "mode_unavailable");
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     let (status, body) = create(
         &app,
         json!({"client_request_id":"new-effective-root","seed":{"model":model,"mode":"mode-c"}}),
@@ -636,7 +636,7 @@ async fn x1_r2_missing_primary_defaults_do_not_leak_into_effective_secondary() {
     publish_startup_local_chat_caps(&app.gcx).await;
     let published = app.gcx.published_chat_caps.load_full().unwrap();
     assert_eq!(published.caps.defaults.chat_default_model, "test/second");
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     let draft_id = uuid::Uuid::new_v4().to_string();
     let preview = handle_v1_chat_command(
         State(app.clone()),
@@ -672,7 +672,7 @@ async fn x1_r2_missing_primary_defaults_do_not_leak_into_effective_secondary() {
     let (status, body) = create(&app, request("unpublished-secondary")).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "mode_unavailable");
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     let (status, body) = create(&app, request("effective-secondary")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let session = app.chat.sessions.committed_session(body["chat_id"].as_str().unwrap()).unwrap();
@@ -715,7 +715,7 @@ async fn x1_create_publishes_local_inputs_on_cold_start() {
 async fn create_uses_current_root_defaults_and_only_committed_custom_modes() {
     use crate::chat::generation_retry_tests::serve_statuses;
     use crate::global_context::{publish_startup_local_chat_caps, tests::configure_local_test_models};
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     use refact_core::provider_types::{ModelTypeDefaults, ProjectModelDefaults};
 
     let (first, app) = app_with_workspace().await;
@@ -790,7 +790,7 @@ async fn create_uses_current_root_defaults_and_only_committed_custom_modes() {
 
 #[tokio::test]
 async fn x1_create_ignores_modes_error_committed_for_previous_root() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
 
     let (workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
@@ -811,7 +811,7 @@ async fn x1_create_ignores_modes_error_committed_for_previous_root() {
 async fn create_chat_rejects_invalid_seed_without_publishing() {
     let (_workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     for (payload, expected) in [
         (json!({"client_request_id":"id", "chat_id":"client-cannot-supply-identity"}), StatusCode::BAD_REQUEST),
         (json!({"client_request_id":"permission", "seed":{"auto_approve_dangerous_commands":true}}), StatusCode::FORBIDDEN),
@@ -826,7 +826,8 @@ async fn create_chat_rejects_invalid_seed_without_publishing() {
 
 #[tokio::test]
 async fn fresh_chat_ignores_non_mode_editor_save_but_not_mode_removal() {
-    use crate::http::routers::v1::{client_state::refresh, customization_editor};
+    use crate::http::routers::v1::customization_editor;
+    use crate::client_state::refresh;
     use notify::{Event, EventKind};
 
     let (workspace, app) = app_with_workspace().await;
@@ -875,7 +876,7 @@ fn overfill_modes_dir(dir: &std::path::Path) {
 
 #[tokio::test]
 async fn fresh_chat_uses_committed_modes_while_a_republish_is_pending() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     let (_workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
     refresh::publish_current_modes_for_test(&app.gcx).await;
@@ -890,7 +891,7 @@ async fn fresh_chat_uses_committed_modes_while_a_republish_is_pending() {
 
 #[tokio::test]
 async fn fresh_chat_refuses_a_removed_mode_once_modes_are_republished() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     let (workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
     let mode = "removed-later-mode";
@@ -914,7 +915,7 @@ async fn fresh_chat_refuses_a_removed_mode_once_modes_are_republished() {
 
 #[tokio::test]
 async fn failed_mode_reload_keeps_the_last_committed_modes() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     let (workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
     let mode = "kept-mode";
@@ -944,7 +945,7 @@ async fn failed_mode_reload_keeps_the_last_committed_modes() {
 
 #[tokio::test]
 async fn unreadable_modes_do_not_make_an_explicit_unknown_custom_mode_available() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     let (workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
     overfill_modes_dir(&workspace.path().join(".refact/modes"));
@@ -960,7 +961,7 @@ async fn unreadable_modes_do_not_make_an_explicit_unknown_custom_mode_available(
 
 #[tokio::test]
 async fn failed_mode_reload_for_another_root_does_not_keep_the_previous_root_modes() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     let (workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
     let dir = workspace.path().join(".refact/modes");
@@ -1011,7 +1012,7 @@ async fn wait_until_saved(app: &AppState, body: &Value) {
 #[cfg(unix)]
 #[tokio::test]
 async fn symlinked_project_config_gets_a_specific_storage_refusal() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     let (workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
     let elsewhere = tempfile::tempdir().unwrap();
@@ -1031,7 +1032,7 @@ async fn symlinked_project_config_gets_a_specific_storage_refusal() {
 #[cfg(unix)]
 #[tokio::test]
 async fn symlinked_project_modes_directory_is_followed() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     let (workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
     let elsewhere = tempfile::tempdir().unwrap();
@@ -1058,7 +1059,7 @@ async fn symlinked_project_modes_directory_is_followed() {
 
 #[tokio::test]
 async fn regular_file_project_config_gets_a_specific_storage_refusal() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     let (workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
     std::fs::write(workspace.path().join(".refact"), "not a directory").unwrap();
@@ -1074,7 +1075,7 @@ async fn regular_file_project_config_gets_a_specific_storage_refusal() {
 
 #[tokio::test]
 async fn regular_file_modes_leaf_does_not_block_fresh_chats() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     let (workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
     std::fs::create_dir_all(workspace.path().join(".refact")).unwrap();
@@ -1094,7 +1095,7 @@ async fn regular_file_modes_leaf_does_not_block_fresh_chats() {
 
 #[tokio::test]
 async fn trajectories_file_gets_a_specific_storage_refusal() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     let (workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
     std::fs::create_dir_all(workspace.path().join(".refact")).unwrap();
@@ -1116,7 +1117,7 @@ async fn trajectories_file_gets_a_specific_storage_refusal() {
 
 #[tokio::test]
 async fn global_trajectories_file_gets_a_specific_storage_refusal() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     let gcx = crate::global_context::tests::make_test_gcx().await;
     std::fs::write(gcx.config_dir.join("trajectories"), "not a directory").unwrap();
     let app = AppState::from_gcx(gcx).await;
@@ -1140,7 +1141,7 @@ async fn global_trajectories_file_gets_a_specific_storage_refusal() {
 
 #[tokio::test]
 async fn fresh_chat_never_binds_another_workspace_modes() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     let (_workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
     refresh::publish_current_modes_for_test(&app.gcx).await;
@@ -1181,7 +1182,7 @@ async fn fresh_chat_never_binds_another_workspace_modes() {
 #[cfg(unix)]
 #[tokio::test]
 async fn symlinked_global_config_does_not_block_fresh_chats() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     let dir = tempfile::tempdir().unwrap();
     let real = dir.path().join("real-config");
     std::fs::create_dir_all(real.join("modes")).unwrap();
@@ -1231,7 +1232,7 @@ async fn project_mode_app(
         format!("schema_version: 1\nid: {mode}\n"),
     )
     .unwrap();
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     (workspace, app, model, root)
 }
 
@@ -1256,7 +1257,7 @@ async fn create_with_mode(
 
 #[tokio::test]
 async fn project_config_moves_and_restores_refresh_modes_for_every_event_shape() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
     use notify::{Event, EventKind};
 
@@ -1315,7 +1316,7 @@ async fn project_config_moves_and_restores_refresh_modes_for_every_event_shape()
 
 #[tokio::test]
 async fn project_config_removal_counts_even_after_an_empty_config_is_recreated() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     use notify::event::{ModifyKind, RemoveKind, RenameMode};
     use notify::{Event, EventKind};
 
@@ -1353,7 +1354,7 @@ async fn project_config_removal_counts_even_after_an_empty_config_is_recreated()
 
 #[tokio::test]
 async fn unrelated_config_directory_changes_never_fail_fresh_chats() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     use notify::event::{ModifyKind, RemoveKind, RenameMode};
     use notify::{Event, EventKind};
     use std::sync::atomic::Ordering;
@@ -1514,7 +1515,7 @@ async fn unrelated_config_directory_changes_never_fail_fresh_chats() {
 
 #[tokio::test]
 async fn one_rename_of_the_governing_config_into_a_secondary_registry_refreshes_modes() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     use notify::event::{ModifyKind, RenameMode};
     use notify::{Event, EventKind};
 
@@ -1685,7 +1686,7 @@ async fn fresh_chat_survives_other_model_edits_but_not_disabling_its_model() {
         ),
     ));
     crate::global_context::publish_startup_local_chat_caps(&app.gcx).await;
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     let request = |request_id: &str| json!({
         "client_request_id": request_id,
         "seed": {"model": model_id, "mode": "ask"},
@@ -1724,8 +1725,8 @@ async fn g_send_admission(app: &AppState, chat_id: &str, request_id: &str) -> (S
     (status, serde_json::from_slice(&body).unwrap())
 }
 
-async fn g_admitted_custom_chat() -> (tempfile::TempDir, AppState, String, Arc<crate::http::routers::v1::client_state::refresh::FreshChatModes>) {
-    use crate::http::routers::v1::client_state::refresh;
+async fn g_admitted_custom_chat() -> (tempfile::TempDir, AppState, String, Arc<crate::client_state::refresh::FreshChatModes>) {
+    use crate::client_state::refresh;
 
     let (workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
@@ -1755,7 +1756,7 @@ async fn g_admitted_custom_chat() -> (tempfile::TempDir, AppState, String, Arc<c
 
 #[tokio::test]
 async fn g_later_send_retains_custom_policy_when_only_foreign_publication_is_current() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
 
     let (workspace, app, id, policy_a) = g_admitted_custom_chat().await;
     let foreign = tempfile::tempdir().unwrap();
@@ -1833,7 +1834,7 @@ async fn g_later_send_rebinds_shipped_policy_when_session_project_root_changes()
 
 #[tokio::test]
 async fn g_later_send_refuses_custom_mode_removed_by_same_root_republication() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
 
     let (workspace, app, id, policy_a) = g_admitted_custom_chat().await;
     let root = dunce::canonicalize(workspace.path()).unwrap();
@@ -1862,7 +1863,7 @@ async fn g_later_send_refuses_custom_mode_removed_by_same_root_republication() {
 
 #[tokio::test]
 async fn g_first_send_uses_shipped_policy_while_cold_modes_fail() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     use tokio::io::AsyncWriteExt;
     use tower::ServiceExt;
 
@@ -1989,7 +1990,7 @@ async fn g_first_send_uses_shipped_policy_while_cold_modes_fail() {
 
 #[tokio::test]
 async fn g_queued_send_rebinds_policy_without_rewriting_sent_history() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     use tokio::io::AsyncWriteExt;
     use tower::ServiceExt;
 
@@ -2188,7 +2189,7 @@ async fn g_queued_send_rebinds_policy_without_rewriting_sent_history() {
 
 #[tokio::test]
 async fn g_restored_first_send_uses_its_scope_without_mode_reads() {
-    use crate::http::routers::v1::client_state::refresh;
+    use crate::client_state::refresh;
     use tokio::io::AsyncWriteExt;
     use tower::ServiceExt;
 
@@ -2370,7 +2371,7 @@ async fn fresh_chat_first_send_uses_committed_caps_during_legacy_refresh() {
     ));
     *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
     crate::global_context::publish_startup_local_chat_caps(&app.gcx).await;
-    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     app.gcx.client_state_refresh.caps_changed();
     let legacy = app.gcx.caps_state.write().await;
     assert!(legacy.caps.is_none());

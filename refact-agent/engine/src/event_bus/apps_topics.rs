@@ -11,13 +11,14 @@ use uuid::Uuid;
 use crate::{app_state::AppState, apps, global_context::GlobalContext};
 
 use super::keyed::{
-    self, chat_id, decode_variant, encode_variant, scoped_key, variant, ChangeSignal, Producer,
-    Projection,
+    self, chat_id, decode_variant, encode_variant, scoped_key, variant, Producer, Projection,
 };
 
-static CATALOG: ChangeSignal = ChangeSignal::new();
-pub(crate) static CHANGE: ChangeSignal = ChangeSignal::new();
-pub(crate) static MEMBERSHIP: ChangeSignal = ChangeSignal::new();
+// moved to crate::event_bus_core::signals::apps
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub(crate) use crate::event_bus_core::signals::apps::{store_changed, CHANGE, MEMBERSHIP};
+use crate::event_bus_core::signals::apps::CATALOG;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -26,12 +27,6 @@ struct ViewSelector {
     app_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding_id: Option<Uuid>,
-}
-
-pub(crate) fn store_changed() {
-    CATALOG.bump();
-    CHANGE.bump();
-    MEMBERSHIP.bump();
 }
 
 pub(crate) fn validate(key: &TopicKey) -> Result<(), ErrorCode> {

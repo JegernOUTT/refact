@@ -354,7 +354,7 @@ impl FileIndex {
 
     fn set_state(&self, state: FileIndexState) {
         self.state.store(state.as_u8(), Ordering::Relaxed);
-        crate::event_bus::workspace_topics::file_inventory_changed();
+        crate::event_bus_core::signals::workspace::file_inventory_changed();
     }
 
     pub fn get(&self, path: &Path) -> Option<FileFacts> {

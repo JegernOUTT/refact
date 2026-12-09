@@ -697,7 +697,7 @@ pub struct SubchatConfig {
     #[serde(skip)]
     pub runner_lease_token: Option<String>,
     #[serde(skip)]
-    pub native_job_fence: Option<crate::buddy::supervision_authority::NativeJobFence>,
+    pub native_job_fence: Option<crate::supervision::authority::NativeJobFence>,
     pub tool_name: String,
     pub history_source_model: Option<String>,
     pub stateful: bool,
@@ -738,7 +738,7 @@ pub struct SubchatConfig {
     pub background_agent_id: Option<String>,
     pub subchat_depth: usize,
     pub final_step_force_answer: bool,
-    pub buddy_meta: Option<crate::buddy::types::BuddyThreadMeta>,
+    pub buddy_meta: Option<refact_buddy_core::types::BuddyThreadMeta>,
     #[serde(skip)]
     pub step_progress: Option<Arc<dyn Fn(SubchatProgress) + Send + Sync>>,
     pub trace_parent: TraceParent,
@@ -1982,7 +1982,7 @@ fn new_subchat_progress(messages: Vec<ChatMessage>) -> SubchatProgressMessages {
 
 fn publish_subchat_trace(app: &AppState, thread: &ThreadParams, progress: &SubchatProgressState, messages: &[ChatMessage]) {
     use refact_runtime_api::event_bus::{Topic, payload::{ChatPersistenceFailure, ChatPersistencePayload, ChatPersistenceState}};
-    use crate::event_bus::{chat_key, hub::Partition};
+    use crate::event_bus_core::{chat_key, hub::Partition};
     let mut slot = progress.trace.lock().unwrap();
     let publication = slot.get_or_insert_with(|| {
         let (latest, mut snapshots) = tokio::sync::watch::channel::<Option<(u64, Vec<ChatMessage>)>>(None);
@@ -9308,7 +9308,7 @@ use crate::chat::trajectories::save_trajectory_as;
             config.abort_flag = Some(Arc::new(AtomicBool::new(false)));
             config.tools = ToolsPolicy::Only(vec!["create_textdoc".into()]);
             if child.starts_with("buddy") {
-                config.buddy_meta = Some(crate::buddy::types::BuddyThreadMeta {
+                config.buddy_meta = Some(refact_buddy_core::types::BuddyThreadMeta {
                     is_buddy_chat: true,
                     buddy_chat_kind: "system".into(),
                     workflow_id: Some("buddy_daily_digest".into()),
