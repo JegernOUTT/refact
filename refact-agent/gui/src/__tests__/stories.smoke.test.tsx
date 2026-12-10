@@ -31,6 +31,7 @@ import * as threadInfoButtonStories from "../components/Buttons/ThreadInfoButton
 import * as errorCalloutStories from "../components/Callout/ErrorCallout.stories";
 import * as toolConfirmationStories from "../components/ChatForm/ToolConfirmation.stories";
 import * as addCustomModelModalStories from "../features/Providers/ProviderForm/ProviderModelsList/AddCustomModelModal.stories";
+import * as avatarStories from "../components/ui/Avatar/Avatar.stories";
 import { server } from "../utils/mockServer";
 
 setProjectAnnotations(previewAnnotations.default);
@@ -55,6 +56,7 @@ const COVERED_STORY_FILES = [
   "../components/IntegrationsView/MCPImportDialog.stories.tsx",
   "../components/TaskProgressWidget/TaskProgressWidget.stories.tsx",
   "../components/Trajectory/Trajectory.stories.tsx",
+  "../components/ui/Avatar/Avatar.stories.tsx",
   "../features/Providers/ProviderForm/ProviderModelsList/AddCustomModelModal.stories.tsx",
   "../features/Worktrees/CreateWorktreeModal.stories.tsx",
 ] as const;
@@ -236,6 +238,7 @@ const smokeCases: SmokeCase[] = [
   ...casesFrom("ThreadInfoButton", composeStories(threadInfoButtonStories)),
   ...casesFrom("ErrorCallout", composeStories(errorCalloutStories)),
   ...casesFrom("ToolConfirmation", composeStories(toolConfirmationStories)),
+  ...casesFrom("Avatar", composeStories(avatarStories)),
 ];
 
 describe("Storybook story smoke tests", () => {
