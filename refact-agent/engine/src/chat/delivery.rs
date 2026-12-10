@@ -677,11 +677,15 @@ async fn cancel_agent_chat_delivery(
 /// The cancellation of a delivery of an agent's chat that no session holds: none
 /// was loaded when the cancellation (already under way) looked, and an admission
 /// to one opened since waits for it. A session opened later starts from what the
-/// chat saved. A delivery that landed there is refused, changing nothing. One the
-/// saved queue still lists is never delivered from there: every open records a
-/// saved pending entry as of unknown fate instead of queueing it again. So it is
-/// cancelled like the chat's own copy (`held_by_chat`): the tombstone then refuses
-/// any replay of it, even when the agent holds no copy of its own.
+/// chat saved, which is therefore read first (`saved_delivery_state`): only a
+/// verified absence of any saved file, or a saved chat read in full, lets the
+/// cancellation go on; any failure to read it refuses it, changing nothing.
+///
+/// A delivery that landed in the saved history is refused, changing nothing.
+/// One the saved queue still lists is never delivered from there: every open
+/// records a saved pending entry as of unknown fate instead of queueing it again.
+/// So it is cancelled like the chat's own copy (`held_by_chat`): the tombstone
+/// then refuses any replay of it, even when the agent holds no copy of its own.
 async fn cancel_unloaded_agent_chat_delivery(
     app: &AppState,
     chat_id: &str,
@@ -689,7 +693,14 @@ async fn cancel_unloaded_agent_chat_delivery(
     delivery_id: &str,
     under_way: refact_agents_core::registry::DeliveryCancellation,
 ) -> Result<(), String> {
-    let saved = saved_delivery(app, chat_id, delivery_id).await?;
+    let saved = super::trajectories::saved_delivery_state(app, chat_id, delivery_id)
+        .await
+        .map_err(|error| {
+            format!(
+                "the saved chat '{chat_id}' could not be checked ({error}); nothing was cancelled"
+            )
+        })?
+        .unwrap_or_default();
     if saved.landed {
         return Err(format!("delivery '{delivery_id}' already delivered"));
     }
@@ -700,47 +711,6 @@ async fn cancel_unloaded_agent_chat_delivery(
     drop(under_way);
     crate::agents::delivery::publish_runner_queue(app, agent_id).await;
     Ok(())
-}
-
-/// What a chat saved about one delivery.
-#[derive(Default)]
-struct SavedDelivery {
-    /// It landed in the saved history.
-    landed: bool,
-    /// The saved queue lists it.
-    queued: bool,
-}
-
-/// What chat `chat_id` saved about delivery `delivery_id`, `Default` when the
-/// chat saved nothing. Read on a blocking thread, as finding and loading a
-/// saved chat makes synchronous filesystem calls (path discovery,
-/// canonicalization, directory scans); the async worker never waits on them.
-async fn saved_delivery(
-    app: &AppState,
-    chat_id: &str,
-    delivery_id: &str,
-) -> Result<SavedDelivery, String> {
-    let gcx = app.gcx.clone();
-    let (chat, id) = (chat_id.to_owned(), delivery_id.to_owned());
-    let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        runtime.block_on(async move {
-            let Some(saved) = super::trajectories::load_trajectory_for_chat(gcx, &chat).await
-            else {
-                return SavedDelivery::default();
-            };
-            SavedDelivery {
-                landed: saved.messages.iter().any(|message| {
-                    refact_core::chat_types::delivery_id_of_message(message) == Some(id.as_str())
-                }),
-                queued: saved.pending_deliveries.iter().any(|pending| pending.id == id),
-            }
-        })
-    })
-    .await
-    .map_err(|error| {
-        format!("the saved chat '{chat_id}' could not be read ({error}); nothing was cancelled")
-    })
 }
 
 fn cancels_deferred_job(session: &ChatSession, delivery_id: &str) -> bool {

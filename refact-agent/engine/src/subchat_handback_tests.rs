@@ -633,3 +633,136 @@ async fn a_cancelled_delivery_resent_after_the_child_stopped_is_never_admitted()
     assert!(!has_text(&live.messages, "Cancelled before it ran."));
     assert!(!queued_here(&live, &append.id));
 }
+
+
+/// A follow-up note sent without a wake, as follow-up input for an agent is.
+fn quiet_note(text: &str) -> PendingDelivery {
+    PendingDelivery::new(
+        vec![ChatMessage::new("user".into(), text.into())],
+        PushMode::Append,
+        "test",
+        false,
+    )
+}
+
+/// A child whose run is over and whose agent stopped, with `followup` waiting
+/// in the agent's queue as input for a next run, and its chat saved and no
+/// longer loaded. Returns the agent's id.
+async fn unloaded_stopped_child(
+    chat: &'static str,
+    followup: &PendingDelivery,
+) -> (tempfile::TempDir, AppState, String) {
+    let OwnedChild {
+        app,
+        session,
+        agent_id,
+        config,
+        guard,
+        _temp,
+    } = owned_child(chat).await;
+    super::test_support::release_run_lease(&app, chat, &config, guard).await;
+    app.agents
+        .mark_failed(&agent_id, "stopped for the test".into())
+        .await
+        .unwrap();
+    app.agents
+        .enqueue_agent_message(&agent_id, followup.clone())
+        .await
+        .unwrap();
+    assert!(durably_queued(&app, &agent_id, &followup.id).await);
+    let snapshot = {
+        let live = session.lock().await;
+        crate::chat::trajectories::trajectory_snapshot_from_session(&live)
+    };
+    crate::chat::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot)
+        .await
+        .unwrap();
+    app.chat.sessions.write().await.remove(chat);
+    drop(session);
+    (_temp, app, agent_id)
+}
+
+/// `future`, bounded by a wall-clock watchdog on its own thread: a runtime
+/// whose every thread is stuck still ends the test.
+async fn within<T>(limit: Duration, future: impl std::future::Future<Output = T>) -> Option<T> {
+    let (expired, alarm) = tokio::sync::oneshot::channel::<()>();
+    let (finished, done) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(limit) {
+            let _ = expired.send(());
+        }
+    });
+    tokio::pin!(future);
+    let outcome = tokio::select! {
+        biased;
+        value = &mut future => Some(value),
+        _ = alarm => None,
+    };
+    drop(finished);
+    outcome
+}
+
+#[test]
+fn an_unloaded_childs_cancellation_completes_with_a_single_blocking_thread() {
+    // The engine may run with one blocking thread (REFACT_TOKIO_MAX_BLOCKING_THREADS=1).
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let cancelled = runtime.block_on(async {
+        let chat = "single-blocking-thread-cancel";
+        let followup = quiet_note("Cancelled with one blocking thread.");
+        let (_temp, app, agent_id) = unloaded_stopped_child(chat, &followup).await;
+        let cancelled = within(
+            Duration::from_secs(30),
+            crate::chat::delivery::update_pending_delivery_in_chat(
+                app.clone(),
+                chat,
+                &followup.id,
+                None,
+                true,
+            ),
+        )
+        .await;
+        if cancelled.as_ref().is_some_and(Result::is_ok) {
+            assert!(!durably_queued(&app, &agent_id, &followup.id).await);
+            assert!(app.agents.is_delivery_cancelled(&agent_id, &followup.id).await);
+        }
+        cancelled
+    });
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    let cancelled = cancelled.expect("the cancellation never ended with one blocking thread");
+    assert!(cancelled.is_ok(), "{cancelled:?}");
+}
+
+#[tokio::test]
+async fn a_cancellation_refuses_when_the_saved_chat_cannot_be_read() {
+    let chat = "unreadable-saved-chat-cancel";
+    let followup = quiet_note("Kept while the saved chat is unreadable.");
+    let (_temp, app, agent_id) = unloaded_stopped_child(chat, &followup).await;
+    // The saved chat is there, but it no longer parses.
+    let path = crate::chat::trajectories::find_trajectory_path(app.gcx.clone(), chat)
+        .await
+        .expect("the chat was saved");
+    std::fs::write(&path, "{\"id\": \"unreadable").unwrap();
+
+    let cancelled = bounded(
+        "the cancellation",
+        crate::chat::delivery::update_pending_delivery_in_chat(
+            app.clone(),
+            chat,
+            &followup.id,
+            None,
+            true,
+        ),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "a cancellation succeeded without knowing what the saved chat holds"
+    );
+    // Nothing was cancelled.
+    assert!(!app.agents.is_delivery_cancelled(&agent_id, &followup.id).await);
+    assert!(durably_queued(&app, &agent_id, &followup.id).await);
+}

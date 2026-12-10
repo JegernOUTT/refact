@@ -2421,6 +2421,189 @@ pub async fn trajectory_copy_count(gcx: Arc<GlobalContext>, chat_id: &str) -> us
     files.len()
 }
 
+/// What a saved chat holds about one delivery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SavedDeliveryState {
+    /// It landed in the saved history.
+    pub(crate) landed: bool,
+    /// The saved queue lists it.
+    pub(crate) queued: bool,
+}
+
+/// What chat `chat_id` saved about delivery `delivery_id`, wherever a reopen of
+/// the chat looks for its file: the normal, chat-folder and indexed places, the
+/// task places and the Buddy conversations (`find_trajectory_or_buddy_file`).
+/// Every copy found is read, and what any of them holds counts.
+///
+/// `Ok(None)` only when none of those places holds a file for the chat: the
+/// absence is verified. A place that cannot be listed, or a file there that
+/// cannot be read, parsed or checked, is an `Err`, never taken for absence.
+///
+/// One blocking task searches, reads and parses with `std::fs` and awaits
+/// nothing: no async worker waits on the filesystem, and the blocking task
+/// waits on no other blocking work, so a single blocking thread suffices.
+pub(crate) async fn saved_delivery_state(
+    app: &AppState,
+    chat_id: &str,
+    delivery_id: &str,
+) -> Result<Option<SavedDeliveryState>, String> {
+    validate_trajectory_id(chat_id).map_err(|error| error.message)?;
+    let search = SavedChatSearch {
+        cache_dir: app.gcx.cache_dir.clone(),
+        workspace_folders: crate::files_correction::get_raw_project_dirs(app.gcx.clone()).await,
+        global_trajectories: app.paths.config_dir.join("trajectories"),
+        global_tasks: crate::tasks::storage::get_global_tasks_dir(app.gcx.clone()).await,
+    };
+    let (chat_id, delivery_id) = (chat_id.to_owned(), delivery_id.to_owned());
+    tokio::task::spawn_blocking(move || search.delivery_state(&chat_id, &delivery_id))
+        .await
+        .map_err(|error| format!("the saved chat could not be read: {error}"))?
+}
+
+/// The places a reopen searches for a saved chat, from the context read up front.
+struct SavedChatSearch {
+    cache_dir: PathBuf,
+    workspace_folders: Vec<PathBuf>,
+    global_trajectories: PathBuf,
+    global_tasks: PathBuf,
+}
+
+impl SavedChatSearch {
+    fn delivery_state(
+        &self,
+        chat_id: &str,
+        delivery_id: &str,
+    ) -> Result<Option<SavedDeliveryState>, String> {
+        let file_name = format!("{chat_id}.json");
+        let projects = crate::files_correction::project_dirs_for_unscoped_paths(
+            &self.cache_dir,
+            &self.workspace_folders,
+        );
+        let mut roots: Vec<PathBuf> = projects
+            .iter()
+            .map(|project| project.join(".refact").join("trajectories"))
+            .chain([self.global_trajectories.clone()])
+            .filter(|root| is_real_dir_sync(root))
+            .collect();
+        roots.dedup();
+        let mut candidates = Vec::new();
+        for root in &roots {
+            candidates.push(root.join(&file_name));
+            // Chat folders, the chat's own among them.
+            let listed = |error: std::io::Error| format!("{}: {error}", root.display());
+            for entry in std::fs::read_dir(root).map_err(listed)? {
+                let entry = entry.map_err(listed)?;
+                if entry.file_type().map_err(listed)?.is_dir() {
+                    candidates.push(entry.path().join(&file_name));
+                }
+            }
+            candidates.extend(indexed_trajectory_paths_sync(root, chat_id)?);
+        }
+        let task_roots: Vec<PathBuf> = projects
+            .iter()
+            .map(|project| project.join(".refact").join("tasks"))
+            .chain([self.global_tasks.clone()])
+            .filter(|root| is_real_dir_sync(root))
+            .collect();
+        candidates.extend(
+            task_trajectory_dirs_sync(&task_roots)
+                .into_iter()
+                .map(|dir| dir.join(&file_name)),
+        );
+        if let Some(project) = projects.first() {
+            candidates.push(
+                project
+                    .join(".refact")
+                    .join("buddy")
+                    .join("chats")
+                    .join("conversations")
+                    .join(&file_name),
+            );
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut found: Option<SavedDeliveryState> = None;
+        for path in candidates {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let Some(copy) = saved_file_delivery_state(&path, chat_id, delivery_id)? else {
+                continue;
+            };
+            let state = found.get_or_insert_with(SavedDeliveryState::default);
+            state.landed |= copy.landed;
+            state.queued |= copy.queued;
+        }
+        Ok(found)
+    }
+}
+
+/// The paths the trajectory index of `root` records for `chat_id`, read from
+/// its file; none without an index file.
+fn indexed_trajectory_paths_sync(root: &Path, chat_id: &str) -> Result<Vec<PathBuf>, String> {
+    let path = trajectory_index::trajectory_index_path(root);
+    let failed = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Ok(Vec::new()),
+        Err(error) if is_missing_file(&error) => return Ok(Vec::new()),
+        Err(error) => return Err(failed(&error)),
+    }
+    let bytes = std::fs::read(&path).map_err(|error| failed(&error))?;
+    let index: trajectory_index::TrajectoryIndex =
+        serde_json::from_slice(&bytes).map_err(|error| failed(&error))?;
+    Ok(index
+        .entries
+        .iter()
+        .filter(|entry| entry.id == chat_id)
+        .map(|entry| trajectory_index::trajectory_file_path_for_entry(root, entry))
+        .collect())
+}
+
+/// What the file at `path` holds about delivery `delivery_id`; `None` when no
+/// file a reopen would load is there (nothing, a directory or a symlink).
+fn saved_file_delivery_state(
+    path: &Path,
+    chat_id: &str,
+    delivery_id: &str,
+) -> Result<Option<SavedDeliveryState>, String> {
+    let failed = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if is_missing_file(&error) => return Ok(None),
+        Err(error) => return Err(failed(&error)),
+    }
+    let content = std::fs::read_to_string(path).map_err(|error| failed(&error))?;
+    let mut saved: Value = serde_json::from_str(&content).map_err(|error| failed(&error))?;
+    if !trajectory_candidate_has_minimum_schema(&saved, chat_id, path) {
+        return Err(failed(&"not a saved chat of this id"));
+    }
+    let Some(saved) = saved.as_object_mut() else {
+        return Err(failed(&"not a saved chat"));
+    };
+    let messages = parse_stored_messages(saved.remove("messages").unwrap_or_default())
+        .map_err(|error| failed(&error))?;
+    let pending: Vec<refact_core::chat_types::PendingDelivery> =
+        match saved.remove("pending_deliveries") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(queue) => serde_json::from_value(queue).map_err(|error| failed(&error))?,
+        };
+    Ok(Some(SavedDeliveryState {
+        landed: messages.iter().any(|message| {
+            refact_core::chat_types::delivery_id_of_message(message) == Some(delivery_id)
+        }),
+        queued: pending.iter().any(|pending| pending.id == delivery_id),
+    }))
+}
+
+/// The path is not there, including when an ancestor is no longer a directory.
+fn is_missing_file(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
 async fn nested_chat_folder_candidate_paths(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
