@@ -383,6 +383,7 @@ async fn stop(gcx: &Arc<GlobalContext>, config_path: &str, delete: bool) {
         };
         if owned {
             let _ = tokio::fs::remove_file(config_path).await;
+            gcx.tool_catalog_generations.advance_integrations();
         }
     }
     gcx.tool_catalog_generations.advance_mcp();
@@ -557,6 +558,11 @@ async fn start(
         .map_err(|_| error(StatusCode::CONFLICT, "Invalid managed MCP configuration"))?;
     let value = serde_json::to_value(yaml)
         .map_err(|_| error(StatusCode::CONFLICT, "Invalid managed MCP configuration"))?;
+    // The catalog takes integration tools from the integrations loaded once per integrations
+    // generation. Move it now that the configuration is on disk and before the session starts, so
+    // a catalog built once this server reports connected loads it: an integration set loaded
+    // before the file existed would otherwise keep serving, without this server's tools.
+    gcx.tool_catalog_generations.advance_integrations();
     IntegrationMCPHttp::default()
         .integr_settings_apply(gcx.clone(), config_path, &value)
         .await
@@ -1130,6 +1136,50 @@ mod tests {
         assert!(!FsPath::new(&file).exists());
         assert_eq!(selections(&gcx, "work").await.unwrap().len(), 1);
         assert!(foreign.exists());
+    }
+
+    /// The catalog takes integration tools from the integrations loaded once per integrations
+    /// generation. Starting a managed server writes its configuration and starts its session; the
+    /// generation must have moved by the time the session starts, or an integration set loaded
+    /// before the file existed keeps serving, and a tool call made once the server reports
+    /// connected finds no tool. Stopping it with its file moves the generation again.
+    #[tokio::test]
+    async fn a_managed_server_reaches_the_catalog_source_before_its_session_starts() {
+        let (gcx, file, selection) = binding_fixture().await;
+        let provider = LiteLLMProvider {
+            endpoint: "https://gateway.example/proxy".into(),
+            api_key: "private-provider-key".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let before = gcx
+            .tool_catalog_generations
+            .integrations
+            .load(std::sync::atomic::Ordering::Acquire);
+        start(&gcx, "work", &selection, &provider).await.unwrap();
+        let at_setup = crate::integrations::mcp::integr_mcp_common::session_setup_generations()
+            .lock()
+            .unwrap()
+            .get(&file)
+            .copied();
+        assert!(
+            at_setup.is_some_and(|generation| generation > before),
+            "the session started at integrations generation {at_setup:?}, still {before}"
+        );
+
+        let started = gcx
+            .tool_catalog_generations
+            .integrations
+            .load(std::sync::atomic::Ordering::Acquire);
+        stop(&gcx, &file, true).await;
+        assert!(!FsPath::new(&file).exists());
+        assert!(
+            gcx.tool_catalog_generations
+                .integrations
+                .load(std::sync::atomic::Ordering::Acquire)
+                > started,
+            "deleting the server's configuration left the integrations generation"
+        );
     }
 
     #[tokio::test]
