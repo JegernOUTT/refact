@@ -167,6 +167,7 @@ async fn a_durable_python_run_lands_its_settings_notice_only_while_its_attempt_h
             catalog: catalog.clone(),
             pool: None,
             mode: "agent".into(),
+            model: Some("model".into()),
             foreground: true,
             goal_execution: Some(attempt),
         };
@@ -951,6 +952,324 @@ pub(crate) fn with_tools(mut app: AppState) -> AppState {
         ),
     );
     app
+}
+/// Answers with the mutable vector it was built in and the model its call runs with.
+struct TurnPoolProbe {
+    vector: usize,
+}
+#[async_trait]
+impl Tool for TurnPoolProbe {
+    async fn tool_execute(
+        &mut self,
+        _ccx: Arc<AMutex<AtCommandsContext>>,
+        id: &String,
+        _args: &HashMap<String, Value>,
+    ) -> Result<(bool, Vec<ContextEnum>), String> {
+        let model = INVOCATION
+            .try_with(|invocation| invocation.model.clone())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut m = ChatMessage::new(
+            "tool".into(),
+            format!("vector {} model {model}", self.vector),
+        );
+        m.tool_call_id = id.clone();
+        Ok((false, vec![ContextEnum::ChatMessage(m)]))
+    }
+    fn tool_description(&self) -> ToolDesc {
+        let mut d = ToolPython::default().tool_description();
+        d.name = "turn_pool_probe".into();
+        d.input_schema = json!({"type":"object","properties":{}});
+        d
+    }
+}
+struct SnapshotsOn(Option<std::ffi::OsString>);
+impl SnapshotsOn {
+    fn set() -> Self {
+        let previous = std::env::var_os(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV);
+        std::env::set_var(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV, "1");
+        Self(previous)
+    }
+}
+impl Drop for SnapshotsOn {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(previous) => {
+                std::env::set_var(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV, previous)
+            }
+            None => std::env::remove_var(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV),
+        }
+    }
+}
+// The calls a script makes run with the model the turn's catalog and pool were acquired for,
+// not the chat's own model, and so from the turn's pool.
+#[serial_test::serial(runtime_settings)]
+#[tokio::test]
+async fn nested_calls_run_with_the_turn_model_from_the_turn_pool() {
+    let _snapshots = SnapshotsOn::set();
+    let (_dir, app, _) = fixture().await;
+    let vectors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let factory_vectors = vectors.clone();
+    let app = AppState {
+        tool_registry: Arc::new(
+            crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+                app.gcx.clone(),
+                Arc::new(move || {
+                    let vector = factory_vectors.fetch_add(1, Ordering::SeqCst);
+                    vec![
+                        Box::new(ToolPython::default()) as Box<dyn Tool + Send>,
+                        Box::new(TurnPoolProbe { vector }),
+                    ]
+                }),
+            ),
+        ),
+        ..app
+    };
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    let thread = {
+        let mut session = session.lock().await;
+        session.thread.model = "chat-model".into();
+        session.thread.clone()
+    };
+    let messages = crate::chat::tools::execute_tools(
+        app.clone(),
+        &[call(
+            "probe",
+            "r = await turn_pool_probe()\nr['text']",
+            false,
+        )],
+        &[],
+        &thread,
+        "agent",
+        Some("turn-model"),
+        crate::chat::tools::ExecuteToolsOptions {
+            structured_output: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .0;
+    let preview = messages[0].extra["python"]["result_preview"]
+        .as_str()
+        .unwrap_or_default();
+    // Vector 0 is the turn's catalog and vector 1 its pool, which the nested call ran from.
+    assert!(
+        preview.contains("vector 1 model turn-model"),
+        "{:?}",
+        messages[0]
+    );
+    assert_eq!(
+        vectors.load(Ordering::SeqCst),
+        2,
+        "no vector beyond the turn's catalog and pool"
+    );
+}
+/// Asks before every call; counts the calls it ran.
+struct AskingProbe {
+    runs: Arc<std::sync::atomic::AtomicUsize>,
+}
+#[async_trait]
+impl Tool for AskingProbe {
+    async fn tool_execute(
+        &mut self,
+        _ccx: Arc<AMutex<AtCommandsContext>>,
+        id: &String,
+        _args: &HashMap<String, Value>,
+    ) -> Result<(bool, Vec<ContextEnum>), String> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        let mut m = ChatMessage::new("tool".into(), "asked and ran".into());
+        m.tool_call_id = id.clone();
+        Ok((false, vec![ContextEnum::ChatMessage(m)]))
+    }
+    fn tool_description(&self) -> ToolDesc {
+        let mut d = ToolPython::default().tool_description();
+        d.name = "asking_probe".into();
+        d.input_schema = json!({"type": "object", "properties": {}});
+        d.allow_parallel = false;
+        d
+    }
+    async fn match_against_confirm_deny(
+        &self,
+        _ccx: Arc<AMutex<AtCommandsContext>>,
+        _args: &HashMap<String, Value>,
+    ) -> Result<refact_tool_api::MatchConfirmDeny, String> {
+        Ok(refact_tool_api::MatchConfirmDeny {
+            result: refact_tool_api::MatchConfirmDenyResult::CONFIRMATION,
+            command: "asking_probe".into(),
+            rule: "asking probe".into(),
+        })
+    }
+}
+/// Holds a run until the test lets it go, after telling the test it got there.
+struct GateProbe {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+#[async_trait]
+impl Tool for GateProbe {
+    async fn tool_execute(
+        &mut self,
+        _ccx: Arc<AMutex<AtCommandsContext>>,
+        id: &String,
+        _args: &HashMap<String, Value>,
+    ) -> Result<(bool, Vec<ContextEnum>), String> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        let mut m = ChatMessage::new("tool".into(), "released".into());
+        m.tool_call_id = id.clone();
+        Ok((false, vec![ContextEnum::ChatMessage(m)]))
+    }
+    fn tool_description(&self) -> ToolDesc {
+        let mut d = ToolPython::default().tool_description();
+        d.name = "gate_probe".into();
+        d.input_schema = json!({"type": "object", "properties": {}});
+        d.allow_parallel = false;
+        d
+    }
+}
+// A detached run keeps the execution context it started in. Its chat attaches a worktree while it
+// runs, so the run's next call is checked, and asked about, in the worktree; the person approves
+// it there. The call would run in the context the run started in, though, not in the worktree the
+// approval was given for: the approval is not taken there, and the call does not run.
+#[serial_test::serial(runtime_settings)]
+#[tokio::test]
+async fn an_approval_for_the_chats_new_scope_is_not_taken_in_a_detached_runs_old_context() {
+    use refact_chat_api::{ChatCommand, CommandRequest, PythonApprovalDecisionKind};
+    let _snapshots = SnapshotsOn::set();
+    let (dir, app, _) = fixture().await;
+    // A worktree of the chat's project, registered as `worktree_create` registers one.
+    let source = dir.path().join("project");
+    let service =
+        refact_worktrees::service::WorktreeService::new(app.gcx.cache_dir.clone(), source.clone())
+            .unwrap();
+    let current = service.load_registry().await.unwrap();
+    let root = app
+        .gcx
+        .cache_dir
+        .join("worktrees")
+        .join(refact_worktrees::service::project_hash_for_path(&source))
+        .join("wt-python");
+    std::fs::create_dir_all(&root).unwrap();
+    let worktree = crate::worktrees::types::WorktreeMeta {
+        id: "wt-python".into(),
+        kind: "chat".into(),
+        root: root.canonicalize().unwrap(),
+        source_workspace_root: source.clone(),
+        repo_root: source.clone(),
+        branch: Some("refact/chat/wt-python".into()),
+        base_branch: Some("main".into()),
+        base_commit: None,
+        task_id: None,
+        card_id: None,
+        agent_id: None,
+        enforce: true,
+    };
+    let mut next = current.clone();
+    next.records
+        .push(refact_worktrees::types::WorktreeRegistryRecord {
+            creator_chat_id: None,
+            meta: worktree.clone(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            last_seen_at: None,
+            references: Vec::new(),
+            last_known_status: None,
+        });
+    service
+        .compare_and_save_registry(&current, &next)
+        .await
+        .unwrap();
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (factory_runs, factory_entered, factory_release) =
+        (runs.clone(), entered.clone(), release.clone());
+    let app = AppState {
+        tool_registry: Arc::new(
+            crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+                app.gcx.clone(),
+                Arc::new(move || {
+                    vec![
+                        Box::new(ToolPython::default()) as Box<dyn Tool + Send>,
+                        Box::new(GateProbe {
+                            entered: factory_entered.clone(),
+                            release: factory_release.clone(),
+                        }),
+                        Box::new(AskingProbe {
+                            runs: factory_runs.clone(),
+                        }),
+                    ]
+                }),
+            ),
+        ),
+        ..app
+    };
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    let receipt = execute(
+        app.clone(),
+        &[call(
+            "detached-ask",
+            "await gate_probe()\nr = await asking_probe()\nr['text']",
+            true,
+        )],
+    )
+    .await;
+    let job = receipt[0].extra["tool_job"]["job_id"]
+        .as_str()
+        .expect("a detached run answers with its job")
+        .to_owned();
+    tokio::time::timeout(Duration::from_secs(20), entered.notified())
+        .await
+        .expect("the run reached its gate");
+    // A later turn attaches a worktree to the chat while the run goes on.
+    session.lock().await.thread.worktree = Some(worktree);
+    release.notify_one();
+    let finished = {
+        let app = app.clone();
+        let job = job.clone();
+        tokio::spawn(async move {
+            app.runtime
+                .tool_jobs
+                .wait_terminal("python-test", &job)
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !finished.is_finished() {
+            let requests = session.lock().await.runtime.python_approvals.clone();
+            for request in requests {
+                let command = CommandRequest {
+                    native_approval_guard: None,
+                    supervision_guard: None,
+                    client_request_id: uuid::Uuid::new_v4().to_string(),
+                    priority: false,
+                    command: ChatCommand::PythonApprovalDecision {
+                        request_id: request.request_id,
+                        decision: PythonApprovalDecisionKind::AllowOnce,
+                    },
+                };
+                crate::chat::handle_v1_chat_command(
+                    axum::extract::State(app.clone()),
+                    axum::extract::Path("python-test".into()),
+                    serde_json::to_vec(&command).unwrap().into(),
+                )
+                .await
+                .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the run finished");
+    let outcome = finished.await.unwrap().unwrap();
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "the approval was taken in the old context"
+    );
+    let text = format!("{:?}", outcome.result.unwrap().messages);
+    assert!(text.contains("changed or could not be verified"), "{text}");
 }
 #[tokio::test]
 async fn nested_call_result_is_usable_in_script() {

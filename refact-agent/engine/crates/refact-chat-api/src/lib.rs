@@ -1727,9 +1727,17 @@ pub enum ChatCommand {
     ToolDecision {
         tool_call_id: String,
         accepted: bool,
+        /// The tool-confirmation pause that was asking when the engine queued this decision: the
+        /// engine stamps it on the queued command at admission and reads it from that command when
+        /// the queue handles it. Never on the wire.
+        #[serde(skip)]
+        admitted_pause: Option<u64>,
     },
     ToolDecisions {
         decisions: Vec<ToolDecisionItem>,
+        /// As for `ToolDecision`.
+        #[serde(skip)]
+        admitted_pause: Option<u64>,
     },
     IdeToolResult {
         tool_call_id: String,
@@ -2115,13 +2123,14 @@ impl CommandRequest {
             ChatCommand::ToolDecision {
                 tool_call_id,
                 accepted,
+                ..
             } => (
                 "tool_decision".to_string(),
                 format!("{}: {}", tool_call_id, accepted),
                 String::new(),
             ),
             ChatCommand::ToolDecisions {
-                decisions,
+                decisions, ..
             } => (
                 "tool_decisions".to_string(),
                 format!("{} decisions", decisions.len()),

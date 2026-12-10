@@ -60,6 +60,13 @@ path = "tests/full_soak.rs"
 name = "full_soak_without_buddy"
 path = "tests/full_soak_without_buddy.rs"
 
+# The turn-pool benchmark's CI fixture. Its catalog tools run from `python` calls, and the Python
+# tool runtime is a crate above core, so it runs here with every runtime the binary installs. Empty
+# without `--features perf-tests`, like full_soak.
+[[test]]
+name = "tool_pool"
+path = "tests/tool_pool.rs"
+
 [features]
 default = ["voice"]
 voice = ["refact-lsp/voice", "refact-agents-rt/voice", "refact-integrations-rt/voice", "refact-features/voice", "refact-buddy/voice", "refact-python-tool/voice", "refact-server/voice", "refact-tools/voice"]

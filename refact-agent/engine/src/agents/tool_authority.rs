@@ -430,7 +430,8 @@ mod tests {
         let pool = app
             .tool_registry
             .acquire_turn_tool_pool("agent", Some("model"), None, &catalog)
-            .await;
+            .await
+            .map(|pool| pool.built_for(&catalog, "agent", Some("model"), None));
         for ceiling in [ToolsPolicy::None, ToolsPolicy::Only(vec!["cat".into()])] {
             context.lock().await.child_tool_ceiling = Some(ceiling);
             assert!(ensure_context_tool(&context, "python").await.is_ok());

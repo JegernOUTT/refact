@@ -40,6 +40,8 @@ pub fn source_version(session: &ChatSession, root: &str) -> String {
         session.runtime.state,
         session.runtime.paused,
         session.runtime.pause_reasons,
+        // A call asked about again keeps its id and reasons; the ask itself is new.
+        session.tool_pause_epoch,
         session.runtime.accepted_tool_ids,
         session.runtime.paused_message_index,
         session

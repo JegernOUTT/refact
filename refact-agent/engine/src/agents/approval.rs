@@ -1329,81 +1329,124 @@ pub mod tests {
         assert!(!super::dangerous_confirmation_enabled(app, "parent").await);
     }
 
-
+    // A paused wrapper batch that keeps the turn's binding runs as it was paused: one approval
+    // grants the exact wrapper once, and a repeated decision changes nothing. Without that binding
+    // (a restored chat's, or one dropped with a model switch) the resume admits the batch again as
+    // the turn's preflight does, and the preflight refuses a direct `agent_approval` call.
     #[tokio::test]
     async fn user_decision_queue_grants_the_exact_wrapper_once_without_running_a_model() {
-        let fixture = fixture().await;
-        let call = fixture.call("shell");
-        let mut waiting = Box::pin(request(&fixture.app, &fixture.ccx, &call, "user decision"));
-        let pending = fixture.waiting_for_decision(waiting.as_mut()).await;
-        let parent = fixture
-            .app
-            .chat
-            .sessions
-            .read()
-            .await
-            .get("parent")
-            .cloned()
-            .unwrap();
-        let wrapper: ChatToolCall = serde_json::from_value(serde_json::json!({
-            "id":"user-approved-wrapper", "type":"function", "function":{
-                "name":"agent_approval", "arguments":serde_json::json!({"action":"approve", "request_id":pending.id}).to_string()
+        for bound in [true, false] {
+            let fixture = fixture().await;
+            let call = fixture.call("shell");
+            let mut waiting = Box::pin(request(&fixture.app, &fixture.ccx, &call, "user decision"));
+            let pending = fixture.waiting_for_decision(waiting.as_mut()).await;
+            let parent = fixture
+                .app
+                .chat
+                .sessions
+                .read()
+                .await
+                .get("parent")
+                .cloned()
+                .unwrap();
+            let wrapper: ChatToolCall = serde_json::from_value(serde_json::json!({
+                "id":"user-approved-wrapper", "type":"function", "function":{
+                    "name":"agent_approval", "arguments":serde_json::json!({"action":"approve", "request_id":pending.id}).to_string()
+                }
+            })).unwrap();
+            let index = {
+                let mut session = parent.lock().await;
+                let index = session.messages.len();
+                session.add_message(ChatMessage {
+                    role: "assistant".into(),
+                    tool_calls: Some(vec![wrapper.clone()]),
+                    ..Default::default()
+                });
+                session.set_paused_with_reasons_and_auto_approved(
+                    vec![crate::chat::types::PauseReason {
+                        reason_type: "confirmation".into(),
+                        tool_name: "agent_approval".into(),
+                        command: "Approve exact child call".into(),
+                        rule: "explicit user approval".into(),
+                        tool_call_id: wrapper.id.clone(),
+                        integr_config_path: None,
+                    }],
+                    vec![],
+                    Some(index),
+                );
+                session
+                    .user_interrupt_flag
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                index
+            };
+            if bound {
+                keep_turn_binding(&fixture, &parent, index).await;
             }
-        })).unwrap();
-        {
-            let mut session = parent.lock().await;
-            let index = session.messages.len();
-            session.add_message(ChatMessage {
-                role: "assistant".into(),
-                tool_calls: Some(vec![wrapper.clone()]),
-                ..Default::default()
-            });
-            session.set_paused_with_reasons_and_auto_approved(
-                vec![crate::chat::types::PauseReason {
-                    reason_type: "confirmation".into(),
-                    tool_name: "agent_approval".into(),
-                    command: "Approve exact child call".into(),
-                    rule: "explicit user approval".into(),
-                    tool_call_id: wrapper.id.clone(),
-                    integr_config_path: None,
-                }],
-                vec![],
-                Some(index),
-            );
-            session
-                .user_interrupt_flag
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let decision = crate::chat::types::ToolDecisionItem {
+                tool_call_id: wrapper.id.clone(),
+                accepted: true,
+            };
+            crate::chat::handle_tool_decisions_guarded(
+                fixture.app.clone(),
+                parent.clone(),
+                std::slice::from_ref(&decision),
+                None,
+                "approval-test",
+            )
+            .await;
+            if !bound {
+                // Without it the resume admits the batch again, as the turn's preflight admits
+                // one: a direct `agent_approval` call is not declared to the provider, so it is
+                // refused, visibly, and the child is granted nothing.
+                let session = parent.lock().await;
+                assert_ne!(
+                    session.runtime.state,
+                    crate::chat::types::SessionState::Paused
+                );
+                let results: Vec<_> = session
+                    .messages
+                    .iter()
+                    .filter(|message| message.role == "tool" && message.tool_call_id == wrapper.id)
+                    .collect();
+                assert_eq!(results.len(), 1, "{results:?}");
+                assert_eq!(results[0].tool_failed, Some(true), "{results:?}");
+                assert_eq!(
+                    results[0]
+                        .extra
+                        .get("error_kind")
+                        .and_then(|kind| kind.as_str()),
+                    Some("tool_does_not_exist"),
+                    "{results:?}"
+                );
+                drop(session);
+                assert_eq!(
+                    fixture.app.agent_approvals.wait_now(&pending.id, now_ms()),
+                    Err(refact_work_core::ApprovalError::NotApproved)
+                );
+                continue;
+            }
+            let approved = tokio::time::timeout(std::time::Duration::from_secs(120), waiting)
+                .await
+                .expect("the child's approval was not settled");
+            assert!(approved.unwrap(), "bound: {bound}");
+            crate::chat::handle_tool_decisions_guarded(
+                fixture.app.clone(),
+                parent.clone(),
+                &[decision],
+                None,
+                "approval-test",
+            )
+            .await;
+            let session = parent.lock().await;
+            let results: Vec<_> = session
+                .messages
+                .iter()
+                .filter(|message| message.role == "tool" && message.tool_call_id == wrapper.id)
+                .collect();
+            assert_eq!(results.len(), 1);
+            assert_ne!(results[0].tool_failed, Some(true));
+            assert!(!fixture.dir.path().join("approval.txt").exists());
         }
-        let decision = crate::chat::types::ToolDecisionItem {
-            tool_call_id: wrapper.id.clone(),
-            accepted: true,
-        };
-        crate::chat::handle_tool_decisions_guarded(
-            fixture.app.clone(),
-            parent.clone(),
-            std::slice::from_ref(&decision),
-            None,
-            "approval-test",
-        )
-        .await;
-        assert!(waiting.await.unwrap());
-        crate::chat::handle_tool_decisions_guarded(
-            fixture.app.clone(),
-            parent.clone(),
-            &[decision],
-            None,
-            "approval-test",
-        )
-        .await;
-        let session = parent.lock().await;
-        let results: Vec<_> = session
-            .messages
-            .iter()
-            .filter(|message| message.role == "tool" && message.tool_call_id == wrapper.id)
-            .collect();
-        assert_eq!(results.len(), 1);
-        assert_ne!(results[0].tool_failed, Some(true));
-        assert!(!fixture.dir.path().join("approval.txt").exists());
     }
 
     #[tokio::test]
@@ -1673,6 +1716,42 @@ pub mod tests {
         (parent, index, wrappers)
     }
 
+    /// Keeps with the pause of the batch at `index` the chat's turn binding (catalog, mode, model
+    /// and scope), as the turn's preflight keeps it with each batch it pauses: the approval resume
+    /// then runs the batch as it was paused. A pause without one (a restored chat's) is admitted
+    /// again on resume, and its gates apply: the provider does not declare `agent_approval`.
+    #[cfg(test)]
+    async fn keep_turn_binding(
+        fixture: &Fixture,
+        parent: &Arc<Mutex<crate::chat::types::ChatSession>>,
+        index: usize,
+    ) {
+        let (thread, messages, calls, message_id) = {
+            let session = parent.lock().await;
+            let message = &session.messages[index];
+            (
+                session.thread.clone(),
+                session.messages.clone(),
+                message.tool_calls.clone().unwrap_or_default(),
+                message.message_id.clone(),
+            )
+        };
+        let admission = crate::chat::tools::admit_tool_batch(
+            &fixture.app,
+            parent,
+            &thread,
+            calls,
+            &messages,
+            &thread.mode,
+            Some(thread.model.as_str()),
+            &[],
+            "",
+            None,
+        )
+        .await;
+        parent.lock().await.paused_tool_binding = Some((message_id, admission.binding));
+    }
+
     #[tokio::test]
     async fn partial_user_decisions_bind_original_wrappers_and_never_grant_early() {
         for mutation in ["unchanged", "arguments", "tool", "removed"] {
@@ -1689,6 +1768,8 @@ pub mod tests {
                 .register(second.clone(), now_ms())
                 .unwrap();
             let (parent, index, wrappers) = pause_wrappers(&fixture, &[&first, &second]).await;
+            // The turn asked: its pause keeps the binding the resume runs the wrappers under.
+            keep_turn_binding(&fixture, &parent, index).await;
             let decision = crate::chat::types::ToolDecisionItem {
                 tool_call_id: wrappers[0].id.clone(),
                 accepted: true,
