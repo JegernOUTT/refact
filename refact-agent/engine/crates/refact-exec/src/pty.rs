@@ -88,7 +88,7 @@ pub(crate) fn answer_pseudoconsole_startup(
     if cfg!(windows) {
         Box::new(PseudoconsoleStartupReplies {
             output,
-            input: input.clone(),
+            input: Some(input.clone()),
             handshake: StartupHandshake::CursorPosition(0),
         })
     } else {
@@ -147,7 +147,8 @@ impl StartupHandshake {
 
 struct PseudoconsoleStartupReplies {
     output: Box<dyn Read + Send>,
-    input: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// Released once the handshake is over, so the input then lives only as long as its writers.
+    input: Option<Arc<Mutex<Box<dyn Write + Send>>>>,
     handshake: StartupHandshake,
 }
 
@@ -155,17 +156,19 @@ impl Read for PseudoconsoleStartupReplies {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let read = self.output.read(buffer)?;
         for &byte in &buffer[..read] {
-            if self.handshake == StartupHandshake::Done {
+            let Some(input) = self.input.as_ref() else {
                 break;
-            }
-            let Some(reply) = self.handshake.advance(byte) else {
-                continue;
             };
-            // The host holds its client until this answer arrives, so it goes out before the
-            // output is passed on. Stdin writes take the same lock, so the two never interleave.
-            let mut input = self.input.blocking_lock();
-            if let Err(error) = input.write_all(reply).and_then(|()| input.flush()) {
-                tracing::warn!("failed to answer the pseudoconsole startup query: {error}");
+            if let Some(reply) = self.handshake.advance(byte) {
+                // The host holds its client until this answer arrives, so it goes out before the
+                // output is passed on. Stdin writes take the same lock, so they never interleave.
+                let mut input = input.blocking_lock();
+                if let Err(error) = input.write_all(reply).and_then(|()| input.flush()) {
+                    tracing::warn!("failed to answer the pseudoconsole startup query: {error}");
+                }
+            }
+            if self.handshake == StartupHandshake::Done {
+                self.input = None;
             }
         }
         Ok(read)
@@ -247,7 +250,7 @@ mod tests {
     ) -> PseudoconsoleStartupReplies {
         PseudoconsoleStartupReplies {
             output: Box::new(Pieces(pieces.iter().copied().collect())),
-            input,
+            input: Some(input),
             handshake: StartupHandshake::CursorPosition(0),
         }
     }
@@ -281,6 +284,24 @@ mod tests {
         let output = startup_replies(&[b"\x1b[6n", b"\x1b[?9001h", b"\x1b[c"], sent.input());
         let (_, sent_after_each_read) = read_to_end(output, &sent);
         assert_eq!(sent_after_each_read, [CPR, CPR, CPR]);
+    }
+
+    #[test]
+    fn pseudoconsole_input_is_released_once_the_handshake_is_over() {
+        // From then on the input lives only as long as the stdin writers, as without the replies.
+        let sent = Sent::default();
+        let input = sent.input();
+        let mut output = startup_replies(&[b"\x1b[6n", b"\x1b[?9001h"], input.clone());
+        let mut buffer = [0; 64];
+        output.read(&mut buffer).unwrap();
+        assert_eq!(
+            Arc::strong_count(&input),
+            2,
+            "a DA1 request may still follow"
+        );
+        output.read(&mut buffer).unwrap();
+        assert_eq!(Arc::strong_count(&input), 1);
+        assert_eq!(sent.bytes(), CPR);
     }
 
     #[test]
