@@ -112,7 +112,12 @@ pub async fn buddy_ledger_projection_preserves_live_writer_pin_and_rejects_compe
     let loaded = trajectories::load_trajectory_for_chat(app.gcx.clone(), chat_id)
         .await
         .unwrap();
-    assert_eq!(loaded.source_path, path);
+    // The loader names the file by its canonical path, and the temp workspace can sit under a
+    // symlink (macOS: /var -> /private/var): compare the files, not the spellings.
+    assert_eq!(
+        dunce::canonicalize(&loaded.source_path).unwrap(),
+        dunce::canonicalize(&path).unwrap()
+    );
     let rows: Vec<_> = loaded
         .messages
         .iter()

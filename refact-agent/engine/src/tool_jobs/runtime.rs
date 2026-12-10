@@ -562,9 +562,12 @@ impl JobRuntime {
         bridge.as_ref().is_some_and(|(_, task)| task.is_finished())
     }
 
+    /// Waits until the background job's result is acknowledged, under the tests' diagnostic
+    /// watchdog: a wall-clock bound that adds no tokio timer, so tests on a paused clock can use
+    /// it too.
     #[cfg(test)]
     pub(crate) async fn wait_background_ack_for_test(&self, chat_id: &str, job_id: &str) {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        crate::chat::tool_job_delivery::tests::watch(async {
             loop {
                 let changed = self.changed.notified();
                 tokio::pin!(changed);
