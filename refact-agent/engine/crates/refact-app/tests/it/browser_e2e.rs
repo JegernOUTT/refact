@@ -644,15 +644,8 @@ async fn navigated_fixture_context_contains_screenshot_image() {
         "--no-scheduler",
     ])
     .unwrap();
-    // A production-mode context (test mode stays inactive) with every install a binary makes:
-    // the Python tool runtime, the builtin tools, the integrations runtime, the background-agent
-    // runtime, Buddy and the HTTP server.
-    refact_python_tool::install();
-    refact_tools::install();
-    refact_integrations_rt::install();
-    refact_agents_rt::install();
-    refact_buddy::install();
-    refact_server::install();
+    // A production-mode context (test mode stays inactive) with every install a binary makes.
+    refact_app::install_runtimes();
     let (gcx, _) = refact_lsp::global_context::create_global_context(
         cache_dir.path().to_path_buf(),
         config_dir.path().to_path_buf(),
@@ -860,15 +853,8 @@ async fn dead_cdp_preflight_requires_current_generation_acknowledgement() {
         "--no-scheduler",
     ])
     .unwrap();
-    // A production-mode context (test mode stays inactive) with every install a binary makes:
-    // the Python tool runtime, the builtin tools, the integrations runtime, the background-agent
-    // runtime, Buddy and the HTTP server.
-    refact_python_tool::install();
-    refact_tools::install();
-    refact_integrations_rt::install();
-    refact_agents_rt::install();
-    refact_buddy::install();
-    refact_server::install();
+    // A production-mode context (test mode stays inactive) with every install a binary makes.
+    refact_app::install_runtimes();
     let (gcx, _) = refact_lsp::global_context::create_global_context(
         cache_dir.path().to_path_buf(),
         config_dir.path().to_path_buf(),
@@ -6480,15 +6466,8 @@ async fn design_tool_context(case: BrowserCase, chat_id: &str) -> DesignToolCase
         "--no-scheduler",
     ])
     .unwrap();
-    // A production-mode context (test mode stays inactive) with every install a binary makes:
-    // the Python tool runtime, the builtin tools, the integrations runtime, the background-agent
-    // runtime, Buddy and the HTTP server.
-    refact_python_tool::install();
-    refact_tools::install();
-    refact_integrations_rt::install();
-    refact_agents_rt::install();
-    refact_buddy::install();
-    refact_server::install();
+    // A production-mode context (test mode stays inactive) with every install a binary makes.
+    refact_app::install_runtimes();
     let (gcx, _) = refact_lsp::global_context::create_global_context(
         cache_dir.path().to_path_buf(),
         config_dir.path().to_path_buf(),

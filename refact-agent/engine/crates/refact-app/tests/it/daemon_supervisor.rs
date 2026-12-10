@@ -118,6 +118,8 @@ struct SupervisorServer {
 
 impl SupervisorServer {
     async fn start(dir: &tempfile::TempDir, config: DaemonConfig, token: Option<String>) -> Self {
+        // The daemon serves here in-process: give it every runtime the binary installs.
+        refact_app::install_runtimes();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let events = EventBus::new(dir.path().join("events.jsonl"));

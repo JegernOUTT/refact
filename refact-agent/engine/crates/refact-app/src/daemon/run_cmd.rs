@@ -1107,7 +1107,7 @@ mod tests {
         };
         let task_paths = paths.clone();
         let task = tokio::spawn(async move {
-            crate::daemon::run_daemon_entry_with_paths(config, task_paths, false, false).await
+            crate::daemon::run_test_daemon(config, task_paths).await
         });
         let info = wait_for_info(&paths.daemon_json_path).await;
         (info, task, paths)

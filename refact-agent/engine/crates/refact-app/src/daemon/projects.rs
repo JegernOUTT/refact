@@ -899,6 +899,8 @@ mod tests {
         let cache_key = "REFACT_DAEMON_CACHE_DIR";
         // Core honours the daemon root overrides only in test mode.
         refact_lsp::test_mode::activate();
+        // This test serves a whole daemon: give it every runtime the binary installs.
+        crate::install_runtimes();
         env.keys.push((cache_key, std::env::var(cache_key).ok()));
         std::env::set_var(cache_key, dir.path().join("cache"));
         let proj = dir.path().join("myproject");

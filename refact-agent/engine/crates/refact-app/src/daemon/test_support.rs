@@ -56,9 +56,12 @@ pub(super) fn keeps_native_marker(path: &std::path::Path) -> bool {
         .any(|window| window == NATIVE_NAME_MARKER)
 }
 
+/// Serves the daemon's router for worker callbacks, with every runtime the binary installs
+/// ([`crate::install_runtimes`]).
 pub(super) async fn serve_worker_callbacks(
     state: &Arc<DaemonState>,
 ) -> (Router, AbortOnDropHandle<Result<(), hyper::Error>>) {
+    crate::install_runtimes();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     state.supervisor.set_daemon_port(port).await;

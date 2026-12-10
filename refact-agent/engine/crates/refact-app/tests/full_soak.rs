@@ -15,12 +15,7 @@ mod chat {
         #[test]
         fn full_soak_ci_fixture_starts_required_subsystems() {
             // Every runtime the binary (src/main.rs) installs before the engine starts.
-            refact_python_tool::install();
-            refact_tools::install();
-            refact_integrations_rt::install();
-            refact_agents_rt::install();
-            refact_buddy::install();
-            refact_server::install();
+            refact_app::install_runtimes();
 
             let report = run_full_soak_ci_fixture().expect("full soak CI fixture should run");
             eprintln!(

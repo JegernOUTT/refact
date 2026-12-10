@@ -1520,10 +1520,15 @@ class InventoryTests(unittest.TestCase):
         # perf-tests brings the perf harness, which `bench` compiles.
         self.assertIn('bench', app['features']['perf-tests'])
         self.assertIn('refact-lsp/perf-tests', app['features']['perf-tests'])
-        installs = re.findall(r'\b(refact_\w+)::install\(\);', (engine / 'crates/refact-app/src/main.rs').read_text())
+        # The runtimes the binaries install: the list in `refact_app::install_runtimes()`, which every
+        # engine binary calls, and so does the full soak.
+        lib = (engine / 'crates/refact-app/src/lib.rs').read_text()
+        helper = re.search(r'\npub fn install_runtimes\(\) \{\n(.*?)\n\}\n', lib, re.S)
+        self.assertIsNotNone(helper)
+        installs = re.findall(r'\b(refact_\w+)::install\(\);', helper.group(1))
         self.assertIn('refact_buddy', installs)
-        for runtime in installs:
-            self.assertIn(f'{runtime}::install();', fixture)
+        for source in ('src/main.rs', 'src/bin/refact.rs', 'src/bin/concurrent_chat_bench.rs', full_soak['path']):
+            self.assertIn('refact_app::install_runtimes();', (engine / 'crates/refact-app' / source).read_text(), source)
         # Its Buddy-never-starts case runs in a process of its own (shutting the fixture down closes
         # the process-wide spawn admission), with every runtime the binary installs but Buddy.
         without_buddy = next(target for target in app['test'] if target['name'] == 'full_soak_without_buddy')

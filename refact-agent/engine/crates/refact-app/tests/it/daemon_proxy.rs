@@ -133,6 +133,8 @@ impl Harness {
     }
 
     async fn with_config(name: &str, config: DaemonConfig, token: Option<String>) -> Self {
+        // The daemon serves here in-process: give it every runtime the binary installs.
+        refact_app::install_runtimes();
         let dir = tempdir().unwrap();
         let project_root = dir.path().join(name);
         std::fs::create_dir_all(&project_root).unwrap();

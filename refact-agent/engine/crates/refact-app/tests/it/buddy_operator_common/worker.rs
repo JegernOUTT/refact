@@ -97,15 +97,8 @@ async fn serve() -> TestResult {
     let cache = PathBuf::from("/scratch/cache");
     let config = PathBuf::from("/scratch/config");
     refact_lsp::yaml_configs::create_configs::yaml_configs_for_startup(&config, &cache, &cmd).await?;
-    // A production-mode context (test mode stays inactive) with every install a binary makes:
-    // the Python tool runtime, the builtin tools, the integrations runtime, the background-agent
-    // runtime, Buddy and the HTTP server.
-    refact_python_tool::install();
-    refact_tools::install();
-    refact_integrations_rt::install();
-    refact_agents_rt::install();
-    refact_buddy::install();
-    refact_server::install();
+    // A production-mode context (test mode stays inactive) with every install a binary makes.
+    refact_app::install_runtimes();
     let (gcx, _shutdown_receiver) = create_global_context(cache, config, cmd).await?;
     refact_lsp::privacy::initialize_privacy(gcx.clone()).await?;
     let app = AppState::from_gcx(gcx.clone()).await;
