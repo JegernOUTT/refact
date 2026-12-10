@@ -86,27 +86,30 @@ pub fn spawn_pty(
 // reads a cursor report it did not ask for as an F3 key press. So only that first request is
 // answered, a DA1 request only when it directly follows it, as the host sends the pair, and only
 // a request whose first byte lies within the first 16 KiB of output, wherever the reads split it.
-// Nothing is written once the session winds down: the monitor begins the teardown before it stops
-// the child or closes the pseudoconsole. The answered requests are taken out of the output: a
-// terminal emulator shown the raw output later, such as the GUI's, would otherwise answer them a
-// second time, and the host would hand that unrequested report to the shell as an F3 key press.
-// All other output passes through unchanged, later queries and unanswered requests included. Unix
-// ptys have no console host, so they are left alone.
+// The answered requests are taken out of the output: a terminal emulator shown the raw output
+// later, such as the GUI's, would otherwise answer them a second time, and the host would hand
+// that unrequested report to the shell as an F3 key press. A request left unanswered, because a
+// reply could not be written or the session is winding down, goes on with the output, and the
+// replies stop for good. All other output passes through unchanged, later queries included, and
+// so does a read error, after the output held back before it. Unix ptys have no console host, so
+// there, as for interactive sessions, the output is left alone and no teardown state exists.
+//
+// Teardown begins before the monitor stops the child or releases the pseudoconsole, and never
+// waits for the input: once it is visible to a reply's check, which is made under the input lock,
+// no new reply is admitted, but a write admitted before then may still complete.
+/// Installs the startup replies on a pty's output where they are needed: returns the output to
+/// read, and the teardown that stops the replies when they were installed.
 pub(crate) fn answer_pseudoconsole_startup(
     output: Box<dyn Read + Send>,
     input: &Arc<Mutex<Box<dyn Write + Send>>>,
-    teardown: &PtyTeardown,
     terminal_attached: bool,
-) -> Box<dyn Read + Send> {
-    if cfg!(windows) && !terminal_attached {
-        Box::new(PseudoconsoleStartupReplies::new(
-            output,
-            input.clone(),
-            teardown.clone(),
-        ))
-    } else {
-        output
+) -> (Box<dyn Read + Send>, Option<PtyTeardown>) {
+    if !cfg!(windows) || terminal_attached {
+        return (output, None);
     }
+    let teardown = PtyTeardown::default();
+    let output = PseudoconsoleStartupReplies::new(output, input.clone(), teardown.clone());
+    (Box::new(output), Some(teardown))
 }
 
 const CURSOR_POSITION_REQUEST: &[u8] = b"\x1b[6n";
@@ -117,18 +120,39 @@ const DEVICE_ATTRIBUTES_REPLY: &[u8] = b"\x1b[?61c";
 /// byte is this far into the output, or further, is not the host's.
 const STARTUP_HANDSHAKE_WINDOW: usize = 16 * 1024;
 
-/// Begun once the session winds down, when its child has ended or is being stopped. From then on
-/// the startup replies write nothing more to the input.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct PtyTeardown(Arc<AtomicBool>);
+/// The session's teardown as the startup replies see it. It exists only where they are installed,
+/// and is begun once the session winds down, when its child has ended or is being stopped: from
+/// then on a reply whose check under the input lock sees it is not admitted, though a write
+/// admitted before may still complete.
+#[derive(Clone, Default)]
+pub(crate) struct PtyTeardown {
+    begun: Arc<AtomicBool>,
+    #[cfg(test)]
+    on_master_release: Arc<std::sync::Mutex<Option<Box<dyn FnOnce(bool) + Send>>>>,
+}
 
 impl PtyTeardown {
     pub(crate) fn begin(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.begun.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn has_begun(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.begun.load(Ordering::SeqCst)
+    }
+
+    /// Test hook: `hook` learns whether teardown was visible when the monitor went to release the
+    /// pseudoconsole.
+    #[cfg(all(test, unix))]
+    pub(crate) fn on_master_release(&self, hook: impl FnOnce(bool) + Send + 'static) {
+        *self.on_master_release.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn releasing_master(&self) {
+        let hook = self.on_master_release.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook(self.has_begun());
+        }
     }
 }
 
@@ -236,6 +260,10 @@ pub(crate) struct PseudoconsoleStartupReplies {
     /// Output taken from the pty and not yet handed on, of which `handed` bytes already were.
     passed: Vec<u8>,
     handed: usize,
+    /// A read error that waits until the output held back before it has been handed on.
+    failed: Option<std::io::Error>,
+    #[cfg(test)]
+    before_input_wait: Option<Box<dyn Fn() + Send>>,
 }
 
 impl PseudoconsoleStartupReplies {
@@ -252,26 +280,47 @@ impl PseudoconsoleStartupReplies {
             seen: 0,
             passed: Vec::new(),
             handed: 0,
+            failed: None,
+            #[cfg(test)]
+            before_input_wait: None,
         }
     }
 
-    /// Writes the reply unless the session has begun to wind down; returns whether it did.
+    /// Test hook: `hook` runs when a reply is about to wait for the input lock, past every
+    /// teardown check but the one made under that lock.
+    #[cfg(test)]
+    pub(crate) fn on_input_wait(mut self, hook: impl Fn() + Send + 'static) -> Self {
+        self.before_input_wait = Some(Box::new(hook));
+        self
+    }
+
+    /// Writes the reply and returns whether the host was answered. It is not when teardown is
+    /// visible to the check made under the input lock, or when the write or flush fails.
     fn reply(&self, query: StartupQuery) -> bool {
         let Some(input) = self.input.as_ref() else {
             return false;
         };
+        #[cfg(test)]
+        if let Some(hook) = self.before_input_wait.as_ref() {
+            hook();
+        }
         // The host holds its client until this answer arrives, so it goes out before the output
-        // is handed on. Stdin writes take the same lock, so the two never interleave, and the
-        // teardown check comes after the lock, so a reply that had to wait behind a stdin write
-        // sees a teardown begun meanwhile. Teardown never waits for the input itself.
+        // is handed on. Stdin writes take the same lock, so the two never interleave, and a reply
+        // that had to wait behind one still sees a teardown begun meanwhile. A write admitted here
+        // may complete after teardown begins; teardown never waits for the input.
         let mut input = input.blocking_lock();
         if self.teardown.has_begun() {
             return false;
         }
-        if let Err(error) = input.write_all(query.reply).and_then(|()| input.flush()) {
-            tracing::warn!("failed to answer the pseudoconsole startup query: {error}");
+        match input.write_all(query.reply).and_then(|()| input.flush()) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    "failed to answer the pseudoconsole startup query, leaving it in the output: {error}"
+                );
+                false
+            }
         }
-        true
     }
 
     /// Ends the handshake: what is still held back is ordinary output after all.
@@ -298,6 +347,9 @@ impl Read for PseudoconsoleStartupReplies {
                 }
                 return Ok(count);
             }
+            if let Some(error) = self.failed.take() {
+                return Err(error);
+            }
             if self.handshake != StartupHandshake::Done && self.teardown.has_begun() {
                 self.finish_handshake();
                 continue;
@@ -305,7 +357,16 @@ impl Read for PseudoconsoleStartupReplies {
             if self.handshake == StartupHandshake::Done {
                 return self.output.read(buffer);
             }
-            let read = self.output.read(buffer)?;
+            let read = match self.output.read(buffer) {
+                Ok(read) => read,
+                Err(error) if self.handshake.held().is_empty() => return Err(error),
+                Err(error) => {
+                    // The output held back so far is handed on first; the error follows.
+                    self.failed = Some(error);
+                    self.finish_handshake();
+                    continue;
+                }
+            };
             if read == 0 {
                 self.finish_handshake();
                 if self.passed.is_empty() {
@@ -327,7 +388,7 @@ impl Read for PseudoconsoleStartupReplies {
                     continue;
                 };
                 if !self.reply(query) {
-                    // Left unanswered, the request goes on with the output.
+                    // Left unanswered, the request goes on with the output, and the replies stop.
                     self.passed.extend_from_slice(query.request);
                     self.finish_handshake();
                 }
@@ -358,25 +419,33 @@ mod tests {
     const CPR: &[u8] = b"\x1b[1;1R";
     const DA1: &[u8] = b"\x1b[?61c";
 
-    /// Pty output that arrives in the given pieces, at most one per read.
-    struct Pieces(VecDeque<Vec<u8>>);
+    /// Pty output that arrives in the given pieces, at most one per read, recording the size of
+    /// each read it returns.
+    struct Pieces {
+        pieces: VecDeque<Vec<u8>>,
+        returned: Arc<std::sync::Mutex<Vec<usize>>>,
+    }
 
     impl Pieces {
         fn new(pieces: &[&[u8]]) -> Self {
-            Self(pieces.iter().map(|piece| piece.to_vec()).collect())
+            Self {
+                pieces: pieces.iter().map(|piece| piece.to_vec()).collect(),
+                returned: Arc::default(),
+            }
         }
     }
 
     impl Read for Pieces {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            let Some(mut piece) = self.0.pop_front() else {
+            let Some(mut piece) = self.pieces.pop_front() else {
                 return Ok(0);
             };
             let count = piece.len().min(buffer.len());
             buffer[..count].copy_from_slice(&piece[..count]);
             if count < piece.len() {
-                self.0.push_front(piece.split_off(count));
+                self.pieces.push_front(piece.split_off(count));
             }
+            self.returned.lock().unwrap().push(count);
             Ok(count)
         }
     }
@@ -407,10 +476,19 @@ mod tests {
     }
 
     /// Reads `output` to its end: everything read, and what the input held after each read.
-    fn read_to_end(mut output: impl Read, sent: &Sent) -> (Vec<u8>, Vec<Vec<u8>>) {
+    fn read_to_end(output: impl Read, sent: &Sent) -> (Vec<u8>, Vec<Vec<u8>>) {
+        read_to_end_through(output, sent, 64)
+    }
+
+    /// As `read_to_end`, through a caller buffer of `buffer_len` bytes.
+    fn read_to_end_through(
+        mut output: impl Read,
+        sent: &Sent,
+        buffer_len: usize,
+    ) -> (Vec<u8>, Vec<Vec<u8>>) {
         let mut read = Vec::new();
         let mut sent_after_each_read = Vec::new();
-        let mut buffer = [0; 64];
+        let mut buffer = vec![0; buffer_len];
         loop {
             let count = output.read(&mut buffer).unwrap();
             if count == 0 {
@@ -505,12 +583,8 @@ mod tests {
         assert_eq!(sent.bytes(), b"");
     }
 
-    /// Reads `stream`, split into reads of the given sizes (the rest in one), to its end.
-    fn read_split(
-        stream: &[u8],
-        sizes: &[usize],
-        input: Arc<Mutex<Box<dyn Write + Send>>>,
-    ) -> Vec<u8> {
+    /// Splits `stream` into pieces of the given sizes and the rest, leaving out empty ones.
+    fn pieces_of<'a>(stream: &'a [u8], sizes: &[usize]) -> Vec<&'a [u8]> {
         let mut pieces = Vec::new();
         let mut rest = stream;
         for &size in sizes {
@@ -519,8 +593,52 @@ mod tests {
             rest = tail;
         }
         pieces.push(rest);
-        let sent = Sent::default();
-        read_to_end(startup_replies(&pieces, input), &sent).0
+        pieces.retain(|piece| !piece.is_empty());
+        pieces
+    }
+
+    /// A caller buffer large enough for any piece in these tests, so each pty read returns one
+    /// whole piece.
+    const WHOLE_PIECES: usize = 1 << 16;
+
+    /// Reads `stream` through the startup replies, the pty reads returning the given pieces, into
+    /// a caller buffer of `buffer_len` bytes: everything read, and the size of each pty read.
+    fn read_split(
+        stream: &[u8],
+        sizes: &[usize],
+        input: Arc<Mutex<Box<dyn Write + Send>>>,
+        buffer_len: usize,
+    ) -> (Vec<u8>, Vec<usize>) {
+        let output = Pieces::new(&pieces_of(stream, sizes));
+        let returned = output.returned.clone();
+        let output =
+            PseudoconsoleStartupReplies::new(Box::new(output), input, PtyTeardown::default());
+        let (read, _) = read_to_end_through(output, &Sent::default(), buffer_len);
+        let returned = returned.lock().unwrap().clone();
+        (read, returned)
+    }
+
+    /// Reads `stream` as `read_split` does, through a small buffer and through one that takes
+    /// whole pieces, checking in the latter that the pty reads really returned those pieces.
+    fn read_split_both_ways(stream: &[u8], sizes: &[usize]) -> Vec<(usize, Vec<u8>, Vec<u8>)> {
+        [64, WHOLE_PIECES]
+            .into_iter()
+            .map(|buffer_len| {
+                let sent = Sent::default();
+                let (read, returned) = read_split(stream, sizes, sent.input(), buffer_len);
+                if buffer_len == WHOLE_PIECES {
+                    let pieces = pieces_of(stream, sizes)
+                        .iter()
+                        .map(|piece| piece.len())
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        returned, pieces,
+                        "reads {sizes:?} must reach the replies whole"
+                    );
+                }
+                (buffer_len, read, sent.bytes())
+            })
+            .collect()
     }
 
     #[test]
@@ -533,7 +651,11 @@ mod tests {
         ] {
             let ordinary = vec![b'x'; before];
             let stream = [&ordinary[..], b"\x1b[6nafter"].concat();
-            let answered = before < STARTUP_HANDSHAKE_WINDOW;
+            let (expected_read, expected_sent) = if before < STARTUP_HANDSHAKE_WINDOW {
+                ([&ordinary[..], b"after"].concat(), CPR.to_vec())
+            } else {
+                (stream.clone(), Vec::new())
+            };
             for sizes in [
                 vec![],
                 vec![8191, 8192],
@@ -542,18 +664,12 @@ mod tests {
                 vec![before + 2],
                 vec![before - 1, 2],
             ] {
-                let sent = Sent::default();
-                let read = read_split(&stream, &sizes, sent.input());
-                let (expected_read, expected_sent) = if answered {
-                    ([&ordinary[..], b"after"].concat(), CPR.to_vec())
-                } else {
-                    (stream.clone(), Vec::new())
-                };
-                assert!(
-                    read == expected_read && sent.bytes() == expected_sent,
-                    "request at {before}, reads {sizes:?}: sent {:?}",
-                    sent.bytes()
-                );
+                for (buffer_len, read, sent) in read_split_both_ways(&stream, &sizes) {
+                    assert!(
+                        read == expected_read && sent == expected_sent,
+                        "request at {before}, reads {sizes:?}, buffer {buffer_len}: sent {sent:?}"
+                    );
+                }
             }
         }
     }
@@ -565,13 +681,12 @@ mod tests {
         let ordinary = vec![b'x'; STARTUP_HANDSHAKE_WINDOW - 2];
         let stream = [&ordinary[..], b"\x1b[\x1b[6nafter"].concat();
         for sizes in [vec![], vec![8191, 8192], vec![STARTUP_HANDSHAKE_WINDOW]] {
-            let sent = Sent::default();
-            let read = read_split(&stream, &sizes, sent.input());
-            assert!(
-                read == stream && sent.bytes().is_empty(),
-                "reads {sizes:?}: sent {:?}",
-                sent.bytes()
-            );
+            for (buffer_len, read, sent) in read_split_both_ways(&stream, &sizes) {
+                assert!(
+                    read == stream && sent.is_empty(),
+                    "reads {sizes:?}, buffer {buffer_len}: sent {sent:?}"
+                );
+            }
         }
     }
 
@@ -594,20 +709,19 @@ mod tests {
         ] {
             let ordinary = vec![b'x'; before];
             let stream = [&ordinary[..], b"\x1b[6n\x1b[c"].concat();
+            let (expected_read, expected_sent) = if answered {
+                (ordinary.clone(), [CPR, DA1].concat())
+            } else {
+                ([&ordinary[..], b"\x1b[c"].concat(), CPR.to_vec())
+            };
             for sizes in [vec![], vec![before + 4], vec![before + 5], vec![before + 6]] {
-                let sent = Sent::default();
-                let read = read_split(&stream, &sizes, sent.input());
-                let (expected_read, expected_sent) = if answered {
-                    (ordinary.clone(), [CPR, DA1].concat())
-                } else {
-                    ([&ordinary[..], b"\x1b[c"].concat(), CPR.to_vec())
-                };
-                assert!(
-                    read == expected_read && sent.bytes() == expected_sent,
-                    "DA1 at {}, reads {sizes:?}: sent {:?}",
-                    before + 4,
-                    sent.bytes()
-                );
+                for (buffer_len, read, sent) in read_split_both_ways(&stream, &sizes) {
+                    assert!(
+                        read == expected_read && sent == expected_sent,
+                        "DA1 at {}, reads {sizes:?}, buffer {buffer_len}: sent {sent:?}",
+                        before + 4
+                    );
+                }
             }
         }
     }
@@ -647,47 +761,37 @@ mod tests {
 
     #[test]
     fn pseudoconsole_teardown_while_a_reply_waits_for_the_input_prevents_it() {
-        // A stdin write holds the input; the reply waits behind it while teardown begins.
+        // A stdin write holds the input. The hook fires once the reply has passed every teardown
+        // check but the one made under the input lock, and teardown begins before the lock is
+        // let go, so that check alone stands between teardown and a write.
         let sent = Sent::default();
         let input = sent.input();
         let teardown = PtyTeardown::default();
-        let (requested_tx, requested_rx) = std::sync::mpsc::channel();
-
-        struct Notifying(Option<std::sync::mpsc::Sender<()>>);
-
-        impl Read for Notifying {
-            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-                let Some(requested) = self.0.take() else {
-                    return Ok(0);
-                };
-                buffer[..4].copy_from_slice(b"\x1b[6n");
-                requested.send(()).unwrap();
-                Ok(4)
-            }
-        }
-
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
         let stdin_write = input.blocking_lock();
         let reader = std::thread::spawn({
             let input = input.clone();
             let teardown = teardown.clone();
             move || {
                 let output = PseudoconsoleStartupReplies::new(
-                    Box::new(Notifying(Some(requested_tx))),
+                    Box::new(Pieces::new(&[b"\x1b[6n"])),
                     input,
                     teardown,
-                );
+                )
+                .on_input_wait(move || {
+                    let _ = waiting_tx.send(());
+                });
                 read_to_end(output, &Sent::default()).0
             }
         });
-        requested_rx.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        waiting_rx.recv().unwrap();
         teardown.begin();
         drop(stdin_write);
         assert_eq!(reader.join().unwrap(), b"\x1b[6n");
         assert_eq!(
             sent.bytes(),
             b"",
-            "no reply may be attempted after teardown"
+            "no reply may be admitted once teardown is visible to the check"
         );
     }
 
@@ -710,11 +814,14 @@ mod tests {
     }
 
     #[test]
-    fn pseudoconsole_reply_failure_keeps_the_output_flowing() {
-        struct Closed;
+    fn pseudoconsole_reply_failure_leaves_the_handshake_unanswered() {
+        /// An input that refuses every write, recording each attempt.
+        #[derive(Clone, Default)]
+        struct Refusing(Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
 
-        impl Write for Closed {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        impl Write for Refusing {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().push(bytes.to_vec());
                 Err(std::io::ErrorKind::BrokenPipe.into())
             }
 
@@ -723,22 +830,67 @@ mod tests {
             }
         }
 
-        let input: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(Closed)));
-        let mut output = startup_replies(&[b"\x1b[6nafter"], input);
+        let refusing = Refusing::default();
+        let input: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(refusing.clone())));
+        let output = startup_replies(&[b"\x1b[6n\x1b[cafter \x1b[6n"], input);
+        let (read, _) = read_to_end(output, &Sent::default());
+        // Unanswered, so not consumed, and the responder stands down: no DA1 reply is tried and
+        // nothing more is matched or stripped.
+        assert_eq!(read, b"\x1b[6n\x1b[cafter \x1b[6n");
+        assert_eq!(*refusing.0.lock().unwrap(), [CPR.to_vec()]);
+    }
+
+    #[test]
+    fn pseudoconsole_output_held_back_before_a_read_error_is_handed_on_first() {
+        /// Output that ends a read inside a request and then fails.
+        struct FailingAfter(VecDeque<std::io::Result<&'static [u8]>>);
+
+        impl Read for FailingAfter {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.pop_front() {
+                    Some(Ok(piece)) => {
+                        buffer[..piece.len()].copy_from_slice(piece);
+                        Ok(piece.len())
+                    }
+                    Some(Err(error)) => Err(error),
+                    None => Ok(0),
+                }
+            }
+        }
+
+        let sent = Sent::default();
+        let mut output = PseudoconsoleStartupReplies::new(
+            Box::new(FailingAfter(VecDeque::from([
+                Ok(&b"a\x1b["[..]),
+                Err(std::io::ErrorKind::BrokenPipe.into()),
+            ]))),
+            sent.input(),
+            PtyTeardown::default(),
+        );
+        let mut read = Vec::new();
         let mut buffer = [0; 64];
-        let count = output.read(&mut buffer).unwrap();
-        assert_eq!(&buffer[..count], b"after");
+        let error = loop {
+            match output.read(&mut buffer) {
+                Ok(0) => panic!("the read error must surface, not an end of output"),
+                Ok(count) => read.extend_from_slice(&buffer[..count]),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(read, b"a\x1b[", "held-back output comes before the error");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(sent.bytes(), b"");
     }
 
     #[test]
     fn pseudoconsole_handshake_is_left_to_an_attached_terminal() {
         let sent = Sent::default();
-        let output = answer_pseudoconsole_startup(
+        let (output, teardown) = answer_pseudoconsole_startup(
             Box::new(Pieces::new(&[b"\x1b[6n\x1b[c"])),
             &sent.input(),
-            &PtyTeardown::default(),
             true,
         );
+        assert!(teardown.is_none(), "no teardown state without the replies");
         let (read, _) = read_to_end(output, &sent);
         assert_eq!(read, b"\x1b[6n\x1b[c");
         assert_eq!(sent.bytes(), b"");
@@ -747,11 +899,15 @@ mod tests {
     #[test]
     fn only_windows_pty_output_answers_the_pseudoconsole_handshake() {
         let sent = Sent::default();
-        let output = answer_pseudoconsole_startup(
+        let (output, teardown) = answer_pseudoconsole_startup(
             Box::new(Pieces::new(&[b"\x1b[6n\x1b[c"])),
             &sent.input(),
-            &PtyTeardown::default(),
             false,
+        );
+        assert_eq!(
+            teardown.is_some(),
+            cfg!(windows),
+            "teardown state exists only with the replies"
         );
         let (read, _) = read_to_end(output, &sent);
         if cfg!(windows) {
