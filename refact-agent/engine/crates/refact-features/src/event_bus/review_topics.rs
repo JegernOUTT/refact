@@ -277,7 +277,10 @@ mod tests {
     impl Fixture {
         async fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().join("project");
+            // Canonical like every project root in production: the workspace folders resolve
+            // through `canonicalize`, and a chat's root must equal one of them to be visible. A
+            // temp dir under a symlink (macOS's `/var` -> `/private/var`) would not.
+            let root = dunce::canonicalize(dir.path()).unwrap().join("project");
             std::fs::create_dir(&root).unwrap();
             let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
                 dir.path().join("cache"),
