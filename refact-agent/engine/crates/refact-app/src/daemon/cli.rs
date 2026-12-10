@@ -3269,7 +3269,7 @@ mod tests {
             ..crate::daemon::config::DaemonConfig::default()
         };
         let task = tokio::spawn(async move {
-            crate::daemon::run_daemon_entry_with_paths(config, paths, false, false).await
+            crate::daemon::run_test_daemon(config, paths).await
         });
         let daemon_json = cache_dir.path().join("daemon").join("daemon.json");
         let info = wait_for_daemon_info(&daemon_json).await;
@@ -3468,7 +3468,7 @@ mod tests {
             ..crate::daemon::config::DaemonConfig::default()
         };
         let task = tokio::spawn(async move {
-            crate::daemon::run_daemon_entry_with_paths(config, paths, false, false).await
+            crate::daemon::run_test_daemon(config, paths).await
         });
         let daemon_json = cache_dir.path().join("daemon").join("daemon.json");
         let info = wait_for_daemon_info(&daemon_json).await;

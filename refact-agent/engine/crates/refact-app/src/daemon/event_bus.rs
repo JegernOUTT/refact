@@ -2162,15 +2162,9 @@ mod tests {
 
     async fn broker() -> Broker {
         refact_lsp::event_bus::install_test_broker_secret();
-        // A worker context with every install a binary makes: the Python tool runtime, the builtin
-        // tools, the integrations runtime, the background-agent runtime, Buddy and the HTTP server.
-        // The context is a test one: `make_test_gcx_with_dirs` turns test mode on.
-        refact_python_tool::install();
-        refact_tools::install();
-        refact_integrations_rt::install();
-        refact_agents_rt::install();
-        refact_buddy::install();
-        refact_server::install();
+        // A worker context with every install a binary makes. The context is a test one:
+        // `make_test_gcx_with_dirs` turns test mode on.
+        crate::install_runtimes();
         let dir = tempfile::tempdir().unwrap();
         let nonce = "broker-test-nonce";
         let mut gcx = refact_lsp::global_context::tests::make_test_gcx_with_dirs(

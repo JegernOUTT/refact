@@ -114,6 +114,15 @@ pub async fn run_daemon(foreground: bool, port: Option<u16>) {
     }
 }
 
+/// Runs a daemon in a test process the way the `refact daemon` binary runs one: after
+/// [`crate::install_runtimes`], so what the daemon accepts does not depend on what other tests in
+/// the process installed first.
+#[cfg(test)]
+pub(crate) async fn run_test_daemon(config: config::DaemonConfig, paths: RuntimePaths) -> i32 {
+    crate::install_runtimes();
+    run_daemon_entry_with_paths(config, paths, false, false).await
+}
+
 pub(crate) async fn run_daemon_entry_with_paths(
     config: config::DaemonConfig,
     paths: RuntimePaths,
@@ -566,7 +575,7 @@ mod tests {
         };
         let task_paths = paths.clone();
         let task = tokio::spawn(async move {
-            run_daemon_entry_with_paths(config, task_paths, false, false).await
+            run_test_daemon(config, task_paths).await
         });
         let info = wait_for_info(&paths.daemon_json_path).await;
         let client = reqwest::Client::new();
@@ -793,7 +802,7 @@ mod tests {
 
         let task_paths = paths.clone();
         let task = tokio::spawn(async move {
-            run_daemon_entry_with_paths(loopback_config(), task_paths, false, false).await
+            run_test_daemon(loopback_config(), task_paths).await
         });
         let info = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -855,7 +864,7 @@ mod tests {
 
             let code = tokio::time::timeout(
                 Duration::from_secs(10),
-                run_daemon_entry_with_paths(loopback_config(), paths.clone(), false, false),
+                run_test_daemon(loopback_config(), paths.clone()),
             )
             .await
             .unwrap();
@@ -878,7 +887,7 @@ mod tests {
 
         let code = tokio::time::timeout(
             Duration::from_secs(10),
-            run_daemon_entry_with_paths(loopback_config(), paths.clone(), false, false),
+            run_test_daemon(loopback_config(), paths.clone()),
         )
         .await
         .unwrap();
@@ -901,7 +910,7 @@ mod tests {
 
         let code = tokio::time::timeout(
             DAEMON_TAKEOVER_LOCK_WAIT + Duration::from_secs(10),
-            run_daemon_entry_with_paths(loopback_config(), paths.clone(), false, false),
+            run_test_daemon(loopback_config(), paths.clone()),
         )
         .await
         .unwrap();
@@ -935,7 +944,7 @@ mod tests {
         let started = std::time::Instant::now();
         let code = tokio::time::timeout(
             Duration::from_secs(10),
-            run_daemon_entry_with_paths(loopback_config(), paths.clone(), false, false),
+            run_test_daemon(loopback_config(), paths.clone()),
         )
         .await
         .unwrap();
@@ -967,7 +976,7 @@ mod tests {
 
             let code = tokio::time::timeout(
                 Duration::from_secs(10),
-                run_daemon_entry_with_paths(loopback_config(), paths.clone(), false, false),
+                run_test_daemon(loopback_config(), paths.clone()),
             )
             .await
             .unwrap();
@@ -984,7 +993,7 @@ mod tests {
         let paths = RuntimePaths::in_dir(dir.path());
         let task_paths = paths.clone();
         let task = tokio::spawn(async move {
-            run_daemon_entry_with_paths(loopback_config(), task_paths, false, false).await
+            run_test_daemon(loopback_config(), task_paths).await
         });
         let info = wait_for_info(&paths.daemon_json_path).await;
         let client = reqwest::Client::new();
@@ -1027,7 +1036,7 @@ mod tests {
 
         let task_paths = paths.clone();
         let task = tokio::spawn(async move {
-            run_daemon_entry_with_paths(loopback_config(), task_paths, false, false).await
+            run_test_daemon(loopback_config(), task_paths).await
         });
         let info = tokio::time::timeout(Duration::from_secs(10), async {
             loop {

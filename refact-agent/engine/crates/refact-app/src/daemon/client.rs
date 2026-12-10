@@ -1405,8 +1405,7 @@ mod tests {
                 ..crate::daemon::config::DaemonConfig::default()
             };
             let handle = tokio::spawn(async move {
-                crate::daemon::run_daemon_entry_with_paths(config, starter_paths, false, false)
-                    .await
+                crate::daemon::run_test_daemon(config, starter_paths).await
             });
             *handle_slot_for_start.lock().unwrap() = Some(handle);
             Ok(None)
