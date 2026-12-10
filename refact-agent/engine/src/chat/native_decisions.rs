@@ -126,13 +126,21 @@ pub async fn decision_root(app: &AppState) -> Result<String, ScratchError> {
             roots[0].clone()
         }
     };
-    let root = tokio::fs::canonicalize(&root).await.map_err(|_| {
+    let root = canonical_project_root(&root).await.map_err(|_| {
         ScratchError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "Native project root is unavailable".into(),
         )
     })?;
     Ok(root.to_string_lossy().into_owned())
+}
+
+/// `path` canonicalized the way project roots are published and compared: on Windows without the
+/// verbatim `\\?\` prefix `std::fs::canonicalize` adds (`dunce::simplified`), which no client,
+/// workspace folder or session root spells; elsewhere exactly `std::fs::canonicalize`.
+pub(crate) async fn canonical_project_root(path: &Path) -> std::io::Result<PathBuf> {
+    let canonical = tokio::fs::canonicalize(path).await?;
+    Ok(dunce::simplified(&canonical).to_path_buf())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,5 +256,30 @@ mod tests {
                 BuddyRootScope::Bound(root.clone())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn project_roots_are_published_in_the_spelling_workspace_roots_use() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap().join("project");
+        std::fs::create_dir_all(root.join("module")).unwrap();
+        let canonical = canonical_project_root(&root.join("module").join(".."))
+            .await
+            .unwrap();
+        assert_eq!(canonical, root);
+        assert!(!canonical.to_string_lossy().starts_with(r"\\?\"), "{canonical:?}");
+        assert!(canonical_project_root(&root.join("missing")).await.is_err());
+    }
+
+    /// Windows' `std::fs::canonicalize` answers with a verbatim `\\?\C:\...` path; a published root
+    /// must not carry that prefix, which clients and workspace roots never spell.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn verbatim_windows_roots_lose_their_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let plain = dunce::canonicalize(temp.path()).unwrap();
+        let verbatim = PathBuf::from(format!(r"\\?\{}", plain.display()));
+        assert_eq!(canonical_project_root(&verbatim).await.unwrap(), plain);
+        assert_eq!(canonical_project_root(&plain).await.unwrap(), plain);
     }
 }

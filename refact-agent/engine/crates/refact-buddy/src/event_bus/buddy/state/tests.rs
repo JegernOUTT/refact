@@ -196,11 +196,23 @@ async fn cached_snapshot_batch_and_draft_redaction() {
     ] {
         state[section][field] = json!("2026-01-01T00:00:00+00:00");
     }
-    let storage = snapshot["snapshot"]["storage"].as_object_mut().unwrap();
-    let root = dir.path().to_str().unwrap();
-    for path in storage.values_mut() {
-        *path = json!(path.as_str().unwrap().replacen(root, "/fixture", 1));
-    }
+    // Production joins the storage paths with the platform's separator; the wire fixture spells
+    // the same fields for a `/fixture` root.
+    let buddy_dir = dir.path().join(".refact").join("buddy");
+    let wire_storage = &fixture["snapshot"]["snapshot"]["storage"];
+    let storage = std::mem::replace(&mut snapshot["snapshot"]["storage"], wire_storage.clone());
+    assert_eq!(
+        storage,
+        json!({
+            "project_root": dir.path().to_string_lossy(),
+            "buddy_dir": buddy_dir.to_string_lossy(),
+            "settings_path": buddy_dir.join("settings.json").to_string_lossy(),
+        })
+    );
+    assert_eq!(
+        storage.as_object().unwrap().keys().collect::<std::collections::BTreeSet<_>>(),
+        wire_storage.as_object().unwrap().keys().collect::<std::collections::BTreeSet<_>>()
+    );
     assert_eq!(snapshot, fixture["snapshot"]);
     let tx = gcx.buddy_events_tx.as_ref().unwrap();
     let draft = gcx

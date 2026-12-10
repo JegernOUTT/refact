@@ -100,7 +100,10 @@ pub fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf, String> {
     {
         return Err("invalid archive-relative path".into());
     }
-    if std::fs::canonicalize(root).map_err(|e| e.to_string())? != root {
+    let canonical = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    // On Windows the canonical form is verbatim (`\\?\C:\...`); the same path without that
+    // prefix, as workspace roots spell it, is just as canonical. Elsewhere both are one check.
+    if canonical != root && dunce::simplified(&canonical) != root {
         return Err("archive root must be canonical".into());
     }
     let mut path = root.to_path_buf();
@@ -446,5 +449,45 @@ mod tests {
             assert!(verify(&root, &identity).unwrap());
         })
         .await;
+    }
+
+    #[test]
+    fn checked_paths_require_a_canonical_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let relative = Path::new("trajectories");
+        assert_eq!(checked_path(&root, relative).unwrap(), root.join("trajectories"));
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        assert_eq!(checked_path(&canonical, relative).unwrap(), canonical.join("trajectories"));
+        assert_eq!(
+            checked_path(&root.join("sub").join(".."), relative).unwrap_err(),
+            "archive root must be canonical"
+        );
+        assert!(checked_path(&root.join("missing"), relative).is_err());
+        #[cfg(unix)]
+        {
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            assert_eq!(
+                checked_path(&alias, relative).unwrap_err(),
+                "archive root must be canonical"
+            );
+        }
+    }
+
+    /// Windows canonicalizes to a verbatim `\\?\C:\...` path, while workspace roots are plain
+    /// `C:\...` paths: both spellings of a canonical root pass.
+    #[cfg(windows)]
+    #[test]
+    fn plain_and_verbatim_windows_roots_are_both_canonical() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dunce::canonicalize(dir.path()).unwrap();
+        let verbatim = std::fs::canonicalize(dir.path()).unwrap();
+        assert!(verbatim.to_string_lossy().starts_with(r"\\?\"), "{verbatim:?}");
+        assert!(!plain.to_string_lossy().starts_with(r"\\?\"), "{plain:?}");
+        let relative = Path::new("trajectories");
+        assert_eq!(checked_path(&plain, relative).unwrap(), plain.join("trajectories"));
+        assert_eq!(checked_path(&verbatim, relative).unwrap(), verbatim.join("trajectories"));
     }
 }
