@@ -1718,6 +1718,36 @@ impl WorktreeService {
         &self,
         meta: &WorktreeMeta,
     ) -> Result<WorktreeMeta, String> {
+        let record = self.registered_record_for_meta(meta).await?;
+        self.validate_registered_record_checkout_record(&record)
+            .await?;
+        Ok(record.meta.clone())
+    }
+
+    /// `validate_worktree_meta_strict` for a runner saving its own checkout.
+    /// Registration, location and repository identity are always checked; only
+    /// the branch assertion depends on `custody` (see `RunnerCheckoutCustody`).
+    /// The second value is the warning for a branch check that progress custody
+    /// deferred to completion.
+    pub async fn validate_worktree_meta_for_runner(
+        &self,
+        meta: &WorktreeMeta,
+        custody: RunnerCheckoutCustody,
+    ) -> Result<(WorktreeMeta, Option<String>), String> {
+        let record = self.registered_record_for_meta(meta).await?;
+        let checkout = record.meta.clone();
+        let deferred = tokio::task::spawn_blocking(move || {
+            validate_worktree_meta_checkout_for_runner(&checkout, custody)
+        })
+        .await
+        .map_err(|e| format!("Worktree validation task failed: {}", e))??;
+        Ok((record.meta, deferred))
+    }
+
+    async fn registered_record_for_meta(
+        &self,
+        meta: &WorktreeMeta,
+    ) -> Result<WorktreeRegistryRecord, String> {
         validate_worktree_id(&meta.id)?;
         let meta_source = canonicalize_existing_dir_async(&meta.source_workspace_root).await?;
         if normalized_path_key_async(&meta_source).await?
@@ -1767,9 +1797,7 @@ impl WorktreeService {
                 record.meta.root.display()
             ));
         }
-        self.validate_registered_record_checkout_record(&record)
-            .await?;
-        Ok(record.meta.clone())
+        Ok(record)
     }
 
     pub async fn validate_legacy_task_agent_worktree_meta(
@@ -4253,11 +4281,43 @@ fn source_common_dir(source_root: &Path) -> Result<PathBuf, String> {
 }
 
 fn ensure_registered_branch(meta: &WorktreeMeta, repo: &git2::Repository) -> Result<(), String> {
-    let source_branch = meta
-        .branch
+    git::ensure_repo_on_branch(repo, "Source worktree", registered_branch(meta)?)
+}
+
+fn registered_branch(meta: &WorktreeMeta) -> Result<&str, String> {
+    meta.branch
         .as_deref()
-        .ok_or_else(|| format!("Worktree '{}' has no source branch", meta.id))?;
-    git::ensure_repo_on_branch(repo, "Source worktree", source_branch)
+        .ok_or_else(|| format!("Worktree '{}' has no source branch", meta.id))
+}
+
+/// How a runner saving its own checkout asserts the registered branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunnerCheckoutCustody {
+    /// Saving work in progress: a detached HEAD in the middle of a rebase or
+    /// bisect that git records as started from the registered branch is that
+    /// operation's intermediate state; it is reported as a warning, not
+    /// refused. Any other branch mismatch is refused as by the strict check.
+    Progress,
+    /// Finishing a run: the checkout must be on its branch, exactly as the
+    /// strict check requires; the refusal says how to get back onto it.
+    Completion,
+}
+
+fn validate_worktree_meta_checkout_for_runner(
+    meta: &WorktreeMeta,
+    custody: RunnerCheckoutCustody,
+) -> Result<Option<String>, String> {
+    let source_common_dir = source_common_dir(&meta.source_workspace_root)?;
+    let (_, repo) = open_registered_repository(meta, &source_common_dir)?;
+    let branch = registered_branch(meta)?;
+    match custody {
+        RunnerCheckoutCustody::Progress => {
+            git::ensure_repo_on_branch_or_operation(&repo, "Source worktree", branch)
+        }
+        RunnerCheckoutCustody::Completion => {
+            git::ensure_repo_on_branch_to_finish(&repo, "Source worktree", branch).map(|()| None)
+        }
+    }
 }
 
 fn open_registered_repository(
@@ -7986,6 +8046,88 @@ mod worktree_registry_tests {
             err.contains("no longer exists on disk"),
             "expected missing-root error, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn runner_validation_defers_the_branch_only_inside_a_git_operation() {
+        use RunnerCheckoutCustody::{Completion, Progress};
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("repo");
+        let cache = temp.path().join("cache");
+        std::fs::create_dir_all(&source).unwrap();
+        init_repo(&source);
+        let service = test_service(cache, source.canonicalize().unwrap()).unwrap();
+        let branch = "refact/subagent/runner";
+        let created = service
+            .create_worktree(CreateWorktreeRequest {
+                kind: Some("chat".to_string()),
+                chat_id: Some("runner-chat".to_string()),
+                branch: Some(branch.to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let meta = created.worktree.meta.clone();
+        let root = meta.root.clone();
+        for name in ["one", "two"] {
+            std::fs::write(root.join(format!("{name}.txt")), name).unwrap();
+            run_git(&root, &["add", "."]);
+            run_git(&root, &["commit", "-m", name]);
+        }
+        let on_branch = (meta.clone(), None);
+        assert_eq!(service.validate_worktree_meta_for_runner(&meta, Progress).await.unwrap(), on_branch);
+        assert_eq!(service.validate_worktree_meta_for_runner(&meta, Completion).await.unwrap(), on_branch);
+
+        // Stopped part-way through an interactive rebase: HEAD is detached.
+        assert!(git::run_git(&root, &["rebase", "--exec", "false", "HEAD~1"]).is_err());
+        let strict = service.validate_worktree_meta_strict(&meta).await.unwrap_err();
+        assert!(strict.contains("detached HEAD"), "{strict}");
+        let (validated, deferred) = service
+            .validate_worktree_meta_for_runner(&meta, Progress)
+            .await
+            .unwrap();
+        assert_eq!(validated, meta);
+        let deferred = deferred.expect("the deferred branch check is reported");
+        assert!(deferred.contains("rebase") && deferred.contains(branch), "{deferred}");
+        let finishing = service
+            .validate_worktree_meta_for_runner(&meta, Completion)
+            .await
+            .unwrap_err();
+        assert!(finishing.contains("detached HEAD"), "{finishing}");
+        assert!(
+            finishing.contains("git rebase --continue") && finishing.contains("git rebase --abort"),
+            "{finishing}"
+        );
+
+        // A detached HEAD with nothing in progress is refused for progress too.
+        run_git(&root, &["rebase", "--abort"]);
+        run_git(&root, &["checkout", "--detach"]);
+        let detached = service
+            .validate_worktree_meta_for_runner(&meta, Progress)
+            .await
+            .unwrap_err();
+        assert!(detached.contains("detached HEAD"), "{detached}");
+        let finishing = service
+            .validate_worktree_meta_for_runner(&meta, Completion)
+            .await
+            .unwrap_err();
+        assert!(finishing.contains(&format!("Check out '{branch}' again")), "{finishing}");
+
+        // So is another branch, even with an operation in progress on it.
+        run_git(&root, &["checkout", "-b", "elsewhere", branch]);
+        std::fs::write(root.join("file.txt"), "elsewhere\n").unwrap();
+        run_git(&root, &["commit", "-am", "elsewhere"]);
+        std::fs::write(source.join("file.txt"), "main\n").unwrap();
+        run_git(&source, &["commit", "-am", "main"]);
+        assert!(git::run_git(&root, &["merge", "main"]).is_err());
+        let elsewhere = service
+            .validate_worktree_meta_for_runner(&meta, Progress)
+            .await
+            .unwrap_err();
+        assert!(elsewhere.contains("different branch 'elsewhere'"), "{elsewhere}");
+        run_git(&root, &["merge", "--abort"]);
+        run_git(&root, &["checkout", branch]);
+        assert_eq!(service.validate_worktree_meta_for_runner(&meta, Completion).await.unwrap(), on_branch);
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-pub(crate) const NOTICE_COMPLETION: &str = "agents.completion";
+pub const NOTICE_COMPLETION: &str = "agents.completion";
 pub(crate) const NOTICE_PROGRESS: &str = "agents.progress";
 pub(crate) const NOTICE_NOTICE: &str = "agents.notice";
 pub const NOTICE_SPAWN: &str = "agents.spawn";

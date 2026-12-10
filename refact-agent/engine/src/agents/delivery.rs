@@ -11,7 +11,12 @@ use crate::coordination::peer_authority::PeerAuthority;
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static BEFORE_BOUND_RUNNER_ENQUEUE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
-    pub(crate) static BEFORE_RUNNER_QUEUE_PUBLICATION: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+tokio::task_local! {
+    /// Parks an accepted runner delivery before its queue is published to the chat.
+    pub static BEFORE_RUNNER_QUEUE_PUBLICATION: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
 /// Consent is re-checked here, not only when the message was prepared: a grant
@@ -186,7 +191,7 @@ fn validate_runner_delivery(delivery: &PendingDelivery) -> Result<(), String> {
 }
 
 async fn publish_accepted_runner_delivery(app: &AppState, agent_id: &str) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Ok((entered, release)) = BEFORE_RUNNER_QUEUE_PUBLICATION.try_with(Clone::clone) {
         entered.notify_one();
         release.notified().await;
@@ -202,6 +207,31 @@ pub async fn update_runner_delivery(
     cancel: bool,
 ) -> Option<Result<(), String>> {
     let agent_id = live_runner(app, chat_id).await?;
+    let result = app
+        .agents
+        .update_pending_delivery(&agent_id, id, push, cancel)
+        .await;
+    if result.is_ok() {
+        publish_runner_queue(app, &agent_id).await;
+    }
+    Some(result)
+}
+
+/// Edits a delivery the agent owning `chat_id` holds in its durable queue (its
+/// pending deliveries, or follow-up input for its next run) while no run of it
+/// is live in this engine. `None` when the chat is no agent's, or its agent
+/// holds no such delivery.
+pub async fn update_agent_held_delivery(
+    app: &AppState,
+    chat_id: &str,
+    id: &str,
+    push: Option<PushMode>,
+    cancel: bool,
+) -> Option<Result<(), String>> {
+    let agent_id = app.agents.find_agent_id_by_child_chat_id(chat_id).await?;
+    if !app.agents.holds_delivery(&agent_id, id).await {
+        return None;
+    }
     let result = app
         .agents
         .update_pending_delivery(&agent_id, id, push, cancel)

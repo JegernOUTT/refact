@@ -1240,6 +1240,7 @@ impl ChatSession {
             instant_enrichment_epoch: 0,
             instant_enrichment_results: VecDeque::new(),
             runner_lease: None,
+            runner_custody: Default::default(),
             runner_message_digest: None,
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
@@ -1452,6 +1453,7 @@ impl ChatSession {
             instant_enrichment_epoch: 0,
             instant_enrichment_results: VecDeque::new(),
             runner_lease: None,
+            runner_custody: Default::default(),
             runner_message_digest: None,
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
@@ -2246,7 +2248,7 @@ impl ChatSession {
         refact_chat_api::status_changed_since(&self.goal_ledger, seq)
     }
 
-    pub(super) fn clear_delivery_wake_sources(&mut self) {
+    pub fn clear_delivery_wake_sources(&mut self) {
         self.delivery_wake_sources.clear();
         self.landed_goal_wake = None;
     }
@@ -2882,7 +2884,7 @@ impl ChatSession {
         }
     }
 
-    pub(crate) fn runner_owned_by(&self, token: Option<&str>) -> bool {
+    pub fn runner_owned_by(&self, token: Option<&str>) -> bool {
         self.runner_lease
             .as_ref()
             .is_some_and(|(owner, _)| token == Some(owner.as_str()))
@@ -2934,10 +2936,16 @@ impl ChatSession {
         }
         self.refresh_runner_history()?;
         self.runner_lease = Some((token.clone(), abort));
+        self.runner_custody.epoch += 1;
         Ok(token)
     }
 
-    pub(crate) fn release_runner(&mut self, token: &str) {
+    /// The number of runner claims this chat has seen (see `RunnerCustody`).
+    pub fn runner_epoch(&self) -> u64 {
+        self.runner_custody.epoch
+    }
+
+    pub fn release_runner(&mut self, token: &str) {
         if self
             .runner_lease
             .as_ref()
@@ -4037,6 +4045,7 @@ impl ChatSession {
 
     pub(super) fn knows_delivery_id(&self, id: &str) -> bool {
         self.delivered_delivery_ids.contains(id)
+            || self.runner_custody.cancelled_deliveries.contains(id)
             || self.dropped_deliveries.iter().any(|known| known.id == id)
             || self
                 .pending_deliveries
@@ -4231,7 +4240,13 @@ impl ChatSession {
             .iter()
             .filter(|pending| !delivery.supersedes(pending))
             .count();
-        let preempt_now = delivery.deferred_job.is_none()
+        // A runner owns this chat's history (its run executes, or an accepted
+        // one waits to start): a delivery never lands in it here. It waits in
+        // this queue until the runner's next boundary imports it into the
+        // runner's durable queue and appends it to the history it owns.
+        let runner_owned = self.runner_lease.is_some();
+        let preempt_now = !runner_owned
+            && delivery.deferred_job.is_none()
             && delivery.push == PushMode::Preempt
             && self.delivery_envelope_boundary_open(&delivery);
         if self.delivery_queue_at_capacity(pending_count) && !preempt_now {
@@ -4252,7 +4267,8 @@ impl ChatSession {
             return Ok(DeliveryOutcome::Delivered);
         }
 
-        if delivery.deferred_job.is_none()
+        if !runner_owned
+            && delivery.deferred_job.is_none()
             && self.delivery_envelope_boundary_open(&delivery)
             && !(self.wait_delivery_boundary && !self.pending_deliveries.is_empty())
         {
@@ -4290,12 +4306,22 @@ impl ChatSession {
         if self.pending_deliveries.is_empty() {
             return (Vec::new(), false);
         }
+        // A delivery cancelled for good never lands, however it got queued.
+        if !self.runner_custody.cancelled_deliveries.is_empty() {
+            let cancelled = &self.runner_custody.cancelled_deliveries;
+            self.pending_deliveries
+                .retain(|pending| !cancelled.contains(&pending.id));
+        }
         let mut delivered_ids = Vec::new();
         let mut wake = false;
         let expired = self.expire_pending_deliveries();
+        // A runner-owned chat's queue is imported by its runner, never landed here.
+        let runner_owned = self.runner_lease.is_some();
         loop {
             let Some(index) = self.pending_deliveries.iter().position(|pending| {
-                pending.deferred_job.is_none() && self.delivery_envelope_boundary_open(pending)
+                !runner_owned
+                    && pending.deferred_job.is_none()
+                    && self.delivery_envelope_boundary_open(pending)
             }) else {
                 break;
             };
@@ -4395,6 +4421,67 @@ impl ChatSession {
         }
     }
 
+    /// Records that delivery `id` was cancelled for good in this chat's agent:
+    /// the chat reports it ended, and never admits or lands it again.
+    pub(crate) fn record_cancelled_delivery(&mut self, id: &str) {
+        self.runner_custody
+            .cancelled_deliveries
+            .insert(id.to_string());
+        if let Some(index) = self
+            .pending_deliveries
+            .iter()
+            .position(|pending| pending.id == id)
+        {
+            self.pending_deliveries.remove(index);
+            self.delivery_capacity.notify_waiters();
+        }
+        self.record_dropped_delivery(id.to_string(), DeliveryStatus::Failed);
+        self.emit_queue_update();
+        self.mark_persisted_runtime_changed();
+    }
+
+    /// Why still-pending delivery `delivery_id` cannot be cancelled now, if it
+    /// cannot: it is a plan or goal control with dependent updates queued behind it.
+    pub(crate) fn delivery_cancel_refusal(&self, delivery_id: &str) -> Option<String> {
+        let index = self
+            .pending_deliveries
+            .iter()
+            .position(|pending| pending.id == delivery_id)?;
+        let kinds: HashSet<_> = self.pending_deliveries[index]
+            .messages
+            .iter()
+            .filter_map(Self::control_kind)
+            .collect();
+        self.pending_deliveries
+            .iter()
+            .skip(index + 1)
+            .flat_map(|pending| pending.messages.iter())
+            .any(|message| Self::control_kind(message).is_some_and(|kind| kinds.contains(kind)))
+            .then(|| {
+                "pending plan/goal control has dependent updates; cancel later updates first"
+                    .to_string()
+            })
+    }
+
+    /// Removes the chat's copy of delivery `id` once it was moved into its
+    /// agent's durable queue, where it lives on. Unlike a cancellation, nothing
+    /// refuses the move. Returns whether the chat still had it.
+    pub(crate) fn take_transferred_delivery(&mut self, id: &str) -> bool {
+        let Some(index) = self
+            .pending_deliveries
+            .iter()
+            .position(|pending| pending.id == id)
+        else {
+            return false;
+        };
+        self.pending_deliveries.remove(index);
+        self.delivery_capacity.notify_waiters();
+        self.record_dropped_delivery(id.to_string(), DeliveryStatus::Failed);
+        self.emit_queue_update();
+        self.mark_persisted_runtime_changed();
+        true
+    }
+
     /// Truthful lifecycle of a delivery id from this session's point of view.
     pub fn delivery_status(&self, delivery_id: &str) -> DeliveryStatus {
         if self.delivered_delivery_ids.contains(delivery_id) {
@@ -4439,22 +4526,8 @@ impl ChatSession {
 
         if cancel {
             let delivery_id = self.pending_deliveries[index].id.clone();
-            let kinds: HashSet<_> = self.pending_deliveries[index]
-                .messages
-                .iter()
-                .filter_map(Self::control_kind)
-                .collect();
-            if self
-                .pending_deliveries
-                .iter()
-                .skip(index + 1)
-                .flat_map(|pending| pending.messages.iter())
-                .any(|message| Self::control_kind(message).is_some_and(|kind| kinds.contains(kind)))
-            {
-                return Err(
-                    "pending plan/goal control has dependent updates; cancel later updates first"
-                        .into(),
-                );
+            if let Some(refusal) = self.delivery_cancel_refusal(&delivery_id) {
+                return Err(refusal);
             }
             self.pending_deliveries.remove(index);
             self.delivery_capacity.notify_waiters();

@@ -302,6 +302,23 @@ pub enum WorkerRestoreAuthority {
     RetiredHistorical,
 }
 
+/// What fences a chat's queued deliveries against the runners that own the chat
+/// in turn.
+#[derive(Default)]
+pub struct RunnerCustody {
+    /// Counts runner claims of the chat: a runner hands its chat back only while
+    /// no later claim has been made.
+    pub(crate) epoch: u64,
+    /// Opened for a resume rather than by the chat's open path: the first
+    /// acceptance that takes the chat runs the open's reconciliation (reporting
+    /// jobs a restart orphaned), even after an earlier acceptance was refused.
+    pub reconcile_on_acceptance: bool,
+    /// Delivery ids cancelled for good while this chat was loaded (its agent's
+    /// registry keeps them durably): never admitted to or landed in the chat
+    /// again, whichever path brings them.
+    pub cancelled_deliveries: std::collections::HashSet<String>,
+}
+
 pub struct ChatSession {
     pub worker_restore_authority: WorkerRestoreAuthority,
     pub(crate) settings: std::sync::Mutex<super::handlers::instant_settings::SettingsState>,
@@ -327,6 +344,8 @@ pub struct ChatSession {
     pub turn_origin: Option<refact_chat_history::history_gates::TurnOrigin>,
     pub goal_wake_turn: bool,
     pub runner_lease: Option<(String, Arc<AtomicBool>)>,
+    /// Claims of this chat by runners, and moves of its queue (see `RunnerCustody`).
+    pub runner_custody: RunnerCustody,
     pub(crate) runner_message_digest: Option<[u8; 32]>,
     pub recovery_policy_source: refact_core::recovery::RecoveryPolicySource,
     pub recovery_notify: Arc<Notify>,

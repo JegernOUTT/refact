@@ -25,6 +25,47 @@ use crate::types::BgAgentKind;
 #[cfg(test)]
 pub const MAX_NATIVE_NOTES: usize = 12;
 
+/// Holds a cancellation of one delivery id after it looked at the agent's run
+/// and before its storage transaction, so a test can force what crosses it.
+#[cfg(any(test, feature = "test-support"))]
+pub mod cancel_gate {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::Notify;
+
+    type Gate = (String, Arc<Notify>, Arc<Notify>);
+
+    static GATE: Mutex<Vec<Gate>> = Mutex::new(Vec::new());
+
+    /// Arms the next cancellation of `delivery_id`: `entered` is notified when it
+    /// reaches the gate, which holds it until `release` is notified.
+    pub fn arm(delivery_id: &str) -> (Arc<Notify>, Arc<Notify>) {
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        GATE.lock().unwrap_or_else(|e| e.into_inner()).push((
+            delivery_id.to_string(),
+            entered.clone(),
+            release.clone(),
+        ));
+        (entered, release)
+    }
+
+    pub(crate) async fn pass(delivery_id: &str) {
+        let gate = {
+            let mut gates = GATE.lock().unwrap_or_else(|e| e.into_inner());
+            gates
+                .iter()
+                .position(|(id, _, _)| id == delivery_id)
+                .map(|at| gates.remove(at))
+        };
+        if let Some((_, entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
+}
+/// An enqueue that expected the agent's run generation it no longer has.
+pub const OWNER_MOVED: &str = "agent moved to another generation before message acceptance";
+
 #[derive(Debug, Clone)]
 pub struct InboxMessage {
     pub from: String,
@@ -236,6 +277,15 @@ pub struct BackgroundAgentRegistry {
     storage_write: Mutex<()>,
     questions: QuestionRegistry,
     quarantine: Option<storage::QuarantineReport>,
+    /// Cancellations of a delivery under way on the chat side, by agent and
+    /// delivery id (`begin_delivery_cancellation`).
+    cancellations: std::sync::Mutex<HashMap<(String, String), std::sync::Weak<RwLock<()>>>>,
+}
+
+/// A cancellation of a delivery under way
+/// (`BackgroundAgentRegistry::begin_delivery_cancellation`); it ends when dropped.
+pub struct DeliveryCancellation {
+    _fence: tokio::sync::OwnedRwLockWriteGuard<()>,
 }
 
 // Publish after mutable access, while the original write lock is still held.
@@ -405,6 +455,7 @@ impl BackgroundAgentRegistry {
             storage_write: Mutex::new(()),
             questions,
             quarantine,
+            cancellations: std::sync::Mutex::new(HashMap::new()),
         }))
     }
 
@@ -538,6 +589,7 @@ impl BackgroundAgentRegistry {
             followups: Vec::new(),
             delivery_ids: Vec::new(),
             dropped_deliveries: Vec::new(),
+            cancelled_deliveries: Default::default(),
             deferred_at: None,
             close_reason: None,
             previous_runs: Vec::new(),
@@ -750,25 +802,36 @@ impl BackgroundAgentRegistry {
         Ok((config, setup))
     }
 
+    /// Begins the checkout setup of the resumed run accepted as `accepted` (the
+    /// record its reopen returned; the reopen's `change_seq` CAS is the strict
+    /// check). The setup binds to that run by lifecycle identity: its
+    /// generation, child chat and checkout, its queued status and its abort
+    /// flag. Mail, progress and delivery bookkeeping recorded for the run since
+    /// its acceptance change `change_seq` too, and are its inputs, not a
+    /// conflict with its checkout.
     pub async fn begin_checkout_setup(
         &self,
-        parent_chat_id: &str,
-        agent_id: &str,
-        generation: u64,
-        change_seq: u64,
+        accepted: &BackgroundAgent,
         abort: &Arc<AtomicBool>,
         parent: Option<&ParentRun>,
         operation: uuid::Uuid,
     ) -> Result<CheckoutSetup, String> {
+        let current = self
+            .get(&accepted.parent_chat_id, &accepted.agent_id)
+            .await?;
+        if current.run_generation != accepted.run_generation
+            || current.child_chat_id != accepted.child_chat_id
+            || current.worktree_id != accepted.worktree_id
+            || current.worktree_branch != accepted.worktree_branch
+        {
+            return Err("child changed before checkout setup".into());
+        }
         let setup = CheckoutSetup {
-            record: self.get(parent_chat_id, agent_id).await?,
+            record: current,
             abort: abort.clone(),
             parent: parent.cloned(),
             operation,
         };
-        if setup.record.run_generation != generation || setup.record.change_seq != change_seq {
-            return Err("child changed before checkout setup".into());
-        }
         let records = self.records.read().await;
         self.validate_checkout_setup(&records, &setup).await?;
         Ok(setup)
@@ -887,9 +950,13 @@ impl BackgroundAgentRegistry {
             .get(&setup.record.agent_id)
             .ok_or("child unavailable")?;
         let runtime = self.runtime.read().await;
+        // The accepted run's lifecycle identity, not every record change: mail,
+        // progress and delivery bookkeeping recorded while the run waits for
+        // admission are inputs to that run, not a conflict with its checkout.
         if current.run_generation != setup.record.run_generation
-            || current.change_seq != setup.record.change_seq
             || current.status != BgAgentStatus::Queued
+            || current.parent_chat_id != setup.record.parent_chat_id
+            || current.child_chat_id != setup.record.child_chat_id
             || current.worktree_id != setup.record.worktree_id
             || current.worktree_branch != setup.record.worktree_branch
             || setup.abort.load(Ordering::Acquire)
@@ -942,7 +1009,12 @@ impl BackgroundAgentRegistry {
                     true,
                 )
             })?;
-        let mut updated = setup.record.clone();
+        // Publish the checkout onto the record as it is now, keeping whatever was
+        // recorded for the run since the setup began.
+        let mut updated = records
+            .get(&setup.record.agent_id)
+            .cloned()
+            .ok_or_else(|| failure("child unavailable; published checkout setup retained".into(), true))?;
         updated.worktree_id = Some(worktree_id);
         updated.worktree_branch = worktree_branch;
         touch_record(&mut updated, Utc::now());
@@ -2167,9 +2239,186 @@ impl BackgroundAgentRegistry {
         agent_id: &str,
         delivery: PendingDelivery,
     ) -> Result<DeliveryOutcome, String> {
-        self.enqueue_delivery_inner(agent_id, delivery, false, None, || Ok(()))
+        self.enqueue_delivery_inner(agent_id, delivery, false, None, || Ok(()), None)
             .await
             .map(|receipt| receipt.outcome)
+    }
+
+    /// A delivery a released chat hands back to its agent: accepted only while
+    /// the agent's run is still `generation`, checked in the same transaction
+    /// before anything in the queue changes, so a refusal trims, supersedes and
+    /// queues nothing. A sealed or finished agent keeps it as follow-up input for
+    /// its next run. Refused with [`OWNER_MOVED`] once a later run owns the agent.
+    pub async fn enqueue_handed_back(
+        &self,
+        agent_id: &str,
+        delivery: PendingDelivery,
+        generation: u64,
+    ) -> Result<AgentMessageReceipt, String> {
+        self.enqueue_delivery_inner(agent_id, delivery, true, None, || Ok(()), Some(generation))
+            .await
+    }
+
+    /// Cancels delivery `id` for good, in one storage transaction: a copy in
+    /// this agent's queue (pending, or follow-up input for its next run) is
+    /// removed, and the id is tombstoned in `cancelled_deliveries`, which no
+    /// retention evicts, so no later enqueue of it (a move out of the chat's
+    /// queue, a replayed hand-back, a resend), no drain and no claim ever takes
+    /// it. `held_by_chat` says the agent's chat still queues a copy of its own,
+    /// which the tombstone then guards. Refused, changing nothing, once a run
+    /// claimed the delivery or it was delivered.
+    ///
+    /// The run that may claim it is the one the transaction still sees: a
+    /// continue that reopened the record meanwhile (a new run, with claims of
+    /// its own) is arbitrated afresh, against that run's claims.
+    pub async fn cancel_delivery(
+        &self,
+        agent_id: &str,
+        id: &str,
+        held_by_chat: bool,
+    ) -> Result<(), String> {
+        const CANCELLED_ALREADY: &str = "delivery was cancelled already";
+        const RUN_CHANGED: &str = "agent run changed during the cancellation";
+        for _ in 0..8 {
+            // Generation first: a continue between the two reads shows as a
+            // changed generation inside the transaction.
+            let generation = self.get_any(agent_id).await?.run_generation;
+            let runtime = self.runtime.read().await.get(agent_id).cloned();
+            let state = match runtime.as_ref() {
+                Some(runtime) => Some(runtime.delivery_state.lock().await),
+                None => None,
+            };
+            if state
+                .as_ref()
+                .is_some_and(|state| state.claimed.contains(id))
+            {
+                return Err("delivery is already being applied".to_string());
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            cancel_gate::pass(id).await;
+            let cancelled = self
+                .update_record(agent_id, |record, _| {
+                    if record.run_generation != generation {
+                        return Err(RUN_CHANGED.to_string());
+                    }
+                    if record.cancelled_deliveries.contains(id) {
+                        return Err(CANCELLED_ALREADY.to_string());
+                    }
+                    if record.delivery_ids.iter().any(|delivered| delivered == id) {
+                        return Err(format!("delivery '{id}' was already delivered"));
+                    }
+                    let dropped = record
+                        .dropped_deliveries
+                        .iter()
+                        .rev()
+                        .find(|dropped| dropped.id == id)
+                        .map(|dropped| dropped.status);
+                    match dropped {
+                        // Cancelled before tombstones were kept apart: kept now.
+                        Some(DeliveryStatus::Failed) | None => {}
+                        Some(other) => {
+                            return Err(format!("delivery '{id}' already ended as {other:?}"));
+                        }
+                    }
+                    if record
+                        .pending_deliveries
+                        .iter()
+                        .chain(&record.followups)
+                        .any(|delivery| delivery.id == id && delivery.runner_recipient.is_some())
+                    {
+                        return Err(
+                            "runner-owned approval notices cannot be edited by chat ID".into()
+                        );
+                    }
+                    let before = record.pending_deliveries.len() + record.followups.len();
+                    record
+                        .pending_deliveries
+                        .retain(|delivery| delivery.id != id);
+                    record.followups.retain(|delivery| delivery.id != id);
+                    if before == record.pending_deliveries.len() + record.followups.len()
+                        && !held_by_chat
+                        && dropped.is_none()
+                    {
+                        return Err("pending delivery not found".to_string());
+                    }
+                    record.cancelled_deliveries.insert(id.to_string());
+                    record_dropped_delivery(record, id.to_string(), DeliveryStatus::Failed);
+                    Ok(())
+                })
+                .await;
+            match cancelled {
+                Ok(_) => return Ok(()),
+                Err(error) if error == CANCELLED_ALREADY => return Ok(()),
+                Err(error) if error == RUN_CHANGED => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err("the agent's run kept changing while the delivery was being cancelled; nothing was cancelled, retry".into())
+    }
+
+    /// Whether delivery `id` was cancelled for good for this agent
+    /// (`cancel_delivery`): nothing may admit, land, drain or claim it again.
+    pub async fn is_delivery_cancelled(&self, agent_id: &str, id: &str) -> bool {
+        self.records
+            .read()
+            .await
+            .get(agent_id)
+            .is_some_and(|record| record.cancelled_deliveries.contains(id))
+    }
+
+    /// Puts a cancellation of delivery `id` of agent `agent_id` under way until
+    /// the returned guard drops. A canceller that decides in steps (it looks
+    /// for the agent's chat, then runs `cancel_delivery`) takes it before its
+    /// first look: an admission of `id` that comes after that look waits for
+    /// it (`delivery_cancellation_under_way`), so it never decides on what the
+    /// cancellation has yet to decide. Cancellations of one delivery take turns.
+    pub async fn begin_delivery_cancellation(
+        &self,
+        agent_id: &str,
+        id: &str,
+    ) -> DeliveryCancellation {
+        let fence = {
+            let mut under_way = self
+                .cancellations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            under_way.retain(|_, fence| fence.strong_count() > 0);
+            let key = (agent_id.to_string(), id.to_string());
+            match under_way.get(&key).and_then(std::sync::Weak::upgrade) {
+                Some(fence) => fence,
+                None => {
+                    let fence = Arc::new(RwLock::new(()));
+                    under_way.insert(key, Arc::downgrade(&fence));
+                    fence
+                }
+            }
+        };
+        DeliveryCancellation {
+            _fence: fence.write_owned().await,
+        }
+    }
+
+    /// The end of the cancellation of delivery `id` of agent `agent_id` under
+    /// way (`begin_delivery_cancellation`), if one is: `None` when none is.
+    pub fn delivery_cancellation_under_way(
+        &self,
+        agent_id: &str,
+        id: &str,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        let fence = self
+            .cancellations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(agent_id.to_string(), id.to_string()))
+            .and_then(std::sync::Weak::upgrade)?;
+        // Free: no cancellation holds it (a waiter alone keeps it alive).
+        if fence.try_read().is_ok() {
+            return None;
+        }
+        Some(async move {
+            let fence = fence;
+            drop(fence.read().await);
+        })
     }
 
     pub async fn enqueue_delivery_for_parent<G>(
@@ -2186,6 +2435,7 @@ impl BackgroundAgentRegistry {
             false,
             Some((chat_id, parent, incarnation)),
             admit,
+            None,
         )
         .await
         .map(|receipt| (parent.agent_id.clone(), receipt.outcome))
@@ -2196,7 +2446,8 @@ impl BackgroundAgentRegistry {
         agent_id: &str,
         delivery: PendingDelivery,
     ) -> Result<AgentMessageReceipt, String> {
-        self.enqueue_delivery_inner(agent_id, delivery, true, None, || Ok(())).await
+        self.enqueue_delivery_inner(agent_id, delivery, true, None, || Ok(()), None)
+            .await
     }
 
     async fn enqueue_delivery_inner<G>(
@@ -2206,11 +2457,15 @@ impl BackgroundAgentRegistry {
         allow_followup: bool,
         expected: Option<(&str, &ParentRun, Uuid)>,
         admit: impl FnOnce() -> Result<G, String> + Send,
+        expected_generation: Option<u64>,
     ) -> Result<AgentMessageReceipt, String> {
         if delivery.runner_recipient.is_some() {
             return Err("runner recipient is assigned at admission".into());
         }
-        let generation = self.get_any(agent_id).await?.run_generation;
+        let generation = match expected_generation {
+            Some(generation) => generation,
+            None => self.get_any(agent_id).await?.run_generation,
+        };
         let runtime = self.runtime.read().await.get(agent_id).cloned();
         let state = match &runtime {
             Some(runtime) => Some(runtime.delivery_state.lock().await),
@@ -2231,7 +2486,7 @@ impl BackgroundAgentRegistry {
         delivery.ensure_ttl_secs(now_ms(), settings.delivery_default_ttl_secs);
         self.update_record(agent_id, |record, now| {
             if record.run_generation != generation {
-                return Err("agent moved to another generation before message acceptance".into());
+                return Err(OWNER_MOVED.into());
             }
             let _owner = admit()?;
             if let Some((chat_id, parent, incarnation)) = expected {
@@ -2252,6 +2507,7 @@ impl BackgroundAgentRegistry {
                 });
             }
             if record.delivery_ids.contains(&delivery.id)
+                || record.cancelled_deliveries.contains(&delivery.id)
                 || record
                     .followups
                     .iter()
@@ -2343,19 +2599,25 @@ impl BackgroundAgentRegistry {
             return Err("delivery is already being applied".to_string());
         }
         self.update_record(agent_id, |record, _| {
-            let index = record
-                .pending_deliveries
+            // Follow-up input kept for the agent's next run is edited the same way.
+            let queue = if record.pending_deliveries.iter().any(|delivery| delivery.id == id) {
+                &mut record.pending_deliveries
+            } else {
+                &mut record.followups
+            };
+            let index = queue
                 .iter()
                 .position(|delivery| delivery.id == id)
                 .ok_or_else(|| "pending delivery not found".to_string())?;
-            if record.pending_deliveries[index].runner_recipient.is_some() {
+            if queue[index].runner_recipient.is_some() {
                 return Err("runner-owned approval notices cannot be edited by chat ID".into());
             }
             if cancel {
-                let cancelled = record.pending_deliveries.remove(index);
+                let cancelled = queue.remove(index);
+                record.cancelled_deliveries.insert(cancelled.id.clone());
                 record_dropped_delivery(record, cancelled.id, DeliveryStatus::Failed);
             } else if let Some(push) = push {
-                record.pending_deliveries[index].push = push;
+                queue[index].push = push;
             }
             Ok(())
         })
@@ -2366,6 +2628,22 @@ impl BackgroundAgentRegistry {
             }
         }
         Ok(())
+    }
+
+    /// Whether this agent's durable queue holds delivery `id`: pending, or as
+    /// follow-up input for its next run.
+    pub async fn holds_delivery(&self, agent_id: &str, id: &str) -> bool {
+        self.records
+            .read()
+            .await
+            .get(agent_id)
+            .is_some_and(|record| {
+                record
+                    .pending_deliveries
+                    .iter()
+                    .chain(&record.followups)
+                    .any(|delivery| delivery.id == id)
+            })
     }
 
     pub async fn acknowledge_delivery(&self, agent_id: &str, id: &str) -> Result<(), String> {
@@ -2489,7 +2767,9 @@ impl BackgroundAgentRegistry {
                 delivery.runner_recipient.is_none_or(|recipient| {
                     Some(recipient.incarnation) == incarnation
                         && recipient.run_generation == record.run_generation
-                }) && filter(delivery) && !state.claimed.contains(&delivery.id)
+                }) && filter(delivery)
+                    && !state.claimed.contains(&delivery.id)
+                    && !record.cancelled_deliveries.contains(&delivery.id)
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -3157,6 +3437,7 @@ fn settle_terminal_record(
         if delivery.is_expired_at(now_ms) {
             record_dropped_delivery(record, delivery.id, DeliveryStatus::Expired);
         } else if record.delivery_ids.contains(&delivery.id)
+            || record.cancelled_deliveries.contains(&delivery.id)
             || record
                 .dropped_deliveries
                 .iter()
@@ -3406,6 +3687,120 @@ mod tests {
             .await
             .unwrap();
         (temp, registry)
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_rechecks_the_run_when_a_continue_takes_the_delivery_meanwhile() {
+        let (_temp, registry) = registry().await;
+        let (record, _, _) = registry.create(request("parent")).await.unwrap();
+        registry
+            .mark_running(&record.agent_id, "child-chat".into())
+            .await
+            .unwrap();
+        registry
+            .mark_failed(&record.agent_id, "stopped for the test".into())
+            .await
+            .unwrap();
+        let followup = PendingDelivery::new(
+            vec![refact_chat_api::ChatMessage::new(
+                "user".into(),
+                "Follow-up for the next run.".into(),
+            )],
+            PushMode::Append,
+            "test",
+            false,
+        );
+        registry
+            .enqueue_agent_message(&record.agent_id, followup.clone())
+            .await
+            .unwrap();
+        let stopped = registry.get_any(&record.agent_id).await.unwrap();
+        assert!(stopped.followups.iter().any(|delivery| delivery.id == followup.id));
+
+        // The cancellation read the stopped run and is held before its transaction.
+        let (entered, release) = cancel_gate::arm(&followup.id);
+        let cancel = tokio::spawn({
+            let (registry, agent_id, id) =
+                (registry.clone(), record.agent_id.clone(), followup.id.clone());
+            async move { registry.cancel_delivery(&agent_id, &id, false).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the cancellation reached its transaction");
+        // A continue reopens the agent, and its new run takes the follow-up.
+        let (reopened, _, _) = registry
+            .reopen(&record.agent_id, "parent", stopped.change_seq, false)
+            .await
+            .unwrap();
+        assert_eq!(reopened.run_generation, stopped.run_generation + 1);
+        let taken = registry.drain_deliveries(&record.agent_id, true).await.unwrap();
+        assert!(taken.iter().any(|delivery| delivery.id == followup.id));
+        release.notify_one();
+
+        // Checked again against the run that now holds the agent, the
+        // cancellation refuses what that run took, and changes nothing.
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), cancel)
+            .await
+            .expect("the cancellation ended")
+            .unwrap();
+        assert_eq!(cancelled, Err("delivery is already being applied".to_string()));
+        assert!(!registry
+            .is_delivery_cancelled(&record.agent_id, &followup.id)
+            .await);
+        assert!(registry
+            .pending_deliveries(&record.agent_id)
+            .await
+            .iter()
+            .any(|delivery| delivery.id == followup.id));
+    }
+
+    #[tokio::test]
+    async fn an_admission_waits_for_the_cancellation_under_way_of_its_delivery() {
+        let (_temp, registry) = registry().await;
+        assert!(registry
+            .delivery_cancellation_under_way("agent", "delivery")
+            .is_none());
+        let under_way = registry
+            .begin_delivery_cancellation("agent", "delivery")
+            .await;
+        // Another delivery, or the same id of another agent, is not held back.
+        assert!(registry
+            .delivery_cancellation_under_way("agent", "other")
+            .is_none());
+        assert!(registry
+            .delivery_cancellation_under_way("other", "delivery")
+            .is_none());
+        let ended = registry
+            .delivery_cancellation_under_way("agent", "delivery")
+            .expect("the cancellation is under way");
+        tokio::pin!(ended);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(ended.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        // A second cancellation of the delivery waits its turn.
+        let second = registry.begin_delivery_cancellation("agent", "delivery");
+        tokio::pin!(second);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(second.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        drop(under_way);
+        tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the admission goes on once the cancellation ended");
+        let second = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("the next cancellation takes its turn");
+        assert!(registry
+            .delivery_cancellation_under_way("agent", "delivery")
+            .is_some());
+        drop(second);
+        assert!(registry
+            .delivery_cancellation_under_way("agent", "delivery")
+            .is_none());
     }
 
     fn request(parent_chat_id: &str) -> CreateAgentRequest {
@@ -5148,28 +5543,36 @@ mod tests {
         assert!(legacy.merge_status.is_none());
         let abort = registry.abort_flag(&record.agent_id).await.unwrap();
         let operation = uuid::Uuid::new_v4();
+        let mut foreign = continued.clone();
+        foreign.parent_chat_id = "other-parent".into();
+        assert!(registry
+            .begin_checkout_setup(&foreign, &abort, None, operation)
+            .await
+            .is_err());
+        let mut elsewhere = continued.clone();
+        elsewhere.worktree_id = Some("wt-elsewhere".into());
+        assert!(registry
+            .begin_checkout_setup(&elsewhere, &abort, None, operation)
+            .await
+            .is_err());
         assert!(registry
             .begin_checkout_setup(
-                "other-parent",
-                &record.agent_id,
-                2,
-                continued.change_seq,
-                &abort,
+                &continued,
+                &Arc::new(AtomicBool::new(false)),
                 None,
                 operation
             )
             .await
             .is_err());
+        // Mail and progress recorded between the reopen and the setup are the
+        // accepted run's inputs: they change `change_seq`, not the run.
+        let waiting = registry
+            .update_progress(&record.agent_id, "waiting for setup".into(), 3)
+            .await
+            .unwrap();
+        assert_ne!(waiting.change_seq, continued.change_seq);
         let setup = registry
-            .begin_checkout_setup(
-                "parent",
-                &record.agent_id,
-                2,
-                continued.change_seq,
-                &abort,
-                None,
-                operation,
-            )
+            .begin_checkout_setup(&continued, &abort, None, operation)
             .await
             .unwrap();
         let payload = storage::AcceptedLaunchPayload::serialize(
@@ -5181,10 +5584,13 @@ mod tests {
             .update_progress(&record.agent_id, "concurrent edit".into(), 3)
             .await
             .unwrap();
+        // A run cancelled during its checkout setup never publishes it.
+        abort.store(true, Ordering::Release);
         let refused = registry
             .commit_checkout_setup(&setup, "wt-stale".into(), None, &payload, |_| {})
             .await
             .unwrap_err();
+        abort.store(false, Ordering::Release);
         assert!(!refused.retain_checkout);
         assert_eq!(registry.get_any(&record.agent_id).await.unwrap(), changed);
         assert!(
@@ -5194,15 +5600,13 @@ mod tests {
                 .is_none()
         );
         let setup = registry
-            .begin_checkout_setup(
-                "parent",
-                &record.agent_id,
-                2,
-                changed.change_seq,
-                &abort,
-                None,
-                operation,
-            )
+            .begin_checkout_setup(&continued, &abort, None, operation)
+            .await
+            .unwrap();
+        // Progress and mail recorded while the accepted run waits for admission
+        // are the run's inputs, not a conflict; publication keeps them.
+        registry
+            .update_progress(&record.agent_id, "waiting for admission".into(), 4)
             .await
             .unwrap();
         let remembered = std::sync::atomic::AtomicBool::new(false);
@@ -5259,6 +5663,7 @@ mod tests {
         drop(disk);
         let published = publication.await.unwrap();
         assert_eq!(published.worktree_id.as_deref(), Some("wt-fresh"));
+        assert_eq!(published.progress.as_deref(), Some("waiting for admission"));
         assert_eq!(published.previous_runs, continued.previous_runs);
         let result_path = completed.result_payload_path.as_ref().unwrap();
         let result = std::fs::read(result_path).unwrap();
