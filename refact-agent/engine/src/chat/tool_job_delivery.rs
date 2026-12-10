@@ -840,7 +840,7 @@ pub(crate) mod tests {
         let scanned = Arc::new(tokio::sync::Notify::new());
         BRIDGE_SCAN_DONE.with(|slot| *slot.borrow_mut() = Some(scanned.clone()));
         ensure_bridge(&app);
-        tokio::time::timeout(Duration::from_secs(10), scanned.notified())
+        watch(scanned.notified())
             .await
             .expect("the bridge looked at the runner's chat");
         {
@@ -924,7 +924,7 @@ pub(crate) mod tests {
             let (app, session) = (app.clone(), session.clone());
             async move { land_deferred_jobs(&app, &session).await }
         });
-        tokio::time::timeout(Duration::from_secs(20), entered.notified())
+        watch(entered.notified())
             .await
             .expect("the bridge found the landed result");
         {
@@ -938,7 +938,7 @@ pub(crate) mod tests {
             live.replace_messages(without);
         }
         release.notify_one();
-        tokio::time::timeout(Duration::from_secs(20), settling)
+        watch(settling)
             .await
             .expect("the bridge pass ended")
             .unwrap();
@@ -1044,7 +1044,7 @@ pub(crate) mod tests {
         let scanned = Arc::new(tokio::sync::Notify::new());
         BRIDGE_SCAN_DONE.with(|slot| *slot.borrow_mut() = Some(scanned.clone()));
         ensure_bridge(&app);
-        tokio::time::timeout(Duration::from_secs(10), scanned.notified())
+        watch(scanned.notified())
             .await
             .expect("the bridge looked at the runner's chat");
         {

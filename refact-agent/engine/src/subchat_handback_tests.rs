@@ -18,8 +18,10 @@ use super::{RunnerLeaseGuard, SubchatConfig, ToolsPolicy};
 
 const WAIT: Duration = Duration::from_secs(20);
 
+/// `future`, under the tool-job tests' wall-clock watchdog: a diagnostic bound
+/// that registers no tokio timer, not a budget the step must meet.
 async fn bounded<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(WAIT, future)
+    crate::chat::tool_job_delivery::tests::watch(future)
         .await
         .unwrap_or_else(|_| panic!("timed out: {what}"))
 }
