@@ -955,11 +955,15 @@ class InventoryTests(unittest.TestCase):
         jobs = yaml.safe_load(check)['jobs']
         precompile = 'Compile workspace integration tests (macOS and Linux ARM)'
         # Every compile step keeps its own budget, and its failure stops the job before later builds.
-        for job, name in [('check', 'Compile workspace integration tests'), ('check', 'Compile workspace library tests'),
-                          ('platform-tests', 'Compile workspace integration tests (Windows)'),
-                          ('platform-tests', 'Compile workspace library tests (Windows)'), ('platform-tests', precompile)]:
+        # Windows compiles slowest: its integration build took up to 115 min and its one-job
+        # library-test build passed 120 min (see the workflow comments).
+        for job, name, minutes in [('check', 'Compile workspace integration tests', 120),
+                                   ('check', 'Compile workspace library tests', 120),
+                                   ('platform-tests', 'Compile workspace integration tests (Windows)', 150),
+                                   ('platform-tests', 'Compile workspace library tests (Windows)', 180),
+                                   ('platform-tests', precompile, 120)]:
             step = next(step for step in jobs[job]['steps'] if step.get('name') == name)
-            self.assertEqual(step['timeout-minutes'], 120, name)
+            self.assertEqual(step['timeout-minutes'], minutes, name)
             self.assertNotIn('continue-on-error', step)
         steps = {step.get('name'): step for step in jobs['platform-tests']['steps']}
         self.assertEqual(steps[precompile]['if'], "${{ !startsWith(matrix.os, 'windows') }}")
@@ -994,7 +998,7 @@ class InventoryTests(unittest.TestCase):
         precompile_if = f"name: {precompile}\n        if: ${{{{ !startsWith(matrix.os, 'windows') }}}}\n"
         precompile_line = "cargo test --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-run\n"
         windows_compile = ("name: Compile workspace integration tests (Windows)\n        if: startsWith(matrix.os, 'windows')\n"
-                           '        timeout-minutes: 120\n        env:\n          RUST_MIN_STACK: "67108864"\n'
+                           '        timeout-minutes: 150\n        env:\n          RUST_MIN_STACK: "67108864"\n'
                            '          REFACT_GUI_DIR: ${{ github.workspace }}\\refact-agent\\gui\n'
                            '          CMAKE_POLICY_DEFAULT_CMP0091: NEW\n          CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded\n'
                            '        shell: bash\n        run: |\n          export GITHUB_SHA="$REFACT_SOURCE_SHA"\n'
@@ -1550,14 +1554,39 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(roadmap['env']['CARGO_BUILD_JOBS'], '1')
         for workflow, job in [('agent_browser_e2e.yml', 'browser-e2e'), ('engine_perf.yml', 'engine-perf')]:
             self.assertEqual(jobs(workflow)[job]['env']['CARGO_BUILD_JOBS'], '2')
+        # refact-lsp's library-test harness alone nearly fills the 16 GB Linux runners, so every Linux
+        # engine test job adds the same swap before its first cargo command.
+        for workflow, job, condition in [('agent_engine_check.yml', 'check', None),
+                                         ('agent_engine_check.yml', 'platform-tests', "startsWith(matrix.os, 'ubuntu')"),
+                                         ('engine_perf.yml', 'engine-perf', None)]:
+            lane_steps = jobs(workflow)[job]['steps']
+            swap = next((step for step in lane_steps if step.get('name', '').startswith('Add swap space')), None)
+            self.assertIsNotNone(swap, job)
+            self.assertEqual(swap.get('if'), condition, job)
+            self.assertIn('sudo dd if=/dev/zero of=/swapfile bs=128M count=64\n', swap['run'], job)
+            self.assertIn('sudo swapon /swapfile\n', swap['run'], job)
+            first_cargo = next(index for index, step in enumerate(lane_steps) if 'cargo ' in step.get('run', ''))
+            self.assertLess(lane_steps.index(swap), first_cargo, job)
 
         steps = jobs('agent_engine_build.yml')['dist']['steps']
         windows = next(step for step in steps if step.get('name') == 'Build artifact'
                        and "startsWith(matrix.os, 'windows')" in step.get('if', ''))
+        cross = next(step for step in steps if step.get('name') == 'Build linux-like artifact')
         arm = next(step for step in steps if step.get('name') == 'Build native linux ARM artifact')
         self.assertEqual(windows['env']['CARGO_BUILD_JOBS'], '1')
-        self.assertEqual(arm['env']['CARGO_BUILD_JOBS'], '2')
+        # The refact-lsp ci-release compile alone needs more than the 16 GB Linux runners have, and
+        # with two jobs its dependents compile beside its codegen: both Linux builds run one job on swap.
+        self.assertEqual(cross['env']['CARGO_BUILD_JOBS'], '1')
+        self.assertEqual(arm['env']['CARGO_BUILD_JOBS'], '1')
         self.assertIn('-e CARGO_BUILD_JOBS ', arm['run'])
+        swap = next(step for step in steps if step.get('name', '').startswith('Add swap space'))
+        self.assertEqual(swap['if'], "runner.os == 'Linux'")
+        self.assertIn('sudo dd if=/dev/zero of=/swapfile bs=128M count=64\n', swap['run'])
+        self.assertIn('sudo swapon /swapfile\n', swap['run'])
+        for build in [cross, arm]:
+            self.assertLess(steps.index(swap), steps.index(build))
+        # A container memory limit would hide the host swap from the build.
+        self.assertNotIn('--memory', arm['run'] + cross['env']['CROSS_CONTAINER_OPTS'])
 
     def test_windows_integration_compilation_is_separate_from_execution(self):
         import yaml
@@ -1566,7 +1595,7 @@ class InventoryTests(unittest.TestCase):
         compile_step = next(step for step in steps if step.get('name') == 'Compile workspace integration tests (Windows)')
         run_step = next(step for step in steps if step.get('name') == 'Run workspace integration tests (Windows)')
         self.assertLess(steps.index(compile_step), steps.index(run_step))
-        self.assertEqual(compile_step['timeout-minutes'], 120)
+        self.assertEqual(compile_step['timeout-minutes'], 150)
         self.assertEqual(run_step['timeout-minutes'], 60)
         expected_env = {'RUST_MIN_STACK': '67108864',
                         'REFACT_GUI_DIR': '${{ github.workspace }}\\refact-agent\\gui',

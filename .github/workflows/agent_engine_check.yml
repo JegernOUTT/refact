@@ -323,6 +323,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential clang cmake libclang-dev lld mold libssl-dev pkg-config
 
+      # The library-test build peaks at 12.4 GiB with two jobs on ac80bafe9 (13.9 GiB on 9e7006eb3;
+      # refact-lsp's harness alone 11.3 and 13.4 GiB; ci-test, stable rustc), close to the arm64
+      # runner's 16 GB: its runner was shut down mid-build (jobs 147985541574, 148386155624,
+      # 148529046002). The x86_64 check job above has the same swap.
+      - name: Add swap space (Linux ARM)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo dd if=/dev/zero of=/swapfile bs=128M count=64
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
       - name: Restore cached cargo
         uses: swatinem/rust-cache@v2
         with:
@@ -338,9 +353,11 @@ jobs:
       # With one, rustc's LLVM codegen for refact-lsp also gets a single jobserver token: the cold
       # build took 70 min (job 147775505277) or timed out with refact-lsp still in codegen 47 min
       # after its 52-minute frontend (job 147801925906). The job count does not change artifacts.
+      # It took 63-115 min from e29399cc2 to 47e619ba4 (jobs 148248608623, 148386155747,
+      # 148423501334, 148529045950).
       - name: Compile workspace integration tests (Windows)
         if: startsWith(matrix.os, 'windows')
-        timeout-minutes: 120
+        timeout-minutes: 150
         env:
           RUST_MIN_STACK: "67108864"
           REFACT_GUI_DIR: ${{ github.workspace }}\refact-agent\gui
@@ -351,9 +368,13 @@ jobs:
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
           cargo test --locked --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --jobs 2 --no-run
 
+      # One job (see the job env), so the library-test harnesses compile one after another:
+      # 72 and 108 min on e29399cc2 and 0c5314324, then over 120 on 9e7006eb3 and 47e619ba4
+      # (jobs 148423501334, 148529045950; refact-lsp's harness alone took 54 min there, its
+      # codegen half of it on one LLVM thread). The hosted 360-minute job limit still bounds the job.
       - name: Compile workspace library tests (Windows)
         if: startsWith(matrix.os, 'windows')
-        timeout-minutes: 120
+        timeout-minutes: 180
         env:
           RUST_MIN_STACK: "67108864"
           REFACT_GUI_DIR: ${{ github.workspace }}\refact-agent\gui
