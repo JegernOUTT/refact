@@ -290,26 +290,38 @@ pub(crate) async fn run_daemon_entry_with_paths(
                     serde_json::json!({"reason": reason.clone(), "drain_timeout_ms": drain_timeout_ms}),
                 )
                 .await;
+            tracing::info!("daemon shutdown ({reason}): proxy drain started (up to {DAEMON_PROXY_DRAIN:?})");
+            let stage = std::time::Instant::now();
             drain_proxy_streams(&state, DAEMON_PROXY_DRAIN).await;
+            tracing::info!("daemon shutdown: proxy drain finished in {:?}", stage.elapsed());
+            tracing::info!("daemon shutdown: stopping workers");
+            let stage = std::time::Instant::now();
             state.supervisor.stop_all().await;
+            tracing::info!("daemon shutdown: workers stopped in {:?}", stage.elapsed());
             workers_stopped = true;
+            tracing::info!("daemon shutdown: server drain started (up to {DAEMON_SHUTDOWN_DRAIN:?})");
+            let stage = std::time::Instant::now();
             match tokio::time::timeout(DAEMON_SHUTDOWN_DRAIN, &mut server_task).await {
                 Ok(joined) => match joined {
                     Ok(Ok(())) => {
+                        tracing::info!("daemon shutdown: server drained in {:?}", stage.elapsed());
                         stopped_payload = serde_json::json!({"reason": reason.clone()});
                     }
                     Ok(Err(error)) => {
+                        tracing::info!("daemon shutdown: server drain failed after {:?}", stage.elapsed());
                         tracing::error!("{error}");
                         exit_code = 1;
                         failed_payload = Some(serde_json::json!({"reason": reason.clone(), "error": error}));
                     }
                     Err(error) => {
+                        tracing::info!("daemon shutdown: server task failed after {:?}", stage.elapsed());
                         tracing::error!("daemon server task failed: {error}");
                         exit_code = 1;
                         failed_payload = Some(serde_json::json!({"reason": reason.clone(), "error": error.to_string()}));
                     }
                 },
                 Err(_) => {
+                    tracing::info!("daemon shutdown: server drain timed out after {:?}; aborting the server", stage.elapsed());
                     server_task.abort();
                     let _ = server_task.await;
                     let _ = state
@@ -359,6 +371,8 @@ pub(crate) async fn run_daemon_entry_with_paths(
         }
     }
 
+    tracing::info!("daemon shutdown: stopping background tasks");
+    let stage = std::time::Instant::now();
     if let Some(mdns) = mdns_advertisement {
         mdns.stop();
     }
@@ -372,8 +386,12 @@ pub(crate) async fn run_daemon_entry_with_paths(
         update_task.abort();
         let _ = update_task.await;
     }
+    tracing::info!("daemon shutdown: background tasks stopped in {:?}", stage.elapsed());
     if !workers_stopped {
+        tracing::info!("daemon shutdown: stopping workers");
+        let stage = std::time::Instant::now();
         state.supervisor.stop_all().await;
+        tracing::info!("daemon shutdown: workers stopped in {:?}", stage.elapsed());
     }
     if let Some(payload) = failed_payload {
         let _ = state.events.emit("daemon_failed", None, payload).await;
@@ -386,6 +404,7 @@ pub(crate) async fn run_daemon_entry_with_paths(
     if let Err(error) = state::remove_daemon_info(&paths.daemon_json_path).await {
         tracing::warn!("{error}");
     }
+    tracing::info!("daemon shutdown: done (exit code {exit_code}); the process exits once its runtime drops");
     exit_code
 }
 

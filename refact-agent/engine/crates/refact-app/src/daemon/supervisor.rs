@@ -793,21 +793,36 @@ impl Supervisor {
     pub async fn stop_all(self: &Arc<Self>) {
         self.native_shutdown
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        let stage = std::time::Instant::now();
         self.native_exec
             .cleanup_shutdown(Duration::from_secs(5))
             .await;
         let _native_drained = self.native_lifecycle.lock().await;
+        tracing::info!("stop all workers: native exec cleaned up in {:?}", stage.elapsed());
         self.abort_proxy_restart_tasks().await;
         let ids: Vec<String> = self.workers.read().await.keys().cloned().collect();
+        tracing::info!("stop all workers: stopping {} worker(s)", ids.len());
         stream::iter(ids)
             .for_each_concurrent(STOP_ALL_CONCURRENCY, |id| {
                 let supervisor = self.clone();
                 async move {
-                    let _ = supervisor.stop_worker(&id).await;
+                    let stage = std::time::Instant::now();
+                    let result = supervisor.stop_worker(&id).await;
+                    tracing::info!(
+                        "stop all workers: worker {id} stop returned in {:?} ({})",
+                        stage.elapsed(),
+                        match &result {
+                            Ok(Some(info)) => format!("{:?}", info.state),
+                            Ok(None) => "no worker".to_string(),
+                            Err(error) => format!("error: {error}"),
+                        }
+                    );
                 }
             })
             .await;
+        let stage = std::time::Instant::now();
         self.drain_child_reap_tasks().await;
+        tracing::info!("stop all workers: child reap tasks drained in {:?}", stage.elapsed());
     }
 
     fn forward_token(&self, nonce: &str) -> String {
@@ -2001,9 +2016,9 @@ impl Supervisor {
             self.stop_feed(slot, &mut record, health);
             (record.generation, was_ready)
         };
-        let (http_port, had_child) = {
+        let (http_port, had_child, pid) = {
             let record = slot.record.lock().await;
-            (record.info.http_port, record.child.is_some())
+            (record.info.http_port, record.child.is_some(), record.info.pid)
         };
         let mut exit = if had_child {
             GenerationExit::Timeout
@@ -2011,24 +2026,54 @@ impl Supervisor {
             GenerationExit::NoChild
         };
         if had_child && was_ready {
-            let _ = self
+            tracing::info!("worker {project_id} (pid {pid:?}): requesting graceful shutdown");
+            let stage = std::time::Instant::now();
+            let answer = match self
                 .client
                 .post(format!("http://127.0.0.1:{http_port}/v1/graceful-shutdown"))
                 .send()
-                .await;
+                .await
+            {
+                Ok(response) => response.status().to_string(),
+                Err(error) => error.to_string(),
+            };
+            tracing::info!(
+                "worker {project_id} (pid {pid:?}): graceful shutdown request answered in {:?} ({answer})",
+                stage.elapsed()
+            );
             exit = self
                 .wait_for_generation_exit(slot, generation, GRACEFUL_STOP_TIMEOUT)
                 .await?;
+            tracing::info!(
+                "worker {project_id} (pid {pid:?}): graceful stop {} after {:?}",
+                exit.label(),
+                stage.elapsed()
+            );
             if matches!(exit, GenerationExit::Timeout) {
+                let stage = std::time::Instant::now();
                 exit = self.kill_generation_child(slot, generation).await?;
+                tracing::info!(
+                    "worker {project_id} (pid {pid:?}): kill {} after {:?}",
+                    exit.label(),
+                    stage.elapsed()
+                );
             }
         } else if had_child {
+            let stage = std::time::Instant::now();
             exit = self.kill_generation_child(slot, generation).await?;
+            tracing::info!(
+                "worker {project_id} (pid {pid:?}, not ready): kill {} after {:?}",
+                exit.label(),
+                stage.elapsed()
+            );
         }
         if matches!(exit, GenerationExit::Timeout) {
             let handed_off = self
                 .handoff_generation_child_to_reaper(slot, project_id, generation, emit_event)
                 .await;
+            tracing::info!(
+                "worker {project_id} (pid {pid:?}): outlived the kill wait; handed to the reaper: {handed_off}"
+            );
             let record = slot.record.lock().await;
             if handed_off {
                 return Ok(record.info.clone());
@@ -2281,6 +2326,17 @@ enum GenerationExit {
     NoChild,
     Superseded,
     Timeout,
+}
+
+impl GenerationExit {
+    fn label(&self) -> &'static str {
+        match self {
+            GenerationExit::Exited => "exited",
+            GenerationExit::NoChild => "found no child",
+            GenerationExit::Superseded => "was superseded",
+            GenerationExit::Timeout => "timed out",
+        }
+    }
 }
 
 fn worker_args(
