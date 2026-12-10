@@ -224,6 +224,12 @@ tokio::task_local! {
     pub(super) static MONITOR_ATTEMPTS: tokio::sync::mpsc::UnboundedSender<GoalNudgeOutcome>;
 }
 
+#[cfg(any(test, feature = "test-support"))]
+tokio::task_local! {
+    /// Parks a nudge after its unlocked checks, before it locks the session to apply.
+    pub static BEFORE_GOAL_NUDGE_APPLY: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
 pub async fn start_goal_monitor(app: AppState) {
     let activity = &app.chat.sessions.1.activity;
     let mut revisions = activity.subscribe_goal_deadlines();
@@ -408,6 +414,11 @@ pub async fn dispatch_goal_nudge(
     } else {
         None
     };
+    #[cfg(any(test, feature = "test-support"))]
+    if let Ok((entered, release)) = BEFORE_GOAL_NUDGE_APPLY.try_with(Clone::clone) {
+        entered.notify_one();
+        release.notified().await;
+    }
     let now_ms = epoch_ms_now();
     let (outcome, processor_flag) = {
         let mut session = session_arc.lock().await;

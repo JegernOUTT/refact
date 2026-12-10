@@ -162,6 +162,12 @@ pub struct BackgroundAgent {
     /// superseded by a newer delivery with the same key); bounded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped_deliveries: Vec<DeliveryStatusRecord>,
+    /// Delivery ids cancelled for good: no path admits, queues, drains or
+    /// claims them for this agent again. Kept apart from the dropped-status
+    /// history above, whose retention never evicts them: they live as long as
+    /// this record, so as long as anything can still route that id to the agent.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub cancelled_deliveries: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub deferred_at: Option<DateTime<Utc>>,
     /// Why the parent closed this child; set only while the record is closed.

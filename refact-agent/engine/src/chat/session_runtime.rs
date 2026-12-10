@@ -874,6 +874,12 @@ tokio::task_local! {
     static WORKER_RESTORE_BACKING_LOCKED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
+#[cfg(any(test, feature = "test-support"))]
+tokio::task_local! {
+    /// Parks an idle cleanup after its idle check and claim, before its scope fence.
+    pub static IDLE_CLEANUP_BEFORE_FENCE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
 pub(super) async fn create_fresh_ordinary_chat(
     app: &AppState,
     seed: Option<&super::versioned_settings::OrdinaryPatch>,
@@ -2550,6 +2556,16 @@ async fn cleanup_idle_session(
     .await
 }
 
+/// One pass of the idle-timeout cleanup the scheduler runs for `chat_id`.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn cleanup_idle_session_for_test(
+    app: AppState,
+    chat_id: &str,
+    session_arc: Arc<AMutex<ChatSession>>,
+) -> bool {
+    cleanup_idle_session(app.clone(), &app.chat.sessions, chat_id, session_arc).await
+}
+
 pub async fn close_idle_session_now(
     app: AppState,
     sessions: &SessionsMap,
@@ -2590,17 +2606,52 @@ pub(super) async fn close_for_keep_work_removal(
     let sessions = &app.chat.sessions;
     let live = sessions.read().await.get(chat_id).cloned();
     if let Some(live) = live {
-        if !remove_session_if_safe(sessions, chat_id, live, |session| {
-            session.project_goal_custody.is_none()
-                && session.is_idle_to_close()
-                && session.turn_depth == 0
-        })
+        if !remove_session_if_safe(
+            sessions,
+            chat_id,
+            live,
+            |session| {
+                session.project_goal_custody.is_none()
+                    && session.is_idle_to_close()
+                    && session.turn_depth == 0
+            },
+            None,
+        )
         .await
         {
             return Err("The chat is busy or has unsaved changes; stop the run and wait for its save before removing it".into());
         }
     }
     Ok(())
+}
+
+/// Holds a chat busy, as a native command does, while idle cleanup fences its
+/// jobs: entering the fence cancels them, and `claim_runner` refuses while
+/// this is held, so a resume accepted after the cleanup's idle check can never
+/// lose its jobs to the fence. Released under the session lock in
+/// `remove_session_if_safe`, right before the idle check that decides removal.
+struct CleanupClaim(
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<tokio::sync::Notify>,
+);
+
+impl CleanupClaim {
+    fn take(session: &ChatSession) -> Self {
+        session
+            .native_commands_in_flight
+            .fetch_add(1, Ordering::SeqCst);
+        Self(
+            session.native_commands_in_flight.clone(),
+            session.state_changed.clone(),
+        )
+    }
+}
+
+impl Drop for CleanupClaim {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.1.notify_waiters();
+    }
 }
 
 async fn close_session_when(
@@ -2610,8 +2661,19 @@ async fn close_session_when(
     session_arc: Arc<AMutex<ChatSession>>,
     idle: fn(&ChatSession) -> bool,
 ) -> bool {
-    if session_arc.lock().await.trajectory_dirty {
-        return false;
+    let claim = {
+        let session = session_arc.lock().await;
+        // A busy chat (one a run owns, say) is never fenced: the fence cancels
+        // the chat's jobs whether or not the chat is then closed.
+        if session.trajectory_dirty || !idle(&session) {
+            return false;
+        }
+        CleanupClaim::take(&session)
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    if let Ok((entered, release)) = IDLE_CLEANUP_BEFORE_FENCE.try_with(Clone::clone) {
+        entered.notify_one();
+        release.notified().await;
     }
     let key = app.runtime.tool_jobs.chat_scope_key(chat_id);
     let _transition = match app
@@ -2627,7 +2689,7 @@ async fn close_session_when(
             return false;
         }
     };
-    remove_session_if_safe(sessions, chat_id, session_arc, idle).await
+    remove_session_if_safe(sessions, chat_id, session_arc, idle, Some(claim)).await
 }
 
 #[cfg(test)]
@@ -2641,6 +2703,7 @@ async fn remove_idle_session_if_safe(
         chat_id,
         session_arc,
         ChatSession::is_idle_for_cleanup,
+        None,
     )
     .await
 }
@@ -2650,6 +2713,7 @@ async fn remove_session_if_safe(
     chat_id: &str,
     session_arc: Arc<AMutex<ChatSession>>,
     idle: fn(&ChatSession) -> bool,
+    claim: Option<CleanupClaim>,
 ) -> bool {
     const MAX_REMOVAL_STRONG_REFS: usize = 3;
 
@@ -2665,6 +2729,9 @@ async fn remove_session_if_safe(
         let Ok(mut session) = session_arc.try_lock() else {
             return false;
         };
+        // Released under the session lock: nothing can take the chat between
+        // the fence's claim ending and the idle check below.
+        drop(claim);
         let max_refs = MAX_REMOVAL_STRONG_REFS
             + usize::from(session.queue_processor_running.load(Ordering::SeqCst));
         if Arc::strong_count(&session_arc) > max_refs {

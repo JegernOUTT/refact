@@ -3133,14 +3133,16 @@ async fn resume_agent_for_parent_run_body(
     {
         return Err("max_steps must exceed lifetime usage and stay within the Settings subagent step ceiling; inspect the cap before raising it".into());
     }
-    let mut live_session = app.chat.sessions.read().await.get(&child_chat_id).cloned();
-    let mut live_revision = if let Some(session) = &live_session {
+    let live_session = app.chat.sessions.read().await.get(&child_chat_id).cloned();
+    #[cfg(any(test, feature = "test-support"))]
+    crate::chat::test_gates::signal("resume_reads_chat", &child_chat_id);
+    let live_revision = if let Some(session) = &live_session {
         let revision = resume_session_revision(&*session.lock().await)?;
         Some(revision)
     } else {
         None
     };
-    let mut trajectory = recovery_trajectory(&app, &child_chat_id, live_session.as_ref()).await?;
+    let trajectory = recovery_trajectory(&app, &child_chat_id, live_session.as_ref()).await?;
     validate_recovery_trajectory(
         &old,
         &config,
@@ -3154,7 +3156,7 @@ async fn resume_agent_for_parent_run_body(
         {
             return Err("live child mode or context cap is invalid".into());
         }
-        // Leave the source trajectory unchanged for its queued-resume revision check.
+        // The chat keeps its own thread; the run's config carries the narrowing.
         let mut effective_thread = trajectory.thread.clone();
         effective_thread.allow_mcp_tools &= accepted.allow_mcp_tools;
         effective_thread.allow_skills_tools &= accepted.allow_skills_tools;
@@ -3166,10 +3168,13 @@ async fn resume_agent_for_parent_run_body(
     config.auto_approve_editing_tools &= trajectory.thread.auto_approve_editing_tools;
     config.auto_approve_dangerous_commands &= trajectory.thread.auto_approve_dangerous_commands;
     let trajectory_revision = resume_trajectory_revision(&trajectory)?;
-    let mut messages =
-        refact_core::active_context::repair_identical_message_duplicates(&trajectory.messages)
-            .map_err(|error| error.to_string())?;
-    reconcile_resume_tool_pairs(&mut messages, reconcile_incomplete)?;
+    // Refuse up front what the run could not start from; the run itself starts
+    // from the owned chat's history as it is then (see `start_owned_session`).
+    reconcile_resume_tool_pairs(
+        &mut refact_core::active_context::repair_identical_message_duplicates(&trajectory.messages)
+            .map_err(|error| error.to_string())?,
+        reconcile_incomplete,
+    )?;
     let remaining = remaining_goal_steps(
         &trajectory,
         used_steps,
@@ -3270,46 +3275,48 @@ async fn resume_agent_for_parent_run_body(
         .work_scheduler
         .reserve(request)
         .map_err(|error| error.to_string())?;
-    let (record, abort, notify) = app
-        .agents
-        .reopen_for_parent_run(
-            agent_id,
-            parent_chat_id,
-            expected_change_seq,
-            raised_max_steps.is_some(),
-            parent_run.as_ref(),
-        )
-        .await?;
+    let AcceptedOwnership {
+        record,
+        abort,
+        notify,
+        session: owned_session,
+        lease,
+    } = accept_with_ownership(
+        &app,
+        &old,
+        &trajectory,
+        live_session.as_ref(),
+        live_revision.as_deref(),
+        &mut config,
+        &project_root,
+        expected_change_seq,
+        raised_max_steps.is_some(),
+        parent_run.as_ref(),
+    )
+    .await?;
+    let mut lease = Some(lease);
     emit_background_agent_update(app.clone(), &record).await;
     let launch_intent = crate::coordination::launch_intents::LaunchIntentSlot::persist_for_agent(
         &app, agent_id, generation,
     )
     .await;
     app.agent_executions.remember_scope(agent_id, accepted_root);
-    let continuation_start = messages.len();
     let (notice_source, notice_text) = continuation_notice(old.status);
-    messages.push(event(
-        EventSubkind::SystemNotice,
+    let continuation = Continuation {
         notice_source,
-        serde_json::json!({
+        notice_text,
+        notice_payload: serde_json::json!({
             "agent_id": agent_id,
             "run_generation": generation,
             "steps_before": used_steps,
             "previous_status": old.status.as_str(),
         }),
-        notice_text,
-    ));
-    if authority_migrated {
-        messages.push(event(
-            EventSubkind::SystemNotice,
-            crate::agents::push::NOTICE_AUTHORITY_MIGRATED,
-            serde_json::json!({"agent_id": agent_id, "run_generation": generation, "tools": config.tools}),
-            "This child was accepted before concrete tool authority existed. Its open tool policy was replaced by the parent's current concrete ceiling for this resume; the accepted launch bytes are unchanged.",
-        ));
-    }
-    if let Some(instruction) = instruction {
-        messages.push(ChatMessage::new("user".into(), instruction));
-    }
+        authority_payload: authority_migrated.then(|| {
+            serde_json::json!({"agent_id": agent_id, "run_generation": generation, "tools": config.tools})
+        }),
+        instruction,
+        reconcile_incomplete,
+    };
     config.max_steps = max_steps;
     config.abort_flag = Some(abort.clone());
     config.step_progress = None;
@@ -3322,6 +3329,7 @@ async fn resume_agent_for_parent_run_body(
     )
     .await
     {
+        release_ownership(&app, agent_id, &child_chat_id, &mut lease).await;
         launch_intent.settle().await;
         let rollback = app
             .agents
@@ -3334,13 +3342,15 @@ async fn resume_agent_for_parent_run_body(
             "{error}; resume not accepted; inspect before retrying (metadata rollback: {rollback:?})"
         ));
     }
+    #[cfg(test)]
+    if let Ok((entered, release)) = AFTER_RESUME_ACCEPTANCE.try_with(Clone::clone) {
+        entered.notify_one();
+        release.notified().await;
+    }
     let attempt = match app
         .agents
         .begin_checkout_setup(
-            parent_chat_id,
-            agent_id,
-            generation,
-            record.change_seq,
+            &record,
             &abort,
             parent_run.as_ref(),
             replacement
@@ -3351,6 +3361,7 @@ async fn resume_agent_for_parent_run_body(
     {
         Ok(attempt) => attempt,
         Err(error) => {
+            release_ownership(&app, agent_id, &child_chat_id, &mut lease).await;
             launch_intent.settle().await;
             finish_resume_error(&app, agent_id, generation, &abort, error.clone(), true).await;
             return Err(error);
@@ -3364,6 +3375,7 @@ async fn resume_agent_for_parent_run_body(
         })
         .await
     {
+        release_ownership(&app, agent_id, &child_chat_id, &mut lease).await;
         launch_intent.settle().await;
         finish_resume_error(&app, agent_id, generation, &abort, error.clone(), true).await;
         return Err(error);
@@ -3383,9 +3395,23 @@ async fn resume_agent_for_parent_run_body(
         response.worktree_id = None;
         response.worktree_branch = None;
     }
-    let registration =
-        executions.spawn_owned(task_chat, abort.clone(), notify.clone(), async move {
+    let panicked = PanickedResume {
+        app: app.clone(),
+        agent_id: agent_id.clone(),
+        chat_id: child_chat_id.clone(),
+        generation,
+        abort: abort.clone(),
+        intent: launch_intent.clone(),
+    };
+    let registration = executions.spawn_owned(
+        task_chat,
+        abort.clone(),
+        notify.clone(),
+        settle_panicked_resume(panicked, async move {
+            // Owned from acceptance; released before the record is settled.
+            let mut runner_guard = lease;
             if !wait_for_acceptance(start_receive, &abort, &notify).await {
+                release_ownership(&app, &agent_id, &child_chat_id, &mut runner_guard).await;
                 task_intent.settle().await;
                 app.agent_executions.forget_launch_intent(&child_chat_id);
                 finish_resume_error(
@@ -3416,6 +3442,7 @@ async fn resume_agent_for_parent_run_body(
             let permit = match admission {
                 Ok(permit) => permit,
                 Err(error) => {
+                    release_ownership(&app, &agent_id, &child_chat_id, &mut runner_guard).await;
                     task_intent.settle().await;
                     app.agent_executions.forget_launch_intent(&child_chat_id);
                     finish_resume_error(
@@ -3440,6 +3467,7 @@ async fn resume_agent_for_parent_run_body(
                     .await
                     .is_err()
             {
+                release_ownership(&app, &agent_id, &child_chat_id, &mut runner_guard).await;
                 task_intent.settle().await;
                 app.agent_executions.forget_launch_intent(&child_chat_id);
                 finish_resume_error(
@@ -3456,6 +3484,7 @@ async fn resume_agent_for_parent_run_body(
             let execution = match app.agent_executions.install(&child_chat_id, permit) {
                 Ok(execution) => execution,
                 Err(error) => {
+                    release_ownership(&app, &agent_id, &child_chat_id, &mut runner_guard).await;
                     task_intent.settle().await;
                     app.agent_executions.forget_launch_intent(&child_chat_id);
                     finish_resume_error(&app, &agent_id, generation, &abort, error, true).await;
@@ -3466,7 +3495,7 @@ async fn resume_agent_for_parent_run_body(
             app.agent_executions
                 .remember_launch_intent(&child_chat_id, task_intent.clone());
             task_intent.dispatched().await;
-            let mut runner_guard = None;
+            let mut messages = Vec::new();
             let validation = async {
                 let current_config = recover_run_config(&app, &parent_chat_id, &agent_id)
                     .await?
@@ -3478,87 +3507,20 @@ async fn resume_agent_for_parent_run_body(
                 config.auto_approve_dangerous_commands &=
                     current_config.auto_approve_dangerous_commands;
                 validate_committed_resume_model(&app, &config.model)?;
+                // Mail sent to the agent since acceptance is input to this run.
                 let deliveries = super::delivery::drain_authorized(&app, &agent_id, true).await?;
-                let mut followup_messages = Vec::new();
-                for delivery in &deliveries {
-                    if !messages.iter().any(|message| {
-                        refact_core::chat_types::delivery_id_of_message(message)
-                            == Some(delivery.id.as_str())
-                    }) {
-                        followup_messages.extend(crate::chat::delivery::delivery_tail(delivery));
-                    }
-                }
-                messages.splice(continuation_start..continuation_start, followup_messages);
-                let current = recovery_trajectory(&app, &child_chat_id, live_session.as_ref()).await?;
-                if resume_trajectory_revision(&current)? != trajectory_revision {
-                    let mut changed = Vec::new();
-                    if recovery_thread_revision(&current.thread)?
-                        != recovery_thread_revision(&trajectory.thread)?
-                    {
-                        changed.push("thread");
-                    }
-                    if recovery_messages_revision(&current.messages)?
-                        != recovery_messages_revision(&trajectory.messages)?
-                    {
-                        changed.push("messages");
-                    }
-                    if recovery_digest(&current.goal)? != recovery_digest(&trajectory.goal)? {
-                        changed.push("goal");
-                    }
-                    if recovery_digest(&current.goal_ledger)?
-                        != recovery_digest(&trajectory.goal_ledger)?
-                    {
-                        changed.push("ledger");
-                    }
-                    if recovery_digest(&current.pending_deliveries)?
-                        != recovery_digest(&trajectory.pending_deliveries)?
-                    {
-                        changed.push("deliveries");
-                    }
-                    if current.updated_at != trajectory.updated_at {
-                        changed.push("timestamp");
-                    }
-                    return Err(format!(
-                        "child trajectory changed while resume was queued ({})",
-                        changed.join(", ")
-                    ));
-                }
-                config.max_steps = config.max_steps.min(remaining_goal_steps(
-                    &current,
-                    used_steps,
-                    if unlimited { config.max_steps } else { max_steps - used_steps },
-                    unlimited,
-                )?);
                 if replacement.is_some() {
                     let setup = &attempt;
                     app.agents.with_checkout_setup(setup, |_| ()).await?;
                     let mut fresh_worktree = None;
                     let mut retain_checkout = false;
                     let prepared = async {
-                        let transition = live_session
-                            .as_ref()
-                            .map(crate::chat::worktree_lifecycle::try_transition_lock)
-                            .transpose()?;
-                        if let Some(session) = live_session.as_ref() {
-                            let sessions = app
-                                .chat
-                                .sessions
-                                .try_read()
-                                .map_err(|_| "Child registry busy; retry continuation")?;
-                            if !sessions
-                                .get(&child_chat_id)
-                                .is_some_and(|current| Arc::ptr_eq(current, session))
-                            {
-                                return Err(
-                                    "Child session changed before checkout preparation".to_string()
-                                );
-                            }
-                            let guarded = session
-                                .try_lock()
-                                .map_err(|_| "Child session busy; retry continuation")?;
-                            if Some(resume_session_revision(&guarded)?.as_str())
-                                != live_revision.as_deref()
-                            {
+                        // Waits out, rather than fails on, an engine writer on the chat.
+                        let transition =
+                            crate::chat::worktree_lifecycle::transition_lock(&owned_session).await;
+                        {
+                            let guarded = owned_session.lock().await;
+                            if !owns_child_session(&app, &child_chat_id, &owned_session, &guarded, &config) {
                                 return Err(
                                     "Child session changed before checkout preparation".to_string()
                                 );
@@ -3599,12 +3561,6 @@ async fn resume_agent_for_parent_run_body(
                             current.config.auto_approve_editing_tools;
                         config.auto_approve_dangerous_commands &=
                             current.config.auto_approve_dangerous_commands;
-                        let current = recovery_trajectory(&app, &child_chat_id, live_session.as_ref()).await?;
-                        if resume_trajectory_revision(&current)? != trajectory_revision {
-                            return Err(
-                                "child trajectory changed while preparing continuation".into()
-                            );
-                        }
                         let seed = app
                             .agents
                             .run_config(
@@ -3667,22 +3623,19 @@ async fn resume_agent_for_parent_run_body(
                             current.config.auto_approve_editing_tools;
                         config.auto_approve_dangerous_commands &=
                             current.config.auto_approve_dangerous_commands;
-                        install_resumed_session(
-                            &app,
-                            &trajectory,
-                            &trajectory.messages,
-                            &config,
-                            &project_root,
-                            live_session.as_ref(),
-                            live_revision.as_deref(),
-                            false,
-                            transition.as_ref(),
-                        )
-                        .await?;
-                        live_session = app.chat.sessions.read().await.get(&child_chat_id).cloned();
-                        let session = live_session.as_ref().ok_or("child session unavailable")?;
-                        live_revision = Some(resume_session_revision(&*session.lock().await)?);
-                        trajectory = recovery_trajectory(&app, &child_chat_id, Some(session)).await?;
+                        {
+                            // The published checkout belongs to the owned session from here.
+                            let mut guarded = owned_session.lock().await;
+                            if !owns_child_session(&app, &child_chat_id, &owned_session, &guarded, &config) {
+                                return Err(
+                                    "Child session changed before checkout attachment".to_string()
+                                );
+                            }
+                            guarded.work_project_root = Some(project_root.clone());
+                            guarded.thread.worktree = config.worktree.clone();
+                            guarded.increment_version();
+                        }
+                        drop(transition);
                         isolated_worktree = Some(fresh);
                         Ok::<_, String>(())
                     }
@@ -3758,28 +3711,39 @@ async fn resume_agent_for_parent_run_body(
                 {
                     return Err("Cancelled before resumed session start".into());
                 }
-                config.runner_lease_token = Some(Uuid::new_v4().simple().to_string());
-                config.abort_flag = Some(abort.clone());
-                runner_guard = install_resumed_session(
+                #[cfg(test)]
+                if take_panic_before_resumed_start(&agent_id) {
+                    panic!("injected panic before the resumed run started");
+                }
+                let step_budget = if unlimited {
+                    config.max_steps
+                } else {
+                    max_steps - used_steps
+                };
+                let (started, remaining) = start_owned_session(
                     &app,
-                    &trajectory,
-                    &messages,
+                    &owned_session,
                     &config,
                     &project_root,
-                    live_session.as_ref(),
-                    live_revision.as_deref(),
-                    true,
-                    None,
+                    &continuation,
+                    &deliveries,
+                    used_steps,
+                    step_budget,
+                    unlimited,
                 )
                 .await?;
-                for delivery in deliveries {
-                    app.agents.consume_delivery(&agent_id, &delivery.id).await?;
-                }
+                config.max_steps = config.max_steps.min(remaining);
+                messages = started;
+                // The drained mail stays claimed (neither cancellable nor drained
+                // again) and durable in the agent's queue until the run's first
+                // durable save acknowledges it: a crash or a failed start keeps
+                // it for the next run, whose start deduplicates it by id.
                 super::delivery::publish_runner_queue(&app, &agent_id).await;
                 Ok::<_, String>(())
             }
             .await;
             if let Err(error) = validation {
+                release_ownership(&app, &agent_id, &child_chat_id, &mut runner_guard).await;
                 task_intent.settle().await;
                 app.agent_executions.forget_launch_intent(&child_chat_id);
                 finish_resume_error(&app, &agent_id, generation, &abort, error, false).await;
@@ -3816,6 +3780,7 @@ async fn resume_agent_for_parent_run_body(
                 Err(error) => Err(error),
             };
             progress_task.finish().await;
+            release_ownership(&app, &agent_id, &child_chat_id, &mut runner_guard).await;
             let (mut edited, diff, conflicts) =
                 collect_workspace_changes(worktree.as_ref(), &baseline, &old.target_files).await;
             edited.extend(old.edited_files.clone());
@@ -3876,7 +3841,8 @@ async fn resume_agent_for_parent_run_body(
                 let _ = crate::agents::push::push_completion_to_parent(app.clone(), &record).await;
             }
             drop(execution);
-        });
+        }),
+    );
     if let Err(error) = registration {
         launch_intent.settle().await;
         finish_resume_error(
@@ -3968,6 +3934,8 @@ fn resume_trajectory_revision(
     ))
 }
 
+/// The revision of an idle child chat, or a refusal when the chat is closed or
+/// busy: the conditions under which `claim_runner` could not take it either.
 pub(super) fn resume_session_revision(
     session: &crate::chat::types::ChatSession,
 ) -> Result<String, String> {
@@ -3975,11 +3943,20 @@ pub(super) fn resume_session_revision(
         || session.runner_lease.is_some()
         || session.native_commands_in_flight.load(Ordering::SeqCst) > 0
         || session.turn_depth > 0
+        || session.runtime.interruption.is_some()
+        || matches!(
+            session.runtime.state,
+            crate::chat::types::SessionState::Generating
+                | crate::chat::types::SessionState::ExecutingTools
+        )
         || session.is_compressing
         || session.draft_message.is_some()
         || !session.command_queue.is_empty()
     {
-        return Err("child session is busy or closed".into());
+        return Err(
+            "child chat is closed or busy (a turn, command, interruption or another owner is active on it); nothing was accepted, retry once it is idle"
+                .into(),
+        );
     }
     recovery_digest(&(
         recovery_thread_revision(&session.thread)?,
@@ -3991,134 +3968,411 @@ pub(super) fn resume_session_revision(
     ))
 }
 
-pub(super) async fn install_resumed_session(
+/// The resumed run's ownership of its child, taken at acceptance.
+///
+/// Contract for `continue` and `recover` (acceptance = ownership):
+/// - Refused, with nothing accepted: any change to the agent record between
+///   the parent's inspect and acceptance (the `expected_change_seq` CAS), and
+///   a child chat that is closed, busy (a turn, a native command, an idle
+///   cleanup or another owner on it), under a checkout transition or changed
+///   since the inspect.
+/// - Acceptance takes the child chat's runner lease together with that CAS:
+///   both happen under the chat's lock, so nothing acts on the chat between
+///   them. An unloaded chat is loaded from its saved trajectory to be taken.
+/// - From acceptance on, the child is an owned chat, exactly as while a run
+///   executes, and whatever reaches it is input to the accepted run, not a
+///   reason to refuse it. Deliveries addressed to the chat or the agent (the
+///   parent's mail, the delivery hub and command facade, process and child
+///   completion notices) go to the agent's durable runner queue, where they
+///   stay cancellable and reorderable; the run takes them when it starts and
+///   acknowledges them once its history with them is durably saved. A
+///   delivery that missed its route before acceptance is handed to that queue
+///   when it reaches the chat. Nothing lands in the history the run owns:
+///   deliveries made to the chat itself (a goal-wait settlement, say) wait in
+///   the chat's queue, and a tool job's result in its envelope, until the
+///   run's next boundary imports them (the envelope through the audited
+///   landing, exactly once). Goal state (a goal-lane report) is updated in
+///   place. An external change to the chat's saved trajectory is reported as
+///   pending, never applied under the run. Native chat commands, HTTP
+///   `DeliverMessages` among them, are refused as for a running child; goal
+///   nudges and idle cleanup skip it.
+/// - At start the run takes the chat's history as it is then, followed by the
+///   drained mail, the continuation notice and the instruction. It refuses only
+///   what it cannot start from: cancellation, a saved configuration that no
+///   longer matches the accepted child or current limits, an unavailable
+///   model, a goal that is paused, stopped or out of budget, a history with
+///   unreconciled tool calls, or a chat that lost this lease or its
+///   registration. Narrowed authority narrows the run instead of refusing it.
+/// - Cancellation, a failed admission or start, and a panic before the run
+///   starts release the lease and then settle the record. Released, the chat's
+///   queue goes back to the agent's durable queue (`hand_off_released_runner_chat`).
+/// - Nothing the run takes is acknowledged before the snapshot holding it is
+///   committed to disk: drained mail stays claimed in the agent's queue, and a
+///   tool job's envelope and result stay with the chat and the job, until then.
+struct AcceptedOwnership {
+    record: BackgroundAgent,
+    abort: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+    session: Arc<AMutex<crate::chat::types::ChatSession>>,
+    lease: RunnerLeaseGuard,
+}
+
+/// What a resumed run appends after the child's history when it starts.
+struct Continuation {
+    notice_source: &'static str,
+    notice_text: &'static str,
+    notice_payload: serde_json::Value,
+    authority_payload: Option<serde_json::Value>,
+    instruction: Option<String>,
+    reconcile_incomplete: bool,
+}
+
+fn continuation_messages(
+    history: &[ChatMessage],
+    continuation: &Continuation,
+    followups: &[PendingDelivery],
+) -> Result<Vec<ChatMessage>, String> {
+    let mut messages = refact_core::active_context::repair_identical_message_duplicates(history)
+        .map_err(|error| error.to_string())?;
+    reconcile_resume_tool_pairs(&mut messages, continuation.reconcile_incomplete)?;
+    let continuation_start = messages.len();
+    messages.push(event(
+        EventSubkind::SystemNotice,
+        continuation.notice_source,
+        continuation.notice_payload.clone(),
+        continuation.notice_text,
+    ));
+    if let Some(payload) = &continuation.authority_payload {
+        messages.push(event(
+            EventSubkind::SystemNotice,
+            crate::agents::push::NOTICE_AUTHORITY_MIGRATED,
+            payload.clone(),
+            "This child was accepted before concrete tool authority existed. Its open tool policy was replaced by the parent's current concrete ceiling for this resume; the accepted launch bytes are unchanged.",
+        ));
+    }
+    if let Some(instruction) = &continuation.instruction {
+        messages.push(ChatMessage::new("user".into(), instruction.clone()));
+    }
+    let mut followup_messages = Vec::new();
+    for delivery in followups {
+        if !messages.iter().any(|message| {
+            refact_core::chat_types::delivery_id_of_message(message) == Some(delivery.id.as_str())
+        }) {
+            followup_messages.extend(crate::chat::delivery::delivery_tail(delivery));
+        }
+    }
+    messages.splice(continuation_start..continuation_start, followup_messages);
+    Ok(messages)
+}
+
+fn owns_child_session(
     app: &AppState,
+    chat_id: &str,
+    session_arc: &Arc<AMutex<crate::chat::types::ChatSession>>,
+    session: &crate::chat::types::ChatSession,
+    config: &SubchatConfig,
+) -> bool {
+    !session.closed
+        && session.runner_owned_by(config.runner_lease_token.as_deref())
+        && app.chat.sessions.is_committed_owner(chat_id, session_arc)
+}
+
+/// The child chat loaded from its saved trajectory, exactly as saved, for a
+/// resume accepted while the chat was not loaded. What the resumed run changes
+/// in it (its approvals, its checkout) is applied when the run starts.
+fn resumed_session_from_trajectory(
     trajectory: &crate::chat::trajectories::LoadedTrajectory,
-    messages: &[ChatMessage],
+    source: &Path,
+) -> crate::chat::types::ChatSession {
+    let mut session = crate::chat::types::ChatSession::new_with_trajectory(
+        trajectory.thread.id.clone(),
+        trajectory.messages.clone(),
+        trajectory.thread.clone(),
+        trajectory.created_at.clone(),
+        trajectory.wake_up_at,
+        trajectory.waiting_for_card_ids.clone(),
+        trajectory.goal.clone(),
+    );
+    session.work_project_root = Some(source.to_path_buf());
+    trajectory.bind_resumed_session(&mut session);
+    session.set_goal_ledger(trajectory.goal_ledger.clone());
+    session.goal_verification_blocked_until_ms = trajectory.goal_verification_blocked_until_ms;
+    session.runner_custody.reconcile_on_acceptance = true;
+    session
+}
+
+/// Accepts the resume. Under the child chat's lock it rechecks that the chat is
+/// the one the resume validated and that it is free, reopens the record (the
+/// `expected_change_seq` CAS) and claims the chat's runner lease, so nothing
+/// can act on the chat between the CAS and the claim. See `AcceptedOwnership`
+/// for the contract this establishes.
+#[allow(clippy::too_many_arguments)]
+async fn accept_with_ownership(
+    app: &AppState,
+    old: &BackgroundAgent,
+    trajectory: &crate::chat::trajectories::LoadedTrajectory,
+    live_session: Option<&Arc<AMutex<crate::chat::types::ChatSession>>>,
+    live_revision: Option<&str>,
+    config: &mut SubchatConfig,
+    source: &Path,
+    expected_change_seq: u64,
+    require_cap: bool,
+    parent_run: Option<&refact_agents_core::registry::ParentRun>,
+) -> Result<AcceptedOwnership, String> {
+    let chat_id = trajectory.thread.id.as_str();
+    let session_arc = match live_session {
+        Some(session) => session.clone(),
+        None => {
+            // Loaded exactly as saved, the chat stays loaded if acceptance is
+            // refused below, as after any ordinary open.
+            let session = Arc::new(AMutex::new(resumed_session_from_trajectory(
+                trajectory, source,
+            )));
+            let mut sessions = app.chat.sessions.write().await;
+            if sessions.contains_key(chat_id) {
+                return Err(
+                    "child chat was opened while the resume was being accepted; nothing was accepted, inspect the child and retry"
+                        .into(),
+                );
+            }
+            sessions.insert(chat_id.to_string(), session.clone());
+            drop(sessions);
+            #[cfg(any(test, feature = "test-support"))]
+            crate::chat::test_gates::pass("resume_acceptance_loaded", chat_id).await;
+            session
+        }
+    };
+    // A checkout transition under way may change what the resume validated.
+    let _transition =
+        crate::chat::worktree_lifecycle::try_transition_lock(&session_arc).map_err(|_| {
+            "child chat checkout transition in progress; nothing was accepted, retry once it ends"
+                .to_string()
+        })?;
+    let mut session = session_arc.lock().await;
+    if session.closed || !app.chat.sessions.is_committed_owner(chat_id, &session_arc) {
+        return Err(
+            "child chat was closed or replaced while the resume was being accepted; nothing was accepted, inspect the child and retry"
+                .into(),
+        );
+    }
+    // Refuses a busy chat, which `claim_runner` below could not take either.
+    let revision = resume_session_revision(&session)?;
+    if live_session.is_some() && Some(revision.as_str()) != live_revision {
+        return Err(
+            "child chat changed while the resume was being accepted; nothing was accepted, inspect the child and retry"
+                .into(),
+        );
+    }
+    if crate::coordination::scope::session_source_root(&session)
+        .is_some_and(|saved| dunce::canonicalize(saved).ok().as_deref() != Some(source))
+    {
+        return Err("saved child session does not match accepted project scope".into());
+    }
+    let (record, abort, notify) = app
+        .agents
+        .reopen_for_parent_run(
+            &old.agent_id,
+            &old.parent_chat_id,
+            expected_change_seq,
+            require_cap,
+            parent_run,
+        )
+        .await?;
+    config.runner_lease_token = Some(Uuid::new_v4().simple().to_string());
+    config.abort_flag = Some(abort.clone());
+    let mut lease = match RunnerLeaseGuard::claim(&session_arc, &mut session, config) {
+        Ok(lease) => lease,
+        Err(error) => {
+            drop(session);
+            let rollback = app
+                .agents
+                .rollback_unaccepted_resume(old, &record, &abort)
+                .await;
+            if !matches!(rollback, Ok(true)) {
+                finish_resume_error(
+                    app,
+                    &old.agent_id,
+                    record.run_generation,
+                    &abort,
+                    error.clone(),
+                    false,
+                )
+                .await;
+            }
+            return Err(format!(
+                "{error}; resume not accepted; inspect before retrying (metadata rollback: {rollback:?})"
+            ));
+        }
+    };
+    // Opened for a resume rather than by the chat's open path (by this
+    // acceptance, or by an earlier one that was refused): reconciled as an open
+    // is, once, by the acceptance that takes it, so background jobs a restart
+    // orphaned are reported to the run.
+    let reconcile = std::mem::take(&mut session.runner_custody.reconcile_on_acceptance);
+    drop(session);
+    // Dropped instead of released (the queued run cancelled or panicking), the
+    // lease still hands the chat's queue back to the agent's durable queue, for
+    // as long as the agent is still in this accepted run.
+    lease.hand_off_on_drop(app, chat_id, Some((&old.agent_id, record.run_generation)));
+    if reconcile && !crate::chat::delivery::report_orphaned_jobs(app, &session_arc).await {
+        // Not reported: the next acceptance that takes the chat tries again.
+        session_arc
+            .lock()
+            .await
+            .runner_custody
+            .reconcile_on_acceptance = true;
+    }
+    Ok(AcceptedOwnership {
+        record,
+        abort,
+        notify,
+        session: session_arc,
+        lease,
+    })
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Parks an accepted resume after its acceptance, before its checkout setup begins.
+    pub(super) static AFTER_RESUME_ACCEPTANCE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
+#[cfg(test)]
+static PANIC_BEFORE_RESUMED_START: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Makes the next accepted run of `agent_id` panic right before it starts.
+#[cfg(test)]
+pub(super) fn panic_before_resumed_start(agent_id: &str) {
+    PANIC_BEFORE_RESUMED_START
+        .lock()
+        .unwrap()
+        .push(agent_id.to_string());
+}
+
+#[cfg(test)]
+fn take_panic_before_resumed_start(agent_id: &str) -> bool {
+    let mut armed = PANIC_BEFORE_RESUMED_START.lock().unwrap();
+    let at = armed.iter().position(|armed| armed == agent_id);
+    at.map(|at| armed.remove(at)).is_some()
+}
+
+/// What settles an accepted resume whose task panicked.
+struct PanickedResume {
+    app: AppState,
+    agent_id: String,
+    chat_id: String,
+    generation: u64,
+    abort: Arc<AtomicBool>,
+    intent: crate::coordination::launch_intents::LaunchIntentSlot,
+}
+
+/// Runs an accepted resume's task. A panic drops the task, and with it the
+/// lease it held, before the record is settled; only a run still queued (one
+/// that never started) needs settling here.
+async fn settle_panicked_resume(
+    panicked: PanickedResume,
+    run: impl std::future::Future<Output = ()>,
+) {
+    use futures::FutureExt;
+    let failed = std::panic::AssertUnwindSafe(run)
+        .catch_unwind()
+        .await
+        .is_err();
+    if failed {
+        panicked.intent.settle().await;
+        panicked
+            .app
+            .agent_executions
+            .forget_launch_intent(&panicked.chat_id);
+        finish_resume_error(
+            &panicked.app,
+            &panicked.agent_id,
+            panicked.generation,
+            &panicked.abort,
+            "resumed run panicked before it started; inspect the child before retrying".into(),
+            false,
+        )
+        .await;
+    }
+}
+
+/// Gives up the accepted run's ownership of its child before its record is
+/// settled, so a parent acting on the settlement finds the child free.
+async fn release_ownership(
+    app: &AppState,
+    agent_id: &str,
+    chat_id: &str,
+    lease: &mut Option<RunnerLeaseGuard>,
+) {
+    if let Some(mut lease) = lease.take() {
+        // What reached the chat while it was owned goes to the agent's queue: an
+        // accepted lease carries its hand-back; any other hands the chat to the
+        // agent's run as it is now.
+        if !lease.hands_back() {
+            let generation = app
+                .agents
+                .get_any(agent_id)
+                .await
+                .map(|record| record.run_generation)
+                .unwrap_or(u64::MAX);
+            lease.hand_off_on_drop(app, chat_id, Some((agent_id, generation)));
+        }
+        lease.release_and_hand_back().await;
+    }
+}
+
+/// Starts the accepted run on the session it owns. The run's history is the
+/// child's history as it is now, with everything that landed in it since
+/// acceptance, followed by the continuation and the mail drained for it.
+#[allow(clippy::too_many_arguments)]
+async fn start_owned_session(
+    app: &AppState,
+    session_arc: &Arc<AMutex<crate::chat::types::ChatSession>>,
     config: &SubchatConfig,
     source: &Path,
-    expected_session: Option<&Arc<AMutex<crate::chat::types::ChatSession>>>,
-    expected_revision: Option<&str>,
-    start: bool,
-    held_transition: Option<&crate::chat::worktree_lifecycle::AttachmentTransitionGuard>,
-) -> Result<Option<RunnerLeaseGuard>, String> {
-    let chat_id = &trajectory.thread.id;
-    let mut runner_guard = None;
-    if let Some(expected) = expected_session {
-        let acquired;
-        let _transition = match held_transition {
-            Some(transition) if transition.is_for(expected) => transition,
-            Some(_) => return Err("Resume attachment guard does not match child session".into()),
-            None => {
-                acquired = crate::chat::worktree_lifecycle::try_transition_lock(expected)?;
-                &acquired
-            }
-        };
-        let (saved_source, requests, aborted, interrupted) = {
-            let session = expected.lock().await;
-            (
-                crate::coordination::scope::session_source_root(&session),
-                session.recent_request_ids.clone(),
-                session.abort_flag.load(Ordering::Acquire),
-                session.user_interrupt_flag.load(Ordering::Acquire),
-            )
-        };
-        if saved_source
-            .as_ref()
-            .is_some_and(|saved| dunce::canonicalize(saved).ok().as_deref() != Some(source))
-        {
-            return Err("saved child session does not match accepted project scope".into());
-        }
-        let sessions = app
-            .chat
-            .sessions
-            .try_read()
-            .map_err(|_| "child session registry busy; retry resume")?;
-        if !sessions
-            .get(chat_id)
-            .is_some_and(|session| Arc::ptr_eq(expected, session))
-        {
-            return Err("child session changed while resume was queued".into());
-        }
-        let mut session = expected
-            .try_lock()
-            .map_err(|_| "child session busy; retry resume")?;
-        if Some(resume_session_revision(&session)?.as_str()) != expected_revision {
-            return Err("child session was edited while resume was queued".into());
-        }
-        if crate::coordination::scope::session_source_root(&session) != saved_source
-            || session.recent_request_ids != requests
-            || session.abort_flag.load(Ordering::Acquire) != aborted
-            || session.user_interrupt_flag.load(Ordering::Acquire) != interrupted
-        {
-            return Err("child session scope changed or resume was cancelled".into());
-        }
-        if start {
-            runner_guard = Some(RunnerLeaseGuard::claim(expected, &mut session, config)?);
-        }
-        session.work_project_root = Some(source.to_path_buf());
-        session.thread.autonomous_no_confirm &= config.autonomous_no_confirm;
-        session.thread.auto_approve_editing_tools &= config.auto_approve_editing_tools;
-        session.thread.auto_approve_dangerous_commands &= config.auto_approve_dangerous_commands;
-        if let Some(accepted) = &config.parent_inherited_launch {
-            session.thread.allow_mcp_tools &= accepted.allow_mcp_tools;
-            session.thread.allow_skills_tools &= accepted.allow_skills_tools;
-        }
-        session.thread.worktree = config.worktree.clone();
-        if start {
-            // Resuming appends a continuation to the saved history; it is not a
-            // history reset. Old runners never used the developer-input layout.
-            if session.thread.sent_provider_history.is_none() {
-                session.thread.codex_developer_instructions = false;
-            }
-            session.mirror_runner_messages(messages.to_vec());
-            session.refresh_runner_history()?;
-            session.increment_version();
-            session.set_runtime_state(crate::chat::types::SessionState::Generating, None);
-        } else {
-            session.increment_version();
-        }
-    } else {
-        let mut thread = trajectory.thread.clone();
-        if start && thread.sent_provider_history.is_none() {
-            thread.codex_developer_instructions = false;
-        }
-        thread.autonomous_no_confirm &= config.autonomous_no_confirm;
-        thread.auto_approve_editing_tools &= config.auto_approve_editing_tools;
-        thread.auto_approve_dangerous_commands &= config.auto_approve_dangerous_commands;
-        if let Some(accepted) = &config.parent_inherited_launch {
-            thread.allow_mcp_tools &= accepted.allow_mcp_tools;
-            thread.allow_skills_tools &= accepted.allow_skills_tools;
-        }
-        thread.worktree = config.worktree.clone();
-        let mut session = crate::chat::types::ChatSession::new_with_trajectory(
-            chat_id.clone(),
-            messages.to_vec(),
-            thread,
-            trajectory.created_at.clone(),
-            trajectory.wake_up_at,
-            trajectory.waiting_for_card_ids.clone(),
-            trajectory.goal.clone(),
+    continuation: &Continuation,
+    followups: &[PendingDelivery],
+    used_steps: usize,
+    step_budget: usize,
+    unlimited: bool,
+) -> Result<(Vec<ChatMessage>, usize), String> {
+    let chat_id = config
+        .chat_id
+        .as_deref()
+        .ok_or("child chat id unavailable")?;
+    let _transition = crate::chat::worktree_lifecycle::transition_lock(session_arc).await;
+    let mut session = session_arc.lock().await;
+    if !owns_child_session(app, chat_id, session_arc, &session, config) {
+        return Err(
+            "the child session accepted for this run lost its owner before the run started".into(),
         );
-        session.work_project_root = Some(source.to_path_buf());
-        trajectory.bind_resumed_session(&mut session);
-        session.set_goal_ledger(trajectory.goal_ledger.clone());
-        session.goal_verification_blocked_until_ms = trajectory.goal_verification_blocked_until_ms;
-        session.increment_version();
-        let session = Arc::new(AMutex::new(session));
-        let _transition = crate::chat::worktree_lifecycle::try_transition_lock(&session)?;
-        let mut sessions = app.chat.sessions.write().await;
-        if sessions.contains_key(chat_id) {
-            return Err("child session appeared while resume was queued".into());
-        }
-        if start {
-            let mut guarded = session.lock().await;
-            runner_guard = Some(RunnerLeaseGuard::claim(&session, &mut guarded, config)?);
-            guarded.set_runtime_state(crate::chat::types::SessionState::Generating, None);
-        }
-        sessions.insert(chat_id.clone(), session);
     }
-    Ok(runner_guard)
+    let current = crate::chat::trajectories::LoadedTrajectory::from_live(&session);
+    let remaining = remaining_goal_steps(&current, used_steps, step_budget, unlimited)?;
+    let messages = continuation_messages(&session.messages, continuation, followups)?;
+    session.work_project_root = Some(source.to_path_buf());
+    session.thread.autonomous_no_confirm &= config.autonomous_no_confirm;
+    session.thread.auto_approve_editing_tools &= config.auto_approve_editing_tools;
+    session.thread.auto_approve_dangerous_commands &= config.auto_approve_dangerous_commands;
+    if let Some(accepted) = &config.parent_inherited_launch {
+        session.thread.allow_mcp_tools &= accepted.allow_mcp_tools;
+        session.thread.allow_skills_tools &= accepted.allow_skills_tools;
+    }
+    session.thread.worktree = config.worktree.clone();
+    // Resuming appends a continuation to the saved history; it is not a
+    // history reset. Old runners never used the developer-input layout.
+    if session.thread.sent_provider_history.is_none() {
+        session.thread.codex_developer_instructions = false;
+    }
+    session.mirror_runner_messages(messages.clone());
+    // The run answers what landed in the chat since acceptance, as a turn
+    // started on the chat itself would.
+    session.clear_delivery_wake_sources();
+    session.refresh_runner_history()?;
+    session.increment_version();
+    session.set_runtime_state(crate::chat::types::SessionState::Generating, None);
+    Ok((messages, remaining))
 }
 
 fn reconcile_resume_tool_pairs(
@@ -5258,6 +5512,7 @@ fn fallback_failed_record(agent_id: String, req: SpawnRequest, error: String) ->
         followups: Vec::new(),
         delivery_ids: Vec::new(),
         dropped_deliveries: Vec::new(),
+        cancelled_deliveries: Default::default(),
         completion_push: req.completion_push,
         completion_message_id: None,
         completion_pushed_at: None,

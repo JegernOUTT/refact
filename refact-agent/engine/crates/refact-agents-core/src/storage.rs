@@ -964,6 +964,7 @@ mod tests {
             followups: Vec::new(),
             delivery_ids: Vec::new(),
             dropped_deliveries: Vec::new(),
+            cancelled_deliveries: Default::default(),
             model: "model".to_string(),
             model_type: None,
             current_tool: None,

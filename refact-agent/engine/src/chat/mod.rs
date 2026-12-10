@@ -146,6 +146,168 @@ mod tests;
 mod tool_call_recovery;
 mod tool_call_recovery_oss;
 pub mod tool_job_delivery;
+
+/// Named gates that hold a production path at one point, so a test can force an
+/// interleaving there. A gate is armed for one pass of one point and key (a chat
+/// id, a delivery id, a lease token); unarmed, passing it does nothing.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_gates {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::Notify;
+
+    type Gate = (Arc<Notify>, Arc<Notify>);
+
+    static GATES: Mutex<Option<HashMap<(String, String), Gate>>> = Mutex::new(None);
+
+    /// Arms `point` for `key`. The returned `entered` is notified when a path reaches it;
+    /// that path then waits until `release` is notified.
+    pub fn arm(point: &str, key: &str) -> (Arc<Notify>, Arc<Notify>) {
+        let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        GATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert((point.into(), key.into()), gate.clone());
+        gate
+    }
+
+    /// Tells a test that armed `point` for `key` that a path reached it, without
+    /// holding that path.
+    pub fn signal(point: &str, key: &str) {
+        let gate = GATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|gates| gates.remove(&(point.to_string(), key.to_string())));
+        if let Some((entered, _)) = gate {
+            entered.notify_one();
+        }
+    }
+
+    /// Holds the caller at `point` for `key` if a test armed it.
+    pub async fn pass(point: &str, key: &str) {
+        let gate = GATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|gates| gates.remove(&(point.to_string(), key.to_string())));
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
+}
+
+/// Narrow test support for the crates above core: the tool-job delivery fixtures
+/// their tests need, without exposing `tool_job_delivery` or the job runtime's
+/// internals.
+#[cfg(any(test, feature = "test-support"))]
+pub mod tool_job_test_support {
+    use std::sync::Arc;
+
+    use crate::app_state::AppState;
+    use crate::call_validation::ChatMessage;
+
+    /// Starts the completion bridge, as the first job submission does.
+    pub fn ensure_bridge(app: &AppState) {
+        super::tool_job_delivery::ensure_bridge(app);
+    }
+
+    /// Whether the job runtime still holds the terminal result of `job_id` for `chat_id`.
+    pub fn holds_terminal_result(app: &AppState, chat_id: &str, job_id: &str) -> bool {
+        app.runtime
+            .tool_jobs
+            .background_terminal_ref(chat_id, job_id)
+            .is_some()
+    }
+
+    /// A background job of `tool_name` bound to `chat_id`'s call `tool_call_id` in turn
+    /// `turn_id`, accepted without finishing; it completes with a tool message `result`
+    /// once `release` is notified. Returns the call and its receipt, as a run records them.
+    pub async fn start_background_job(
+        app: &AppState,
+        chat_id: &str,
+        tool_name: &str,
+        tool_call_id: &str,
+        turn_id: &str,
+        result: &str,
+        release: Arc<tokio::sync::Notify>,
+    ) -> Vec<ChatMessage> {
+        let binding = crate::tool_jobs::JobBinding {
+            scoped_authorization: None,
+            scope_keys: vec![],
+            chat_id: chat_id.into(),
+            tool_call_id: tool_call_id.into(),
+            tool_name: tool_name.into(),
+            model: "model".into(),
+            turn_id: turn_id.into(),
+        };
+        let result = result.to_string();
+        let receipt = app
+            .runtime
+            .tool_jobs
+            .submit_background(binding, move |_| async move {
+                release.notified().await;
+                (
+                    crate::tool_jobs::JobStatus::Succeeded,
+                    crate::tool_jobs::JobResult {
+                        had_corrections: false,
+                        messages: vec![ChatMessage::new("tool".into(), result)],
+                        context_files: vec![],
+                    },
+                )
+            })
+            .await
+            .expect("the job runtime accepts the background job");
+        let mut call = ChatMessage::new("assistant".into(), String::new());
+        call.message_id = turn_id.into();
+        call.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+            "id": tool_call_id, "type": "function",
+            "function": {"name": tool_name, "arguments": "{}"},
+        }))
+        .expect("a well-formed tool call")]);
+        vec![call, super::tool_job_delivery::receipt_message(&receipt)]
+    }
+
+    /// Source of the notice an open reports background jobs a restart orphaned with.
+    pub const ORPHAN_NOTICE_SOURCE: &str = super::tool_job_delivery::ORPHAN_NOTICE_SOURCE;
+
+    /// The call and accepted receipt of a background job of `tool_name` that this
+    /// engine does not know, as a chat saved before a restart holds them.
+    pub fn orphaned_job_messages(
+        chat_id: &str,
+        tool_name: &str,
+        tool_call_id: &str,
+        turn_id: &str,
+        job_id: &str,
+    ) -> Vec<ChatMessage> {
+        let receipt = crate::tool_jobs::JobReceipt {
+            job_id: job_id.into(),
+            binding: crate::tool_jobs::JobBinding {
+                scoped_authorization: None,
+                scope_keys: vec![],
+                chat_id: chat_id.into(),
+                tool_call_id: tool_call_id.into(),
+                tool_name: tool_name.into(),
+                model: "model".into(),
+                turn_id: turn_id.into(),
+            },
+            status: crate::tool_jobs::JobStatus::Accepted,
+            result_url: String::new(),
+            cancel_url: String::new(),
+        };
+        let mut call = ChatMessage::new("assistant".into(), String::new());
+        call.message_id = turn_id.into();
+        call.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+            "id": tool_call_id, "type": "function",
+            "function": {"name": tool_name, "arguments": "{}"},
+        }))
+        .expect("a well-formed tool call")]);
+        vec![call, super::tool_job_delivery::receipt_message(&receipt)]
+    }
+}
 pub mod tools;
 pub mod trajectories;
 pub mod trajectory_archive;

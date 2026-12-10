@@ -1113,33 +1113,41 @@ async fn capped_child_resumes_once_with_full_history_and_remaining_lifetime_budg
         .get(child_chat_id)
         .cloned()
         .unwrap();
-    let revision = crate::agents::spawn::resume_session_revision(&*live.lock().await).unwrap();
     let recovered =
         crate::agents::spawn::recover_run_config(&fixture.app, PARENT, &stopped.agent_id)
             .await
             .unwrap();
-    let source = dunce::canonicalize(&recovered.root).unwrap();
     let before = serde_json::to_value(&live.lock().await.thread).unwrap();
     assert!(!before["worktree"]["id"].as_str().unwrap().is_empty());
     let bytes = std::fs::read(saved.source_path.clone()).unwrap();
+    // Acceptance takes the child under its worktree transition lock: while a
+    // transition holds it, the resume is refused up front and changes nothing.
     let transition = crate::chat::worktree_lifecycle::try_transition_lock(&live).unwrap();
-    let error = crate::agents::spawn::install_resumed_session(
-        &fixture.app,
-        &saved,
-        &saved.messages,
-        &recovered.config,
-        &source,
-        Some(&live),
-        Some(&revision),
-        false,
-        None,
+    let error = crate::agents::spawn::resume_capped_agent(
+        fixture.app.clone(),
+        PARENT,
+        &stopped.agent_id,
+        20,
+        latest.change_seq,
     )
     .await
     .unwrap_err();
-    assert!(error.contains("transition in progress"));
+    assert!(error.contains("transition in progress"), "{error}");
     assert_eq!(
         serde_json::to_value(&live.lock().await.thread).unwrap(),
         before
+    );
+    assert!(!live.lock().await.has_runner_lease());
+    assert_eq!(
+        fixture
+            .app
+            .agents
+            .get(PARENT, &stopped.agent_id)
+            .await
+            .unwrap()
+            .change_seq,
+        latest.change_seq,
+        "a refused acceptance leaves the record as inspected"
     );
     assert_eq!(std::fs::read(&saved.source_path).unwrap(), bytes);
     assert_eq!(
@@ -1155,30 +1163,6 @@ async fn capped_child_resumes_once_with_full_history_and_remaining_lifetime_budg
         .unwrap(),
         "first edit\n"
     );
-    let foreign = Arc::new(Mutex::new(crate::chat::types::ChatSession::new(
-        "foreign".into(),
-    )));
-    let foreign_transition =
-        crate::chat::worktree_lifecycle::try_transition_lock(&foreign).unwrap();
-    let error = crate::agents::spawn::install_resumed_session(
-        &fixture.app,
-        &saved,
-        &saved.messages,
-        &recovered.config,
-        &source,
-        Some(&live),
-        Some(&revision),
-        false,
-        Some(&foreign_transition),
-    )
-    .await
-    .unwrap_err();
-    assert!(error.contains("guard does not match"));
-    assert_eq!(
-        serde_json::to_value(&live.lock().await.thread).unwrap(),
-        before
-    );
-    drop(foreign_transition);
     drop(transition);
     let resumed = crate::agents::spawn::resume_capped_agent(
         fixture.app.clone(),
@@ -2663,12 +2647,14 @@ async fn queued_resume_revalidates_scope_history_and_pause_without_dispatch() {
             .await
             .insert(parent_id.into(), parent.clone());
         let attempts = Arc::new(AtomicUsize::new(0));
+        let dispatched_with = Arc::new(std::sync::Mutex::new(Vec::<ChatMessage>::new()));
         let _runner = crate::agents::spawn::install_test_runner({
-            let attempts = attempts.clone();
+            let (attempts, dispatched_with) = (attempts.clone(), dispatched_with.clone());
             Arc::new(move |gcx, messages, config| {
-                let attempts = attempts.clone();
+                let (attempts, dispatched_with) = (attempts.clone(), dispatched_with.clone());
                 Box::pin(async move {
                     attempts.fetch_add(1, Ordering::SeqCst);
+                    *dispatched_with.lock().unwrap() = messages.clone();
                     let app = AppState::from_gcx(gcx.clone()).await;
                     let id = config.chat_id.as_ref().unwrap();
                     let session = app.chat.sessions.read().await.get(id).cloned().unwrap();
@@ -2778,8 +2764,17 @@ async fn queued_resume_revalidates_scope_history_and_pause_without_dispatch() {
             "{mutation}: {:?}",
             terminal.error
         );
-        assert_eq!(attempts.load(Ordering::SeqCst), 1, "{mutation}");
+        // The accepted run owns the child: what lands in its history while the
+        // run waits is the run's input, not a reason to refuse it. A changed
+        // scope, a lost registration and a paused goal still refuse it.
+        let dispatched = if mutation == "session" { 2 } else { 1 };
+        assert_eq!(attempts.load(Ordering::SeqCst), dispatched, "{mutation}");
         if mutation == "session" {
+            assert!(dispatched_with
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.content.content_text_only() == "new user edit"));
             assert!(session
                 .lock()
                 .await

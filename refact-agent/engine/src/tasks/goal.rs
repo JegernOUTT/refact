@@ -327,6 +327,12 @@ fn recover_replayed_controls(
         parse_reconstruction_report, ActiveContextError, ReconstructionMetadata,
     };
 
+    // A runner owns this chat's history: rewriting it under the runner would
+    // invalidate the run's history custody. The repair waits until it lets go.
+    if session.has_runner_lease() {
+        return Ok(false);
+    }
+
     if !matches!(
         active_context(&session.messages),
         Err(ActiveContextError::InvalidPayload(ref reason))
@@ -3912,6 +3918,19 @@ mod tests {
             TaskGoalSessionEpoch::state(&*stale.lock().await).unwrap(),
             stale_state
         );
+        let (mut owned, owned_controls) = replayed_session(&owner);
+        let lease = owned
+            .claim_runner(
+                "replay-repair-runner".into(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .unwrap();
+        let original = serde_json::to_value(&owned.messages).unwrap();
+        assert!(!recover_replayed_controls(&mut owned, &owned_controls).unwrap());
+        assert_eq!(serde_json::to_value(&owned.messages).unwrap(), original);
+        owned.release_runner(&lease);
+        assert!(recover_replayed_controls(&mut owned, &owned_controls).unwrap());
+        assert!(active_context(&owned.messages).is_ok());
         let (mut corrupted, corrupted_controls) = replayed_session(&owner);
         corrupted.messages[1].role = "user".into();
         let original = serde_json::to_value(&corrupted.messages).unwrap();
