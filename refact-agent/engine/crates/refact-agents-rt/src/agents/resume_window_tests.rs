@@ -2145,3 +2145,96 @@ async fn a_cancellation_whose_chat_was_replaced_before_it_took_the_lock_looks_ag
     );
     assert!(cancelled.is_ok(), "{cancelled:?}");
 }
+
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn a_delivery_only_the_saved_chat_still_lists_is_cancelled_and_never_delivered_on_reopen() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "saved-queue-cancel-parent";
+    install_parent(&fixture, parent_id).await;
+    let _child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let chat = completed.child_chat_id.clone().unwrap();
+    // A quiet delivery waits in the chat's own queue behind a turn's draft; the
+    // agent holds no copy of it.
+    let queued = quiet("Saved-queue delivery.");
+    session.lock().await.draft_message =
+        Some(ChatMessage::new("assistant".into(), "Drafting.".into()));
+    let outcome = bounded(
+        "the delivery",
+        crate::chat::delivery::deliver_to_chat(app.clone(), &chat, queued.clone()),
+    )
+    .await;
+    assert!(
+        matches!(outcome, Ok(refact_chat_api::DeliveryOutcome::Queued)),
+        "{outcome:?}"
+    );
+    assert!(!app.agents.holds_delivery(&completed.agent_id, &queued.id).await);
+    // The chat is saved with it queued, then unloaded: the saved queue is its only copy.
+    let snapshot = {
+        let live = session.lock().await;
+        crate::chat::trajectories::trajectory_snapshot_from_session(&live)
+    };
+    crate::chat::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot)
+        .await
+        .unwrap();
+    app.chat.sessions.write().await.remove(&chat);
+    drop(session);
+    let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), &chat)
+        .await
+        .expect("the chat was saved");
+    assert!(saved
+        .pending_deliveries
+        .iter()
+        .any(|pending| pending.id == queued.id));
+
+    // No open delivers what the saved queue lists, so the cancellation stands,
+    // and tombstones it.
+    let cancelled = bounded(
+        "the cancellation",
+        crate::chat::delivery::update_pending_delivery_in_chat(
+            app.clone(),
+            &chat,
+            &queued.id,
+            None,
+            true,
+        ),
+    )
+    .await;
+    assert!(cancelled.is_ok(), "{cancelled:?}");
+    assert!(
+        app.agents
+            .is_delivery_cancelled(&completed.agent_id, &queued.id)
+            .await
+    );
+
+    // Reopened, the chat neither queues nor lands it, and a replay of it is refused.
+    assert_eq!(
+        crate::chat::session_runtime::restore_session_if_trajectory_exists(
+            app.clone(),
+            &app.chat.sessions,
+            &chat,
+        )
+        .await,
+        crate::chat::session_runtime::SessionRestore::Open
+    );
+    let reopened = session_of(&app, &chat).await;
+    let replayed = bounded(
+        "the replay",
+        crate::chat::delivery::deliver_to_chat(app.clone(), &chat, queued.clone()),
+    )
+    .await;
+    assert!(
+        matches!(replayed, Ok(refact_chat_api::DeliveryOutcome::Duplicate) | Err(_)),
+        "{replayed:?}"
+    );
+    let mut live = reopened.lock().await;
+    live.drain_pending_deliveries();
+    assert!(!has_text(&live.messages, "Saved-queue delivery."));
+    assert!(!live
+        .pending_deliveries
+        .iter()
+        .any(|pending| pending.id == queued.id));
+}
