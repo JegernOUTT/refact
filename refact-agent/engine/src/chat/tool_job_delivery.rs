@@ -850,7 +850,18 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn deferred_freshness_inspection_ignores_unrelated_customization_invalidation() {
         let chat = "unrelated-customization-during-inspection";
-        let (_temp, app, _session, receipt) = policy_fixture(chat).await;
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        // The invalidation's reload of the cleared registry is a later publication of its own,
+        // and one that lands inside the retry rightly withholds the result. Hold it, so the
+        // invalidation is the only change this inspection sees.
+        let scope = {
+            let live = session.lock().await;
+            crate::yaml_configs::mode_scope::ScopeBinding::of(&live).resolve(&app.gcx)
+        };
+        let reload = crate::yaml_configs::customization_registry::tests::hold_registry_loads(
+            &app.gcx,
+            scope.root().expect("the fixture is project-scoped"),
+        );
         let gcx = app.gcx.clone();
         let _reset = HookReset;
         BEFORE_INSPECTION_COMMIT.with(|hook| {
@@ -865,6 +876,7 @@ pub(crate) mod tests {
             .expect("unrelated customization invalidation must not hide a retained result");
         assert_eq!(snapshot.snapshot.result.unwrap().messages[0].content.content_text_only(),
             "native race result");
+        reload.close();
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -2382,14 +2394,13 @@ pub(crate) mod tests {
         runtime.shutdown().await;
     }
 
+    /// Waits until the job's terminal result is acknowledged. A job that has not finished has no
+    /// pending terminal either, so the wait starts at its terminal.
     async fn wait_for_ack(app: &AppState, chat: &str, job_id: &str) {
+        let runtime = &app.runtime.tool_jobs;
         watch(async {
-            while app
-                .runtime
-                .tool_jobs
-                .background_terminal_ref(chat, job_id)
-                .is_some()
-            {
+            runtime.wait_terminal(chat, job_id).await;
+            while runtime.background_terminal_ref(chat, job_id).is_some() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
