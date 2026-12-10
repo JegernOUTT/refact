@@ -49,6 +49,7 @@ members = [
     "crates/refact-review-core",
     "crates/refact-self-update",
     "crates/refact-privacy",
+    "crates/refact-auth-core",
     "crates/refact-agents-rt",
     "crates/refact-integrations-rt",
     "crates/refact-features",

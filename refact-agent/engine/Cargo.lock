@@ -5158,6 +5158,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "refact-auth-core"
+version = "0.1.0"
+
+[[package]]
 name = "refact-browser"
 version = "0.1.0"
 dependencies = [
