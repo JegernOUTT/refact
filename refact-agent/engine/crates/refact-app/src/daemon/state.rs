@@ -112,6 +112,8 @@ pub struct DaemonState {
     pub update_check_cache:
         Mutex<Option<(std::time::Instant, refact_self_update::UpdateCheckInfo)>>,
     pub update_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Requests the daemon's HTTP server is handling; its shutdown drain waits for them.
+    pub(crate) requests_in_flight: Arc<super::server::RequestsInFlight>,
     shutdown_tx: broadcast::Sender<String>,
     shutdown_requested: AtomicBool,
 }
@@ -327,6 +329,7 @@ impl DaemonState {
             runtime_stage_key: Mutex::new(None),
             update_check_cache: Mutex::new(None),
             update_task: Mutex::new(None),
+            requests_in_flight: Arc::default(),
             shutdown_tx,
             shutdown_requested: AtomicBool::new(false),
         })
