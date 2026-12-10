@@ -1870,3 +1870,278 @@ async fn a_cancellation_crossing_the_continue_of_an_unloaded_child_never_succeed
     let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
     assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
 }
+
+
+/// A copy of follow-up input sent again without a wake, as a replay of it is.
+fn quiet(text: &str) -> PendingDelivery {
+    PendingDelivery::new(
+        vec![ChatMessage::new("user".into(), text.into())],
+        PushMode::Append,
+        "test",
+        false,
+    )
+}
+
+/// Unloads the stopped child's chat as the idle cleanup does, once what it
+/// holds is saved.
+async fn unload(app: &AppState, chat: &str, session: Arc<Mutex<ChatSession>>) {
+    crate::chat::trajectories::wait_live_writer_for_test(app, &session).await;
+    idle_for_cleanup(&mut *session.lock().await);
+    assert!(
+        crate::chat::session_runtime::cleanup_idle_session_for_test(app.clone(), chat, session)
+            .await,
+        "the stopped child's chat was unloaded"
+    );
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn a_cancellation_that_found_the_chat_unloaded_is_not_outrun_by_a_copy_in_its_reopened_chat(
+) {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "cancel-vs-reopen-parent";
+    install_parent(&fixture, parent_id).await;
+    let _child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let chat = completed.child_chat_id.clone().unwrap();
+    // Follow-up input waits in the stopped agent's queue, and its chat is not loaded.
+    let followup = quiet("Cancelled follow-up.");
+    app.agents
+        .enqueue_agent_message(&completed.agent_id, followup.clone())
+        .await
+        .unwrap();
+    unload(&app, &chat, session).await;
+
+    // A cancellation from the chat found no session there and is held before
+    // its registry transaction.
+    let (entered, release) = refact_agents_core::registry::cancel_gate::arm(&followup.id);
+    let cancel = tokio::spawn({
+        let (app, chat, id) = (app.clone(), chat.clone(), followup.id.clone());
+        async move {
+            crate::chat::delivery::update_pending_delivery_in_chat(app, &chat, &id, None, true)
+                .await
+        }
+    });
+    bounded(
+        "the cancellation reached its transaction",
+        entered.notified(),
+    )
+    .await;
+
+    // The chat is opened without continuing the run. While a turn's draft keeps
+    // its append boundary closed, a quiet copy of the follow-up reaches it.
+    assert_eq!(
+        crate::chat::session_runtime::restore_session_if_trajectory_exists(
+            app.clone(),
+            &app.chat.sessions,
+            &chat,
+        )
+        .await,
+        crate::chat::session_runtime::SessionRestore::Open
+    );
+    let reopened = session_of(&app, &chat).await;
+    reopened.lock().await.draft_message =
+        Some(ChatMessage::new("assistant".into(), "Drafting.".into()));
+    let (waits, _) = crate::chat::test_gates::arm("admission_waits_for_cancellation", &chat);
+    let resend = tokio::spawn({
+        let (app, chat, copy) = (app.clone(), chat.clone(), followup.clone());
+        async move { crate::chat::delivery::deliver_to_chat(app, &chat, copy).await }
+    });
+    // The copy was admitted, or waits for the cancellation it would outrun.
+    bounded("the copy was admitted or waits", async {
+        while !resend.is_finished() {
+            if tokio::time::timeout(Duration::from_millis(5), waits.notified())
+                .await
+                .is_ok()
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    release.notify_one();
+    let cancelled = bounded("the cancellation ended", cancel).await.unwrap();
+    let resent = bounded("the copy's delivery ended", resend).await.unwrap();
+
+    // The turn ends: the chat's boundary opens and its queue drains.
+    {
+        let mut live = reopened.lock().await;
+        live.draft_message = None;
+        live.drain_pending_deliveries();
+    }
+    let live = reopened.lock().await;
+    let held = has_text(&live.messages, "Cancelled follow-up.")
+        || live
+            .pending_deliveries
+            .iter()
+            .any(|pending| pending.id == followup.id);
+    assert!(
+        cancelled.is_err() || !held,
+        "the cancellation succeeded, yet the reopened chat holds the follow-up (copy: {resent:?})"
+    );
+    // The cancellation looked first, and decided: the copy was refused.
+    assert!(cancelled.is_ok(), "{cancelled:?}");
+    assert!(
+        matches!(resent, Ok(refact_chat_api::DeliveryOutcome::Duplicate)),
+        "{resent:?}"
+    );
+    assert!(
+        !app.agents
+            .holds_delivery(&completed.agent_id, &followup.id)
+            .await
+    );
+}
+
+/// The stopped child's follow-up also reached its chat as a quiet copy, which
+/// landed there; the chat is then left loaded, or unloaded once saved.
+async fn a_follow_up_that_landed_in_the_chat_is_not_cancelled(unloaded: bool) {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = if unloaded {
+        "landed-unloaded-cancel-parent"
+    } else {
+        "landed-loaded-cancel-parent"
+    };
+    install_parent(&fixture, parent_id).await;
+    let _child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let chat = completed.child_chat_id.clone().unwrap();
+    let followup = quiet("Landed follow-up.");
+    app.agents
+        .enqueue_agent_message(&completed.agent_id, followup.clone())
+        .await
+        .unwrap();
+    let landed = bounded(
+        "the copy's delivery",
+        crate::chat::delivery::deliver_to_chat(app.clone(), &chat, followup.clone()),
+    )
+    .await;
+    assert!(
+        matches!(landed, Ok(refact_chat_api::DeliveryOutcome::Delivered)),
+        "{landed:?}"
+    );
+    assert!(has_text(&session.lock().await.messages, "Landed follow-up."));
+    if unloaded {
+        // The chat is saved as it stands, then unloaded.
+        let (thread, messages) = {
+            let live = session.lock().await;
+            (live.thread.clone(), live.messages.clone())
+        };
+        app.chat.sessions.write().await.remove(&chat);
+        drop(session);
+        crate::chat::trajectories::save_trajectory_as_checked(app.gcx.clone(), &thread, &messages)
+            .await
+            .unwrap();
+        let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), &chat)
+            .await
+            .expect("the chat was saved");
+        assert!(has_text(&saved.messages, "Landed follow-up."));
+    } else {
+        drop(session);
+    }
+
+    let cancelled = bounded(
+        "the cancellation",
+        crate::chat::delivery::update_pending_delivery_in_chat(
+            app.clone(),
+            &chat,
+            &followup.id,
+            None,
+            true,
+        ),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "a cancellation succeeded for a delivery that already landed in the chat (unloaded: {unloaded})"
+    );
+    // The refusal changed nothing.
+    assert!(
+        !app.agents
+            .is_delivery_cancelled(&completed.agent_id, &followup.id)
+            .await
+    );
+    assert!(
+        app.agents
+            .holds_delivery(&completed.agent_id, &followup.id)
+            .await
+    );
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn a_cancellation_refuses_a_follow_up_that_already_landed_in_the_loaded_chat() {
+    a_follow_up_that_landed_in_the_chat_is_not_cancelled(false).await;
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn a_cancellation_refuses_a_follow_up_that_already_landed_in_the_saved_chat() {
+    a_follow_up_that_landed_in_the_chat_is_not_cancelled(true).await;
+}
+
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn a_cancellation_whose_chat_was_replaced_before_it_took_the_lock_looks_again() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "cancel-vs-replaced-parent";
+    install_parent(&fixture, parent_id).await;
+    let _child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let chat = completed.child_chat_id.clone().unwrap();
+    let followup = quiet("Replaced follow-up.");
+    app.agents
+        .enqueue_agent_message(&completed.agent_id, followup.clone())
+        .await
+        .unwrap();
+
+    // A cancellation found the chat's session and waits for its lock.
+    let mut found = session.lock().await;
+    let (waiting, _) = crate::chat::test_gates::arm("delivery_update_waits", &chat);
+    let cancel = tokio::spawn({
+        let (app, chat, id) = (app.clone(), chat.clone(), followup.id.clone());
+        async move {
+            crate::chat::delivery::update_pending_delivery_in_chat(app, &chat, &id, None, true)
+                .await
+        }
+    });
+    bounded("the cancellation waits for the chat", waiting.notified()).await;
+    // Meanwhile that session closes, and the chat reopens as one that still
+    // queues a copy of the follow-up (as a restore of a saved queue would).
+    found.close_event_channel();
+    let mut replacement = ChatSession::new(chat.clone());
+    replacement.draft_message = Some(ChatMessage::new("assistant".into(), "Drafting.".into()));
+    assert_eq!(
+        replacement.enqueue_delivery(followup.clone()).unwrap(),
+        crate::chat::types::DeliveryOutcome::Queued
+    );
+    let replacement = Arc::new(Mutex::new(replacement));
+    app.chat
+        .sessions
+        .write()
+        .await
+        .insert(chat.clone(), replacement.clone());
+    drop(found);
+    let cancelled = bounded("the cancellation ended", cancel).await.unwrap();
+
+    // The reopened chat's turn ends and its queue drains.
+    {
+        let mut live = replacement.lock().await;
+        live.draft_message = None;
+        live.drain_pending_deliveries();
+    }
+    let live = replacement.lock().await;
+    let held = has_text(&live.messages, "Replaced follow-up.")
+        || live
+            .pending_deliveries
+            .iter()
+            .any(|pending| pending.id == followup.id);
+    assert!(
+        cancelled.is_err() || !held,
+        "the cancellation succeeded, yet the chat's current session holds the follow-up"
+    );
+    assert!(cancelled.is_ok(), "{cancelled:?}");
+}

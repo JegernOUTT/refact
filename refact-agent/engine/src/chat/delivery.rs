@@ -378,8 +378,10 @@ async fn deliver_to_chat_internal_body(
             barrier.0.notify_one();
             barrier.1.notified().await;
         }
-        // Checked before the reply's own lock: a cancellation of a loaded chat
-        // also marks the chat itself, which the enqueue below then refuses.
+        // Checked before the reply's own lock, once any cancellation of it still
+        // deciding ended: a cancellation of a loaded chat also marks the chat
+        // itself, which the enqueue below then refuses.
+        await_deciding_cancellation(&app, chat_id, cancel_arbiter.as_deref(), &delivery_id).await;
         let cancelled = match cancel_arbiter.as_deref() {
             Some(agent_id) => app.agents.is_delivery_cancelled(agent_id, &delivery_id).await,
             None => false,
@@ -410,8 +412,9 @@ async fn deliver_to_chat_internal_body(
         )
         .await
     } else {
+        await_deciding_cancellation(&app, chat_id, cancel_arbiter.as_deref(), &delivery_id).await;
         let mut session = session_arc.lock().await;
-        let mut owner = accept_session_owner()?;
+        let owner = accept_session_owner()?;
         if reroutable && session.has_runner_lease() {
             // The runner that owns the chat owns its inbound mail: the delivery
             // goes to that runner's durable, cancellable queue, not its history.
@@ -438,15 +441,18 @@ async fn deliver_to_chat_internal_body(
             // A runner without an agent queue (a tool's own subchat) keeps the
             // chat's queue, as before.
             session = session_arc.lock().await;
-            owner = accept_session_owner()?;
+        } else {
+            drop(owner);
         }
-        let _owner = owner;
-        // Checked under the chat's lock, which a cancellation holds across its
-        // registry transaction: one cancelled for good is refused here.
+        // Checked under the chat's lock, which a cancellation of a loaded chat
+        // holds across its registry transaction, once any cancellation still
+        // deciding ended (above): one cancelled for good is refused here.
         let cancelled = match cancel_arbiter.as_deref() {
             Some(agent_id) => app.agents.is_delivery_cancelled(agent_id, &delivery_id).await,
             None => false,
         };
+        // The committed owner is pinned for the enqueue alone, never across an await.
+        let _owner = accept_session_owner()?;
         Ok(enqueue(&mut session, delivery, cancelled))
     };
     let (accepted, status, wake, should_start_processor, processor_running, queue_notify) = accepted_reply?;
@@ -479,6 +485,33 @@ async fn deliver_to_chat_internal_body(
     })
 }
 
+/// Lets a cancellation of `delivery_id` that is still deciding end before the
+/// admission decides on its own (`begin_delivery_cancellation`): one that found
+/// the agent's chat unloaded never sees a session opened after its look, so
+/// the admission to that session waits, and then meets the tombstone under the
+/// chat's lock. Never awaited under that lock, which a cancellation of a loaded
+/// chat takes.
+async fn await_deciding_cancellation(
+    app: &AppState,
+    chat_id: &str,
+    agent_id: Option<&str>,
+    delivery_id: &str,
+) {
+    let Some(agent_id) = agent_id else {
+        return;
+    };
+    let Some(decided) = app
+        .agents
+        .delivery_cancellation_under_way(agent_id, delivery_id)
+    else {
+        return;
+    };
+    tracing::debug!(%chat_id, %delivery_id, "admission waits for the delivery's cancellation under way");
+    #[cfg(any(test, feature = "test-support"))]
+    crate::chat::test_gates::signal("admission_waits_for_cancellation", chat_id);
+    decided.await;
+}
+
 /// Update a still-pending delivery. Runner-owned deliveries are routed to the
 /// runner first; otherwise the session's own pending queue is edited, which
 /// works while a generation is in flight.
@@ -489,16 +522,15 @@ pub async fn update_pending_delivery_in_chat(
     push: Option<PushMode>,
     cancel: bool,
 ) -> Result<(), String> {
+    if cancel {
+        if let Some(agent_id) = app.agents.find_agent_id_by_child_chat_id(chat_id).await {
+            return cancel_agent_chat_delivery(&app, chat_id, &agent_id, delivery_id).await;
+        }
+    }
     let session_arc = {
         let sessions = app.chat.sessions.read().await;
         sessions.get(chat_id).cloned()
     };
-    if cancel {
-        if let Some(agent_id) = app.agents.find_agent_id_by_child_chat_id(chat_id).await {
-            return cancel_agent_chat_delivery(&app, chat_id, &agent_id, session_arc, delivery_id)
-                .await;
-        }
-    }
     // A delivery queued in the chat itself (a runner-owned chat keeps the ones
     // made to it until its runner imports them) is edited there, even when the
     // chat's agent has a runner queue of its own.
@@ -563,62 +595,122 @@ pub async fn update_pending_delivery_in_chat(
 /// Cancels a delivery of an agent's chat wherever it is, arbitrated by the
 /// agent's registry: the id is tombstoned there durably first (with any copy of
 /// it in the agent's queue), and only then does the chat's own copy, if any, go.
-/// The chat's lock is held throughout, so no move of the chat's queue, native
-/// landing or claim of the chat comes between the two. A move interrupted
-/// earlier left either a durable copy, which the tombstone removes, or a chat
-/// copy, whose later move the tombstone refuses: whatever the interleaving, a
-/// cancellation that reports success leaves the delivery to no run.
+///
+/// The cancellation is under way (`begin_delivery_cancellation`) before it looks
+/// for the chat's session, so an admission of the delivery to a session opened
+/// after that look waits for it and then meets the tombstone. A session found
+/// loaded is locked throughout once it is checked to still be the chat's: no
+/// move of its queue, native landing or claim of the chat comes between the
+/// registry and the chat. A move interrupted earlier left either a durable copy,
+/// which the tombstone removes, or a chat copy, whose later move the tombstone
+/// refuses. A delivery that already landed in the chat, live or saved, is
+/// refused, changing nothing. Whatever the interleaving, a cancellation that
+/// reports success leaves the delivery to no run and no session of the chat.
 async fn cancel_agent_chat_delivery(
     app: &AppState,
     chat_id: &str,
     agent_id: &str,
-    session_arc: Option<Arc<AMutex<ChatSession>>>,
     delivery_id: &str,
 ) -> Result<(), String> {
-    let Some(session_arc) = session_arc else {
-        app.agents
-            .cancel_delivery(agent_id, delivery_id, false)
-            .await?;
+    let under_way = app
+        .agents
+        .begin_delivery_cancellation(agent_id, delivery_id)
+        .await;
+    for _ in 0..8 {
+        let session_arc = app.chat.sessions.read().await.get(chat_id).cloned();
+        let Some(session_arc) = session_arc else {
+            return cancel_unloaded_agent_chat_delivery(app, chat_id, agent_id, delivery_id, under_way)
+                .await;
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        crate::chat::test_gates::signal("delivery_update_waits", chat_id);
+        let deferred = {
+            let mut session = session_arc.lock().await;
+            if !app.chat.sessions.is_committed_owner(chat_id, &session_arc) {
+                // Replaced since the look (a reopen of a session closed
+                // meanwhile): the chat's current session decides; look again.
+                continue;
+            }
+            if session.delivered_delivery_ids.contains(delivery_id) {
+                return Err(format!("delivery '{delivery_id}' already delivered"));
+            }
+            let held = session
+                .pending_deliveries
+                .iter()
+                .any(|pending| pending.id == delivery_id);
+            if let Some(refusal) = session.delivery_cancel_refusal(delivery_id) {
+                return Err(refusal);
+            }
+            let deferred = held && cancels_deferred_job(&session, delivery_id);
+            match app
+                .agents
+                .cancel_delivery(agent_id, delivery_id, held)
+                .await
+            {
+                Ok(()) => {}
+                // Neither the chat nor the agent's queue holds it: the chat says what
+                // became of it (delivered here, or never known).
+                Err(error) if !held && error == "pending delivery not found" => {
+                    return session
+                        .update_pending_delivery(delivery_id, None, true)
+                        .map(|_| ());
+                }
+                Err(error) => return Err(error),
+            }
+            // The chat's own copy, if any, goes, and the chat never admits or lands
+            // the delivery again.
+            session.record_cancelled_delivery(delivery_id);
+            deferred
+        };
+        // Decided: admissions waiting for it go on, and meet the tombstone.
+        drop(under_way);
+        if deferred {
+            wake_cancelled_deferred_job(app, chat_id);
+        }
         crate::agents::delivery::publish_runner_queue(app, agent_id).await;
+        super::trajectories::maybe_save_trajectory_background(app.clone(), session_arc);
         return Ok(());
-    };
-    #[cfg(any(test, feature = "test-support"))]
-    crate::chat::test_gates::signal("delivery_update_waits", chat_id);
-    let deferred = {
-        let mut session = session_arc.lock().await;
-        let held = session
+    }
+    Err("the agent's chat kept being replaced while the delivery was being cancelled; nothing was cancelled, retry".into())
+}
+
+/// The cancellation of a delivery of an agent's chat that no session holds: none
+/// was loaded when the cancellation (already under way) looked, and an admission
+/// to one opened since waits for it. A session opened later starts from what the
+/// chat saved, which therefore decides with the registry: a delivery that landed
+/// there is refused, and so is one still queued there, which only the open chat
+/// can withdraw. Either refusal changes nothing.
+async fn cancel_unloaded_agent_chat_delivery(
+    app: &AppState,
+    chat_id: &str,
+    agent_id: &str,
+    delivery_id: &str,
+    under_way: refact_agents_core::registry::DeliveryCancellation,
+) -> Result<(), String> {
+    if let Some(saved) =
+        super::trajectories::load_trajectory_for_chat(app.gcx.clone(), chat_id).await
+    {
+        if saved.messages.iter().any(|message| {
+            refact_core::chat_types::delivery_id_of_message(message) == Some(delivery_id)
+        }) {
+            return Err(format!("delivery '{delivery_id}' already delivered"));
+        }
+        if saved
             .pending_deliveries
             .iter()
-            .any(|pending| pending.id == delivery_id);
-        if let Some(refusal) = session.delivery_cancel_refusal(delivery_id) {
-            return Err(refusal);
-        }
-        let deferred = held && cancels_deferred_job(&session, delivery_id);
-        match app
-            .agents
-            .cancel_delivery(agent_id, delivery_id, held)
-            .await
+            .any(|pending| pending.id == delivery_id)
         {
-            Ok(()) => {}
-            // Neither the chat nor the agent's queue holds it: the chat says what
-            // became of it (delivered here, or never known).
-            Err(error) if !held && error == "pending delivery not found" => {
-                return session
-                    .update_pending_delivery(delivery_id, None, true)
-                    .map(|_| ());
-            }
-            Err(error) => return Err(error),
+            return Err(format!(
+                "delivery '{delivery_id}' waits in the saved queue of chat '{chat_id}'; open the chat to cancel it"
+            ));
         }
-        // The chat's own copy, if any, goes, and the chat never admits or lands
-        // the delivery again.
-        session.record_cancelled_delivery(delivery_id);
-        deferred
-    };
-    if deferred {
-        wake_cancelled_deferred_job(app, chat_id);
     }
+    app.agents
+        .cancel_delivery(agent_id, delivery_id, false)
+        .await?;
+    // Decided: admissions waiting for it go on, and meet the tombstone.
+    drop(under_way);
     crate::agents::delivery::publish_runner_queue(app, agent_id).await;
-    super::trajectories::maybe_save_trajectory_background(app.clone(), session_arc);
     Ok(())
 }
 

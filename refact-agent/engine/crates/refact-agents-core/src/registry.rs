@@ -277,6 +277,15 @@ pub struct BackgroundAgentRegistry {
     storage_write: Mutex<()>,
     questions: QuestionRegistry,
     quarantine: Option<storage::QuarantineReport>,
+    /// Cancellations of a delivery under way on the chat side, by agent and
+    /// delivery id (`begin_delivery_cancellation`).
+    cancellations: std::sync::Mutex<HashMap<(String, String), std::sync::Weak<RwLock<()>>>>,
+}
+
+/// A cancellation of a delivery under way
+/// (`BackgroundAgentRegistry::begin_delivery_cancellation`); it ends when dropped.
+pub struct DeliveryCancellation {
+    _fence: tokio::sync::OwnedRwLockWriteGuard<()>,
 }
 
 // Publish after mutable access, while the original write lock is still held.
@@ -446,6 +455,7 @@ impl BackgroundAgentRegistry {
             storage_write: Mutex::new(()),
             questions,
             quarantine,
+            cancellations: std::sync::Mutex::new(HashMap::new()),
         }))
     }
 
@@ -2356,6 +2366,61 @@ impl BackgroundAgentRegistry {
             .is_some_and(|record| record.cancelled_deliveries.contains(id))
     }
 
+    /// Puts a cancellation of delivery `id` of agent `agent_id` under way until
+    /// the returned guard drops. A canceller that decides in steps (it looks
+    /// for the agent's chat, then runs `cancel_delivery`) takes it before its
+    /// first look: an admission of `id` that comes after that look waits for
+    /// it (`delivery_cancellation_under_way`), so it never decides on what the
+    /// cancellation has yet to decide. Cancellations of one delivery take turns.
+    pub async fn begin_delivery_cancellation(
+        &self,
+        agent_id: &str,
+        id: &str,
+    ) -> DeliveryCancellation {
+        let fence = {
+            let mut under_way = self
+                .cancellations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            under_way.retain(|_, fence| fence.strong_count() > 0);
+            let key = (agent_id.to_string(), id.to_string());
+            match under_way.get(&key).and_then(std::sync::Weak::upgrade) {
+                Some(fence) => fence,
+                None => {
+                    let fence = Arc::new(RwLock::new(()));
+                    under_way.insert(key, Arc::downgrade(&fence));
+                    fence
+                }
+            }
+        };
+        DeliveryCancellation {
+            _fence: fence.write_owned().await,
+        }
+    }
+
+    /// The end of the cancellation of delivery `id` of agent `agent_id` under
+    /// way (`begin_delivery_cancellation`), if one is: `None` when none is.
+    pub fn delivery_cancellation_under_way(
+        &self,
+        agent_id: &str,
+        id: &str,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        let fence = self
+            .cancellations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(agent_id.to_string(), id.to_string()))
+            .and_then(std::sync::Weak::upgrade)?;
+        // Free: no cancellation holds it (a waiter alone keeps it alive).
+        if fence.try_read().is_ok() {
+            return None;
+        }
+        Some(async move {
+            let fence = fence;
+            drop(fence.read().await);
+        })
+    }
+
     pub async fn enqueue_delivery_for_parent<G>(
         &self,
         chat_id: &str,
@@ -3622,6 +3687,55 @@ mod tests {
             .await
             .unwrap();
         (temp, registry)
+    }
+
+    #[tokio::test]
+    async fn an_admission_waits_for_the_cancellation_under_way_of_its_delivery() {
+        let (_temp, registry) = registry().await;
+        assert!(registry
+            .delivery_cancellation_under_way("agent", "delivery")
+            .is_none());
+        let under_way = registry
+            .begin_delivery_cancellation("agent", "delivery")
+            .await;
+        // Another delivery, or the same id of another agent, is not held back.
+        assert!(registry
+            .delivery_cancellation_under_way("agent", "other")
+            .is_none());
+        assert!(registry
+            .delivery_cancellation_under_way("other", "delivery")
+            .is_none());
+        let ended = registry
+            .delivery_cancellation_under_way("agent", "delivery")
+            .expect("the cancellation is under way");
+        tokio::pin!(ended);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(ended.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        // A second cancellation of the delivery waits its turn.
+        let second = registry.begin_delivery_cancellation("agent", "delivery");
+        tokio::pin!(second);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(second.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        drop(under_way);
+        tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the admission goes on once the cancellation ended");
+        let second = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("the next cancellation takes its turn");
+        assert!(registry
+            .delivery_cancellation_under_way("agent", "delivery")
+            .is_some());
+        drop(second);
+        assert!(registry
+            .delivery_cancellation_under_way("agent", "delivery")
+            .is_none());
     }
 
     fn request(parent_chat_id: &str) -> CreateAgentRequest {
