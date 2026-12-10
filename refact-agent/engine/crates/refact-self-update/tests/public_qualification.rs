@@ -353,7 +353,7 @@ fn duplicate_keys_are_rejected_before_typed_decode() {
 
 #[test]
 fn source_inventory_is_hash_bound_and_cannot_drop_trusted_coverage() {
-    let (mv, r, inv) = ok_case();
+    let (mv, r, _) = ok_case();
     let p = policy();
     // Different inventory bytes than the report's hash.
     let mut other = inventory();

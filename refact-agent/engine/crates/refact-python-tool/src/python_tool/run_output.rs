@@ -62,6 +62,7 @@ pub async fn run_data_files(run_dir: &Path) -> Result<Vec<PathBuf>, String> {
     bounded_files(run_dir).await
 }
 
+#[cfg(test)]
 pub async fn written_files(
     writes: &BTreeMap<String, u64>,
     captures: &BTreeMap<String, WriteOriginal>,

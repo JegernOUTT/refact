@@ -8,6 +8,7 @@ pub struct PtyHandle {
     pub master: Box<dyn MasterPty + Send>,
 }
 
+#[cfg(test)]
 pub fn default_pty_size() -> PtySize {
     pty_size(24, 80)
 }

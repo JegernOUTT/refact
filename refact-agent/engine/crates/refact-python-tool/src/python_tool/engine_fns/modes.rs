@@ -609,22 +609,6 @@ async fn resolved_overrides(
     Ok(out)
 }
 
-/// Models the saved config pins for itself, its overrides or its subchats.
-fn pinned_models(config: &Value) -> Vec<String> {
-    let mut models = Vec::new();
-    for root in [config, &config["override"]] {
-        for slot in ["default", "light", "thinking"] {
-            if let Some(m) = root["model_defaults"][slot]["model"].as_str() {
-                models.push(m.to_string());
-            }
-        }
-        if let Some(m) = root["subchat"]["model"].as_str() {
-            models.push(m.to_string());
-        }
-    }
-    models
-}
-
 async fn save_target(
     ctx: &EngineCtx,
     args: &Value,

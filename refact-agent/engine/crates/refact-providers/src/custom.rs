@@ -65,14 +65,6 @@ impl ProviderTrait for CustomProvider {
             .unwrap_or(WireFormat::OpenaiChatCompletions)
     }
 
-    fn supported_wire_formats(&self) -> Vec<WireFormat> {
-        vec![
-            WireFormat::OpenaiChatCompletions,
-            WireFormat::OpenaiResponses,
-            WireFormat::AnthropicMessages,
-        ]
-    }
-
     fn model_filter_regex(&self) -> Option<&'static str> {
         None
     }

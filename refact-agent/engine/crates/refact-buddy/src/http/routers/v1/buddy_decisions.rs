@@ -11,7 +11,6 @@ use crate::{app_state::AppState, custom_error::ScratchError};
 
 // moved to crate::chat::native_decisions
 #[doc(hidden)]
-#[allow(unused_imports)]
 pub(crate) use crate::chat::native_decisions::{decision_root, same_native_project_root};
 
 pub(crate) enum NativeRow<'a> {

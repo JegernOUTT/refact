@@ -322,19 +322,6 @@ pub fn get_provider<'a>(
         .or_else(|| catalog.values().find(|provider| provider.id == provider_id))
 }
 
-#[allow(dead_code)]
-pub fn get_model<'a>(
-    catalog: &'a ModelsDevCatalog,
-    provider_id: &str,
-    model_id: &str,
-) -> Option<&'a ModelsDevModel> {
-    let provider = get_provider(catalog, provider_id)?;
-    provider
-        .models
-        .get(model_id)
-        .or_else(|| provider.models.values().find(|model| model.id == model_id))
-}
-
 pub fn model_cost_to_pricing(model: &ModelsDevModel) -> Option<ModelPricing> {
     cost_to_pricing(model.cost.as_ref()?)
 }

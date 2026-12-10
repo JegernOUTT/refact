@@ -67,17 +67,6 @@ pub fn score_change(inputs: &RiskInputs) -> f64 {
     sigmoid(logit)
 }
 
-/// Bucket a calibrated probability into absolute tercile risk bands.
-pub fn risk_band(p: f64) -> &'static str {
-    if p < 0.33 {
-        "low"
-    } else if p < 0.66 {
-        "medium"
-    } else {
-        "high"
-    }
-}
-
 /// Lift the compact git-intel change features into the full Kamei risk vector.
 pub fn from_change_features(cf: &ChangeFeatures, nd: f64, ns: f64, exp: f64) -> RiskInputs {
     RiskInputs {

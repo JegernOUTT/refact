@@ -7,7 +7,6 @@ use refact_files::path_utils::canonicalize_normalized_path;
 use crate::customization_types::ProjectRegistry;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct RegistryCache {
     pub project_root: PathBuf,
     pub registry: ProjectRegistry,
@@ -42,10 +41,5 @@ impl RegistryCacheManager {
                 last_scan: SystemTime::now(),
             },
         );
-    }
-
-    #[allow(dead_code)]
-    pub fn remove(&mut self, project_root: &Path) {
-        self.cache.remove(project_root);
     }
 }

@@ -30,6 +30,7 @@ impl Ref {
         })
     }
 
+    #[cfg(test)]
     pub fn in_frame(frame_sequence: u64, element_sequence: u64) -> Result<Self, RefParseError> {
         if frame_sequence == 0 || element_sequence == 0 {
             return Err(RefParseError);

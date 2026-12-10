@@ -10,11 +10,12 @@ const RECENT_STATS_MIN_TAIL_BYTES: u64 = 64 * 1024;
 const RECENT_STATS_MAX_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 const RECENT_STATS_BYTES_PER_EVENT: u64 = 4 * 1024;
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn read_all_stats_events(stats_dir: &Path) -> Vec<LlmCallEvent> {
     read_stats_events_filtered(stats_dir, None, None)
 }
 
+#[cfg(test)]
 pub fn read_stats_events_filtered(
     stats_dir: &Path,
     from: Option<&str>,

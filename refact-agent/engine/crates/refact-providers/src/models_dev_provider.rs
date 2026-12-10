@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
@@ -59,11 +57,6 @@ impl ModelsDevProviderConfig {
 
     pub fn with_wire_format_override(mut self, wire_format: WireFormat) -> Self {
         self.wire_format_override = Some(wire_format);
-        self
-    }
-
-    pub fn with_user_allowed_hosts(mut self, hosts: Vec<String>) -> Self {
-        self.user_allowed_hosts = hosts;
         self
     }
 }

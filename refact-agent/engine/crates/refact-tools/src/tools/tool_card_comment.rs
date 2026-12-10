@@ -355,7 +355,6 @@ mod tests {
     use crate::tasks::comments::COMMENT_CAP;
     use crate::tasks::types::{BoardCard, TaskBoard, TaskMeta, TaskStatus};
     use crate::tools::tools_description::Tool;
-    use axum::extract::{Path, State};
     use uuid::Uuid;
 
     fn args(items: &[(&str, Value)]) -> HashMap<String, Value> {

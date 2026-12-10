@@ -163,10 +163,6 @@ pub fn supersession_confidence(sim: f64, has_reversal_signal: bool) -> f64 {
     confidence.clamp(0.0, 0.99)
 }
 
-pub fn opposing_verbs() -> &'static [(&'static str, &'static str)] {
-    OPPOSING_VERB_PAIRS
-}
-
 fn token_counts(text: &str) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for token in tokens(text) {

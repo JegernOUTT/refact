@@ -1592,18 +1592,6 @@ impl BuddyService {
         self.consume_draft(id).ok_or(DraftValidationError::NotFound)
     }
 
-    #[cfg(test)]
-    pub fn detect_and_surface(&mut self) {
-        let candidates = OpportunityDetector::new().detect(
-            &self.fact_store,
-            &self.pulse,
-            &self.opportunity_queue,
-        );
-        for (opp, cooldown_secs) in candidates {
-            self.surface_opportunity_with_cooldown(opp, cooldown_secs);
-        }
-    }
-
     pub fn update_speech(&mut self, speech: BuddySpeechItem) -> bool {
         self.update_speech_gated(speech, false)
     }
@@ -2480,23 +2468,6 @@ impl BuddyService {
             let excess = self.recent_issue_errors.len() - 200;
             self.recent_issue_errors.drain(0..excess);
         }
-    }
-
-    pub async fn append_workflow_transcript(
-        &self,
-        project_root: &std::path::Path,
-        workflow_id: &str,
-        output_summary: &str,
-        success: bool,
-    ) -> bool {
-        Self::append_workflow_transcript_to_path(
-            &self.events_tx,
-            project_root,
-            workflow_id,
-            output_summary,
-            success,
-        )
-        .await
     }
 
     pub async fn append_workflow_transcript_to_path(

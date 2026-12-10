@@ -64,12 +64,6 @@ pub fn event(
     }
 }
 
-pub fn last_is_event(messages: &[ChatMessage]) -> bool {
-    messages
-        .last()
-        .is_some_and(|message| message.role == EVENT_ROLE)
-}
-
 pub fn plan_delta(
     source: impl Into<String>,
     payload: serde_json::Value,
@@ -89,12 +83,6 @@ pub fn plan_delta_with_truncation(
         event(EventSubkind::PlanDelta, source, payload, content),
         truncation,
     )
-}
-
-pub fn bounded_plan_delta_note(
-    content: impl Into<String>,
-) -> (String, Option<PlanDeltaTruncation>) {
-    bounded_delta_note(content, MAX_PLAN_DELTA_CHARS)
 }
 
 pub fn goal_delta(
@@ -174,22 +162,6 @@ fn plan_delta_payload_with_truncation(
 
 fn truncation_marker(kept_chars: usize, original_chars: usize) -> String {
     format!("\n\n[truncated: kept {kept_chars} of {original_chars} chars]")
-}
-
-pub fn mode_switch_event(
-    source: impl Into<String>,
-    from: impl AsRef<str>,
-    to: impl AsRef<str>,
-    reason: Option<&str>,
-) -> ChatMessage {
-    let from = from.as_ref();
-    let to = to.as_ref();
-    event(
-        EventSubkind::ModeSwitch,
-        source,
-        json!({ "from": from, "to": to, "reason": reason }),
-        format!("Mode switched: {} → {}", from, to),
-    )
 }
 
 pub fn mode_switch_event_with_diff(

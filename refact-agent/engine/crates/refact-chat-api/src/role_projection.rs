@@ -118,6 +118,7 @@ pub fn checkpoint_provenance(message: &ChatMessage) -> Option<CheckpointProvenan
     serde_json::from_value(event.get("payload")?.get("checkpoint")?.clone()).ok()
 }
 
+#[cfg(test)]
 pub fn project_role(
     role: ProjectedRole,
     base: &ApprovedBase<'_>,

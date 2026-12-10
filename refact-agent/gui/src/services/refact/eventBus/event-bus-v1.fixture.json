@@ -133,7 +133,7 @@
     {
       "topic": "provider.quota",
       "scope": "project",
-      "payload": "ProviderQuotasPayload"
+      "payload": "QuotaRows"
     },
     {
       "topic": "provider.account",
@@ -148,7 +148,7 @@
     {
       "topic": "chat.thread",
       "scope": "chat",
-      "payload": "ChatThreadPayload"
+      "payload": "EventEnvelope"
     },
     {
       "topic": "chat.settings",

@@ -68,7 +68,6 @@ pub(super) async fn search(
     _config: &WebSearchConfig,
     _key: Option<&str>,
 ) -> Result<Vec<SearchResult>, String> {
-    #[allow(unused_mut)]
     let mut builder = client()?
         .get("https://api.crossref.org/works")
         .header("User-Agent", "refact-agent")

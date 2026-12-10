@@ -141,24 +141,6 @@ pub fn timed_capture_budget(plan: &FrameBurstPlan) -> Duration {
     Duration::from_millis(plan.duration_ms + plan.duration_ms.max(TIMED_CAPTURE_MIN_OVERRUN_MS))
 }
 
-pub fn capture_timed_frames(
-    plan: &FrameBurstPlan,
-    capture: impl FnMut() -> Result<Vec<u8>, String>,
-    wait_until: impl FnMut(Duration),
-) -> Result<TimedCapture, String> {
-    capture_timed_frames_within(
-        plan,
-        timed_capture_budget(plan),
-        capture_now,
-        capture,
-        wait_until,
-    )
-}
-
-fn capture_now() -> Instant {
-    Instant::now()
-}
-
 /// Schedule frames against one absolute budget, checking both before and after each wait.
 /// This cannot interrupt a synchronous capture already in progress. Frame offsets are
 /// measured at capture start; elapsed time includes capture work.

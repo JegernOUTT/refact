@@ -38,7 +38,7 @@ async fn chat_get_reports_parameters_without_pause_commands() {
 
 #[tokio::test]
 async fn chat_messages_bound_the_range() {
-    let (dir, app, _) = fixture().await;
+    let (_dir, app, _) = fixture().await;
     {
         let session = session(&app).await;
         let mut s = session.lock().await;
@@ -68,11 +68,11 @@ async fn chat_messages_bound_the_range() {
 
 #[tokio::test]
 async fn chat_messages_without_content_still_count_messages() {
-    let (dir, app, _) = fixture().await;
+    let (_dir, app, _) = fixture().await;
     {
         let session = session(&app).await;
         let mut s = session.lock().await;
-        let mut tool = message("tool", "secret text");
+        let tool = message("tool", "secret text");
         s.messages.push(tool);
     }
     let m = run(
@@ -85,7 +85,7 @@ async fn chat_messages_without_content_still_count_messages() {
 
 #[tokio::test]
 async fn chat_queue_lists_commands_and_deliveries_with_scrubbed_previews() {
-    let (dir, app, _) = fixture().await;
+    let (_dir, app, _) = fixture().await;
     {
         let session = session(&app).await;
         let mut s = session.lock().await;
@@ -93,7 +93,7 @@ async fn chat_queue_lists_commands_and_deliveries_with_scrubbed_previews() {
             "queued-1",
             json!({"content":"use api_key=sk-abcdefghijklmnopqrstuvwx please"}),
         ));
-        let mut delivered = message("user", "agent result");
+        let delivered = message("user", "agent result");
         s.pending_deliveries
             .push_back(refact_chat_api::PendingDelivery::new(
                 vec![delivered],

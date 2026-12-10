@@ -282,7 +282,7 @@ async fn knowledge_graph_hides_referenced_files_of_blocked_zones() {
 
 #[tokio::test]
 async fn enrichment_preview_needs_the_llm_budget() {
-    let (dir, app, ccx) = fixture().await;
+    let (dir, app, _) = fixture().await;
     coordination(&dir, "python_max_llm_calls: 0\n");
     let m = run(&app, "try:\n    await engine('knowledge.enrichment_preview', text='hello')\n    r = 'ran'\nexcept PermissionError as e:\n    r = str(e)\nr").await;
     assert!(

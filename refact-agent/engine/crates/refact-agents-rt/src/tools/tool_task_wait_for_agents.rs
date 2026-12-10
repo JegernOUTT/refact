@@ -186,7 +186,6 @@ pub(crate) async fn execute_task_agents_wait(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use serde_json::json;
     use std::sync::Arc;
 

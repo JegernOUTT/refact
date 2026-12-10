@@ -4103,7 +4103,6 @@ mod tests {
         width: u32,
         dpr: f64,
         revision: u64,
-        at: Instant,
     }
 
     fn run_stream(
@@ -4141,7 +4140,6 @@ mod tests {
                             width: frame.width,
                             dpr: frame.viewport.device_scale_factor,
                             revision: frame.stamp.revision,
-                            at: Instant::now(),
                         };
                         let published = identity.with_publication(
                             frame.stamp,

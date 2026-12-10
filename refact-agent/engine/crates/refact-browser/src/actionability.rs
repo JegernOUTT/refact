@@ -612,22 +612,6 @@ impl<C: Clock> ActionabilityEngine<C> {
         )
     }
 
-    pub fn execute_for<D: ActionabilityDriver>(
-        &self,
-        locator: &str,
-        action: ActionKind,
-        timeout_kind: TimeoutKind,
-        driver: &mut D,
-    ) -> Result<ActionabilitySuccess<D::Output>, ActionabilityError> {
-        self.execute_for_in_mode(
-            locator,
-            action,
-            timeout_kind,
-            ActionabilityExecutionMode::Standard,
-            driver,
-        )
-    }
-
     pub fn execute_for_in_mode<D: ActionabilityDriver>(
         &self,
         locator: &str,
@@ -645,6 +629,7 @@ impl<C: Clock> ActionabilityEngine<C> {
         )
     }
 
+    #[cfg(test)]
     pub fn execute_with_timeout<D: ActionabilityDriver>(
         &self,
         locator: &str,

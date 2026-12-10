@@ -144,29 +144,6 @@ pub fn score_file(
     base
 }
 
-pub fn kind_weight(kind: &str) -> f64 {
-    match kind {
-        "function" => 1.0,
-        "method" => 0.9,
-        "class" => 1.0,
-        "interface" => 0.9,
-        "struct" => 0.8,
-        "enum" => 0.7,
-        "type_alias" => 0.5,
-        "variable" => 0.3,
-        "constant" => 0.4,
-        _ => 0.5,
-    }
-}
-
-pub fn score_symbol(sym: &SymbolInfo, file_pagerank: f64, max_pagerank: f64) -> f64 {
-    if sym.visibility != "public" {
-        return 0.0;
-    }
-
-    normalize(file_pagerank, max_pagerank) * kind_weight(&sym.kind)
-}
-
 pub fn score_module(size: u64, cohesion: f64, min_module_size: u64) -> f64 {
     if size < min_module_size {
         0.0

@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use refact_core::chat_types::{ChatContent, ChatMessage, ContextFile, SamplingParameters};
 use refact_core::custom_error::first_n_chars;
@@ -60,15 +59,6 @@ pub fn compute_context_budget_for_image_mode(
         remaining_estimate,
         pressure,
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CompressionStrength {
-    Absent,
-    Low,
-    Medium,
-    High,
 }
 
 pub fn remove_invalid_tool_calls_and_tool_calls_results(messages: &mut Vec<ChatMessage>) {

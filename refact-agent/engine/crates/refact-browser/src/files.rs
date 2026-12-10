@@ -548,6 +548,7 @@ impl DownloadTracker {
             .map(|download| download.info.clone())
     }
 
+    #[cfg(test)]
     pub fn take_report(&self) -> Vec<DownloadInfo> {
         self.take_matching(|_| true)
     }

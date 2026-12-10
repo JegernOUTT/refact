@@ -375,6 +375,7 @@ impl ExecSpawnRequest {
         self
     }
 
+    #[cfg(test)]
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.insert(key.into(), value.into());
         self
@@ -428,11 +429,6 @@ impl ExecSpawnRequest {
 
     pub fn with_owner(mut self, owner: ExecOwnerMeta) -> Self {
         self.owner = owner.with_normalized_workspace();
-        self
-    }
-
-    pub fn with_output_limits(mut self, output_limits: ExecOutputLimits) -> Self {
-        self.output_limits = output_limits;
         self
     }
 
@@ -628,11 +624,13 @@ impl ExecProcessMeta {
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_tool_call_id(mut self, tool_call_id: impl Into<String>) -> Self {
         self.owner.tool_call_id = Some(tool_call_id.into());
         self
     }
 
+    #[cfg(test)]
     pub fn with_service_name(mut self, service_name: impl Into<String>) -> Self {
         self.owner.service_name = Some(service_name.into());
         self

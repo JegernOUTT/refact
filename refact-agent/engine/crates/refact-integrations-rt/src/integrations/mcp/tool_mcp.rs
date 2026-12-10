@@ -384,7 +384,7 @@ impl Tool for ToolMCP {
             }
         };
 
-        let mut metrics = session_metrics.lock().await;
+        let metrics = session_metrics.lock().await;
         let mut explicit_paths = Vec::new();
         explicit_argument_paths(&input_schema, &json_args, &mut explicit_paths);
         let server_name = super::mcp_interactions::server_name_from_config_path(&self.config_path);

@@ -16,7 +16,6 @@ pub mod desk_actions_batch;
 pub mod diagnostics;
 pub mod drafts;
 pub mod editorial;
-pub mod editorial_evaluation;
 pub mod event_sink;
 pub mod events;
 pub mod facts;

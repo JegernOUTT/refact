@@ -107,6 +107,7 @@ impl OperatorSignalProjection {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub fn signals_for_project(&self, project_id: &str) -> Vec<OperatorSignal> {
         self.signals_by_project
             .get(project_id)

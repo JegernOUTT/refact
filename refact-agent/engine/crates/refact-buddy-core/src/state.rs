@@ -315,6 +315,7 @@ pub fn mark_persona_cache_dirty() {
     PERSONA_CACHE_VERSION.fetch_add(1, Ordering::SeqCst);
 }
 
+#[cfg(test)]
 pub fn render_persona_block(state: &BuddyState) -> String {
     render_persona_block_with_style(state, None)
 }

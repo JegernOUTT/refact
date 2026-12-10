@@ -151,10 +151,6 @@ fn enrichment_preview<'a>(
             .output_tokens
             .fetch_add(reported.completion_tokens as u64, Ordering::AcqRel);
         let (rewritten, items) = result.map_err(EngineError::Failed)?;
-        let paths: Vec<std::path::PathBuf> = items
-            .iter()
-            .map(|i| std::path::PathBuf::from(&i.context_file.file_name))
-            .collect();
         let rows: Vec<Value> = items
             .iter()
             .map(|i| {
@@ -168,7 +164,7 @@ fn enrichment_preview<'a>(
                 })
             })
             .collect();
-        let mut output = EngineOutput::new(
+        let output = EngineOutput::new(
             json!({"query_used":query,"rewritten_text":rewritten,"items":rows}),
             format!("{} memories would be attached", rows.len()),
         );

@@ -1424,20 +1424,6 @@ mod tests {
         }
     }
 
-    fn event_message(subkind: &str, source: &str, payload: Value, content: &str) -> ChatMessage {
-        let mut extra = serde_json::Map::new();
-        extra.insert(
-            "event".to_string(),
-            json!({"subkind": subkind, "source": source, "payload": payload}),
-        );
-        ChatMessage {
-            role: "event".to_string(),
-            content: ChatContent::SimpleText(content.to_string()),
-            extra,
-            ..Default::default()
-        }
-    }
-
     fn goal_message(mode: &str, version: u32, content: &str) -> ChatMessage {
         let mut extra = serde_json::Map::new();
         extra.insert(

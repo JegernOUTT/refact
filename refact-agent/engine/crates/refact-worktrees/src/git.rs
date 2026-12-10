@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use git2::{DiffOptions, Repository, Signature, StashFlags, Status, StatusOptions, StatusShow};
+use git2::{Repository, Signature, StashFlags, Status, StatusOptions, StatusShow};
 use uuid::Uuid;
 
 use crate::types::{DirtyBaseline, WorktreeDiffFile, WorktreeDiffStats, WorktreeStatus};
@@ -1449,6 +1449,7 @@ impl DirtyWorktreeStash {
     }
 }
 
+#[cfg(test)]
 pub fn stash_dirty_worktree(
     root: &Path,
     label: &str,
@@ -2193,11 +2194,6 @@ pub fn checkout_branch(root: &Path, branch: &str) -> Result<(), String> {
     run_git(root, &["checkout", branch]).map(|_| ())
 }
 
-pub fn diff_between(root: &Path, base: &str, branch: &str) -> String {
-    let range = format!("{}...{}", base, branch);
-    run_git_lossy(root, &["diff", &range])
-}
-
 pub fn commit_all(root: &Path, message: &str) -> Result<Option<String>, String> {
     ensure_no_merge_in_progress(root, "Source worktree")?;
     let status = run_git(root, &["status", "--porcelain"])?;
@@ -2418,34 +2414,6 @@ pub fn preflight_merge_conflicts(
         },
         warnings: Vec::new(),
     })
-}
-
-#[allow(dead_code)]
-pub fn diff_head_to_workdir_as_string(
-    repository: &Repository,
-    max_size: usize,
-) -> Result<String, String> {
-    let mut diff_options = DiffOptions::new();
-    diff_options.include_untracked(true);
-    diff_options.recurse_untracked_dirs(true);
-    let head = repository
-        .head()
-        .and_then(|head_ref| head_ref.peel_to_tree())
-        .map_err(|e| format!("Failed to get HEAD tree: {}", e))?;
-    let diff = repository
-        .diff_tree_to_workdir(Some(&head), Some(&mut diff_options))
-        .map_err(|e| format!("Failed to generate diff: {}", e))?;
-    let mut diff_str = String::new();
-    diff.print(git2::DiffFormat::Patch, |_, _, line| {
-        let line_content = std::str::from_utf8(line.content()).unwrap_or("");
-        if diff_str.len() + line_content.len() < max_size {
-            diff_str.push(line.origin());
-            diff_str.push_str(line_content);
-        }
-        true
-    })
-    .map_err(|e| format!("Failed to print diff: {}", e))?;
-    Ok(diff_str)
 }
 
 #[cfg(test)]

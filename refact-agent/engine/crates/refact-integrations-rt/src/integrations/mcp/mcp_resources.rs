@@ -50,12 +50,3 @@ pub async fn remove_indexed_resources(gcx_weak: Weak<GlobalContext>, config_path
         let _ = tokio::fs::remove_file(&path).await;
     }
 }
-
-#[cfg(test)]
-pub fn resources_cache_dir(
-    cache_dir: &std::path::PathBuf,
-    config_path: &str,
-) -> std::path::PathBuf {
-    let server_name = server_name_for_path(config_path);
-    cache_dir.join("mcp_resources").join(server_name)
-}

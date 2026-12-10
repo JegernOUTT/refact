@@ -34,9 +34,7 @@ use crate::call_validation::{ChatMessage, ChatMeta};
 use crate::app_state::AppState;
 use crate::stats::event::LlmCallEvent;
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub const AUTONOMOUS_PROMPT_CAP_CHARS: usize = 8_000;
-#[cfg_attr(not(test), allow(dead_code))]
 pub const AUTONOMOUS_EVIDENCE_CAP_CHARS: usize = 24_000;
 
 const MAX_DIAGNOSTIC_EVIDENCE: usize = 20;
@@ -55,7 +53,6 @@ const MEMORY_KEY_SAVE_INSTRUCTION: &str = concat!(
     "set source_id exactly to this key."
 );
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutonomousBuddyChatSpec {
     pub workflow_id: String,
@@ -78,7 +75,6 @@ pub struct AutonomousBuddyChatSpec {
         Option<crate::buddy::workflow_deliverables::NativeCandidateBinding>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl AutonomousBuddyChatSpec {
     pub fn new(
         workflow_id: impl Into<String>,
@@ -170,7 +166,6 @@ impl AutonomousBuddyChatSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub struct AutonomousLastResult {
     pub signal_hash: String,
     pub chat_id: String,
@@ -185,7 +180,6 @@ pub struct AutonomousLastResult {
     pub preflight_fingerprint: Option<String>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl AutonomousLastResult {
     pub fn new(signal_hash: impl Into<String>, chat_id: impl Into<String>) -> Self {
         Self {
@@ -200,7 +194,6 @@ impl AutonomousLastResult {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn signal_hash<I, S>(parts: I) -> String
 where
     I: IntoIterator<Item = S>,
@@ -224,14 +217,12 @@ fn memory_key_instruction(memory_key: &str) -> String {
     )
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn default_signal_hash(workflow_id: &str, title: &str, prompt: &str, evidence: &str) -> String {
     let prompt = redact_and_cap_prompt(prompt);
     let evidence = redact_and_cap_evidence(evidence);
     signal_hash([workflow_id, title, prompt.as_str(), evidence.as_str()])
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_last_autonomous_result(raw: Option<&str>) -> Option<AutonomousLastResult> {
     let raw = raw?.trim();
     if raw.is_empty() {
@@ -245,7 +236,6 @@ pub fn parse_last_autonomous_result(raw: Option<&str>) -> Option<AutonomousLastR
     Some(parsed)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn serialize_last_autonomous_result(result: &AutonomousLastResult) -> String {
     serde_json::json!({
         "signal_hash": result.signal_hash,
@@ -259,7 +249,6 @@ pub fn serialize_last_autonomous_result(result: &AutonomousLastResult) -> String
     .to_string()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn autonomous_failure_backoff_secs(cooldown_seconds: u64, consecutive_failures: u32) -> u64 {
     let exponent = consecutive_failures.saturating_sub(1).min(6);
     let multiplier = 1u64.checked_shl(exponent).unwrap_or(64).max(1);
@@ -268,7 +257,6 @@ fn autonomous_failure_backoff_secs(cooldown_seconds: u64, consecutive_failures: 
         .min(24 * 60 * 60)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn failure_backoff_active(last: &AutonomousLastResult, cooldown_seconds: u64) -> bool {
     if last.status.as_deref() != Some("failed") {
         return false;
@@ -286,7 +274,6 @@ fn failure_backoff_active(last: &AutonomousLastResult, cooldown_seconds: u64) ->
         .unwrap_or(false)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn same_signal(ctx: &BuddyJobContext, hash: &str) -> bool {
     parse_last_autonomous_result(ctx.job_state.last_result.as_deref())
         .map(|last| {
@@ -296,7 +283,6 @@ pub fn same_signal(ctx: &BuddyJobContext, hash: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn same_signal_or_failed_backoff(
     ctx: &BuddyJobContext,
     hash: &str,
@@ -2164,12 +2150,10 @@ impl BuddyJob for BuddyModelCostOptimizerJob {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn redact_and_cap_prompt(text: &str) -> String {
     redact_and_cap_text(text, AUTONOMOUS_PROMPT_CAP_CHARS)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn redact_and_cap_evidence(text: &str) -> String {
     redact_and_cap_text(text, AUTONOMOUS_EVIDENCE_CAP_CHARS)
 }
@@ -2874,7 +2858,6 @@ pub async fn run_autonomous_buddy_chat(
     Ok(chat_id)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 async fn build_autonomous_messages(
     gcx: AppState,
     spec: &AutonomousBuddyChatSpec,
@@ -3096,7 +3079,6 @@ fn select_memory_operation_evidence(
     (evidence, remaining, invalid)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn render_autonomous_template(template: &str, spec: &AutonomousBuddyChatSpec) -> String {
     let prompt = redact_and_cap_prompt(&spec.prompt);
     let evidence = redact_and_cap_evidence(&spec.evidence);

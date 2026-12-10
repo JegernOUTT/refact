@@ -106,6 +106,7 @@ pub fn generate_claude_md(input: &ClaudeMdInput) -> String {
     cap_marked_block(lines, 200)
 }
 
+#[cfg(test)]
 pub fn splice_into_existing(existing: &str, generated_body: &str) -> String {
     let Some(begin_start) = existing.find(BEGIN_MARKER) else {
         return append_marked_block(existing, generated_body);
@@ -130,6 +131,7 @@ pub fn splice_into_existing(existing: &str, generated_body: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn append_marked_block(existing: &str, generated_body: &str) -> String {
     if existing.trim().is_empty() {
         return format!("{}\n", generated_body.trim());

@@ -16,7 +16,6 @@ reqwest.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true
 serde_json.workspace = true
-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 url.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -31,3 +30,4 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Stora
 
 [dev-dependencies]
 tempfile.workspace = true
+tungstenite = "0.28"

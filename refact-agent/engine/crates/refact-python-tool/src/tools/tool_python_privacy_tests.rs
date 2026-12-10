@@ -4,49 +4,30 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use refact_chat_api::{
-    ChatEvent, EventEnvelope, PythonApprovalDecisionKind as Decision, PythonApprovalRequest,
-    PythonRunUpdate,
-};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, Mutex};
-use tokio::task::JoinHandle;
+use tokio::sync::Mutex;
 
 use super::tests::fixture;
 use super::{native_platform, python_path, ToolPython};
 use crate::app_state::AppState;
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatMessage, ContextEnum};
-use crate::chat::types::ChatSession;
 use crate::python_tool::workspace::PythonWorkspace;
-use crate::tools::file_edit::tool_update_textdoc::ToolUpdateTextDoc;
 use crate::tools::tools_description::Tool;
 use crate::worktrees::{scope::ExecutionScope, types::WorktreeMeta};
 
 const CHAT: &str = "python-test";
 const BUDGET: Duration = Duration::from_secs(30);
-const TIGHTEN: &str = "await engine('privacy.tighten', block=['guarded.txt'])";
-const BARRIER: &str = r#"try:
-    await engine('tools.set_enabled', tool='cat', enabled=False)
-    assert False, 'the barrier request should be denied'
-except PermissionError as e:
-    assert 'rejected by the user' in str(e), str(e)"#;
 
 type Context = Arc<Mutex<AtCommandsContext>>;
-type Events = broadcast::Receiver<Arc<String>>;
 
-
-
-
-
-async fn writable_session(app: &AppState, chat: &str) -> Events {
+async fn writable_session(app: &AppState, chat: &str) {
     let session = app.chat.sessions.read().await[chat].clone();
     let mut session = session.lock().await;
     session.thread.mode = "agent".into();
     session.thread.auto_approve_editing_tools = true;
     let command = crate::chat::queued_user_message("typed", json!({"content": "test fixture"}));
     crate::chat::queue::latch_turn_origin(&mut session, &command);
-    session.event_tx.subscribe()
 }
 
 async fn run_raw(ccx: Context, id: &str, code: &str) -> Result<ChatMessage, String> {
@@ -70,48 +51,7 @@ async fn run(ccx: Context, id: &str, code: &str) -> ChatMessage {
     run_raw(ccx, id, code).await.unwrap()
 }
 
-async fn next_event<T>(events: &mut Events, filter: impl Fn(ChatEvent) -> Option<T>) -> T {
-    tokio::time::timeout(BUDGET, async {
-        loop {
-            let event: EventEnvelope =
-                serde_json::from_str(events.recv().await.unwrap().as_str()).unwrap();
-            if let Some(wanted) = filter(event.event) {
-                return wanted;
-            }
-        }
-    })
-    .await
-    .expect("expected Python event was not delivered")
-}
-
-async fn approval(
-    events: &mut Events,
-    task: &mut JoinHandle<impl std::fmt::Debug>,
-    id: &str,
-    function: &str,
-) -> PythonApprovalRequest {
-    let request = tokio::select! {
-        event = next_event(events, |event| match event {
-            ChatEvent::PythonApprovalRequested { request } => Some(request),
-            _ => None,
-        }) => event,
-        ended = task => panic!("Python run ended before {function} asked: {ended:?}"),
-    };
-    assert_eq!(request.tool_call_id, id);
-    assert!(request.needs_person, "{request:?}");
-    assert_eq!(request.engine.as_ref().unwrap().function, function);
-    request
-}
-
-async fn decide(app: &AppState, chat: &str, request: &PythonApprovalRequest, decision: Decision) {
-    app.python_tool
-        .approvals
-        .decide(app, chat, &request.request_id, decision)
-        .await
-        .unwrap();
-}
-
-async fn result(app: &AppState, message: &ChatMessage) -> Value {
+async fn result(message: &ChatMessage) -> Value {
     assert_eq!(message.tool_failed, Some(false), "{message:?}");
     let python = &message.extra["python"];
     assert_eq!(python["status"], "completed", "{python}");
@@ -153,7 +93,7 @@ artifact.write_text(after)
 [before, after, artifact.read_text()]"#,
     )
     .await;
-    assert_eq!(result(&app, &message).await, json!(["before\n", "after\n", "after\n"]));
+    assert_eq!(result(&message).await, json!(["before\n", "after\n", "after\n"]));
     assert_eq!(fs::read_to_string(source).unwrap(), "after\n");
     assert_eq!(
         fs::read_to_string(workspace.artifacts_dir().join("notes.txt")).unwrap(),
@@ -245,7 +185,7 @@ async fn direct_unlink_and_rename_mutate_the_symlink_entry_not_its_target() {
         "Path('remove-link').unlink()\nPath('move-link').rename('moved-link')\n'entry operations completed'",
     )
     .await;
-    assert_eq!(result(&app, &message).await, "entry operations completed");
+    assert_eq!(result(&message).await, "entry operations completed");
     for removed in ["remove-link", "move-link"] {
         assert_eq!(
             fs::symlink_metadata(root.join(removed)).unwrap_err().kind(),
@@ -305,7 +245,7 @@ async fn enforced_worktree_remaps_an_absolute_source_path_for_write_and_read_aft
         "new worktree bytes"
     );
     assert_eq!(
-        result(&app, &message).await,
+        result(&message).await,
         json!(["new worktree bytes", "new worktree bytes"])
     );
     assert_eq!(
@@ -358,7 +298,7 @@ async fn enforced_worktree_accesses_the_same_leaf_as_its_writes() {
         let message = run(ccx.clone(), entry, &format!(
             "p = Path({path})\np.write_text({body_json})\n[p.read_text(), p.exists(), p.stat().st_size]"
         )).await;
-        assert_eq!(result(&app, &message).await, json!([body, true, body.len()]));
+        assert_eq!(result(&message).await, json!([body, true, body.len()]));
         assert_eq!(fs::read_to_string(worktree.join(target)).unwrap(), body);
         assert_eq!(fs::read_link(source.join(entry)).unwrap(), Path::new("a"));
         assert_eq!(
@@ -380,7 +320,7 @@ async fn enforced_worktree_accesses_the_same_leaf_as_its_writes() {
     )
     .await;
     assert_eq!(
-        result(&app, &message).await,
+        result(&message).await,
         json!(["source bytes", true, "source bytes".len()])
     );
 }

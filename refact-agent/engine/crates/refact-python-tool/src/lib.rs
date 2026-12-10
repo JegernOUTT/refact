@@ -4,6 +4,8 @@
 //! and reaches this crate through `refact_lsp::wiring::python`; [`install`] connects the two and must run
 //! before the engine starts.
 
+#![recursion_limit = "256"]
+
 // The moved code keeps its `crate::…` paths: core's modules are visible here under their names.
 pub(crate) use refact_lsp::{
     app_state, apps, at_commands, call_validation, caps, chat, codegraph,

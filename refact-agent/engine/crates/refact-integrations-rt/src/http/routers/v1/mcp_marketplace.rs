@@ -343,8 +343,6 @@ async fn fetch_smithery_detail(
 #[derive(Deserialize)]
 struct OfficialRegistryResponse {
     servers: Vec<OfficialRegistryEntry>,
-    #[allow(dead_code)]
-    metadata: OfficialRegistryMetadata,
 }
 
 #[derive(Deserialize)]
@@ -381,24 +379,31 @@ struct OfficialRegistryRemote {
     url: String,
 }
 
-#[derive(Deserialize)]
-struct OfficialRegistryMetadata {
-    #[allow(dead_code)]
-    #[serde(default, rename = "nextCursor")]
-    next_cursor: Option<String>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    count: u32,
-}
-
 async fn fetch_official_registry_servers(
     http_client: &reqwest::Client,
+    query: &str,
+    page: u32,
+    page_size: u32,
+) -> Result<(Vec<MarketplaceServer>, u32), String> {
+    fetch_official_registry_servers_from(
+        http_client,
+        OFFICIAL_MCP_REGISTRY_URL,
+        query,
+        page,
+        page_size,
+    )
+    .await
+}
+
+async fn fetch_official_registry_servers_from(
+    http_client: &reqwest::Client,
+    registry_url: &str,
     query: &str,
     _page: u32,
     page_size: u32,
 ) -> Result<(Vec<MarketplaceServer>, u32), String> {
     let limit = page_size.min(100);
-    let url = format!("{}?limit={}", OFFICIAL_MCP_REGISTRY_URL, limit);
+    let url = format!("{}?limit={}", registry_url, limit);
 
     let resp = http_client
         .get(&url)
@@ -1822,6 +1827,75 @@ pub async fn handle_v1_mcp_wizard_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn fake_official_registry() -> String {
+        use axum::http::Uri;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(|uri: Uri| async move {
+            let server = r#"{"server":{"name":"acme/weather","title":"Weather","description":"Forecasts","remotes":[{"type":"sse","url":"https://acme.example/sse"}]}}"#;
+            let (status, body) = match uri.path() {
+                "/no-metadata" => (200, format!(r#"{{"servers":[{server}]}}"#)),
+                "/bad-metadata" => (200, format!(r#"{{"servers":[{server}],"metadata":"not-an-object"}}"#)),
+                "/with-metadata" => (
+                    200,
+                    format!(r#"{{"servers":[{server}],"metadata":{{"nextCursor":"next","count":1}}}}"#),
+                ),
+                "/no-servers" => (200, r#"{"metadata":{"count":0}}"#.to_string()),
+                "/bad-servers" => (200, r#"{"servers":{"name":"acme/weather"}}"#.to_string()),
+                "/not-json" => (200, "<html>unavailable</html>".to_string()),
+                _ => (503, "{}".to_string()),
+            };
+            axum::response::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        });
+        tokio::spawn(axum::Server::from_tcp(listener).unwrap().serve(app.into_make_service()));
+        base
+    }
+
+    #[tokio::test]
+    async fn official_registry_ignores_metadata_but_still_requires_servers() {
+        let base = fake_official_registry().await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let fetch = |path: &str, query: &'static str| {
+            let url = format!("{base}/{path}");
+            let client = client.clone();
+            async move { fetch_official_registry_servers_from(&client, &url, query, 1, 10).await }
+        };
+        for path in ["no-metadata", "bad-metadata", "with-metadata"] {
+            let (servers, total) = fetch(path, "")
+                .await
+                .unwrap_or_else(|error| panic!("{path} must be accepted: {error}"));
+            assert_eq!(total, 1, "{path}");
+            let server = &servers[0];
+            assert_eq!(server.id, "acme/weather", "{path}");
+            assert_eq!(server.name, "Weather", "{path}");
+            assert_eq!(server.publisher, "acme", "{path}");
+            assert_eq!(server.transport, "sse", "{path}");
+            assert_eq!(
+                server.install_recipe.url.as_deref(),
+                Some("https://acme.example/sse"),
+                "{path}"
+            );
+        }
+        let (filtered, total) = fetch("no-metadata", "no-such-server").await.unwrap();
+        assert!(filtered.is_empty());
+        assert_eq!(total, 0);
+        for path in ["no-servers", "bad-servers", "not-json"] {
+            let error = fetch(path, "")
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{path} must be rejected"));
+            assert!(error.starts_with("official-mcp parse:"), "{path}: {error}");
+        }
+        assert_eq!(
+            fetch("unavailable", "").await.unwrap_err(),
+            "official-mcp: HTTP 503 Service Unavailable"
+        );
+    }
 
     #[test]
     fn test_uninstall_provenance_rejection() {

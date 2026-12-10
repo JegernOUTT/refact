@@ -41,17 +41,6 @@ pub struct NativeRequest {
     pub grant_id: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RestartIntent {
-    pub from_generation: String,
-    pub dispatched_at_ms: u64,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RunningObservation {
-    pub generation: String,
-    pub kernel_digest: String,
-    pub observed_at_ms: u64,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstallationRecord {
     pub schema_version: u32,
     pub project: ProjectIdentity,
@@ -1258,6 +1247,7 @@ pub mod tests {
         spec
     }
 
+    #[cfg(test)]
     async fn prepare_fixture(
         runtime: &crate::buddy::outcome_runtime::OutcomeRuntime,
         target: &std::path::Path,
@@ -1371,10 +1361,12 @@ pub mod tests {
             },
         )
     }
+    #[cfg(test)]
     struct ResourceCatalogFixture {
         catalog: crate::buddy::resource_execution::ResourceCatalog,
         grant: ExactActionGrant,
     }
+    #[cfg(test)]
     impl ResourceCatalogFixture {
         async fn execute(
             &self,
@@ -1388,6 +1380,7 @@ pub mod tests {
                 .await
         }
     }
+    #[cfg(test)]
     async fn retained_installation(
         runtime: &crate::buddy::outcome_runtime::OutcomeRuntime,
         native: &NativeRequest,
@@ -1553,6 +1546,7 @@ pub mod tests {
         );
     }
 
+    #[cfg(test)]
     fn fake_canary_output(
         status: crate::exec::ExecStatus,
         text: &str,
@@ -1615,6 +1609,7 @@ pub mod tests {
         }
     }
 
+    #[cfg(test)]
     struct FailedCanaryExecutor {
         result: std::sync::Mutex<Option<Result<CanaryOutput, String>>>,
         shutdown_on_spawn: bool,
@@ -1623,6 +1618,7 @@ pub mod tests {
         drained: tokio::sync::Notify,
         scratch: std::sync::Mutex<Option<std::path::PathBuf>>,
     }
+    #[cfg(test)]
     #[async_trait::async_trait]
     impl CanaryExecutor for FailedCanaryExecutor {
         async fn execute(
@@ -1836,9 +1832,12 @@ pub mod tests {
         }
     }
 
+    #[cfg(test)]
     const FIXTURE_LOADER_BYTES: &[u8] = b"fixture loader bytes, never executable";
+    #[cfg(test)]
     const CHANGED_FIXTURE_LOADER_BYTES: &[u8] = b"changed fixture loader bytes, never executable";
 
+    #[cfg(test)]
     #[derive(Debug, PartialEq, Eq)]
     enum CanaryIoEvent {
         Snapshot(super::super::artifacts::LinuxRuntimeSnapshot),
@@ -1846,6 +1845,7 @@ pub mod tests {
         Executed,
     }
 
+    #[cfg(test)]
     struct FixtureCanaryExecutor {
         image: Vec<u8>,
         snapshot: super::super::artifacts::LinuxRuntimeSnapshot,
@@ -1856,6 +1856,7 @@ pub mod tests {
         calls: std::sync::atomic::AtomicUsize,
     }
 
+    #[cfg(test)]
     #[async_trait::async_trait]
     impl CanaryExecutor for FixtureCanaryExecutor {
         fn runtime_snapshot(
@@ -1970,6 +1971,7 @@ pub mod tests {
         }
     }
 
+    #[cfg(test)]
     fn dynamic_elf() -> Vec<u8> {
         let mut bytes = elf();
         bytes.resize(512, 0);
@@ -1997,6 +1999,7 @@ pub mod tests {
         bytes
     }
 
+    #[cfg(test)]
     struct FullCanaryFixture {
         _directory: tempfile::TempDir,
         draft: InstallationDraft,
@@ -2005,6 +2008,7 @@ pub mod tests {
         adapter: DaemonInstallationAdapter,
     }
 
+    #[cfg(test)]
     async fn full_canary_fixture(
         result: Result<CanaryOutput, String>,
         change_after_execution: bool,

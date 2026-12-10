@@ -1,6 +1,6 @@
 use super::chats_risky::{
-    approve, build, deny, guarded_policy, install, message, moved_then_allowed, other,
-    other_fingerprint, refused, save,
+    approve, build, deny, install, message, moved_then_allowed, other, other_fingerprint, refused,
+    save,
 };
 use super::*;
 use crate::chat::types::ChatSession;
@@ -193,7 +193,7 @@ async fn patch_inserts_closed_tool_calls_and_removes_calls_with_their_results() 
 async fn patch_deny_changes_nothing_leaves_a_saved_chat_unopened() {
     let (_dir, app, _) = fixture().await;
     install(&app).await;
-    let mut chat = build("zone-pd", |_| {});
+    let chat = build("zone-pd", |_| {});
     save(&app, &chat).await;
     let before = file_bytes(&app, "zone-pd").await;
     let (request, m) = denied_run(

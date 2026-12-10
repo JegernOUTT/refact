@@ -127,15 +127,6 @@ impl BedrockEventStreamDecoder {
         Ok(())
     }
 
-    pub fn has_unfinished_frame(&self) -> bool {
-        !self.buffer.is_empty() && self.failure.is_none()
-    }
-
-    pub fn check_failure(&self) -> Result<(), String> {
-        self.check_failure_kind()
-            .map_err(BedrockStreamError::into_message)
-    }
-
     pub fn check_failure_kind(&self) -> Result<(), BedrockStreamError> {
         match &self.failure {
             Some(error) => Err(error.clone()),

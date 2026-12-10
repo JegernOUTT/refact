@@ -6,7 +6,7 @@ use tracing::warn;
 use crate::global_context::GlobalContext;
 
 pub use refact_core::models_dev::{
-    cost_to_pricing, get_model, get_provider, load_models_dev_catalog_from_cache_or_snapshot,
+    cost_to_pricing, get_provider, load_models_dev_catalog_from_cache_or_snapshot,
     load_models_dev_snapshot_catalog, model_cost_to_pricing, models_dev_cache_path,
     models_dev_catalog_to_model_caps, parse_catalog_json, validate_required_project_providers,
     write_models_dev_cache, ModelsDevCatalog, ModelsDevCost, ModelsDevCostTier, ModelsDevLimit,

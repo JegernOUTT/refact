@@ -1,14 +1,19 @@
-#![cfg_attr(not(unix), allow(unused_imports))]
-
+#[cfg(unix)]
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::sync::Arc;
 
+#[cfg(unix)]
 use serde_json::{json, Value};
+#[cfg(unix)]
 use tokio::sync::Mutex as AMutex;
 
+#[cfg(unix)]
 use crate::at_commands::at_commands::AtCommandsContext;
+#[cfg(unix)]
 use crate::call_validation::{ChatMessage, ContextEnum};
 use crate::tools::tool_python::tests::{call, execute, fixture, with_tools};
+#[cfg(unix)]
 use crate::tools::tools_description::Tool;
 
 #[cfg(unix)]

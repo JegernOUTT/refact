@@ -445,12 +445,6 @@ pub struct CreateWorktreeResponse {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct DeleteWorktreeRequest {
-    #[serde(default)]
-    pub delete_branch: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeleteWorktreeResponse {
     pub deleted: bool,

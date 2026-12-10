@@ -758,25 +758,6 @@ mod tests {
         gcx
     }
 
-    fn related_memory(path: PathBuf, filename: &str, entity: &str) -> KnowledgeCard {
-        KnowledgeCard {
-            id: path.to_string_lossy().to_string(),
-            title: "Related memory".to_string(),
-            summary: Some("Related memory summary".to_string()),
-            description: None,
-            tags: vec![],
-            filenames: vec![filename.to_string()],
-            entities: vec![entity.to_string()],
-            related_files: vec![],
-            related_entities: vec![],
-            kind: Some("memory".to_string()),
-            created: None,
-            created_at: None,
-            updated: None,
-            file_path: path,
-        }
-    }
-
     fn context_file_names(results: &[ContextEnum]) -> Vec<String> {
         results
             .iter()

@@ -76,41 +76,6 @@ pub fn parse_element_info(json_str: &str) -> Result<ElementInfo, String> {
     serde_json::from_value(value).map_err(|e| format!("Failed to parse ElementInfo: {}", e))
 }
 
-pub fn js_click_element() -> &'static str {
-    r#"function() {
-  var el = this;
-  if (!el) return JSON.stringify({error: 'No resolved element'});
-  el.scrollIntoView({block: 'center', behavior: 'instant'});
-  var rect = el.getBoundingClientRect();
-  var cx = rect.left + rect.width / 2;
-  var cy = rect.top + rect.height / 2;
-  var opts = {bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0};
-  var events = ['pointerover', 'pointerenter', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
-  for (var i = 0; i < events.length; i++) {
-    var type = events[i];
-    var ev;
-    if (type.indexOf('pointer') === 0 && typeof PointerEvent === 'function') {
-      ev = new PointerEvent(type, opts);
-    } else {
-      ev = new MouseEvent(type, opts);
-    }
-    el.dispatchEvent(ev);
-  }
-  return JSON.stringify({ok: true});
-}"#
-}
-
-pub fn js_hover_element() -> &'static str {
-    r#"function() {
-  var el = this;
-  if (!el) return JSON.stringify({error: 'No resolved element'});
-  el.scrollIntoView({block: 'center', behavior: 'instant'});
-  el.dispatchEvent(new MouseEvent('mouseover', {bubbles: true}));
-  el.dispatchEvent(new MouseEvent('mouseenter', {bubbles: true}));
-  return JSON.stringify({ok: true});
-}"#
-}
-
 pub fn js_focus_element() -> &'static str {
     r#"function() {
   var el = this;

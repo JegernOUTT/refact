@@ -1,4 +1,4 @@
-use super::chats_risky::{approve, deny, guarded_policy, hold_queue, install, refused};
+use super::chats_risky::{approve, deny, hold_queue, install, refused};
 use super::*;
 use crate::chat::types::ChatSession;
 use refact_chat_api::PythonEngineClass as Class;

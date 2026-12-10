@@ -187,13 +187,6 @@ pub(crate) fn valid_absolute_path(s: &str) -> bool {
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
 }
-pub fn selection_store_path(host_config_directory: &Path) -> ContractResult<std::path::PathBuf> {
-    require(
-        host_config_directory.is_absolute(),
-        "absolute host config directory required",
-    )?;
-    Ok(host_config_directory.join("runtime-selection.json"))
-}
 impl RuntimeSelection {
     pub fn from_json(bytes: &[u8]) -> ContractResult<Self> {
         decode(bytes, MAX_SELECTION_BYTES)

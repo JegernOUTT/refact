@@ -9,7 +9,6 @@ use refact_core::chat_types::{ContextFile, PostprocessSettings};
 use refact_core::ast_types::AstDefinition;
 use refact_core::custom_error::{first_n_chars, last_n_chars};
 use refact_core::chunk_utils::count_text_tokens_with_fallback;
-use crate::config::limits;
 use crate::line_truncation::truncate_context_line;
 use crate::pp_context_provider::PPContextTrait;
 use crate::pp_utils::{
@@ -20,10 +19,6 @@ use crate::pp_utils::{
 
 pub const RESERVE_FOR_QUESTION_AND_FOLLOWUP: usize = 1024;
 pub const DEBUG: usize = 0;
-
-pub fn max_line_length() -> usize {
-    limits().max_line_length_chars
-}
 
 #[derive(Debug)]
 pub struct PPFile {

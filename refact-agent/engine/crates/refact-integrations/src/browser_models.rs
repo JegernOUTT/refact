@@ -688,43 +688,6 @@ impl BrowserLocator {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn id(id: &str) -> Self {
-        Self {
-            strategy: LocatorStrategy::Id {
-                value: id.to_string(),
-            },
-            frames: Vec::new(),
-            nth: None,
-            within: None,
-            locator: None,
-            filter: None,
-            and: None,
-            or: None,
-            first: None,
-            last: None,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn name(name: &str) -> Self {
-        Self {
-            strategy: LocatorStrategy::Name {
-                value: name.to_string(),
-            },
-            frames: Vec::new(),
-            nth: None,
-            within: None,
-            locator: None,
-            filter: None,
-            and: None,
-            or: None,
-            first: None,
-            last: None,
-        }
-    }
-
-    #[allow(dead_code)]
     pub fn label(label: &str) -> Self {
         Self {
             strategy: LocatorStrategy::Label {
@@ -744,27 +707,6 @@ impl BrowserLocator {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn placeholder(ph: &str) -> Self {
-        Self {
-            strategy: LocatorStrategy::Placeholder {
-                value: ph.to_string(),
-                exact: None,
-                regex: None,
-            },
-            frames: Vec::new(),
-            nth: None,
-            within: None,
-            locator: None,
-            filter: None,
-            and: None,
-            or: None,
-            first: None,
-            last: None,
-        }
-    }
-
-    #[allow(dead_code)]
     pub fn role(role: &str, name: Option<&str>) -> Self {
         Self {
             strategy: LocatorStrategy::Role {
@@ -781,27 +723,6 @@ impl BrowserLocator {
                 disabled: None,
                 level: None,
                 include_hidden: None,
-            },
-            frames: Vec::new(),
-            nth: None,
-            within: None,
-            locator: None,
-            filter: None,
-            and: None,
-            or: None,
-            first: None,
-            last: None,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn test_id(tid: &str) -> Self {
-        Self {
-            strategy: LocatorStrategy::TestId {
-                value: tid.to_string(),
-                exact: None,
-                regex: None,
-                attribute: None,
             },
             frames: Vec::new(),
             nth: None,
@@ -2940,7 +2861,6 @@ impl BrowserStep {
     ];
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(try_from = "String", into = "String")]
 pub enum SessionPolicy {
@@ -3007,6 +2927,7 @@ impl PageContextMode {
         matches!(self, Self::Snapshot | Self::Both)
     }
 
+    #[cfg(test)]
     pub fn includes_screenshot(self) -> bool {
         matches!(self, Self::Screenshot | Self::Both)
     }
@@ -3192,10 +3113,6 @@ impl StepResult {
         result.skipped = true;
         result.outcome = Some("skipped".to_string());
         result
-    }
-
-    pub fn was_executed(&self) -> bool {
-        !self.skipped
     }
 
     pub fn with_data(mut self, data: serde_json::Value) -> Self {

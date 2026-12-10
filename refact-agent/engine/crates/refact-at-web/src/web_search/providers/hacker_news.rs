@@ -63,7 +63,6 @@ pub(super) async fn search(
     _config: &WebSearchConfig,
     _key: Option<&str>,
 ) -> Result<Vec<SearchResult>, String> {
-    #[allow(unused_mut)]
     let mut builder = client()?
         .get("https://hn.algolia.com/api/v1/search")
         .header("User-Agent", "refact-agent")

@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
-use crate::call_validation::{ChatContent, ChatMessage};
 use crate::global_context::GlobalContext;
 use crate::integrations::setting_up_integrations::integrations_all;
-use crate::scratchpads::scratchpad_utils::HasRagResults;
 
 pub(crate) async fn expand_setup_prompt(gcx: Arc<GlobalContext>, mut sp_text: String) -> String {
     if sp_text.contains("%ALL_INTEGRATIONS%") {
@@ -29,23 +27,4 @@ pub(crate) async fn expand_setup_prompt(gcx: Arc<GlobalContext>, mut sp_text: St
     }
 
     sp_text
-}
-
-pub(crate) fn mix_setup_messages(
-    sp_text: String,
-    messages: &mut Vec<ChatMessage>,
-    stream_back_to_user: &mut HasRagResults,
-) {
-    assert!(messages[0].role != "system");
-    let system_message = ChatMessage {
-        role: "system".to_string(),
-        content: ChatContent::SimpleText(sp_text),
-        ..Default::default()
-    };
-    if messages.len() == 1 {
-        stream_back_to_user.push_in_json(serde_json::json!(system_message));
-    } else {
-        tracing::error!("more than 1 message when mixing setup chat context, bad things might happen!");
-    }
-    messages.insert(0, system_message);
 }

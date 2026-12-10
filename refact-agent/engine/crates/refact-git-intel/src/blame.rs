@@ -153,6 +153,7 @@ pub fn top_owner(repo_path: &Path, file: &str) -> Option<(String, f64)> {
     })
 }
 
+#[cfg(test)]
 pub fn code_age(repo_path: &Path, file: &str, now_ts: i64) -> Result<CodeAge, String> {
     let repo = Repository::open(repo_path).map_err(|e| format!("git open: {e}"))?;
     let blame = match repo.blame_file(Path::new(file), None) {
@@ -210,6 +211,7 @@ pub fn code_age(repo_path: &Path, file: &str, now_ts: i64) -> Result<CodeAge, St
     })
 }
 
+#[cfg(test)]
 fn weighted_median_sorted(age_buckets: &[(f64, u64)], total_lines: u64) -> f64 {
     let lower_pos = (total_lines - 1) / 2;
     let upper_pos = total_lines / 2;
@@ -218,6 +220,7 @@ fn weighted_median_sorted(age_buckets: &[(f64, u64)], total_lines: u64) -> f64 {
     (lower + upper) / 2.0
 }
 
+#[cfg(test)]
 fn weighted_age_at(age_buckets: &[(f64, u64)], pos: u64) -> f64 {
     let mut seen = 0_u64;
     for (age, lines) in age_buckets {

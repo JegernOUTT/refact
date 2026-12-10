@@ -9,11 +9,6 @@ use super::operator_store::{OperatorStore, OperatorStoreError, Stored};
 pub const SPEC_NAMESPACE: &str = "improvement_specs";
 pub const PROOF_NAMESPACE: &str = "improvement_proofs";
 
-/// Preparation-only records. Admission counts every retained revision: no proof,
-/// known-good dependency, activation decision or pin is selected for deletion.
-/// Proofs/attempts/fixed-run terminal writes deliberately require separate reservations.
-pub const ADMISSION_NAMESPACES: &[&str] = &[SPEC_NAMESPACE, "improvement_candidates"];
-
 pub fn digest<T: Serialize>(value: &T) -> Result<String, OperatorStoreError> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }

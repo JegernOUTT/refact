@@ -57,6 +57,7 @@ impl FrameTree {
         self.frames.get(frame_id)
     }
 
+    #[cfg(test)]
     pub fn frame_for_session(&self, session_id: &str) -> Option<&FrameHandle> {
         self.session_frames
             .get(session_id)

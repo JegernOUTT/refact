@@ -33,9 +33,6 @@ pub struct PkceSession {
     pub verifier: String,
     pub state: String,
     pub redirect_uri: String,
-    #[allow(dead_code)]
-    pub authorize_url: String,
-    #[allow(dead_code)]
     pub mode: OAuthMode,
     pub provider_instance_id: String,
     callback_listener: Option<tokio::task::AbortHandle>,
@@ -258,7 +255,6 @@ pub async fn start_oauth_session(
         verifier,
         state,
         redirect_uri,
-        authorize_url: authorize_url.clone(),
         mode,
         provider_instance_id: provider_instance_id.into(),
         created_at: chrono::Utc::now().timestamp(),

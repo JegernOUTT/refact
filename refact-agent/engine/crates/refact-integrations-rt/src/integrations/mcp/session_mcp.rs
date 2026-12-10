@@ -8,11 +8,12 @@ use tokio::task::{AbortHandle, JoinHandle};
 use rmcp::{RoleClient, service::RunningService};
 use rmcp::handler::client::ClientHandler;
 use rmcp::model::{
-    Tool as McpTool, Resource as McpResource, Prompt as McpPrompt, ServerPeerInfo, ClientInfo, ProtocolVersion,
+    Tool as McpTool, Resource as McpResource, Prompt as McpPrompt, ServerPeerInfo, ClientConfig, ProtocolVersion,
     ClientCapabilities, ElicitRequestParams, ElicitResult, ElicitationAction,
-    ElicitationCapability, ProgressNotificationParam, LoggingMessageNotificationParam, Root,
-    ListRootsResult,
+    ElicitationCapability, ProgressNotificationParam,
 };
+#[expect(deprecated, reason = "MCP SEP-2577 deprecates sampling, roots and logging without a replacement; the client keeps serving servers that use them")]
+use rmcp::model::{ListRootsResult, LoggingMessageNotificationParam, Root};
 use rmcp::service::{Peer, RequestContext, NotificationContext};
 use tokio::time::{timeout, sleep, Duration};
 use serde::{Deserialize, Serialize};
@@ -275,9 +276,10 @@ pub fn redact_sensitive_json(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+#[expect(deprecated, reason = "MCP SEP-2577 deprecates sampling, roots and logging without a replacement; the client keeps serving servers that use them")]
 impl ClientHandler for McpClientHandler {
-    fn get_info(&self) -> ClientInfo {
-        let mut info = ClientInfo::default();
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::default();
         info.protocol_version = ProtocolVersion::LATEST_WITH_INITIALIZE;
         if self.restricted {
             return info;
@@ -1422,6 +1424,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
 pub async fn mcp_session_wait_startup(session_arc: Arc<AMutex<Box<dyn IntegrationSession>>>) {
     let startup_task_handles = {
         let mut session_locked = session_arc.lock().await;

@@ -227,7 +227,7 @@ fn list<'a>(
             }
         })?;
         let (child, root) = child_scope(ctx).await;
-        let mut items: Vec<Value> = page
+        let items: Vec<Value> = page
             .items
             .iter()
             .filter(|m| !child || m.root_chat_id.as_deref().unwrap_or(&m.id) == root || m.id == root)
@@ -2579,15 +2579,15 @@ fn fork<'a>(
             &json!({"source":history_state(&view),"message":message_id}),
         )?;
         let source = other_chat(ctx, &id, false).await?;
-        let messages = {
+        {
             let s = source.lock().await;
             if history_gates::history_pin(&id, None, &s.messages) != view.digest() {
                 return Err(EngineError::Failed(format!(
                     "chats.fork: chat {id} changed since the preview; nothing was forked, call it again to see a fresh preview"
                 )));
             }
-            fork_source(&id, &s.messages, &message_id)?
-        };
+            fork_source(&id, &s.messages, &message_id)?;
+        }
         let new_id = uuid::Uuid::new_v4().to_string();
         let target = crate::chat::get_or_create_session_with_trajectory(
             ctx.app.clone(),
@@ -5286,7 +5286,7 @@ fn queue_read<'a>(
             )));
         }
         let rows = queue_rows(&items, &deliveries);
-        let mut output = EngineOutput::new(
+        let output = EngineOutput::new(
             json!({"chat_id":id,"items":rows,"size":items.len(),"loaded":loaded}),
             format!(
                 "{} queued in {}",
@@ -5377,7 +5377,7 @@ fn cancel_queued_preview<'a>(
                 .as_ref()
                 .is_some_and(|delivery| delivery.messages.iter().any(|m| m.role == "user"));
         let shown = match &delivery {
-            Some(delivery) => {
+            Some(_) => {
                 json!(crate::integrations::mcp::redaction::scrub_text(
                     &item.preview,
                     &[]
@@ -6053,7 +6053,6 @@ fn create_schema() -> Value {
 
 /// What `chats.create` makes, planned from a fresh thread so that the handler plans the same.
 struct NewChat {
-    destination: String,
     title: Option<String>,
     patch: Value,
     approval_flags: [bool; 3],
@@ -6161,7 +6160,7 @@ async fn plan_new_chat(
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| caps.defaults.chat_default_model.clone());
-    let record = crate::caps::resolve_chat_model(caps, &model).map_err(EngineError::Type)?;
+    crate::caps::resolve_chat_model(caps, &model).map_err(EngineError::Type)?;
     let mut thread = crate::chat::types::ThreadParams::default();
     thread.model = model.clone();
     let mut settings = args.clone();
@@ -6290,7 +6289,6 @@ async fn plan_new_chat(
         "start": start,
     });
     Ok(NewChat {
-        destination: record.base.id.clone(),
         title,
         patch,
         approval_flags: flags,

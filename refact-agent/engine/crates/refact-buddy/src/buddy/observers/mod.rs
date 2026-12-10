@@ -5,6 +5,8 @@ pub mod diagnostic_cluster;
 pub mod git_pressure;
 pub mod mcp_auth;
 pub mod memory_garden;
+// Nothing raises the privacy-degraded warning chat any more; only its test still drives it.
+#[cfg(test)]
 pub mod privacy_degraded;
 pub mod provider_health;
 pub mod task_health;

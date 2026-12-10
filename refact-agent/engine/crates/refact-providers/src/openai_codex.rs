@@ -1170,65 +1170,6 @@ impl OpenAICodexProvider {
             )
     }
 
-    fn merge_refreshed_tokens(&self, mut refreshed: OAuthTokens) -> OAuthTokens {
-        if refreshed.chatgpt_account_id.is_empty() {
-            refreshed.chatgpt_account_id = self.oauth_tokens.chatgpt_account_id.clone();
-        }
-        refreshed
-    }
-
-    pub fn clear_tokens_after_permanent_refresh_error(&mut self) {
-        self.oauth_tokens.access_token.clear();
-        self.oauth_tokens.refresh_token.clear();
-        self.oauth_tokens.expires_at = 0;
-    }
-
-    pub async fn force_refresh_after_auth_rejection(
-        &mut self,
-        http_client: &reqwest::Client,
-        config_dir: &std::path::Path,
-        instance_id: &str,
-    ) -> Result<Option<String>, String> {
-        if self.oauth_tokens.refresh_token.is_empty() {
-            return Ok(None);
-        }
-
-        let refreshed = match crate::openai_codex_oauth::refresh_access_token(
-            http_client,
-            &self.oauth_tokens.refresh_token,
-        )
-        .await
-        {
-            Ok(refreshed) => refreshed,
-            Err(e) if crate::oauth_refresh::is_permanent_refresh_error(&e) => {
-                crate::oauth_refresh::mark_invalid_refresh_token(
-                    instance_id,
-                    &self.oauth_tokens.refresh_token,
-                );
-                self.clear_tokens_after_permanent_refresh_error();
-                self.save_oauth_tokens_config(config_dir, instance_id)
-                    .await?;
-                return Err(format!(
-                    "OpenAI Codex OAuth refresh token is invalid. Please log in again in OpenAI Codex provider settings: {}",
-                    e
-                ));
-            }
-            Err(e) => {
-                return Err(format!(
-                    "OpenAI Codex OAuth refresh failed after backend rejected the access token: {}",
-                    e
-                ));
-            }
-        };
-
-        let refreshed = self.merge_refreshed_tokens(refreshed);
-        let access_token = refreshed.access_token.clone();
-        self.oauth_tokens = refreshed;
-        self.save_oauth_tokens_config(config_dir, instance_id)
-            .await?;
-        Ok((!access_token.is_empty()).then_some(access_token))
-    }
-
     pub fn access_token_changed_since_rejection(
         &self,
         rejected_access_token: &str,

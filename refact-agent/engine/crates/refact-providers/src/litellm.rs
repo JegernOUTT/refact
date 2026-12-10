@@ -1643,27 +1643,6 @@ impl LiteLLMProvider {
         Ok(LiteLLMBearer::new(bearer))
     }
 
-    pub async fn refresh_bearer_after_rejection(
-        &self,
-        instance_id: &str,
-        rejected: &LiteLLMBearer,
-    ) -> Result<LiteLLMBearer, LiteLLMFailure> {
-        let auth_required = || {
-            LiteLLMFailure::new(
-                LiteLLMFeatureState::AuthRequired,
-                "LiteLLM rejected the API key",
-            )
-        };
-        let spec = self.credential.as_ref().ok_or_else(auth_required)?;
-        let value = credential::refresh_after_rejection(instance_id, spec, rejected.expose())
-            .await
-            .map_err(|_| auth_required())?;
-        if value.trim().is_empty() {
-            return Err(auth_required());
-        }
-        Ok(LiteLLMBearer::new(value))
-    }
-
     pub async fn identity_fingerprint(&self, instance_id: &str) -> Result<String, LiteLLMFailure> {
         let bearer = self.resolve_bearer(instance_id).await?;
         self.fingerprint_for_bearer(instance_id, &bearer)
@@ -1942,12 +1921,6 @@ impl ProviderTrait for LiteLLMProvider {
     }
     fn default_wire_format(&self) -> WireFormat {
         WireFormat::OpenaiChatCompletions
-    }
-    fn supported_wire_formats(&self) -> Vec<WireFormat> {
-        vec![
-            WireFormat::OpenaiChatCompletions,
-            WireFormat::OpenaiResponses,
-        ]
     }
     fn model_filter_regex(&self) -> Option<&'static str> {
         None

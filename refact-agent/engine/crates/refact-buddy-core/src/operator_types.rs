@@ -597,6 +597,7 @@ where
     })
 }
 
+#[cfg(test)]
 pub fn parse_operator_contract<T>(input: &str) -> Result<T, OperatorContractParseError>
 where
     T: DeserializeOwnedOperatorContract,
@@ -676,7 +677,6 @@ mod tests {
     use super::*;
 
     #[derive(Deserialize)]
-    #[allow(dead_code)]
     #[serde(rename_all = "snake_case", deny_unknown_fields)]
     struct LegacyWorkItem {
         schema_version: u16,
@@ -710,6 +710,38 @@ mod tests {
         assert_eq!(work.problem_summary, None);
         assert_eq!(work.scope, None);
         assert_eq!(serde_json::to_string(&work).unwrap(), legacy);
+        let LegacyWorkItem {
+            schema_version,
+            id,
+            project,
+            subject,
+            kind,
+            title,
+            state,
+            native_sources,
+            current_artifact_id,
+            current_artifact_revision,
+            last_material_change_at,
+        } = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            WorkItem {
+                schema_version,
+                id,
+                project,
+                subject,
+                kind,
+                title,
+                state,
+                native_sources,
+                current_artifact_id,
+                current_artifact_revision,
+                last_material_change_at,
+                severity: None,
+                problem_summary: None,
+                scope: None,
+            },
+            work
+        );
 
         let triaged = include_str!("../tests/fixtures/work_item_v1_triaged.json").trim_end();
         let work = parse_operator_contract::<WorkItem>(triaged).unwrap();

@@ -72,7 +72,6 @@ impl UserActivityRing {
         }
     }
 
-    #[allow(dead_code)]
     pub fn snapshot(&self) -> Vec<UserAction> {
         self.buf.iter().cloned().collect()
     }

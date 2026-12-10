@@ -710,6 +710,7 @@ pub mod tests {
         let (_, _, _, files) = artifacts::release_package(store, candidate).unwrap();
         digest(&files).unwrap()
     }
+    #[cfg(test)]
     pub(crate) fn request() -> HostReleaseRequest {
         HostReleaseRequest {
             schema_version: 1,
@@ -730,6 +731,7 @@ pub mod tests {
             files: BTreeMap::from([("out/main.js".into(), "f".repeat(64))]),
         }
     }
+    #[cfg(test)]
     /// Durable scratch fixture only. Does not assert candidate evaluation or install.
     pub(crate) async fn seed_claim(
         runtime: &crate::buddy::outcome_runtime::OutcomeRuntime,
@@ -1071,6 +1073,7 @@ pub mod tests {
             .unwrap();
         reopened.shutdown().await;
     }
+    #[cfg(test)]
     fn scratch_store(dir: &tempfile::TempDir) -> OperatorStore {
         let project = ProjectIdentity {
             project_id: "release-fixture".into(),
@@ -1082,6 +1085,7 @@ pub mod tests {
         OperatorStore::open(dir.path(), &project).unwrap()
     }
 
+    #[cfg(test)]
     fn release_draft(project: &ProjectIdentity, target: HostTarget) -> ReleaseDraft {
         ReleaseDraft {
             recovery_ref: None,
@@ -1098,6 +1102,7 @@ pub mod tests {
         }
     }
 
+    #[cfg(test)]
     fn release_spec(draft: &ReleaseDraft, reference: &str) -> ActionSpec {
         use refact_buddy_core::operator_types::{ActionAvailability, ActionCapabilities, ResourceRef};
         let version = digest(draft).unwrap();
@@ -1131,6 +1136,7 @@ pub mod tests {
         }
     }
 
+    #[cfg(test)]
     fn replace<T: Serialize + serde::de::DeserializeOwned + Clone>(
         store: &mut OperatorStore,
         namespace: &str,
@@ -1147,6 +1153,7 @@ pub mod tests {
             .unwrap();
     }
 
+    #[cfg(test)]
     /// Seeds exactly the four documents the native host transport must present:
     /// the immutable draft, the bytes bound at preparation, the daemon-owned
     /// preparation envelope, and the Basic-user exact grant.
@@ -1221,6 +1228,7 @@ pub mod tests {
         }
     }
 
+    #[cfg(test)]
     fn seed_dispatch(store: &mut OperatorStore, prepared_hash: &str) -> HostReleaseRequest {
         let mut request = request();
         request.prepared_hash = prepared_hash.to_owned();
@@ -1254,6 +1262,7 @@ pub mod tests {
         request
     }
 
+    #[cfg(test)]
     fn receipt_for(
         request: &HostReleaseRequest,
         status: ReceiptStatus,

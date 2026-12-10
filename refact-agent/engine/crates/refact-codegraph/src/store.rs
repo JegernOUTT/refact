@@ -2332,6 +2332,7 @@ impl Store {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub fn search_fts(&self, query: &str, limit: i64) -> Result<Vec<String>, String> {
         let mut stmt = self
             .conn

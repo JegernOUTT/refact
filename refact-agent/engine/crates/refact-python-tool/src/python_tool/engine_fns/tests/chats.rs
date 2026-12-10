@@ -10,7 +10,7 @@ async fn persist(app: &AppState, session: &ChatSession) {
     .unwrap();
 }
 
-fn other_chat(dir: &tempfile::TempDir, id: &str, zone: &str) -> ChatSession {
+fn other_chat(id: &str) -> ChatSession {
     let mut session = ChatSession::new(id.into());
     session.thread.title = format!("{id} title");
     session.thread.model = "model".into();
@@ -63,9 +63,9 @@ async fn chats_live_reports_busy_and_skips_closed_and_internal() {
 
 #[tokio::test]
 async fn chats_list_pages_saved_chats_and_rejects_bad_cursors() {
-    let (dir, app, _) = fixture().await;
+    let (_dir, app, _) = fixture().await;
     for id in ["zone-saved-a", "zone-saved-b"] {
-        persist(&app, &other_chat(&dir, id, "normal")).await;
+        persist(&app, &other_chat(id)).await;
     }
     let m = run(
         &app,
@@ -95,8 +95,8 @@ async fn chats_activity_returns_the_route_rows() {
 #[tokio::test]
 async fn chats_read_refuses_this_chat() {
     let (dir, app, _) = fixture().await;
-    persist(&app, &other_chat(&dir, "zone-saved-read", "zone_secret")).await;
-    let mut loaded = other_chat(&dir, "zone-loaded-read", "normal");
+    persist(&app, &other_chat("zone-saved-read")).await;
+    let mut loaded = other_chat("zone-loaded-read");
     loaded.work_project_root = Some(dir.path().join("project"));
     insert(&app, loaded).await;
     let m = run(
@@ -120,7 +120,7 @@ async fn chats_read_refuses_this_chat() {
 #[tokio::test]
 async fn chats_read_digest_pins_the_whole_history_and_its_file() {
     let (dir, app, _) = fixture().await;
-    let mut chat = other_chat(&dir, "zone-digest", "normal");
+    let mut chat = other_chat("zone-digest");
     persist(&app, &chat).await;
     let read = |app: AppState, args: &'static str| async move {
         result(

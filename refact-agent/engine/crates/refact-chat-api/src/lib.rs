@@ -429,6 +429,7 @@ pub enum VerdictSource {
 }
 
 impl VerdictSource {
+    #[cfg(test)]
     pub fn is_measured(self) -> bool {
         matches!(self, VerdictSource::Measured)
     }
@@ -2432,43 +2433,6 @@ mod tests {
         assert!(hint_only.verify_command.is_none());
     }
 
-    fn background_agent_summary() -> BackgroundAgentSummary {
-        BackgroundAgentSummary {
-            agent_id: "bgagent-1".to_string(),
-            parent_chat_id: "parent-chat".to_string(),
-            child_chat_id: Some("child-chat".to_string()),
-            kind: "delegate".to_string(),
-            status: "waiting_for_approval".to_string(),
-            title: "Patch frog pond".to_string(),
-            progress: Some("Inspecting reeds".to_string()),
-            step_count: 3,
-            last_activity: Some("reading files".to_string()),
-            target_files: vec!["src/frog.rs".to_string()],
-            edited_files: vec!["src/frog.rs".to_string()],
-            diff_summary: Some("one frog changed".to_string()),
-            conflict_summary: None,
-            result_summary: Some("frog patched".to_string()),
-            error: None,
-            started_at: Some("2026-05-27T00:00:00Z".to_string()),
-            finished_at: None,
-            change_seq: 7,
-            model: "test-model".to_string(),
-            model_type: Some("thinking".to_string()),
-            current_tool: Some("cat: src/frog.rs".to_string()),
-            goal_summary: Some("Patch the frog pond".to_string()),
-            plan_present: true,
-            worktree_branch: Some("refact/subagent/frogs".to_string()),
-            merge_status: Some("pending".to_string()),
-            pending_questions: 0,
-            tokens_used: 123,
-            cost_usd: Some(0.42),
-            questions: Vec::new(),
-            deliverable: None,
-            deliverable_status: None,
-            handoff: None,
-        }
-    }
-
     fn finite_goal_budget() -> GoalBudget {
         GoalBudget {
             supervised: true,
@@ -2911,16 +2875,6 @@ mod tests {
         assert_eq!(serde_json::to_value(&thread).unwrap(), wire);
         wire["admission_scope"] = json!({"kind": "project", "root": "/untrusted"});
         assert!(serde_json::from_value::<ThreadParams>(wire).unwrap().admission_scope.is_none());
-    }
-
-    fn delivery_with(messages: Vec<ChatMessage>) -> PendingDelivery {
-        PendingDelivery::with_id(
-            "delivery-1",
-            messages,
-            PushMode::Append,
-            "agents.push",
-            false,
-        )
     }
 
     #[test]

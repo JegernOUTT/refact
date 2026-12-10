@@ -22,10 +22,6 @@ use super::super::types::{
     Competitor, ConversionContext, ImportCandidate, ImportIssue, ImportKind, ImportPrivacyFilter,
     ImportScope, ImportStatus, NormalizedSubagent, ToolPolicy,
 };
-#[cfg(test)]
-use super::super::types::ImportSummary;
-#[cfg(test)]
-use super::super::writer::write_candidates;
 
 #[derive(Debug, Default)]
 pub struct OpenCodeScan {
@@ -34,27 +30,6 @@ pub struct OpenCodeScan {
 }
 
 impl OpenCodeScan {
-    #[cfg(test)]
-    pub fn to_summary(&self) -> ImportSummary {
-        let mut summary = ImportSummary::default();
-        for candidate in &self.candidates {
-            summary.record_candidate(candidate);
-        }
-        for issue in &self.issues {
-            summary.add_issue(issue.clone());
-        }
-        summary
-    }
-
-    #[cfg(test)]
-    fn issues_summary(&self) -> ImportSummary {
-        let mut summary = ImportSummary::default();
-        for issue in &self.issues {
-            summary.add_issue(issue.clone());
-        }
-        summary
-    }
-
     fn push_candidate_result(
         &mut self,
         result: Result<ImportCandidate, super::super::types::ConversionError>,
@@ -76,21 +51,6 @@ pub(super) struct CompatibleScanRoots {
     pub command_roots: Vec<PathBuf>,
     pub agent_roots: Vec<PathBuf>,
     pub config_files: Vec<PathBuf>,
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(super) fn scan_compatible_roots(
-    context: &ConversionContext,
-    roots: CompatibleScanRoots,
-    staging_root: &Path,
-) -> OpenCodeScan {
-    scan_compatible_roots_with_filter(
-        context,
-        roots,
-        staging_root,
-        &ImportPrivacyFilter::allow_all(),
-    )
 }
 
 pub(super) fn scan_compatible_roots_with_filter(
@@ -130,11 +90,6 @@ pub(super) fn scan_compatible_roots_with_filter(
         roots.display_name,
     );
     scan
-}
-
-#[cfg(test)]
-pub fn scan_project_root(workspace_root: &Path) -> OpenCodeScan {
-    scan_project_root_with_filter(workspace_root, &ImportPrivacyFilter::allow_all())
 }
 
 pub(crate) fn scan_project_root_with_filter(
@@ -202,16 +157,6 @@ pub(crate) fn scan_project_root_with_staging_and_filter(
     }
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn scan_global_root(config_root: &Path, refact_config_root: &Path) -> OpenCodeScan {
-    scan_global_root_with_filter(
-        config_root,
-        refact_config_root,
-        &ImportPrivacyFilter::allow_all(),
-    )
-}
-
 pub(crate) fn scan_global_root_with_filter(
     config_root: &Path,
     refact_config_root: &Path,
@@ -222,15 +167,6 @@ pub(crate) fn scan_global_root_with_filter(
         .join("staging")
         .join("opencode");
     scan_global_root_with_staging_and_filter(config_root, &staging_root, filter)
-}
-
-#[cfg(test)]
-pub fn scan_global_root_with_staging(config_root: &Path, staging_root: &Path) -> OpenCodeScan {
-    scan_global_root_with_staging_and_filter(
-        config_root,
-        staging_root,
-        &ImportPrivacyFilter::allow_all(),
-    )
 }
 
 pub(crate) fn scan_global_root_with_staging_and_filter(
@@ -249,25 +185,6 @@ pub(crate) fn scan_global_root_with_staging_and_filter(
         config_root.join("config.json"),
     ];
     scan_root(&context, config_root, &config_files, staging_root, filter)
-}
-
-#[cfg(test)]
-pub async fn import_project_root(workspace_root: &Path) -> ImportSummary {
-    let scan = scan_project_root(workspace_root);
-    let mut summary = scan.issues_summary();
-    let write_summary = write_candidates(&workspace_root.join(".refact"), &scan.candidates).await;
-    summary.merge(write_summary);
-    summary
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub async fn import_global_root(config_root: &Path, refact_config_root: &Path) -> ImportSummary {
-    let scan = scan_global_root(config_root, refact_config_root);
-    let mut summary = scan.issues_summary();
-    let write_summary = write_candidates(refact_config_root, &scan.candidates).await;
-    summary.merge(write_summary);
-    summary
 }
 
 fn scan_root(

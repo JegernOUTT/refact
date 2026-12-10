@@ -57,6 +57,7 @@ pub struct GateCandidate {
     pub verification: String,
 }
 
+#[cfg(test)]
 pub fn apply_substring_gate(mut candidates: Vec<GateCandidate>) -> (Vec<GateCandidate>, usize) {
     let mut kept = Vec::new();
     let mut rejected_count = 0;
@@ -269,17 +270,4 @@ mod tests {
             0.99
         );
     }
-}
-
-pub fn decision_similarity(a: &str, b: &str) -> f64 {
-    let na = normalize_text(a);
-    let nb = normalize_text(b);
-    let sa: std::collections::HashSet<&str> = na.split_whitespace().collect();
-    let sb: std::collections::HashSet<&str> = nb.split_whitespace().collect();
-    if sa.is_empty() || sb.is_empty() {
-        return 0.0;
-    }
-    let inter = sa.intersection(&sb).count() as f64;
-    let union = sa.union(&sb).count() as f64;
-    inter / union
 }

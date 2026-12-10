@@ -277,12 +277,6 @@ pub fn invalidate(provider_id: &str) {
     }
 }
 
-pub fn invalidate_all() {
-    if let Ok(mut entries) = cache().lock() {
-        entries.clear();
-    }
-}
-
 fn prepare_command(spec: &CredentialSpec) -> TokioCommandWrap {
     let CredentialSpec::Command {
         command,

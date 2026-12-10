@@ -21,19 +21,6 @@ use super::super::types::{
     ImportScope, ImportStatus, NormalizedSubagent, ToolPolicy,
 };
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn collect_global_candidates(
-    home_dir: &Path,
-    refact_config_dir: &Path,
-) -> (Vec<ImportCandidate>, Vec<ImportIssue>) {
-    collect_global_candidates_with_filter(
-        home_dir,
-        refact_config_dir,
-        &ImportPrivacyFilter::allow_all(),
-    )
-}
-
 pub(crate) fn collect_global_candidates_with_filter(
     home_dir: &Path,
     refact_config_dir: &Path,
@@ -48,7 +35,6 @@ pub(crate) fn collect_global_candidates_with_filter(
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 pub fn collect_project_candidates(
     workspace_root: &Path,
 ) -> (Vec<ImportCandidate>, Vec<ImportIssue>) {
@@ -72,21 +58,6 @@ pub(crate) fn collect_project_candidates_with_filter(
         },
         &staging_root,
         filter,
-    )
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn collect_candidates(
-    source_root: &Path,
-    scope: ImportScope,
-    staging_root: &Path,
-) -> (Vec<ImportCandidate>, Vec<ImportIssue>) {
-    collect_candidates_with_filter(
-        source_root,
-        scope,
-        staging_root,
-        &ImportPrivacyFilter::allow_all(),
     )
 }
 

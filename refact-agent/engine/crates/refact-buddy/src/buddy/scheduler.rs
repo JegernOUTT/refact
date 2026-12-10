@@ -16,7 +16,6 @@ use super::voice_service::{SpeechIntent, SpeechIntentWireToken};
 use crate::buddy::autonomous_workflows::is_autonomous_workflow_id;
 use crate::app_state::AppState;
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone)]
 pub struct BuddyJobContext {
     pub identity_name: String,

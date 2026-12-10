@@ -628,19 +628,6 @@ pub async fn resolve_or_synthesize_context(
     Ok(ctx)
 }
 
-/// File a confirmed agent issue from a resolved/synthesized context, preferring GitHub MCP
-/// and falling back to the native gh/glab path. The standard integration, auto-creation,
-/// rate-limit, dedup, and redaction gates still apply.
-pub async fn create_confirmed_issue(
-    gcx: AppState,
-    context: &DiagnosticContext,
-    title: &str,
-    body: &str,
-    labels: Vec<String>,
-) -> Result<BuddyIssueCreateResult, String> {
-    create_confirmed_issue_with_provider(gcx, context, title, body, labels, None).await
-}
-
 pub async fn create_confirmed_issue_with_provider(
     gcx: AppState,
     context: &DiagnosticContext,

@@ -923,6 +923,7 @@ impl CodeGraphService {
         self.run_parse_failures.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub fn reset_run_parse_failures(&self) {
         self.run_parse_failures.store(0, Ordering::Relaxed);
     }
@@ -1093,10 +1094,6 @@ impl CodeGraphService {
             nodes,
             edges,
         })
-    }
-
-    pub async fn graph_nodes(&self) -> Result<Vec<analytics::GraphNode>, String> {
-        Ok(self.cached_graph_analytics().await?.data.nodes.clone())
     }
 
     pub async fn graph_node_records(
@@ -1410,78 +1407,6 @@ mod tests {
         conn.pragma_update(None, "schema_version", schema_version + 1)
             .unwrap();
     }
-
-    const BENCH_INDEX_CORPUS: &[(&str, &str)] = &[
-        ("../gui/src/__tests__/buddy.test.ts", "typescript"),
-        ("../gui/src/__tests__/buddy_home.test.tsx", "typescript"),
-        (
-            "../gui/src/features/Tasks/TaskWorkspace.test.tsx",
-            "typescript",
-        ),
-        ("../gui/src/features/Chat/Thread/reducer.ts", "typescript"),
-        ("../gui/src/features/Tasks/TaskWorkspace.tsx", "typescript"),
-        ("../gui/src/features/Buddy/canvas/animLoop.ts", "typescript"),
-        ("../gui/src/app/middleware.ts", "typescript"),
-        ("../gui/src/features/Buddy/BuddyWorld.tsx", "typescript"),
-        (
-            "../gui/src/components/ChatContent/ToolsContent.tsx",
-            "typescript",
-        ),
-        ("../gui/src/__tests__/buddy_showcase.test.ts", "typescript"),
-        ("../gui/src/services/refact/types.ts", "typescript"),
-        ("../gui/src/services/refact/providers.ts", "typescript"),
-        (
-            "../gui/src/features/Chat/Thread/reducer.test.ts",
-            "typescript",
-        ),
-        (
-            "../gui/src/__tests__/buddy_world_draw.test.ts",
-            "typescript",
-        ),
-        (
-            "../gui/src/features/Buddy/BuddyChatCompanion.tsx",
-            "typescript",
-        ),
-        (
-            "../gui/src/features/Buddy/buddyWorldDrawAtmosphere.ts",
-            "typescript",
-        ),
-        ("../gui/src/features/Buddy/buddyWorldModel.ts", "typescript"),
-        ("../gui/src/__tests__/chatSSEProtocol.test.ts", "typescript"),
-        (
-            "../gui/src/features/Buddy/buddyWorldDrawActor.ts",
-            "typescript",
-        ),
-        ("../gui/src/features/Chat/Thread/selectors.ts", "typescript"),
-        ("src/chat/trajectories.rs", "rust"),
-        ("src/buddy/tests.rs", "rust"),
-        ("src/chat/summarization.rs", "rust"),
-        ("src/chat/session.rs", "rust"),
-        ("src/buddy/jobs/autonomous_chats.rs", "rust"),
-        ("crates/refact-worktrees/src/service.rs", "rust"),
-        ("crates/refact-llm/src/adapters/anthropic.rs", "rust"),
-        ("src/providers/http.rs", "rust"),
-        ("src/chat/queue.rs", "rust"),
-        ("src/chat/generation.rs", "rust"),
-        ("src/buddy/memory_lifecycle.rs", "rust"),
-        ("src/chat/stream_core.rs", "rust"),
-        ("crates/refact-exec/src/registry.rs", "rust"),
-        ("src/files_in_workspace.rs", "rust"),
-        ("src/scheduler/runner.rs", "rust"),
-        ("src/subchat.rs", "rust"),
-        ("crates/refact-chat-history/src/trajectory_ops.rs", "rust"),
-        ("src/tools/tool_task_memory.rs", "rust"),
-        ("src/tools/tool_process.rs", "rust"),
-        ("src/tools/tool_task_merge_agent.rs", "rust"),
-        ("crates/refact-agentic/src/mode_transition.rs", "rust"),
-        ("src/buddy/actor.rs", "rust"),
-        ("crates/refact-llm/src/adapters/openai_responses.rs", "rust"),
-        ("src/chat/task_agent_monitor.rs", "rust"),
-        ("src/daemon/cli.rs", "rust"),
-        ("src/http/routers/v1/tasks.rs", "rust"),
-        ("src/memories.rs", "rust"),
-        ("src/http/routers/v1/mcp_marketplace.rs", "rust"),
-    ];
 
     #[test]
     fn enqueue_files_if_absent_preserves_existing_read_mapping() {

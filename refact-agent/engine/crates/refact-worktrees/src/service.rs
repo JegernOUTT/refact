@@ -1714,13 +1714,6 @@ impl WorktreeService {
         self.record_view(&record).await
     }
 
-    pub async fn validate_worktree_meta(
-        &self,
-        meta: &WorktreeMeta,
-    ) -> Result<WorktreeMeta, String> {
-        self.validate_worktree_meta_strict(meta).await
-    }
-
     pub async fn validate_worktree_meta_strict(
         &self,
         meta: &WorktreeMeta,
@@ -1945,6 +1938,7 @@ impl WorktreeService {
             .await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn merge_worktree_checked(
         &self,
         id: &str,

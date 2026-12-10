@@ -197,10 +197,6 @@ pub fn model_caps_from_models_dev_catalog(
     Ok(models)
 }
 
-pub fn is_model_supported(caps: &HashMap<String, ModelCapabilities>, model_name: &str) -> bool {
-    resolve_model_caps(caps, model_name).is_some()
-}
-
 pub fn canonicalize_model_name(model_id: &str) -> CanonicalNameParts {
     let provider_stripped = if let Some(pos) = model_id.find('/') {
         model_id[pos + 1..].to_string()

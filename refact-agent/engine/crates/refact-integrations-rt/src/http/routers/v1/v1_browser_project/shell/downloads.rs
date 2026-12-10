@@ -873,7 +873,6 @@ mod tests {
         assert!(report.downloads.is_empty(), "{:?}", report.downloads);
 
         server.abort();
-        drop(agent_batch);
         drop((runtime, gcx));
         let stopped = refact_browser::shell::downloads::downloads_root(&live.harness.profile())
             .join(&live.runtime_id)

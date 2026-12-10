@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use git2::{Commit, ErrorClass, ErrorCode, Oid, Repository, Revwalk, Sort};
+use git2::{Commit, ErrorClass, ErrorCode, Repository, Revwalk, Sort};
 use serde::{Deserialize, Serialize};
 
 pub mod blame;
@@ -199,16 +199,6 @@ pub(crate) fn push_head_or_empty(revwalk: &mut Revwalk) -> Result<bool, String> 
     }
 }
 
-fn push_oid_or_empty(revwalk: &mut Revwalk, oid: Option<Oid>) -> Result<bool, String> {
-    match oid {
-        Some(oid) => revwalk
-            .push(oid)
-            .map(|()| true)
-            .map_err(|e| format!("git push: {e}")),
-        None => Ok(false),
-    }
-}
-
 fn temporal_weight(now_ts: i64, ts: i64) -> f64 {
     let age_days = now_ts.saturating_sub(ts).max(0) as f64 / 86_400.0;
     (-std::f64::consts::LN_2 * age_days / TEMPORAL_HALFLIFE_DAYS)
@@ -270,22 +260,6 @@ pub fn mine_history(repo_path: &Path, max_commits: usize) -> Result<GitIntel, St
     let repo = Repository::open(repo_path).map_err(|e| format!("git open: {e}"))?;
     let mut revwalk = repo.revwalk().map_err(|e| format!("git revwalk: {e}"))?;
     if !push_head_or_empty(&mut revwalk)? {
-        return Ok(GitIntel::default());
-    }
-    revwalk
-        .set_sorting(Sort::TIME)
-        .map_err(|e| format!("git sort: {e}"))?;
-    mine_history_from_revwalk(&repo, revwalk, max_commits)
-}
-
-pub fn mine_history_at(
-    repo_path: &Path,
-    head: Option<Oid>,
-    max_commits: usize,
-) -> Result<GitIntel, String> {
-    let repo = Repository::open(repo_path).map_err(|e| format!("git open: {e}"))?;
-    let mut revwalk = repo.revwalk().map_err(|e| format!("git revwalk: {e}"))?;
-    if !push_oid_or_empty(&mut revwalk, head)? {
         return Ok(GitIntel::default());
     }
     revwalk

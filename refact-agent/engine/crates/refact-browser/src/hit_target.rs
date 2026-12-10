@@ -384,10 +384,6 @@ impl HitTargetController {
         Ok(self.insert_entry(handle.clone(), None, Some(result)))
     }
 
-    pub fn skip_interceptor(&self, handle: &ElementHandle) -> InterceptorToken {
-        self.insert_entry(handle.clone(), None, Some(HitTargetResult::Skipped))
-    }
-
     pub fn take_result(
         &self,
         tab: &Tab,

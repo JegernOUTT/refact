@@ -16,8 +16,6 @@ use crate::chat::goal_monitor::{
 };
 use crate::chat::types::{ChatSession, GoalBudget};
 use crate::subchat::{SubchatConfig, ToolsPolicy, TraceParent};
-use crate::tools::tool_agent_interact::ToolAgentsOverview;
-use crate::tools::tool_background_agents::{ToolAgentList, ToolAgentStatus};
 use crate::tools::tool_pause::{ToolPause, ToolResume};
 use crate::tools::tools_description::{MatchConfirmDenyResult, Tool};
 

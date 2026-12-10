@@ -138,7 +138,7 @@ pub(super) async fn connect_legacy_sse(
         return Err(format!("SSE GET {} returned HTTP {}", url, status));
     }
 
-    let mut events = SseStream::from_byte_stream(response.bytes_stream()).boxed();
+    let mut events = SseStream::from_bytes_stream(response.bytes_stream()).boxed();
 
     let endpoint_data = timeout(Duration::from_secs(ENDPOINT_WAIT_SECS), async {
         while let Some(event) = events.next().await {

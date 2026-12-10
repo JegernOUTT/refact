@@ -1,24 +1,20 @@
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{TimeDelta, Utc};
 use serde_json::json;
 use tempfile::tempdir;
 
-use crate::agents::registry::{normalize_path_for_overlap, BackgroundAgentRegistry, InboxMessage};
-use crate::agents::storage::{load_all, save_record};
+use crate::agents::registry::BackgroundAgentRegistry;
+use crate::agents::storage::load_all;
 use crate::agents::types::{
     AgentCompletion, AgentListFilter, BackgroundAgent, BgAgentKind, BgAgentStatus,
-    CreateAgentRequest, NO_TEXT_RESULT_SUMMARY,
+    CreateAgentRequest,
 };
 use crate::app_state::AppState;
-use crate::at_commands::at_commands::AtCommandsContext;
-use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
-use crate::chat::types::{ChatEvent, ChatSession};
+use crate::call_validation::ChatMessage;
+use crate::chat::types::ChatSession;
 use crate::subchat::{SubchatConfig, SubchatResult};
-use crate::tools::tools_description::Tool;
 use serial_test::serial;
 
 fn create_request(parent_chat_id: &str, kind: BgAgentKind) -> CreateAgentRequest {
@@ -73,34 +69,6 @@ async fn create_agent(
 }
 
 pub(super) use super::test_fixtures::app_with_parent_session;
-
-async fn tool_context(app: AppState, chat_id: &str) -> Arc<tokio::sync::Mutex<AtCommandsContext>> {
-    Arc::new(tokio::sync::Mutex::new(
-        AtCommandsContext::new_from_app(
-            app,
-            4096,
-            20,
-            false,
-            vec![],
-            chat_id.to_string(),
-            None,
-            "model".to_string(),
-            None,
-            None,
-        )
-        .await,
-    ))
-}
-
-fn output_text(result: (bool, Vec<ContextEnum>)) -> String {
-    match result.1.into_iter().next().expect("tool output") {
-        ContextEnum::ChatMessage(message) => match message.content {
-            ChatContent::SimpleText(text) => text,
-            _ => panic!("expected text output"),
-        },
-        _ => panic!("expected chat message"),
-    }
-}
 
 #[tokio::test]
 async fn legacy_record_without_introspection_fields_deserializes() {
@@ -891,10 +859,6 @@ fn agents_spawn_system_notices(session: &ChatSession) -> Vec<&ChatMessage> {
 
 fn agents_spawn_system_notice_count(session: &ChatSession) -> usize {
     agents_spawn_system_notices(session).len()
-}
-
-fn install_spawn_runner(abort_seen: Arc<AtomicBool>) -> crate::agents::spawn::TestRunnerGuard {
-    install_spawn_runner_with_start(abort_seen, Arc::new(AtomicBool::new(false)))
 }
 
 fn install_spawn_runner_with_start(

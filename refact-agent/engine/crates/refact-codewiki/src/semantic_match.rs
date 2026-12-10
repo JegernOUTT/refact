@@ -2,28 +2,16 @@ use std::collections::HashSet;
 
 pub const DEFAULT_DEDUP_TAU: f64 = 0.83;
 pub const DECISION_VECTOR_PREFIX: &str = "decision:";
-pub const DECISION_PAGE_TYPE: &str = "decision_record";
-pub const SEARCH_FETCH: usize = 50;
-
 pub struct SearchHit {
     pub page_id: String,
     pub score: f64,
-}
-
-pub fn decision_match_text(title: &str, decision: &str) -> String {
-    let t = title.trim();
-    let d = decision.trim();
-    if d.is_empty() {
-        t.to_string()
-    } else {
-        format!("{}\n{}", t, d).trim().to_string()
-    }
 }
 
 pub fn decision_page_id(decision_id: &str) -> String {
     format!("{}{}", DECISION_VECTOR_PREFIX, decision_id)
 }
 
+#[cfg(test)]
 pub fn find_duplicate_decision(
     results: &[SearchHit],
     tau: f64,

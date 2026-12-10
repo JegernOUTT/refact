@@ -7,14 +7,12 @@ use serial_test::serial;
 use tempfile::TempDir;
 use tokio::sync::{Mutex, Notify};
 
-use crate::agents::spawn::{
-    NotifyParent, SpawnGoal, SpawnHandle, SpawnRequest, SpawnWorktreeMode, TestRunnerGuard,
-};
+use crate::agents::spawn::{NotifyParent, SpawnGoal, SpawnHandle, SpawnRequest, SpawnWorktreeMode};
 use crate::agents::types::{BackgroundAgent, BgAgentKind, BgAgentStatus};
 use crate::app_state::AppState;
 use crate::call_validation::ChatMessage;
 use crate::chat::trajectories::{load_trajectory_for_chat, save_trajectory_as};
-use crate::chat::types::{GoalBudget, GoalCriterion, SessionState, ThreadParams};
+use crate::chat::types::{SessionState, ThreadParams};
 use crate::subchat::{
     finish_stateful_subchat_session, mirror_subchat_messages_into_session, SubchatConfig,
     SubchatProgress, SubchatResult,
@@ -61,14 +59,6 @@ fn run_git(cwd: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).to_string()
-}
-
-fn git_succeeds(cwd: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .status()
-        .is_ok_and(|status| status.success())
 }
 
 fn init_repo(root: &Path) {

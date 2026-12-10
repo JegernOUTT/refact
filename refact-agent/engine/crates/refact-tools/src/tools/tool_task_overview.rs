@@ -783,7 +783,6 @@ mod tests {
     use super::*;
     use crate::app_state::AppState;
     use crate::chat::types::TaskMeta as ThreadTaskMeta;
-    use crate::tasks::types::{TaskMeta, TaskStatus};
     use crate::tools::tools_description::Tool;
     use refact_runtime_api::SessionState;
 
@@ -791,27 +790,6 @@ mod tests {
         DateTime::parse_from_rfc3339("2026-05-22T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
-    }
-
-    fn task_meta() -> TaskMeta {
-        TaskMeta {
-            schema_version: 1,
-            id: "task-1".to_string(),
-            name: "Empty Task".to_string(),
-            status: TaskStatus::Active,
-            created_at: "2026-05-22T00:00:00Z".to_string(),
-            updated_at: "2026-05-22T00:00:00Z".to_string(),
-            cards_total: 0,
-            cards_done: 0,
-            cards_failed: 0,
-            agents_active: 0,
-            base_branch: None,
-            base_commit: None,
-            default_agent_model: None,
-            is_name_generated: false,
-            last_agents_summary_at: None,
-            planner_session_state: None,
-        }
     }
 
     async fn planner_ccx(

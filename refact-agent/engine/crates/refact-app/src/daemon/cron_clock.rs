@@ -19,7 +19,6 @@ use refact_lsp::scheduler::{
 };
 
 pub(crate) const WAKE_LEAD_MS: u64 = 90_000;
-pub const CRON_PENDING_HORIZON_MS: u64 = crate::daemon::idle::CRON_SOON_MS;
 const TICK_INTERVAL: Duration = Duration::from_secs(30);
 const REPARSE_SOON_MS: u64 = 120_000;
 const OBSERVER_RETRY_MS: u64 = 5 * 60_000;

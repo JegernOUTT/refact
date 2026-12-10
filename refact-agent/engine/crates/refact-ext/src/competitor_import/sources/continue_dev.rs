@@ -39,12 +39,6 @@ struct ParsedMarkdown {
     body: String,
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn scan_global_root(home_dir: &Path, staging_root: &Path) -> ContinueScanResult {
-    scan_global_root_with_filter(home_dir, staging_root, &ImportPrivacyFilter::allow_all())
-}
-
 pub(crate) fn scan_global_root_with_filter(
     home_dir: &Path,
     staging_root: &Path,
@@ -59,7 +53,6 @@ pub(crate) fn scan_global_root_with_filter(
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 pub fn scan_project_root(workspace_root: &Path, staging_root: &Path) -> ContinueScanResult {
     scan_project_root_with_filter(
         workspace_root,
@@ -84,21 +77,6 @@ pub(crate) fn scan_project_root_with_filter(
     );
     report_workspace_rule_files(workspace_root, &scope, &mut result);
     result
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn scan_continue_root(
-    source_root: &Path,
-    scope: ImportScope,
-    staging_root: &Path,
-) -> ContinueScanResult {
-    scan_continue_root_with_filter(
-        source_root,
-        scope,
-        staging_root,
-        &ImportPrivacyFilter::allow_all(),
-    )
 }
 
 pub(crate) fn scan_continue_root_with_filter(

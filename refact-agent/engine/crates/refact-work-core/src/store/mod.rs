@@ -1008,30 +1008,6 @@ impl CoordinationStore {
             .map_err(|err| from_tokio(&self.path, err))
     }
 
-    pub async fn list_queued_work(
-        &self,
-        access: &ProjectAccess,
-    ) -> Result<Vec<QueuedWorkRecord>, StoreError> {
-        let scope = self.scope(access)?;
-        let limit = self.settings.store_max_queued_work as i64;
-        self.conn
-            .call(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT project, runtime, work_id, root, origin, phase, enqueued_at_ms, \
-                     payload FROM queued_work WHERE project = ?1 \
-                     ORDER BY enqueued_at_ms ASC, work_id ASC LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![scope, limit], queued_work_columns)?;
-                let mut records = Vec::new();
-                for row in rows {
-                    records.push(decode_queued_work(row?)?);
-                }
-                Ok(records)
-            })
-            .await
-            .map_err(|err| from_tokio(&self.path, err))
-    }
-
     pub async fn delete_queued_work(
         &self,
         access: &ProjectAccess,

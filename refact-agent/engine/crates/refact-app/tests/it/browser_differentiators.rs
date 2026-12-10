@@ -8,7 +8,7 @@ use refact_integrations_rt::integrations::browser_controller::{
     execute_request_with_runtime, execute_steps_with_runtime,
 };
 use refact_integrations_rt::integrations::browser_models::{
-    AccessibilitySnapshotOptions, BrowserActionRequest, BrowserAuthenticatorProtocol,
+    BrowserActionRequest, BrowserAuthenticatorProtocol,
     BrowserAuthenticatorTransport, BrowserLocator, BrowserStep, FieldKind, FillStrategy,
     HarContentPolicy, HarMode, HarNotFound, NetworkReportMode, SessionPolicy, TabTarget,
     UrlPattern, WebSocketEventKind, WebSocketMessageAction, WebSocketRouteMode,

@@ -134,12 +134,6 @@ fn browse_at(cache_dir: &Path, path: &Path, limit: usize) -> Result<BrowseRespon
 mod tests {
     use super::*;
 
-    fn canonical(path: &Path) -> String {
-        dunce::simplified(&fs::canonicalize(path).unwrap())
-            .to_string_lossy()
-            .into_owned()
-    }
-
     #[cfg(any(unix, windows))]
     #[test]
     fn browse_does_not_return_the_ordinary_destination_of_a_managed_alias() {

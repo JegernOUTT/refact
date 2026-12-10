@@ -30,7 +30,7 @@ pub fn canonical_signal_type(workflow_id: &str) -> &str {
 // moved to crate::wiring::buddy, where core's workflows build them
 pub use crate::wiring::buddy::{WorkflowReport, WorkflowReportScope};
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn buddy_wrap_workflow_report<T, F, Fut>(
     gcx: AppState,
     workflow_id: &str,

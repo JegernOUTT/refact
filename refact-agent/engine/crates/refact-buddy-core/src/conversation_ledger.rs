@@ -34,6 +34,7 @@ pub struct LedgerDiagnostics {
 }
 
 impl LedgerDiagnostics {
+    #[cfg(test)]
     pub fn has_corruption(&self) -> bool {
         self.invalid_json > 0 || self.missing_id > 0 || self.quarantined > 0
     }

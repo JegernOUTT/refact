@@ -907,32 +907,6 @@ impl AppStore {
         })
         .await
     }
-    pub async fn read_published_file(&self, slug: &str, path: &str) -> AppResult<Vec<u8>> {
-        validate_resource_path(path)?;
-        self.published(slug)
-            .await?
-            .files
-            .remove(path)
-            .ok_or("published resource missing".into())
-    }
-    pub async fn read_provenance(&self, slug: &str) -> AppResult<AppState> {
-        let slug = slug.to_owned();
-        self.transaction(move |root| {
-            published_identity(root, &slug)?;
-            let dir = child(root, &slug, false)?;
-            if !dir.try_exists(".local").map_err(err)? {
-                return Ok(AppState::default());
-            }
-            let local = child(&dir, ".local", false)?;
-            if !local.try_exists("provenance.json").map_err(err)? {
-                return Ok(AppState::default());
-            }
-            serde_json::from_slice(&read(&local, "provenance.json", MAX_PROVENANCE_BYTES)?)
-                .map_err(err)
-        })
-        .await
-    }
-
     pub async fn write_provenance(
         &self,
         slug: &str,

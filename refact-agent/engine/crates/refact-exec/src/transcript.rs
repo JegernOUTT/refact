@@ -295,10 +295,6 @@ impl ExecTranscript {
         }
     }
 
-    pub fn with_default_max(process_id: ExecProcessId) -> Self {
-        Self::new(process_id, DEFAULT_MAX_BYTES)
-    }
-
     pub fn append(&mut self, stream: ExecOutputStream, text: String) -> u64 {
         self.append_chunk_to_ring(stream, text).seq
     }

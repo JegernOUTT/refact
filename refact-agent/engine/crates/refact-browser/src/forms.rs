@@ -311,6 +311,7 @@ fn not_editable_message(tag: &str, role: Option<&str>) -> String {
     )
 }
 
+#[cfg(test)]
 pub fn diagnostic_value(field_kind: &FieldKind, value: &str) -> String {
     if matches!(field_kind, FieldKind::PasswordInput) {
         "[REDACTED]".to_string()

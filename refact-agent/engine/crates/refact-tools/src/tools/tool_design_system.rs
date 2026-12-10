@@ -1449,16 +1449,3 @@ fn relative_path(root: &Path, path: &Path) -> String {
 fn normalize_path(path: &str) -> String {
     path.replace('\\', "/").trim_start_matches("./").to_string()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn source(path: &Path, relative: &str, text: &str) -> SourceFile {
-        SourceFile {
-            absolute: path.join(relative),
-            relative: relative.to_string(),
-            text: text.to_string(),
-        }
-    }
-}

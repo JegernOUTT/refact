@@ -299,6 +299,7 @@ impl PrivacyPolicy {
 }
 
 impl CompiledPolicy {
+    #[cfg(test)]
     pub fn zone_named(&self, name: &str) -> Option<&Zone> {
         self.zones
             .iter()
@@ -345,6 +346,7 @@ impl CompiledPolicy {
         &self.zones[self.normal_index].zone
     }
 
+    #[cfg(test)]
     pub fn strictest_zone_for_paths<I, P>(&self, paths: I) -> Zone
     where
         I: IntoIterator<Item = P>,

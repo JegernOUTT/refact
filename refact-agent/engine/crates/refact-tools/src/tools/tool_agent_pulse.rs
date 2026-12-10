@@ -826,21 +826,6 @@ mod tests {
         }
     }
 
-    fn tool_call(name: &str, arguments: Value) -> ChatToolCall {
-        ChatToolCall {
-            id: "call-1".to_string(),
-            index: Some(0),
-            function: crate::call_validation::ChatToolFunction {
-                name: name.to_string(),
-                arguments: arguments.to_string(),
-            },
-            tool_type: "function".to_string(),
-            extra_content: None,
-            started_at_ms: None,
-            completed_at_ms: None,
-        }
-    }
-
     #[tokio::test]
     async fn tool_agent_pulse_rejects_non_planner_role() {
         let temp = tempfile::tempdir().unwrap();

@@ -172,7 +172,6 @@ pub fn detect_git_pressure_facts(
     facts
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub async fn detect_and_enqueue_git_memory_ops(
     project_root: &std::path::Path,
     now: DateTime<Utc>,

@@ -131,14 +131,6 @@ pub fn dead_code_from_parts(
     }
 }
 
-pub fn reachable_count(store: &Store) -> Result<(usize, usize), String> {
-    let symbols = store.symbol_records()?;
-    let dcp_pairs = store.all_symbols()?;
-    let edges = store.graph_edges()?;
-    let reachability = analyze_reachability_from_parts(symbols, dcp_pairs, &edges);
-    Ok((reachability.reachable.len(), reachability.symbols.len()))
-}
-
 fn analyze_reachability_from_parts(
     symbols: Vec<SymbolRecord>,
     dcp_pairs: Vec<(String, i64)>,

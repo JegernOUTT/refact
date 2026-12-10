@@ -1004,7 +1004,10 @@ mod tests {
         let stopped = state.console.attachments.read().await[&a.id]
             .follower
             .abort_handle();
-        detach(State(state.clone()), Path(a.id)).await.unwrap();
+        assert_eq!(
+            detach(State(state.clone()), Path(a.id)).await.unwrap().0["detached"],
+            true
+        );
         assert!(stopped.is_finished());
         assert!(timeout(TEST_TIMEOUT, resumed.closed)
             .await
@@ -1057,7 +1060,10 @@ mod tests {
         scope_changed.snapshot(1, "new project");
         let (_, projection) = observed(&state, |_, obs| obs.status == "available").await;
         assert_eq!(projection.chats[0].title, "new project");
-        detach(State(state.clone()), Path(a.id)).await.unwrap();
+        assert_eq!(
+            detach(State(state.clone()), Path(a.id)).await.unwrap().0["detached"],
+            true
+        );
         task.abort();
         let _ = task.await;
     }
@@ -1165,7 +1171,10 @@ mod tests {
             projection.chats,
             vec![chat("same-chat", "fresh projection")]
         );
-        detach(State(state.clone()), Path(a.id)).await.unwrap();
+        assert_eq!(
+            detach(State(state.clone()), Path(a.id)).await.unwrap().0["detached"],
+            true
+        );
         task.abort();
         let _ = task.await;
     }

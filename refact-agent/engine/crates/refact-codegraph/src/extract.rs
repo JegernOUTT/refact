@@ -20,6 +20,7 @@ pub struct ExtractError {
 }
 
 impl ExtractError {
+    #[cfg(test)]
     pub fn recovered_symbol_count(&self) -> usize {
         self.symbols.len()
     }

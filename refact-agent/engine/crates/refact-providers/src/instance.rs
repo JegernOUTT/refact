@@ -86,10 +86,6 @@ impl ProviderTrait for ProviderInstance {
         self.inner.default_wire_format()
     }
 
-    fn supported_wire_formats(&self) -> Vec<WireFormat> {
-        self.inner.supported_wire_formats()
-    }
-
     fn model_filter_regex(&self) -> Option<&'static str> {
         self.inner.model_filter_regex()
     }
