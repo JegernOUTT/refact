@@ -55,10 +55,12 @@ struct PtyRuntimeProcess {
     process_id: Option<u32>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Option<Box<dyn MasterPty + Send>>,
+    teardown: crate::pty::PtyTeardown,
 }
 
 impl Drop for PtyRuntimeProcess {
     fn drop(&mut self) {
+        self.teardown.begin();
         if let Some(master) = self.master.take() {
             drop_pty_master(master);
         }
@@ -103,6 +105,13 @@ impl RuntimeChild {
         match self {
             RuntimeChild::Pty(process) => process.master.take(),
             RuntimeChild::Tokio(_) => None,
+        }
+    }
+
+    /// Marks the session as winding down, so nothing more is written to its pty unprompted.
+    fn begin_teardown(&self) {
+        if let RuntimeChild::Pty(process) = self {
+            process.teardown.begin();
         }
     }
 
@@ -822,6 +831,8 @@ async fn monitor_process(
         }
     };
 
+    // Before the child is stopped or its pseudoconsole closed, so no startup reply goes out after.
+    child.lock().await.begin_teardown();
     if matches!(
         terminal_status,
         ExecStatus::Failed { .. }
@@ -1133,11 +1144,13 @@ impl ExecRegistry {
             crate::pty::spawn_pty(command, crate::pty::pty_size(request.rows, request.cols))?;
         let child_process_id = child.process_id();
         let stdin_writer = Arc::new(Mutex::new(pty_handle.writer));
+        let teardown = crate::pty::PtyTeardown::default();
         // The GUI's terminal is attached to interactive sessions from the start and answers the
         // Windows console host's startup queries itself (see crate::pty).
         let output = crate::pty::answer_pseudoconsole_startup(
             pty_handle.reader,
             &stdin_writer,
+            &teardown,
             matches!(request.mode, ExecMode::Interactive),
         );
         let child = Arc::new(Mutex::new(RuntimeChild::Pty(PtyRuntimeProcess {
@@ -1145,6 +1158,7 @@ impl ExecRegistry {
             process_id: child_process_id,
             writer: stdin_writer.clone(),
             master: Some(pty_handle.master),
+            teardown,
         })));
         let (control_tx, control_rx) = mpsc::channel(8);
         let monitor_tx = control_tx.downgrade();
@@ -2115,6 +2129,7 @@ mod tests {
             process_id: child_process_id,
             writer: stdin_writer.clone(),
             master: Some(pty_handle.master),
+            teardown: Default::default(),
         })));
         let (control_tx, control_rx) = mpsc::channel(8);
         let monitor_tx = control_tx.downgrade();
@@ -2166,6 +2181,134 @@ mod tests {
             Err("pty is already released; process is not running".to_string())
         );
         assert!(child.lock().await.take_pty_master().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn monitor_teardown_stops_startup_replies_before_the_pty_is_released() {
+        /// Pty output that holds a startup request back until the test lets it through.
+        struct HeldRequest(Option<std::sync::mpsc::Receiver<()>>);
+
+        impl Read for HeldRequest {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let Some(release) = self.0.take() else {
+                    return Ok(0);
+                };
+                let _ = release.recv();
+                buffer[..4].copy_from_slice(b"\x1b[6n");
+                Ok(4)
+            }
+        }
+
+        /// Counts every write attempted on the pty input.
+        #[derive(Clone, Default)]
+        struct WriteAttempts(Arc<std::sync::atomic::AtomicUsize>);
+
+        impl Write for WriteAttempts {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let registry = ExecRegistry::new();
+        let request = ExecSpawnRequest::background("exit 0").with_tty(true);
+        let command = pty_command(&request).unwrap();
+        let (meta, process_id) = build_process_meta(&request).unwrap();
+        let (pty_handle, pty_child) =
+            crate::pty::spawn_pty(command, crate::pty::default_pty_size()).unwrap();
+        let teardown = crate::pty::PtyTeardown::default();
+        let attempts = WriteAttempts::default();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        // The startup replies read output that arrives only after the pseudoconsole is released,
+        // as a request still buffered at that point would.
+        let output = crate::pty::PseudoconsoleStartupReplies::new(
+            Box::new(HeldRequest(Some(release_rx))),
+            Arc::new(Mutex::new(Box::new(attempts.clone()))),
+            teardown.clone(),
+        );
+        let child_process_id = pty_child.process_id();
+        let child = Arc::new(Mutex::new(RuntimeChild::Pty(PtyRuntimeProcess {
+            child: pty_child,
+            process_id: child_process_id,
+            writer: Arc::new(Mutex::new(pty_handle.writer)),
+            master: Some(pty_handle.master),
+            teardown: teardown.clone(),
+        })));
+        let (control_tx, control_rx) = mpsc::channel(8);
+        let monitor_tx = control_tx.downgrade();
+        registry
+            .register_new_with_runtime(
+                meta,
+                crate::transcript::DEFAULT_MAX_BYTES,
+                ExecProcessRuntime {
+                    control_tx,
+                    terminal: Arc::new(Notify::new()),
+                    stdin_writer: None,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let stdout_task = pump_pty_output(
+            registry.clone(),
+            process_id.clone(),
+            ExecOutputStream::Combined,
+            Box::new(output),
+            None,
+        );
+        let stderr_task = AbortOnDropTask(tokio::spawn(async {}));
+        registry.mark_started(&process_id).await.unwrap();
+        let monitor = tokio::spawn(monitor_process(
+            registry.clone(),
+            process_id.clone(),
+            child.clone(),
+            control_rx,
+            monitor_tx,
+            None,
+            None,
+            None,
+            stdout_task,
+            stderr_task,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let RuntimeChild::Pty(process) = &*child.lock().await {
+                    if process.master.is_none() {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the monitor releases the pseudoconsole once the child has ended");
+        assert!(
+            teardown.has_begun(),
+            "teardown must begin before the pseudoconsole is released"
+        );
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), monitor)
+            .await
+            .expect("the monitor settles once the output ends")
+            .unwrap();
+
+        assert_eq!(
+            attempts.0.load(Ordering::SeqCst),
+            0,
+            "no startup reply may be attempted once teardown has begun"
+        );
+        let raw = registry.read_raw_since(&process_id, 0, None).await.unwrap();
+        assert!(
+            raw.text.contains("\x1b[6n"),
+            "the unanswered request stays in the output: {:?}",
+            raw.text
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -2336,6 +2479,7 @@ mod tests {
             process_id: None,
             writer: Arc::new(Mutex::new(Box::new(std::io::sink()))),
             master: None,
+            teardown: Default::default(),
         })));
         let id = ExecProcessId::new();
         let mut retry = Box::pin(retry_reap(&id, &child));
