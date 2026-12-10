@@ -511,7 +511,8 @@ jobs:
     name: Browser artifact qualification (Windows x86_64)
     if: ${{ (github.event_name == 'workflow_dispatch' || inputs.source_sha != '') && (inputs.browser_artifacts_only || inputs.browser_roadmap_windows) }}
     runs-on: windows-latest
-    timeout-minutes: 120
+    # One-job Windows build of the engine binary and two library-test harnesses (job 149089191251 timed out at 120).
+    timeout-minutes: 240
     permissions:
       contents: read
     env:

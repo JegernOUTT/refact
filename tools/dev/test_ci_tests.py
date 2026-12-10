@@ -1670,8 +1670,11 @@ class InventoryTests(unittest.TestCase):
                          + 'python ../../tools/dev/ci_tests.py verify-output test-output.txt\n')
 
     def test_windows_native_compilation_precedes_isolated_test_profiles(self):
+        import yaml
         script = (ci.ROOT / 'tools/dev/browser_windows_roadmap_qualification.ps1').read_text()
-        library = "Run-Logged 'precompile-root-lib-tests' 'cargo' @('test','--locked','--profile','ci-test','--lib','--no-run')"
+        packages = "'-p','refact-integrations-rt','-p','refact-tools',"
+        library = ("Run-Logged 'precompile-browser-lib-tests' 'cargo' @('test','--locked','--profile','ci-test',"
+                   + packages + "'--lib','--no-run')")
         engine = "Run-Logged 'precompile-engine' 'cargo' @('build','--locked','--profile','ci-test','--bin','refact-lsp')"
         isolation = "$env:HOME = Join-Path $owned 'home'"
         self.assertLess(script.index('$env:LIBCLANG_PATH ='), script.index(library))
@@ -1680,6 +1683,24 @@ class InventoryTests(unittest.TestCase):
         for name in ['windows-profiles', 'named-sessions', 'named-live-chrome', 'tool-chrome']:
             self.assertLess(script.index(isolation), script.index(f"Run-Logged '{name}'"))
         self.assertNotIn('--no-default-features', script)
+        crates = ci.ROOT / 'refact-agent/engine/crates'
+        for name, test_filter, source, marker in [
+                ('named-sessions', 'integrations::browser_runtime::named_sessions::tests',
+                 'refact-integrations-rt/src/integrations/named_sessions.rs', 'mod tests'),
+                ('named-live-chrome', 'live_named_children_are_isolated_and_generation_fenced',
+                 'refact-integrations-rt/src/integrations/named_sessions.rs',
+                 'fn live_named_children_are_isolated_and_generation_fenced()'),
+                ('tool-chrome', 'tools::tool_chrome::tests', 'refact-tools/src/tools/tool_chrome.rs', 'mod tests')]:
+            self.assertIn(f"Run-Logged '{name}' 'cargo' @('test','--locked','--profile','ci-test',{packages}"
+                          f"'--lib','{test_filter}','--','--include-ignored','--nocapture','--test-threads=1') $true",
+                          script)
+            self.assertIn(marker, (crates / source).read_text())
+        tests = [line for line in script.splitlines() if "'cargo' @('test'" in line]
+        self.assertEqual(len(tests), 9)
+        for line in tests:
+            self.assertIn("'-p'", line)
+        check = yaml.safe_load((ci.ROOT / '.github/workflows/agent_engine_check.yml').read_text())['jobs']
+        self.assertEqual(check['browser-artifacts-windows']['timeout-minutes'], 240)
 
     def test_windows_isolated_known_folder_layout_and_evidence_order(self):
         import re
@@ -1718,7 +1739,8 @@ class InventoryTests(unittest.TestCase):
         self.assertNotIn('--no-sandbox', script.split('function Invoke-PlainChromeControl', 1)[0])
         for arg in ['--headless', '--disable-gpu', '--log-level=2', '--remote-debugging-port=0']:
             self.assertIn(f"'{arg}'", body)
-        self.assertIn("Run-Logged 'named-live-chrome' 'cargo' @('test','--locked','--profile','ci-test','--lib',"
+        self.assertIn("Run-Logged 'named-live-chrome' 'cargo' @('test','--locked','--profile','ci-test',"
+                      "'-p','refact-integrations-rt','-p','refact-tools','--lib',"
                       "'live_named_children_are_isolated_and_generation_fenced','--','--include-ignored',"
                       "'--nocapture','--test-threads=1') $true", script)
         self.assertIn('no unknown process was killed', script)
