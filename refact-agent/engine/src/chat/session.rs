@@ -10508,6 +10508,7 @@ mod tests {
         assert!(session.is_duplicate_request("req-2"));
     }
 
+    #[serial_test::serial(runtime_settings)]
     #[test]
     fn test_is_duplicate_request_caps_at_100() {
         let mut session = make_session();
