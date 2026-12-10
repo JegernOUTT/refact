@@ -3690,6 +3690,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cancellation_rechecks_the_run_when_a_continue_takes_the_delivery_meanwhile() {
+        let (_temp, registry) = registry().await;
+        let (record, _, _) = registry.create(request("parent")).await.unwrap();
+        registry
+            .mark_running(&record.agent_id, "child-chat".into())
+            .await
+            .unwrap();
+        registry
+            .mark_failed(&record.agent_id, "stopped for the test".into())
+            .await
+            .unwrap();
+        let followup = PendingDelivery::new(
+            vec![refact_chat_api::ChatMessage::new(
+                "user".into(),
+                "Follow-up for the next run.".into(),
+            )],
+            PushMode::Append,
+            "test",
+            false,
+        );
+        registry
+            .enqueue_agent_message(&record.agent_id, followup.clone())
+            .await
+            .unwrap();
+        let stopped = registry.get_any(&record.agent_id).await.unwrap();
+        assert!(stopped.followups.iter().any(|delivery| delivery.id == followup.id));
+
+        // The cancellation read the stopped run and is held before its transaction.
+        let (entered, release) = cancel_gate::arm(&followup.id);
+        let cancel = tokio::spawn({
+            let (registry, agent_id, id) =
+                (registry.clone(), record.agent_id.clone(), followup.id.clone());
+            async move { registry.cancel_delivery(&agent_id, &id, false).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the cancellation reached its transaction");
+        // A continue reopens the agent, and its new run takes the follow-up.
+        let (reopened, _, _) = registry
+            .reopen(&record.agent_id, "parent", stopped.change_seq, false)
+            .await
+            .unwrap();
+        assert_eq!(reopened.run_generation, stopped.run_generation + 1);
+        let taken = registry.drain_deliveries(&record.agent_id, true).await.unwrap();
+        assert!(taken.iter().any(|delivery| delivery.id == followup.id));
+        release.notify_one();
+
+        // Checked again against the run that now holds the agent, the
+        // cancellation refuses what that run took, and changes nothing.
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), cancel)
+            .await
+            .expect("the cancellation ended")
+            .unwrap();
+        assert_eq!(cancelled, Err("delivery is already being applied".to_string()));
+        assert!(!registry
+            .is_delivery_cancelled(&record.agent_id, &followup.id)
+            .await);
+        assert!(registry
+            .pending_deliveries(&record.agent_id)
+            .await
+            .iter()
+            .any(|delivery| delivery.id == followup.id));
+    }
+
+    #[tokio::test]
     async fn an_admission_waits_for_the_cancellation_under_way_of_its_delivery() {
         let (_temp, registry) = registry().await;
         assert!(registry

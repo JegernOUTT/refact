@@ -609,7 +609,8 @@ pub async fn update_pending_delivery_in_chat(
 ///   fence: a loaded chat's lock arbitrates the others.
 /// - No session holds the chat and no run of the agent is live: refused as on
 ///   main, reading nothing and tombstoning nothing. What the agent and the saved
-///   chat hold stays as it is.
+///   chat hold stays as it is. As on main, the run is looked at before the chat,
+///   so a chat reopened between the two looks is found and decides instead.
 ///
 /// A move interrupted earlier left either a durable copy, which the tombstone
 /// removes, or a chat copy, whose later move the tombstone refuses: a
@@ -623,9 +624,14 @@ async fn cancel_agent_chat_delivery(
 ) -> Result<(), String> {
     let mut under_way = None;
     for _ in 0..8 {
+        // As on main: whether a run of the agent is live first, then the chat, so
+        // a chat opened between the two looks is still found below.
+        let live = app.agents.has_runtime(agent_id).await;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::chat::test_gates::pass("delivery_cancel_between_looks", chat_id).await;
         let session_arc = app.chat.sessions.read().await.get(chat_id).cloned();
         let Some(session_arc) = session_arc else {
-            if !app.agents.has_runtime(agent_id).await {
+            if !live {
                 return Err(format!("chat '{chat_id}' is not active"));
             }
             if under_way.is_none() {

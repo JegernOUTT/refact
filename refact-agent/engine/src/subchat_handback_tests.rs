@@ -847,3 +847,59 @@ async fn a_live_runners_cancellation_is_not_outrun_by_a_copy_in_its_reopened_cha
     );
     assert!(!durably_queued(&app, &agent_id, &queued.id).await);
 }
+
+
+#[tokio::test]
+async fn a_cancellation_sees_the_chat_reopened_between_its_looks() {
+    let chat = "reopened-between-looks";
+    let followup = quiet_note("Follow-up input.");
+    let (_temp, app, agent_id) = unloaded_stopped_child(chat, &followup).await;
+    let queued = quiet_note("Queued in the reopened chat.");
+    // A cancellation of a delivery to the chat has made its first look (no run
+    // of the agent is live, or no session holds the chat) and is held before
+    // the other.
+    let (entered, release) = test_gates::arm("delivery_cancel_between_looks", chat);
+    let cancel = tokio::spawn({
+        let (app, id) = (app.clone(), queued.id.clone());
+        async move {
+            crate::chat::delivery::update_pending_delivery_in_chat(app, chat, &id, None, true).await
+        }
+    });
+    bounded("the cancellation made its first look", entered.notified()).await;
+    // Meanwhile the chat reopens, and the delivery waits in its queue behind a
+    // turn's draft.
+    assert_eq!(
+        crate::chat::session_runtime::restore_session_if_trajectory_exists(
+            app.clone(),
+            &app.chat.sessions,
+            chat,
+        )
+        .await,
+        crate::chat::session_runtime::SessionRestore::Open
+    );
+    let reopened = app.chat.sessions.read().await.get(chat).cloned().unwrap();
+    reopened.lock().await.draft_message =
+        Some(ChatMessage::new("assistant".into(), "Drafting.".into()));
+    let outcome = bounded(
+        "the delivery",
+        crate::chat::delivery::deliver_to_chat(app.clone(), chat, queued.clone()),
+    )
+    .await;
+    assert!(
+        matches!(outcome, Ok(refact_chat_api::DeliveryOutcome::Queued)),
+        "{outcome:?}"
+    );
+    release.notify_one();
+
+    // As on main, which looks at the run before the chat, the cancellation
+    // finds the reopened chat and cancels its copy there.
+    let cancelled = bounded("the cancellation ended", cancel).await.unwrap();
+    assert_eq!(cancelled, Ok(()));
+    let mut live = reopened.lock().await;
+    assert!(!queued_here(&live, &queued.id));
+    live.draft_message = None;
+    live.drain_pending_deliveries();
+    assert!(!has_text(&live.messages, "Queued in the reopened chat."));
+    drop(live);
+    assert!(app.agents.is_delivery_cancelled(&agent_id, &queued.id).await);
+}
