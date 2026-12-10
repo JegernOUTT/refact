@@ -2778,6 +2778,12 @@ pub async fn on_did_delete(gcx: Arc<GlobalContext>, path: &PathBuf) {
     }
 }
 
+pub fn notify_workspace_changed(gcx: &GlobalContext) {
+    if let Some(tx) = gcx.workspace_changed_tx.as_ref() {
+        let _ = tx.send(());
+    }
+}
+
 pub async fn add_folder(gcx: Arc<GlobalContext>, fpath: &PathBuf) {
     let canonical_path = match crate::privacy::resolve_submitted_workspace_root(&gcx.cache_dir, fpath) {
         Ok(path) => path,

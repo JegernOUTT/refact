@@ -19,8 +19,8 @@ use super::{chat_key, hub::Partition, project_id, project_key};
 
 // moved to crate::event_bus_core::task_access
 pub(crate) use crate::event_bus_core::task_access::{
-    owns, resource_key, revoke_task_keys, task_removed, visible, worktree_binding_matches, Access,
-    MAX_TASKS, RESOURCE_TOPICS,
+    owns, resource_key, retarget, revoke_task_keys, task_removed, visible,
+    worktree_binding_matches, Access, MAX_TASKS, RESOURCE_TOPICS,
 };
 
 const MAX_PYTHON_KEYS: usize = 256;
@@ -70,7 +70,7 @@ fn authorize_gcx(gcx: &GlobalContext, key: &TopicKey) -> Result<(), ErrorCode> {
     if key.topic == Topic::TasksList {
         return Ok(());
     }
-    if !access.ready || *current_roots != access.raw_roots {
+    if !access.ready || access.projects_changed || *current_roots != access.raw_roots {
         return Err(ErrorCode::Unavailable);
     }
     drop(current_roots);
@@ -142,7 +142,7 @@ fn workspace_valid(gcx: &GlobalContext) -> bool {
         return false;
     };
     let access = gcx.python_tool.task_bus.0.read();
-    !access.ready || *raw == access.raw_roots
+    !access.ready || (*raw == access.raw_roots && !access.projects_changed)
 }
 
 fn same_workspace(gcx: &GlobalContext, raw: &[PathBuf]) -> bool {
@@ -150,6 +150,17 @@ fn same_workspace(gcx: &GlobalContext, raw: &[PathBuf]) -> bool {
         .workspace_folders
         .lock()
         .is_ok_and(|current| *current == raw)
+}
+
+fn current_projects(gcx: &GlobalContext, roots: &[PathBuf]) -> bool {
+    let Ok(current) = gcx.documents_state.workspace_folders.lock() else {
+        return false;
+    };
+    let access = gcx.python_tool.task_bus.0.read();
+    access.ready
+        && !access.projects_changed
+        && *current == access.raw_roots
+        && access.project_roots == roots
 }
 
 pub(crate) fn forget_chat(gcx: &GlobalContext, id: &str) {
@@ -336,10 +347,7 @@ async fn refresh_tasks(
     memory_revisions: &mut BTreeMap<String, u64>,
 ) {
     let gcx = &app.gcx;
-    let (raw, roots) = {
-        let access = gcx.python_tool.task_bus.0.read();
-        (access.raw_roots.clone(), access.project_roots.clone())
-    };
+    let roots = gcx.python_tool.task_bus.0.read().project_roots.clone();
     let read_generation = gcx.python_tool.task_bus.0.read().generation;
     let list_key = project_key(gcx, Topic::TasksList);
     let Ok(index) = storage::list_tasks(gcx.clone()).await else {
@@ -369,7 +377,7 @@ async fn refresh_tasks(
             rows.push(meta);
         }
     }
-    if !same_workspace(gcx, &raw) {
+    if !current_projects(gcx, &roots) {
         return;
     }
     let ids: BTreeSet<_> = admitted.keys().cloned().collect();
@@ -444,7 +452,7 @@ async fn refresh_tasks(
             let access = gcx.python_tool.task_bus.0.read();
             access.generation == generation && access.tasks.contains(id)
         };
-        if task.validate().await.is_err() || !same_workspace(gcx, &raw) || !current {
+        if task.validate().await.is_err() || !current_projects(gcx, &roots) || !current {
             for topic in RESOURCE_TOPICS {
                 source_error(gcx, &resource_key(gcx, topic, id));
             }
@@ -619,38 +627,54 @@ async fn project(app: AppState) {
     let mut dirty_jobs: BTreeSet<(String, String)> = BTreeSet::new();
     while !gcx.shutdown_flag.load(Ordering::Acquire) && !*shutdown.borrow() {
         if rebuild {
-            let old_tasks = std::mem::take(&mut gcx.python_tool.task_bus.0.write().tasks);
-            for id in old_tasks {
-                task_removed(gcx, &id);
-            }
-            for id in std::mem::take(&mut python_ids) {
-                gcx.event_bus
-                    .revoke_key(&chat_key(gcx, Topic::PythonWorkspace, &id));
-            }
-            for (chat, id) in std::mem::take(&mut job_ids) {
-                gcx.event_bus
-                    .revoke_key(&job_key(gcx, &chat, &id));
-            }
-            memory_revisions.clear();
-            listed.clear();
-            task_delta = None;
-            gcx.event_bus.invalidate(
-                Partition::Project,
-                project_key(gcx, Topic::TasksList),
-                GapReason::EpochChanged,
-            );
             let raw_roots = crate::files_correction::get_raw_project_dirs(gcx.clone()).await;
             let project_roots = crate::files_correction::project_dirs_for_unscoped_paths(
                 &gcx.cache_dir,
                 &raw_roots,
             );
-            *gcx.python_tool.task_bus.0.write() = Access {
-                ready: true,
-                raw_roots,
-                project_roots,
-                tasks: BTreeSet::new(),
-                ..Access::default()
+            let retargeted = match gcx.documents_state.workspace_folders.lock() {
+                Ok(live) if *live != raw_roots => continue,
+                Ok(_live) => retarget(
+                    &mut gcx.python_tool.task_bus.0.write(),
+                    &raw_roots,
+                    &project_roots,
+                ),
+                Err(_) => false,
             };
+            if !retargeted {
+                let old_tasks = std::mem::take(&mut gcx.python_tool.task_bus.0.write().tasks);
+                for id in old_tasks {
+                    task_removed(gcx, &id);
+                }
+                for id in std::mem::take(&mut python_ids) {
+                    gcx.event_bus
+                        .revoke_key(&chat_key(gcx, Topic::PythonWorkspace, &id));
+                }
+                for (chat, id) in std::mem::take(&mut job_ids) {
+                    gcx.event_bus
+                        .revoke_key(&job_key(gcx, &chat, &id));
+                }
+                memory_revisions.clear();
+                listed.clear();
+                task_delta = None;
+                gcx.event_bus.invalidate(
+                    Partition::Project,
+                    project_key(gcx, Topic::TasksList),
+                    GapReason::EpochChanged,
+                );
+                let live = gcx.documents_state.workspace_folders.lock();
+                if live.as_ref().is_ok_and(|live| **live != raw_roots) {
+                    continue;
+                }
+                *gcx.python_tool.task_bus.0.write() = Access {
+                    ready: true,
+                    raw_roots,
+                    project_roots,
+                    tasks: BTreeSet::new(),
+                    ..Access::default()
+                };
+                drop(live);
+            }
             full_tasks = true;
             full_chats = true;
             full_jobs = true;
@@ -1136,5 +1160,300 @@ mod tests {
             Err(broadcast::error::TryRecvError::Lagged(_))
         ));
         app.runtime.tool_jobs.shutdown().await;
+    }
+
+    async fn settle(mut ready: impl FnMut() -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !ready() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the task bus did not settle");
+    }
+
+    async fn next_record(conn: &mut super::super::hub::Connection) -> serde_json::Value {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let record = conn.next().await.expect("the event-bus connection closed");
+                let record = serde_json::to_value(record).unwrap();
+                if record["type"] != "heartbeat" {
+                    return record;
+                }
+            }
+        })
+        .await
+        .expect("no event-bus record arrived")
+    }
+
+    async fn subscribe(
+        gcx: &GlobalContext,
+        keys: &[&TopicKey],
+    ) -> (
+        super::super::hub::Connection,
+        String,
+        Vec<serde_json::Value>,
+    ) {
+        let principal = super::super::hub::Principal::new("task-roots".into());
+        let mut conn = gcx
+            .event_bus
+            .open(principal.clone(), super::super::identity(gcx))
+            .unwrap();
+        let hello = next_record(&mut conn).await;
+        let connection = hello["payload"]["connection_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let replace: Vec<_> = keys
+            .iter()
+            .map(|key| json!({"topic": key.topic, "scope": key.scope}))
+            .collect();
+        let request = serde_json::from_value(
+            json!({"connection_id": connection, "request_id": 1, "replace": replace}),
+        )
+        .unwrap();
+        gcx.event_bus
+            .commit(&principal, request, |_| Ok(Partition::Project))
+            .unwrap();
+        assert_eq!(next_record(&mut conn).await["type"], "subscription_ack");
+        let mut snapshots = Vec::new();
+        for _ in keys {
+            let snapshot = next_record(&mut conn).await;
+            assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
+            snapshots.push(snapshot);
+        }
+        (conn, connection, snapshots)
+    }
+
+    async fn memories_revision(conn: &mut super::super::hub::Connection) -> u64 {
+        let record = next_record(conn).await;
+        assert_eq!(record["type"], "snapshot", "{record}");
+        assert_eq!(record["topic"], "task.memories", "{record}");
+        record["payload"]["revision"].as_u64().unwrap()
+    }
+
+    async fn source_repo_fixture() -> (AppState, tempfile::TempDir, PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "core.hooksPath", ".git/no-hooks"],
+            &["config", "commit.gpgsign", "false"],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&source)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let source = source.canonicalize().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"),
+            dir.path().join("config"),
+        )
+        .await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let task = storage::create_task(gcx, "worktree roots").await.unwrap();
+        (app, dir, source, task.id)
+    }
+
+    async fn create_worktree(gcx: &std::sync::Arc<GlobalContext>, source: &Path) -> PathBuf {
+        let service = refact_worktrees::service::WorktreeService::new_async(
+            gcx.cache_dir.clone(),
+            source.to_path_buf(),
+        )
+        .await
+        .unwrap();
+        service
+            .create_worktree(refact_worktrees::types::CreateWorktreeRequest {
+                kind: Some("chat".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .worktree
+            .meta
+            .root
+    }
+
+    async fn add_worktree_root(gcx: &std::sync::Arc<GlobalContext>, source: &Path) {
+        let worktree = create_worktree(gcx, source).await;
+        assert!(crate::privacy::change_workspace_roots(gcx, |folders| {
+            crate::workspace_roots::add_workspace_root_to_set(folders, worktree.clone())
+        })
+        .await
+        .unwrap());
+    }
+
+    async fn set_roots(gcx: &std::sync::Arc<GlobalContext>, roots: Vec<PathBuf>) {
+        assert!(crate::privacy::change_workspace_roots(gcx, |folders| {
+            *folders = roots.clone();
+            true
+        })
+        .await
+        .unwrap());
+    }
+
+    #[tokio::test]
+    async fn adding_a_registered_worktree_root_keeps_task_subscriptions() {
+        let (app, _dir, source, task) = source_repo_fixture().await;
+        let gcx = &app.gcx;
+        start(app.clone());
+        let board = resource_key(gcx, Topic::TaskBoard, &task);
+        let memories = resource_key(gcx, Topic::TaskMemories, &task);
+        settle(|| {
+            gcx.event_bus
+                .cursor(&Partition::Project, &memories)
+                .is_some()
+        })
+        .await;
+        let (mut conn, connection, snapshots) = subscribe(gcx, &[&board, &memories]).await;
+        let mut revision = snapshots
+            .iter()
+            .find(|record| record["topic"] == "task.memories")
+            .and_then(|record| record["payload"]["revision"].as_u64())
+            .unwrap();
+        let published = gcx.event_bus.cursor(&Partition::Project, &memories);
+        app.python_tool
+            .task_goal_changes
+            .0
+            .send(task.clone())
+            .unwrap();
+        settle(|| gcx.event_bus.cursor(&Partition::Project, &memories) != published).await;
+
+        add_worktree_root(gcx, &source).await;
+        assert_eq!(authorizes(&app, &board), Ok(()));
+        let queued = memories_revision(&mut conn).await;
+        assert!(queued > revision);
+        revision = queued;
+        app.python_tool
+            .task_goal_changes
+            .0
+            .send(task.clone())
+            .unwrap();
+        let refreshed = memories_revision(&mut conn).await;
+        assert!(refreshed > revision);
+        revision = refreshed;
+
+        crate::files_in_workspace::notify_workspace_changed(gcx);
+        assert!(memories_revision(&mut conn).await > revision);
+        assert_eq!(authorizes(&app, &board), Ok(()));
+        let current = gcx.event_bus.current_keys(&connection);
+        assert!(current.contains(&board) && current.contains(&memories));
+    }
+
+    #[tokio::test]
+    async fn a_refresh_in_flight_across_a_worktree_root_change_still_publishes() {
+        let (app, _dir, source, task) = source_repo_fixture().await;
+        let gcx = &app.gcx;
+        let raw_roots = crate::files_correction::get_raw_project_dirs(gcx.clone()).await;
+        *gcx.python_tool.task_bus.0.write() = Access {
+            ready: true,
+            project_roots: crate::files_correction::project_dirs_for_unscoped_paths(
+                &gcx.cache_dir,
+                &raw_roots,
+            ),
+            raw_roots,
+            ..Access::default()
+        };
+        let board = resource_key(gcx, Topic::TaskBoard, &task);
+        let memories = resource_key(gcx, Topic::TaskMemories, &task);
+        let mut listed = BTreeSet::new();
+        let mut revisions = BTreeMap::new();
+        refresh_tasks(&app, None, None, &mut listed, &mut revisions).await;
+        let published = gcx.event_bus.cursor(&Partition::Project, &memories);
+        assert!(published.is_some());
+
+        let mut refresh = Box::pin(refresh_tasks(&app, None, None, &mut listed, &mut revisions));
+        tokio::select! {
+            biased;
+            _ = &mut refresh => panic!("the refresh finished before the root change"),
+            _ = std::future::ready(()) => {}
+        }
+        add_worktree_root(gcx, &source).await;
+        refresh.await;
+        assert!(gcx.event_bus.cursor(&Partition::Project, &memories) != published);
+        assert!(gcx.event_bus.cursor(&Partition::Project, &board).is_some());
+    }
+
+    async fn assert_departure_and_return_reset_task_access(return_with_worktree: bool) {
+        let (app, dir, source, task) = source_repo_fixture().await;
+        let gcx = &app.gcx;
+        let mut returned = vec![source.clone()];
+        if return_with_worktree {
+            returned.push(create_worktree(gcx, &source).await);
+        }
+        start(app.clone());
+        let board = resource_key(gcx, Topic::TaskBoard, &task);
+        let memories = resource_key(gcx, Topic::TaskMemories, &task);
+        settle(|| {
+            gcx.event_bus
+                .cursor(&Partition::Project, &memories)
+                .is_some()
+        })
+        .await;
+        let (mut conn, connection, _) = subscribe(gcx, &[&board, &memories]).await;
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        set_roots(gcx, vec![other.canonicalize().unwrap()]).await;
+        set_roots(gcx, returned).await;
+        assert_eq!(authorizes(&app, &board), Err(ErrorCode::Unavailable));
+        assert!(!workspace_valid(gcx));
+        let roots = gcx.python_tool.task_bus.0.read().project_roots.clone();
+        assert!(!current_projects(gcx, &roots));
+
+        crate::files_in_workspace::notify_workspace_changed(gcx);
+        let revoked = next_record(&mut conn).await;
+        assert_eq!(revoked["type"], "topic_error", "{revoked}");
+        assert_eq!(revoked["payload"]["code"], "revoked", "{revoked}");
+        assert!(!gcx.event_bus.current_keys(&connection).contains(&board));
+        settle(|| authorizes(&app, &board) == Ok(())).await;
+    }
+
+    #[tokio::test]
+    async fn returning_to_the_same_roots_after_leaving_resets_task_access() {
+        assert_departure_and_return_reset_task_access(false).await;
+    }
+
+    #[tokio::test]
+    async fn returning_through_a_worktree_after_leaving_resets_task_access() {
+        assert_departure_and_return_reset_task_access(true).await;
+    }
+
+    #[tokio::test]
+    async fn leaving_the_task_project_revokes_task_subscriptions() {
+        let (app, _router, dir) = fixture().await;
+        let gcx = &app.gcx;
+        let task = storage::create_task(gcx.clone(), "left project")
+            .await
+            .unwrap();
+        start(app.clone());
+        let board = resource_key(gcx, Topic::TaskBoard, &task.id);
+        settle(|| gcx.event_bus.cursor(&Partition::Project, &board).is_some()).await;
+        let (mut conn, connection, _) = subscribe(gcx, &[&board]).await;
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        set_roots(gcx, vec![other.canonicalize().unwrap()]).await;
+        assert_eq!(authorizes(&app, &board), Err(ErrorCode::Unavailable));
+
+        crate::files_in_workspace::notify_workspace_changed(gcx);
+        let revoked = next_record(&mut conn).await;
+        assert_eq!(revoked["type"], "topic_error", "{revoked}");
+        assert_eq!(revoked["payload"]["code"], "revoked", "{revoked}");
+        assert!(!gcx.event_bus.current_keys(&connection).contains(&board));
+        settle(|| authorizes(&app, &board) == Err(ErrorCode::NotFound)).await;
     }
 }

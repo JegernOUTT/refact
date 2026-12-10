@@ -571,9 +571,14 @@ pub async fn change_workspace_roots(
             if !change(&mut scope.roots) {
                 return Ok(None);
             }
-            let scope = tokio::task::spawn_blocking(move || {
+            let cache_dir = gcx.cache_dir.clone();
+            let (scope, task_roots) = tokio::task::spawn_blocking(move || {
                 scope.resolve_roots();
-                scope
+                let task_roots = crate::files_correction::project_dirs_for_unscoped_paths(
+                    &cache_dir,
+                    &scope.roots,
+                );
+                (scope, task_roots)
             }).await.map_err(|error| format!("Privacy input capture failed: {error}"))?;
             let project_paths = scope.project_paths();
             let loaded = scope.load(&global, &project_paths, &previous).await;
@@ -603,6 +608,9 @@ pub async fn change_workspace_roots(
                         let changed =
                             publish_policy_load(&gcx.privacy_commit, &mut current, &mut live, loaded, settings);
                         FilenameSnapshot::publish(gcx, &current, &scope);
+                        crate::event_bus_core::task_access::workspace_roots_committed(
+                            gcx, &roots, &scope.roots, &task_roots,
+                        );
                         *roots = scope.roots;
                         *transaction = transaction.wrapping_add(1);
                         Some(changed)

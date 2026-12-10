@@ -33,6 +33,7 @@ pub struct Access {
     pub ready: bool,
     pub raw_roots: Vec<PathBuf>,
     pub project_roots: Vec<PathBuf>,
+    pub projects_changed: bool,
     pub tasks: BTreeSet<String>,
     pub generation: u64,
     pub task_capacity: bool,
@@ -48,6 +49,28 @@ pub fn owns(topic: Topic) -> bool {
             topic,
             Topic::TasksList | Topic::JobsStatus | Topic::PythonWorkspace
         )
+}
+
+pub fn retarget(access: &mut Access, raw_roots: &[PathBuf], project_roots: &[PathBuf]) -> bool {
+    if !access.ready || access.projects_changed || access.project_roots != project_roots {
+        return false;
+    }
+    access.raw_roots = raw_roots.to_vec();
+    true
+}
+
+/// Runs under the workspace-folders lock, as the committed roots replace `before`.
+pub fn workspace_roots_committed(
+    gcx: &GlobalContext,
+    before: &[PathBuf],
+    after: &[PathBuf],
+    project_roots: &[PathBuf],
+) {
+    let mut access = gcx.python_tool.task_bus.0.write();
+    let followed = access.raw_roots == before && retarget(&mut access, after, project_roots);
+    if access.ready && !followed {
+        access.projects_changed = true;
+    }
 }
 
 pub fn resource_key(gcx: &GlobalContext, topic: Topic, id: &str) -> TopicKey {
