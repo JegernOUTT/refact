@@ -2718,10 +2718,13 @@ pub mod checkout_fixture {
             let crate::chat::types::ChatCommand::ToolDecision {
                 tool_call_id,
                 accepted,
+                admitted_pause,
             } = queued.command
             else {
                 panic!("expected native tool decision");
             };
+            // The queued command carries the pause it was admitted against.
+            assert_eq!(admitted_pause, Some(session.tool_pause_epoch));
             assert_eq!(tool_call_id, call.id);
             assert!(accepted);
             let decision =

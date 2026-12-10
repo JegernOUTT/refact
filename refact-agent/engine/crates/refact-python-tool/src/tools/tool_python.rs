@@ -604,6 +604,11 @@ impl ExecutePython for ToolPython {
             catalog: catalog.clone(),
             thread,
             mode_id: mode,
+            // The tool calls a script makes run with the model the turn's catalog and pool are for.
+            tool_model_id: match &invocation {
+                Some(invocation) => invocation.model.clone(),
+                None => Some(model.clone()),
+            },
             model_id: Some(model),
             allowed_tools,
             tool_catalog: Some(tool_catalog),

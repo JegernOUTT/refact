@@ -38,7 +38,10 @@ use crate::tools::tools_description::{
     MatchConfirmDeny, MatchConfirmDenyResult, Tool, ToolDesc, ToolSource, ToolSourceType,
 };
 
-pub const CONCURRENT_CHAT_BENCHMARK_SCHEMA: &str = "refact.concurrent_chat_benchmark.v1";
+/// v2: the tool-pool workload runs its catalog tools from `python` calls through the Python
+/// dispatcher (the production path since the provider is declared only the native tools), its
+/// counters count that path, and its variants report `python_call_latency`.
+pub const CONCURRENT_CHAT_BENCHMARK_SCHEMA: &str = "refact.concurrent_chat_benchmark.v2";
 pub const FANOUT_BENCHMARK_SCHEMA: &str = "refact.chat_fanout_benchmark.v1";
 pub const AUTO_ENRICHMENT_BENCHMARK_SCHEMA: &str = "refact.auto_enrichment_benchmark.v1";
 const QUICK_HISTORY_BYTES_CAP: usize = 8 * 1024;
@@ -679,7 +682,15 @@ pub struct VariantBenchmarkReport {
 pub const TOOL_POOL_CHAT_COUNT: u8 = 8;
 pub const TOOL_POOL_DESCRIPTOR_COUNT: u16 = 50;
 const TOOL_POOL_SAME_NAME_PARALLEL_CALLS: usize = 8;
+/// How long a call of a same-name batch waits for the rest of its batch to run beside it. Past it
+/// the call fails, and with it the sample, rather than measure a batch that never ran in parallel.
+const TOOL_POOL_BATCH_ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The turn-pool fixture. The provider is declared only the native tools and `python`, so a model
+/// reaches a catalog tool from a `python` call: each of the `chat_count` chats makes one, whose
+/// script calls the `tool_descriptors` deterministic catalog tools `tool_calls_per_chat` times
+/// through the Python dispatcher, the first `same_name_parallel_calls` of them concurrent calls
+/// of one tool.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ToolPoolWorkload {
     pub id: String,
@@ -693,7 +704,7 @@ pub struct ToolPoolWorkload {
 impl ToolPoolWorkload {
     pub fn fixed() -> Self {
         Self {
-            id: "turn-tool-pool-8-chats-50-tools".to_string(),
+            id: "python-tool-pool-8-chats-50-tools".to_string(),
             seed: 0x7100_0000,
             chat_count: TOOL_POOL_CHAT_COUNT,
             tool_descriptors: TOOL_POOL_DESCRIPTOR_COUNT,
@@ -714,8 +725,55 @@ impl ToolPoolWorkload {
             ])
         )
     }
+
+    /// The counters one sample of this workload has on the production path; a sample is valid
+    /// only when it counted exactly these.
+    ///
+    /// A sample makes `python_calls` provider calls (one `python` call per chat) and `tool_calls`
+    /// catalog calls from their scripts. The provider batch of a chat checks its `python` call
+    /// once (`process_tool_calls_once`), and the dispatcher checks every catalog call once
+    /// (`check_tools_confirmation_reporting_auto` with the call alone); each of those calls is
+    /// looked up and run once. With `REFACT_TOOL_CATALOG_SNAPSHOTS` off (`legacy`) every chat's
+    /// turn builds its catalog, and every check and every execution instantiates every tool. With
+    /// it on (`pooled`) the first turn's catalog snapshot serves the others, each chat builds one
+    /// turn pool, which the `python` call and every catalog call of its script lease from, and
+    /// each same-name batch, all of whose calls hold an instance at once, expands that pool once
+    /// for each instance beyond the first.
+    pub fn expected_counters(&self, snapshots_enabled: bool) -> ToolPoolCounters {
+        let chats = u64::from(self.chat_count);
+        let python_calls = chats;
+        let tool_calls = chats * u64::from(self.tool_calls_per_chat);
+        let checked_and_run = python_calls + tool_calls;
+        let (immutable_catalog_builds, mutable_vector_builds, parallel_vector_expansions) =
+            if snapshots_enabled {
+                (
+                    1,
+                    chats,
+                    chats * u64::from(self.same_name_parallel_calls.saturating_sub(1)),
+                )
+            } else {
+                (chats, 2 * checked_and_run, 0)
+            };
+        ToolPoolCounters {
+            immutable_catalog_builds,
+            mutable_vector_builds,
+            parallel_vector_expansions,
+            confirmation_preflight_starts: checked_and_run,
+            confirmation_preflight_tool_checks: checked_and_run,
+            execution_lookups: checked_and_run,
+            python_calls,
+            tool_calls,
+            fixture_tool_executions: tool_calls,
+            tool_runtime_calls: checked_and_run,
+            errors: 0,
+        }
+    }
 }
 
+/// What one sample counted. The operation counters count the production path's own performance
+/// events; `python_calls` and `tool_calls` count the calls that succeeded (the `python` results
+/// and the script's call records), and `fixture_tool_executions` the catalog calls the fixture's
+/// tools ran.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ToolPoolCounters {
     pub immutable_catalog_builds: u64,
@@ -724,7 +782,9 @@ pub struct ToolPoolCounters {
     pub confirmation_preflight_starts: u64,
     pub confirmation_preflight_tool_checks: u64,
     pub execution_lookups: u64,
+    pub python_calls: u64,
     pub tool_calls: u64,
+    pub fixture_tool_executions: u64,
     pub tool_runtime_calls: u64,
     pub errors: u64,
 }
@@ -737,6 +797,10 @@ impl ToolPoolCounters {
     }
 }
 
+/// Latencies of one variant. `confirmation_preflight`, `execution_lookup` (also reported as
+/// `tool_start_overhead`) and `tool_runtime` are the catalog calls' own stages, one sample per
+/// call; `python_call_latency` is the runtime of each chat's `python` call, its script with every
+/// catalog call it made.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ToolPoolVariantBenchmarkReport {
     pub variant: String,
@@ -749,6 +813,7 @@ pub struct ToolPoolVariantBenchmarkReport {
     pub execution_lookup_latency: LatencySummary,
     pub tool_start_overhead_latency: LatencySummary,
     pub tool_runtime_latency: LatencySummary,
+    pub python_call_latency: LatencySummary,
     pub machine: MachineMetrics,
 }
 
@@ -808,6 +873,7 @@ struct ToolPoolSample {
     confirmation_preflight_elapsed_us: Vec<u64>,
     execution_lookup_elapsed_us: Vec<u64>,
     tool_runtime_elapsed_us: Vec<u64>,
+    python_call_elapsed_us: Vec<u64>,
 }
 
 #[derive(Clone)]
@@ -820,6 +886,41 @@ struct BenchmarkFixture {
 
 impl BenchmarkFixture {
     async fn new(tool_count: usize) -> Result<Self, String> {
+        Self::with_tools(deterministic_tool_factory(tool_count)).await
+    }
+
+    /// The turn-pool fixture: its catalog tools and `python`, run by the Python tool runtime the
+    /// binary installed, with an in-thread worker (no worker process), in a project whose
+    /// customization registry is committed, as an open project's is.
+    async fn for_tool_pool(
+        workload: &ToolPoolWorkload,
+        calls: Arc<ToolPoolCallLog>,
+    ) -> Result<Self, String> {
+        crate::wiring::python::require_installed().map_err(|error| {
+            format!("the tool pool fixture runs its catalog tools from Python: {error}")
+        })?;
+        let mut fixture = Self::with_tools(tool_pool_tool_factory(
+            workload.tool_descriptors as usize,
+            calls,
+        ))
+        .await?;
+        // The project root as the workspace folders list it, which a chat's project must match.
+        fixture.workspace = canonicalize_normalized_path(fixture.workspace.clone());
+        crate::yaml_configs::customization_registry::commit_project_registry(
+            &fixture.gcx,
+            &fixture.workspace,
+        )
+        .await;
+        fixture.app.python_tool = Arc::new(crate::python_tool::PythonToolRuntime {
+            registry: crate::python_tool::registry::KernelRegistry::new(
+                crate::python_tool::registry::WorkerBackend::InThread,
+            ),
+            ..Default::default()
+        });
+        Ok(fixture)
+    }
+
+    async fn with_tools(tools: FixtureToolFactory) -> Result<Self, String> {
         let temp_dir = Arc::new(
             tempfile::tempdir()
                 .map_err(|error| format!("failed to create benchmark fixture: {error}"))?,
@@ -843,7 +944,7 @@ impl BenchmarkFixture {
         let mut app = AppState::from_gcx(gcx.clone()).await;
         app.tool_registry = Arc::new(AppToolRegistry::with_fixture_tool_factory(
             gcx.clone(),
-            deterministic_tool_factory(tool_count),
+            tools,
         ));
         Ok(Self {
             _temp_dir: temp_dir,
@@ -863,30 +964,47 @@ pub fn run_benchmark(options: BenchmarkOptions) -> Result<ConcurrentChatBenchmar
     if options.measured_samples == 0 {
         return Err("measured_samples must be greater than zero".to_string());
     }
-    benchmark_runtime_builder()
+    let workloads = benchmark_runtime_builder()
         .enable_all()
         .build()
         .map_err(|error| format!("failed to start benchmark Tokio runtime: {error}"))?
-        .block_on(run_benchmark_async(options))
-}
-
-async fn run_benchmark_async(
-    options: BenchmarkOptions,
-) -> Result<ConcurrentChatBenchmarkReport, String> {
-    let workloads = ConcurrentChatWorkload::fixed_matrix();
-    let mut reports = Vec::with_capacity(workloads.len());
-    for workload in workloads {
-        reports.push(run_workload(&workload, &options).await?);
-    }
-    let tool_pool_workload = run_tool_pool_workload(&ToolPoolWorkload::fixed(), &options).await?;
+        .block_on(run_trajectory_workloads(&options))?;
+    let tool_pool_workload =
+        run_tool_pool_on_recording_thread(&ToolPoolWorkload::fixed(), &options)?;
     Ok(ConcurrentChatBenchmarkReport {
         schema: CONCURRENT_CHAT_BENCHMARK_SCHEMA,
         mode: options.mode.as_str().to_string(),
         warmup_samples: options.warmup_samples,
         measured_samples: options.measured_samples,
-        workloads: reports,
+        workloads,
         tool_pool_workload,
     })
+}
+
+async fn run_trajectory_workloads(
+    options: &BenchmarkOptions,
+) -> Result<Vec<WorkloadBenchmarkReport>, String> {
+    let workloads = ConcurrentChatWorkload::fixed_matrix();
+    let mut reports = Vec::with_capacity(workloads.len());
+    for workload in workloads {
+        reports.push(run_workload(&workload, options).await?);
+    }
+    Ok(reports)
+}
+
+/// Runs the turn-pool workload on a runtime of its own thread. Its counters must see every
+/// performance event of the path, including those of the tasks the path spawns (tool jobs, the
+/// Python dispatcher's calls), and the harness's recorder is the recording thread's: on a
+/// current-thread runtime every task runs there.
+fn run_tool_pool_on_recording_thread(
+    workload: &ToolPoolWorkload,
+    options: &BenchmarkOptions,
+) -> Result<ToolPoolWorkloadBenchmarkReport, String> {
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed to start tool pool benchmark Tokio runtime: {error}"))?
+        .block_on(run_tool_pool_workload(workload, options))
 }
 
 pub fn run_ci_fixture() -> Result<WorkloadBenchmarkReport, String> {
@@ -904,19 +1022,18 @@ pub fn run_ci_fixture() -> Result<WorkloadBenchmarkReport, String> {
         ))
 }
 
+/// The turn-pool workload's CI fixture. It runs catalog tools from `python` calls, so the caller
+/// must have installed the Python tool runtime (every refact-app binary does, and so does the
+/// fixture's test in refact-app).
 pub fn run_tool_pool_ci_fixture() -> Result<ToolPoolWorkloadBenchmarkReport, String> {
-    benchmark_runtime_builder()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("failed to start benchmark Tokio runtime: {error}"))?
-        .block_on(run_tool_pool_workload(
-            &ToolPoolWorkload::fixed(),
-            &BenchmarkOptions {
-                mode: HarnessMode::Quick,
-                warmup_samples: 0,
-                measured_samples: 1,
-            },
-        ))
+    run_tool_pool_on_recording_thread(
+        &ToolPoolWorkload::fixed(),
+        &BenchmarkOptions {
+            mode: HarnessMode::Quick,
+            warmup_samples: 0,
+            measured_samples: 1,
+        },
+    )
 }
 
 pub fn run_full_soak_benchmark(
@@ -1765,6 +1882,136 @@ pub fn render_auto_enrichment_json(
     serde_json::to_string_pretty(report)
         .map_err(|error| format!("failed to serialize enrichment benchmark report: {error}"))
 }
+
+pub fn validate_report_json(json: &str) -> Result<(), String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|error| format!("invalid benchmark JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "benchmark JSON must be an object".to_string())?;
+    if object.get("schema").and_then(serde_json::Value::as_str)
+        != Some(CONCURRENT_CHAT_BENCHMARK_SCHEMA)
+    {
+        return Err("benchmark JSON schema is missing or unsupported".to_string());
+    }
+    for key in [
+        "mode",
+        "warmup_samples",
+        "measured_samples",
+        "workloads",
+        "tool_pool_workload",
+    ] {
+        if !object.contains_key(key) {
+            return Err(format!("benchmark JSON is missing {key}"));
+        }
+    }
+    let workloads = object
+        .get("workloads")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "benchmark JSON workloads must be an array".to_string())?;
+    if workloads.is_empty() {
+        return Err("benchmark JSON workloads must not be empty".to_string());
+    }
+    for workload in workloads {
+        let workload = workload
+            .as_object()
+            .ok_or_else(|| "benchmark workload must be an object".to_string())?;
+        let variants = workload
+            .get("variants")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| "benchmark variants must be an array".to_string())?;
+        if variants.len() != 2
+            || variants[0]
+                .get("variant")
+                .and_then(serde_json::Value::as_str)
+                != Some("legacy")
+            || variants[1]
+                .get("variant")
+                .and_then(serde_json::Value::as_str)
+                != Some("coalesced")
+        {
+            return Err(
+                "benchmark workload must include legacy and coalesced variants".to_string(),
+            );
+        }
+        for key in [
+            "logical_history_bytes",
+            "materialized_history_bytes",
+            "counters",
+            "diagnostics",
+            "snapshot_latency",
+            "serialize_latency",
+            "atomic_write_latency",
+            "commit_latency",
+            "index_wait_latency",
+            "index_write_latency",
+            "catalog_acquisition_latency",
+            "checkpoint_return_latency",
+            "background_flush_latency",
+            "total_operation_latency",
+            "machine",
+        ] {
+            if variants.iter().any(|variant| variant.get(key).is_none()) {
+                return Err(format!("benchmark variant is missing {key}"));
+            }
+        }
+    }
+    let tool_pool_workload = object
+        .get("tool_pool_workload")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| "benchmark JSON tool_pool_workload must be an object".to_string())?;
+    let variants = tool_pool_workload
+        .get("variants")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "benchmark JSON tool pool variants must be an array".to_string())?;
+    if variants.len() != 2
+        || variants[0]
+            .get("variant")
+            .and_then(serde_json::Value::as_str)
+            != Some("legacy")
+        || variants[1]
+            .get("variant")
+            .and_then(serde_json::Value::as_str)
+            != Some("pooled")
+    {
+        return Err(
+            "benchmark tool pool workload must include legacy and pooled variants".to_string(),
+        );
+    }
+    for key in ["workload", "comparison"] {
+        if !tool_pool_workload.contains_key(key) {
+            return Err(format!("benchmark tool pool workload is missing {key}"));
+        }
+    }
+    for key in [
+        "counters",
+        "catalog_acquisition_latency",
+        "schema_alias_preparation_latency",
+        "warm_schema_alias_preparation_latency",
+        "confirmation_preflight_latency",
+        "execution_lookup_latency",
+        "tool_start_overhead_latency",
+        "tool_runtime_latency",
+        "python_call_latency",
+        "machine",
+    ] {
+        if variants.iter().any(|variant| variant.get(key).is_none()) {
+            return Err(format!("benchmark tool pool variant is missing {key}"));
+        }
+    }
+    for key in ["python_calls", "tool_calls", "fixture_tool_executions"] {
+        if variants.iter().any(|variant| {
+            variant
+                .get("counters")
+                .and_then(|counters| counters.get(key))
+                .is_none()
+        }) {
+            return Err(format!("benchmark tool pool counters are missing {key}"));
+        }
+    }
+    Ok(())
+}
+
 
 pub fn assert_ci_invariants(
     counters: &BenchmarkCounters,
@@ -2691,12 +2938,12 @@ async fn run_tool_pool_variant(
 ) -> Result<ToolPoolVariantBenchmarkReport, String> {
     for _ in 0..options.warmup_samples {
         let sample = run_tool_pool_sample(workload, snapshots_enabled).await?;
-        assert_tool_pool_invariants(&sample.counters, workload)?;
+        assert_tool_pool_invariants(&sample.counters, workload, snapshots_enabled)?;
     }
     let mut samples = Vec::with_capacity(options.measured_samples);
     for _ in 0..options.measured_samples {
         let sample = run_tool_pool_sample(workload, snapshots_enabled).await?;
-        assert_tool_pool_invariants(&sample.counters, workload)?;
+        assert_tool_pool_invariants(&sample.counters, workload, snapshots_enabled)?;
         samples.push(sample);
     }
     let counters = aggregate_tool_pool_counters(&samples);
@@ -2714,6 +2961,8 @@ async fn run_tool_pool_variant(
         tool_pool_elapsed(&samples, |sample| &sample.execution_lookup_elapsed_us);
     let tool_runtime_elapsed_us =
         tool_pool_elapsed(&samples, |sample| &sample.tool_runtime_elapsed_us);
+    let python_call_elapsed_us =
+        tool_pool_elapsed(&samples, |sample| &sample.python_call_elapsed_us);
     Ok(ToolPoolVariantBenchmarkReport {
         variant: variant.to_string(),
         workload_signature: workload.fixture_signature(),
@@ -2731,15 +2980,22 @@ async fn run_tool_pool_variant(
         execution_lookup_latency: LatencySummary::from_samples(&execution_lookup_elapsed_us)?,
         tool_start_overhead_latency: LatencySummary::from_samples(&execution_lookup_elapsed_us)?,
         tool_runtime_latency: LatencySummary::from_samples(&tool_runtime_elapsed_us)?,
+        python_call_latency: LatencySummary::from_samples(&python_call_elapsed_us)?,
         machine: sample_machine_metrics(),
     })
 }
 
+/// One sample: every chat's turn runs its `python` call through `process_tool_calls_once`, the
+/// production path, one chat after another so that each turn's performance events are a window
+/// of their own.
 async fn run_tool_pool_sample(
     workload: &ToolPoolWorkload,
     snapshots_enabled: bool,
 ) -> Result<ToolPoolSample, String> {
-    let fixture = BenchmarkFixture::new(workload.tool_descriptors as usize).await?;
+    let calls = Arc::new(ToolPoolCallLog::new(usize::from(
+        workload.same_name_parallel_calls,
+    )));
+    let fixture = BenchmarkFixture::for_tool_pool(workload, calls.clone()).await?;
     let _diagnostic_lock = perf_diagnostics::PERF_RECORDER_TEST_LOCK
         .lock()
         .map_err(|_| "performance recorder test lock poisoned".to_string())?;
@@ -2751,34 +3007,62 @@ async fn run_tool_pool_sample(
         [17; 32],
     ));
     let _recorder_guard = perf_diagnostics::install_test_recorder(recorder);
-    let mut catalog_acquisition_elapsed_us = Vec::with_capacity(workload.chat_count as usize);
-    let mut schema_alias_preparation_elapsed_us = Vec::with_capacity(workload.chat_count as usize);
-    let mut warm_schema_alias_preparation_elapsed_us =
-        Vec::with_capacity(workload.chat_count as usize);
-    let mut sessions = Vec::with_capacity(workload.chat_count as usize);
+    let chats = usize::from(workload.chat_count);
+    let mut catalog_acquisition_elapsed_us = Vec::with_capacity(chats);
+    let mut schema_alias_preparation_elapsed_us = Vec::with_capacity(chats);
+    let mut warm_schema_alias_preparation_elapsed_us = Vec::with_capacity(chats);
+    let mut confirmation_preflight_elapsed_us = Vec::new();
+    let mut execution_lookup_elapsed_us = Vec::new();
+    let mut tool_runtime_elapsed_us = Vec::new();
+    let mut python_call_elapsed_us = Vec::with_capacity(chats);
+    let mut python_calls = 0;
+    let mut tool_calls = 0;
 
     for chat_index in 0..workload.chat_count {
-        let tool_calls = deterministic_tool_calls(workload, chat_index);
+        let chat_id = format!("tool-pool-{}-{chat_index}", workload.fixture_signature());
+        let session = Arc::new(AMutex::new(crate::chat::types::ChatSession::new(
+            chat_id.clone(),
+        )));
+        let (thread, scope) = {
+            let mut session_locked = session.lock().await;
+            session_locked.thread.model = "benchmark-local".to_string();
+            session_locked.thread.mode = "agent".to_string();
+            session_locked.thread.include_project_info = false;
+            // The chat belongs to the open project, as a chat created in it does.
+            session_locked.work_project_root = Some(fixture.workspace.clone());
+            let mut binding = crate::yaml_configs::mode_scope::ScopeBinding::of(&session_locked);
+            binding.worktree = session_locked.thread.worktree.clone();
+            (session_locked.thread.clone(), binding.resolve(&fixture.gcx))
+        };
+
+        // The turn's catalog, acquired as its preparation acquires it.
+        let intent = crate::chat::tool_catalog_intent_for_thread(&fixture.app, &thread).await;
         let catalog_started = Instant::now();
         let catalog = fixture
             .app
             .tool_registry
-            .acquire_tool_catalog("agent", Some("benchmark-local"), None)
+            .acquire_tool_catalog_in_scope(
+                "agent",
+                Some("benchmark-local"),
+                None,
+                intent,
+                Some(&scope.to_catalog()),
+            )
             .await;
         catalog_acquisition_elapsed_us.push(elapsed_us(catalog_started));
 
+        let provider_calls = vec![tool_pool_python_call(workload, chat_index)];
         let schema_alias_started = Instant::now();
         let canonical = build_canonical_openai_tools(&catalog.index.tools, true);
-        let resolved = resolve_tool_call_aliases_with_catalog(tool_calls.clone(), &catalog);
+        let resolved = resolve_tool_call_aliases_with_catalog(provider_calls.clone(), &catalog);
         schema_alias_preparation_elapsed_us.push(elapsed_us(schema_alias_started));
-        // The request carries the fixed provider surface (native tools and `python`), not one
-        // schema per catalog tool; the catalog's tools are reached through the alias registry.
-        if !is_benchmark_catalog(
+        // The request declares the fixed provider surface (native tools and `python`), not one
+        // schema per catalog tool; a model reaches the catalog's tools from `python`.
+        if !is_tool_pool_catalog(
             catalog.index.tools.iter().map(|tool| tool.name.as_str()),
             workload.tool_descriptors as usize,
         ) || canonical.tools != crate::tools::tools_list::provider_tool_specs(true)
-            || resolved.len() != workload.tool_calls_per_chat as usize
-            || !resolves_to_benchmark_tools(&tool_calls, &resolved, &canonical.alias_registry)
+            || !resolves_to_python(&provider_calls, &resolved, &canonical.alias_registry)
         {
             return Err(
                 "tool pool fixture did not prepare the expected schema and aliases".to_string(),
@@ -2789,7 +3073,7 @@ async fn run_tool_pool_sample(
             let warm_schema_alias_started = Instant::now();
             let warm_canonical = build_canonical_openai_tools(&catalog.index.tools, true);
             let warm_resolved =
-                resolve_tool_call_aliases_with_catalog(tool_calls.clone(), &catalog);
+                resolve_tool_call_aliases_with_catalog(provider_calls.clone(), &catalog);
             warm_schema_alias_preparation_elapsed_us.push(elapsed_us(warm_schema_alias_started));
             if warm_canonical.tools != canonical.tools
                 || !warm_resolved
@@ -2801,18 +3085,11 @@ async fn run_tool_pool_sample(
             }
         }
 
-        let chat_id = format!("tool-pool-{}-{chat_index}", workload.fixture_signature());
-        let session = Arc::new(AMutex::new(crate::chat::types::ChatSession::new(
-            chat_id.clone(),
-        )));
         {
             let mut session_locked = session.lock().await;
-            session_locked.thread.model = "benchmark-local".to_string();
-            session_locked.thread.mode = "agent".to_string();
-            session_locked.thread.include_project_info = false;
             session_locked.tool_catalog = Some(catalog);
             let mut assistant = ChatMessage::new("assistant".to_string(), String::new());
-            assistant.tool_calls = Some(tool_calls);
+            assistant.tool_calls = Some(provider_calls);
             session_locked.add_message(assistant);
         }
         fixture
@@ -2822,25 +3099,28 @@ async fn run_tool_pool_sample(
             .write()
             .await
             .insert(chat_id, session.clone());
-        sessions.push(session);
-    }
 
-    let outcomes = futures::future::join_all(sessions.iter().cloned().map(|session| {
-        process_tool_calls_once(
+        let turn_start = sink.events().len();
+        let outcome = process_tool_calls_once(
             fixture.app.clone(),
-            session,
+            session.clone(),
             "agent",
             Some("benchmark-local"),
         )
-    }))
-    .await;
-    for (chat_index, (outcome, session)) in outcomes.into_iter().zip(sessions.iter()).enumerate() {
+        .await;
         if !matches!(outcome, ToolStepOutcome::Continue) {
             return Err(format!(
                 "tool pool fixture chat {chat_index} did not continue"
             ));
         }
-        assert_tool_result_order(session, workload, chat_index as u8).await?;
+        let turn = ToolPoolTurnEvents::split(&sink.events()[turn_start..], workload, chat_index)?;
+        tool_calls +=
+            assert_tool_pool_turn(&session, workload, chat_index, &calls.executions()).await?;
+        python_calls += 1;
+        confirmation_preflight_elapsed_us.extend(turn.catalog_confirmations);
+        execution_lookup_elapsed_us.extend(turn.catalog_lookups);
+        tool_runtime_elapsed_us.extend(turn.catalog_runtimes);
+        python_call_elapsed_us.push(turn.python_runtime);
     }
 
     let events = sink.events();
@@ -2857,7 +3137,9 @@ async fn run_tool_pool_sample(
             PerfComponent::ToolConfirmationPreflight,
         ),
         execution_lookups: event_count(&events, PerfComponent::ToolExecutionLookup),
-        tool_calls: u64::from(workload.chat_count) * u64::from(workload.tool_calls_per_chat),
+        python_calls,
+        tool_calls,
+        fixture_tool_executions: calls.executions().len() as u64,
         tool_runtime_calls: event_count(&events, PerfComponent::ToolRuntime),
         errors: tool_pool_errors(&events),
     };
@@ -2866,13 +3148,79 @@ async fn run_tool_pool_sample(
         catalog_acquisition_elapsed_us,
         schema_alias_preparation_elapsed_us,
         warm_schema_alias_preparation_elapsed_us,
-        confirmation_preflight_elapsed_us: event_elapsed(
-            &events,
-            PerfComponent::ToolConfirmationPreflight,
-        ),
-        execution_lookup_elapsed_us: event_elapsed(&events, PerfComponent::ToolExecutionLookup),
-        tool_runtime_elapsed_us: event_elapsed(&events, PerfComponent::ToolRuntime),
+        confirmation_preflight_elapsed_us,
+        execution_lookup_elapsed_us,
+        tool_runtime_elapsed_us,
+        python_call_elapsed_us,
     })
+}
+
+/// One turn's tool events split by call. The turn checks its `python` call before running it and
+/// looks the call up before its script starts, and the call's runtime ends after the last catalog
+/// call of the script: the turn's first check, first lookup and last runtime are the `python`
+/// call's, and the others the catalog calls', one of each per call.
+struct ToolPoolTurnEvents {
+    catalog_confirmations: Vec<u64>,
+    catalog_lookups: Vec<u64>,
+    catalog_runtimes: Vec<u64>,
+    python_runtime: u64,
+}
+
+impl ToolPoolTurnEvents {
+    fn split(
+        events: &[PerfEvent],
+        workload: &ToolPoolWorkload,
+        chat_index: u8,
+    ) -> Result<Self, String> {
+        let calls = usize::from(workload.tool_calls_per_chat);
+        let stage = |component: PerfComponent| {
+            events
+                .iter()
+                .filter(|event| event.component == component.as_str())
+                .collect::<Vec<_>>()
+        };
+        let confirmations = stage(PerfComponent::ToolConfirmationPreflight);
+        let lookups = stage(PerfComponent::ToolExecutionLookup);
+        let runtimes = stage(PerfComponent::ToolRuntime);
+        if confirmations.len() != calls + 1
+            || lookups.len() != calls + 1
+            || runtimes.len() != calls + 1
+            || confirmations
+                .iter()
+                .any(|event| event.item_count != Some(1))
+        {
+            return Err(format!(
+                "tool pool fixture chat {chat_index} counted {} confirmation checks, {} lookups \
+                 and {} runtimes for its python call and {calls} catalog calls",
+                confirmations.len(),
+                lookups.len(),
+                runtimes.len(),
+            ));
+        }
+        let python_runtime = runtimes[calls].elapsed_us;
+        let catalog_runtimes = runtimes[..calls]
+            .iter()
+            .map(|event| event.elapsed_us)
+            .collect::<Vec<_>>();
+        // The python call's runtime spans every catalog call of its script.
+        if catalog_runtimes
+            .iter()
+            .any(|runtime| *runtime > python_runtime)
+        {
+            return Err(format!(
+                "tool pool fixture chat {chat_index}'s python call ended before a catalog call"
+            ));
+        }
+        Ok(Self {
+            catalog_confirmations: confirmations[1..]
+                .iter()
+                .map(|event| event.elapsed_us)
+                .collect(),
+            catalog_lookups: lookups[1..].iter().map(|event| event.elapsed_us).collect(),
+            catalog_runtimes,
+            python_runtime,
+        })
+    }
 }
 
 /// Whether `names`, a fixture catalog's tool names, are exactly its `count` deterministic tools,
@@ -2885,9 +3233,20 @@ fn is_benchmark_catalog<'a>(names: impl Iterator<Item = &'a str>, count: usize) 
         && (0..count).all(|index| unique.contains(format!("benchmark_tool_{index}").as_str()))
 }
 
-/// Whether every deterministic call resolves, through the request's alias registry, to a
-/// benchmark tool, the one its resolved call names.
-fn resolves_to_benchmark_tools(
+/// Whether `names`, a turn-pool catalog's tool names, are exactly its `count` deterministic tools,
+/// `benchmark_tool_0` to `benchmark_tool_{count - 1}`, and `python`, each once.
+fn is_tool_pool_catalog<'a>(names: impl Iterator<Item = &'a str>, count: usize) -> bool {
+    let names: Vec<&str> = names.collect();
+    let unique: BTreeSet<&str> = names.iter().copied().collect();
+    names.len() == count + 1
+        && unique.len() == count + 1
+        && unique.contains(refact_python_catalog::PYTHON_TOOL_NAME)
+        && (0..count).all(|index| unique.contains(format!("benchmark_tool_{index}").as_str()))
+}
+
+/// Whether every provider call resolves, through the request's alias registry, to `python`, the
+/// tool its resolved call names.
+fn resolves_to_python(
     calls: &[ChatToolCall],
     resolved: &[ChatToolCall],
     aliases: &refact_tool_api::ToolAliasRegistry,
@@ -2897,97 +3256,179 @@ fn resolves_to_benchmark_tools(
             aliases
                 .resolve_alias(&call.function.name)
                 .is_some_and(|name| {
-                    name.starts_with("benchmark_tool_") && name == resolved.function.name
+                    name == refact_python_catalog::PYTHON_TOOL_NAME
+                        && name == resolved.function.name
                 })
         })
 }
 
-fn deterministic_tool_calls(workload: &ToolPoolWorkload, chat_index: u8) -> Vec<ChatToolCall> {
-    let mut names = std::iter::repeat("benchmark_tool_0".to_string())
-        .take(usize::from(workload.same_name_parallel_calls))
-        .collect::<Vec<_>>();
-    names.extend(
-        (1..=workload.tool_calls_per_chat - workload.same_name_parallel_calls as u16)
-            .map(|index| format!("benchmark_tool_{index}")),
-    );
-    names
-        .into_iter()
-        .enumerate()
-        .map(|(call_index, name)| ChatToolCall {
-            id: format!(
-                "pool-{}-{chat_index}-{call_index}",
-                workload.fixture_signature()
-            ),
-            index: Some(call_index),
-            function: ChatToolFunction {
-                name,
-                arguments: "{}".to_string(),
-            },
-            tool_type: "function".to_string(),
-            extra_content: None,
-            started_at_ms: None,
-            completed_at_ms: None,
-        })
-        .collect()
+/// The catalog tool a turn-pool script calls at index `call`: the same-name batch's tool for its
+/// first `same_name_parallel_calls` calls, then `benchmark_tool_1` onwards, one call each.
+fn tool_pool_call_tool(workload: &ToolPoolWorkload, call: u16) -> String {
+    let batch = u16::from(workload.same_name_parallel_calls);
+    if call < batch {
+        TOOL_POOL_BATCH_TOOL.to_string()
+    } else {
+        format!("benchmark_tool_{}", call - batch + 1)
+    }
 }
 
-async fn assert_tool_result_order(
+fn tool_pool_result_text(tool: &str, call: u64) -> String {
+    format!("{tool} call {call}")
+}
+
+/// A chat's script: the same-name batch as one `asyncio.gather`, then the other catalog calls one
+/// at a time. It checks that it received every result in call order and evaluates to the number
+/// of results.
+fn tool_pool_script(workload: &ToolPoolWorkload) -> String {
+    let batch = u16::from(workload.same_name_parallel_calls).min(workload.tool_calls_per_chat);
+    let mut script = String::from("import asyncio\nresults = list(await asyncio.gather(\n");
+    for call in 0..batch {
+        script.push_str(&format!(
+            "    {}(call={call}),\n",
+            tool_pool_call_tool(workload, call)
+        ));
+    }
+    script.push_str("))\n");
+    for call in batch..workload.tool_calls_per_chat {
+        script.push_str(&format!(
+            "results.append(await {}(call={call}))\n",
+            tool_pool_call_tool(workload, call)
+        ));
+    }
+    let expected = (0..workload.tool_calls_per_chat)
+        .map(|call| {
+            format!(
+                "{:?}",
+                tool_pool_result_text(&tool_pool_call_tool(workload, call), u64::from(call))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    script.push_str(&format!(
+        "texts = [result['text'] for result in results]\nassert texts == [{expected}], texts\nlen(texts)\n"
+    ));
+    script
+}
+
+fn tool_pool_python_call_id(workload: &ToolPoolWorkload, chat_index: u8) -> String {
+    format!("pool-{}-{chat_index}-python", workload.fixture_signature())
+}
+
+/// A chat's one provider call: `python`, running the workload's script.
+fn tool_pool_python_call(workload: &ToolPoolWorkload, chat_index: u8) -> ChatToolCall {
+    ChatToolCall {
+        id: tool_pool_python_call_id(workload, chat_index),
+        index: Some(0),
+        function: ChatToolFunction {
+            name: refact_python_catalog::PYTHON_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({
+                "code": tool_pool_script(workload),
+                "description": "Call the deterministic catalog tools",
+            })
+            .to_string(),
+        },
+        tool_type: "function".to_string(),
+        extra_content: None,
+        started_at_ms: None,
+        completed_at_ms: None,
+    }
+}
+
+/// Checks a chat's turn: its one `python` call succeeded, its script received every catalog
+/// result in call order (the script asserts that and evaluates to their number), and the
+/// dispatcher's call records, in call order, name each call's tool and arguments, succeeded, and
+/// match exactly one run of a fixture tool each. Returns the number of catalog calls.
+async fn assert_tool_pool_turn(
     session: &Arc<AMutex<crate::chat::types::ChatSession>>,
     workload: &ToolPoolWorkload,
     chat_index: u8,
-) -> Result<(), String> {
+    executions: &[ToolPoolExecution],
+) -> Result<u64, String> {
     let session = session.lock().await;
     let results = session
         .messages
         .iter()
         .filter(|message| message.role == "tool")
         .collect::<Vec<_>>();
-    if results.len() != workload.tool_calls_per_chat as usize {
+    let [result] = results.as_slice() else {
         return Err(format!(
-            "tool pool fixture chat {chat_index} returned {} results instead of {}",
-            results.len(),
+            "tool pool fixture chat {chat_index} returned {} tool results instead of its python call's",
+            results.len()
+        ));
+    };
+    if result.tool_call_id != tool_pool_python_call_id(workload, chat_index)
+        || result.tool_failed != Some(false)
+    {
+        return Err(format!(
+            "tool pool fixture chat {chat_index}'s python call failed: {}",
+            result.content.content_text_only()
+        ));
+    }
+    let python = result
+        .extra
+        .get("python")
+        .ok_or_else(|| format!("tool pool fixture chat {chat_index}'s python result has no run"))?;
+    if python.get("result_preview")
+        != Some(&serde_json::json!(workload.tool_calls_per_chat.to_string()))
+    {
+        return Err(format!(
+            "tool pool fixture chat {chat_index} lost result ordering: {:?}",
+            python.get("result_preview")
+        ));
+    }
+    let mut records: Vec<refact_chat_api::PythonCallRecord> = serde_json::from_value(
+        python.get("calls").cloned().unwrap_or_default(),
+    )
+    .map_err(|error| format!("tool pool fixture chat {chat_index}'s call records: {error}"))?;
+    records.sort_by_key(|record| record.seq);
+    let chat_executions = executions
+        .iter()
+        .filter(|execution| execution.chat_id == session.chat_id)
+        .collect::<Vec<_>>();
+    if records.len() != usize::from(workload.tool_calls_per_chat)
+        || chat_executions.len() != records.len()
+    {
+        return Err(format!(
+            "tool pool fixture chat {chat_index} recorded {} catalog calls and ran {} of {}",
+            records.len(),
+            chat_executions.len(),
             workload.tool_calls_per_chat
         ));
     }
-    for (call_index, result) in results.iter().enumerate() {
-        let expected = format!(
-            "pool-{}-{chat_index}-{call_index}",
-            workload.fixture_signature()
-        );
-        if result.tool_call_id != expected || result.tool_failed == Some(true) {
+    for (call, record) in records.iter().enumerate() {
+        let tool = tool_pool_call_tool(workload, call as u16);
+        let runs = chat_executions
+            .iter()
+            .filter(|execution| execution.tool_call_id == record.call_id)
+            .collect::<Vec<_>>();
+        let arguments = serde_json::from_str::<serde_json::Value>(&record.args_preview).ok();
+        if record.tool != tool
+            || record.status != refact_chat_api::PythonCallStatus::Ok
+            || arguments != Some(serde_json::json!({"call": call}))
+            || runs.len() != 1
+            || runs[0].tool != tool
+            || runs[0].call != call as u64
+        {
             return Err(format!(
-                "tool pool fixture chat {chat_index} lost result ordering"
+                "tool pool fixture chat {chat_index} lost result ordering at call {call}: {record:?}"
             ));
         }
     }
-    Ok(())
+    Ok(records.len() as u64)
 }
 
+/// A sample is valid only when it counted exactly the operations its workload derives for the
+/// production path ([`ToolPoolWorkload::expected_counters`]).
 fn assert_tool_pool_invariants(
     counters: &ToolPoolCounters,
     workload: &ToolPoolWorkload,
+    snapshots_enabled: bool,
 ) -> Result<(), String> {
-    let expected_calls = u64::from(workload.chat_count) * u64::from(workload.tool_calls_per_chat);
-    if counters.tool_calls != expected_calls
-        || counters.tool_runtime_calls != expected_calls
-        || counters.execution_lookups != expected_calls
-        || counters.confirmation_preflight_starts != u64::from(workload.chat_count)
-        || counters.confirmation_preflight_tool_checks != expected_calls
-    {
-        return Err(
-            "tool pool fixture did not exercise every real preflight and execution path"
-                .to_string(),
-        );
-    }
-    if counters.immutable_catalog_builds == 0 || counters.mutable_vector_builds == 0 {
-        return Err(
-            "tool pool fixture did not acquire real catalog and mutable vectors".to_string(),
-        );
-    }
-    if counters.errors != 0 {
+    let expected = workload.expected_counters(snapshots_enabled);
+    if *counters != expected {
         return Err(format!(
-            "tool pool fixture recorded {} errors",
-            counters.errors
+            "tool pool fixture counted {counters:?} on the production path instead of {expected:?}"
         ));
     }
     Ok(())
@@ -3004,7 +3445,9 @@ fn aggregate_tool_pool_counters(samples: &[ToolPoolSample]) -> ToolPoolCounters 
             total.confirmation_preflight_tool_checks +=
                 sample.counters.confirmation_preflight_tool_checks;
             total.execution_lookups += sample.counters.execution_lookups;
+            total.python_calls += sample.counters.python_calls;
             total.tool_calls += sample.counters.tool_calls;
+            total.fixture_tool_executions += sample.counters.fixture_tool_executions;
             total.tool_runtime_calls += sample.counters.tool_runtime_calls;
             total.errors += sample.counters.errors;
             total
@@ -3398,6 +3841,152 @@ fn deterministic_tool_factory(tool_count: usize) -> FixtureToolFactory {
     })
 }
 
+/// The tool of the turn-pool workload's same-name batch.
+const TOOL_POOL_BATCH_TOOL: &str = "benchmark_tool_0";
+
+/// A catalog call a turn-pool fixture tool ran.
+#[derive(Clone, Debug)]
+struct ToolPoolExecution {
+    chat_id: String,
+    tool_call_id: String,
+    tool: String,
+    call: u64,
+}
+
+/// What the turn-pool fixture's catalog tools share: the calls they ran, and the gate that holds
+/// each chat's same-name batch until every call of it runs.
+struct ToolPoolCallLog {
+    same_name_parallel_calls: usize,
+    batches: StdMutex<std::collections::HashMap<String, Arc<tokio::sync::Barrier>>>,
+    executions: StdMutex<Vec<ToolPoolExecution>>,
+}
+
+impl ToolPoolCallLog {
+    fn new(same_name_parallel_calls: usize) -> Self {
+        Self {
+            same_name_parallel_calls,
+            batches: StdMutex::new(Default::default()),
+            executions: StdMutex::new(Vec::new()),
+        }
+    }
+
+    fn batch(&self, chat_id: &str) -> Arc<tokio::sync::Barrier> {
+        self.batches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(chat_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Barrier::new(self.same_name_parallel_calls)))
+            .clone()
+    }
+
+    fn record(&self, execution: ToolPoolExecution) {
+        self.executions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(execution);
+    }
+
+    fn executions(&self) -> Vec<ToolPoolExecution> {
+        self.executions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// A turn-pool catalog tool: answers `"<name> call <call>"` at once, except that a call of a
+/// chat's same-name batch first waits until every call of the batch runs, so the batch holds as
+/// many instances of its tool at once as it has calls.
+struct ToolPoolBenchmarkTool {
+    name: String,
+    calls: Arc<ToolPoolCallLog>,
+}
+
+#[async_trait]
+impl Tool for ToolPoolBenchmarkTool {
+    async fn tool_execute(
+        &mut self,
+        ccx: Arc<AMutex<AtCommandsContext>>,
+        tool_call_id: &String,
+        args: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> Result<(bool, Vec<ContextEnum>), String> {
+        let call = args
+            .get("call")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| format!("{} needs an integer `call`", self.name))?;
+        let chat_id = ccx.lock().await.chat_id.clone();
+        self.calls.record(ToolPoolExecution {
+            chat_id: chat_id.clone(),
+            tool_call_id: tool_call_id.clone(),
+            tool: self.name.clone(),
+            call,
+        });
+        if self.name == TOOL_POOL_BATCH_TOOL && call < self.calls.same_name_parallel_calls as u64 {
+            tokio::time::timeout(
+                TOOL_POOL_BATCH_ASSEMBLY_TIMEOUT,
+                self.calls.batch(&chat_id).wait(),
+            )
+            .await
+            .map_err(|_| format!("the same-name batch of {chat_id} did not run in parallel"))?;
+        }
+        let mut message =
+            ChatMessage::new("tool".to_string(), tool_pool_result_text(&self.name, call));
+        message.tool_call_id = tool_call_id.clone();
+        Ok((false, vec![ContextEnum::ChatMessage(message)]))
+    }
+
+    fn tool_description(&self) -> ToolDesc {
+        ToolDesc {
+            name: self.name.clone(),
+            experimental: false,
+            allow_parallel: true,
+            description: format!("Deterministic local {} tool", self.name),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "call": {"type": "integer", "description": "The call's index in its script."}
+                },
+                "required": ["call"],
+            }),
+            output_schema: None,
+            annotations: None,
+            display_name: self.name.clone(),
+            source: ToolSource {
+                source_type: ToolSourceType::Builtin,
+                config_path: String::new(),
+            },
+        }
+    }
+
+    async fn match_against_confirm_deny(
+        &self,
+        _ccx: Arc<AMutex<AtCommandsContext>>,
+        _args: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> Result<MatchConfirmDeny, String> {
+        Ok(MatchConfirmDeny {
+            result: MatchConfirmDenyResult::PASS,
+            command: self.name.clone(),
+            rule: "benchmark fixture".to_string(),
+        })
+    }
+}
+
+/// The turn-pool catalog: `tool_count` deterministic tools and `python`, which runs them.
+fn tool_pool_tool_factory(tool_count: usize, calls: Arc<ToolPoolCallLog>) -> FixtureToolFactory {
+    Arc::new(move || {
+        let mut tools = (0..tool_count)
+            .map(|index| {
+                Box::new(ToolPoolBenchmarkTool {
+                    name: format!("benchmark_tool_{index}"),
+                    calls: calls.clone(),
+                }) as Box<dyn Tool + Send>
+            })
+            .collect::<Vec<_>>();
+        tools.push(Box::new(crate::tools::tool_python::ToolPython::default()));
+        tools
+    })
+}
+
 async fn filesystem_snapshot(
     root: &Path,
 ) -> Result<std::collections::BTreeMap<PathBuf, u64>, String> {
@@ -3697,56 +4286,57 @@ fn sample_machine_metrics() -> MachineMetrics {
     }
 }
 
+const ENFORCE_TIMING_ENV: &str = "REFACT_PERF_ENFORCE_TIMING";
+
+fn timing_policy_from_value(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Whether this run gates on wall-clock comparisons (`REFACT_PERF_ENFORCE_TIMING=1`).
+pub fn enforce_timing() -> bool {
+    timing_policy_from_value(std::env::var(ENFORCE_TIMING_ENV).ok().as_deref())
+}
+
+/// Hosted runners report comparisons; controlled runners may opt into timing gates.
+pub fn timing_gate(enforce: bool, passed: bool, comparison: &str) -> Result<(), String> {
+    eprintln!("perf timing enforce={enforce} passed={passed}: {comparison}");
+    if enforce && !passed {
+        Err(format!("timing gate failed: {comparison}"))
+    } else {
+        Ok(())
+    }
+}
+
+/// The tool-pool timing policy: the start-overhead gate when enforced, and a `remaining_stage`
+/// that agrees with the measured timing either way.
+pub fn check_tool_pool_timing(
+    comparison: &ToolPoolComparison,
+    enforce: bool,
+) -> Result<(), String> {
+    timing_gate(
+        enforce,
+        comparison.tool_start_p95_us < 100_000,
+        "tool pool start overhead p95 < 100000us",
+    )?;
+    let consistent = match comparison.remaining_stage.as_deref() {
+        None => {
+            comparison.tool_start_p95_us < 100_000 && comparison.warm_schema_alias_p95_us < 1_000
+        }
+        Some("warm_schema_alias_preparation") => {
+            comparison.tool_start_p95_us < 100_000 && comparison.warm_schema_alias_p95_us >= 1_000
+        }
+        Some("tool_start_overhead") => comparison.tool_start_p95_us >= 100_000,
+        Some(stage) => return Err(format!("unexpected remaining stage: {stage}")),
+    };
+    if !consistent {
+        return Err("tool pool remaining stage disagrees with measured timing".to_string());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const ENFORCE_TIMING_ENV: &str = "REFACT_PERF_ENFORCE_TIMING";
-
-    fn timing_policy_from_value(value: Option<&str>) -> bool {
-        value == Some("1")
-    }
-
-    fn enforce_timing() -> bool {
-        timing_policy_from_value(std::env::var(ENFORCE_TIMING_ENV).ok().as_deref())
-    }
-
-    // Hosted runners report comparisons; controlled runners may opt into timing gates.
-    fn timing_gate(enforce: bool, passed: bool, comparison: &str) -> Result<(), String> {
-        eprintln!("perf timing enforce={enforce} passed={passed}: {comparison}");
-        if enforce && !passed {
-            Err(format!("timing gate failed: {comparison}"))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn check_tool_pool_timing(
-        comparison: &ToolPoolComparison,
-        enforce: bool,
-    ) -> Result<(), String> {
-        timing_gate(
-            enforce,
-            comparison.tool_start_p95_us < 100_000,
-            "tool pool start overhead p95 < 100000us",
-        )?;
-        let consistent = match comparison.remaining_stage.as_deref() {
-            None => {
-                comparison.tool_start_p95_us < 100_000
-                    && comparison.warm_schema_alias_p95_us < 1_000
-            }
-            Some("warm_schema_alias_preparation") => {
-                comparison.tool_start_p95_us < 100_000
-                    && comparison.warm_schema_alias_p95_us >= 1_000
-            }
-            Some("tool_start_overhead") => comparison.tool_start_p95_us >= 100_000,
-            Some(stage) => return Err(format!("unexpected remaining stage: {stage}")),
-        };
-        if !consistent {
-            return Err("tool pool remaining stage disagrees with measured timing".to_string());
-        }
-        Ok(())
-    }
 
     #[test]
     fn timing_policy_requires_explicit_opt_in() {
@@ -3920,54 +4510,6 @@ mod tests {
         assert!(report.snapshot.serialized_bytes.p95_us > 1_000_000);
     }
 
-    #[serial_test::serial]
-    #[test]
-    #[cfg_attr(
-        not(feature = "perf-tests"),
-        ignore = "performance benchmark; run with --features perf-tests"
-    )]
-    fn tool_pool_fixture_compares_real_legacy_and_pooled_operations() {
-        let report = run_tool_pool_ci_fixture().expect("tool pool fixture should run");
-        eprintln!(
-            "{}",
-            serde_json::to_string_pretty(&report).expect("tool pool report serializes")
-        );
-        let legacy = &report.variants[0];
-        let pooled = &report.variants[1];
-        let expected_calls =
-            u64::from(report.workload.chat_count) * u64::from(report.workload.tool_calls_per_chat);
-        let maximum_expansions = u64::from(report.workload.chat_count)
-            * (u64::from(report.workload.same_name_parallel_calls) - 1);
-
-        assert_eq!(legacy.variant, "legacy");
-        assert_eq!(pooled.variant, "pooled");
-        assert_eq!(legacy.counters.tool_calls, expected_calls);
-        assert_eq!(pooled.counters.tool_calls, expected_calls);
-        assert_eq!(
-            legacy.counters.confirmation_preflight_tool_checks,
-            expected_calls
-        );
-        assert_eq!(
-            pooled.counters.confirmation_preflight_tool_checks,
-            expected_calls
-        );
-        assert_eq!(
-            pooled.counters.mutable_vector_builds,
-            u64::from(report.workload.chat_count)
-        );
-        assert!(pooled.counters.parallel_vector_expansions <= maximum_expansions);
-        assert!(
-            report
-                .comparison
-                .catalog_preflight_operation_reduction_percent
-                >= 80.0,
-            "{:#?}",
-            report.comparison
-        );
-        check_tool_pool_timing(&report.comparison, enforce_timing())
-            .expect("tool pool timing policy and stage consistency");
-    }
-
     #[test]
     #[serial_test::serial]
     #[cfg_attr(
@@ -4044,6 +4586,9 @@ mod tests {
         .expect("watchdog: the dropped watcher kept running");
     }
 
+    // `tool_pool_fixture_compares_real_legacy_and_pooled_operations` runs from refact-app
+    // (crates/refact-app/tests/tool_pool.rs): its catalog tools run from `python` calls, and the
+    // Python tool runtime is a crate above core.
     // `full_soak_ci_fixture_starts_required_subsystems` runs from refact-app
     // (crates/refact-app/tests/full_soak.rs): the full soak starts Buddy, which core cannot install.
     // Its negative case, a Buddy that never starts, has a test binary of its own

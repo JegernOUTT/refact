@@ -1353,6 +1353,8 @@ impl ChatSession {
             tool_exposure_has_parent: Arc::new(tokio::sync::OnceCell::new()),
             tool_catalog: None,
             turn_tool_pool: None,
+            paused_tool_binding: None,
+            tool_pause_epoch: 0,
             pending_max_new_tokens_boost: None,
             cache_guard_snapshot: None,
             cache_guard_request_generation: 0,
@@ -1561,6 +1563,8 @@ impl ChatSession {
             tool_exposure_has_parent: Arc::new(tokio::sync::OnceCell::new()),
             tool_catalog: None,
             turn_tool_pool: None,
+            paused_tool_binding: None,
+            tool_pause_epoch: 0,
             pending_max_new_tokens_boost: None,
             cache_guard_snapshot: None,
             cache_guard_request_generation: 0,
@@ -3051,6 +3055,7 @@ impl ChatSession {
         self.last_prompt_messages = Vec::new();
         self.tool_catalog = None;
         self.turn_tool_pool = None;
+        self.paused_tool_binding = None;
         self.approval_wrapper_calls.clear();
         self.automation_approval_receipts.clear();
         self.post_turn_task_handles
@@ -3520,7 +3525,18 @@ impl ChatSession {
         Ok(())
     }
 
-    fn commit_enqueue(&mut self, request: CommandRequest) {
+    fn commit_enqueue(&mut self, mut request: CommandRequest) {
+        // A tool decision answers the pause that asks as it is admitted, the one its sender saw:
+        // the queued command itself carries it (a client request id can be admitted again).
+        if let ChatCommand::ToolDecision {
+            admitted_pause, ..
+        }
+        | ChatCommand::ToolDecisions {
+            admitted_pause, ..
+        } = &mut request.command
+        {
+            *admitted_pause = Some(self.tool_pause_epoch);
+        }
         // Human/control work supersedes a parked pre-model attempt, even before
         // its queued message changes the trajectory frontier.
         let progress_only = matches!(
@@ -5277,6 +5293,7 @@ impl ChatSession {
             self.runtime.auto_approved_tool_ids.clear();
             self.runtime.accepted_tool_ids.clear();
             self.runtime.paused_message_index = None;
+            self.paused_tool_binding = None;
             self.emit(ChatEvent::PauseCleared {});
         }
 
@@ -5525,12 +5542,31 @@ impl ChatSession {
         self.queue_notify.notify_one();
     }
 
+    /// Pauses for `reasons` a batch of tool calls that was checked against `binding`: the approval
+    /// resume runs the batch under it.
+    pub(crate) fn set_paused_tool_batch(
+        &mut self,
+        reasons: Vec<PauseReason>,
+        auto_approved_ids: Vec<String>,
+        message_index: Option<usize>,
+        binding: super::tools::ToolBatchBinding,
+    ) {
+        self.set_paused_with_reasons_and_auto_approved(reasons, auto_approved_ids, message_index);
+        self.paused_tool_binding = message_index
+            .and_then(|index| self.messages.get(index))
+            .map(|message| (message.message_id.clone(), binding));
+    }
+
+    /// A pause whose batch binding is unknown: the approval resume checks the batch again.
     pub fn set_paused_with_reasons_and_auto_approved(
         &mut self,
         reasons: Vec<PauseReason>,
         auto_approved_ids: Vec<String>,
         message_index: Option<usize>,
     ) {
+        self.paused_tool_binding = None;
+        // A new ask: decisions queued for an earlier one do not answer it.
+        self.tool_pause_epoch = self.tool_pause_epoch.wrapping_add(1);
         if perf_diagnostics::is_enabled() {
             let continues_existing_pause = self.runtime.state == SessionState::Paused
                 && self.confirmation_paused_at.is_some()
@@ -6487,6 +6523,13 @@ impl ChatSession {
             };
             let _ = tx.send(event);
         }
+    }
+
+    /// Whether a queued tool decision, admitted against `admitted_pause`, answers the pause asking
+    /// now. One admitted against an earlier ask (a call asked about again under the same id), or
+    /// never admitted through the queue, does not.
+    pub(crate) fn decision_answers_current_pause(&self, admitted_pause: Option<u64>) -> bool {
+        admitted_pause == Some(self.tool_pause_epoch)
     }
 
     pub fn validate_tool_decision(&self, tool_call_id: &str) -> bool {

@@ -25,8 +25,9 @@ fi
 echo "▶ Running engine performance benchmarks (filter: $FILTER)"
 cargo test -p refact-lsp --lib --features perf-tests -- \
   "$FILTER" --test-threads=1 --nocapture
-# The full soak starts Buddy, which core's own tests cannot install: its fixture runs from
-# refact-app, which installs every runtime the binary does, and its Buddy-never-starts case runs in
-# a process of its own. Their tests keep the chat::perf_harness path, so the same filter selects them.
-cargo test -p refact-app --features perf-tests --test full_soak --test full_soak_without_buddy -- \
+# The tool-pool fixture runs its catalog tools from `python` calls and the full soak starts Buddy,
+# runtimes core's own tests cannot install: both fixtures run from refact-app, which installs every
+# runtime the binary does, and the full soak's Buddy-never-starts case runs in a process of its own.
+# Their tests keep the chat::perf_harness path, so the same filter selects them.
+cargo test -p refact-app --features perf-tests --test full_soak --test full_soak_without_buddy --test tool_pool -- \
   "$FILTER" --test-threads=1 --nocapture

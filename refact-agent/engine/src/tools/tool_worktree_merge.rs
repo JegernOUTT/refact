@@ -139,7 +139,14 @@ mod tests {
         let pool = registry
             .acquire_turn_tool_pool("agent", Some("test/model"), execution_scope.as_deref(), &catalog)
             .await;
-        let pool = pool.expect("shipping pooled execution must be available");
+        let pool = pool
+            .expect("shipping pooled execution must be available")
+            .built_for(
+                &catalog,
+                "agent",
+                Some("test/model"),
+                execution_scope.as_deref(),
+            );
         registry
             .execute_tool_with_catalog_and_pool(
                 context,

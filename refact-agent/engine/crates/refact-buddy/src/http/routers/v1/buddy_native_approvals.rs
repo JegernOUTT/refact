@@ -197,6 +197,7 @@ fn response_command(
             Ok(refact_chat_api::ChatCommand::ToolDecision {
                 tool_call_id,
                 accepted,
+                admitted_pause: None,
             })
         }
         ApprovalResponse::Browser {
@@ -791,7 +792,7 @@ mod tests {
         assert_eq!(queued.client_request_id, "queued");
         assert!(matches!(
             &queued.command,
-            refact_chat_api::ChatCommand::ToolDecision { tool_call_id, accepted: false }
+            refact_chat_api::ChatCommand::ToolDecision { tool_call_id, accepted: false, .. }
                 if tool_call_id == "tool"
         ));
         assert!(matches!(

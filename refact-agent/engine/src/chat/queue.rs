@@ -19,10 +19,7 @@ use super::generation::start_generation;
 use super::goal_verifier::{
     should_verify_goal_on_done, verify_goal_before_completion, GoalCompletionGateOutcome,
 };
-use super::tools::{
-    acquire_session_turn_tool_pool, execute_tools_with_session,
-    resolve_tool_call_aliases_with_catalog,
-};
+use super::tools::{execute_session_batch, resolve_tool_call_aliases_with_catalog};
 use super::trajectories::maybe_save_trajectory_background;
 use super::types::*;
 use crate::worktrees::service::WorktreeService;
@@ -2717,6 +2714,33 @@ pub fn is_allowed_for_branch(msg: &ChatMessage) -> bool {
         || is_goal_hidden_event(msg)
 }
 
+/// A queued decision whose ask was replaced: the person is shown the new ask and decides again.
+pub(crate) const STALE_TOOL_DECISION: &str = "Stale decision: the approval request it answered was replaced by a new one (the call is asked about again); review the current request and decide again.";
+
+/// Tool decisions from the command queue. A decision answers only the pause it was admitted
+/// against, `admitted_pause`, which the queued command itself carries (stamped at admission, never
+/// keyed by its client request id, which can be admitted again): the batch it approved may have
+/// run and asked about one of its calls again under the same tool call id, and a second decision
+/// for the earlier ask (from another view, or queued while the first ran) must not answer the new
+/// one. Such a decision is refused, visibly.
+pub(crate) async fn handle_queued_tool_decisions(
+    app: AppState,
+    session_arc: Arc<AMutex<ChatSession>>,
+    decisions: &[ToolDecisionItem],
+    native_guard: Option<&refact_chat_api::NativeApprovalGuard>,
+    request_id: &str,
+    admitted_pause: Option<u64>,
+) {
+    {
+        let mut session = session_arc.lock().await;
+        if !session.decision_answers_current_pause(admitted_pause) {
+            reject_guard(&mut session, request_id, STALE_TOOL_DECISION.into());
+            return;
+        }
+    }
+    handle_tool_decisions_guarded(app, session_arc, decisions, native_guard, request_id).await;
+}
+
 pub(crate) async fn handle_tool_decisions_guarded(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
@@ -2957,6 +2981,7 @@ async fn handle_regular_tool_decisions(
         assistant_message_id,
         thread,
         any_rejected,
+        paused_binding,
     ) = {
         let mut session = session_arc.lock().await;
         if !consume_tool_guard(
@@ -2970,6 +2995,7 @@ async fn handle_regular_tool_decisions(
         }
         let auto_approved = session.runtime.auto_approved_tool_ids.clone();
         let paused_msg_idx = session.runtime.paused_message_index;
+        let paused_binding = session.paused_tool_binding.clone();
         let outcome = session.process_tool_decisions_with_reasons(decisions, denial_reasons);
         crate::chat::decision_receipts::transition(&mut session, request_id, "applied", None);
         let any_rejected = !outcome.denied_ids.is_empty();
@@ -3177,6 +3203,7 @@ async fn handle_regular_tool_decisions(
                 .map(|message| message.message_id.clone()),
             session.thread.clone(),
             any_rejected,
+            paused_binding,
         )
     };
 
@@ -3189,6 +3216,7 @@ async fn handle_regular_tool_decisions(
         session.runtime.accepted_tool_ids.clear();
         session.runtime.auto_approved_tool_ids.clear();
         session.runtime.paused_message_index = None;
+        session.paused_tool_binding = None;
     }
 
     if any_rejected && !auto_approved_ids.is_empty() {
@@ -3225,6 +3253,7 @@ async fn handle_regular_tool_decisions(
         assistant_message_id,
         thread,
         any_rejected,
+        paused_binding,
     )
     .await;
 }
@@ -3237,6 +3266,7 @@ async fn execute_regular_tool_calls(
     assistant_message_id: Option<String>,
     thread: ThreadParams,
     any_rejected: bool,
+    paused_binding: Option<(String, super::tools::ToolBatchBinding)>,
 ) {
     let Ok(operation) =
         super::session_runtime::begin_board_decision_operation(&app, &session_arc).await
@@ -3245,38 +3275,24 @@ async fn execute_regular_tool_calls(
     };
     let had_tool_calls = !tool_calls_to_execute.is_empty();
     if had_tool_calls {
-        let session_catalog = {
-            let session = session_arc.lock().await;
-            session.tool_catalog.clone()
+        // The batch runs under the binding it was checked against, kept with its pause. Without
+        // it, the batch is admitted again as the turn's preflight admits it, under the chat's
+        // binding now (its mode, model and verified scope), before any call of it runs.
+        let checked_binding = paused_binding
+            .filter(|(message_id, _)| assistant_message_id.as_deref() == Some(message_id.as_str()))
+            .map(|(_, binding)| binding);
+        let (mode, model, tool_calls_to_execute) = match &checked_binding {
+            Some(binding) => (
+                binding.mode.clone(),
+                binding.model.clone(),
+                resolve_tool_call_aliases_with_catalog(tool_calls_to_execute, &binding.catalog),
+            ),
+            None => (
+                thread.mode.clone(),
+                Some(thread.model.clone()),
+                tool_calls_to_execute,
+            ),
         };
-        let catalog = match session_catalog {
-            Some(catalog) => catalog,
-            None => {
-                app.tool_registry
-                    .acquire_tool_catalog(
-                        &thread.mode,
-                        Some(&thread.model),
-                        thread
-                            .worktree
-                            .as_ref()
-                            .map(|worktree| worktree.root.to_string_lossy().into_owned())
-                            .as_deref(),
-                    )
-                    .await
-            }
-        };
-        let tool_calls_to_execute =
-            resolve_tool_call_aliases_with_catalog(tool_calls_to_execute, &catalog);
-        let turn_tool_pool = acquire_session_turn_tool_pool(
-            &app,
-            &session_arc,
-            &thread,
-            &thread.mode,
-            Some(&thread.model),
-            &catalog,
-            None,
-        )
-        .await;
 
         {
             let mut session = session_arc.lock().await;
@@ -3284,22 +3300,23 @@ async fn execute_regular_tool_calls(
         }
 
         drop(operation);
-        let (tool_results, _) = execute_tools_with_session(
+        let batch = execute_session_batch(
             app.clone(),
             session_arc.clone(),
             &tool_calls_to_execute,
             &messages,
             &thread,
-            &thread.mode,
-            Some(thread.model.as_str()),
+            &mode,
+            model.as_deref(),
             super::tools::ExecuteToolsOptions {
-                catalog: Some(catalog),
-                turn_tool_pool,
-                assistant_message_id,
+                checked_binding,
+                assistant_message_id: assistant_message_id.clone(),
                 ..Default::default()
             },
+            true,
         )
         .await;
+        let (tool_results, repause) = (batch.results, batch.repause);
 
         if super::session_runtime::board_execution_interrupted(&*session_arc.lock().await) {
             let mut session = session_arc.lock().await;
@@ -3340,6 +3357,25 @@ async fn execute_regular_tool_calls(
                 session.close_tool_calls_skipped_by_stop(&tool_calls_to_execute);
             }
             session.drain_post_tool_side_effects();
+            // The binding the batch ran under changed: the calls that still need the person wait
+            // for a fresh ask under the new one; the calls that ran keep their results.
+            if let Some(repause) = repause.filter(|_| !tool_initiated_stop && !was_aborted) {
+                let index = assistant_message_id.as_ref().and_then(|id| {
+                    session
+                        .messages
+                        .iter()
+                        .position(|message| &message.message_id == id)
+                });
+                session.set_paused_tool_batch(
+                    repause.asks,
+                    repause.admitted_ids,
+                    index,
+                    repause.binding,
+                );
+                drop(session);
+                maybe_save_trajectory_background(app.clone(), session_arc.clone());
+                return;
+            }
             if tool_initiated_stop {
                 if final_state == SessionState::Completed
                     && completion_trigger.is_some()
@@ -3672,6 +3708,1440 @@ mod tests {
         tokio::time::timeout(timeout, barrier.wait()).await.unwrap();
         tokio::time::timeout(timeout, runtime.wait_terminal(&chat, &job_id)).await.unwrap().unwrap();
         runtime.shutdown().await;
+    }
+
+    /// Answers a confirmation check as the tool binding it was built for would: `before` while
+    /// built before `rebuilt` flips, `after` once built after it. Records the calls it ran, as
+    /// `name@before` or `name@after` by the instance that ran it.
+    struct BindingSensitiveTool {
+        name: &'static str,
+        before: refact_tool_api::MatchConfirmDenyResult,
+        after: refact_tool_api::MatchConfirmDenyResult,
+        built_after: bool,
+        runs: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::tools_description::Tool for BindingSensitiveTool {
+        async fn tool_execute(
+            &mut self,
+            _ccx: Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>,
+            tool_call_id: &String,
+            _args: &HashMap<String, serde_json::Value>,
+        ) -> Result<(bool, Vec<crate::call_validation::ContextEnum>), String> {
+            let built = if self.built_after { "after" } else { "before" };
+            self.runs
+                .lock()
+                .unwrap()
+                .push(format!("{}@{built}", self.name));
+            let mut message = ChatMessage::new("tool".into(), format!("{} ran", self.name));
+            message.tool_call_id = tool_call_id.clone();
+            Ok((
+                false,
+                vec![crate::call_validation::ContextEnum::ChatMessage(message)],
+            ))
+        }
+
+        fn tool_description(&self) -> refact_tool_api::ToolDesc {
+            refact_tool_api::ToolDesc {
+                name: self.name.into(),
+                experimental: false,
+                allow_parallel: true,
+                description: format!("{} fixture", self.name),
+                input_schema: json!({"type": "object", "properties": {}}),
+                output_schema: None,
+                annotations: None,
+                display_name: self.name.into(),
+                source: refact_tool_api::ToolSource {
+                    source_type: refact_tool_api::ToolSourceType::Builtin,
+                    config_path: String::new(),
+                },
+            }
+        }
+
+        async fn match_against_confirm_deny(
+            &self,
+            _ccx: Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>,
+            _args: &HashMap<String, serde_json::Value>,
+        ) -> Result<refact_tool_api::MatchConfirmDeny, String> {
+            Ok(refact_tool_api::MatchConfirmDeny {
+                result: if self.built_after {
+                    self.after.clone()
+                } else {
+                    self.before.clone()
+                },
+                command: self.name.into(),
+                rule: format!("{} fixture", self.name),
+            })
+        }
+    }
+
+    struct SnapshotsOn(Option<std::ffi::OsString>);
+
+    impl SnapshotsOn {
+        fn set() -> Self {
+            let previous = std::env::var_os(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV);
+            std::env::set_var(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV, "1");
+            Self(previous)
+        }
+    }
+
+    impl Drop for SnapshotsOn {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(previous) => {
+                    std::env::set_var(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV, previous)
+                }
+                None => std::env::remove_var(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV),
+            }
+        }
+    }
+
+    /// The batch an approval resume runs, as the calls `approved`, `asking`, `denied` and `plain`
+    /// of the tools `names`: `approved` asks and a person approves it; the three siblings pass the
+    /// turn's check and are admitted with it. Under a replaced binding `asking` would be asked
+    /// about, `denied` denied, and `plain` still passes. The batch is the chat's last message.
+    async fn binding_resume_fixture(
+        chat: &str,
+        names: [&'static str; 4],
+    ) -> (
+        AppState,
+        Arc<AMutex<ChatSession>>,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use refact_tool_api::MatchConfirmDenyResult::{CONFIRMATION, DENY, PASS};
+        let base = super::super::tools::tests::warm_global_tool_policy().await;
+        let rebuilt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let factory_rebuilt = rebuilt.clone();
+        let factory_runs = runs.clone();
+        let app = AppState {
+            tool_registry: Arc::new(
+                crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+                    base.gcx.clone(),
+                    Arc::new(move || {
+                        let built_after = factory_rebuilt.load(std::sync::atomic::Ordering::SeqCst);
+                        names
+                            .into_iter()
+                            .zip([
+                                (CONFIRMATION, CONFIRMATION),
+                                (PASS, CONFIRMATION),
+                                (PASS, DENY),
+                                (PASS, PASS),
+                            ])
+                            .map(|(name, (before, after))| {
+                                Box::new(BindingSensitiveTool {
+                                    name,
+                                    before,
+                                    after,
+                                    built_after,
+                                    runs: factory_runs.clone(),
+                                })
+                                    as Box<dyn crate::tools::tools_description::Tool + Send>
+                            })
+                            .collect()
+                    }),
+                ),
+            ),
+            ..base
+        };
+        let mut live = ChatSession::new(chat.into());
+        live.admission_scope = Some(crate::yaml_configs::mode_scope::ModeScope::Global);
+        live.thread.mode = "agent".into();
+        live.thread.model = "chat-model".into();
+        let mut batch = ChatMessage::new("assistant".into(), String::new());
+        batch.message_id = format!("{chat}-batch");
+        batch.tool_calls = Some(
+            ["approved", "asking", "denied", "plain"]
+                .into_iter()
+                .zip(names)
+                .map(|(id, name)| {
+                    serde_json::from_value(json!({
+                        "id": id, "type": "function",
+                        "function": {"name": name, "arguments": "{}"},
+                    }))
+                    .unwrap()
+                })
+                .collect(),
+        );
+        live.add_message(batch);
+        let session = Arc::new(AMutex::new(live));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat.into(), session.clone());
+        (app, session, rebuilt, runs)
+    }
+
+    async fn approve_and_resume(app: &AppState, session: &Arc<AMutex<ChatSession>>) {
+        decide(app, session, "approved", true).await;
+    }
+
+    async fn decide(app: &AppState, session: &Arc<AMutex<ChatSession>>, id: &str, accepted: bool) {
+        decide_all(app, session, &[(id, accepted)]).await;
+    }
+
+    /// The person's decisions on a paused batch, through the real queue: it handles them and
+    /// dispatches the batch. Only the model request after it is suppressed.
+    async fn decide_all(
+        app: &AppState,
+        session: &Arc<AMutex<ChatSession>>,
+        decisions: &[(&str, bool)],
+    ) {
+        app.runtime
+            .shutdown_flag
+            .store(true, std::sync::atomic::Ordering::Release);
+        let items: Vec<ToolDecisionItem> = decisions
+            .iter()
+            .map(|(id, accepted)| ToolDecisionItem {
+                tool_call_id: (*id).into(),
+                accepted: *accepted,
+            })
+            .collect();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            handle_regular_tool_decisions(
+                app.clone(),
+                session.clone(),
+                &items,
+                &HashMap::new(),
+                None,
+                &format!("decide-{}", decisions[0].0),
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    fn tool_result(live: &ChatSession, id: &str) -> ChatMessage {
+        live.messages
+            .iter()
+            .find(|message| message.role == "tool" && message.tool_call_id == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("no result for {id}"))
+    }
+
+    // An approval resume runs its batch under the binding the batch was checked against. When it
+    // cannot (here the binding is gone, as after an engine restart), the batch is admitted again
+    // as the turn's preflight admits it, under the binding it would run with, and the person's
+    // approval, given under a binding that cannot be verified, answers nothing there. A call that
+    // would be denied is refused, visibly; the calls that would be asked about, the approved one
+    // included, are asked about again under the new binding, and the calls that pass wait with
+    // them. Approved again, they run under the new binding; the denied call never does.
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn approval_resume_rechecks_the_whole_batch_against_a_replaced_binding() {
+        let _snapshots = SnapshotsOn::set();
+        let names = ["tool_job", "worktree_merge", "get_goal", "review_open"];
+        let (app, session, rebuilt, runs) =
+            binding_resume_fixture("approval-resume-replaced-binding", names).await;
+        {
+            // Paused as a restored chat is: what the batch was checked against is not known.
+            let mut live = session.lock().await;
+            let index = live.messages.len() - 1;
+            live.set_paused_with_reasons_and_auto_approved(
+                vec![PauseReason {
+                    reason_type: "confirmation".into(),
+                    tool_name: names[0].into(),
+                    command: names[0].into(),
+                    rule: format!("{} fixture", names[0]),
+                    tool_call_id: "approved".into(),
+                    integr_config_path: None,
+                }],
+                vec!["asking".into(), "denied".into(), "plain".into()],
+                Some(index),
+            );
+        }
+        // Every tool vector built from now on answers as the replaced binding would.
+        rebuilt.store(true, std::sync::atomic::Ordering::SeqCst);
+        approve_and_resume(&app, &session).await;
+
+        assert!(
+            runs.lock().unwrap().is_empty(),
+            "{:?}",
+            runs.lock().unwrap()
+        );
+        {
+            let live = session.lock().await;
+            assert_eq!(live.runtime.state, SessionState::Paused);
+            assert_eq!(paused_ids(&live), ["approved", "asking"]);
+            assert_eq!(live.runtime.auto_approved_tool_ids, ["plain"]);
+            assert!(live.paused_tool_binding.is_some());
+            let denied = tool_result(&live, "denied");
+            assert_eq!(denied.tool_failed, Some(true), "{denied:?}");
+            assert_eq!(
+                denied
+                    .extra
+                    .get("error_kind")
+                    .and_then(|kind| kind.as_str()),
+                Some("policy_denied"),
+                "{denied:?}"
+            );
+            for id in ["approved", "asking", "plain"] {
+                assert_eq!(results_for(&live, id), 0, "{id}");
+            }
+        }
+        decide_all(&app, &session, &[("approved", true), ("asking", true)]).await;
+
+        let mut ran = runs.lock().unwrap().clone();
+        ran.sort();
+        assert_eq!(
+            ran,
+            [
+                "review_open@after",
+                "tool_job@after",
+                "worktree_merge@after"
+            ]
+        );
+        let live = session.lock().await;
+        for id in ["approved", "asking", "denied", "plain"] {
+            assert_eq!(results_for(&live, id), 1, "{id}");
+        }
+        drop(live);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    // A model-only SetParams while a batch is paused keeps the pause and drops the binding the
+    // batch was checked under. Approving it then admits the batch as the new model's preflight
+    // would: the calls the new binding asks about, the approved one among them, are asked about
+    // again under it, and approved again they run, once each.
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn approval_after_a_model_switch_asks_again_under_the_new_binding() {
+        let _snapshots = SnapshotsOn::set();
+        let names = ["tool_job", "worktree_merge", "get_goal", "review_open"];
+        let (app, session, rebuilt, runs) =
+            binding_resume_fixture("approval-after-model-switch-asks", names).await;
+        assert!(run_turn_tools(&app, &session).await);
+        assert_eq!(paused_ids(&*session.lock().await), ["approved"]);
+        // The new model's tools answer as a replaced binding would.
+        rebuilt.store(true, std::sync::atomic::Ordering::SeqCst);
+        let switch = make_request(ChatCommand::SetParams {
+            patch: json!({"model": "switched-model"}),
+        });
+        assert!(matches!(
+            command_handlers::handle_queue_command(app.clone(), session.clone(), switch).await,
+            command_handlers::QueueCommandOutcome::Finished
+        ));
+        assert!(session.lock().await.paused_tool_binding.is_none());
+        approve_and_resume(&app, &session).await;
+
+        assert!(
+            runs.lock().unwrap().is_empty(),
+            "{:?}",
+            runs.lock().unwrap()
+        );
+        {
+            let live = session.lock().await;
+            assert_eq!(live.runtime.state, SessionState::Paused);
+            assert_eq!(paused_ids(&live), ["approved", "asking"]);
+            let (_, binding) = live.paused_tool_binding.as_ref().unwrap();
+            assert_eq!(binding.model.as_deref(), Some("switched-model"));
+        }
+        decide_all(&app, &session, &[("approved", true), ("asking", true)]).await;
+
+        let mut ran = runs.lock().unwrap().clone();
+        ran.sort();
+        assert_eq!(
+            ran,
+            [
+                "review_open@after",
+                "tool_job@after",
+                "worktree_merge@after"
+            ]
+        );
+        let live = session.lock().await;
+        for id in ["approved", "asking", "plain"] {
+            assert_eq!(results_for(&live, id), 1, "{id}");
+            assert_ne!(tool_result(&live, id).tool_failed, Some(true), "{id}");
+        }
+        assert_eq!(
+            tool_result(&live, "denied")
+                .extra
+                .get("error_kind")
+                .and_then(|kind| kind.as_str()),
+            Some("policy_denied")
+        );
+        drop(live);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    // A live approval resume runs the batch under the binding the turn checked it against, kept
+    // with the pause: the turn's model (a skill's, not the chat's) and its tool pool. Every call
+    // runs as it was checked, on that pool's instances, though a binding built now would ask
+    // about or deny two of the siblings.
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn approval_resume_runs_the_batch_under_the_binding_kept_with_its_pause() {
+        let _snapshots = SnapshotsOn::set();
+        // Tools the provider declares; the agent mode does not answer for `tool_job` itself.
+        let names = ["tool_job", "worktree_merge", "get_goal", "review_open"];
+        let (app, session, rebuilt, runs) =
+            binding_resume_fixture("approval-resume-kept-binding", names).await;
+        let outcome = super::super::tools::process_tool_calls_once(
+            app.clone(),
+            session.clone(),
+            "agent",
+            Some("skill-model"),
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            super::super::tools::ToolStepOutcome::Paused
+        ));
+        {
+            let live = session.lock().await;
+            let paused: Vec<_> = live
+                .runtime
+                .pause_reasons
+                .iter()
+                .map(|reason| reason.tool_call_id.as_str())
+                .collect();
+            assert_eq!(paused, ["approved"]);
+            let (message_id, binding) = live
+                .paused_tool_binding
+                .as_ref()
+                .expect("the pause keeps what its batch was checked against");
+            assert_eq!(message_id, "approval-resume-kept-binding-batch");
+            assert_eq!(binding.mode, "agent");
+            assert_eq!(binding.model.as_deref(), Some("skill-model"));
+            assert!(binding.pool.is_some());
+        }
+        rebuilt.store(true, std::sync::atomic::Ordering::SeqCst);
+        approve_and_resume(&app, &session).await;
+
+        let mut ran = runs.lock().unwrap().clone();
+        ran.sort();
+        assert_eq!(
+            ran,
+            [
+                "get_goal@before",
+                "review_open@before",
+                "tool_job@before",
+                "worktree_merge@before",
+            ]
+        );
+        let live = session.lock().await;
+        for id in ["approved", "asking", "denied", "plain"] {
+            let result = tool_result(&live, id);
+            assert_ne!(result.tool_failed, Some(true), "{result:?}");
+        }
+        assert!(live.paused_tool_binding.is_none());
+        drop(live);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    // A model-only SetParams while a batch is paused keeps the pause and drops the binding the
+    // batch was checked under. Approving it then admits the batch as the new model's preflight
+    // would: the provider declares no tools to a model without tool support, so every call of the
+    // batch is refused, visibly, and none runs.
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn approval_after_a_model_switch_admits_the_batch_as_the_new_models_preflight() {
+        let _snapshots = SnapshotsOn::set();
+        let names = ["tool_job", "worktree_merge", "get_goal", "review_open"];
+        let (app, session, _rebuilt, runs) =
+            binding_resume_fixture("approval-after-model-switch", names).await;
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            "no-tools-model".into(),
+            Arc::new(crate::caps::ChatModelRecord {
+                base: crate::caps::BaseModelRecord {
+                    id: "no-tools-model".into(),
+                    name: "no-tools-model".into(),
+                    tokenizer: "fake".into(),
+                    n_ctx: 8192,
+                    ..Default::default()
+                },
+                supports_tools: false,
+                ..Default::default()
+            }),
+        );
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), now).await;
+        let outcome = super::super::tools::process_tool_calls_once(
+            app.clone(),
+            session.clone(),
+            "agent",
+            None,
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            super::super::tools::ToolStepOutcome::Paused
+        ));
+        assert!(session.lock().await.paused_tool_binding.is_some());
+        let switch = make_request(ChatCommand::SetParams {
+            patch: json!({"model": "no-tools-model"}),
+        });
+        assert!(matches!(
+            command_handlers::handle_queue_command(app.clone(), session.clone(), switch).await,
+            command_handlers::QueueCommandOutcome::Finished
+        ));
+        {
+            let live = session.lock().await;
+            assert_eq!(live.runtime.state, SessionState::Paused);
+            assert_eq!(live.thread.model, "no-tools-model");
+            assert!(live.paused_tool_binding.is_none());
+        }
+        approve_and_resume(&app, &session).await;
+
+        assert!(
+            runs.lock().unwrap().is_empty(),
+            "{:?}",
+            runs.lock().unwrap()
+        );
+        let live = session.lock().await;
+        for id in ["approved", "asking", "denied", "plain"] {
+            let result = tool_result(&live, id);
+            assert_eq!(result.tool_failed, Some(true), "{result:?}");
+            assert_eq!(
+                result
+                    .extra
+                    .get("error_kind")
+                    .and_then(|kind| kind.as_str()),
+                Some("tool_does_not_exist"),
+                "{result:?}"
+            );
+        }
+        drop(live);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    // A chat bound to project A while B is the workspace's current project: a resumed batch whose
+    // binding is gone is admitted in A, the chat's own scope, for its catalog and its rules alike.
+    // A's mode offers only `get_goal`, and denies it; B's offers `tool_job` too, and allows both.
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn approval_resume_admits_a_pinned_chats_batch_in_its_own_project() {
+        let _snapshots = SnapshotsOn::set();
+        const MODE: &str = "pinned_fixture";
+        let temp = tempfile::tempdir().unwrap();
+        let a = crate::chat::preamble_install_fixture::project(&temp, "project-a");
+        let b = crate::chat::preamble_install_fixture::project(&temp, "project-b");
+        let write_mode = |root: &Path, tools: &str, action: &str| {
+            let dir = root.join(".refact/modes");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(format!("{MODE}.yaml")),
+                format!(
+                    "schema_version: 1\nid: {MODE}\ntitle: {MODE}\nprompt: \"pinned\"\ntools: [{tools}]\ntool_confirm:\n  rules:\n    - match: get_goal\n      action: {action}\n"
+                ),
+            )
+            .unwrap();
+        };
+        write_mode(&a, "get_goal", "deny");
+        write_mode(&b, "get_goal, tool_job", "auto");
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![b.clone()];
+        *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+        let app = AppState::from_gcx(gcx).await;
+        for root in [&a, &b] {
+            crate::chat::preamble_install_fixture::commit_registry(&app, root).await;
+        }
+        crate::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+        let chat = "pinned-project-resume";
+        let mut live = ChatSession::new(chat.into());
+        live.thread.mode = MODE.into();
+        live.thread.model = "chat-model".into();
+        live.work_project_root = Some(a.clone());
+        let mut batch = ChatMessage::new("assistant".into(), String::new());
+        batch.message_id = format!("{chat}-batch");
+        batch.tool_calls = Some(
+            [("approved", "tool_job"), ("plain", "get_goal")]
+                .into_iter()
+                .map(|(id, name)| {
+                    serde_json::from_value(json!({
+                        "id": id, "type": "function",
+                        "function": {"name": name, "arguments": "{}"},
+                    }))
+                    .unwrap()
+                })
+                .collect(),
+        );
+        live.add_message(batch);
+        // Paused as a restored chat is: what the batch was checked against is not known.
+        live.set_paused_with_reasons_and_auto_approved(
+            vec![PauseReason {
+                reason_type: "confirmation".into(),
+                tool_name: "tool_job".into(),
+                command: "tool_job".into(),
+                rule: "tool_job".into(),
+                tool_call_id: "approved".into(),
+                integr_config_path: None,
+            }],
+            vec!["plain".into()],
+            Some(0),
+        );
+        let session = Arc::new(AMutex::new(live));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat.into(), session.clone());
+        approve_and_resume(&app, &session).await;
+
+        let live = session.lock().await;
+        // A's catalog does not offer `tool_job`.
+        let ungranted = tool_result(&live, "approved");
+        assert_eq!(ungranted.tool_failed, Some(true), "{ungranted:?}");
+        assert_eq!(
+            ungranted
+                .extra
+                .get("error_kind")
+                .and_then(|kind| kind.as_str()),
+            Some("tool_unavailable"),
+            "{ungranted:?}"
+        );
+        // A's rules deny `get_goal`.
+        let denied = tool_result(&live, "plain");
+        assert_eq!(denied.tool_failed, Some(true), "{denied:?}");
+        assert_eq!(
+            denied
+                .extra
+                .get("error_kind")
+                .and_then(|kind| kind.as_str()),
+            Some("policy_denied"),
+            "{denied:?}"
+        );
+        drop(live);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    /// Answers a call's check with `in_worktree` once its context runs in a worktree, and passes
+    /// it before. Records the calls it ran, as `name@worktree` or `name@workspace`.
+    struct WorktreeSensitiveTool {
+        name: &'static str,
+        in_workspace: refact_tool_api::MatchConfirmDenyResult,
+        in_worktree: refact_tool_api::MatchConfirmDenyResult,
+        parallel: bool,
+        runs: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::tools_description::Tool for WorktreeSensitiveTool {
+        async fn tool_execute(
+            &mut self,
+            ccx: Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>,
+            tool_call_id: &String,
+            _args: &HashMap<String, serde_json::Value>,
+        ) -> Result<(bool, Vec<crate::call_validation::ContextEnum>), String> {
+            let place = if ccx.lock().await.execution_scope.is_some() {
+                "worktree"
+            } else {
+                "workspace"
+            };
+            self.runs
+                .lock()
+                .unwrap()
+                .push(format!("{}@{place}", self.name));
+            let mut message = ChatMessage::new("tool".into(), format!("{} ran", self.name));
+            message.tool_call_id = tool_call_id.clone();
+            Ok((
+                false,
+                vec![crate::call_validation::ContextEnum::ChatMessage(message)],
+            ))
+        }
+
+        fn tool_description(&self) -> refact_tool_api::ToolDesc {
+            refact_tool_api::ToolDesc {
+                name: self.name.into(),
+                experimental: false,
+                allow_parallel: self.parallel,
+                description: format!("{} fixture", self.name),
+                input_schema: json!({"type": "object", "properties": {}}),
+                output_schema: None,
+                annotations: None,
+                display_name: self.name.into(),
+                source: refact_tool_api::ToolSource {
+                    source_type: refact_tool_api::ToolSourceType::Builtin,
+                    config_path: String::new(),
+                },
+            }
+        }
+
+        async fn match_against_confirm_deny(
+            &self,
+            ccx: Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>,
+            _args: &HashMap<String, serde_json::Value>,
+        ) -> Result<refact_tool_api::MatchConfirmDeny, String> {
+            let in_worktree = ccx.lock().await.execution_scope.is_some();
+            Ok(refact_tool_api::MatchConfirmDeny {
+                result: if in_worktree {
+                    self.in_worktree.clone()
+                } else {
+                    self.in_workspace.clone()
+                },
+                command: self.name.into(),
+                rule: format!("{} fixture", self.name),
+            })
+        }
+    }
+
+    /// A chat in a git project whose last message is a batch of `calls` (id, tool): the real
+    /// `worktree_create`, and worktree-sensitive fixtures that pass in the workspace and answer
+    /// `in_worktree` in a worktree (the `review_open` one runs in parallel). Returns what the
+    /// fixtures ran.
+    async fn worktree_batch_fixture(
+        chat: &str,
+        calls: &[(&str, &str)],
+        in_worktree: refact_tool_api::MatchConfirmDenyResult,
+    ) -> (
+        tempfile::TempDir,
+        AppState,
+        Arc<AMutex<ChatSession>>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        worktree_batch_fixture_answering(
+            chat,
+            calls,
+            refact_tool_api::MatchConfirmDenyResult::PASS,
+            in_worktree,
+        )
+        .await
+    }
+
+    /// [`worktree_batch_fixture`] whose fixtures answer `in_workspace` in the workspace.
+    async fn worktree_batch_fixture_answering(
+        chat: &str,
+        calls: &[(&str, &str)],
+        in_workspace: refact_tool_api::MatchConfirmDenyResult,
+        in_worktree: refact_tool_api::MatchConfirmDenyResult,
+    ) -> (
+        tempfile::TempDir,
+        AppState,
+        Arc<AMutex<ChatSession>>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("repo");
+        std::fs::create_dir_all(&source).unwrap();
+        init_repo(&source);
+        let source = dunce::canonicalize(&source).unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            temp.path().join("cache"),
+            temp.path().join("config"),
+        )
+        .await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
+        crate::yaml_configs::customization_registry::tests::commit_project_registry(&gcx, &source)
+            .await;
+        let runs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let factory_runs = runs.clone();
+        let mut fixtures: Vec<&'static str> = Vec::new();
+        for (_, name) in calls {
+            if *name != "worktree_create" && !fixtures.contains(name) {
+                fixtures.push(Box::leak(name.to_string().into_boxed_str()));
+            }
+        }
+        let mut app = AppState::from_gcx(gcx.clone()).await;
+        app.tool_registry = Arc::new(
+            crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+                gcx,
+                Arc::new(move || {
+                    let mut tools: Vec<Box<dyn crate::tools::tools_description::Tool + Send>> =
+                        vec![Box::new(
+                            crate::tools::tool_worktree_create::ToolWorktreeCreate,
+                        )];
+                    for name in fixtures.iter().copied() {
+                        tools.push(Box::new(WorktreeSensitiveTool {
+                            name,
+                            in_workspace: in_workspace.clone(),
+                            in_worktree: in_worktree.clone(),
+                            parallel: name == "review_open",
+                            runs: factory_runs.clone(),
+                        }));
+                    }
+                    tools
+                }),
+            ),
+        );
+        let mut live = ChatSession::new(chat.into());
+        live.thread.mode = "agent".into();
+        live.thread.model = "chat-model".into();
+        live.work_project_root = Some(source.clone());
+        let mut batch = ChatMessage::new("assistant".into(), String::new());
+        batch.message_id = format!("{chat}-batch");
+        batch.tool_calls = Some(
+            calls
+                .iter()
+                .map(|(id, name)| {
+                    serde_json::from_value(json!({
+                        "id": id, "type": "function",
+                        "function": {"name": name, "arguments": "{}"},
+                    }))
+                    .unwrap()
+                })
+                .collect(),
+        );
+        live.add_message(batch);
+        let session = Arc::new(AMutex::new(live));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat.into(), session.clone());
+        (temp, app, session, runs)
+    }
+
+    async fn run_turn_tools(app: &AppState, session: &Arc<AMutex<ChatSession>>) -> bool {
+        matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                super::super::tools::process_tool_calls_once(
+                    app.clone(),
+                    session.clone(),
+                    "agent",
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+            super::super::tools::ToolStepOutcome::Paused
+        )
+    }
+
+    fn results_for(live: &ChatSession, id: &str) -> usize {
+        live.messages
+            .iter()
+            .filter(|message| message.role == "tool" && message.tool_call_id == id)
+            .count()
+    }
+
+    fn paused_ids(live: &ChatSession) -> Vec<String> {
+        live.runtime
+            .pause_reasons
+            .iter()
+            .map(|reason| reason.tool_call_id.clone())
+            .collect()
+    }
+
+    /// The checkouts registered for the project of a [`worktree_batch_fixture`].
+    async fn checkouts(temp: &tempfile::TempDir) -> usize {
+        let source = dunce::canonicalize(temp.path().join("repo")).unwrap();
+        WorktreeService::new(temp.path().join("cache"), source)
+            .unwrap()
+            .load_registry()
+            .await
+            .unwrap()
+            .records
+            .len()
+    }
+
+    // A call that attaches a worktree changes the execution scope of the calls after it in its
+    // batch: they are admitted again, under the chat's new binding, before any of them runs.
+    // `get_goal` passes the turn's check and is denied once it would run in the worktree.
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn a_batch_admits_its_calls_again_after_one_attaches_a_worktree() {
+        let _snapshots = SnapshotsOn::set();
+        let (_temp, app, session, runs) = worktree_batch_fixture(
+            "batch-attaches-a-worktree",
+            &[("create", "worktree_create"), ("after", "get_goal")],
+            refact_tool_api::MatchConfirmDenyResult::DENY,
+        )
+        .await;
+        assert!(!run_turn_tools(&app, &session).await);
+
+        let live = session.lock().await;
+        let created = tool_result(&live, "create");
+        assert_ne!(created.tool_failed, Some(true), "{created:?}");
+        assert!(live.thread.worktree.is_some(), "{created:?}");
+        assert!(
+            runs.lock().unwrap().is_empty(),
+            "{:?}",
+            runs.lock().unwrap()
+        );
+        let after = tool_result(&live, "after");
+        assert_eq!(after.tool_failed, Some(true), "{after:?}");
+        assert_eq!(
+            after.extra.get("error_kind").and_then(|kind| kind.as_str()),
+            Some("policy_denied"),
+            "{after:?}"
+        );
+        drop(live);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    // The worktree's binding asks about the sibling of the call that attached it: the batch pauses
+    // again with a fresh ask under that binding, keeping the attach's result. Approved, the
+    // sibling runs once, in the worktree, and the attaching call does not run again.
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn a_sibling_asked_about_after_a_worktree_attach_is_asked_again_and_runs_once() {
+        let _snapshots = SnapshotsOn::set();
+        let (temp, app, session, runs) = worktree_batch_fixture(
+            "attach-then-ask",
+            &[("create", "worktree_create"), ("after", "tool_job")],
+            refact_tool_api::MatchConfirmDenyResult::CONFIRMATION,
+        )
+        .await;
+        assert!(
+            run_turn_tools(&app, &session).await,
+            "the batch pauses again"
+        );
+        {
+            let live = session.lock().await;
+            assert_eq!(live.runtime.state, SessionState::Paused);
+            assert_eq!(paused_ids(&live), ["after"]);
+            assert_eq!(results_for(&live, "create"), 1);
+            assert_eq!(results_for(&live, "after"), 0);
+            let worktree = live
+                .thread
+                .worktree
+                .clone()
+                .expect("the checkout is attached");
+            let (_, binding) = live
+                .paused_tool_binding
+                .as_ref()
+                .expect("the pause keeps the new binding");
+            assert_eq!(
+                binding.execution_scope.as_deref(),
+                Some(worktree.root.to_string_lossy().as_ref())
+            );
+        }
+        assert!(runs.lock().unwrap().is_empty());
+        assert_eq!(checkouts(&temp).await, 1);
+        decide(&app, &session, "after", true).await;
+
+        assert_eq!(*runs.lock().unwrap(), ["tool_job@worktree"]);
+        let live = session.lock().await;
+        assert_eq!(results_for(&live, "create"), 1);
+        assert_eq!(results_for(&live, "after"), 1);
+        assert_ne!(tool_result(&live, "after").tool_failed, Some(true));
+        drop(live);
+        assert_eq!(checkouts(&temp).await, 1, "the checkout is created once");
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    // Denied, the sibling asked about again does not run; the attach's result stays the only one.
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn a_sibling_asked_about_after_a_worktree_attach_and_denied_does_not_run() {
+        let _snapshots = SnapshotsOn::set();
+        let (temp, app, session, runs) = worktree_batch_fixture(
+            "attach-then-deny",
+            &[("create", "worktree_create"), ("after", "tool_job")],
+            refact_tool_api::MatchConfirmDenyResult::CONFIRMATION,
+        )
+        .await;
+        assert!(run_turn_tools(&app, &session).await);
+        decide(&app, &session, "after", false).await;
+
+        assert!(
+            runs.lock().unwrap().is_empty(),
+            "{:?}",
+            runs.lock().unwrap()
+        );
+        let live = session.lock().await;
+        assert_ne!(live.runtime.state, SessionState::Paused);
+        assert_eq!(results_for(&live, "create"), 1);
+        let denied = tool_result(&live, "after");
+        assert!(
+            denied.content.content_text_only().contains("denied"),
+            "{denied:?}"
+        );
+        drop(live);
+        assert_eq!(checkouts(&temp).await, 1);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    // Parallel siblings before the attaching call run in the workspace with the batch's first
+    // binding and keep their results; only the calls after the attach wait for the person, and
+    // approval runs those alone.
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn parallel_siblings_before_an_attach_run_once_and_only_later_calls_wait() {
+        let _snapshots = SnapshotsOn::set();
+        let (temp, app, session, runs) = worktree_batch_fixture(
+            "parallel-then-attach",
+            &[
+                ("before", "review_open"),
+                ("create", "worktree_create"),
+                ("after", "tool_job"),
+            ],
+            refact_tool_api::MatchConfirmDenyResult::CONFIRMATION,
+        )
+        .await;
+        assert!(run_turn_tools(&app, &session).await);
+        {
+            let live = session.lock().await;
+            assert_eq!(paused_ids(&live), ["after"]);
+            assert_eq!(results_for(&live, "before"), 1);
+            assert_eq!(results_for(&live, "create"), 1);
+            assert_eq!(results_for(&live, "after"), 0);
+        }
+        assert_eq!(*runs.lock().unwrap(), ["review_open@workspace"]);
+        decide(&app, &session, "after", true).await;
+
+        assert_eq!(
+            *runs.lock().unwrap(),
+            ["review_open@workspace", "tool_job@worktree"]
+        );
+        let live = session.lock().await;
+        for id in ["before", "create", "after"] {
+            assert_eq!(results_for(&live, id), 1, "{id}");
+        }
+        drop(live);
+        assert_eq!(checkouts(&temp).await, 1, "the checkout is created once");
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    // The approval resume pauses again in the middle of its batch. The person approves a call
+    // under the workspace binding; the batch's attach changes the scope, and the worktree's binding
+    // asks about the call as well. That approval was given under the binding that is gone and
+    // answers nothing in the worktree: the resume pauses with a fresh ask under the worktree's
+    // binding, keeping the attach's result. Approved again, the call runs once, in the worktree;
+    // denied, it never runs. Either way the attach does not run again.
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn a_call_approved_before_its_batch_attaches_a_worktree_is_asked_again_there() {
+        let _snapshots = SnapshotsOn::set();
+        for approve in [true, false] {
+            let (temp, app, session, runs) = worktree_batch_fixture_answering(
+                &format!("approved-then-attach-{approve}"),
+                &[("create", "worktree_create"), ("after", "tool_job")],
+                refact_tool_api::MatchConfirmDenyResult::CONFIRMATION,
+                refact_tool_api::MatchConfirmDenyResult::CONFIRMATION,
+            )
+            .await;
+            assert!(run_turn_tools(&app, &session).await, "the turn asks first");
+            {
+                let live = session.lock().await;
+                assert_eq!(paused_ids(&live), ["after"]);
+                assert!(live.thread.worktree.is_none());
+                assert_eq!(results_for(&live, "create"), 0);
+            }
+            decide(&app, &session, "after", true).await;
+            {
+                let live = session.lock().await;
+                assert_eq!(live.runtime.state, SessionState::Paused);
+                assert_eq!(paused_ids(&live), ["after"]);
+                assert_eq!(results_for(&live, "create"), 1);
+                assert_eq!(results_for(&live, "after"), 0);
+                let worktree = live
+                    .thread
+                    .worktree
+                    .clone()
+                    .expect("the checkout is attached");
+                let (_, binding) = live
+                    .paused_tool_binding
+                    .as_ref()
+                    .expect("the pause keeps the worktree's binding");
+                assert_eq!(
+                    binding.execution_scope.as_deref(),
+                    Some(worktree.root.to_string_lossy().as_ref())
+                );
+            }
+            assert!(
+                runs.lock().unwrap().is_empty(),
+                "{:?}",
+                runs.lock().unwrap()
+            );
+            assert_eq!(checkouts(&temp).await, 1);
+            decide(&app, &session, "after", approve).await;
+
+            let expected: &[&str] = if approve { &["tool_job@worktree"] } else { &[] };
+            assert_eq!(*runs.lock().unwrap(), expected);
+            let live = session.lock().await;
+            assert_ne!(live.runtime.state, SessionState::Paused);
+            assert_eq!(results_for(&live, "create"), 1);
+            assert_eq!(results_for(&live, "after"), 1);
+            let after = tool_result(&live, "after").content.content_text_only();
+            if approve {
+                assert!(after.contains("tool_job ran"), "{after}");
+            } else {
+                assert!(after.contains("denied"), "{after}");
+            }
+            drop(live);
+            assert_eq!(checkouts(&temp).await, 1, "the checkout is created once");
+            app.runtime.tool_jobs.shutdown().await;
+        }
+    }
+
+    /// The person's decision on `call`, sent the way the GUI, IDE and native clients send one.
+    async fn submit_decision(
+        app: &AppState,
+        chat: &str,
+        request_id: &str,
+        call: &str,
+        accepted: bool,
+    ) {
+        let response = crate::chat::handle_v1_chat_command(
+            axum::extract::State(app.clone()),
+            axum::extract::Path(chat.to_string()),
+            serde_json::to_vec(&json!({
+                "client_request_id": request_id, "type": "tool_decision",
+                "tool_call_id": call, "accepted": accepted,
+            }))
+            .unwrap()
+            .into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.status(),
+            hyper::StatusCode::ACCEPTED,
+            "{request_id}"
+        );
+    }
+
+    /// The refusal the chat sends for `request_id`.
+    async fn refusal_of(
+        events: &mut tokio::sync::broadcast::Receiver<Arc<String>>,
+        request_id: &str,
+    ) -> String {
+        tokio::time::timeout(QUEUE_TEST_TIMEOUT, async {
+            loop {
+                let raw = match events.recv().await {
+                    Ok(raw) => raw,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(error) => panic!("{error}"),
+                };
+                let envelope: EventEnvelope = serde_json::from_str(&raw).unwrap();
+                if let ChatEvent::Ack {
+                    client_request_id,
+                    accepted: false,
+                    result,
+                } = envelope.event
+                {
+                    if client_request_id == request_id {
+                        return result.unwrap()["error"].as_str().unwrap().to_owned();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the request was not refused")
+    }
+
+    async fn wait_for_chat(
+        session: &Arc<AMutex<ChatSession>>,
+        done: impl Fn(&ChatSession) -> bool,
+    ) {
+        tokio::time::timeout(QUEUE_TEST_TIMEOUT, async {
+            while !done(&*session.lock().await) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the chat did not reach the expected state");
+    }
+
+    // Two decisions for the same ask, from two views: both are admitted while it asks. The first
+    // runs the batch: the attach, then the call is asked about again under the worktree's binding,
+    // under the same tool call id. The second still answers the earlier ask, so it is refused,
+    // visibly, and the call does not run; a fresh decision for the new ask runs it, once.
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn a_second_decision_for_a_replaced_ask_is_refused_and_a_fresh_one_runs_the_call() {
+        let _snapshots = SnapshotsOn::set();
+        let chat = "two-views-one-ask";
+        let (temp, app, session, runs) = worktree_batch_fixture_answering(
+            chat,
+            &[("create", "worktree_create"), ("after", "tool_job")],
+            refact_tool_api::MatchConfirmDenyResult::CONFIRMATION,
+            refact_tool_api::MatchConfirmDenyResult::CONFIRMATION,
+        )
+        .await;
+        assert!(run_turn_tools(&app, &session).await);
+        // The queue runs once both views have answered, as when the second answers while the
+        // first is queued or running; only the model request after the batch is suppressed.
+        app.runtime.shutdown_flag.store(true, Ordering::Release);
+        let (running, mut events) = {
+            let live = session.lock().await;
+            (live.queue_processor_running.clone(), live.subscribe())
+        };
+        running.store(true, Ordering::SeqCst);
+        submit_decision(&app, chat, "first-view", "after", true).await;
+        submit_decision(&app, chat, "second-view", "after", true).await;
+        let processor = tokio::spawn(process_command_queue(app.clone(), session.clone(), running));
+
+        assert_eq!(
+            refusal_of(&mut events, "second-view").await,
+            STALE_TOOL_DECISION
+        );
+        {
+            let live = session.lock().await;
+            assert_eq!(live.runtime.state, SessionState::Paused);
+            assert_eq!(paused_ids(&live), ["after"]);
+            assert_eq!(results_for(&live, "create"), 1);
+            assert_eq!(results_for(&live, "after"), 0);
+            assert!(live.thread.worktree.is_some());
+        }
+        assert!(
+            runs.lock().unwrap().is_empty(),
+            "{:?}",
+            runs.lock().unwrap()
+        );
+
+        submit_decision(&app, chat, "fresh-view", "after", true).await;
+        wait_for_chat(&session, |live| {
+            results_for(live, "after") == 1 && live.runtime.state != SessionState::ExecutingTools
+        })
+        .await;
+        assert_eq!(*runs.lock().unwrap(), ["tool_job@worktree"]);
+        {
+            let live = session.lock().await;
+            assert_ne!(live.runtime.state, SessionState::Paused);
+            assert_eq!(results_for(&live, "create"), 1);
+            assert_ne!(tool_result(&live, "after").tool_failed, Some(true));
+        }
+        let refused: Vec<_> = drain_events(&mut events)
+            .into_iter()
+            .filter_map(|event| match event {
+                ChatEvent::Ack {
+                    client_request_id,
+                    accepted: false,
+                    ..
+                } => Some(client_request_id),
+                _ => None,
+            })
+            .collect();
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(checkouts(&temp).await, 1);
+        close_processor(&session, processor).await;
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    // The ordinary path through the same queue: one decision for the ask runs its call, once.
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn a_single_queued_approval_runs_its_call_once() {
+        let _snapshots = SnapshotsOn::set();
+        let chat = "one-view-one-ask";
+        let (_temp, app, session, runs) = worktree_batch_fixture_answering(
+            chat,
+            &[("after", "tool_job")],
+            refact_tool_api::MatchConfirmDenyResult::CONFIRMATION,
+            refact_tool_api::MatchConfirmDenyResult::CONFIRMATION,
+        )
+        .await;
+        assert!(run_turn_tools(&app, &session).await);
+        app.runtime.shutdown_flag.store(true, Ordering::Release);
+        let (running, mut events) = {
+            let live = session.lock().await;
+            (live.queue_processor_running.clone(), live.subscribe())
+        };
+        running.store(true, Ordering::SeqCst);
+        submit_decision(&app, chat, "only-view", "after", true).await;
+        let processor = tokio::spawn(process_command_queue(app.clone(), session.clone(), running));
+        wait_for_chat(&session, |live| {
+            results_for(live, "after") == 1 && live.runtime.state != SessionState::ExecutingTools
+        })
+        .await;
+        assert_eq!(*runs.lock().unwrap(), ["tool_job@workspace"]);
+        assert!(!drain_events(&mut events).iter().any(|event| matches!(
+            event,
+            ChatEvent::Ack {
+                accepted: false,
+                ..
+            }
+        )));
+        {
+            let live = session.lock().await;
+            assert_ne!(live.runtime.state, SessionState::Paused);
+            assert_ne!(tool_result(&live, "after").tool_failed, Some(true));
+        }
+        close_processor(&session, processor).await;
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    // Native approvals echo the version of the pause they were shown. A call asked about again
+    // keeps its id and reasons, but its ask is a new one: the version changes with it.
+    #[test]
+    fn a_call_asked_about_again_has_a_new_native_source_version() {
+        let mut live = ChatSession::new("native-pause-version".into());
+        let mut batch = ChatMessage::new("assistant".into(), String::new());
+        batch.tool_calls = Some(vec![serde_json::from_value(json!({
+            "id": "call", "type": "function",
+            "function": {"name": "shell", "arguments": "{}"},
+        }))
+        .unwrap()]);
+        live.add_message(batch);
+        let reason = PauseReason {
+            reason_type: "confirmation".into(),
+            tool_name: "shell".into(),
+            command: "shell".into(),
+            rule: "ask".into(),
+            tool_call_id: "call".into(),
+            integr_config_path: None,
+        };
+        let version =
+            |live: &ChatSession| crate::chat::native_decisions::source_version(live, "/root");
+        live.set_paused_with_reasons_and_auto_approved(vec![reason.clone()], vec![], Some(0));
+        let shown = version(&live);
+        assert_eq!(version(&live), shown);
+        live.set_paused_with_reasons_and_auto_approved(vec![reason], vec![], Some(0));
+        assert_ne!(version(&live), shown);
+    }
+
+    /// Keeps only `capacity` recent request ids while it lives: the HTTP dedup forgets older ones,
+    /// and a client request id can be admitted again.
+    struct RecentRequestIds;
+
+    impl RecentRequestIds {
+        fn keep(capacity: usize) -> Self {
+            let mut settings = crate::runtime_settings::current();
+            settings.recent_request_ids_capacity = capacity;
+            crate::runtime_settings::install_live(&settings);
+            Self
+        }
+    }
+
+    impl Drop for RecentRequestIds {
+        fn drop(&mut self) {
+            crate::runtime_settings::reset_for_test();
+        }
+    }
+
+    // One pause asks about three calls, and the decisions for them reuse a client request id the
+    // dedup has already forgotten (x, y, x): each queued decision is its own, and all three apply.
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn decisions_reusing_a_request_id_in_one_pause_all_apply() {
+        let _snapshots = SnapshotsOn::set();
+        let _recent = RecentRequestIds::keep(1);
+        let chat = "one-ask-reused-request-ids";
+        let (_temp, app, session, runs) = worktree_batch_fixture_answering(
+            chat,
+            &[("a", "tool_job"), ("b", "tool_job"), ("c", "tool_job")],
+            refact_tool_api::MatchConfirmDenyResult::CONFIRMATION,
+            refact_tool_api::MatchConfirmDenyResult::CONFIRMATION,
+        )
+        .await;
+        assert!(run_turn_tools(&app, &session).await);
+        assert_eq!(paused_ids(&*session.lock().await), ["a", "b", "c"]);
+        app.runtime.shutdown_flag.store(true, Ordering::Release);
+        let (running, mut events) = {
+            let live = session.lock().await;
+            (live.queue_processor_running.clone(), live.subscribe())
+        };
+        running.store(true, Ordering::SeqCst);
+        for (request_id, call) in [("x", "a"), ("y", "b"), ("x", "c")] {
+            submit_decision(&app, chat, request_id, call, true).await;
+        }
+        let processor = tokio::spawn(process_command_queue(app.clone(), session.clone(), running));
+        wait_for_chat(&session, |live| {
+            ["a", "b", "c"]
+                .iter()
+                .all(|call| results_for(live, call) == 1)
+                && live.runtime.state != SessionState::ExecutingTools
+        })
+        .await;
+        assert_eq!(*runs.lock().unwrap(), ["tool_job@workspace"; 3]);
+        assert!(!drain_events(&mut events).iter().any(|event| matches!(
+            event,
+            ChatEvent::Ack {
+                accepted: false,
+                ..
+            }
+        )));
+        close_processor(&session, processor).await;
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    // A queued decision answers the ask it was admitted against, whatever its client request id.
+    // Two approvals of the call ("first" and "x"); "first" runs the batch, which attaches the
+    // worktree and asks about the call again. The queue holds the old "x", taken and not yet
+    // handled, while a fresh rejection reusing "x" (the dedup has forgotten it) is admitted for
+    // the new ask. The old approval is refused as stale and the call never runs; the fresh
+    // rejection applies.
+    #[serial_test::serial(runtime_settings)]
+    #[tokio::test]
+    async fn a_held_old_decision_is_stale_though_a_fresh_one_reuses_its_request_id() {
+        let _snapshots = SnapshotsOn::set();
+        let _recent = RecentRequestIds::keep(1);
+        let chat = "re-ask-reused-request-id";
+        let (temp, app, session, runs) = worktree_batch_fixture_answering(
+            chat,
+            &[("create", "worktree_create"), ("after", "tool_job")],
+            refact_tool_api::MatchConfirmDenyResult::CONFIRMATION,
+            refact_tool_api::MatchConfirmDenyResult::CONFIRMATION,
+        )
+        .await;
+        assert!(run_turn_tools(&app, &session).await);
+        app.runtime.shutdown_flag.store(true, Ordering::Release);
+        let (running, mut events) = {
+            let live = session.lock().await;
+            (live.queue_processor_running.clone(), live.subscribe())
+        };
+        running.store(true, Ordering::SeqCst);
+        submit_decision(&app, chat, "first", "after", true).await;
+        submit_decision(&app, chat, "x", "after", true).await;
+        let taken = Arc::new(tokio::sync::Notify::new());
+        let handle = Arc::new(tokio::sync::Notify::new());
+        let processor = tokio::spawn(SCOPED_COMMAND_TAKEN_GATE.scope(
+            (taken.clone(), handle.clone()),
+            process_command_queue(app.clone(), session.clone(), running),
+        ));
+        // "first" runs the batch: the attach, then the call is asked about again.
+        tokio::time::timeout(QUEUE_TEST_TIMEOUT, taken.notified())
+            .await
+            .unwrap();
+        handle.notify_one();
+        // The old "x" is taken, and held before it is handled.
+        tokio::time::timeout(QUEUE_TEST_TIMEOUT, taken.notified())
+            .await
+            .unwrap();
+        {
+            let live = session.lock().await;
+            assert_eq!(live.runtime.state, SessionState::Paused);
+            assert_eq!(paused_ids(&live), ["after"]);
+            assert_eq!(results_for(&live, "create"), 1);
+            assert!(live.command_queue.is_empty());
+        }
+        // Another admitted request makes the dedup forget "x"; the fresh rejection reuses it.
+        submit_decision(&app, chat, "forget-x", "create", true).await;
+        submit_decision(&app, chat, "x", "after", false).await;
+        handle.notify_one();
+        let release = tokio::spawn(async move {
+            loop {
+                taken.notified().await;
+                handle.notify_one();
+            }
+        });
+
+        assert_eq!(refusal_of(&mut events, "x").await, STALE_TOOL_DECISION);
+        wait_for_chat(&session, |live| {
+            results_for(live, "after") == 1
+                && !matches!(
+                    live.runtime.state,
+                    SessionState::Paused | SessionState::ExecutingTools
+                )
+        })
+        .await;
+        assert!(
+            runs.lock().unwrap().is_empty(),
+            "{:?}",
+            runs.lock().unwrap()
+        );
+        {
+            let live = session.lock().await;
+            assert_eq!(results_for(&live, "create"), 1);
+            let after = tool_result(&live, "after").content.content_text_only();
+            assert!(after.contains("denied"), "{after}");
+        }
+        let refused: Vec<_> = drain_events(&mut events)
+            .into_iter()
+            .filter_map(|event| match event {
+                ChatEvent::Ack {
+                    client_request_id,
+                    accepted: false,
+                    ..
+                } => Some(client_request_id),
+                _ => None,
+            })
+            .collect();
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(checkouts(&temp).await, 1);
+        release.abort();
+        close_processor(&session, processor).await;
+        app.runtime.tool_jobs.shutdown().await;
     }
 
     async fn restore_gate_fixture() -> (
@@ -4413,7 +5883,7 @@ mod tests {
             .tool_calls
             .clone()
             .unwrap();
-        assert!(execute_tools_with_session(
+        assert!(super::super::tools::execute_tools_with_session(
             app.clone(),
             restored.clone(),
             &tool_calls,

@@ -458,6 +458,13 @@ pub struct ChatSession {
     pub(crate) tool_exposure_has_parent: Arc<tokio::sync::OnceCell<bool>>,
     pub tool_catalog: Option<Arc<ToolCatalogSnapshot>>,
     pub turn_tool_pool: Option<TurnToolPool>,
+    /// The paused batch's assistant message id and what its calls were checked against: the
+    /// approval resume runs them under it. Dropped with the pause, or when the turn's state is.
+    pub paused_tool_binding: Option<(String, super::tools::ToolBatchBinding)>,
+    /// Identity of the tool-confirmation pause asking now: every pause that asks a person gets a
+    /// new one, and each queued tool decision carries the one it was admitted against, so it
+    /// answers only that ask (one call can be asked about again under the same tool call id).
+    pub tool_pause_epoch: u64,
     pub pending_max_new_tokens_boost: Option<usize>,
     pub cache_guard_snapshot: Option<serde_json::Value>,
     pub cache_guard_request_generation: u64,

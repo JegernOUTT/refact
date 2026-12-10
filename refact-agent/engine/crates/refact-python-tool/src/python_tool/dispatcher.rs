@@ -20,7 +20,7 @@ use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatMessage, ChatToolCall, MultimodalElement};
 use crate::chat::tools::{
     check_tools_confirmation_reporting_auto, execute_tools, is_editing_tool, ExecuteToolsOptions,
-    GuiDirectResult,
+    GuiDirectResult, ToolCallApprovals,
 };
 use crate::ext::hooks::HookEvent;
 use crate::ext::hooks_runner::{
@@ -50,6 +50,9 @@ pub struct NestedDispatchConfig {
     pub thread: ThreadParams,
     pub mode_id: String,
     pub model_id: Option<String>,
+    /// The model the turn's catalog and pool are for: the tool calls a script makes are checked
+    /// and run with it. `model_id` stays the chat's, for the script's own helpers.
+    pub tool_model_id: Option<String>,
     pub allowed_tools: Vec<String>,
     pub tool_catalog: Option<Arc<ToolCatalogSnapshot>>,
     pub turn_tool_pool: Option<TurnToolPool>,
@@ -308,7 +311,7 @@ impl NestedDispatcher {
             record.approval = PythonCallApproval::Cancelled;
         }
         let outcome = match preflight {
-            Ok((call, messages, thread)) => {
+            Ok((call, messages, thread, approvals)) => {
                 let direct_result =
                     can_capture_gui_native_result(&call, &self.native_bytes).then(|| {
                         Arc::new({
@@ -322,7 +325,7 @@ impl NestedDispatcher {
                         })
                     });
                 let mut outcome = self
-                    .execute(&call, messages, thread, direct_result.clone())
+                    .execute(&call, messages, thread, direct_result.clone(), approvals)
                     .await;
                 if call.function.name == "agents_overview" {
                     if let Ok((messages, _)) = &mut outcome {
@@ -694,7 +697,15 @@ impl NestedDispatcher {
         record: &mut PythonCallRecord,
         awaiting_approval: &AtomicBool,
         run: bool,
-    ) -> Result<(ChatToolCall, Vec<ChatMessage>, ThreadParams), (&'static str, String, bool)> {
+    ) -> Result<
+        (
+            ChatToolCall,
+            Vec<ChatMessage>,
+            ThreadParams,
+            Option<ToolCallApprovals>,
+        ),
+        (&'static str, String, bool),
+    > {
         let c = &self.config;
         if super::skill_tools::is_skill_only_name(function) {
             return Err((
@@ -813,7 +824,7 @@ impl NestedDispatcher {
             &thread,
             c.tool_catalog.as_deref(),
             &c.mode_id,
-            c.model_id.as_deref(),
+            c.tool_model_id.as_deref(),
             &c.allowed_tools,
             "python",
             c.turn_tool_pool.as_ref(),
@@ -826,6 +837,7 @@ impl NestedDispatcher {
         if asks.is_empty() && auto_suppressed.contains(&call.id) {
             record.approval = PythonCallApproval::Auto;
         }
+        let mut approved = Vec::new();
         for ask in asks {
             awaiting_approval.store(true, Ordering::Release);
             let outcome = c
@@ -860,10 +872,12 @@ impl NestedDispatcher {
                         PythonCallApproval::AllowedForChat
                     } else {
                         PythonCallApproval::Allowed
-                    }
+                    };
+                    approved.push(call.id.clone());
                 }
                 ApprovalOutcome::AllowedForRun => {
-                    record.approval = PythonCallApproval::AllowedForRun
+                    record.approval = PythonCallApproval::AllowedForRun;
+                    approved.push(call.id.clone());
                 }
                 ApprovalOutcome::Denied => {
                     record.approval = PythonCallApproval::Denied;
@@ -875,7 +889,20 @@ impl NestedDispatcher {
                 }
             }
         }
-        Ok((call, messages, thread))
+        // The person's approval, bound to the binding this check ran under: it answers the
+        // call's ask if the call is checked again under that very binding, and under no other.
+        let approvals = match c.tool_catalog.clone() {
+            Some(catalog) if !approved.is_empty() => Some(ToolCallApprovals::given_under(
+                catalog,
+                &c.mode_id,
+                c.tool_model_id.as_deref(),
+                &thread,
+                scope.as_ref(),
+                approved,
+            )),
+            _ => None,
+        };
+        Ok((call, messages, thread, approvals))
     }
 
     async fn execute(
@@ -884,6 +911,7 @@ impl NestedDispatcher {
         messages: Vec<ChatMessage>,
         thread: ThreadParams,
         direct_result: Option<Arc<GuiDirectResult>>,
+        approvals: Option<ToolCallApprovals>,
     ) -> Result<(Vec<ChatMessage>, bool), (&'static str, String, bool)> {
         let c = &self.config;
         let _permit = tokio::select! {
@@ -911,7 +939,7 @@ impl NestedDispatcher {
         let calls = [call.clone()];
         let app = c.app.clone();
         let mode_id = c.mode_id.clone();
-        let model_id = c.model_id.clone();
+        let model_id = c.tool_model_id.clone();
         let options = ExecuteToolsOptions {
             structured_output: true,
             wait_until_terminal: true,
@@ -924,6 +952,7 @@ impl NestedDispatcher {
             postprocess_settings: Some(postprocess_settings),
             results_for_script: true,
             direct_result,
+            approvals,
             ..Default::default()
         };
         // The drainer owns the foreground claim until nested execution is terminal.

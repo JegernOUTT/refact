@@ -190,6 +190,27 @@ pub fn tool_catalog_cache_store(config_path: &str, tools: &[rmcp::model::Tool]) 
     );
 }
 
+/// The integrations generation each MCP session setup saw, by config path: tests check that a
+/// server's configuration reached the catalog's integration source before its session started.
+#[cfg(test)]
+pub(crate) fn session_setup_generations() -> &'static std::sync::Mutex<HashMap<String, u64>> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> =
+        std::sync::OnceLock::new();
+    SEEN.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn session_setup_observed(gcx: &GlobalContext, config_path: &str) {
+    let generation = gcx
+        .tool_catalog_generations
+        .integrations
+        .load(std::sync::atomic::Ordering::Acquire);
+    session_setup_generations()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(config_path.to_string(), generation);
+}
+
 fn advance_mcp_catalog_generation(gcx: &Arc<GlobalContext>) {
     gcx.tool_catalog_generations.advance_mcp();
 }
@@ -1134,6 +1155,8 @@ pub async fn mcp_session_setup<T: MCPTransportInitializer + Clone + Send + Sync 
         remove_mcp_session_locked(gcx, &config_path).await;
         return;
     }
+    #[cfg(test)]
+    session_setup_observed(&gcx, &config_path);
     super::event_state::configure_native(&gcx, &config_path, &new_cfg_value).await;
     let session_key = format!("{}", config_path);
 
