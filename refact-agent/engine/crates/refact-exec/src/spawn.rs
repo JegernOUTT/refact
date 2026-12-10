@@ -1133,6 +1133,7 @@ impl ExecRegistry {
             crate::pty::spawn_pty(command, crate::pty::pty_size(request.rows, request.cols))?;
         let child_process_id = child.process_id();
         let stdin_writer = Arc::new(Mutex::new(pty_handle.writer));
+        let output = crate::pty::answer_pseudoconsole_startup(pty_handle.reader, &stdin_writer);
         let child = Arc::new(Mutex::new(RuntimeChild::Pty(PtyRuntimeProcess {
             child,
             process_id: child_process_id,
@@ -1166,7 +1167,7 @@ impl ExecRegistry {
             self.clone(),
             process_id.clone(),
             ExecOutputStream::Combined,
-            pty_handle.reader,
+            output,
             request.output_progress_tx.clone(),
         );
         let stderr_task = AbortOnDropTask(tokio::spawn(async {}));
