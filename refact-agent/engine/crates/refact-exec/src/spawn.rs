@@ -1436,63 +1436,81 @@ mod tests {
 
     #[cfg(windows)]
     async fn powershell_experiment_native_case(case: usize, tty: bool) {
+        // The last field is the wrapped run's stdout where it differs from the direct run's.
         let cases = [
             (
                 "param([string]$value='parameter')\n[Console]::Out.Write($value)",
                 "parameter",
                 "",
                 0,
+                None,
             ),
             (
                 "using namespace System.Text\n[Console]::Out.Write([StringBuilder]::new('using').ToString())",
                 "using",
                 "",
                 0,
+                None,
             ),
             (
                 "data value { 'data' }; [Console]::Out.Write($value)",
                 "data",
                 "",
                 0,
+                None,
             ),
             (
                 "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\n[Console]::Out.Write(\"single' double`\" β 😀`nnext\") # trailing comment",
                 "single' double\" β 😀\nnext",
                 "",
                 0,
+                None,
             ),
             (
                 "[Console]::Out.Write('out'); [Console]::Error.Write('err'); exit 17",
                 "out",
                 "err",
                 17,
+                None,
             ),
             (
                 "[Console]::Out.Write(('args={0};path={1};root={2};success={3};last={4}' -f $args.Count,$PSCommandPath,$PSScriptRoot,$?,$LASTEXITCODE))",
                 "args=0;path=;root=;success=True;last=",
                 "",
                 0,
+                None,
             ),
             (
                 "$value='scope'; function Read-ExperimentScope { $value }; [Console]::Out.Write((Read-ExperimentScope))",
                 "scope",
                 "",
                 0,
+                None,
             ),
-            ("[Console]::Out.Write(('invocation={0}' -f $MyInvocation.InvocationName))", "invocation=", "", 0),
+            // The wrapper dot-sources the block (the scope case relies on that), so the block's
+            // $MyInvocation.InvocationName is "." there, where `-Command` leaves it empty.
+            (
+                "[Console]::Out.Write(('invocation={0}' -f $MyInvocation.InvocationName))",
+                "invocation=",
+                "",
+                0,
+                Some("invocation=."),
+            ),
         ];
-        let (script, stdout, stderr, exit) = cases[case];
-        let expected = (
-            ExecStatus::Exited {
-                exit_code: Some(exit),
-            },
-            if tty {
-                format!("{stdout}{stderr}")
-            } else {
-                stdout.into()
-            },
-            if tty { String::new() } else { stderr.into() },
-        );
+        let (script, stdout, stderr, exit, wrapped_stdout) = cases[case];
+        let expected = |stdout: &str| {
+            (
+                ExecStatus::Exited {
+                    exit_code: Some(exit),
+                },
+                if tty {
+                    format!("{stdout}{stderr}")
+                } else {
+                    stdout.into()
+                },
+                if tty { String::new() } else { stderr.into() },
+            )
+        };
         let direct = powershell_experiment_run(script.into(), tty).await;
         let wrapped = powershell_experiment_run(
             powershell_experiment_command(script, POWERSHELL_EXPERIMENT_MANIFEST),
@@ -1501,12 +1519,12 @@ mod tests {
         .await;
         assert_eq!(
             direct.as_ref().unwrap(),
-            &expected,
+            &expected(stdout),
             "direct tty={tty} script={script}; wrapped={wrapped:?}"
         );
         assert_eq!(
             wrapped.unwrap(),
-            expected,
+            expected(wrapped_stdout.unwrap_or(stdout)),
             "wrapped tty={tty} script={script}"
         );
     }
