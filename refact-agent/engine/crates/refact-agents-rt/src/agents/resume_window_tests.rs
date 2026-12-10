@@ -50,6 +50,8 @@ struct FakeChild {
     _runner: TestRunnerGuard,
     attempts: Arc<AtomicUsize>,
     resumed_with: Arc<Mutex<Vec<ChatMessage>>>,
+    /// Notified once a resumed run has recorded what it was resumed with.
+    resumed: Arc<Notify>,
     /// The first run, once its lease is released, waits for a permit here.
     finish_first: Arc<Semaphore>,
     /// A resumed run waits for a permit here before it finishes.
@@ -71,14 +73,17 @@ fn install_gated_fake_child(first: FirstRun) -> FakeChild {
     let finish_first = Arc::new(Semaphore::new(0));
     let finish_resumed = Arc::new(Semaphore::new(0));
     let job_release = Arc::new(Notify::new());
+    let resumed = Arc::new(Notify::new());
     let runner = crate::agents::spawn::install_test_runner({
         let (attempts, resumed_with) = (attempts.clone(), resumed_with.clone());
         let (finish_first, finish_resumed) = (finish_first.clone(), finish_resumed.clone());
         let job_release = job_release.clone();
+        let resumed = resumed.clone();
         Arc::new(move |gcx, mut messages, config| {
             let (attempts, resumed_with) = (attempts.clone(), resumed_with.clone());
             let (finish_first, finish_resumed) = (finish_first.clone(), finish_resumed.clone());
             let job_release = job_release.clone();
+            let resumed = resumed.clone();
             Box::pin(async move {
                 let app = AppState::from_gcx(gcx.clone()).await;
                 let id = config.chat_id.clone().unwrap();
@@ -102,6 +107,7 @@ fn install_gated_fake_child(first: FirstRun) -> FakeChild {
                     }
                     if attempt > 0 {
                         *resumed_with.lock().await = messages.clone();
+                        resumed.notify_one();
                         finish_resumed.acquire().await.unwrap().forget();
                     }
                     messages.push(ChatMessage::new(
@@ -137,6 +143,7 @@ fn install_gated_fake_child(first: FirstRun) -> FakeChild {
         _runner: runner,
         attempts,
         resumed_with,
+        resumed,
         finish_first,
         finish_resumed,
         job_release,
@@ -1681,6 +1688,7 @@ async fn a_continue_draining_the_queue_during_an_old_hand_back_leaves_the_chat_n
 
     // A continue is accepted from a fresh inspect, and its run drains the queue.
     let inspected = app.agents.get_any(&completed.agent_id).await.unwrap();
+    let (reads_chat, _) = crate::chat::test_gates::arm("resume_reads_chat", &chat);
     let continued = tokio::spawn({
         let app = app.clone();
         async move {
@@ -1692,12 +1700,12 @@ async fn a_continue_draining_the_queue_during_an_old_hand_back_leaves_the_chat_n
             Ok::<_, String>(queued)
         }
     });
-    // It gets as far as the old hand-back lets it: its run drains the message, or
-    // it waits for the chat the hand-back holds.
-    let resumed_with = child.resumed_with.clone();
-    let _ = tokio::time::timeout(Duration::from_secs(3), async {
-        while !has_text(&*resumed_with.lock().await, "Late for the old run.") {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    // It gets as far as the old hand-back lets it: to the chat, which the
+    // hand-back holds, or (were it not held) through a run draining the message.
+    bounded("the continue reached the chat", async {
+        tokio::select! {
+            _ = reads_chat.notified() => {}
+            _ = child.resumed.notified() => {}
         }
     })
     .await;
@@ -1803,4 +1811,62 @@ async fn a_refused_then_retried_unloaded_resume_still_reports_the_orphaned_jobs(
     let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
     assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
     assert_eq!(child.attempts.load(Ordering::SeqCst), 2);
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn a_cancellation_crossing_the_continue_of_an_unloaded_child_never_succeeds_for_what_its_run_took(
+) {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "cancel-vs-continue-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_gated_fake_child(FirstRun::Answers);
+    child.finish_first.add_permits(1024);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let chat = completed.child_chat_id.clone().unwrap();
+    // Follow-up input waits in the stopped agent's queue, and its chat is not loaded.
+    let followup = note("Follow-up for the next run.");
+    app.agents
+        .enqueue_agent_message(&completed.agent_id, followup.clone())
+        .await
+        .unwrap();
+    app.chat.sessions.write().await.remove(&chat);
+    drop(session);
+
+    // A cancellation from the chat looked at the agent (no run) and is held
+    // before its storage transaction.
+    let (entered, release) = refact_agents_core::registry::cancel_gate::arm(&followup.id);
+    let cancel = tokio::spawn({
+        let (app, chat, id) = (app.clone(), chat.clone(), followup.id.clone());
+        async move {
+            crate::chat::delivery::update_pending_delivery_in_chat(app, &chat, &id, None, true)
+                .await
+        }
+    });
+    bounded(
+        "the cancellation reached its transaction",
+        entered.notified(),
+    )
+    .await;
+    // A continue loads the chat and reopens the record, and its run takes the follow-up.
+    let inspected = app.agents.get_any(&completed.agent_id).await.unwrap();
+    let (queued, start) = accept_queued_run(&app, parent_id, &inspected, "Go on.", false)
+        .await
+        .unwrap();
+    start.send(()).unwrap();
+    bounded("the continued run took its input", child.resumed.notified()).await;
+    assert!(has_text(
+        &*child.resumed_with.lock().await,
+        "Follow-up for the next run."
+    ));
+    release.notify_one();
+    let cancelled = bounded("the cancellation ended", cancel).await.unwrap();
+    assert!(
+        cancelled.is_err(),
+        "the cancellation succeeded for a follow-up the continued run had taken"
+    );
+    child.finish_resumed.add_permits(1);
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
 }

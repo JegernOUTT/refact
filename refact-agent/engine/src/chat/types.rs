@@ -313,6 +313,10 @@ pub struct RunnerCustody {
     /// acceptance that takes the chat runs the open's reconciliation (reporting
     /// jobs a restart orphaned), even after an earlier acceptance was refused.
     pub reconcile_on_acceptance: bool,
+    /// Delivery ids cancelled for good while this chat was loaded (its agent's
+    /// registry keeps them durably): never admitted to or landed in the chat
+    /// again, whichever path brings them.
+    pub cancelled_deliveries: std::collections::HashSet<String>,
 }
 
 pub struct ChatSession {

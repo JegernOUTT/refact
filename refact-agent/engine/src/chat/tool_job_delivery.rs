@@ -7921,21 +7921,21 @@ fn orphan_notice(orphans: &[OrphanReceipt]) -> ChatMessage {
     message
 }
 
+/// Returns whether every orphaned job found was reported (none found counts).
 pub(crate) async fn report_orphan_receipts(
     app: &AppState,
     session_arc: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
-) {
+) -> bool {
     let (chat_id, orphans) = {
         let session = session_arc.lock().await;
         if session.closed {
-            return;
+            return true;
         }
         (session.chat_id.clone(), orphan_receipts(app, &session))
     };
-    if !orphans.is_empty() {
-        deliver_orphan_notice(app, &chat_id, &orphans).await;
-    }
+    let reported = orphans.is_empty() || deliver_orphan_notice(app, &chat_id, &orphans).await;
     retire_reported_envelopes(app, session_arc).await;
+    reported
 }
 
 /// Envelopes whose job the runtime does not know can land nothing new once the
@@ -7985,7 +7985,7 @@ async fn retire_reported_envelopes(
     );
 }
 
-async fn deliver_orphan_notice(app: &AppState, chat_id: &str, orphans: &[OrphanReceipt]) {
+async fn deliver_orphan_notice(app: &AppState, chat_id: &str, orphans: &[OrphanReceipt]) -> bool {
     let mut ids = orphans
         .iter()
         .map(|orphan| orphan.job_id.as_str())
@@ -8002,10 +8002,12 @@ async fn deliver_orphan_notice(app: &AppState, chat_id: &str, orphans: &[OrphanR
         ORPHAN_NOTICE_SOURCE,
         false,
     );
-    if let Err(error) =
-        super::delivery::deliver_to_open_chat_with_receipt(app.clone(), chat_id, delivery).await
-    {
-        tracing::warn!(%chat_id, %error, "orphaned tool job notice not delivered");
+    match super::delivery::deliver_to_open_chat_with_receipt(app.clone(), chat_id, delivery).await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%chat_id, %error, "orphaned tool job notice not delivered");
+            false
+        }
     }
 }
 

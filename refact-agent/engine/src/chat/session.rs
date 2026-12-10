@@ -4107,6 +4107,7 @@ impl ChatSession {
 
     pub(super) fn knows_delivery_id(&self, id: &str) -> bool {
         self.delivered_delivery_ids.contains(id)
+            || self.runner_custody.cancelled_deliveries.contains(id)
             || self.dropped_deliveries.iter().any(|known| known.id == id)
             || self
                 .pending_deliveries
@@ -4367,6 +4368,12 @@ impl ChatSession {
         if self.pending_deliveries.is_empty() {
             return (Vec::new(), false);
         }
+        // A delivery cancelled for good never lands, however it got queued.
+        if !self.runner_custody.cancelled_deliveries.is_empty() {
+            let cancelled = &self.runner_custody.cancelled_deliveries;
+            self.pending_deliveries
+                .retain(|pending| !cancelled.contains(&pending.id));
+        }
         let mut delivered_ids = Vec::new();
         let mut wake = false;
         let expired = self.expire_pending_deliveries();
@@ -4474,6 +4481,25 @@ impl ChatSession {
         while self.dropped_deliveries.len() > retention {
             self.dropped_deliveries.pop_front();
         }
+    }
+
+    /// Records that delivery `id` was cancelled for good in this chat's agent:
+    /// the chat reports it ended, and never admits or lands it again.
+    pub(crate) fn record_cancelled_delivery(&mut self, id: &str) {
+        self.runner_custody
+            .cancelled_deliveries
+            .insert(id.to_string());
+        if let Some(index) = self
+            .pending_deliveries
+            .iter()
+            .position(|pending| pending.id == id)
+        {
+            self.pending_deliveries.remove(index);
+            self.delivery_capacity.notify_waiters();
+        }
+        self.record_dropped_delivery(id.to_string(), DeliveryStatus::Failed);
+        self.emit_queue_update();
+        self.mark_persisted_runtime_changed();
     }
 
     /// Why still-pending delivery `delivery_id` cannot be cancelled now, if it

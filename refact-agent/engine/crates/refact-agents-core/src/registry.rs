@@ -24,6 +24,45 @@ use crate::types::BgAgentKind;
 /// full queue rejects instead of silently discarding an earlier authorization.
 #[cfg(test)]
 pub const MAX_NATIVE_NOTES: usize = 12;
+
+/// Holds a cancellation of one delivery id after it looked at the agent's run
+/// and before its storage transaction, so a test can force what crosses it.
+#[cfg(any(test, feature = "test-support"))]
+pub mod cancel_gate {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::Notify;
+
+    type Gate = (String, Arc<Notify>, Arc<Notify>);
+
+    static GATE: Mutex<Vec<Gate>> = Mutex::new(Vec::new());
+
+    /// Arms the next cancellation of `delivery_id`: `entered` is notified when it
+    /// reaches the gate, which holds it until `release` is notified.
+    pub fn arm(delivery_id: &str) -> (Arc<Notify>, Arc<Notify>) {
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        GATE.lock().unwrap_or_else(|e| e.into_inner()).push((
+            delivery_id.to_string(),
+            entered.clone(),
+            release.clone(),
+        ));
+        (entered, release)
+    }
+
+    pub(crate) async fn pass(delivery_id: &str) {
+        let gate = {
+            let mut gates = GATE.lock().unwrap_or_else(|e| e.into_inner());
+            gates
+                .iter()
+                .position(|(id, _, _)| id == delivery_id)
+                .map(|at| gates.remove(at))
+        };
+        if let Some((_, entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
+}
 /// An enqueue that expected the agent's run generation it no longer has.
 pub const OWNER_MOVED: &str = "agent moved to another generation before message acceptance";
 
@@ -540,6 +579,7 @@ impl BackgroundAgentRegistry {
             followups: Vec::new(),
             delivery_ids: Vec::new(),
             dropped_deliveries: Vec::new(),
+            cancelled_deliveries: Default::default(),
             deferred_at: None,
             close_reason: None,
             previous_runs: Vec::new(),
@@ -2211,11 +2251,16 @@ impl BackgroundAgentRegistry {
 
     /// Cancels delivery `id` for good, in one storage transaction: a copy in
     /// this agent's queue (pending, or follow-up input for its next run) is
-    /// removed, and the id is tombstoned (dropped as `Failed`), so no later
-    /// enqueue of it (a move out of the chat's queue, a replayed hand-back) and
-    /// no drain ever takes it. `held_by_chat` says the agent's chat still queues
-    /// a copy of its own, which the tombstone then guards. Refused, changing
-    /// nothing, once a run claimed the delivery or it was delivered.
+    /// removed, and the id is tombstoned in `cancelled_deliveries`, which no
+    /// retention evicts, so no later enqueue of it (a move out of the chat's
+    /// queue, a replayed hand-back, a resend), no drain and no claim ever takes
+    /// it. `held_by_chat` says the agent's chat still queues a copy of its own,
+    /// which the tombstone then guards. Refused, changing nothing, once a run
+    /// claimed the delivery or it was delivered.
+    ///
+    /// The run that may claim it is the one the transaction still sees: a
+    /// continue that reopened the record meanwhile (a new run, with claims of
+    /// its own) is arbitrated afresh, against that run's claims.
     pub async fn cancel_delivery(
         &self,
         agent_id: &str,
@@ -2223,61 +2268,92 @@ impl BackgroundAgentRegistry {
         held_by_chat: bool,
     ) -> Result<(), String> {
         const CANCELLED_ALREADY: &str = "delivery was cancelled already";
-        let runtime = self.runtime.read().await.get(agent_id).cloned();
-        let state = match runtime.as_ref() {
-            Some(runtime) => Some(runtime.delivery_state.lock().await),
-            None => None,
-        };
-        if state
-            .as_ref()
-            .is_some_and(|state| state.claimed.contains(id))
-        {
-            return Err("delivery is already being applied".to_string());
+        const RUN_CHANGED: &str = "agent run changed during the cancellation";
+        for _ in 0..8 {
+            // Generation first: a continue between the two reads shows as a
+            // changed generation inside the transaction.
+            let generation = self.get_any(agent_id).await?.run_generation;
+            let runtime = self.runtime.read().await.get(agent_id).cloned();
+            let state = match runtime.as_ref() {
+                Some(runtime) => Some(runtime.delivery_state.lock().await),
+                None => None,
+            };
+            if state
+                .as_ref()
+                .is_some_and(|state| state.claimed.contains(id))
+            {
+                return Err("delivery is already being applied".to_string());
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            cancel_gate::pass(id).await;
+            let cancelled = self
+                .update_record(agent_id, |record, _| {
+                    if record.run_generation != generation {
+                        return Err(RUN_CHANGED.to_string());
+                    }
+                    if record.cancelled_deliveries.contains(id) {
+                        return Err(CANCELLED_ALREADY.to_string());
+                    }
+                    if record.delivery_ids.iter().any(|delivered| delivered == id) {
+                        return Err(format!("delivery '{id}' was already delivered"));
+                    }
+                    let dropped = record
+                        .dropped_deliveries
+                        .iter()
+                        .rev()
+                        .find(|dropped| dropped.id == id)
+                        .map(|dropped| dropped.status);
+                    match dropped {
+                        // Cancelled before tombstones were kept apart: kept now.
+                        Some(DeliveryStatus::Failed) | None => {}
+                        Some(other) => {
+                            return Err(format!("delivery '{id}' already ended as {other:?}"));
+                        }
+                    }
+                    if record
+                        .pending_deliveries
+                        .iter()
+                        .chain(&record.followups)
+                        .any(|delivery| delivery.id == id && delivery.runner_recipient.is_some())
+                    {
+                        return Err(
+                            "runner-owned approval notices cannot be edited by chat ID".into()
+                        );
+                    }
+                    let before = record.pending_deliveries.len() + record.followups.len();
+                    record
+                        .pending_deliveries
+                        .retain(|delivery| delivery.id != id);
+                    record.followups.retain(|delivery| delivery.id != id);
+                    if before == record.pending_deliveries.len() + record.followups.len()
+                        && !held_by_chat
+                        && dropped.is_none()
+                    {
+                        return Err("pending delivery not found".to_string());
+                    }
+                    record.cancelled_deliveries.insert(id.to_string());
+                    record_dropped_delivery(record, id.to_string(), DeliveryStatus::Failed);
+                    Ok(())
+                })
+                .await;
+            match cancelled {
+                Ok(_) => return Ok(()),
+                Err(error) if error == CANCELLED_ALREADY => return Ok(()),
+                Err(error) if error == RUN_CHANGED => continue,
+                Err(error) => return Err(error),
+            }
         }
-        let cancelled = self
-            .update_record(agent_id, |record, _| {
-                if record.delivery_ids.iter().any(|delivered| delivered == id) {
-                    return Err(format!("delivery '{id}' was already delivered"));
-                }
-                if let Some(status) = record
-                    .dropped_deliveries
-                    .iter()
-                    .rev()
-                    .find(|dropped| dropped.id == id)
-                    .map(|dropped| dropped.status)
-                {
-                    return Err(match status {
-                        DeliveryStatus::Failed => CANCELLED_ALREADY.to_string(),
-                        other => format!("delivery '{id}' already ended as {other:?}"),
-                    });
-                }
-                if record
-                    .pending_deliveries
-                    .iter()
-                    .chain(&record.followups)
-                    .any(|delivery| delivery.id == id && delivery.runner_recipient.is_some())
-                {
-                    return Err("runner-owned approval notices cannot be edited by chat ID".into());
-                }
-                let before = record.pending_deliveries.len() + record.followups.len();
-                record
-                    .pending_deliveries
-                    .retain(|delivery| delivery.id != id);
-                record.followups.retain(|delivery| delivery.id != id);
-                if before == record.pending_deliveries.len() + record.followups.len()
-                    && !held_by_chat
-                {
-                    return Err("pending delivery not found".to_string());
-                }
-                record_dropped_delivery(record, id.to_string(), DeliveryStatus::Failed);
-                Ok(())
-            })
-            .await;
-        match cancelled {
-            Ok(_) => Ok(()),
-            Err(error) if error == CANCELLED_ALREADY => Ok(()),
-            Err(error) => Err(error),
-        }
+        Err("the agent's run kept changing while the delivery was being cancelled; nothing was cancelled, retry".into())
+    }
+
+    /// Whether delivery `id` was cancelled for good for this agent
+    /// (`cancel_delivery`): nothing may admit, land, drain or claim it again.
+    pub async fn is_delivery_cancelled(&self, agent_id: &str, id: &str) -> bool {
+        self.records
+            .read()
+            .await
+            .get(agent_id)
+            .is_some_and(|record| record.cancelled_deliveries.contains(id))
     }
 
     pub async fn enqueue_delivery_for_parent<G>(
@@ -2366,6 +2442,7 @@ impl BackgroundAgentRegistry {
                 });
             }
             if record.delivery_ids.contains(&delivery.id)
+                || record.cancelled_deliveries.contains(&delivery.id)
                 || record
                     .followups
                     .iter()
@@ -2472,6 +2549,7 @@ impl BackgroundAgentRegistry {
             }
             if cancel {
                 let cancelled = queue.remove(index);
+                record.cancelled_deliveries.insert(cancelled.id.clone());
                 record_dropped_delivery(record, cancelled.id, DeliveryStatus::Failed);
             } else if let Some(push) = push {
                 queue[index].push = push;
@@ -2624,7 +2702,9 @@ impl BackgroundAgentRegistry {
                 delivery.runner_recipient.is_none_or(|recipient| {
                     Some(recipient.incarnation) == incarnation
                         && recipient.run_generation == record.run_generation
-                }) && filter(delivery) && !state.claimed.contains(&delivery.id)
+                }) && filter(delivery)
+                    && !state.claimed.contains(&delivery.id)
+                    && !record.cancelled_deliveries.contains(&delivery.id)
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -3292,6 +3372,7 @@ fn settle_terminal_record(
         if delivery.is_expired_at(now_ms) {
             record_dropped_delivery(record, delivery.id, DeliveryStatus::Expired);
         } else if record.delivery_ids.contains(&delivery.id)
+            || record.cancelled_deliveries.contains(&delivery.id)
             || record
                 .dropped_deliveries
                 .iter()

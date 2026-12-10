@@ -560,26 +560,74 @@ async fn a_hand_back_aborted_after_its_durable_enqueue_never_lets_a_cancelled_de
     });
     edit_reached_the_move(&cancel, &waiting).await;
     // The mover is aborted there: after its durable enqueue, before anything else.
+    let (replayed, _) = test_gates::arm("hand_back_done", chat);
     releasing.abort();
     let _ = releasing.await;
     let cancelled = bounded("the cancellation ended", cancel).await.unwrap();
     assert!(cancelled.is_ok(), "{cancelled:?}");
 
-    // Whatever replays the hand-back afterwards (the lease's drop), the cancelled
+    // The lease's drop replays the hand-back; once it ended, the cancelled
     // delivery is in no queue, so no run ever takes it.
-    bounded("the hand-back's replay settled", async {
-        loop {
-            if !session.lock().await.has_runner_lease() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
+    bounded("the hand-back's replay ended", replayed.notified()).await;
     assert!(!queued_here(&*session.lock().await, &id));
     assert!(
         !durably_queued(&app, &agent_id, &id).await,
         "the agent's queue kept a delivery whose cancellation succeeded"
     );
+}
+
+#[tokio::test]
+async fn a_cancelled_delivery_resent_after_the_child_stopped_is_never_admitted() {
+    let chat = "cancelled-native-replay";
+    let OwnedChild {
+        app,
+        session,
+        agent_id,
+        config,
+        guard,
+        _temp,
+    } = owned_child(chat).await;
+    // A non-waking append reaches the running child through its registry queue.
+    let append = PendingDelivery::new(
+        vec![ChatMessage::new(
+            "user".into(),
+            "Cancelled before it ran.".into(),
+        )],
+        PushMode::Append,
+        "test",
+        false,
+    );
+    crate::agents::delivery::deliver_to_agent(app.clone(), &agent_id, append.clone())
+        .await
+        .unwrap();
+    // It is cancelled while the chat holds no copy of it.
+    assert!(!queued_here(&*session.lock().await, &append.id));
+    crate::chat::delivery::update_pending_delivery_in_chat(
+        app.clone(),
+        chat,
+        &append.id,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    // The child stops: its run lets the chat go, and the agent finishes.
+    super::test_support::release_run_lease(&app, chat, &config, guard).await;
+    app.agents
+        .mark_failed(&agent_id, "stopped for the test".into())
+        .await
+        .unwrap();
+
+    // The same delivery reaches the chat again: no live runner takes it now.
+    let resent = crate::chat::delivery::deliver_to_chat(app.clone(), chat, append.clone()).await;
+    assert!(
+        matches!(
+            resent,
+            Ok(refact_chat_api::DeliveryOutcome::Duplicate) | Err(_)
+        ),
+        "a cancelled delivery was admitted again: {resent:?}"
+    );
+    let live = session.lock().await;
+    assert!(!has_text(&live.messages, "Cancelled before it ran."));
+    assert!(!queued_here(&live, &append.id));
 }

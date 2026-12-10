@@ -319,8 +319,11 @@ async fn deliver_to_chat_internal_body(
     }
 
     let sealed = delivery.wake && crate::agents::seal::is_sealed(&app, chat_id).await;
-    let enqueue = |session: &mut ChatSession, delivery: PendingDelivery| {
-        let wake = delivery.wake
+    // An agent's chat answers to its agent's registry for what was cancelled.
+    let cancel_arbiter = app.agents.find_agent_id_by_child_chat_id(chat_id).await;
+    let enqueue = |session: &mut ChatSession, delivery: PendingDelivery, cancelled: bool| {
+        let wake = !cancelled
+            && delivery.wake
             && !sealed
             && session.runtime.interruption.is_none()
             && session.runtime.state != SessionState::Interrupted;
@@ -328,6 +331,10 @@ async fn deliver_to_chat_internal_body(
             Err(format!("chat '{chat_id}' is closed"))
         } else if let Some(Err(refusal)) = admit.map(|admit| admit(&*session)) {
             Err(refusal)
+        } else if cancelled {
+            // Cancelled for good: whichever path resends it, it is never admitted.
+            session.record_cancelled_delivery(&delivery.id);
+            Ok(DeliveryOutcome::Duplicate)
         } else if sealed {
             Ok(session.drop_sealed_delivery(delivery.id))
         } else {
@@ -371,6 +378,12 @@ async fn deliver_to_chat_internal_body(
             barrier.0.notify_one();
             barrier.1.notified().await;
         }
+        // Checked before the reply's own lock: a cancellation of a loaded chat
+        // also marks the chat itself, which the enqueue below then refuses.
+        let cancelled = match cancel_arbiter.as_deref() {
+            Some(agent_id) => app.agents.is_delivery_cancelled(agent_id, &delivery_id).await,
+            None => false,
+        };
         let guarded_delivery = delivery.clone();
         crate::tools::tool_agent_planner_qna::accept_reply_delivery(
             app.gcx.clone(),
@@ -388,7 +401,7 @@ async fn deliver_to_chat_internal_body(
                     planner_chat_id,
                     &delivery,
                 )?;
-                let result = enqueue(&mut session, delivery);
+                let result = enqueue(&mut session, delivery, cancelled);
                 if let Err(error) = &result.0 {
                     return Err(error.clone());
                 }
@@ -428,7 +441,13 @@ async fn deliver_to_chat_internal_body(
             owner = accept_session_owner()?;
         }
         let _owner = owner;
-        Ok(enqueue(&mut session, delivery))
+        // Checked under the chat's lock, which a cancellation holds across its
+        // registry transaction: one cancelled for good is refused here.
+        let cancelled = match cancel_arbiter.as_deref() {
+            Some(agent_id) => app.agents.is_delivery_cancelled(agent_id, &delivery_id).await,
+            None => false,
+        };
+        Ok(enqueue(&mut session, delivery, cancelled))
     };
     let (accepted, status, wake, should_start_processor, processor_running, queue_notify) = accepted_reply?;
     let outcome = accepted?;
@@ -590,9 +609,9 @@ async fn cancel_agent_chat_delivery(
             }
             Err(error) => return Err(error),
         }
-        if held {
-            session.update_pending_delivery(delivery_id, None, true)?;
-        }
+        // The chat's own copy, if any, goes, and the chat never admits or lands
+        // the delivery again.
+        session.record_cancelled_delivery(delivery_id);
         deferred
     };
     if deferred {
@@ -628,6 +647,8 @@ pub async fn cancel_pending_delivery_admitted(
     delivery_id: &str,
     admit: &(dyn Fn(&ChatSession, &PendingDelivery) -> Result<(), String> + Send + Sync),
 ) -> Result<(), String> {
+    let chat_id = session_arc.lock().await.chat_id.clone();
+    let agent_id = app.agents.find_agent_id_by_child_chat_id(&chat_id).await;
     let (ready, deferred) = {
         let mut session = session_arc.lock().await;
         let pending = session
@@ -637,7 +658,21 @@ pub async fn cancel_pending_delivery_admitted(
             .cloned()
             .ok_or_else(|| format!("{delivery_id} is no longer pending; nothing was removed"))?;
         admit(&session, &pending)?;
-        let ready = session.update_pending_delivery(delivery_id, None, true)?;
+        let ready = match agent_id.as_deref() {
+            // An agent's chat: the agent's registry keeps the cancellation for
+            // good first, as for any other cancellation there.
+            Some(agent_id) => {
+                if let Some(refusal) = session.delivery_cancel_refusal(delivery_id) {
+                    return Err(refusal);
+                }
+                app.agents
+                    .cancel_delivery(agent_id, delivery_id, true)
+                    .await?;
+                session.record_cancelled_delivery(delivery_id);
+                false
+            }
+            None => session.update_pending_delivery(delivery_id, None, true)?,
+        };
         (
             ready,
             pending
@@ -734,6 +769,12 @@ pub async fn hand_off_released_runner_chat(
     agent: Option<(&str, u64)>,
     epoch: u64,
 ) {
+    hand_back_chat(app, chat_id, agent, epoch).await;
+    #[cfg(any(test, feature = "test-support"))]
+    crate::chat::test_gates::signal("hand_back_done", chat_id);
+}
+
+async fn hand_back_chat(app: &AppState, chat_id: &str, agent: Option<(&str, u64)>, epoch: u64) {
     #[cfg(any(test, feature = "test-support"))]
     crate::chat::test_gates::pass("hand_back_start", chat_id).await;
     let Some(session_arc) = app.chat.sessions.committed_session(chat_id) else {
@@ -809,8 +850,8 @@ pub async fn hand_off_released_runner_chat(
 /// Reports, as an open of the chat would, background jobs whose receipts the
 /// chat holds but that this engine does not know (a restart orphaned them), for
 /// a chat opened other than by its open path.
-pub async fn report_orphaned_jobs(app: &AppState, session_arc: &Arc<AMutex<ChatSession>>) {
-    super::tool_job_delivery::report_orphan_receipts(app, session_arc).await;
+pub async fn report_orphaned_jobs(app: &AppState, session_arc: &Arc<AMutex<ChatSession>>) -> bool {
+    super::tool_job_delivery::report_orphan_receipts(app, session_arc).await
 }
 
 /// Land ordinary deliveries at the boundary and signal the background tool-result bridge.

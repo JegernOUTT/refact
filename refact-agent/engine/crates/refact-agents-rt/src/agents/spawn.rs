@@ -3132,6 +3132,8 @@ async fn resume_agent_for_parent_run_body(
         return Err("max_steps must exceed lifetime usage and stay within the Settings subagent step ceiling; inspect the cap before raising it".into());
     }
     let live_session = app.chat.sessions.read().await.get(&child_chat_id).cloned();
+    #[cfg(any(test, feature = "test-support"))]
+    crate::chat::test_gates::signal("resume_reads_chat", &child_chat_id);
     let live_revision = if let Some(session) = &live_session {
         let revision = resume_session_revision(&*session.lock().await)?;
         Some(revision)
@@ -4210,8 +4212,13 @@ async fn accept_with_ownership(
     // lease still hands the chat's queue back to the agent's durable queue, for
     // as long as the agent is still in this accepted run.
     lease.hand_off_on_drop(app, chat_id, Some((&old.agent_id, record.run_generation)));
-    if reconcile {
-        crate::chat::delivery::report_orphaned_jobs(app, &session_arc).await;
+    if reconcile && !crate::chat::delivery::report_orphaned_jobs(app, &session_arc).await {
+        // Not reported: the next acceptance that takes the chat tries again.
+        session_arc
+            .lock()
+            .await
+            .runner_custody
+            .reconcile_on_acceptance = true;
     }
     Ok(AcceptedOwnership {
         record,
@@ -5503,6 +5510,7 @@ fn fallback_failed_record(agent_id: String, req: SpawnRequest, error: String) ->
         followups: Vec::new(),
         delivery_ids: Vec::new(),
         dropped_deliveries: Vec::new(),
+        cancelled_deliveries: Default::default(),
         completion_push: req.completion_push,
         completion_message_id: None,
         completion_pushed_at: None,
