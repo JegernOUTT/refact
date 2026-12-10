@@ -1495,16 +1495,25 @@ class InventoryTests(unittest.TestCase):
         steps = workflow['jobs']['engine-perf']['steps']
         performance = next(step for step in steps if step.get('name') == 'Run engine performance benchmarks')
         coordination = next(step for step in steps if step.get('name') == 'Run all ignored coordination benchmarks')
+        tool_pool = next(step for step in steps if step.get('name') == 'Run tool pool benchmark')
         full_soak = next(step for step in steps if step.get('name') == 'Run full soak benchmark')
         self.assertIn('chat::perf_harness --include-ignored --test-threads=1 --nocapture', performance['run'])
         self.assertIn('coordination:: --ignored --test-threads=1 --nocapture', coordination['run'])
+        # The tool-pool fixture runs its catalog tools from `python` calls, whose runtime core's own
+        # tests cannot install, so it runs from refact-app.
+        self.assertIn('cargo test -p refact-app --features perf-tests --test tool_pool -- '
+                      'chat::perf_harness --include-ignored --test-threads=1 --nocapture', tool_pool['run'])
+        self.assertIn('verify-output tool-pool-output.txt', tool_pool['run'])
         # The full soak starts Buddy, which core's own tests cannot install, so it runs from refact-app.
         self.assertIn('cargo test -p refact-app --features perf-tests --test full_soak --test full_soak_without_buddy -- '
                       'chat::perf_harness --include-ignored --test-threads=1 --nocapture', full_soak['run'])
         self.assertIn('verify-output full-soak-output.txt', full_soak['run'])
-        for step in [performance, coordination, full_soak]:
+        for step in [performance, tool_pool, coordination, full_soak]:
             self.assertNotIn('continue-on-error', step)
             self.assertNotIn('if', step)
+        upload = next(step for step in steps if step.get('name') == 'Retain benchmark comparison evidence')
+        for output in ['test-output.txt', 'tool-pool-output.txt', 'coordination-output.txt', 'full-soak-output.txt']:
+            self.assertIn(f'refact-agent/engine/{output}', upload['with']['path'])
 
     def test_full_soak_fixture_runs_with_every_runtime_the_binary_installs(self):
         import tomllib
@@ -1560,6 +1569,30 @@ class InventoryTests(unittest.TestCase):
                          (engine / 'src/chat/perf_harness.rs').read_text())
         self.assertIn('cargo test -p refact-app --features perf-tests --test full_soak --test full_soak_without_buddy',
                       (ci.ROOT / 'tools/dev/perf.sh').read_text())
+
+    def test_tool_pool_fixture_runs_its_python_calls_with_every_runtime_the_binary_installs(self):
+        import tomllib
+        engine = ci.ROOT / 'refact-agent/engine'
+        app = tomllib.loads((engine / 'crates/refact-app/Cargo.toml').read_text())
+        tool_pool = next(target for target in app['test'] if target['name'] == 'tool_pool')
+        self.assertNotIn('required-features', tool_pool)
+        fixture = (engine / 'crates/refact-app' / tool_pool['path']).read_text()
+        self.assertIn('\n#![cfg(feature = "perf-tests")]\n', fixture)
+        # The perf lane's chat::perf_harness filter selects it.
+        self.assertIn('mod chat {\n    mod perf_harness {', fixture)
+        self.assertIn('fn tool_pool_fixture_compares_real_legacy_and_pooled_operations()', fixture)
+        # The runtimes the binaries install: the list in `refact_app::install_runtimes()`, which
+        # the fixture calls like every engine binary does.
+        lib = (engine / 'crates/refact-app/src/lib.rs').read_text()
+        helper = re.search(r'\npub fn install_runtimes\(\) \{\n(.*?)\n\}\n', lib, re.S)
+        self.assertIsNotNone(helper)
+        self.assertIn('refact_python_tool', re.findall(r'\b(refact_\w+)::install\(\);', helper.group(1)))
+        self.assertIn('refact_app::install_runtimes();', fixture)
+        # Core cannot install the Python tool runtime, so the fixture's test left core's harness.
+        self.assertNotIn('fn tool_pool_fixture_compares_real_legacy_and_pooled_operations',
+                         (engine / 'src/chat/perf_harness.rs').read_text())
+        perf = (ci.ROOT / 'tools/dev/perf.sh').read_text()
+        self.assertRegex(perf, r'cargo test -p refact-app --features perf-tests( --test \w+)* --test tool_pool\b')
 
     def test_large_builds_fit_hosted_runner_concurrency_budget(self):
         import yaml

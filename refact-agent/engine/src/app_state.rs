@@ -583,6 +583,8 @@ type MutableTool = Box<dyn crate::tools::tools_description::Tool + Send>;
 #[cfg(test)]
 tokio::task_local! {
     static BEFORE_NATIVE_TOOL: (Arc<Notify>, Arc<Notify>);
+    /// Pauses an expansion of a turn pool right after it published its fallback vector.
+    static AFTER_POOL_EXPANSION: (Arc<Notify>, Arc<Notify>);
 }
 
 const GOAL_TOOL_DISPATCH_REFUSED: &str = "Goal attempt no longer has authority to execute tools";
@@ -683,6 +685,34 @@ impl AppTurnToolPool {
             grouped.entry(name).or_default().push_back(tool);
         }
     }
+
+    /// Publishes a fallback vector built for a call of `desc`, keeping one instance of `desc` out
+    /// of it for that call: the instance never enters the pool, so a concurrent call cannot take
+    /// it first. `None` when the vector has no instance of `desc`.
+    async fn add_missing_tools_reserving(
+        &self,
+        tools: Vec<MutableTool>,
+        desc: &refact_tool_api::ToolDesc,
+    ) -> Option<MutableTool> {
+        let wanted = Self::tool_key(desc);
+        let mut reserved = None;
+        let mut grouped = self.tools.lock().await;
+        for tool in tools {
+            let name = Self::tool_key(&tool.tool_description());
+            if reserved.is_none() && name == wanted {
+                reserved = Some(tool);
+            } else {
+                grouped.entry(name).or_default().push_back(tool);
+            }
+        }
+        reserved
+    }
+}
+
+/// A call of a tool the catalog lists but no fresh tool vector has an instance of. Its checks and
+/// executions fail closed with this error; it is never treated as an unknown tool.
+fn missing_tool_instance(name: &str) -> String {
+    format!("tool `{name}` is in this chat's tool catalog, but no instance of it could be built")
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -1079,6 +1109,25 @@ impl AppToolRegistry {
             .ok_or_else(|| "invalid TurnToolPool passed to AppToolRegistry".to_string())
     }
 
+    /// `pool`, if it was built for this catalog snapshot, mode and model and for the execution
+    /// scope of `ccx` (its worktree), so that its instances may serve a call made with them.
+    async fn pool_serving<'a>(
+        pool: &'a TurnToolPool,
+        catalog: &ToolCatalogSnapshot,
+        mode: &str,
+        model_id: Option<&str>,
+        ccx: &Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>,
+    ) -> Option<&'a TurnToolPool> {
+        let execution_scope = ccx
+            .lock()
+            .await
+            .execution_scope
+            .as_ref()
+            .map(|scope| scope.worktree().root.to_string_lossy().into_owned());
+        pool.serves(catalog, mode, model_id, execution_scope.as_deref())
+            .then_some(pool)
+    }
+
     async fn add_turn_tool_pool_fallback(
         &self,
         pool: &TurnToolPool,
@@ -1103,6 +1152,8 @@ impl AppToolRegistry {
         Ok(())
     }
 
+    /// Takes an instance of `catalog_desc` from the pool, or expands the pool with a fallback
+    /// vector whose instance of it goes to this caller.
     async fn take_or_expand_turn_tool_pool(
         &self,
         pool: &TurnToolPool,
@@ -1111,16 +1162,36 @@ impl AppToolRegistry {
         model_id: Option<&str>,
         catalog: &ToolCatalogSnapshot,
         catalog_desc: &refact_tool_api::ToolDesc,
-    ) -> Result<Option<MutableTool>, String> {
+    ) -> Result<MutableTool, String> {
         let pool_impl = Self::app_turn_tool_pool(pool)?;
         if let Some(tool) = pool_impl.take(catalog_desc).await {
-            return Ok(Some(tool));
+            return Ok(tool);
         }
-        self.add_turn_tool_pool_fallback(pool, gcx, mode, model_id, catalog)
-            .await?;
-        Ok(pool_impl.take(catalog_desc).await)
+        let tools = self
+            .fresh_mutable_tools(
+                gcx,
+                mode,
+                model_id,
+                catalog,
+                PerfComponent::ToolPoolParallelExpansion,
+                pool_impl.execution_scope.as_deref(),
+            )
+            .await;
+        let reserved = pool_impl
+            .add_missing_tools_reserving(tools, catalog_desc)
+            .await;
+        pool.record_fallback_vector_build();
+        #[cfg(test)]
+        if let Ok((published, release)) = AFTER_POOL_EXPANSION.try_with(Clone::clone) {
+            published.notify_one();
+            release.notified().await;
+        }
+        reserved.ok_or_else(|| missing_tool_instance(&catalog_desc.name))
     }
 
+    /// An instance of `tool_name` from the pool, expanding the pool when every instance is
+    /// leased. `Ok(None)` only for a name the catalog does not list: a listed tool gets an
+    /// instance or an error.
     async fn take_turn_tool(
         &self,
         pool: &TurnToolPool,
@@ -1161,7 +1232,7 @@ impl AppToolRegistry {
                     )
                     .await;
                 drop(expansion_guard);
-                return result;
+                return result.map(Some);
             }
             let finished = pool_impl.expansion_finished.notified();
             if pool_impl.expansion_in_progress.load(Ordering::Acquire) {
@@ -1552,6 +1623,16 @@ impl ToolRegistry for AppToolRegistry {
     ) -> Result<(), String> {
         let gcx = self.gcx.clone();
         let pool_impl = Self::app_turn_tool_pool(pool)?;
+        // Instances for another catalog snapshot, mode or model never enter the pool: calls made
+        // with them run without it.
+        if !pool.serves(
+            catalog,
+            mode,
+            model_id,
+            pool_impl.execution_scope.as_deref(),
+        ) {
+            return Ok(());
+        }
         let mut vector_builds_needed = 0;
         for (tool_desc, required_slots) in tool_slots {
             let existing = {
@@ -1654,7 +1735,7 @@ impl ToolRegistry for AppToolRegistry {
                 );
             }
         }
-        None
+        Some(Err(missing_tool_instance(&catalog_desc.name)))
     }
 
     async fn check_tool_confirmation_with_catalog_and_pool(
@@ -1667,20 +1748,23 @@ impl ToolRegistry for AppToolRegistry {
         tool_name: &str,
         args: serde_json::Map<String, serde_json::Value>,
     ) -> Option<Result<ToolConfirmationCheck, String>> {
-        let Some(pool) = pool else {
+        // Only a pool built for this check's catalog snapshot, mode, model and execution scope
+        // answers it. A check for another binding (an engine("tools.check") preview with the
+        // chat's model) never leases, expands or returns instances of the pool: it runs without.
+        let context =
+            ccx.downcast_ref::<Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>>();
+        let serving = match (pool, context) {
+            (Some(pool), Some(context)) => {
+                Self::pool_serving(pool, catalog, mode, model_id, context)
+                    .await
+                    .map(|pool| (pool, context.clone()))
+            }
+            _ => None,
+        };
+        let Some((pool, ccx)) = serving else {
             return self
                 .check_tool_confirmation_with_catalog(ccx, catalog, mode, model_id, tool_name, args)
                 .await;
-        };
-        let ccx = match ccx
-            .downcast_ref::<Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>>()
-        {
-            Some(ccx) => ccx.clone(),
-            None => {
-                return Some(Err(
-                    "invalid AtCommandsContext passed to ToolRegistry".to_string()
-                ))
-            }
         };
         let catalog_desc = Self::find_catalog_descriptor(catalog, tool_name)?;
         let gcx = {
@@ -1694,7 +1778,7 @@ impl ToolRegistry for AppToolRegistry {
             Ok(tool) => tool,
             Err(error) => return Some(Err(error)),
         }) else {
-            return None;
+            return Some(Err(missing_tool_instance(&catalog_desc.name)));
         };
         let mut coerced_args: HashMap<String, serde_json::Value> = args.into_iter().collect();
         refact_tool_api::coerce_hashmap_to_schema(&mut coerced_args, &catalog_desc.input_schema);
@@ -1818,7 +1902,7 @@ impl ToolRegistry for AppToolRegistry {
         };
         let Some(mut tool) = leased else {
             lookup_span.finish_tool(PerfOutcome::Failure, 1, 1, None);
-            return Ok(None);
+            return Err(missing_tool_instance(&catalog_desc.name));
         };
         if let Err(error) =
             crate::agents::tool_authority::ensure_context_tool(&ccx, &tool.tool_description().name)
@@ -1907,7 +1991,23 @@ impl ToolRegistry for AppToolRegistry {
         args: serde_json::Map<String, serde_json::Value>,
     ) -> Result<Option<ToolExecutionResult>, String> {
         self.check_stateless_recovery_owner()?;
-        let Some(pool) = pool else {
+        let context =
+            ccx.downcast_ref::<Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>>();
+        if let (Some(_), Some(context)) = (pool, context) {
+            if let Some(scope) = context.lock().await.execution_scope.clone() {
+                scope.ensure_active_root()?;
+            }
+        }
+        // As for a check: only a pool built for this call's binding runs it, else none does.
+        let serving = match (pool, context) {
+            (Some(pool), Some(context)) => {
+                Self::pool_serving(pool, catalog, mode, model_id, context)
+                    .await
+                    .map(|pool| (pool, context.clone()))
+            }
+            _ => None,
+        };
+        let Some((pool, ccx)) = serving else {
             return self
                 .execute_tool_with_catalog(
                     ccx,
@@ -1920,13 +2020,6 @@ impl ToolRegistry for AppToolRegistry {
                 )
                 .await;
         };
-        let ccx = ccx
-            .downcast_ref::<Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>>()
-            .ok_or_else(|| "invalid AtCommandsContext passed to ToolRegistry".to_string())?
-            .clone();
-        if let Some(scope) = ccx.lock().await.execution_scope.clone() {
-            scope.ensure_active_root()?;
-        }
         let lookup_span = perf_diagnostics::span(PerfComponent::ToolExecutionLookup, None, None);
         let catalog_desc = match Self::find_catalog_descriptor(catalog, tool_name) {
             Some(desc) => desc,
@@ -1940,7 +2033,7 @@ impl ToolRegistry for AppToolRegistry {
             .take_turn_tool(pool, gcx.clone(), mode, model_id, catalog, tool_name)
             .await?
         else {
-            return Ok(None);
+            return Err(missing_tool_instance(&catalog_desc.name));
         };
         if let Err(error) =
             crate::agents::tool_authority::ensure_context_tool(&ccx, &tool.tool_description().name)
@@ -2393,7 +2486,8 @@ mod tests {
                 Some(
                     registry
                         .build_turn_tool_pool(app.gcx.clone(), "agent", Some(model), &catalog, None)
-                        .await,
+                        .await
+                        .built_for(&catalog, "agent", Some(model), None),
                 )
             } else {
                 None
@@ -2812,11 +2906,417 @@ mod tests {
                 desc,
             )
             .await
-            .unwrap()
             .unwrap();
         drop(guard);
         assert_eq!(leased.tool_description().description, identity);
         assert_eq!(builds.load(Ordering::SeqCst), before);
         assert!(pool_impl.take(desc).await.is_none());
+    }
+
+    const GUARDED: &str = "guarded_fixture";
+
+    /// A tool whose every call needs approval; `runs` counts the calls it ran.
+    struct GuardedTool {
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for GuardedTool {
+        async fn tool_execute(
+            &mut self,
+            _ccx: Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>,
+            tool_call_id: &String,
+            _args: &HashMap<String, serde_json::Value>,
+        ) -> Result<(bool, Vec<crate::call_validation::ContextEnum>), String> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let mut message = ChatMessage::new("tool".into(), "guarded fixture ran".into());
+            message.tool_call_id = tool_call_id.clone();
+            Ok((
+                false,
+                vec![crate::call_validation::ContextEnum::ChatMessage(message)],
+            ))
+        }
+
+        fn tool_description(&self) -> ToolDesc {
+            ToolDesc {
+                name: GUARDED.into(),
+                experimental: false,
+                allow_parallel: true,
+                description: "guarded fixture".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+                output_schema: None,
+                annotations: None,
+                display_name: GUARDED.into(),
+                source: ToolSource {
+                    source_type: ToolSourceType::Builtin,
+                    config_path: String::new(),
+                },
+            }
+        }
+
+        async fn match_against_confirm_deny(
+            &self,
+            _ccx: Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>,
+            _args: &HashMap<String, serde_json::Value>,
+        ) -> Result<refact_tool_api::MatchConfirmDeny, String> {
+            Ok(refact_tool_api::MatchConfirmDeny {
+                result: refact_tool_api::MatchConfirmDenyResult::CONFIRMATION,
+                command: GUARDED.into(),
+                rule: "guarded fixture needs approval".into(),
+            })
+        }
+    }
+
+    /// An app with committed mode policy whose registry builds the guarded tool while
+    /// `available`, and a fixture tool always.
+    async fn guarded_app(
+        runs: Arc<AtomicUsize>,
+        available: Arc<AtomicBool>,
+    ) -> (AppState, Arc<AppToolRegistry>) {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        crate::yaml_configs::customization_registry::get_project_registry(gcx.clone())
+            .await
+            .expect("fixture mode policy");
+        crate::client_state::refresh::publish_current_modes_for_test(&gcx).await;
+        let registry = Arc::new(AppToolRegistry::with_fixture_tool_factory(
+            gcx.clone(),
+            Arc::new(move || {
+                let mut tools: Vec<Box<dyn Tool + Send>> = vec![Box::new(FixtureTool {
+                    _build_number: 0,
+                    name: "fixture".into(),
+                    invocations: None,
+                })];
+                if available.load(Ordering::SeqCst) {
+                    tools.push(Box::new(GuardedTool { runs: runs.clone() }));
+                }
+                tools
+            }),
+        ));
+        let app = AppState {
+            tool_registry: registry.clone(),
+            ..AppState::from_gcx(gcx).await
+        };
+        (app, registry)
+    }
+
+    fn guarded_call() -> crate::call_validation::ChatToolCall {
+        serde_json::from_value(serde_json::json!({
+            "id": "guarded", "type": "function",
+            "function": {"name": GUARDED, "arguments": "{}"},
+        }))
+        .unwrap()
+    }
+
+    async fn guarded_context(
+        app: &AppState,
+    ) -> Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>> {
+        Arc::new(AMutex::new(
+            crate::at_commands::at_commands::AtCommandsContext::new_from_app(
+                app.clone(),
+                8192,
+                1,
+                false,
+                vec![],
+                "guarded-pool".into(),
+                None,
+                "provider/model".into(),
+                None,
+                None,
+            )
+            .await,
+        ))
+    }
+
+    /// Runs `work` until a turn-pool expansion inside it has published its fallback vector, lets
+    /// a concurrent call of the same tool take whatever the pool has free, then lets `work` go on.
+    async fn race_after_expansion<T>(
+        pool: &TurnToolPool,
+        desc: &ToolDesc,
+        work: impl std::future::Future<Output = T>,
+    ) -> T {
+        let published = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let work = AFTER_POOL_EXPANSION.scope((published.clone(), release.clone()), work);
+        tokio::pin!(work);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                _ = &mut work => panic!("the work finished before its expansion published"),
+                _ = published.notified() => {}
+            }
+            let _raced = AppToolRegistry::app_turn_tool_pool(pool)
+                .unwrap()
+                .take(desc)
+                .await;
+            release.notify_one();
+            work.await
+        })
+        .await
+        .expect("the raced work finished")
+    }
+
+    // A same-name call can start while another call's expansion of the turn pool is publishing.
+    // The expanding call still gets an instance and its confirmation check runs: a call that
+    // needs approval is asked about, never passed through unchecked.
+    #[serial(runtime_settings)]
+    #[tokio::test]
+    async fn pooled_confirmation_checks_a_call_whose_expansion_a_concurrent_call_raced() {
+        let _env = ToolCatalogSnapshotsEnvGuard::enable();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (app, registry) = guarded_app(runs.clone(), Arc::new(AtomicBool::new(true))).await;
+        let model = "provider/model";
+        let catalog = registry
+            .snapshot_for_mode_for_test("agent", Some(model))
+            .await;
+        let pool = registry
+            .build_turn_tool_pool(app.gcx.clone(), "agent", Some(model), &catalog, None)
+            .await
+            .built_for(&catalog, "agent", Some(model), None);
+        let desc = AppToolRegistry::find_catalog_descriptor(&catalog, GUARDED)
+            .unwrap()
+            .clone();
+        // A concurrent same-name call holds the turn's only instance.
+        let _held = AppToolRegistry::app_turn_tool_pool(&pool)
+            .unwrap()
+            .take(&desc)
+            .await
+            .unwrap();
+        let thread = refact_chat_api::ThreadParams {
+            id: "guarded-pool".into(),
+            ..Default::default()
+        };
+        let call = guarded_call();
+        let (asks, denials) = race_after_expansion(
+            &pool,
+            &desc,
+            crate::chat::tools::check_tools_confirmation_with_pool(
+                app.clone(),
+                std::slice::from_ref(&call),
+                &[],
+                &thread,
+                Some(&*catalog),
+                "agent",
+                Some(model),
+                &[],
+                "",
+                Some(&pool),
+                None,
+            ),
+        )
+        .await;
+        assert!(denials.is_empty(), "{denials:?}");
+        assert_eq!(
+            asks.iter()
+                .map(|ask| ask.tool_call_id.as_str())
+                .collect::<Vec<_>>(),
+            ["guarded"],
+            "the call needs approval and is never passed through unchecked"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    // The same race on execution: the expanding call runs with its instance, and a tool of the
+    // catalog is never reported missing.
+    #[serial(runtime_settings)]
+    #[tokio::test]
+    async fn pooled_execution_runs_a_call_whose_expansion_a_concurrent_call_raced() {
+        let _env = ToolCatalogSnapshotsEnvGuard::enable();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (app, registry) = guarded_app(runs.clone(), Arc::new(AtomicBool::new(true))).await;
+        let model = "provider/model";
+        let catalog = registry
+            .snapshot_for_mode_for_test("agent", Some(model))
+            .await;
+        let pool = registry
+            .build_turn_tool_pool(app.gcx.clone(), "agent", Some(model), &catalog, None)
+            .await
+            .built_for(&catalog, "agent", Some(model), None);
+        let desc = AppToolRegistry::find_catalog_descriptor(&catalog, GUARDED)
+            .unwrap()
+            .clone();
+        let _held = AppToolRegistry::app_turn_tool_pool(&pool)
+            .unwrap()
+            .take(&desc)
+            .await
+            .unwrap();
+        let context = guarded_context(&app).await;
+        let result = race_after_expansion(
+            &pool,
+            &desc,
+            registry.execute_tool_with_catalog_and_pool(
+                &context,
+                &catalog,
+                Some(&pool),
+                "agent",
+                Some(model),
+                "guarded",
+                GUARDED,
+                Default::default(),
+            ),
+        )
+        .await;
+        assert!(
+            matches!(result, Ok(Some(_))),
+            "the call ran instead of being reported missing: {:?}",
+            result.as_ref().map(Option::is_some)
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    // A confirmation for another model than the turn pool was built for (an engine("tools.check")
+    // preview runs with the chat's model) never leases from, expands or returns instances into that
+    // pool, even when every instance of the tool is leased: it is checked without the pool.
+    #[serial(runtime_settings)]
+    #[tokio::test]
+    async fn a_confirmation_for_another_model_leaves_the_turn_pool_untouched() {
+        let _env = ToolCatalogSnapshotsEnvGuard::enable();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (app, registry) = guarded_app(runs.clone(), Arc::new(AtomicBool::new(true))).await;
+        let catalog = registry
+            .snapshot_for_mode_for_test("agent", Some("turn-model"))
+            .await;
+        let pool = registry
+            .build_turn_tool_pool(app.gcx.clone(), "agent", Some("turn-model"), &catalog, None)
+            .await
+            .built_for(&catalog, "agent", Some("turn-model"), None);
+        let desc = AppToolRegistry::find_catalog_descriptor(&catalog, GUARDED)
+            .unwrap()
+            .clone();
+        let pool_impl = AppToolRegistry::app_turn_tool_pool(&pool).unwrap();
+        // Every instance of the tool is leased.
+        let held = pool_impl.take(&desc).await.unwrap();
+        let thread = refact_chat_api::ThreadParams {
+            id: "guarded-pool".into(),
+            ..Default::default()
+        };
+        let (asks, denials) = crate::chat::tools::check_tools_confirmation_with_pool(
+            app.clone(),
+            std::slice::from_ref(&guarded_call()),
+            &[],
+            &thread,
+            Some(&*catalog),
+            "agent",
+            Some("chat-model"),
+            &[],
+            "",
+            Some(&pool),
+            None,
+        )
+        .await;
+        assert!(denials.is_empty(), "{denials:?}");
+        assert_eq!(
+            asks.iter()
+                .map(|ask| ask.tool_call_id.as_str())
+                .collect::<Vec<_>>(),
+            ["guarded"],
+            "the call is still checked"
+        );
+        assert_eq!(
+            pool.fallback_vector_builds(),
+            0,
+            "the turn pool was expanded"
+        );
+        assert!(
+            pool_impl.take(&desc).await.is_none(),
+            "an instance was returned into the turn pool"
+        );
+        assert!(pool.serves(&catalog, "agent", Some("turn-model"), None));
+        pool_impl.return_tool(held).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    struct SnapshotsSetting(Option<std::ffi::OsString>);
+
+    impl SnapshotsSetting {
+        fn set(value: &str) -> Self {
+            let previous = std::env::var_os(TOOL_CATALOG_SNAPSHOTS_ENV);
+            std::env::set_var(TOOL_CATALOG_SNAPSHOTS_ENV, value);
+            Self(previous)
+        }
+    }
+
+    impl Drop for SnapshotsSetting {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(previous) => std::env::set_var(TOOL_CATALOG_SNAPSHOTS_ENV, previous),
+                None => std::env::remove_var(TOOL_CATALOG_SNAPSHOTS_ENV),
+            }
+        }
+    }
+
+    // A tool the catalog lists but that no fresh tool vector has an instance of fails closed: its
+    // confirmation check is unavailable (never skipped as an unknown tool), and its execution is
+    // an error (never a "not found"), with and without a turn pool and catalog snapshots.
+    #[serial(runtime_settings)]
+    #[tokio::test]
+    async fn a_listed_tool_without_an_instance_fails_its_check_and_its_execution() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let available = Arc::new(AtomicBool::new(true));
+        let (app, registry) = guarded_app(runs.clone(), available.clone()).await;
+        let model = "provider/model";
+        let thread = refact_chat_api::ThreadParams {
+            id: "guarded-pool".into(),
+            ..Default::default()
+        };
+        let call = guarded_call();
+        let context = guarded_context(&app).await;
+        for snapshots in ["1", "0"] {
+            let _setting = SnapshotsSetting::set(snapshots);
+            available.store(true, Ordering::SeqCst);
+            let catalog = registry
+                .snapshot_for_mode_for_test("agent", Some(model))
+                .await;
+            assert!(AppToolRegistry::find_catalog_descriptor(&catalog, GUARDED).is_some());
+            // From now on no vector has an instance of it.
+            available.store(false, Ordering::SeqCst);
+            let pool = registry
+                .build_turn_tool_pool(app.gcx.clone(), "agent", Some(model), &catalog, None)
+                .await
+                .built_for(&catalog, "agent", Some(model), None);
+            for pool in [Some(&pool), None] {
+                let (asks, denials) = crate::chat::tools::check_tools_confirmation_with_pool(
+                    app.clone(),
+                    std::slice::from_ref(&call),
+                    &[],
+                    &thread,
+                    Some(&*catalog),
+                    "agent",
+                    Some(model),
+                    &[],
+                    "",
+                    pool,
+                    None,
+                )
+                .await;
+                assert!(asks.is_empty(), "snapshots={snapshots}: {asks:?}");
+                assert_eq!(
+                    denials
+                        .iter()
+                        .map(|denial| denial.reason_type.as_str())
+                        .collect::<Vec<_>>(),
+                    ["preflight_unavailable"],
+                    "snapshots={snapshots}, pool={}: the check is never skipped",
+                    pool.is_some()
+                );
+                let result = registry
+                    .execute_tool_with_catalog_and_pool(
+                        &context,
+                        &catalog,
+                        pool,
+                        "agent",
+                        Some(model),
+                        "guarded",
+                        GUARDED,
+                        Default::default(),
+                    )
+                    .await;
+                assert!(
+                    result.is_err(),
+                    "snapshots={snapshots}, pool={}: an error, never a \"not found\": {:?}",
+                    pool.is_some(),
+                    result.as_ref().map(Option::is_some)
+                );
+            }
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 }

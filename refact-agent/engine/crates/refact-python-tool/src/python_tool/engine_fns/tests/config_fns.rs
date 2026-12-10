@@ -202,6 +202,128 @@ async fn tools_check_uses_the_chat_policy_and_refuses_unknown_tools() {
         .contains("not in this chat's tools"));
 }
 
+/// Records the tool vector its instance was built in whenever it checks a call.
+struct PreviewProbe {
+    vector: usize,
+    checked: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+#[async_trait::async_trait]
+impl Tool for PreviewProbe {
+    async fn tool_execute(
+        &mut self,
+        _ccx: Arc<tokio::sync::Mutex<crate::at_commands::at_commands::AtCommandsContext>>,
+        id: &String,
+        _args: &HashMap<String, Value>,
+    ) -> Result<(bool, Vec<ContextEnum>), String> {
+        let mut m = ChatMessage::new("tool".into(), "probe ran".into());
+        m.tool_call_id = id.clone();
+        Ok((false, vec![ContextEnum::ChatMessage(m)]))
+    }
+    fn tool_description(&self) -> crate::tools::tools_description::ToolDesc {
+        let mut d = crate::tools::tool_python::ToolPython::default().tool_description();
+        d.name = "preview_probe".into();
+        d.input_schema = json!({"type": "object", "properties": {}});
+        d
+    }
+    async fn match_against_confirm_deny(
+        &self,
+        _ccx: Arc<tokio::sync::Mutex<crate::at_commands::at_commands::AtCommandsContext>>,
+        _args: &HashMap<String, Value>,
+    ) -> Result<refact_tool_api::MatchConfirmDeny, String> {
+        self.checked.lock().unwrap().push(self.vector);
+        Ok(refact_tool_api::MatchConfirmDeny {
+            result: refact_tool_api::MatchConfirmDenyResult::PASS,
+            command: "preview_probe".into(),
+            rule: "preview probe".into(),
+        })
+    }
+}
+struct SnapshotsOn(Option<std::ffi::OsString>);
+impl SnapshotsOn {
+    fn set() -> Self {
+        let previous = std::env::var_os(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV);
+        std::env::set_var(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV, "1");
+        Self(previous)
+    }
+}
+impl Drop for SnapshotsOn {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(previous) => {
+                std::env::set_var(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV, previous)
+            }
+            None => std::env::remove_var(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV),
+        }
+    }
+}
+
+// A tools.check preview runs with the chat's own model; the chat's turn pool was built for the
+// turn's (a skill's) model. The preview never leases from, expands or returns instances into that
+// pool, and leaves its origin as it was.
+#[serial_test::serial(runtime_settings)]
+#[tokio::test]
+async fn tools_check_for_another_model_leaves_the_turn_pool_untouched() {
+    let _snapshots = SnapshotsOn::set();
+    let (_dir, app, _) = fixture().await;
+    let vectors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let checked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let factory_vectors = vectors.clone();
+    let factory_checked = checked.clone();
+    let app = AppState {
+        tool_registry: Arc::new(
+            crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+                app.gcx.clone(),
+                Arc::new(move || {
+                    let vector = factory_vectors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    vec![
+                        Box::new(crate::tools::tool_python::ToolPython::default())
+                            as Box<dyn Tool + Send>,
+                        Box::new(PreviewProbe {
+                            vector,
+                            checked: factory_checked.clone(),
+                        }),
+                    ]
+                }),
+            ),
+        ),
+        ..app
+    };
+    let catalog = app
+        .tool_registry
+        .acquire_tool_catalog("agent", Some("turn-model"), None)
+        .await;
+    let pool = app
+        .tool_registry
+        .acquire_turn_tool_pool("agent", Some("turn-model"), None, &catalog)
+        .await
+        .expect("catalog snapshots are on, so a turn has a pool")
+        .built_for(&catalog, "agent", Some("turn-model"), None);
+    let pool_vector = vectors.load(std::sync::atomic::Ordering::SeqCst) - 1;
+    {
+        let session = session(&app).await;
+        let mut s = session.lock().await;
+        s.thread.mode = "agent".into();
+        s.thread.model = "chat-model".into();
+        s.tool_catalog = Some(catalog.clone());
+        s.turn_tool_pool = Some(pool.clone());
+    }
+    let out = result(
+        &run(
+            &app,
+            "(await engine('tools.check', tool='preview_probe', args={}))['data']",
+        )
+        .await,
+    );
+    assert_eq!(out["tool"], "preview_probe", "{out}");
+    let checked = checked.lock().unwrap().clone();
+    assert!(
+        !checked.is_empty() && !checked.contains(&pool_vector),
+        "checked on vectors {checked:?}; the turn pool holds vector {pool_vector}"
+    );
+    assert_eq!(pool.fallback_vector_builds(), 0);
+    assert!(pool.serves(&catalog, "agent", Some("turn-model"), None));
+}
+
 #[tokio::test]
 async fn tools_check_on_shell_writes_no_audit_line() {
     let (dir, app, _) = fixture().await;

@@ -140,6 +140,16 @@ pub struct TurnToolPool {
     inner: Arc<dyn Any + Send + Sync>,
     initial_vector_builds: Arc<AtomicU64>,
     fallback_vector_builds: Arc<AtomicU64>,
+    origin: Option<Arc<TurnToolPoolOrigin>>,
+}
+
+/// What a turn pool's instances were built for: one catalog snapshot, held weakly and compared
+/// by identity, and the mode, model and execution scope its tools were constructed with.
+struct TurnToolPoolOrigin {
+    catalog: std::sync::Weak<ToolCatalogSnapshot>,
+    mode: String,
+    model: Option<String>,
+    execution_scope: Option<String>,
 }
 
 impl TurnToolPool {
@@ -151,7 +161,46 @@ impl TurnToolPool {
             inner: Arc::new(inner),
             initial_vector_builds: Arc::new(AtomicU64::new(0)),
             fallback_vector_builds: Arc::new(AtomicU64::new(0)),
+            origin: None,
         }
+    }
+
+    /// Records what this pool was built for: [`Self::serves`] holds for exactly that.
+    pub fn built_for(
+        mut self,
+        catalog: &Arc<ToolCatalogSnapshot>,
+        mode: &str,
+        model: Option<&str>,
+        execution_scope: Option<&str>,
+    ) -> Self {
+        self.origin = Some(Arc::new(TurnToolPoolOrigin {
+            catalog: Arc::downgrade(catalog),
+            mode: mode.to_owned(),
+            model: model.map(str::to_owned),
+            execution_scope: execution_scope.map(str::to_owned),
+        }));
+        self
+    }
+
+    /// Whether the pool was built for this very catalog snapshot, mode, model and execution
+    /// scope, so its instances may run calls made with them. A pool whose origin was not recorded
+    /// serves none.
+    pub fn serves(
+        &self,
+        catalog: &ToolCatalogSnapshot,
+        mode: &str,
+        model: Option<&str>,
+        execution_scope: Option<&str>,
+    ) -> bool {
+        self.origin.as_ref().is_some_and(|origin| {
+            origin
+                .catalog
+                .upgrade()
+                .is_some_and(|built| std::ptr::eq(Arc::as_ptr(&built), catalog))
+                && origin.mode == mode
+                && origin.model.as_deref() == model
+                && origin.execution_scope.as_deref() == execution_scope
+        })
     }
 
     pub fn downcast_ref<T>(&self) -> Option<&T>

@@ -626,10 +626,20 @@ pub(super) async fn handle_selected_command(
         ChatCommand::ToolDecision {
             tool_call_id,
             accepted,
-        } => Box::pin(handle_tool_decision(&context, tool_call_id, accepted)).await,
+            admitted_pause,
+        } => {
+            Box::pin(handle_tool_decision(
+                &context,
+                tool_call_id,
+                accepted,
+                admitted_pause,
+            ))
+            .await
+        }
         ChatCommand::ToolDecisions {
             decisions,
-        } => Box::pin(handle_tool_decisions(&context, decisions)).await,
+            admitted_pause,
+        } => Box::pin(handle_tool_decisions(&context, decisions, admitted_pause)).await,
         ChatCommand::IdeToolResult {
             tool_call_id,
             content,
@@ -1525,6 +1535,7 @@ async fn handle_tool_decision(
     context: &QueueCommandContext,
     tool_call_id: String,
     accepted: bool,
+    admitted_pause: Option<u64>,
 ) -> QueueCommandOutcome {
     let request_id = &context.request_id;
     let app = context.app.clone();
@@ -1534,12 +1545,13 @@ async fn handle_tool_decision(
         tool_call_id: tool_call_id.clone(),
         accepted,
     }];
-    super::handle_tool_decisions_guarded(
+    super::handle_queued_tool_decisions(
         app.clone(),
         session_arc.clone(),
         &decisions,
         native_guard,
         &request_id,
+        admitted_pause,
     )
     .await;
     QueueCommandOutcome::Finished
@@ -1548,17 +1560,19 @@ async fn handle_tool_decision(
 async fn handle_tool_decisions(
     context: &QueueCommandContext,
     decisions: Vec<ToolDecisionItem>,
+    admitted_pause: Option<u64>,
 ) -> QueueCommandOutcome {
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
     let request_id = &context.request_id;
     let native_guard = context.native_guard.as_ref();
-    super::handle_tool_decisions_guarded(
+    super::handle_queued_tool_decisions(
         app.clone(),
         session_arc.clone(),
         &decisions,
         native_guard,
         &request_id,
+        admitted_pause,
     )
     .await;
     QueueCommandOutcome::Finished

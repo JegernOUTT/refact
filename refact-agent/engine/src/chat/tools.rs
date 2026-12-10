@@ -161,6 +161,12 @@ pub struct ExecuteToolsOptions {
     pub allowed_tools: Vec<String>,
     pub catalog: Option<Arc<ToolCatalogSnapshot>>,
     pub turn_tool_pool: Option<TurnToolPool>,
+    /// What the calls of `execute_tools_with_session` were checked against. Without it, or when
+    /// they would run under another binding, every call is admitted again before any runs.
+    pub checked_binding: Option<ToolBatchBinding>,
+    /// A person's approvals of calls of `execute_tools`, with the binding they were given under:
+    /// when its calls are checked again, an approval answers its ask under that binding only.
+    pub approvals: Option<ToolCallApprovals>,
     pub execution_context: Option<Arc<AMutex<AtCommandsContext>>>,
     /// The persisted assistant making this batch, not a message from the prepared prompt.
     pub assistant_message_id: Option<String>,
@@ -407,28 +413,380 @@ fn execution_scope_for_thread(thread: &ThreadParams) -> Option<String> {
         .map(|worktree| worktree.root.to_string_lossy().into_owned())
 }
 
+/// What a batch of tool calls was confirmation-checked against: one catalog snapshot, the mode,
+/// model and execution scope, and the turn pool whose instances answered the checks (`None` when
+/// the turn has no pool). The batch runs without another check only under exactly this binding.
+#[derive(Clone)]
+pub struct ToolBatchBinding {
+    pub catalog: Arc<ToolCatalogSnapshot>,
+    pub mode: String,
+    pub model: Option<String>,
+    pub execution_scope: Option<String>,
+    pub pool: Option<TurnToolPool>,
+}
+
+/// The confirmations the thread's auto-approve settings answer, and those that need a person, as
+/// a turn's preflight splits them.
+async fn split_auto_approved_confirmations(
+    app: &AppState,
+    thread: &ThreadParams,
+    confirmations: Vec<PauseReason>,
+) -> (Vec<PauseReason>, Vec<PauseReason>) {
+    let mut current_thread = thread.clone();
+    // Consulted only when the turn's settings enable it: the lookup takes the chat's lock.
+    current_thread.auto_approve_dangerous_commands = thread.auto_approve_dangerous_commands
+        && crate::agents::approval::dangerous_confirmation_enabled(app, &thread.id).await;
+    confirmations.into_iter().partition(|confirmation| {
+        !requires_actual_human_approval(&confirmation.rule)
+            && should_auto_approve_confirmation(&current_thread, &confirmation.tool_name)
+    })
+}
+
+/// Refuses a call that its check, run again under the tool binding it would run with, would ask
+/// a person about: the binding it was checked under changed, or could not be verified.
+fn binding_changed_refusal(ask: PauseReason) -> PauseReason {
+    PauseReason {
+        reason_type: "preflight_unavailable".into(),
+        rule: format!(
+            "its tool binding (catalog, mode, model or execution scope) changed or could not be verified after it was checked, and it needs confirmation under the binding it would run with ({})",
+            ask.rule
+        ),
+        ..ask
+    }
+}
+
+/// A person's approvals of calls, with the binding they were given under: the catalog snapshot,
+/// mode, model and execution scope the calls were checked with, and the scope their confirmation
+/// rules resolved in. A check run again takes them as its answers under that very binding only.
+#[derive(Clone)]
+pub struct ToolCallApprovals {
+    catalog: Arc<ToolCatalogSnapshot>,
+    mode: String,
+    model: Option<String>,
+    execution_scope: Option<String>,
+    rules_scope: Option<ModeScope>,
+    call_ids: Vec<String>,
+}
+
+impl ToolCallApprovals {
+    /// Approvals of `call_ids` given under a check with `catalog`, `mode` and `model` in the
+    /// execution scope of `thread`, under the confirmation rules of `rules_scope`.
+    pub fn given_under(
+        catalog: Arc<ToolCatalogSnapshot>,
+        mode: &str,
+        model: Option<&str>,
+        thread: &ThreadParams,
+        rules_scope: Option<&ModeScope>,
+        call_ids: Vec<String>,
+    ) -> Self {
+        Self {
+            catalog,
+            mode: mode.to_owned(),
+            model: model.map(str::to_owned),
+            execution_scope: execution_scope_for_thread(thread),
+            rules_scope: rules_scope.cloned(),
+            call_ids,
+        }
+    }
+
+    /// Whether a person approved `call_id` under exactly this binding.
+    fn answer(
+        &self,
+        catalog: &Arc<ToolCatalogSnapshot>,
+        mode: &str,
+        model: Option<&str>,
+        execution_scope: Option<&str>,
+        rules_scope: &ModeScope,
+        call_id: &str,
+    ) -> bool {
+        Arc::ptr_eq(&self.catalog, catalog)
+            && self.mode == mode
+            && self.model.as_deref() == model
+            && self.execution_scope.as_deref() == execution_scope
+            && self.rules_scope.as_ref() == Some(rules_scope)
+            && self.call_ids.iter().any(|id| id == call_id)
+    }
+}
+
+/// A batch of tool calls admitted as a turn's preflight admits it, under one binding: the
+/// provider's model-support and declaration gates, the chat's tool authority, and the confirmation
+/// policy of the chat's mode, with the catalog and the policy both resolved in the chat's own
+/// verified scope. It only decides: its callers record the denials and settle the asks.
+pub(crate) struct ToolBatchAdmission {
+    /// What the calls were checked against, and run under.
+    pub(crate) binding: ToolBatchBinding,
+    /// The scope the binding's catalog and confirmation rules resolve in.
+    pub(crate) scope: ModeScope,
+    /// The calls, their aliases resolved in the binding's catalog.
+    pub(crate) calls: Vec<ChatToolCall>,
+    /// Calls a gate or the policy refuses.
+    pub(crate) denials: Vec<PauseReason>,
+    /// Calls the policy would ask a person about, before the thread's auto-approve settings.
+    pub(crate) confirmations: Vec<PauseReason>,
+}
+
+impl ToolBatchAdmission {
+    /// The admission once the thread's auto-approve settings answered what they can.
+    pub(crate) async fn settle(self, app: &AppState, thread: &ThreadParams) -> SettledAdmission {
+        let (_, asks) = split_auto_approved_confirmations(app, thread, self.confirmations).await;
+        let admitted = self
+            .calls
+            .into_iter()
+            .filter(|call| {
+                !self
+                    .denials
+                    .iter()
+                    .chain(&asks)
+                    .any(|reason| reason.tool_call_id == call.id)
+            })
+            .collect();
+        SettledAdmission {
+            binding: self.binding,
+            admitted,
+            denials: self.denials,
+            asks,
+        }
+    }
+}
+
+/// An admission settled under its binding: the calls it admits, the calls it refuses, and the
+/// asks a person still has to answer under that binding.
+pub(crate) struct SettledAdmission {
+    pub(crate) binding: ToolBatchBinding,
+    pub(crate) admitted: Vec<ChatToolCall>,
+    pub(crate) denials: Vec<PauseReason>,
+    pub(crate) asks: Vec<PauseReason>,
+}
+
+/// Calls of a batch that wait for a person again because the binding they were checked under
+/// changed: fresh asks under the new binding, the calls admitted to run along with them, and
+/// that binding, which the pause keeps for the calls' resume.
+pub(crate) struct BatchRepause {
+    pub(crate) asks: Vec<PauseReason>,
+    pub(crate) admitted_ids: Vec<String>,
+    pub(crate) binding: ToolBatchBinding,
+}
+
+impl SettledAdmission {
+    /// The binding, the calls that run now, the calls refused, and the pause the others wait in.
+    /// A denial is refused. When `pausable`, a person is asked again under the new binding: the
+    /// calls that still need one, and those admitted along with them, wait, and none runs now.
+    /// Otherwise an ask is refused too, for no person approved anything under this binding.
+    pub(crate) fn into_dispatch(
+        self,
+        pausable: bool,
+    ) -> (
+        ToolBatchBinding,
+        Vec<ChatToolCall>,
+        Vec<PauseReason>,
+        Option<BatchRepause>,
+    ) {
+        if pausable && !self.asks.is_empty() {
+            let repause = BatchRepause {
+                asks: self.asks,
+                admitted_ids: self.admitted.iter().map(|call| call.id.clone()).collect(),
+                binding: self.binding.clone(),
+            };
+            return (self.binding, Vec::new(), self.denials, Some(repause));
+        }
+        let mut refused = self.denials;
+        refused.extend(self.asks.into_iter().map(binding_changed_refusal));
+        (self.binding, self.admitted, refused, None)
+    }
+}
+
+/// Admits `tool_calls` as a turn's preflight does (see [`ToolBatchAdmission`]), with the chat's
+/// catalog for the turn when it holds one of the chat's intent, else one acquired for `mode_id`
+/// and `model_id` in the chat's verified scope, and the chat's turn pool for that catalog.
+pub(crate) async fn admit_tool_batch(
+    app: &AppState,
+    session_arc: &Arc<AMutex<ChatSession>>,
+    thread: &ThreadParams,
+    tool_calls: Vec<ChatToolCall>,
+    messages: &[ChatMessage],
+    mode_id: &str,
+    model_id: Option<&str>,
+    allowed_tools: &[String],
+    source_command: &str,
+    goal_execution: Option<&Arc<super::goal_execution::GoalExecution>>,
+) -> ToolBatchAdmission {
+    let effective_model = model_id.unwrap_or(&thread.model);
+    let supports_tools =
+        crate::tools::tools_list::provider_model_supports_tools(app, effective_model).await;
+    let companion = crate::chat::companion::is_companion(thread);
+    let catalog_pool_span =
+        perf_diagnostics::span(PerfComponent::ToolCatalogPoolAcquire, None, None);
+    let (session_catalog, scope_binding) = {
+        let session = session_arc.lock().await;
+        let mut scope_binding = crate::yaml_configs::mode_scope::ScopeBinding::of(&session);
+        scope_binding.worktree = thread.worktree.clone();
+        (session.tool_catalog.clone(), scope_binding)
+    };
+    // The chat's own scope, the same one its prompt was assembled in; resolved outside its lock.
+    let scope: ModeScope = scope_binding.resolve(&app.gcx);
+    let intent = super::generation::tool_catalog_intent_for_thread(app, thread).await;
+    let execution_scope = execution_scope_for_thread(thread);
+    let catalog = match session_catalog.filter(|catalog| catalog.intent == intent) {
+        Some(catalog) => catalog,
+        None => {
+            app.tool_registry
+                .acquire_tool_catalog_in_scope(
+                    mode_id,
+                    model_id,
+                    execution_scope.as_deref(),
+                    intent,
+                    Some(&scope.to_catalog()),
+                )
+                .await
+        }
+    };
+    let turn_tool_pool = acquire_session_turn_tool_pool(
+        app,
+        session_arc,
+        thread,
+        mode_id,
+        model_id,
+        &catalog,
+        goal_execution,
+    )
+    .await;
+    catalog_pool_span.finish_tool(PerfOutcome::Success, 1, tool_calls.len() as u64, None);
+    let binding = ToolBatchBinding {
+        catalog: catalog.clone(),
+        mode: mode_id.to_owned(),
+        model: model_id.map(str::to_owned),
+        execution_scope,
+        pool: turn_tool_pool.clone(),
+    };
+    let tool_calls = resolve_tool_call_aliases_with_catalog(tool_calls, &catalog);
+    info!("admitting {} tool calls", tool_calls.len());
+
+    let child = crate::tools::tools_list::provider_child_tool_ceiling(app, &thread.id).await;
+    let authority = (allowed_tools.to_vec(), child);
+    let mut admitted = Vec::with_capacity(tool_calls.len());
+    let mut declaration_denials = Vec::new();
+    for call in &tool_calls {
+        let denial = provider_tool_declaration_denial(call, Some(&catalog), supports_tools)
+            .or_else(|| {
+                let name = &call.function.name;
+                ((companion && name != "python")
+                    || !crate::tools::tools_list::provider_tool_allowed(&authority, name))
+                .then(|| provider_tool_denial(call, "tool_unavailable", "not granted to this chat"))
+            });
+        if let Some(denial) = denial {
+            declaration_denials.push(denial);
+        } else {
+            admitted.push(call.clone());
+        }
+    }
+    let (confirmations, mut denials) = check_tools_confirmation_with_pool(
+        app.clone(),
+        &admitted,
+        messages,
+        thread,
+        Some(&catalog),
+        mode_id,
+        model_id,
+        allowed_tools,
+        source_command,
+        turn_tool_pool.as_ref(),
+        Some(&scope),
+    )
+    .await;
+    denials.extend(declaration_denials);
+    ToolBatchAdmission {
+        binding,
+        scope,
+        calls: tool_calls,
+        denials,
+        confirmations,
+    }
+}
+
+/// What admits again, as the turn's preflight would, the calls of a session's batch left to run
+/// when a call before them changed the execution scope they run in.
+pub(crate) struct BatchReadmission<'a> {
+    app: &'a AppState,
+    session_arc: &'a Arc<AMutex<ChatSession>>,
+    messages: &'a [ChatMessage],
+    allowed_tools: Vec<String>,
+    goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
+    /// Whether the batch's caller pauses for the person again (see [`BatchRepause`]).
+    pausable: bool,
+}
+
+impl BatchReadmission<'_> {
+    /// `calls` admitted under the chat's binding now, and settled.
+    async fn admit(
+        &self,
+        calls: Vec<ChatToolCall>,
+        mode_id: &str,
+        model_id: Option<&str>,
+    ) -> SettledAdmission {
+        let thread = self.session_arc.lock().await.thread.clone();
+        admit_tool_batch(
+            self.app,
+            self.session_arc,
+            &thread,
+            calls,
+            self.messages,
+            mode_id,
+            model_id,
+            &self.allowed_tools,
+            "",
+            self.goal_execution.as_ref(),
+        )
+        .await
+        .settle(self.app, &thread)
+        .await
+    }
+}
+
+/// The execution scope of a tool context, as a binding records it.
+async fn context_execution_scope(ccx: &Arc<AMutex<AtCommandsContext>>) -> Option<String> {
+    ccx.lock()
+        .await
+        .execution_scope
+        .as_ref()
+        .map(|scope| scope.worktree().root.to_string_lossy().into_owned())
+}
+
+/// A turn pool for `catalog` that records what it is built for, so that it is reused only for
+/// exactly that catalog snapshot, mode, model and execution scope ([`TurnToolPool::serves`]).
+async fn acquire_bound_turn_tool_pool(
+    app: &AppState,
+    mode_id: &str,
+    model_id: Option<&str>,
+    execution_scope: Option<&str>,
+    catalog: &Arc<ToolCatalogSnapshot>,
+) -> Option<TurnToolPool> {
+    app.tool_registry
+        .acquire_turn_tool_pool(mode_id, model_id, execution_scope, catalog)
+        .await
+        .map(|pool| pool.built_for(catalog, mode_id, model_id, execution_scope))
+}
+
+/// The chat's turn pool for `catalog`, mode, model and the thread's execution scope: the one the
+/// chat holds if it was built for exactly those, else a new one the chat then holds.
 pub(crate) async fn acquire_session_turn_tool_pool(
     app: &AppState,
     session_arc: &Arc<AMutex<ChatSession>>,
     thread: &ThreadParams,
     mode_id: &str,
     model_id: Option<&str>,
-    catalog: &ToolCatalogSnapshot,
+    catalog: &Arc<ToolCatalogSnapshot>,
     goal_execution: Option<&Arc<super::goal_execution::GoalExecution>>,
 ) -> Option<TurnToolPool> {
+    let execution_scope = execution_scope_for_thread(thread);
     let existing = { session_arc.lock().await.turn_tool_pool.clone() };
-    if existing.is_some() {
-        return existing;
+    if let Some(existing) =
+        existing.filter(|pool| pool.serves(catalog, mode_id, model_id, execution_scope.as_deref()))
+    {
+        return Some(existing);
     }
-    let pool = app
-        .tool_registry
-        .acquire_turn_tool_pool(
-            mode_id,
-            model_id,
-            execution_scope_for_thread(thread).as_deref(),
-            catalog,
-        )
-        .await;
+    let pool =
+        acquire_bound_turn_tool_pool(app, mode_id, model_id, execution_scope.as_deref(), catalog)
+            .await;
     if let Some(pool) = &pool {
         let install = |session: &mut ChatSession| {
             session.turn_tool_pool = Some(pool.clone());
@@ -4113,6 +4471,453 @@ source:
             "deny"
         );
     }
+
+    /// A tool that answers with the number of the mutable vector it was built in, so a result
+    /// names the vector, and with it the pool, that executed the call. A guarded one needs
+    /// approval for every call and counts the calls it ran.
+    struct VectorTaggedTool {
+        name: &'static str,
+        vector: usize,
+        guarded_runs: Option<Arc<AtomicUsize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::tools_description::Tool for VectorTaggedTool {
+        async fn tool_execute(
+            &mut self,
+            _ccx: Arc<AMutex<AtCommandsContext>>,
+            tool_call_id: &String,
+            _args: &std::collections::HashMap<String, serde_json::Value>,
+        ) -> Result<(bool, Vec<crate::call_validation::ContextEnum>), String> {
+            if let Some(runs) = &self.guarded_runs {
+                runs.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+            let mut message =
+                ChatMessage::new("tool".to_string(), format!("vector {}", self.vector));
+            message.tool_call_id = tool_call_id.clone();
+            Ok((
+                false,
+                vec![crate::call_validation::ContextEnum::ChatMessage(message)],
+            ))
+        }
+
+        fn tool_description(&self) -> refact_tool_api::ToolDesc {
+            deterministic_tool_desc(self.name)
+        }
+
+        async fn match_against_confirm_deny(
+            &self,
+            _ccx: Arc<AMutex<AtCommandsContext>>,
+            _args: &std::collections::HashMap<String, serde_json::Value>,
+        ) -> Result<refact_tool_api::MatchConfirmDeny, String> {
+            Ok(refact_tool_api::MatchConfirmDeny {
+                result: if self.guarded_runs.is_some() {
+                    MatchConfirmDenyResult::CONFIRMATION
+                } else {
+                    MatchConfirmDenyResult::PASS
+                },
+                command: self.name.to_string(),
+                rule: format!("{} fixture", self.name),
+            })
+        }
+    }
+
+    struct CatalogSnapshotsEnabled(Option<std::ffi::OsString>);
+
+    impl CatalogSnapshotsEnabled {
+        fn set() -> Self {
+            let previous = std::env::var_os(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV);
+            std::env::set_var(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV, "1");
+            Self(previous)
+        }
+    }
+
+    impl Drop for CatalogSnapshotsEnabled {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(previous) => {
+                    std::env::set_var(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV, previous)
+                }
+                None => std::env::remove_var(crate::app_state::TOOL_CATALOG_SNAPSHOTS_ENV),
+            }
+        }
+    }
+
+    const POOLED_FIXTURE: &str = "pooled_fixture";
+    const GUARDED_FIXTURE: &str = "guarded_fixture";
+
+    /// An app with committed mode policy whose registry builds every catalog and every mutable
+    /// vector with one counting factory: `vectors` is the number of vectors built so far, and
+    /// `guarded_runs` the number of calls the guarded tool ran.
+    async fn vector_tagged_app(
+        vectors: Arc<AtomicUsize>,
+        guarded_runs: Arc<AtomicUsize>,
+    ) -> AppState {
+        let base = warm_global_tool_policy().await;
+        AppState {
+            tool_registry: Arc::new(
+                crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+                    base.gcx.clone(),
+                    Arc::new(move || {
+                        let vector = vectors.fetch_add(1, AtomicOrdering::SeqCst);
+                        [
+                            (POOLED_FIXTURE, None),
+                            (GUARDED_FIXTURE, Some(guarded_runs.clone())),
+                            ("python", None),
+                        ]
+                        .into_iter()
+                        .map(|(name, guarded_runs)| {
+                            Box::new(VectorTaggedTool {
+                                name,
+                                vector,
+                                guarded_runs,
+                            })
+                                as Box<dyn crate::tools::tools_description::Tool + Send>
+                        })
+                        .collect()
+                    }),
+                ),
+            ),
+            ..base
+        }
+    }
+
+    /// A catalog of `intent` in the chat's own scope and the turn pool built from it, acquired as
+    /// a turn acquires them (the pool a turn hands to the Python dispatcher); with the number of
+    /// the pool's vector.
+    async fn catalog_and_pool(
+        app: &AppState,
+        thread: &ThreadParams,
+        intent: refact_runtime_api::ToolCatalogIntent,
+        model: Option<&str>,
+        vectors: &AtomicUsize,
+    ) -> (Arc<ToolCatalogSnapshot>, TurnToolPool, usize) {
+        let scope = crate::yaml_configs::mode_scope::chat_mode_scope(&app.gcx, thread)
+            .expect("the fixture chat has a scope");
+        let catalog = app
+            .tool_registry
+            .acquire_tool_catalog_in_scope("agent", model, None, intent, Some(&scope.to_catalog()))
+            .await;
+        let session = Arc::new(AMutex::new(ChatSession::new(thread.id.clone())));
+        let pool =
+            acquire_session_turn_tool_pool(app, &session, thread, "agent", model, &catalog, None)
+                .await
+                .expect("catalog snapshots are on, so a turn has a pool");
+        (catalog, pool, vectors.load(AtomicOrdering::SeqCst) - 1)
+    }
+
+    /// One call of `tool`, as the Python dispatcher makes it: `execute_tools` with the turn's
+    /// catalog and pool, for `model`. Returns its result.
+    async fn execute_with_turn_pool(
+        app: &AppState,
+        thread: &ThreadParams,
+        id: &str,
+        tool: &str,
+        model: Option<&str>,
+        catalog: &Arc<ToolCatalogSnapshot>,
+        pool: &TurnToolPool,
+    ) -> ChatMessage {
+        let (mut messages, _) = execute_tools(
+            app.clone(),
+            &[deterministic_tool_call(id, tool)],
+            &[],
+            thread,
+            "agent",
+            model,
+            ExecuteToolsOptions {
+                catalog: Some(catalog.clone()),
+                turn_tool_pool: Some(pool.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        messages.remove(0)
+    }
+
+    // Every catalog-tool call a model makes is a nested Python call, which the dispatcher runs
+    // through `execute_tools` with the turn's catalog and pool: each one runs from that pool
+    // instead of building a mutable vector of every tool for itself.
+    #[serial(runtime_settings, trajectory_perf)]
+    #[tokio::test]
+    async fn execute_tools_runs_calls_from_the_supplied_turn_pool() {
+        let _lock = perf_diagnostics::PERF_RECORDER_TEST_LOCK.lock().unwrap();
+        let _snapshots = CatalogSnapshotsEnabled::set();
+        let (_recorder, sink) = install_perf_recorder();
+        let vectors = Arc::new(AtomicUsize::new(0));
+        let app = vector_tagged_app(vectors.clone(), Arc::new(AtomicUsize::new(0))).await;
+        let thread = ThreadParams {
+            id: "nested-turn-pool".into(),
+            model: "model".into(),
+            ..Default::default()
+        };
+        let intent = crate::chat::generation::tool_catalog_intent_for_thread(&app, &thread).await;
+        let (catalog, pool, turn_vector) =
+            catalog_and_pool(&app, &thread, intent, None, &vectors).await;
+
+        for index in 0..3 {
+            let result = execute_with_turn_pool(
+                &app,
+                &thread,
+                &format!("nested-{index}"),
+                POOLED_FIXTURE,
+                None,
+                &catalog,
+                &pool,
+            )
+            .await;
+            assert_eq!(
+                result.content.content_text_only(),
+                format!("vector {turn_vector}"),
+                "nested call {index} ran from the turn's pool"
+            );
+        }
+        assert_eq!(
+            vectors.load(AtomicOrdering::SeqCst),
+            turn_vector + 1,
+            "no vector was built after the turn's pool"
+        );
+        let vector_builds = sink
+            .events()
+            .iter()
+            .filter(|event| event.component == PerfComponent::ToolMutableVectorBuild.as_str())
+            .count();
+        assert_eq!(vector_builds, 1, "only the turn pool's own build");
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    // A pool holds instances of one catalog's tools. A supplied catalog the chat no longer uses
+    // (another intent or scope) is replaced with the chat's own, and its pool is never used with
+    // the replacement.
+    #[serial(runtime_settings, trajectory_perf)]
+    #[tokio::test]
+    async fn execute_tools_never_runs_a_supplied_pool_against_a_replaced_catalog() {
+        let _snapshots = CatalogSnapshotsEnabled::set();
+        let vectors = Arc::new(AtomicUsize::new(0));
+        let app = vector_tagged_app(vectors.clone(), Arc::new(AtomicUsize::new(0))).await;
+        let thread = ThreadParams {
+            id: "replaced-turn-catalog".into(),
+            model: "model".into(),
+            ..Default::default()
+        };
+        let intent = crate::chat::generation::tool_catalog_intent_for_thread(&app, &thread).await;
+        let other_intent = if intent == refact_runtime_api::ToolCatalogIntent::Policy {
+            refact_runtime_api::ToolCatalogIntent::UserFacing
+        } else {
+            refact_runtime_api::ToolCatalogIntent::Policy
+        };
+        let (stale_catalog, stale_pool, stale_vector) =
+            catalog_and_pool(&app, &thread, other_intent, None, &vectors).await;
+
+        let result = execute_with_turn_pool(
+            &app,
+            &thread,
+            "replaced",
+            POOLED_FIXTURE,
+            None,
+            &stale_catalog,
+            &stale_pool,
+        )
+        .await
+        .content
+        .content_text_only();
+        assert!(result.starts_with("vector "), "{result}");
+        assert_ne!(result, format!("vector {stale_vector}"));
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    // A turn pool's instances were built for one model: the same catalog, intent and scope for
+    // another model never run from it.
+    #[serial(runtime_settings, trajectory_perf)]
+    #[tokio::test]
+    async fn execute_tools_reuses_a_turn_pool_only_for_the_model_it_was_built_for() {
+        let _snapshots = CatalogSnapshotsEnabled::set();
+        let vectors = Arc::new(AtomicUsize::new(0));
+        let app = vector_tagged_app(vectors.clone(), Arc::new(AtomicUsize::new(0))).await;
+        let thread = ThreadParams {
+            id: "turn-pool-model".into(),
+            model: "model-a".into(),
+            ..Default::default()
+        };
+        let intent = crate::chat::generation::tool_catalog_intent_for_thread(&app, &thread).await;
+        let (catalog, pool, turn_vector) =
+            catalog_and_pool(&app, &thread, intent, Some("model-a"), &vectors).await;
+
+        let same = execute_with_turn_pool(
+            &app,
+            &thread,
+            "same-model",
+            POOLED_FIXTURE,
+            Some("model-a"),
+            &catalog,
+            &pool,
+        )
+        .await;
+        assert_eq!(
+            same.content.content_text_only(),
+            format!("vector {turn_vector}")
+        );
+        let other = execute_with_turn_pool(
+            &app,
+            &thread,
+            "other-model",
+            POOLED_FIXTURE,
+            Some("model-b"),
+            &catalog,
+            &pool,
+        )
+        .await;
+        let other = other.content.content_text_only();
+        assert!(other.starts_with("vector "), "{other}");
+        assert_ne!(
+            other,
+            format!("vector {turn_vector}"),
+            "the pool built for model-a ran it"
+        );
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    // The dispatcher checks a nested call against the turn's catalog and pool before it runs it.
+    // When `execute_tools` cannot run the call from that pool (here: another model), it checks
+    // the call again against what it will run with, and runs none that check would stop: a call
+    // that needs approval is not run unapproved. Run from the supplied pool, the caller's check
+    // stands.
+    #[serial(runtime_settings, trajectory_perf)]
+    #[tokio::test]
+    async fn execute_tools_rechecks_a_call_it_cannot_run_from_the_supplied_pool() {
+        let _snapshots = CatalogSnapshotsEnabled::set();
+        let vectors = Arc::new(AtomicUsize::new(0));
+        let guarded_runs = Arc::new(AtomicUsize::new(0));
+        let app = vector_tagged_app(vectors.clone(), guarded_runs.clone()).await;
+        let thread = ThreadParams {
+            id: "turn-pool-recheck".into(),
+            model: "model-a".into(),
+            ..Default::default()
+        };
+        let intent = crate::chat::generation::tool_catalog_intent_for_thread(&app, &thread).await;
+        let (catalog, pool, _) =
+            catalog_and_pool(&app, &thread, intent, Some("model-a"), &vectors).await;
+
+        let rechecked = execute_with_turn_pool(
+            &app,
+            &thread,
+            "other-model",
+            GUARDED_FIXTURE,
+            Some("model-b"),
+            &catalog,
+            &pool,
+        )
+        .await;
+        assert_eq!(rechecked.tool_failed, Some(true), "{rechecked:?}");
+        assert_eq!(
+            rechecked.extra["error_kind"], "preflight_unavailable",
+            "{rechecked:?}"
+        );
+        // Only the model differs here: the refusal names the tool binding, not the catalog.
+        let refusal = rechecked.content.content_text_only();
+        assert!(
+            refusal.contains(
+                "tool binding (catalog, mode, model or execution scope) changed or could not be verified"
+            ),
+            "{refusal}"
+        );
+        assert_eq!(
+            guarded_runs.load(AtomicOrdering::SeqCst),
+            0,
+            "it ran unapproved"
+        );
+
+        let checked_by_caller = execute_with_turn_pool(
+            &app,
+            &thread,
+            "same-model",
+            GUARDED_FIXTURE,
+            Some("model-a"),
+            &catalog,
+            &pool,
+        )
+        .await;
+        assert_ne!(
+            checked_by_caller.tool_failed,
+            Some(true),
+            "{checked_by_caller:?}"
+        );
+        assert_eq!(guarded_runs.load(AtomicOrdering::SeqCst), 1);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    // A person's approval answers its call's ask when `execute_tools` checks the call again under
+    // the very binding the approval was given for, and under no other: given for another model's
+    // check it is no answer, given for the binding the call runs under it is.
+    #[serial(runtime_settings, trajectory_perf)]
+    #[tokio::test]
+    async fn execute_tools_takes_an_approval_only_under_its_binding() {
+        let _snapshots = CatalogSnapshotsEnabled::set();
+        let vectors = Arc::new(AtomicUsize::new(0));
+        let guarded_runs = Arc::new(AtomicUsize::new(0));
+        let app = vector_tagged_app(vectors.clone(), guarded_runs.clone()).await;
+        let thread = ThreadParams {
+            id: "approval-binding".into(),
+            model: "model-a".into(),
+            ..Default::default()
+        };
+        let intent = crate::chat::generation::tool_catalog_intent_for_thread(&app, &thread).await;
+        let (catalog, pool, _) =
+            catalog_and_pool(&app, &thread, intent, Some("model-a"), &vectors).await;
+        let rules_scope = crate::yaml_configs::mode_scope::chat_mode_scope(&app.gcx, &thread)
+            .expect("the fixture chat has a scope");
+        // The call runs with model-b, so not from the pool built for model-a: it is checked again.
+        let run = |id: &'static str, approved_for: &'static str| {
+            let (app, thread, catalog, pool) =
+                (app.clone(), thread.clone(), catalog.clone(), pool.clone());
+            let rules_scope = rules_scope.clone();
+            async move {
+                let approvals = ToolCallApprovals::given_under(
+                    catalog.clone(),
+                    "agent",
+                    Some(approved_for),
+                    &thread,
+                    Some(&rules_scope),
+                    vec![id.into()],
+                );
+                let (mut messages, _) = execute_tools(
+                    app,
+                    &[deterministic_tool_call(id, GUARDED_FIXTURE)],
+                    &[],
+                    &thread,
+                    "agent",
+                    Some("model-b"),
+                    ExecuteToolsOptions {
+                        catalog: Some(catalog),
+                        turn_tool_pool: Some(pool),
+                        approvals: Some(approvals),
+                        ..Default::default()
+                    },
+                )
+                .await;
+                messages.remove(0)
+            }
+        };
+        let elsewhere = run("approved-for-model-a", "model-a").await;
+        assert_eq!(elsewhere.tool_failed, Some(true), "{elsewhere:?}");
+        assert_eq!(
+            elsewhere
+                .extra
+                .get("error_kind")
+                .and_then(|kind| kind.as_str()),
+            Some("preflight_unavailable"),
+            "{elsewhere:?}"
+        );
+        assert_eq!(
+            guarded_runs.load(AtomicOrdering::SeqCst),
+            0,
+            "it ran unapproved"
+        );
+        let here = run("approved-for-model-b", "model-b").await;
+        assert_ne!(here.tool_failed, Some(true), "{here:?}");
+        assert_eq!(guarded_runs.load(AtomicOrdering::SeqCst), 1);
+        app.runtime.tool_jobs.shutdown().await;
+    }
 }
 
 fn tool_result_allows_goal_pause_stop(result: &ChatMessage) -> bool {
@@ -4320,88 +5125,29 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
         return ToolStepOutcome::Continue;
     }
 
-    let catalog_pool_span =
-        perf_diagnostics::span(PerfComponent::ToolCatalogPoolAcquire, None, None);
-    let (session_catalog, binding) = {
-        let session = session_arc.lock().await;
-        let mut binding = crate::yaml_configs::mode_scope::ScopeBinding::of(&session);
-        binding.worktree = thread.worktree.clone();
-        (session.tool_catalog.clone(), binding)
-    };
-    // The chat's own scope, the same one its prompt was assembled in; resolved outside its lock.
-    let scope: ModeScope = binding.resolve(&app.gcx);
-    let intent = super::generation::tool_catalog_intent_for_thread(&app, &thread).await;
-    let catalog = match session_catalog.filter(|catalog| catalog.intent == intent) {
-        Some(catalog) => catalog,
-        None => {
-            app.tool_registry
-                .acquire_tool_catalog_in_scope(
-                    mode_id,
-                    model_id,
-                    thread
-                        .worktree
-                        .as_ref()
-                        .map(|worktree| worktree.root.to_string_lossy().into_owned())
-                        .as_deref(),
-                    intent,
-                    Some(&scope.to_catalog()),
-                )
-                .await
-        }
-    };
-    let turn_tool_pool =
-        acquire_session_turn_tool_pool(
-            &app,
-            &session_arc,
-            &thread,
-            mode_id,
-            model_id,
-            &catalog,
-            goal_execution.as_ref(),
-        )
-        .await;
-    catalog_pool_span.finish_tool(PerfOutcome::Success, 1, tool_calls.len() as u64, None);
-    let tool_calls = resolve_tool_call_aliases_with_catalog(tool_calls, &catalog);
-
-    info!(
-        "process_tool_calls_once: {} tool calls to process",
-        tool_calls.len()
-    );
-
-    let child = crate::tools::tools_list::provider_child_tool_ceiling(&app, &thread.id).await;
-    let authority = (allowed_tools.clone(), child);
-    let mut admitted = Vec::with_capacity(tool_calls.len());
-    let mut declaration_denials = Vec::new();
-    for call in &tool_calls {
-        let denial = provider_tool_declaration_denial(call, Some(&catalog), supports_tools)
-            .or_else(|| {
-                let name = &call.function.name;
-                ((companion && name != "python")
-                    || !crate::tools::tools_list::provider_tool_allowed(&authority, name))
-                    .then(|| provider_tool_denial(call, "tool_unavailable", "not granted to this chat"))
-            });
-        if let Some(denial) = denial {
-            declaration_denials.push(denial);
-        } else {
-            admitted.push(call.clone());
-        }
-    }
-    let (mut confirmations, mut denials) = check_tools_confirmation_with_pool(
-        app.clone(),
-        &admitted,
-        &messages,
+    // The turn's preflight: the same admission an approval resume runs when the binding its batch
+    // was checked against is gone.
+    let ToolBatchAdmission {
+        binding: batch_binding,
+        scope,
+        calls: tool_calls,
+        mut denials,
+        mut confirmations,
+    } = admit_tool_batch(
+        &app,
+        &session_arc,
         &thread,
-        Some(&catalog),
+        tool_calls,
+        &messages,
         mode_id,
         model_id,
         &allowed_tools,
         &source_command,
-        turn_tool_pool.as_ref(),
-        Some(&scope),
+        goal_execution.as_ref(),
     )
     .await;
-    denials.extend(declaration_denials);
-
+    let catalog = batch_binding.catalog.clone();
+    let turn_tool_pool = batch_binding.pool.clone();
     #[cfg(test)]
     wait_durable_tool_boundary(DurableToolBoundary::PolicyMutation).await;
     if goal_execution.is_some() && !confirmations.is_empty() {
@@ -4503,15 +5249,8 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
         std::collections::HashSet::new();
 
     if !confirmations.is_empty() {
-        let mut current_thread = thread.clone();
-        // Consulted only when the turn's settings enable it: the lookup takes the chat's lock.
-        current_thread.auto_approve_dangerous_commands = thread.auto_approve_dangerous_commands
-            && crate::agents::approval::dangerous_confirmation_enabled(&app, &thread.id).await;
-        let (auto_approved, remaining): (Vec<_>, Vec<_>) =
-            confirmations.into_iter().partition(|confirmation| {
-                !requires_actual_human_approval(&confirmation.rule)
-                    && should_auto_approve_confirmation(&current_thread, &confirmation.tool_name)
-            });
+        let (auto_approved, remaining) =
+            split_auto_approved_confirmations(&app, &thread, confirmations).await;
 
         for confirmation in &auto_approved {
             approved_activity_ids.insert(confirmation.tool_call_id.clone());
@@ -4544,11 +5283,17 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
             )
             .await;
 
+            let binding = batch_binding.clone();
             let pause = |session: &mut ChatSession| {
-                let tool_message_index = session.messages.iter()
+                let tool_message_index = session
+                    .messages
+                    .iter()
                     .position(|message| message.message_id == tool_message_id)?;
-                session.set_paused_with_reasons_and_auto_approved(
-                    remaining, auto_approved_ids, Some(tool_message_index),
+                session.set_paused_tool_batch(
+                    remaining,
+                    auto_approved_ids,
+                    Some(tool_message_index),
+                    binding,
                 );
                 Some(())
             };
@@ -4794,16 +5539,13 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
             }
         }
         if !confirmations.is_empty() {
+            let binding = batch_binding.clone();
             let pause = |session: &mut ChatSession| {
                 let index = session
                     .messages
                     .iter()
                     .position(|message| message.message_id == tool_message_id);
-                session.set_paused_with_reasons_and_auto_approved(
-                    confirmations,
-                    Vec::new(),
-                    index,
-                );
+                session.set_paused_tool_batch(confirmations, Vec::new(), index, binding);
             };
             if let Some(pin) = goal_execution.as_ref() {
                 if pin.with_live(&app, pause).await.is_none() {
@@ -4856,7 +5598,7 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
     };
     let execution_wait_span = perf_diagnostics::span(PerfComponent::ToolExecutionWait, None, None);
     drop(operation);
-    let tool_execution = execute_tools_with_session(
+    let tool_execution = execute_session_batch(
         app.clone(),
         session_arc.clone(),
         &tools_to_execute,
@@ -4867,7 +5609,7 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
         ExecuteToolsOptions {
             allowed_tools: allowed_tools.clone(),
             catalog: Some(catalog),
-            turn_tool_pool,
+            checked_binding: Some(batch_binding),
             execution_context: approval_context,
             assistant_message_id: Some(tool_message_id.clone()),
             goal_execution: goal_execution.clone(),
@@ -4875,10 +5617,12 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
             activity_owner: Some(activity_owner),
             ..Default::default()
         },
+        // A durable goal attempt cannot pause for a person yet.
+        goal_execution.is_none(),
     );
-    let (mut tool_results, _) = tokio::select! {
-        result = tool_execution => result,
-        _ = wait_for_tool_abort(session_arc.clone(), tool_interrupt_flag) => (Vec::new(), false),
+    let (mut tool_results, repause) = tokio::select! {
+        batch = tool_execution => (batch.results, batch.repause),
+        _ = wait_for_tool_abort(session_arc.clone(), tool_interrupt_flag) => (Vec::new(), None),
     };
     if goal_execution.is_none()
         && super::session_runtime::board_execution_interrupted(&*session_arc.lock().await)
@@ -4957,6 +5701,23 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
         } else {
             session.drain_post_tool_side_effects();
         }
+        // The calls left after the binding changed wait for the person, asked again under the
+        // binding they now run under; the calls that ran keep their results.
+        if let Some(repause) =
+            repause.filter(|_| !tool_initiated_stop && !was_aborted && !was_interrupted)
+        {
+            let index = session
+                .messages
+                .iter()
+                .position(|message| message.message_id == tool_message_id);
+            session.set_paused_tool_batch(
+                repause.asks,
+                repause.admitted_ids,
+                index,
+                repause.binding,
+            );
+            return Some((false, true));
+        }
         if tool_initiated_stop {
             if final_state == SessionState::Completed
                 && completion_trigger.is_some()
@@ -4976,17 +5737,21 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
             session.release_turn_only_state();
             session.set_runtime_state(SessionState::Idle, None);
         }
-        Some(goal_pause_stops_turn)
+        Some((goal_pause_stops_turn, false))
     };
     let merged = if let Some(pin) = goal_execution.as_ref() {
         pin.with_live(&app, merge).await.flatten()
     } else {
         merge(&mut *session_arc.lock().await)
     };
-    let Some(goal_pause_stops_turn) = merged else {
+    let Some((goal_pause_stops_turn, repaused)) = merged else {
         return ToolStepOutcome::Stop;
     };
     session_merge_span.finish_tool(PerfOutcome::Success, 1, tools_to_execute.len() as u64, None);
+    if repaused {
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
+        return ToolStepOutcome::Paused;
+    }
 
     if let Some(id) = request_id.as_deref() {
         session_arc.lock().await.drain_pending_deliveries();
@@ -5690,6 +6455,8 @@ pub async fn check_tools_confirmation_reporting_auto(
     (confirmations, denials, auto_suppressed)
 }
 
+/// Runs a session's batch of tool calls. A call that would ask a person under a binding that is
+/// not the one the batch was checked against is refused (see [`execute_session_batch`]).
 pub async fn execute_tools_with_session(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
@@ -5698,38 +6465,81 @@ pub async fn execute_tools_with_session(
     thread: &ThreadParams,
     mode_id: &str,
     model_id: Option<&str>,
-    mut options: ExecuteToolsOptions,
+    options: ExecuteToolsOptions,
 ) -> (Vec<ChatMessage>, bool) {
+    let batch = execute_session_batch(
+        app,
+        session_arc,
+        tool_calls,
+        messages,
+        thread,
+        mode_id,
+        model_id,
+        options,
+        false,
+    )
+    .await;
+    (batch.results, batch.had_corrections)
+}
+
+/// What running a session's batch left: the results of the calls that ran or were refused, and
+/// when `pausable`, the calls that wait for a person again under a binding that changed.
+pub(crate) struct SessionBatch {
+    pub(crate) results: Vec<ChatMessage>,
+    pub(crate) had_corrections: bool,
+    pub(crate) repause: Option<BatchRepause>,
+}
+
+impl SessionBatch {
+    fn results(results: Vec<ChatMessage>) -> Self {
+        Self {
+            results,
+            had_corrections: false,
+            repause: None,
+        }
+    }
+}
+
+/// Runs a session's batch: under the binding it was checked against when its caller vouches for
+/// one, else admitted again as the turn's preflight admits it. When the calls it admits under a
+/// binding that is not the checked one (a resumed batch whose binding is gone, or the calls left
+/// after a call changed the execution scope) need a person, and the caller is `pausable`, they
+/// wait in [`SessionBatch::repause`] for a fresh ask under that binding, together with the calls
+/// admitted alongside them; the calls that already ran keep their results and do not run again.
+pub(crate) async fn execute_session_batch(
+    app: AppState,
+    session_arc: Arc<AMutex<ChatSession>>,
+    tool_calls: &[ChatToolCall],
+    messages: &[ChatMessage],
+    thread: &ThreadParams,
+    mode_id: &str,
+    model_id: Option<&str>,
+    mut options: ExecuteToolsOptions,
+    pausable: bool,
+) -> SessionBatch {
     if tool_calls.is_empty() {
-        return (vec![], false);
+        return SessionBatch::results(Vec::new());
     }
 
     let companion = crate::chat::companion::is_companion(thread)
         || crate::chat::companion::is_companion(&session_arc.lock().await.thread);
     if companion && tool_calls.iter().any(|call| call.function.name != "python") {
-        return context_error_results(tool_calls, "Buddy companions cannot execute tools".into());
+        return SessionBatch::results(
+            context_error_results(tool_calls, "Buddy companions cannot execute tools".into()).0,
+        );
     }
 
     let Ok(operation) = super::session_runtime::begin_board_operation(&app, &session_arc).await
     else {
-        return (Vec::new(), false);
+        return SessionBatch::results(Vec::new());
     };
-    let (
-        prompt_messages,
-        session_abort_flag,
-        session_allowed_tools,
-        session_catalog,
-        session_turn_tool_pool,
-        session_scope,
-    ) = {
+    let (prompt_messages, session_abort_flag, session_allowed_tools, session_scope) = {
         let session = session_arc.lock().await;
         let msgs = tool_execution_messages(messages, &session.last_prompt_messages);
         (
             msgs,
             session.abort_flag.clone(),
             session.active_command.allowed_tools.clone(),
-            session.tool_catalog.clone(),
-            session.turn_tool_pool.clone(),
             crate::yaml_configs::mode_scope::ScopeBinding::of(&session),
         )
     };
@@ -5742,61 +6552,71 @@ pub async fn execute_tools_with_session(
         options.allowed_tools = session_allowed_tools;
     }
     let intent = super::generation::tool_catalog_intent_for_thread(&app, thread).await;
-    let catalog = match options
-        .catalog
-        .clone()
-        .or(session_catalog)
-        .filter(|catalog| catalog.intent == intent)
-    {
-        Some(catalog) => catalog,
-        None => {
-            app.tool_registry
-                .acquire_tool_catalog_with_intent(
-                    mode_id,
-                    model_id,
-                    thread
-                        .worktree
-                        .as_ref()
-                        .map(|worktree| worktree.root.to_string_lossy().into_owned())
-                        .as_deref(),
-                    intent,
-                )
-                .await
-        }
+    let execution_scope = execution_scope_for_thread(thread);
+    // The calls run unchecked only under exactly the binding they were checked against.
+    let checked_binding = options.checked_binding.take().filter(|binding| {
+        binding.catalog.intent == intent
+            && binding.mode == mode_id
+            && binding.model.as_deref() == model_id
+            && binding.execution_scope == execution_scope
+    });
+    let (binding, runnable, stopped, repause) = match checked_binding {
+        Some(binding) => (binding, tool_calls.to_vec(), Vec::new(), None),
+        // Calls not checked against the binding they would run with (a resumed batch whose
+        // binding is gone, or a caller that checked nothing) are admitted as the turn's preflight
+        // admits them, under the chat's binding now. A call that admission refuses is refused;
+        // calls that would ask a person wait for a fresh ask, or are refused if none can come.
+        None => admit_tool_batch(
+            &app,
+            &session_arc,
+            thread,
+            tool_calls.to_vec(),
+            messages,
+            mode_id,
+            model_id,
+            &options.allowed_tools,
+            "",
+            options.goal_execution.as_ref(),
+        )
+        .await
+        .settle(&app, thread)
+        .await
+        .into_dispatch(pausable),
     };
-    if options.turn_tool_pool.is_none() {
-        options.turn_tool_pool = session_turn_tool_pool;
+    let catalog = binding.catalog;
+    options.turn_tool_pool = binding.pool;
+    let mut refused: Vec<ChatMessage> =
+        stopped.iter().map(provider_tool_rejection_result).collect();
+    if runnable.is_empty() {
+        return SessionBatch {
+            results: refused,
+            had_corrections: false,
+            repause,
+        };
     }
-    if options.turn_tool_pool.is_none() {
-        options.turn_tool_pool =
-            acquire_session_turn_tool_pool(
-                &app,
-                &session_arc,
-                thread,
-                mode_id,
-                model_id,
-                &catalog,
-                options.goal_execution.as_ref(),
-            )
-            .await;
-    }
+    let tool_calls = runnable.as_slice();
+    let readmission = BatchReadmission {
+        app: &app,
+        session_arc: &session_arc,
+        messages,
+        allowed_tools: options.allowed_tools.clone(),
+        goal_execution: options.goal_execution.clone(),
+        pausable,
+    };
 
     let n_ctx = get_effective_n_ctx(app.clone(), thread).await;
     let budget = match ToolBudget::try_from_n_ctx(n_ctx) {
         Ok(b) => b,
         Err(e) => {
-            let error_messages: Vec<ChatMessage> = tool_calls
-                .iter()
-                .map(|tc| ChatMessage {
-                    message_id: Uuid::new_v4().to_string(),
-                    role: "tool".to_string(),
-                    content: ChatContent::SimpleText(format!("Error: {}", e)),
-                    tool_call_id: tc.id.clone(),
-                    tool_failed: Some(true),
-                    ..Default::default()
-                })
-                .collect();
-            return (error_messages, false);
+            refused.extend(tool_calls.iter().map(|tc| ChatMessage {
+                message_id: Uuid::new_v4().to_string(),
+                role: "tool".to_string(),
+                content: ChatContent::SimpleText(format!("Error: {}", e)),
+                tool_call_id: tc.id.clone(),
+                tool_failed: Some(true),
+                ..Default::default()
+            }));
+            return SessionBatch::results(refused);
         }
     };
 
@@ -5812,7 +6632,10 @@ pub async fn execute_tools_with_session(
         .await
         {
             Ok(context) => context,
-            Err(error) => return context_error_results(tool_calls, error),
+            Err(error) => {
+                refused.extend(context_error_results(tool_calls, error).0);
+                return SessionBatch::results(refused);
+            }
         },
     };
 
@@ -5849,6 +6672,7 @@ pub async fn execute_tools_with_session(
         &prompt_messages,
         catalog,
         turn_tool_pool,
+        Some(&readmission),
     )
     .await;
 
@@ -5873,7 +6697,13 @@ pub async fn execute_tools_with_session(
         }
     }
 
-    result
+    let (executed, had_corrections, repause) = result;
+    refused.extend(executed);
+    SessionBatch {
+        results: refused,
+        had_corrections,
+        repause,
+    }
 }
 
 async fn wait_for_tool_abort(session_arc: Arc<AMutex<ChatSession>>, abort_flag: Arc<AtomicBool>) {
@@ -6974,6 +7804,7 @@ async fn execute_single_tool_owned(
         catalog: catalog.clone(),
         pool: turn_tool_pool.clone(),
         mode: mode_id.to_owned(),
+        model: model_id.map(str::to_owned),
         goal_execution: goal_execution.clone(),
         foreground: {
             let context = ccx.lock().await;
@@ -7301,6 +8132,28 @@ fn runner_capacity_error(
     )
 }
 
+/// Which of a catalog's tools may run in parallel, and the serial registry of the others.
+fn parallel_tool_policy(
+    catalog: &ToolCatalogSnapshot,
+) -> (
+    std::collections::HashMap<String, bool>,
+    Arc<SerialToolRegistry>,
+) {
+    let mut tool_allow_parallel = std::collections::HashMap::new();
+    let mut serial_registry = SerialToolRegistry::new();
+    for tool in &catalog.policy {
+        tool_allow_parallel.insert(tool.name.clone(), tool.effective_allow_parallel);
+
+        // Parallel tools are instantiated per call (no shared mutex).
+        // Sequential tools are cached and protected by a single mutex.
+        if tool.effective_allow_parallel {
+            continue;
+        }
+        serial_registry.insert(tool.name.clone());
+    }
+    (tool_allow_parallel, Arc::new(serial_registry))
+}
+
 async fn execute_tools_inner(
     app: AppState,
     ccx: Arc<AMutex<AtCommandsContext>>,
@@ -7313,7 +8166,8 @@ async fn execute_tools_inner(
     messages: &[ChatMessage],
     catalog: Arc<ToolCatalogSnapshot>,
     turn_tool_pool: Option<TurnToolPool>,
-) -> (Vec<ChatMessage>, bool) {
+    readmission: Option<&BatchReadmission<'_>>,
+) -> (Vec<ChatMessage>, bool, Option<BatchRepause>) {
     let turn = ToolDispatchTurn {
         persisted_id: options.assistant_message_id.as_deref(),
         trailing_message: dispatch_message,
@@ -7329,25 +8183,14 @@ async fn execute_tools_inner(
     ccx.lock().await.postprocess_parameters =
         options.postprocess_settings.clone().unwrap_or_default();
     let policy_span = perf_diagnostics::span(PerfComponent::ToolPolicyLookup, None, None);
-    let available_tools = &catalog.policy;
-    policy_span.finish_tool(PerfOutcome::Success, 1, available_tools.len() as u64, None);
-
-    let mut tool_allow_parallel: std::collections::HashMap<String, bool> =
-        std::collections::HashMap::new();
-    let mut serial_registry = SerialToolRegistry::new();
-
-    for tool in available_tools {
-        tool_allow_parallel.insert(tool.name.clone(), tool.effective_allow_parallel);
-
-        // Parallel tools are instantiated per call (no shared mutex).
-        // Sequential tools are cached and protected by a single mutex.
-        if tool.effective_allow_parallel {
-            continue;
-        }
-        serial_registry.insert(tool.name.clone());
-    }
-
-    let serial_registry = Arc::new(serial_registry);
+    policy_span.finish_tool(PerfOutcome::Success, 1, catalog.policy.len() as u64, None);
+    let (mut tool_allow_parallel, mut serial_registry) = parallel_tool_policy(&catalog);
+    // The binding the batch's calls were admitted under, and the execution scope it holds for.
+    let mut catalog = catalog;
+    let mut turn_tool_pool = turn_tool_pool;
+    let mut mode_id = mode_id.to_owned();
+    let mut model_id = model_id.map(str::to_owned);
+    let mut admitted_scope = context_execution_scope(&ccx).await;
 
     let mut all_results: Vec<(usize, bool, Vec<ChatMessage>, Vec<ContextFile>)> = Vec::new();
     let mut current_parallel_batch: Vec<(usize, ChatToolCall)> = Vec::new();
@@ -7372,7 +8215,10 @@ async fn execute_tools_inner(
             .insert((python_chat.clone(), call.id.clone()), ticket);
         python_reservations.calls.push(call.id.clone());
     }
-    for (idx, tool_call) in tool_calls.iter().enumerate() {
+    let mut pending: std::collections::VecDeque<(usize, ChatToolCall)> =
+        tool_calls.iter().cloned().enumerate().collect();
+    let mut repause = None;
+    while let Some((idx, tool_call)) = pending.pop_front() {
         let is_aborted = {
             let cgcx = ccx.lock().await;
             cgcx.abort_flag.load(Ordering::Relaxed)
@@ -7382,6 +8228,95 @@ async fn execute_tools_inner(
             python_reservations.release();
             break;
         }
+
+        // A call before this one changed the execution scope (attached or detached a worktree):
+        // the calls left are admitted again, under the chat's binding now, before any of them runs.
+        let scope_now = context_execution_scope(&ccx).await;
+        if scope_now != admitted_scope {
+            let mut left = std::mem::take(&mut current_parallel_batch);
+            left.push((idx, tool_call));
+            left.extend(pending.drain(..));
+            let positions: std::collections::HashMap<String, usize> = left
+                .iter()
+                .map(|(idx, call)| (call.id.clone(), *idx))
+                .collect();
+            let calls: Vec<ChatToolCall> = left.into_iter().map(|(_, call)| call).collect();
+            let unadmitted = |calls: &[ChatToolCall]| -> Vec<PauseReason> {
+                calls
+                    .iter()
+                    .map(|call| {
+                        provider_tool_denial(
+                            call,
+                            "preflight_unavailable",
+                            "its execution scope changed after it was admitted, and it could not be admitted under the new one",
+                        )
+                    })
+                    .collect()
+            };
+            let (admitted, refused, waiting) = match readmission {
+                Some(readmission) => {
+                    let settled = readmission
+                        .admit(calls.clone(), &mode_id, model_id.as_deref())
+                        .await;
+                    if settled.binding.execution_scope == scope_now {
+                        let (binding, admitted, refused, waiting) =
+                            settled.into_dispatch(readmission.pausable);
+                        catalog = binding.catalog;
+                        turn_tool_pool = binding.pool;
+                        mode_id = binding.mode;
+                        model_id = binding.model;
+                        (tool_allow_parallel, serial_registry) = parallel_tool_policy(&catalog);
+                        prepared_parallel_slots.clear();
+                        admitted_scope = scope_now;
+                        (admitted, refused, waiting)
+                    } else {
+                        // The chat's binding is not the scope these calls would run in.
+                        (Vec::new(), unadmitted(&calls), None)
+                    }
+                }
+                None => (Vec::new(), unadmitted(&calls), None),
+            };
+            for reason in refused {
+                let Some(&idx) = positions.get(&reason.tool_call_id) else {
+                    continue;
+                };
+                app.python_tool
+                    .tickets
+                    .lock()
+                    .unwrap()
+                    .remove(&(python_chat.clone(), reason.tool_call_id.clone()));
+                all_results.push((
+                    idx,
+                    false,
+                    vec![provider_tool_rejection_result(&reason)],
+                    vec![],
+                ));
+            }
+            if let Some(waiting) = waiting {
+                // The calls left wait for the person's answer under the new binding: none of
+                // them runs now, and their run reserves its Python turns again.
+                for id in waiting
+                    .asks
+                    .iter()
+                    .map(|ask| &ask.tool_call_id)
+                    .chain(&waiting.admitted_ids)
+                {
+                    app.python_tool
+                        .tickets
+                        .lock()
+                        .unwrap()
+                        .remove(&(python_chat.clone(), id.clone()));
+                }
+                repause = Some(waiting);
+                break;
+            }
+            pending = admitted
+                .into_iter()
+                .filter_map(|call| positions.get(&call.id).map(|idx| (*idx, call)))
+                .collect();
+            continue;
+        }
+        let tool_call = &tool_call;
 
         let options_allowed_tools = &options.allowed_tools;
         if tool_call.function.name != "python" && !options_allowed_tools.is_empty() {
@@ -7430,11 +8365,6 @@ async fn execute_tools_inner(
         if allow_parallel {
             current_parallel_batch.push((idx, tool_call.clone()));
         } else {
-            let _serial_ticket_cleanup = PythonTicketCleanup::new(
-                app.clone(),
-                python_chat.clone(),
-                vec![tool_call.id.clone()],
-            );
             if !current_parallel_batch.is_empty() {
                 let batch_results = execute_parallel_batch(
                     app.clone(),
@@ -7444,8 +8374,8 @@ async fn execute_tools_inner(
                     turn_tool_pool.clone(),
                     &mut prepared_parallel_slots,
                     serial_registry.clone(),
-                    mode_id,
-                    model_id,
+                    &mode_id,
+                    model_id.as_deref(),
                     options.native_pause.clone(),
                     options.native_abort.clone(),
                     options.structured_output,
@@ -7457,7 +8387,17 @@ async fn execute_tools_inner(
                 .await;
                 all_results.extend(batch_results);
                 current_parallel_batch.clear();
+                // A call of that batch changed the execution scope: this call is admitted again.
+                if context_execution_scope(&ccx).await != admitted_scope {
+                    pending.push_front((idx, tool_call.clone()));
+                    continue;
+                }
             }
+            let _serial_ticket_cleanup = PythonTicketCleanup::new(
+                app.clone(),
+                python_chat.clone(),
+                vec![tool_call.id.clone()],
+            );
 
             let execution = match current_runner_execution(&app, &ccx).await {
                 Ok(execution) => execution,
@@ -7506,8 +8446,8 @@ async fn execute_tools_inner(
                 serial_registry.clone(),
                 false,
                 1,
-                mode_id,
-                model_id,
+                &mode_id,
+                model_id.as_deref(),
                 options.native_pause.clone(),
                 options.native_abort.clone(),
                 execution.clone(),
@@ -7532,8 +8472,8 @@ async fn execute_tools_inner(
             turn_tool_pool,
             &mut prepared_parallel_slots,
             serial_registry.clone(),
-            mode_id,
-            model_id,
+            &mode_id,
+            model_id.as_deref(),
             options.native_pause.clone(),
             options.native_abort.clone(),
             options.structured_output,
@@ -7682,7 +8622,7 @@ async fn execute_tools_inner(
             .position(|call| call.id == message.tool_call_id)
             .unwrap_or(usize::MAX)
     });
-    (results, any_corrections)
+    (results, any_corrections, repause)
 }
 
 async fn execute_parallel_batch(
@@ -7973,15 +8913,76 @@ pub async fn execute_tools(
                 .await
         }
     };
-    let turn_tool_pool = app
-        .tool_registry
-        .acquire_turn_tool_pool(
+    // A supplied turn pool (the Python dispatcher supplies its turn's) runs these calls only if it
+    // was built for exactly the catalog snapshot, mode, model and execution scope they run with.
+    let execution_scope = execution_scope_for_thread(thread);
+    let supplied_pool = options.turn_tool_pool.clone();
+    let reused_pool = supplied_pool
+        .clone()
+        .filter(|pool| pool.serves(&catalog, mode_id, model_id, execution_scope.as_deref()));
+    let turn_tool_pool = match reused_pool.clone() {
+        Some(pool) => Some(pool),
+        None => {
+            acquire_bound_turn_tool_pool(
+                &app,
+                mode_id,
+                model_id,
+                execution_scope.as_deref(),
+                &catalog,
+            )
+            .await
+        }
+    };
+    // The caller checked these calls against the pool it supplied. Run with another catalog or
+    // pool, they are checked again against what they run with, and a call that check denies or
+    // would ask about is not run.
+    let mut stopped: Vec<PauseReason> = Vec::new();
+    if supplied_pool.is_some() && reused_pool.is_none() {
+        let (asks, denials) = check_tools_confirmation_with_pool(
+            app.clone(),
+            tool_calls,
+            messages,
+            thread,
+            Some(catalog.as_ref()),
             mode_id,
             model_id,
-            execution_scope_for_thread(thread).as_deref(),
-            &catalog,
+            &options.allowed_tools,
+            "",
+            turn_tool_pool.as_ref(),
+            Some(&mode_scope),
         )
         .await;
+        stopped.extend(denials);
+        // The call runs in its caller's context when one is supplied (a frozen Python run keeps
+        // the scope it started in), else in one built for the thread.
+        let dispatch_scope = match options.execution_context.as_ref() {
+            Some(context) => context_execution_scope(context).await,
+            None => execution_scope.clone(),
+        };
+        // A person's approval answers its call's ask only under the binding it was given for, and
+        // only where the call actually runs: in the scope the approval was given for.
+        stopped.extend(
+            asks.into_iter()
+                .filter(|ask| {
+                    !options.approvals.as_ref().is_some_and(|approvals| {
+                        approvals.answer(
+                            &catalog,
+                            mode_id,
+                            model_id,
+                            dispatch_scope.as_deref(),
+                            &mode_scope,
+                            &ask.tool_call_id,
+                        )
+                    })
+                })
+                .map(binding_changed_refusal),
+        );
+    }
+    let runnable = tool_calls
+        .iter()
+        .filter(|call| !stopped.iter().any(|reason| reason.tool_call_id == call.id))
+        .cloned()
+        .collect::<Vec<_>>();
 
     let n_ctx = get_effective_n_ctx(app.clone(), thread).await;
     let budget = match ToolBudget::try_from_n_ctx(n_ctx) {
@@ -8056,20 +9057,29 @@ pub async fn execute_tools(
     }
 
     drop(operation);
-    let (result_msgs, had_corrections) = execute_tools_inner(
-        app,
-        ccx,
-        tool_calls,
-        mode_id,
-        model_id,
-        budget,
-        options,
-        messages.last(),
-        messages,
-        catalog,
-        turn_tool_pool,
-    )
-    .await;
+    let mut result_msgs: Vec<ChatMessage> =
+        stopped.iter().map(provider_tool_rejection_result).collect();
+    let mut had_corrections = false;
+    if !runnable.is_empty() {
+        // Without a session no person can be asked again: no batch here waits in a pause.
+        let (executed, corrections, _) = execute_tools_inner(
+            app,
+            ccx,
+            &runnable,
+            mode_id,
+            model_id,
+            budget,
+            options,
+            messages.last(),
+            messages,
+            catalog,
+            turn_tool_pool,
+            None,
+        )
+        .await;
+        result_msgs.extend(executed);
+        had_corrections = corrections;
+    }
 
     for (tool_call_id, dedupe_key) in &tool_meta {
         if result_msgs

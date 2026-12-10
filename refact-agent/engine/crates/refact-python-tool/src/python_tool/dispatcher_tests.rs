@@ -824,6 +824,7 @@ async fn fixture() -> (NestedDispatcher, tempfile::TempDir) {
         thread,
         mode_id: "agent".into(),
         model_id: None,
+        tool_model_id: None,
         allowed_tools: vec!["cat".into()],
         tool_catalog: None,
         turn_tool_pool: None,

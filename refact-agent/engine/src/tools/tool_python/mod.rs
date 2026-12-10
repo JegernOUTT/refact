@@ -52,6 +52,8 @@ pub struct Invocation {
     pub catalog: Arc<refact_runtime_api::ToolCatalogSnapshot>,
     pub pool: Option<refact_runtime_api::TurnToolPool>,
     pub mode: String,
+    /// The model the turn's catalog and pool are for, which the calls a script makes run with.
+    pub model: Option<String>,
     pub foreground: bool,
     pub goal_execution: Option<Arc<crate::chat::goal_execution::GoalExecution>>,
 }
