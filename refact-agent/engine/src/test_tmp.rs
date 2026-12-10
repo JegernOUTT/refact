@@ -30,6 +30,7 @@ pub fn scratch_dir(prefix: &str) -> PathBuf {
     path
 }
 
+#[cfg(test)]
 fn sweep_dead_roots() {
     sweep_dead_roots_except(PROCESS_ROOT.get().map(PathBuf::as_path));
 }

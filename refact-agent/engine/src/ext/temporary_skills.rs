@@ -428,7 +428,6 @@ async fn check_payload(path: &Path, pack: &ResolvedPack) -> Result<(), String> {
 }
 
 pub(crate) async fn resolve_pin(
-    _app: &AppState,
     session: &Arc<Mutex<ChatSession>>,
     pin: &ActiveSkill,
 ) -> Result<skill_activation::Activation, String> {
@@ -633,7 +632,7 @@ pub async fn list_for_user(app: &AppState, chat: &str) -> Result<Vec<SnapshotVie
             .collect::<Vec<_>>()
     };
     for pin in pins {
-        let _ = resolve_pin(app, &session, &pin).await;
+        let _ = resolve_pin(&session, &pin).await;
     }
     let live = session.lock().await;
     Ok(live
@@ -670,7 +669,7 @@ pub async fn stage_save(
         let s = exact(&live, &project, req.stage_id, &req.digest)?;
         (s.pin.clone(), s.pack.clone(), s.source.clone())
     };
-    resolve_pin(app, &session, &pin).await?;
+    resolve_pin(&session, &pin).await?;
     let (stage, review) = extensions_marketplace::prepare_resolved_install(
         app,
         &project,
@@ -734,7 +733,7 @@ pub async fn save(
             .pin
             .clone()
     };
-    resolve_pin(app, &session, &pin).await?;
+    resolve_pin(&session, &pin).await?;
     let mut live = session.lock().await;
     let id = reviewed(&live)?;
     exact(&live, &project, id, &req.digest)?;
@@ -819,7 +818,7 @@ pub async fn authorize_tools(
     let pin = exact(&*session.lock().await, &project, req.stage_id, &req.digest)?
         .pin
         .clone();
-    let activation = resolve_pin(app, &session, &pin).await?;
+    let activation = resolve_pin(&session, &pin).await?;
     let identity = crate::python_tool::skill_tools::identity(
         &activation,
         chat,
@@ -908,7 +907,7 @@ mod tests {
         .await
         .unwrap();
         assert!(lifetime.is_cancelled());
-        assert!(resolve_pin(&app, &session, &pin).await.is_err());
+        assert!(resolve_pin(&session, &pin).await.is_err());
         assert!(session.lock().await.active_skill_instances.is_empty());
     }
 }

@@ -23,7 +23,7 @@ pub struct SnapshotReview {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invocation: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub destination: Option<ReviewDestination>,
+    pub(crate) destination: Option<ReviewDestination>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub installed_revision: Option<ResolvedRevision>,
 }

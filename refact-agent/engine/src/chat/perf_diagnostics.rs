@@ -755,12 +755,6 @@ fn diagnostics_enabled_from_environment() -> bool {
         })
 }
 
-#[cfg(test)]
-pub(crate) fn clear_process_telemetry_for_test() {
-    let telemetry = process_telemetry();
-    telemetry.reset();
-}
-
 fn process_recorder() -> Arc<PerfRecorder> {
     PROCESS_RECORDER
         .get_or_init(|| {

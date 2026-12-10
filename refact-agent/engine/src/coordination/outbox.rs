@@ -626,31 +626,4 @@ mod tests {
         assert_eq!(beta.status_of("alpha-only").await.unwrap(), None);
     }
 
-    async fn delivery_app(
-        chat_id: &str,
-    ) -> (
-        tempfile::TempDir,
-        tempfile::TempDir,
-        AppState,
-        Arc<AMutex<ChatSession>>,
-    ) {
-        let workspace = tempfile::tempdir().unwrap();
-        let config = tempfile::tempdir().unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-            workspace.path().join("cache"),
-            config.path().to_path_buf(),
-        )
-        .await;
-        *gcx.documents_state.workspace_folders.lock().unwrap() =
-            vec![workspace.path().to_path_buf()];
-        let app = AppState::from_gcx(gcx).await;
-        let session = Arc::new(AMutex::new(ChatSession::new(chat_id.to_string())));
-        app.chat
-            .sessions
-            .write()
-            .await
-            .insert(chat_id.to_string(), session.clone());
-        (workspace, config, app, session)
-    }
-
 }

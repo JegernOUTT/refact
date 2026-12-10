@@ -115,6 +115,7 @@ impl ScopedClearance<'_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn clear_rows(gcx: &Arc<GlobalContext>, rows: Vec<WorkRow>, model: &BaseModelRecord) -> Result<Vec<WorkRow>, WorkError> {
     with_clearance(gcx, model, |clearance| clearance.clear_rows(rows))
 }

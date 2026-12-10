@@ -64,7 +64,7 @@ Useful flags:
 - `--logs-stderr` sends logs to stderr; otherwise logs are stored under `~/.cache/refact/logs/`.
 - `--only-create-yaml-configs` creates default YAML configuration files and exits.
 
-CodeGraph opens during startup and stores its SQLite database under `~/.cache/refact/codegraph/`. For readiness, use the `indexing` section of `/v1/client-state/subscribe`: the stream delivers an initial snapshot and subsequent updates. Explicit refresh republishes the last known status; it does not start indexing. The legacy status routes remain available for compatibility and should not be polled.
+CodeGraph opens during startup and stores its SQLite database under `~/.cache/refact/codegraph/`. For readiness, subscribe to the `workspace.indexing` topic on `/v1/event-bus`: it delivers a snapshot and subsequent updates. `POST /v1/indexing/refresh` republishes the last known status; it does not start indexing.
 
 Run `cargo run -- --help` for the full option list.
 
@@ -154,9 +154,8 @@ Selected HTTP endpoints under `/v1`:
 | `/chats/{id}/commands` | Queue chat commands such as user messages, aborts, retries, and tool decisions |
 | `/chats/subscribe` | SSE stream for chat snapshots, deltas, queue changes, and runtime updates |
 | `/tools` and `/tools-check-if-confirmation-needed` | Tool metadata and confirmation checks |
-| `/client-state/subscribe` | SSE for cached client state, including initial indexing status and ordered updates |
-| `/client-state/indexing/refresh` | Rate-limited POST to republish cached indexing status without rescanning |
-| `/ast-status`, `/rag-status`, `/codegraph-status` | Legacy status reads; use the SSE feed for ongoing updates |
+| `/event-bus` | Topic streams (subscribed through `/event-bus/control`), including CodeGraph indexing status (`workspace.indexing`) |
+| `/indexing/refresh` | Rate-limited POST to republish cached indexing status without rescanning |
 | `/ast-file-symbols`, `/codegraph-search` | File definitions and hybrid code search |
 | `/integrations`, `/integration-get`, `/integration-save` | Integration configuration |
 | `/knowledge/*`, `/knowledge-graph` | Memory and knowledge graph operations |

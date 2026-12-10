@@ -1304,7 +1304,7 @@ mod tests {
         use crate::global_context::GlobalContext;
         use crate::privacy::{FilePrivacySettings, PrivacySettings};
         use crate::tasks::types::{BoardCard, ScopeGuardMode, TaskBoard};
-        use crate::tools::file_edit::auxiliary::{check_scope_guard, fast_enqueue_for_edit};
+        use crate::tools::file_edit::auxiliary::check_scope_guard;
         use crate::tools::file_edit::tool_apply_patch::tool_apply_patch_exec;
         use crate::tools::file_edit::tool_create_textdoc::tool_create_text_doc_exec;
         use crate::tools::file_edit::tool_undo_textdoc::{tool_undo_text_doc_exec, ToolUndoTextDoc};
@@ -1317,13 +1317,12 @@ mod tests {
         use crate::tools::tools_description::Tool;
 
         use crate::worktrees::scope::ExecutionScope;
-        use crate::worktrees::types::{WorktreeMeta, WorktreeRegistry, WorktreeRegistryRecord};
+        use crate::worktrees::types::WorktreeMeta;
         use serde_json::{json, Value};
         use std::collections::HashMap;
         use std::fs;
         use std::path::{Path, PathBuf};
         use std::sync::Arc;
-        use std::time::Duration;
         use tokio::sync::Mutex as AMutex;
 
         struct Fixture {

@@ -53,6 +53,7 @@ impl Revision {
         gcx.documents_state.workspace_folders.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    #[cfg(test)]
     pub(super) fn same_workspace(&self, gcx: &GlobalContext) -> bool {
         self.workspace == Self::workspace(gcx)
     }

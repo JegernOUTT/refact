@@ -248,7 +248,7 @@ pub(super) async fn check_reconciliation_wire(companion_of: Option<&dyn Preamble
     {
         let caps = instant_settings::published_caps(&app.gcx).await.unwrap();
         let mut live = session.lock().await;
-        let mut pin = instant_settings::SendPin::admit(&live, "reconciliation-send", [0; 32]);
+        let mut pin = instant_settings::SendPin::admit(&live, "reconciliation-send");
         pin.refresh_before_preparation(&live, Ok(caps));
         assert_eq!(pin.settings.model_id, live.thread.model);
         live.attach_send_dispatch(pin);

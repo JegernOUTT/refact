@@ -4,8 +4,6 @@ use refact_chat_api::versioned_settings::SettingsRevision;
 use refact_chat_api::{ChatEvent, SendEvent, SubmissionProjection, SubmissionState};
 use refact_chat_history::trajectory_snapshot::{SendReceiptDisposition, SnapshotSendReceipt};
 
-use crate::app_state::AppState;
-
 use super::types::ChatSession;
 
 const SUBMISSION_CAPACITY: usize = 64;
@@ -226,9 +224,9 @@ impl ChatSession {
     }
 }
 
-/// Bus seam for the skills projection. Callers invoke it only after the session lock is released.
+/// Traces a change to the chat's available skills. The `chat.skills` projection itself is
+/// published by the event-bus adapters. Callers invoke it only after the session lock is released.
 pub(crate) fn publish_skills_changed(
-    _app: &AppState,
     chat_id: &str,
     available_count: usize,
     included: Vec<String>,

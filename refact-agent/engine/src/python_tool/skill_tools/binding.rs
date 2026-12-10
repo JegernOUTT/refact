@@ -153,7 +153,7 @@ impl Authority<'_> {
         // An unconfigured thread can get its concrete model at generation time.
         thread.model = self.run_model.to_owned();
         if project != self.project
-            || !crate::chat::compute_code_mode_status(self.app, &thread, vec![], None)
+            || !crate::chat::compute_code_mode_status(self.app, &thread, None)
                 .await
                 .is_some_and(|status| status.active)
         {

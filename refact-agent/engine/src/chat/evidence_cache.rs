@@ -27,12 +27,15 @@ use tokio::sync::Mutex;
 
 use crate::chat::evidence::{
     unexecuted_record, EvidenceRecord, EvidenceRunner, EvidenceService, EvidenceVerdict,
-    ExpectedArtifact, VerificationSpec,
+    VerificationSpec,
 };
+#[cfg(test)]
+use crate::chat::evidence::ExpectedArtifact;
 
 const ABSENT: &str = "<absent>";
 const REFUSED: &str = "<refused>";
 const UNREADABLE: &str = "<unreadable>";
+#[cfg(test)]
 const FIELD: char = '\u{1e}';
 
 /// What a spec declares about its own determinism. Nothing is cached unless the
@@ -48,6 +51,7 @@ pub struct CacheDeclaration {
     pub cache_non_deterministic: bool,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NonCacheable {
     NoDeclaredInputs,
@@ -55,6 +59,7 @@ pub enum NonCacheable {
     TimeDependent,
 }
 
+#[cfg(test)]
 impl NonCacheable {
     pub fn label(&self) -> String {
         match self {
@@ -68,6 +73,7 @@ impl NonCacheable {
 }
 
 /// Whether this contract may ever be answered from cache.
+#[cfg(test)]
 pub fn spec_is_cacheable(spec: &VerificationSpec) -> Result<(), NonCacheable> {
     if spec.cache.deterministic_inputs.is_empty() {
         return Err(NonCacheable::NoDeclaredInputs);
@@ -101,6 +107,7 @@ impl EvidenceCacheKey {
 
 /// Every input the key is computed from, kept apart so each one can be mutated on
 /// its own and the key proven to move.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CacheKeyInputs {
     pub spec_id: String,
@@ -117,6 +124,7 @@ pub struct CacheKeyInputs {
     pub expected_artifacts: Vec<ExpectedArtifact>,
 }
 
+#[cfg(test)]
 impl CacheKeyInputs {
     pub async fn collect(worktree: &Path, spec: &VerificationSpec, policy: &str) -> Self {
         Self {
@@ -434,10 +442,6 @@ impl<T: Reusable> ReuseStore<T> {
 
 #[cfg(test)]
 impl<T: Reusable> ReuseStore<T> {
-    pub fn limits(&self) -> EvidenceCacheLimits {
-        self.limits
-    }
-
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -459,8 +463,8 @@ pub fn now_ms() -> i64 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheMode {
-    /// Replay when every keyed input matches.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Replay when every keyed input matches. Production verification always revalidates.
+    #[cfg(test)]
     Replay,
     /// Neither read nor write: the tree under test is not the tree the cache
     /// describes.
@@ -502,6 +506,7 @@ pub async fn execute_cached<R: EvidenceRunner>(
     };
     let key = match mode {
         CacheMode::Revalidate => None,
+        #[cfg(test)]
         CacheMode::Replay => match spec_is_cacheable(&accepted) {
             Ok(()) => Some(
                 CacheKeyInputs::collect(
@@ -625,7 +630,6 @@ mod tests {
     use crate::tasks::assignment::{specs_for_validation, Assignment};
     use crate::tasks::types::{BoardCard, ScopeGuardMode, VerificationOutcome, VerificationResult};
     use async_trait::async_trait;
-    use std::sync::Arc;
 
     #[derive(Default)]
     struct CountingRunner {

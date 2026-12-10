@@ -124,16 +124,6 @@ fn workspace_lease_path_in(locks_dir: &Path, root: &Path) -> PathBuf {
     locks_dir.join(format!("{}.lock", workspace_lease_key(root)))
 }
 
-/// Holder details live beside the lock, never inside it.
-///
-/// `fd_lock` maps to `LockFileEx` on Windows, which is a *mandatory* byte-range lock: while the
-/// lease is held, every other handle to that file fails to read it. Storing the JSON in the locked
-/// file therefore made the holder unreadable on Windows exactly when a conflict needed reporting,
-/// so a busy workspace could only ever be blamed on an "unknown holder".
-pub fn workspace_lease_info_path(root: &Path) -> PathBuf {
-    workspace_lease_info_path_in(&engine_locks_dir(), root)
-}
-
 fn workspace_lease_info_path_in(locks_dir: &Path, root: &Path) -> PathBuf {
     locks_dir.join(format!("{}.json", workspace_lease_key(root)))
 }
@@ -161,12 +151,6 @@ pub fn normalize_workspace_roots(cache_dir: &Path, roots: &[PathBuf]) -> Vec<Pat
     normalized.sort();
     normalized.dedup();
     normalized
-}
-
-pub fn workspace_lease_root_for(root: &Path) -> Option<PathBuf> {
-    normalize_workspace_roots(&crate::host::paths::cache_root(), &[root.to_path_buf()])
-        .into_iter()
-        .next()
 }
 
 pub fn read_workspace_lease_holder(path: &Path) -> Option<WorkspaceLeaseInfo> {

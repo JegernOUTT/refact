@@ -42,8 +42,3 @@ async fn lookup_provider_custom_pricing(
         .get(provider_name)
         .and_then(|provider| provider.custom_model_pricing(model_name))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

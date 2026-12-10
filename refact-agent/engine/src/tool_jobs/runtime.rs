@@ -1885,13 +1885,14 @@ mod tests {
         let effects = Arc::new(AtomicUsize::new(0));
         let counter = effects.clone();
         let receipt = runtime
-            .submit_background(binding(), move |_| {
-                counter.fetch_add(1, Ordering::SeqCst);
-                // This is construction, not a panic while polling an async block.
-                panic!("factory performed an effect before constructing its future");
-                #[allow(unreachable_code)]
-                std::future::ready((JobStatus::Succeeded, result()))
-            })
+            .submit_background(
+                binding(),
+                move |_| -> std::future::Ready<(JobStatus, JobResult)> {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    // This is construction, not a panic while polling an async block.
+                    panic!("factory performed an effect before constructing its future");
+                },
+            )
             .await
             .unwrap();
         let terminal = runtime

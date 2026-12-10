@@ -527,7 +527,6 @@ mod tests {
     use super::*;
 
     use serde_json::json;
-    use std::sync::Arc;
 
     fn sort_entry(updated_at: &str, id: &str) -> TrajectoryIndexEntry {
         serde_json::from_value(json!({

@@ -53,6 +53,7 @@ pub fn denied(result: Result<(), PathCheckError>) -> bool {
     matches!(result, Err(PathCheckError::Denied(_)))
 }
 
+#[cfg(test)]
 fn git_source(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
     for args in [
@@ -65,6 +66,7 @@ fn git_source(path: &Path) {
     }
 }
 
+#[cfg(test)]
 async fn registry_fixture(
     gcx: &Arc<GlobalContext>,
 ) -> (refact_worktrees::service::WorktreeService, PathBuf) {
@@ -76,6 +78,7 @@ async fn registry_fixture(
     (service, source)
 }
 
+#[cfg(test)]
 async fn create_worktree(
     service: &refact_worktrees::service::WorktreeService,
 ) -> refact_worktrees::types::WorktreeMeta {
@@ -93,6 +96,7 @@ pub async fn enable_rules(gcx: &Arc<GlobalContext>, enabled: bool) {
     }).await.unwrap();
 }
 
+#[cfg(test)]
 fn context_turn(path: &Path) -> Vec<refact_core::chat_types::ChatMessage> {
     use refact_core::chat_types::{ChatContent, ChatMessage, ContextFile};
     vec![ChatMessage {

@@ -578,10 +578,6 @@ impl TeamRoster {
         &self.team
     }
 
-    pub fn mission_log(&self) -> &MissionLog {
-        &self.log
-    }
-
     pub fn seat(&self, role: &str) -> Option<&Seat> {
         self.seats.get(role)
     }
@@ -895,14 +891,6 @@ impl TeamRegistry {
             .or_insert_with(|| TeamRoster::for_team(&spec));
         Ok(f(&spec, roster))
     }
-
-    pub fn team_names(&self) -> Vec<String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .catalog
-            .names()
-    }
 }
 
 pub const TEAM_CONFIG_KEY: &str = "team";
@@ -986,11 +974,6 @@ pub async fn load_team(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coordination::types::{
-        Disclosure, RootPresence, WorkKindTag, WorkMetadata, WorkRootKind, WorkRootRef,
-        WorkStateTag,
-    };
-    use refact_work_core::WorkKey;
 
     const PROJECT: &str = "project";
     const TTL: u64 = 60_000;
@@ -1033,44 +1016,6 @@ mod tests {
 
     fn roster() -> TeamRoster {
         TeamRoster::with_bounds(&team(), 8, 4, TTL)
-    }
-
-    fn row(chat_id: &str, freshness: Freshness) -> WorkRow {
-        WorkRow {
-            key: WorkKey::trajectory(chat_id),
-            metadata: WorkMetadata {
-                freshness,
-                ..Default::default()
-            },
-            kind: WorkKindTag::Chat,
-            state: WorkStateTag::Running,
-            attention: false,
-            title: None,
-            summary: None,
-            root: WorkRootRef {
-                id: PROJECT.into(),
-                kind: WorkRootKind::Project,
-                path: None,
-                branch: None,
-                project: PROJECT.into(),
-                source_path: None,
-                presence: RootPresence::Unknown,
-            },
-            parent_chat_id: None,
-            root_chat_id: None,
-            chat_id: Some(chat_id.to_string()),
-            model: None,
-            current_tool: None,
-            declared_files: vec![],
-            observed_files: vec![],
-            queue_size: 0,
-            step_count: 0,
-            open_questions: 0,
-            updated_at_ms: 1,
-            stale: false,
-            disclosure: Disclosure::Full,
-            provenance_complete: true,
-        }
     }
 
     /// The headline: a role is a ceiling, not a source. It cannot confer what

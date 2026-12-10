@@ -301,36 +301,3 @@ pub async fn page(
         replay,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use refact_work_core::{CausalCause, CausalKind, ProjectKey, WorkKey};
-
-    fn event(id: &str, scope: &str, causes: Vec<CausalCause>, seq: i64) -> CausalEventRecord {
-        CausalEventRecord {
-            project: ProjectKey::new("project"),
-            event_id: id.to_string(),
-            seq,
-            kind: CausalKind::Delivery,
-            work: WorkKey::trajectory(scope.to_string()),
-            scope: scope.to_string(),
-            causes,
-            recorded_at_ms: 1_000 + seq,
-            paths: Vec::new(),
-        }
-    }
-
-    fn cause(id: &str) -> CausalCause {
-        CausalCause::Event(id.to_string())
-    }
-
-    fn run() -> Vec<CausalEventRecord> {
-        vec![
-            event("delivery:m", "parent", vec![CausalCause::Unknown], 1),
-            event("spawn:child", "child", vec![cause("delivery:m")], 2),
-            event("evidence:f", "child", vec![cause("spawn:child")], 3),
-            event("decision:d", "parent", vec![cause("evidence:f")], 4),
-        ]
-    }
-}

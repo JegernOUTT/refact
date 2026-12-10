@@ -1,5 +1,4 @@
 use std::iter::IntoIterator;
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -270,10 +269,7 @@ pub async fn start_full_soak_background_tasks(gcx: Arc<GlobalContext>) -> Backgr
     bg
 }
 
-pub async fn start_background_tasks(
-    gcx: Arc<GlobalContext>,
-    _config_dir: &PathBuf,
-) -> BackgroundTasksHolder {
+pub async fn start_background_tasks(gcx: Arc<GlobalContext>) -> BackgroundTasksHolder {
     crate::browser_settings::init_from_disk(&gcx.config_dir).await;
     let (stats_tx, stats_rx) = tokio::sync::mpsc::channel(1000);
     {

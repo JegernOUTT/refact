@@ -254,13 +254,6 @@ pub async fn post_merge_check(
     post_merge_check_with_revert_policy(gcx, request, true).await
 }
 
-pub async fn post_merge_check_without_revert(
-    gcx: Arc<GlobalContext>,
-    request: PostMergeCheckRequest,
-) -> Result<PostMergeCheckResult, String> {
-    post_merge_check_with_revert_policy(gcx, request, false).await
-}
-
 async fn post_merge_check_with_revert_policy(
     gcx: Arc<GlobalContext>,
     request: PostMergeCheckRequest,

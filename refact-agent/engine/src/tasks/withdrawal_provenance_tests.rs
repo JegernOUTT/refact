@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use refact_chat_api::QuestionState;
 use refact_privacy::{PrivacyPolicy, Zone};
 

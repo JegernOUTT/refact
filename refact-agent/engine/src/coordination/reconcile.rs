@@ -944,11 +944,10 @@ fn startup_evidence_refresh(
     })
 }
 
-/// Owns the reconciliation task: one startup pass, then a pass per requested
-/// takeover, with one cancellation path that shutdown joins.
+/// Owns the reconciliation task: one startup pass, with one cancellation path that
+/// shutdown joins.
 pub struct ReconciliationService {
     cancel: Arc<Notify>,
-    wake: Arc<Notify>,
     initial_pass: Arc<Notify>,
     task: JoinHandle<()>,
 }
@@ -956,17 +955,10 @@ pub struct ReconciliationService {
 impl ReconciliationService {
     pub fn spawn(reconciler: Arc<Reconciler>) -> ReconciliationService {
         let cancel = Arc::new(Notify::new());
-        let wake = Arc::new(Notify::new());
         let initial_pass = Arc::new(Notify::new());
-        let task = tokio::spawn(reconcile_loop(
-            reconciler,
-            cancel.clone(),
-            wake.clone(),
-            initial_pass.clone(),
-        ));
+        let task = tokio::spawn(run_reconciliation(reconciler, cancel.clone(), initial_pass.clone()));
         ReconciliationService {
             cancel,
-            wake,
             initial_pass,
             task,
         }
@@ -976,12 +968,7 @@ impl ReconciliationService {
         self.initial_pass.notified().await;
     }
 
-    /// Ask for a pass because a lease changed hands.
-    pub fn request_takeover_pass(&self) {
-        self.wake.notify_one();
-    }
-
-    /// Cancel the loop and join it. A detached reconciliation task could write
+    /// Cancel the task and join it. A detached reconciliation task could write
     /// after shutdown decided the engine was done.
     pub async fn shutdown(self) {
         self.cancel.notify_one();
@@ -991,28 +978,14 @@ impl ReconciliationService {
     }
 }
 
-async fn reconcile_loop(
+async fn run_reconciliation(
     reconciler: Arc<Reconciler>,
     cancel: Arc<Notify>,
-    wake: Arc<Notify>,
     initial_pass: Arc<Notify>,
 ) {
-    let mut trigger = ReconcileTrigger::Startup;
-    let mut first_pass = true;
-    loop {
-        reconciler.reconcile(trigger, now_ms()).await.report();
-        if first_pass {
-            first_pass = false;
-            initial_pass.notify_one();
-        }
-        let woken = wake.notified();
-        tokio::pin!(woken);
-        woken.as_mut().enable();
-        tokio::select! {
-            _ = cancel.notified() => return,
-            _ = &mut woken => trigger = ReconcileTrigger::Takeover,
-        }
-    }
+    reconciler.reconcile(ReconcileTrigger::Startup, now_ms()).await.report();
+    initial_pass.notify_one();
+    cancel.notified().await;
 }
 
 #[cfg(test)]

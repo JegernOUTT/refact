@@ -398,22 +398,3 @@ impl<T: Serialize> ToolJson<T> {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-
-    use serde::{Serialize, Serializer};
-
-    struct SerializationFailure;
-
-    impl Serialize for SerializationFailure {
-        fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-        {
-            Err(<S::Error as serde::ser::Error>::custom(
-                "deliberate serialization failure",
-            ))
-        }
-    }
-}

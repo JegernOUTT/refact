@@ -23,7 +23,6 @@ pub fn required_string(args: &HashMap<String, Value>, key: &str) -> Result<Strin
         .ok_or_else(|| format!("Missing '{}'", key))
 }
 
-#[allow(dead_code)]
 pub fn optional_string(args: &HashMap<String, Value>, key: &str) -> Option<String> {
     args.get(key)
         .and_then(|value| value.as_str())
@@ -117,21 +116,6 @@ pub async fn require_bound_planner_task(
         (None, Some(inferred)) => Ok(inferred),
         (None, None) => Err("Missing 'task_id' (and chat is not bound to a task)".to_string()),
     }
-}
-
-#[allow(dead_code)]
-pub(crate) async fn require_agent_task_meta(
-    ccx: &Arc<AMutex<AtCommandsContext>>,
-) -> Result<TaskMeta, String> {
-    let ccx_lock = ccx.lock().await;
-    let meta = ccx_lock
-        .task_meta
-        .clone()
-        .ok_or_else(|| "task agent context is required".to_string())?;
-    if !matches!(meta.role.as_str(), "agent" | "agents") {
-        return Err("task agent context is required".to_string());
-    }
-    Ok(meta)
 }
 
 pub async fn preflight_agent_model(

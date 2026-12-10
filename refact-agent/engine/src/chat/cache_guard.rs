@@ -253,14 +253,6 @@ pub fn cache_guard_event_message(payload: Value, summary: impl Into<String>) -> 
     )
 }
 
-pub async fn is_guard_enabled(app: AppState, model_id: &str, session: &ChatSession) -> bool {
-    if is_non_interactive_thread(&session.thread) {
-        return false;
-    }
-
-    is_guard_enabled_for_task_meta(app, model_id, session.thread.task_meta.as_ref()).await
-}
-
 async fn is_guard_enabled_for_task_meta(
     app: AppState,
     model_id: &str,

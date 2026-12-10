@@ -156,26 +156,3 @@ pub fn page(
         generated_at_ms: refact_work_core::now_ms(),
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::coordination::metrics::{Decision, MetricsRecorder, EVIDENCE_VERDICTS};
-
-    fn snapshot() -> MetricsSnapshot {
-        let recorder = MetricsRecorder::new();
-        for verdict in ["failed", "blocked", "unavailable", "not_run"] {
-            recorder.count(EVIDENCE_VERDICTS, vec![("verdict", verdict.to_string())]);
-        }
-        recorder.explain(Explanation::new(
-            Decision::Denial,
-            "denied",
-            "policy.no_secret",
-            vec![(
-                "reason".to_string(),
-                "sk-live-ZZQ2ab3Ccd4Eef5Ggh6Iij7Kkl8M".to_string(),
-            )],
-        ));
-        recorder.snapshot()
-    }
-}

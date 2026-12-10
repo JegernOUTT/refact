@@ -1028,44 +1028,6 @@ pub fn record_read(
     observation
 }
 
-pub fn render_stamp(observation: &ReadObservation) -> String {
-    if observation.whole {
-        format!(
-            "{} — full read, {} lines, {} bytes, content {}",
-            observation.path,
-            observation.total_lines,
-            observation.bytes,
-            short_digest(&observation.digest)
-        )
-    } else {
-        let reason = observation
-            .partial_reason
-            .clone()
-            .unwrap_or_else(|| format!("lines {}-{} shown", observation.line1, observation.line2));
-        format!(
-            "{} — partial read ({} of {} lines: {}), content {}",
-            observation.path,
-            observation.line2.saturating_sub(observation.line1) + 1,
-            observation.total_lines,
-            reason,
-            short_digest(&observation.digest)
-        )
-    }
-}
-
-pub fn render_stamp_section(observations: &[ReadObservation]) -> String {
-    if observations.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("Read stamps:\n");
-    for observation in observations {
-        out.push_str(&render_stamp(observation));
-        out.push('\n');
-    }
-    out.push('\n');
-    out
-}
-
 /// Query surface for the work catalogue. `project` filters by path prefix.
 pub fn observations(project: Option<&str>) -> Observations {
     read_registry(|reg| {

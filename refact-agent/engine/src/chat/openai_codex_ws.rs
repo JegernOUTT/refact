@@ -6,7 +6,7 @@ pub(crate) type CodexWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[derive(Default)]
 pub struct OpenAICodexWebSocketSession {
-    pub worker: Option<super::stream_core::CodexWebSocketWorker>,
+    pub(crate) worker: Option<super::stream_core::CodexWebSocketWorker>,
 }
 
 #[derive(Default)]

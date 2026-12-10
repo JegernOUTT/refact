@@ -4,9 +4,7 @@ use std::sync::Arc;
 use crate::files_correction::get_project_dirs;
 use crate::global_context::GlobalContext;
 use crate::yaml_configs::customization_types::*;
-use crate::yaml_configs::project_configs_bootstrap::{
-    global_configs_try_create_all, compute_checksum, get_default_checksum,
-};
+use crate::yaml_configs::project_configs_bootstrap::{compute_checksum, get_default_checksum};
 
 pub use refact_yaml_configs::registry_cache::{RegistryCache, RegistryCacheManager};
 
@@ -559,16 +557,6 @@ fn glob_matches(pattern: &str, name: &str) -> bool {
     pattern == name
 }
 
-pub(crate) fn customization_generation(gcx: &GlobalContext) -> u64 {
-    let _cache = gcx
-        .project_registry_cache
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    gcx.tool_catalog_generations
-        .customization
-        .load(std::sync::atomic::Ordering::Acquire)
-}
-
 pub(crate) fn committed_registry(
     gcx: &GlobalContext,
     modes: &crate::client_state::refresh::FreshChatModes,
@@ -785,13 +773,6 @@ pub async fn get_project_registry_for_root(
     Ok(registry)
 }
 
-#[allow(dead_code)]
-pub async fn get_global_registry(gcx: Arc<GlobalContext>) -> ProjectRegistry {
-    let config_dir = gcx.config_dir.clone();
-    let _ = global_configs_try_create_all(&config_dir).await;
-    load_registry_from_dir(&config_dir).await
-}
-
 pub async fn invalidate_all_registry_caches(gcx: Arc<GlobalContext>) {
     invalidate_customization_caches(&gcx, true);
 }
@@ -941,6 +922,7 @@ pub mod tests {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::yaml_configs::project_configs_bootstrap::global_configs_try_create_all;
     use std::collections::HashMap;
 
     pub(crate) use super::commit_project_registry;
@@ -1049,11 +1031,6 @@ pub(crate) mod tests {
             "mode_transition",
             "memo_extraction",
         ]
-    }
-
-    fn read_default_mode_file(filename: &str) -> String {
-        crate::yaml_configs::project_configs_bootstrap::embedded_default("modes", filename)
-            .unwrap_or_default()
     }
 
     fn write_file(path: &Path, content: &str) {
@@ -1364,22 +1341,6 @@ pub(crate) mod tests {
         ));
         assert_eq!(exact_resolved.prompt, "specific");
         assert_eq!(provider_resolved.prompt, "specific");
-    }
-
-    fn mode_override_with_tools(
-        id: &str,
-        patterns: &[&str],
-        tools_replace: Option<&[&str]>,
-        tools_add: Option<&[&str]>,
-    ) -> ModeConfig {
-        let mut overlay = mode_override(id, patterns, "overlay");
-        overlay.override_config = Some(ModeOverride {
-            prompt: Some("overlay".to_string()),
-            tools_replace: tools_replace.map(|tools| tools.iter().map(|t| t.to_string()).collect()),
-            tools_add: tools_add.map(|tools| tools.iter().map(|t| t.to_string()).collect()),
-            ..Default::default()
-        });
-        overlay
     }
 
     #[test]

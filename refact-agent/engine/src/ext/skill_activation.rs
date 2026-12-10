@@ -578,7 +578,7 @@ pub async fn resolve_chat_pin(
     pin: &ActiveSkill,
 ) -> Result<Activation, String> {
     if pin.id.starts_with("temporary:") {
-        return super::temporary_skills::resolve_pin(app, session, pin).await;
+        return super::temporary_skills::resolve_pin(session, pin).await;
     }
     let (chat_id, scope) = {
         let live = session.lock().await;

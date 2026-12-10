@@ -1,6 +1,5 @@
 use super::*;
 use crate::wiring::buddy::{chat_reaction as maybe_enqueue_chat_reaction, AcceptedUserMessage};
-use crate::call_validation::ContextFile;
 use crate::chat::browser_context;
 use crate::chat::generation::{prepare_session_preamble_and_knowledge, start_generation_with_enrichment};
 use crate::chat::handlers::instant_settings::{published_caps, verify_session_locked, PinnedOrdinary, SendPin};
@@ -22,7 +21,6 @@ pub(super) struct QueueCommandContext {
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
     request_id: String,
-    priority: bool,
     native_guard: Option<refact_chat_api::NativeApprovalGuard>,
     supervision_guard: Option<refact_chat_api::SupervisionCommandGuard>,
     board_operation: AMutex<Option<crate::chat::session_runtime::BoardOperation>>,
@@ -38,13 +36,11 @@ impl QueueCommandContext {
         app: AppState,
         session_arc: Arc<AMutex<ChatSession>>,
         request_id: &str,
-        priority: bool,
     ) -> Self {
         Self {
             app,
             session_arc,
             request_id: request_id.into(),
-            priority,
             native_guard: None,
             supervision_guard: None,
             board_operation: AMutex::new(None),
@@ -183,7 +179,7 @@ mod companion_command_gate_tests {
             live.set_planner_pause("fixture".into(), None);
             let live = Arc::new(AMutex::new(live));
             app.chat.sessions.write().await.insert(chat_id, live.clone());
-            let context = QueueCommandContext::for_test(app, live.clone(), "question", false);
+            let context = QueueCommandContext::for_test(app, live.clone(), "question");
             admit_test_pin(&context).await;
             let mut events = live.lock().await.subscribe();
             let entered = Arc::new(tokio::sync::Notify::new());
@@ -324,7 +320,6 @@ pub(super) async fn handle_selected_command(
         app,
         session_arc,
         request_id: request.client_request_id,
-        priority: request.priority,
         native_guard: request.native_approval_guard,
         supervision_guard: request.supervision_guard,
         board_operation: AMutex::new(board_operation),
@@ -1078,7 +1073,6 @@ async fn legacy_queued_code_mode_toggles_are_no_ops_and_ignore_invalid_values() 
         app,
         session_arc: session_arc.clone(),
         request_id: "queued-code-mode-toggle".into(),
-        priority: false,
         native_guard: None,
         supervision_guard: None,
         board_operation: AMutex::new(None),
@@ -2158,7 +2152,6 @@ mod branch_artifacts_tests {
                 app: app.clone(),
                 session_arc: destination.clone(),
                 request_id: "branch-artifacts".into(),
-                priority: false,
                 native_guard: None,
                 supervision_guard: None,
                 board_operation: AMutex::new(None),
@@ -2891,13 +2884,15 @@ async fn run_send_prompt_hooks(
         return Ok(());
     }
     let session_arc = &context.session_arc;
-    let (chat_id, turn_id) = {
+    let (chat_id, turn_id, session_scope) = {
         let session = session_arc.lock().await;
         (
             session.chat_id.clone(),
             session.turn_progress().map(|p| p.turn_id.get()),
+            crate::yaml_configs::mode_scope::ScopeBinding::of(&session),
         )
     };
+    let activity_owner = crate::ext::hooks_runner::HookActivityOwner::capture(session_scope);
     let view = PromptHookView::capture(
         app,
         scope.project.clone(),
@@ -2924,7 +2919,8 @@ async fn run_send_prompt_hooks(
         other => serde_json::to_string(other).unwrap_or_default(),
     };
     let payload = HookPayload::new(&HookEvent::UserPromptSubmit, chat_id, view.project_dir().to_owned())
-        .with_user_prompt(prompt_text);
+        .with_user_prompt(prompt_text)
+        .credited_to(Some(activity_owner));
     let progress_pending = AtomicBool::new(false);
     let verdict = run_pinned_prompt_hooks(app.clone(), view, payload, async {
         progress_pending.store(turn_id.is_some(), Ordering::Relaxed);
@@ -3626,7 +3622,6 @@ mod legacy_planner_use_tests {
             app: app.clone(),
             session_arc,
             request_id: "send".into(),
-            priority: false,
             native_guard: None,
             supervision_guard: None,
             board_operation: AMutex::new(None),
@@ -3840,7 +3835,6 @@ mod answer_replay_tests {
             app,
             session_arc: session_arc.clone(),
             request_id: "answer-request".into(),
-            priority: true,
             native_guard: None,
             supervision_guard: None,
             board_operation: AMutex::new(None),
@@ -3923,7 +3917,6 @@ mod queued_browser_tests {
             app: app.clone(),
             session_arc: session_arc.clone(),
             request_id: request_id.into(),
-            priority: false,
             native_guard: None,
             supervision_guard: None,
             board_operation: AMutex::new(None),
@@ -4150,7 +4143,6 @@ mod recovery_acceptance_regressions {
             app,
             session_arc,
             request_id: "new-request".into(),
-            priority: true,
             native_guard: None,
             supervision_guard: None,
             board_operation: AMutex::new(None),

@@ -20,10 +20,6 @@ pub fn get_undo_history() -> &'static Mutex<UndoMap> {
     UNDO_HISTORY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn record_before_edit(path: &PathBuf, content: &str) {
-    record_edit(path, Some(content), None);
-}
-
 pub fn record_edit(path: &PathBuf, before: Option<&str>, after: Option<&str>) {
     let content = before.unwrap_or_default();
     let settings = crate::file_activity::settings();

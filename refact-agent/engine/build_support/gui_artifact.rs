@@ -7,9 +7,11 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+#[cfg(not(test))]
 #[path = "gui_artifact/trusted_controller.rs"]
 mod trusted_controller;
 
+#[cfg(not(test))]
 pub const CONTROLLER: &str = "/etc/refact/worktree-cache/gui-controller.json";
 pub const MANIFEST: &str = "gui-artifact.json";
 const OWNER: &str = ".refact-gui-owner.json";
@@ -207,6 +209,7 @@ pub fn check_directory(path: &Path, expected: &DirectoryIdentity) -> Result<()> 
     Ok(())
 }
 
+#[cfg(not(test))]
 pub fn check_build_outputs(gui: &Path, engine: &Path) -> Result<()> {
     if gui.starts_with(engine.join("assets")) || engine.join("assets").starts_with(gui) {
         return refuse("GUI package and engine assets overlap");
@@ -440,6 +443,7 @@ pub fn merged_node_options(incoming: Option<OsString>) -> OsString {
     options
 }
 
+#[cfg(not(test))]
 pub fn offline() -> bool {
     [
         "REFACT_OFFLINE_NETNS",
@@ -552,6 +556,7 @@ mod installed_program_tests {
     }
 }
 
+#[cfg(not(test))]
 pub fn producer_toolchain(gui: &Path, node: &Path, options: &OsString) -> Result<Toolchain> {
     let script = "console.log(JSON.stringify({node:process.version,node_abi:process.versions.modules,typescript:require('./node_modules/typescript/package.json').version,vite:require('./node_modules/vite/package.json').version}));";
     let data = output(
@@ -754,6 +759,7 @@ fn complete(entries: &[Entry]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(test))]
 pub fn trusted_prebuilt(gui: &Path, engine: &Path) -> Result<Manifest> {
     let controller = trusted_controller::load()?;
     let manifest = validate_prebuilt(gui, engine, &controller)?;

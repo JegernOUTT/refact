@@ -472,7 +472,6 @@ impl Tool for ToolMv {
         crate::tools::file_edit::edit_output::finish_edit_output(&mut messages, content);
         crate::tools::file_edit::output::attach(
             &mut messages,
-            tool_call_id,
             &MvOutput {
                 source: src_corrected_path,
                 destination: dst_corrected_path,

@@ -1104,7 +1104,6 @@ pub(crate) fn gate_outcome_for_verdicts(verdicts: &[(bool, EvidenceVerdict)]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tasks::types::{FinalReport, ScopeGuardMode};
 
     #[derive(Default)]
     struct RecordingRunner {
@@ -1151,51 +1150,6 @@ mod tests {
     fn proposal(command: &str, authority: SpecAuthority) -> VerificationSpec {
         VerificationSpec::propose("S-1", command, authority, &defaults())
     }
-
-    fn card(instructions: &str) -> BoardCard {
-        BoardCard {
-            id: "T-1".to_string(),
-            title: "Evidence card".to_string(),
-            column: "done".to_string(),
-            priority: "P1".to_string(),
-            depends_on: Vec::new(),
-            instructions: instructions.to_string(),
-            assignee: None,
-            agent_chat_id: Some("agent-1".to_string()),
-            status_updates: Vec::new(),
-            comments: Vec::new(),
-            final_report: Some("done".to_string()),
-            final_report_structured: None,
-            verifier_report: None,
-            created_at: Utc::now().to_rfc3339(),
-            started_at: None,
-            last_heartbeat_at: None,
-            paused_at: None,
-            paused_by: None,
-            completed_at: None,
-            agent_branch: None,
-            agent_worktree: None,
-            agent_worktree_name: None,
-            base_branch: None,
-            base_commit: None,
-            ab_variants: None,
-            team_members: Vec::new(),
-            target_files: Vec::new(),
-            scope_guard_mode: ScopeGuardMode::Off,
-            attention: None,
-            deliverable: None,
-            verification: Vec::new(),
-        }
-    }
-
-    const ALL_VERDICTS: [EvidenceVerdict; 6] = [
-        EvidenceVerdict::NotRun,
-        EvidenceVerdict::Passed,
-        EvidenceVerdict::Failed,
-        EvidenceVerdict::Blocked,
-        EvidenceVerdict::Unavailable,
-        EvidenceVerdict::Superseded,
-    ];
 
     #[tokio::test]
     async fn an_expected_artifact_fails_when_absent_and_passes_when_present() {

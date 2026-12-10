@@ -150,9 +150,7 @@ pub struct CanonicalOpenAiTools {
 }
 
 pub fn build_canonical_openai_tools_from_aliases(
-    _tools: &[ToolDesc],
     aliases: ToolAliasRegistry,
-    _mode_supports_strict: bool,
     supports_tools: bool,
 ) -> CanonicalOpenAiTools {
     CanonicalOpenAiTools {
@@ -161,18 +159,13 @@ pub fn build_canonical_openai_tools_from_aliases(
     }
 }
 
-pub async fn build_canonical_openai_tools(
-    _gcx: Arc<GlobalContext>,
-    tools: &[ToolDesc],
-    mode_supports_strict: bool,
-    supports_tools: bool,
-) -> CanonicalOpenAiTools {
+pub fn build_canonical_openai_tools(tools: &[ToolDesc], supports_tools: bool) -> CanonicalOpenAiTools {
     let tools = if supports_tools { tools } else { &[] };
     let mut aliases = ToolAliasRegistry::new();
     for tool in tools {
         aliases.register(&tool.name);
     }
-    build_canonical_openai_tools_from_aliases(tools, aliases, mode_supports_strict, supports_tools)
+    build_canonical_openai_tools_from_aliases(aliases, supports_tools)
 }
 
 fn responses_stateful_tail(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
@@ -287,7 +280,6 @@ pub struct ChatPrepareOptions {
     pub append_only_history: bool,
     pub(crate) delivery_reconciliation: bool,
     pub frozen_request_prefix: Option<FrozenRequestPrefix>,
-    pub code_mode: bool,
     pub code_mode_mcp_lazy: bool,
     pub code_mode_engine_restricted: bool,
     pub code_mode_execution_tools: Option<Vec<ToolDesc>>,
@@ -322,26 +314,20 @@ impl Default for ChatPrepareOptions {
             frozen_request_prefix: None,
             code_mode_mcp_lazy: false,
             code_mode_engine_restricted: false,
-            code_mode: false,
             code_mode_execution_tools: None,
             optional_skill_catalog: None,
         }
     }
 }
 
-async fn select_canonical_openai_tools(
-    _gcx: Arc<GlobalContext>,
-    tools: &[ToolDesc],
-    mode_supports_strict: bool,
+fn select_canonical_openai_tools(
     supports_tools: bool,
-    _frozen_request_prefix: Option<&FrozenRequestPrefix>,
-    _code_mode: bool,
     execution_tools: &[ToolDesc],
 ) -> CanonicalOpenAiTools {
     let alias_registry = build_registry_from_names(
         &execution_tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>(),
     );
-    build_canonical_openai_tools_from_aliases(tools, alias_registry, mode_supports_strict, supports_tools)
+    build_canonical_openai_tools_from_aliases(alias_registry, supports_tools)
 }
 
 fn apply_frozen_system_prompt(
@@ -431,7 +417,6 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             frozen_request_prefix: None,
             code_mode_mcp_lazy: false,
             code_mode_engine_restricted: false,
-            code_mode: false,
             code_mode_execution_tools: None,
             optional_skill_catalog: None,
         };
@@ -645,16 +630,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         }
     }
 
-    let canonical_tools = select_canonical_openai_tools(
-        gcx.clone(),
-        &tools,
-        model_record.supports_strict_tools,
-        supports_tools,
-        options.frozen_request_prefix.as_ref(),
-        options.code_mode,
-        execution_tools,
-    )
-    .await;
+    let canonical_tools = select_canonical_openai_tools(supports_tools, execution_tools);
     let matching_frozen_prefix = options.frozen_request_prefix.as_ref().filter(|prefix| {
         prefix.tools_canonical.as_ref().and_then(Value::as_array) == Some(&canonical_tools.tools)
     });
@@ -670,7 +646,6 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         && crate::tools::tools_list::native_web_search_for_request(
             gcx.clone(),
             mode_id,
-            model_id,
             model_record.base.supports_web_search,
             model_record.base.wire_format,
             execution_tools,
@@ -1142,7 +1117,7 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn canonical_tool_builders_ignore_scoped_schemas_and_strict_preferences() {
+    async fn canonical_tool_builders_ignore_scoped_schemas() {
         use refact_tool_api::{ToolSource, ToolSourceType};
 
         let descriptor = |name: &str| ToolDesc {
@@ -1161,19 +1136,18 @@ mod tests {
         let alias = aliases.register("du p");
         assert_ne!(alias, "du p");
 
-        let from_aliases = build_canonical_openai_tools_from_aliases(&tools, aliases.clone(), true, true);
+        let from_aliases = build_canonical_openai_tools_from_aliases(aliases.clone(), true);
         let names = |tools: &[Value]| tools.iter().map(|tool| tool["function"]["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
         assert_eq!(names(&from_aliases.tools), refact_python_catalog::provider_native_tool_names().collect::<Vec<_>>());
 
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let generated = build_canonical_openai_tools(gcx.clone(), &tools, false, true).await;
+        let generated = build_canonical_openai_tools(&tools, true);
         assert_eq!(generated.tools, from_aliases.tools);
         assert_eq!(generated.alias_registry.get_alias("du p"), Some(alias.as_str()));
 
-        let unsupported = build_canonical_openai_tools_from_aliases(&tools, aliases, true, false);
+        let unsupported = build_canonical_openai_tools_from_aliases(aliases, false);
         assert!(unsupported.tools.is_empty());
         assert_eq!(unsupported.alias_registry.get_alias("du p"), Some(alias.as_str()));
-        let unsupported = build_canonical_openai_tools(gcx, &tools, true, false).await;
+        let unsupported = build_canonical_openai_tools(&tools, false);
         assert!(unsupported.tools.is_empty());
         assert!(unsupported.alias_registry.get_alias("du p").is_none());
     }
@@ -1256,10 +1230,6 @@ mod tests {
             boost_reasoning: false,
             ..Default::default()
         }
-    }
-
-    fn plan_message(mode: &str, version: u32, content: &str) -> ChatMessage {
-        crate::chat::internal_roles::plan(mode, version, content, None)
     }
 
     #[test]
@@ -1496,23 +1466,15 @@ mod tests {
             .into_iter()
             .map(|t| t.tool_description())
             .collect::<Vec<_>>();
-        let initial =
-            select_canonical_openai_tools(gcx.clone(), &tools, false, true, None, false, &tools)
-                .await;
+        let initial = select_canonical_openai_tools(true, &tools);
         let bytes = serde_json::to_vec(&initial.tools).unwrap();
-        let frozen = FrozenRequestPrefix {
-            tools_canonical: Some(json!(initial.tools)),
-            ..Default::default()
-        };
         for tool in &mut tools {
             tool.description = format!(
                 "Changed date 2099-01-01 or MCP description: {}",
                 tool.description
             );
         }
-        let next =
-            select_canonical_openai_tools(gcx, &tools, false, true, Some(&frozen), false, &tools)
-                .await;
+        let next = select_canonical_openai_tools(true, &tools);
         assert_eq!(bytes, serde_json::to_vec(&next.tools).unwrap());
     }
 
@@ -1851,7 +1813,6 @@ mod tests {
                 prepend_system_prompt: false,
                 allow_at_commands: false,
                 allow_tool_prerun: false,
-                code_mode: true,
                 code_mode_execution_tools: Some(tools.clone()),
                 frozen_request_prefix: Some(FrozenRequestPrefix {
                     code_mode: true,
@@ -1895,34 +1856,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn code_mode_frozen_schema_requires_matching_full_canonical_schema() {
+    async fn python_only_execution_tools_still_send_the_full_canonical_schema() {
         use crate::tools::tools_description::Tool;
-        let gcx = crate::global_context::tests::make_test_gcx().await;
         let tools = [crate::tools::tool_python::ToolPython::default().tool_description()];
-        let current = crate::tools::tools_list::provider_tool_specs(true);
-        for (name, description) in [
-            ("python", "stale description"),
-            ("ask_questions", "stale description"),
-        ] {
-            let prefix = FrozenRequestPrefix {
-                code_mode: true,
-                tools_canonical: Some(
-                    json!([{"type":"function","function":{"name":name,"description":description}}]),
-                ),
-                ..Default::default()
-            };
-            let selected = select_canonical_openai_tools(
-                gcx.clone(),
-                &tools,
-                false,
-                true,
-                Some(&prefix),
-                true,
-                &tools,
-            )
-            .await;
-            assert_eq!(selected.tools, current);
-        }
+        let selected = select_canonical_openai_tools(true, &tools);
+        assert_eq!(selected.tools, crate::tools::tools_list::provider_tool_specs(true));
     }
 
     #[tokio::test]
@@ -1930,14 +1868,7 @@ mod tests {
         use crate::tools::tools_description::Tool;
         use refact_llm::adapter::{get_adapter, AdapterSettings};
 
-        let gcx = crate::global_context::tests::make_test_gcx().await;
         let tools = [crate::tools::tool_python::ToolPython::default().tool_description()];
-        let mut legacy = tools[0].clone().into_openai_style(false);
-        legacy["function"]["parameters"]["oneOf"] =
-            json!([{"required": ["code"]}, {"required": ["action"]}]);
-        legacy["function"]["parameters"]["properties"]["code"]["description"] = json!(
-            "Python 3 (Monty subset). Top-level await allowed. The last expression's value is returned."
-        );
         let settings = AdapterSettings {
             api_key: "test".into(),
             auth_token: String::new(),
@@ -1953,83 +1884,44 @@ mod tests {
             native_web_search_enabled: false,
             supports_cache_control: false,
         };
-        for code_mode in [true, false] {
-            let prefix = FrozenRequestPrefix {
-                code_mode,
-                tools_canonical: Some(json!([legacy.clone()])),
-                ..Default::default()
-            };
-            for frozen in [None, Some(&prefix)] {
-                let canonical = select_canonical_openai_tools(
-                    gcx.clone(),
-                    &tools,
-                    false,
-                    true,
-                    frozen,
-                    code_mode,
-                    &tools,
-                )
-                .await;
-                let mut req = LlmRequest::new(
-                    "test/claude".into(),
-                    vec![ChatMessage::new("user".into(), "hello".into())],
-                );
-                req.tools = Some(canonical.tools);
-                let body = get_adapter(WireFormat::AnthropicMessages)
-                    .build_http(&req, &settings)
-                    .unwrap()
-                    .body;
-                let tool = &body["tools"][0];
-                assert_eq!(tool["name"], "python");
-                let schema = &tool["input_schema"];
-                assert_eq!(schema["type"], "object");
-                assert_eq!(schema["properties"]["code"]["type"], "string");
-                assert_eq!(
-                    schema["properties"]["action"]["enum"],
-                    json!(["hard_restart"])
-                );
-                for keyword in ["oneOf", "allOf", "anyOf"] {
-                    assert!(
-                        schema.get(keyword).is_none(),
-                        "invalid root keyword {keyword}: {schema}; code_mode={code_mode}, frozen={}",
-                        frozen.is_some()
-                    );
-                }
-            }
+        let canonical = select_canonical_openai_tools(true, &tools);
+        let mut req = LlmRequest::new(
+            "test/claude".into(),
+            vec![ChatMessage::new("user".into(), "hello".into())],
+        );
+        req.tools = Some(canonical.tools);
+        let body = get_adapter(WireFormat::AnthropicMessages)
+            .build_http(&req, &settings)
+            .unwrap()
+            .body;
+        let tool = &body["tools"][0];
+        assert_eq!(tool["name"], "python");
+        let schema = &tool["input_schema"];
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["properties"]["code"]["type"], "string");
+        assert_eq!(
+            schema["properties"]["action"]["enum"],
+            json!(["hard_restart"])
+        );
+        for keyword in ["oneOf", "allOf", "anyOf"] {
+            assert!(
+                schema.get(keyword).is_none(),
+                "invalid root keyword {keyword}: {schema}"
+            );
         }
     }
 
     #[tokio::test]
-    async fn search_catalog_does_not_reuse_stale_frozen_schemas() {
+    async fn search_catalog_sends_the_provider_tool_specs() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let tools = crate::tools::tools_list::get_tools_for_mode(gcx.clone(), "agent", None)
             .await
             .into_iter()
             .map(|tool| tool.tool_description())
             .collect::<Vec<_>>();
-        let frozen = FrozenRequestPrefix {
-            tools_canonical: Some(json!([])),
-            ..Default::default()
-        };
-        let selected = select_canonical_openai_tools(
-            gcx.clone(),
-            &tools,
-            false,
-            true,
-            Some(&frozen),
-            false,
-            &tools,
-        )
-        .await;
+        let selected = select_canonical_openai_tools(true, &tools);
         assert_eq!(selected.tools, crate::tools::tools_list::provider_tool_specs(true));
-        let frozen = FrozenRequestPrefix {
-            tools_canonical: Some(
-                json!([{"type": "function", "function": {"name": "web_search"}}]),
-            ),
-            ..Default::default()
-        };
-        let selected =
-            select_canonical_openai_tools(gcx, &[], false, true, Some(&frozen), false, &[]).await;
+        let selected = select_canonical_openai_tools(true, &[]);
         assert!(!selected
             .tools
             .iter()

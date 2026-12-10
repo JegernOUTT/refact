@@ -47,7 +47,7 @@ pub(crate) fn invalidate_provider_caps(gcx: &GlobalContext) {
     crate::event_bus_core::metadata::changed(gcx);
 }
 use crate::providers::config::ProviderDefaults;
-use refact_core::provider_types::{ProjectModelDefaults, project_model_defaults_path};
+use refact_core::provider_types::ProjectModelDefaults;
 use crate::providers::config_store;
 use refact_providers::identity::{provider_identity_from_yaml, validate_provider_instance_id};
 use crate::providers::instance::ProviderInstance;
@@ -705,6 +705,7 @@ pub struct ProviderQuotaQuery {
     refresh: bool,
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 struct ProviderQuotaResponse {
     quota: ProviderQuotaSnapshot,
@@ -1193,18 +1194,6 @@ pub async fn handle_v1_provider_models(
     json_response(StatusCode::OK, &response)
 }
 
-pub async fn handle_v1_defaults_get(
-    State(app): State<AppState>,
-) -> Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    let config_dir = gcx.config_dir.clone();
-    let defaults = ProviderDefaults::load(&config_dir)
-        .await
-        .map_err(|e| ScratchError::new(StatusCode::UNPROCESSABLE_ENTITY, e))?;
-
-    json_response(StatusCode::OK, &defaults)
-}
-
 #[derive(Deserialize)]
 struct DefaultsUpdateRequest {
     #[serde(default)]
@@ -1362,37 +1351,6 @@ async fn project_defaults_root(gcx: Arc<GlobalContext>) -> Option<std::path::Pat
         .next()
 }
 
-pub async fn handle_v1_project_defaults_get(
-    State(app): State<AppState>,
-) -> Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    let Some(root) = project_defaults_root(gcx).await else {
-        return json_response(
-            StatusCode::OK,
-            &json!({
-                "project_available": false,
-                "project_root": Value::Null,
-                "path": Value::Null,
-                "defaults": ProjectModelDefaults::default(),
-            }),
-        );
-    };
-
-    let defaults = ProjectModelDefaults::load(&root)
-        .await
-        .map_err(|e| ScratchError::new(StatusCode::UNPROCESSABLE_ENTITY, e))?;
-
-    json_response(
-        StatusCode::OK,
-        &json!({
-            "project_available": true,
-            "project_root": root.to_string_lossy(),
-            "path": project_model_defaults_path(&root).to_string_lossy(),
-            "defaults": defaults,
-        }),
-    )
-}
-
 pub async fn handle_v1_project_defaults_update(
     State(app): State<AppState>,
     body_bytes: hyper::body::Bytes,
@@ -1420,13 +1378,6 @@ pub async fn handle_v1_project_defaults_update(
     invalidate_caps(gcx).await;
 
     json_response(StatusCode::OK, &json!({"success": true}))
-}
-
-// /v1/models endpoint - returns models grouped by type for frontend compatibility
-#[derive(Deserialize)]
-pub struct ModelsQueryParams {
-    #[serde(rename = "provider-name")]
-    provider_name: String,
 }
 
 #[derive(Serialize)]
@@ -1510,42 +1461,6 @@ pub fn models_projection(registry: &crate::providers::ProviderRegistry) -> impl 
         }
     }
     result
-}
-
-pub async fn handle_v1_models(
-    State(app): State<AppState>,
-    Query(params): Query<ModelsQueryParams>,
-) -> Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    validate_instance_id_for_http(&params.provider_name)?;
-    let registry = gcx.providers.read().await;
-
-    let provider: Box<dyn crate::providers::traits::ProviderTrait> =
-        if let Some(p) = registry.get(&params.provider_name) {
-            p.clone_box()
-        } else if let Some(p) = create_provider(&params.provider_name) {
-            p
-        } else {
-            return Err(ScratchError::new(
-                StatusCode::NOT_FOUND,
-                format!("Provider '{}' not found", params.provider_name),
-            ));
-        };
-
-    let runtime = provider
-        .build_runtime()
-        .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
-    let response = ModelsResponse {
-        chat_models: runtime
-            .chat_models
-            .iter()
-            .map(SimplifiedModel::from)
-            .collect(),
-        legacy: Default::default(),
-    };
-
-    json_response(StatusCode::OK, &response)
 }
 
 // ============================================================================
@@ -1819,14 +1734,6 @@ async fn openrouter_account_info_response(
     json_response(StatusCode::OK, &json!({"data": account_info}))
 }
 
-/// GET /v1/openrouter/account-info
-pub async fn handle_v1_openrouter_account_info(
-    State(app): State<AppState>,
-) -> Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    openrouter_account_info_response(gcx, "openrouter").await
-}
-
 pub async fn handle_v1_provider_account_info(
     State(app): State<AppState>,
     Path(params): Path<ProviderPathParams>,
@@ -1921,22 +1828,6 @@ pub async fn provider_health(
     value
         .map(Some)
         .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-}
-
-/// GET /v1/openrouter/health
-pub async fn handle_v1_openrouter_health(
-    State(app): State<AppState>,
-) -> Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    openrouter_health_response(gcx, "openrouter").await
-}
-
-/// GET /v1/google-gemini/health
-pub async fn handle_v1_google_gemini_health(
-    State(app): State<AppState>,
-) -> Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    google_gemini_health_response(gcx, "google_gemini").await
 }
 
 pub async fn handle_v1_provider_health(
@@ -2327,48 +2218,6 @@ fn strip_derived_fields(value: serde_yaml::Value) -> serde_yaml::Value {
     } else {
         value
     }
-}
-
-#[allow(dead_code)]
-async fn merge_provider_settings_preserving_secrets(
-    config_dir: &std::path::Path,
-    instance_id: &str,
-    base_provider: &str,
-    new_settings: serde_yaml::Value,
-) -> Result<serde_yaml::Value, ScratchError> {
-    let config_path = provider_file_path(config_dir, instance_id);
-
-    if !provider_file_exists(config_dir, instance_id) {
-        if supports_structured_command_credentials(base_provider) {
-            return merge_yaml_preserving_secrets_for_provider(
-                base_provider,
-                serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
-                new_settings,
-            )
-            .map_err(|e| ScratchError::new(StatusCode::UNPROCESSABLE_ENTITY, e));
-        }
-        return Ok(strip_masked_secrets(new_settings));
-    }
-
-    let content = tokio::fs::read_to_string(&config_path).await.map_err(|e| {
-        ScratchError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to read config: {}", e),
-        )
-    })?;
-
-    let existing: serde_yaml::Value = serde_yaml::from_str(&content).map_err(|e| {
-        ScratchError::new(
-            StatusCode::CONFLICT,
-            format!(
-                "Existing config is invalid YAML: {}. Fix manually or delete the file.",
-                e
-            ),
-        )
-    })?;
-
-    merge_yaml_preserving_secrets_for_provider(base_provider, existing, new_settings)
-        .map_err(|e| ScratchError::new(StatusCode::UNPROCESSABLE_ENTITY, e))
 }
 
 fn merge_yaml_preserving_secrets_for_provider(
@@ -5116,28 +4965,6 @@ fn stale_quota_fallback(
     Some(prior)
 }
 
-pub async fn handle_v1_provider_quota(
-    State(app): State<AppState>,
-    Path(params): Path<ProviderPathParams>,
-    Query(query): Query<ProviderQuotaQuery>,
-) -> Result<Response<Body>, ScratchError> {
-    validate_instance_id_for_http(&params.name)?;
-    let identity = resolve_provider_identity(&app.gcx, &params.name).await?;
-    let snapshot = provider_quota_cached(
-        app.gcx.clone(),
-        &identity.instance_id,
-        &identity.base_provider,
-        query.refresh,
-    )
-    .await;
-    json_response(
-        StatusCode::OK,
-        &ProviderQuotaResponse {
-            quota: snapshot,
-        },
-    )
-}
-
 pub async fn handle_v1_provider_quotas(
     State(app): State<AppState>,
     Query(query): Query<ProviderQuotaQuery>,
@@ -7307,52 +7134,6 @@ extra_headers:
         assert_eq!(settings["base_provider"], "github_copilot");
         assert_eq!(settings["oauth_tokens"]["access_token"], "***");
         assert!(!settings.to_string().contains("gho-alias-secret"));
-    }
-
-    async fn assert_remove_custom_model_clears_enabled_entry(
-        provider_name: &'static str,
-        provider: Box<dyn crate::providers::traits::ProviderTrait>,
-    ) {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let config_dir = gcx.config_dir.clone();
-        {
-            let mut registry = gcx.providers.write().await;
-            registry.add(provider);
-        }
-
-        handle_v1_provider_remove_custom_model_impl(
-            gcx.clone(),
-            provider_name,
-            hyper::body::Bytes::from(r#"{"model_id":"stale-custom"}"#),
-        )
-        .await
-        .unwrap();
-
-        let (enabled_models, has_custom_model) = {
-            let registry = gcx.providers.read().await;
-            let provider = registry.get(provider_name).unwrap();
-            (
-                provider.enabled_models().to_vec(),
-                provider.custom_models().contains_key("stale-custom"),
-            )
-        };
-        assert!(!enabled_models.iter().any(|model| model == "stale-custom"));
-        assert!(!has_custom_model);
-
-        let content = tokio::fs::read_to_string(provider_file_path(&config_dir, provider_name))
-            .await
-            .unwrap();
-        let yaml: serde_yaml::Value = serde_yaml::from_str(&content).unwrap();
-        assert!(yaml
-            .get("enabled_models")
-            .and_then(|value| value.as_sequence())
-            .map(|models| models.is_empty())
-            .unwrap_or(false));
-        assert!(yaml
-            .get("custom_models")
-            .and_then(|value| value.as_mapping())
-            .map(|models| models.is_empty())
-            .unwrap_or(false));
     }
 
     #[tokio::test]

@@ -48,7 +48,6 @@ pub const DELIVERY_LAG_MS: &str = "delivery_lag_ms";
 pub const DELIVERY_DUPLICATES: &str = "delivery_duplicates";
 pub const DELIVERY_EXPIRY: &str = "delivery_expiry";
 pub const ABANDONED_CLAIMS: &str = "abandoned_claims";
-pub const RECOVERY_DECISIONS: &str = "recovery_decisions";
 pub const CAUSAL_TRACE_COMPLETENESS: &str = "causal_trace_completeness";
 pub const CONTEXT_PAYLOAD_BYTES: &str = "context_payload_bytes";
 pub const DECISIONS: &str = "decisions";
@@ -680,13 +679,6 @@ pub fn record_delivery_expiry(reason: &str, expired: u64) {
 
 pub fn record_abandoned_claim(reason: &str) {
     count(ABANDONED_CLAIMS, vec![label("reason", reason.to_string())]);
-}
-
-pub fn record_recovery_decision(decision: &str) {
-    count(
-        RECOVERY_DECISIONS,
-        vec![label("decision", decision.to_string())],
-    );
 }
 
 /// A trace that lost an ancestor is a different fact from a whole one.

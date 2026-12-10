@@ -3485,37 +3485,6 @@ pub struct DiscoveredBoardAuthority {
     pub dependency_overrides: std::collections::BTreeMap<String, DependencyOverride>,
 }
 
-/// Read-only project-wide discovery served from the published board projection,
-/// so it never reopens every `board.yaml`. Metadata only: the ids it returns
-/// confer no authority over the cards they name.
-pub async fn discover_project_cards(
-    gcx: Arc<GlobalContext>,
-) -> Result<(Vec<DiscoveredCard>, bool), String> {
-    let project_dirs = get_project_dirs(gcx.clone()).await;
-    let root = project_dirs.first().ok_or("No workspace folder found")?;
-    let (rows, degraded) = gcx.work_boards.rows(root).await;
-    let mut cards = rows
-        .into_iter()
-        .filter_map(|row| {
-            Some(DiscoveredCard {
-                task_id: row.metadata.task_id?,
-                card_id: row.metadata.card_id?,
-                title: row.title,
-                column: row.metadata.runtime_status,
-                agent_chat_id: row.chat_id,
-                freshness: row.metadata.freshness,
-            })
-        })
-        .collect::<Vec<_>>();
-    cards.sort_by(|a, b| {
-        a.task_id
-            .cmp(&b.task_id)
-            .then_with(|| a.card_id.cmp(&b.card_id))
-    });
-    cards.dedup_by(|a, b| a.task_id == b.task_id && a.card_id == b.card_id);
-    Ok((cards, degraded))
-}
-
 /// Claim and role state for a single board. Metadata only; it grants nothing.
 pub async fn discover_board_authority(
     gcx: Arc<GlobalContext>,
@@ -4909,10 +4878,7 @@ mod tests {
         assert!(board.cards[0].agent_chat_id.is_some());
     }
     use super::*;
-    use refact_buddy_core::user_action::UserAction;
     use crate::tasks::types::{BoardCard, TaskBoard, TaskMeta, TaskStatus};
-    use chrono::Utc;
-    use serde_json::json;
 
     fn test_meta(task_id: &str, name: &str, updated_at: &str) -> TaskMeta {
         TaskMeta {

@@ -544,42 +544,6 @@ pub enum WorkInspectSelector {
     ProjectWorktrees,
 }
 
-/// `work_inspect` response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum WorkInspection {
-    Work {
-        row: WorkRow,
-        /// Direct children (subagents spawned by this work).
-        children: Vec<WorkRow>,
-    },
-    Files {
-        key: WorkKey,
-        declared_files: Vec<String>,
-        observed_files: Vec<String>,
-        /// Peers touching at least one of the same paths.
-        overlaps: Vec<FileOverlap>,
-        /// True when privacy withheld the file lists.
-        withheld: bool,
-    },
-    Worktree {
-        root: WorkRootRef,
-        rows: Vec<WorkRow>,
-    },
-    ProjectWorktrees {
-        project: String,
-        roots: Vec<WorkRootRef>,
-    },
-}
-
-/// Two work items competing for the same files.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileOverlap {
-    pub key: WorkKey,
-    pub state: WorkStateTag,
-    pub paths: Vec<String>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1562,13 +1562,15 @@ mod tests {
         .await
         .expect("worker did not finish")
         .unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            TOKENIZER_PARSE_PERMITS.acquire_many(2),
-        )
-        .await
-        .expect("worker did not release parse permit")
-        .unwrap();
+        drop(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                TOKENIZER_PARSE_PERMITS.acquire_many(2),
+            )
+            .await
+            .expect("worker did not release parse permit")
+            .unwrap(),
+        );
         assert!(
             permit_retained,
             "cancelling the waiter released the worker's permit"
@@ -1622,9 +1624,11 @@ mod tests {
         .await
         .expect("blocking worker did not exit")
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), lock.lock())
-            .await
-            .expect("model lease remained locked after worker exit");
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), lock.lock())
+                .await
+                .expect("model lease remained locked after worker exit"),
+        );
         drop(lock);
         drop(same_lock);
     }

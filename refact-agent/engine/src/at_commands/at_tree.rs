@@ -133,11 +133,6 @@ impl TreeNode {
         root
     }
 
-    pub fn build_relative(paths: &[PathBuf], base: &Path) -> Self {
-        let mut budget = BuildBudget::new(MAX_TREE_PATHS, None);
-        TreeNode::build_relative_with_budget(paths, base, &mut budget)
-    }
-
     pub fn build_relative_with_budget(
         paths: &[PathBuf],
         base: &Path,

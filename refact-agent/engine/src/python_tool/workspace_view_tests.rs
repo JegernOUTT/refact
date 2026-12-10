@@ -274,7 +274,7 @@ fn active_run_calls_total_uses_live_started_calls() {
 #[test]
 fn newest_eight_displays_across_runs_skip_unreadable_files() {
     let (_temp, ws) = fixture();
-    let mut write = |run: &str, started: u64, count: u32| {
+    let write = |run: &str, started: u64, count: u32| {
         let dir = ws.run_dir(run).join("displays");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(

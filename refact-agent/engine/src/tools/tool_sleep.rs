@@ -321,13 +321,6 @@ mod tests {
         args
     }
 
-    fn parse_error(args: HashMap<String, Value>) -> String {
-        match parse_sleep_request(&args) {
-            Ok(_) => panic!("expected parse_sleep_request to fail"),
-            Err(error) => error,
-        }
-    }
-
     #[test]
     fn duration_wait_accepts_more_than_one_hour() {
         let mut args = sleep_args(None, "long observation");

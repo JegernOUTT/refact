@@ -5,8 +5,6 @@ use uuid::Uuid;
 use crate::apps::context::{self, Ticket};
 use crate::call_validation::{ChatContent, ChatMessage, ContextFile};
 
-pub const APP_CONTEXT_MARKER: &str = "app_context";
-
 fn ids_of(command: &refact_chat_api::ChatCommand) -> Option<&[String]> {
     match command {
         refact_chat_api::ChatCommand::UserMessage {

@@ -463,7 +463,7 @@ async fn a_cold_b_bound_first_send_refuses_without_waiting_or_foreign_policy() {
         .await
         .expect("cold B first send waited for its held registry loader")
         .unwrap();
-    assert_refused_without_request(&provider, &session, GOVERNED_MODE).await;
+    assert_refused_without_request(&provider, &session).await;
 
     held.close();
     app.gcx.committed_registries.settle().await;

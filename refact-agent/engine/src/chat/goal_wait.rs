@@ -25,21 +25,6 @@ fn epoch_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn goal_wait_begin_event(wait: &GoalWait, at_ms: u64) -> ChatMessage {
-    let subject = wait.subject.label();
-    internal_roles::event(
-        EventSubkind::GoalPursuit,
-        GOAL_WAIT_SOURCE,
-        json!({
-            "kind": "waiting",
-            "subject": subject,
-            "deadline_ms": wait.deadline_ms,
-            "at_ms": at_ms,
-        }),
-        format!("Goal pursuit waiting on {subject}; no goal rounds until it settles."),
-    )
-}
-
 pub fn goal_wait_resume_event(wait: &GoalWait, resume: GoalWaitResume, at_ms: u64) -> ChatMessage {
     let subject = wait.subject.label();
     let (kind, text) = match resume {

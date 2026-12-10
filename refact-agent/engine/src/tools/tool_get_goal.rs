@@ -272,7 +272,6 @@ mod tests {
     use crate::chat::internal_roles;
     use crate::tools::tool_set_goal::ToolSetGoal;
     use crate::tools::tool_update_goal::ToolUpdateGoal;
-    use crate::tools::tools_list::get_tools_for_mode;
 
     #[tokio::test]
     async fn public_goal_read_preserves_live_status_usage_verdict_and_unlimited_budget() {

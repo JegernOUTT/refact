@@ -65,27 +65,6 @@ fn has_non_metadata_extra(message: &ChatMessage) -> bool {
         .any(|key| !key.starts_with('_') && key != "openai_response_id")
 }
 
-fn has_actual_assistant_output(message: &ChatMessage) -> bool {
-    (match &message.content {
-        ChatContent::SimpleText(text) => !text.is_empty(),
-        ChatContent::Multimodal(parts) => !parts.is_empty(),
-        ChatContent::ContextFiles(files) => !files.is_empty(),
-    }) || message
-        .reasoning_content
-        .as_ref()
-        .is_some_and(|text| !text.is_empty())
-        || message
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| !calls.is_empty())
-        || message
-            .thinking_blocks
-            .as_ref()
-            .is_some_and(|blocks| !blocks.is_empty())
-        || !message.citations.is_empty()
-        || !message.server_content_blocks.is_empty()
-}
-
 fn is_background_agent_terminal(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled" | "interrupted")
 }
@@ -1211,35 +1190,6 @@ impl ChatSession {
         true
     }
 
-    pub fn rollback_pending_question_registration(&mut self, tool_call_id: &str) -> bool {
-        let Some(index) = self.pending_questions.iter().position(|set| {
-            set.tool_call_id == tool_call_id && set.status == PendingQuestionStatus::Pending
-        }) else {
-            return false;
-        };
-        self.pending_questions.remove(index);
-        self.increment_version();
-        true
-    }
-
-    #[cfg(test)]
-    fn pending_questions_for_test() -> PendingQuestionSet {
-        PendingQuestionSet {
-            tool_call_id: "ask-1".to_string(),
-            questions: vec![PendingQuestion {
-                id: "proceed".to_string(),
-                question_type: "yes_no".to_string(),
-                text: "Proceed?".to_string(),
-                options: None,
-            }],
-            asked_at_ms: 1,
-            status: PendingQuestionStatus::Pending,
-            answers: Vec::new(),
-            resolution_id: None,
-            response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
-            response: None,
-        }
-    }
     pub fn add_background_process_cleanup_notice(&mut self, killed_count: usize) {
         self.add_message(background_process_cleanup_notice(killed_count));
     }
@@ -1391,8 +1341,6 @@ impl ChatSession {
             task_goal_verifier_revision: None,
             trajectory_committed_version: 0,
             trajectory_save_in_flight: false,
-            trajectory_save_task: None,
-            trajectory_writer_live: None,
             trajectory_save_queued: false,
             trajectory_save_mutex: Arc::new(AMutex::new(())),
             trajectory_commit_notify: Arc::new(Notify::new()),
@@ -1602,8 +1550,6 @@ impl ChatSession {
             task_goal_verifier_revision: None,
             trajectory_committed_version: 0,
             trajectory_save_in_flight: false,
-            trajectory_save_task: None,
-            trajectory_writer_live: None,
             trajectory_save_queued: false,
             trajectory_save_mutex: Arc::new(AMutex::new(())),
             trajectory_commit_notify: Arc::new(Notify::new()),
@@ -1722,11 +1668,6 @@ impl ChatSession {
     pub fn refresh_persistence_history(&mut self) {
         self.invalidate_ui_history();
         self.persistence_history = super::persistence::history::History::from_slice(&self.messages);
-    }
-
-    pub(crate) fn remove_persistence_message(&mut self, index: usize) {
-        self.invalidate_ui_history();
-        self.persistence_history.remove(index);
     }
 
     pub(crate) fn insert_persistence_message(&mut self, index: usize, message: &ChatMessage) {
@@ -2044,11 +1985,6 @@ impl ChatSession {
             graph: graph.clone(),
         });
         graph
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sub_goal_graph_reductions(&self) -> u64 {
-        self.sub_goal_graph_cache.reductions.load(Ordering::Relaxed)
     }
 
     pub(crate) fn invalidate_sub_goal_graph_cache(&self) {
@@ -3614,16 +3550,6 @@ impl ChatSession {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn record_sse_timing_for_test(
-        &self,
-        serialize_us: u64,
-        broadcast_us: u64,
-        size_bytes: u64,
-    ) {
-        self.record_sse_timing(serialize_us, broadcast_us, size_bytes, PerfOutcome::Success);
-    }
-
     pub(crate) fn record_command_queue_wait(&mut self, client_request_id: &str) {
         self.record_command_queue_wait_at(client_request_id, Instant::now());
     }
@@ -3701,6 +3627,7 @@ impl ChatSession {
         self.add_message_at_boundary(message);
     }
 
+    #[cfg(test)]
     pub(crate) fn try_add_event_at_boundary(
         &mut self,
         message: ChatMessage,
@@ -3842,11 +3769,6 @@ impl ChatSession {
         if self.post_tool_side_effects.is_empty() && ends_turn(self.runtime.state) {
             self.release_turn_only_state();
         }
-    }
-
-    pub fn clear_post_tool_side_effects(&mut self) {
-        self.post_tool_side_effects.clear();
-        self.touch();
     }
 
     /// True when the whole turn (assistant plus the multi-step tool loop) has
@@ -6162,7 +6084,7 @@ impl ChatSession {
 
     /// Compare and enqueue without waiting for a provider. A repeat call cannot enqueue a
     /// duplicate, and a changed publication, settings revision or conversation fails closed.
-    #[allow(dead_code)] // Consumed by the native recovery control-plane binding.
+    #[cfg(test)]
     pub(crate) fn retry_recoverable_reply(
         &mut self,
         gcx: &crate::global_context::GlobalContext,
@@ -6401,14 +6323,6 @@ impl ChatSession {
         custody: Option<refact_work_core::store::goals::GoalWorkCustody>,
     ) {
         self.project_goal_custody = custody;
-    }
-
-    pub(super) fn signal_priority_abort(&mut self) {
-        self.settings.get_mut().unwrap().cancel_prompt_hooks();
-        if let Some(budget) = &self.recovery_budget {
-            budget.cancel();
-        }
-        self.signal_stream_abort();
     }
 
     fn signal_stream_abort(&mut self) {
@@ -6744,7 +6658,6 @@ mod tests {
     use super::*;
     use crate::call_validation::{ChatToolCall, ChatToolFunction};
     use crate::chat::perf_diagnostics::{self, MemoryPerfSink, PerfClock, PerfRecorder};
-    use crate::chat::perf_telemetry::PerformanceTelemetry;
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;

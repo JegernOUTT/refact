@@ -35,7 +35,6 @@ use crate::privacy::{check_file_privacy, load_privacy_if_needed, FilePrivacyLeve
 use crate::tools::file_edit::auxiliary::{active_execution_scope, scoped_path_warnings};
 use crate::tools::command_checkout::{self, ValidatedCommandCheckout};
 use crate::tools::shell_gate;
-use crate::tools::tool_shell::exec_status_label;
 use crate::tools::tools_description::{
     json_schema_from_params, MatchConfirmDeny, Tool, ToolDesc, ToolSource, ToolSourceType,
 };
@@ -163,7 +162,7 @@ pub(crate) struct ProcessKillOutput {
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
-#[allow(dead_code)]
+#[allow(dead_code)] // Schema-only: the shell_service output union; the delegated tools build the variants' payloads.
 enum ShellServiceOutput {
     Start(ProcessStartOutput),
     Read(ProcessReadOutput),
@@ -701,7 +700,7 @@ impl Tool for ToolProcessRead {
                         DISK_READ_MAX_BYTES
                     ));
                 }
-                content.push_str(&format_disk_read_sections(&text, stream, &output_filter));
+                content.push_str(&format_disk_read_sections(&text, &output_filter));
             } else {
                 content.push_str(&format_read_sections(&read, stream, &output_filter));
             }
@@ -1940,11 +1939,7 @@ fn append_section(out: &mut String, title: &str, text: &str, output_filter: &Out
     }
 }
 
-fn format_disk_read_sections(
-    text: &str,
-    _selection: ProcessStreamSelection,
-    output_filter: &OutputFilter,
-) -> String {
+fn format_disk_read_sections(text: &str, output_filter: &OutputFilter) -> String {
     let mut out = String::new();
     append_section(&mut out, "combined", text, output_filter);
     out

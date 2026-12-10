@@ -1025,7 +1025,7 @@ fn goal_terminal_event(
 mod tests {
     use super::*;
     use crate::agents::execution::ExecutionState;
-    use crate::call_validation::{ChatContent, ChatMessage, ChatUsage};
+    use crate::call_validation::{ChatContent, ChatMessage};
 
     fn config() -> GoalNudgeConfig {
         GoalNudgeConfig {

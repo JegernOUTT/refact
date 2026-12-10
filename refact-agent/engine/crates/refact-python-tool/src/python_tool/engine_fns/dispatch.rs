@@ -1218,13 +1218,15 @@ impl NestedDispatcher {
             }
             Err(error) => format!("{error:?}"),
         };
+        let owner = c.ccx.lock().await.hook_activity_owner();
         let payload = HookPayload::new(
             &HookEvent::PostToolUse,
             c.chat_id.clone(),
             get_project_dir_string(c.app.clone()).await,
         )
         .with_tool(&format!("engine.{}", function.name), Some(masked(args)))
-        .with_tool_output(crate::python_tool::render::cut(&output_text, 64 * 1024));
+        .with_tool_output(crate::python_tool::render::cut(&output_text, 64 * 1024))
+        .credited_to(owner);
         match run_control_hooks(c.app.clone(), HookEvent::PostToolUse, payload).await {
             ControlVerdict::Deny(reason) => Some(reason),
             _ => None,

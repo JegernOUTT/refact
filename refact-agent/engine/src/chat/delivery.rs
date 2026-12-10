@@ -954,7 +954,6 @@ impl DeliveryWake {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app_state::EngineChatSessionFacade;
     use refact_runtime_api::ChatSessionFacade;
     use crate::call_validation::ChatMessage;
 

@@ -192,8 +192,3 @@ async fn notify_buddy(
         })
         .await;
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

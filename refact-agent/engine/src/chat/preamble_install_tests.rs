@@ -130,11 +130,7 @@ fn assert_mode_unavailable(reason: &str, mode: &str) {
 }
 
 /// The turn was refused before any provider request, with the removed-mode reason.
-async fn assert_refused_without_request(
-    provider: &Provider,
-    session: &Arc<AMutex<ChatSession>>,
-    _mode: &str,
-) {
+async fn assert_refused_without_request(provider: &Provider, session: &Arc<AMutex<ChatSession>>) {
     assert_eq!(
         provider.connections.load(Ordering::SeqCst),
         0,
@@ -696,7 +692,7 @@ async fn removed_mode_refuses_turn_before_any_provider_request() {
     .await;
     remove_mode(&app, &mode_file).await;
     finish(spawn_turn(&app, &session).await).await;
-    assert_refused_without_request(&provider, &session, VANISHING_MODE).await;
+    assert_refused_without_request(&provider, &session).await;
 }
 
 #[tokio::test]
@@ -2425,7 +2421,7 @@ pub(super) mod confirmed {
             live.thread.auto_enrichment_enabled = Some(false);
             live.thread.code_mode_enabled = Some(false);
             live.work_project_root = Some(root_path);
-            let mut pin = instant_settings::SendPin::admit(&live, "preamble-wire", [0; 32]);
+            let mut pin = instant_settings::SendPin::admit(&live, "preamble-wire");
             pin.refresh_before_preparation(&live, Ok(caps));
             pin.settings.committed_modes = Some(modes);
             live.attach_send_dispatch(pin);
@@ -2770,7 +2766,7 @@ pub(super) mod confirmed {
         let mut live = ChatSession::new(chat_id.clone());
         live.thread = receipt.thread.clone();
         live.work_project_root = receipt.effective_project_root.clone();
-        let mut send = instant_settings::SendPin::admit(&live, "confirmed-send", [0; 32]);
+        let mut send = instant_settings::SendPin::admit(&live, "confirmed-send");
         send.settings.draft_receipt = Some(receipt.clone());
         send.settings.committed_modes = live.select_send_modes(&app.gcx);
         send.refresh_before_preparation(&live, Ok(receipt.caps.clone()));
@@ -3167,7 +3163,7 @@ pub(super) mod confirmed {
         last.usage = Some(crate::call_validation::ChatUsage { prompt_tokens: 512, completion_tokens: 64, total_tokens: 576, ..Default::default() });
         let reply_id = last.message_id.clone();
         live.confirm_provider_usage(&reply_id);
-        let mut send = instant_settings::SendPin::admit(&live, "confirmed-overflow", [0; 32]);
+        let mut send = instant_settings::SendPin::admit(&live, "confirmed-overflow");
         send.settings.draft_receipt = Some(receipt.clone());
         send.settings.committed_modes = live.select_send_modes(&app.gcx);
         send.refresh_before_preparation(&live, Ok(receipt.caps.clone()));

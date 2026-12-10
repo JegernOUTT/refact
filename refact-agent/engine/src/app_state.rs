@@ -1301,8 +1301,7 @@ impl AppToolRegistry {
         });
     }
 
-    #[cfg(any(test, feature = "bench", feature = "test-support"))]
-    #[allow(dead_code)]
+    #[cfg(test)]
     async fn snapshot_for_mode_for_test(
         &self,
         mode: &str,
@@ -1312,8 +1311,7 @@ impl AppToolRegistry {
             .await
     }
 
-    #[cfg(any(test, feature = "bench", feature = "test-support"))]
-    #[allow(dead_code)]
+    #[cfg(test)]
     async fn snapshot_for_mode_with_scope_for_test(
         &self,
         mode: &str,
@@ -2223,7 +2221,7 @@ mod tests {
                 user.index
                     .tools
                     .iter()
-                    .filter(|t| (t.name == "app" || t.name.starts_with("app_")))
+                    .filter(|t| t.name == "app" || t.name.starts_with("app_"))
                     .count(),
                 10
             );
@@ -2231,7 +2229,7 @@ mod tests {
                 .index
                 .tools
                 .iter()
-                .any(|t| (t.name == "app" || t.name.starts_with("app_"))));
+                .any(|t| t.name == "app" || t.name.starts_with("app_")));
             let mutable = registry
                 .fresh_mutable_tools(
                     gcx.clone(),

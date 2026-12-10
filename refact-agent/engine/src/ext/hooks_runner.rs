@@ -68,6 +68,10 @@ pub struct HookPayload {
     pub user_prompt: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+    /// The Hooks-panel owner the engine captured when it started this invocation. Never sent to
+    /// hooks, and nothing in the payload (`session_id`, `project_dir`) stands in for it.
+    #[serde(skip)]
+    activity_owner: Option<HookActivityOwner>,
 }
 
 impl HookPayload {
@@ -82,7 +86,15 @@ impl HookPayload {
             tool_output: None,
             user_prompt: None,
             extra: HashMap::new(),
+            activity_owner: None,
         }
+    }
+
+    /// Credits this event to the owner the engine captured for the invocation; `None` keeps it
+    /// in the global hook log only.
+    pub fn credited_to(mut self, owner: Option<HookActivityOwner>) -> Self {
+        self.activity_owner = owner;
+        self
     }
 
     pub fn with_tool(mut self, name: &str, input: Option<serde_json::Value>) -> Self {
@@ -609,6 +621,181 @@ pub fn hook_activity() -> &'static HookActivityLog {
     HOOK_ACTIVITY.get_or_init(|| HookActivityLog::new(HOOK_ACTIVITY_CAPACITY))
 }
 
+/// The Hooks-panel owner of an engine-run hook event: a snapshot of the scope binding of the chat
+/// owner that started the invocation, taken from that owner's own session before any hook runs.
+/// A request cannot supply one: it is never serialized or deserialized and only core builds it.
+/// An event without an owner (the stateless `/v1/tools-execute` path among them) is recorded in
+/// the global hook log only. Turning the snapshot into a project reads the filesystem, so it waits
+/// until a record is credited to a panel and happens once, shared by every clone.
+#[derive(Clone, Debug)]
+pub struct HookActivityOwner(Arc<CapturedOwner>);
+
+#[derive(Debug)]
+struct CapturedOwner {
+    scope: crate::yaml_configs::mode_scope::ScopeBinding,
+    project: OnceLock<Option<String>>,
+    #[cfg(test)]
+    resolutions: std::sync::atomic::AtomicUsize,
+}
+
+impl HookActivityOwner {
+    /// Snapshots the scope binding of the engine's own session (taken under its lock). Nothing is
+    /// resolved here.
+    pub(crate) fn capture(scope: crate::yaml_configs::mode_scope::ScopeBinding) -> Self {
+        Self(Arc::new(CapturedOwner {
+            scope,
+            project: OnceLock::new(),
+            #[cfg(test)]
+            resolutions: Default::default(),
+        }))
+    }
+
+    /// The owner's project: its scope resolved (a worktree in the project it is registered to) and
+    /// normalized as the workspace's project dirs are. Resolved on first use, once for all clones.
+    fn project(&self, gcx: &crate::global_context::GlobalContext) -> Option<&str> {
+        self.0
+            .project
+            .get_or_init(|| {
+                #[cfg(test)]
+                self.0.resolutions.fetch_add(1, Ordering::Relaxed);
+                let scope = self.0.scope.resolve(gcx);
+                let mappings =
+                    crate::files_correction::registered_worktree_path_mappings(&gcx.cache_dir);
+                normalized_root(scope.root()?, &mappings)
+            })
+            .as_deref()
+    }
+
+    /// How many times this owner, with all its clones, resolved its project.
+    #[cfg(test)]
+    pub(crate) fn resolutions(&self) -> usize {
+        self.0.resolutions.load(Ordering::Relaxed)
+    }
+
+    /// The project a credited record of this owner goes to, resolving it as that record would.
+    #[cfg(test)]
+    pub(crate) fn resolved_project(
+        &self,
+        gcx: &crate::global_context::GlobalContext,
+    ) -> Option<String> {
+        self.project(gcx).map(str::to_owned)
+    }
+}
+
+fn normalized_root(
+    root: &Path,
+    mappings: &[crate::files_correction::RegisteredWorktreePathMapping],
+) -> Option<String> {
+    crate::files_correction::normalize_path_for_unscoped_root_selection(root, mappings)
+        .map(|root| root.to_string_lossy().into_owned())
+}
+
+/// The hooks whose answers count in `project`'s panel: a global hook's for any project, a project
+/// hook's only in its own root (a worktree of it included). `load_mappings` reads the worktree
+/// mappings; it runs only when a project hook ran, and each distinct root is normalized once.
+fn counted_hooks(
+    configs: &[HookConfig],
+    project: &str,
+    load_mappings: impl Fn() -> crate::files_correction::WorktreePathMappings,
+) -> Vec<usize> {
+    let mut mappings = None;
+    let mut roots: HashMap<&Path, bool> = HashMap::new();
+    (0..configs.len())
+        .filter(|&i| match &configs[i].source {
+            CommandSource::ProjectClaude(root) | CommandSource::ProjectRefact(root) => {
+                *roots.entry(root.as_path()).or_insert_with(|| {
+                    let mappings = mappings.get_or_insert_with(&load_mappings);
+                    normalized_root(root, mappings).as_deref() == Some(project)
+                })
+            }
+            _ => true,
+        })
+        .collect()
+}
+
+/// Records an event no hook answered (a recursion stop) in the global hook log and in its
+/// owner's catalog.
+fn record_event_activity(
+    app: &AppState,
+    owner: Option<&HookActivityOwner>,
+    record: HookActivityRecord,
+) {
+    if let Some(project) = owner.and_then(|owner| owner.project(&app.gcx)) {
+        crate::ext::hooks_catalog::record_hook_activity(&app.gcx, project, record.clone());
+    }
+    hook_activity().record(record);
+}
+
+/// Records what the control hooks of one event answered: the folded verdict in the global hook
+/// log, and in the owner's catalog only the hooks that count there, with the verdict they reach.
+/// A verdict no hook decided (the engine refusing a stale prompt-hook pass) is the owner's own.
+fn record_control_activity(
+    app: &AppState,
+    owner: Option<&HookActivityOwner>,
+    event: &HookEvent,
+    tool: Option<&str>,
+    configs: &[HookConfig],
+    outcomes: &[ControlOutcome],
+    trusted: &[String],
+    decision: &ControlDecision,
+) {
+    let engine_verdict =
+        decision.decided_by.is_none() && !matches!(decision.verdict, ControlVerdict::Allow);
+    let credited = owner
+        .filter(|_| !configs.is_empty() || engine_verdict)
+        .and_then(|owner| owner.project(&app.gcx));
+    if let Some(project) = credited {
+        let counted = counted_hooks(configs, project, || {
+            crate::files_correction::registered_worktree_path_mappings(&app.gcx.cache_dir)
+        });
+        if !counted.is_empty() || engine_verdict {
+            let configs: Vec<HookConfig> = counted.iter().map(|&i| configs[i].clone()).collect();
+            let outcomes: Vec<ControlOutcome> =
+                counted.iter().map(|&i| outcomes[i].clone()).collect();
+            let decision = if engine_verdict {
+                ControlDecision {
+                    verdict: decision.verdict.clone(),
+                    decided_by: None,
+                }
+            } else {
+                resolve_control_decision(&outcomes)
+            };
+            let record = control_activity(event, tool, &configs, &outcomes, trusted, &decision);
+            crate::ext::hooks_catalog::record_hook_activity(&app.gcx, project, record);
+        }
+    }
+    hook_activity().record(control_activity(event, tool, configs, outcomes, trusted, decision));
+}
+
+/// Records what the observation hooks of one event did: all of it in the global hook log, and in
+/// the owner's catalog only the hooks that count there.
+fn record_observation_activity(
+    app: &AppState,
+    owner: Option<&HookActivityOwner>,
+    event: &HookEvent,
+    tool: Option<&str>,
+    configs: &[HookConfig],
+    outcomes: &[ObservationOutcome],
+    trusted: &[String],
+) {
+    let credited = owner
+        .filter(|_| !configs.is_empty())
+        .and_then(|owner| owner.project(&app.gcx));
+    if let Some(project) = credited {
+        let counted = counted_hooks(configs, project, || {
+            crate::files_correction::registered_worktree_path_mappings(&app.gcx.cache_dir)
+        });
+        if !counted.is_empty() {
+            let configs: Vec<HookConfig> = counted.iter().map(|&i| configs[i].clone()).collect();
+            let outcomes: Vec<ObservationOutcome> =
+                counted.iter().map(|&i| outcomes[i].clone()).collect();
+            let record = observation_activity(event, tool, &configs, &outcomes, trusted);
+            crate::ext::hooks_catalog::record_hook_activity(&app.gcx, project, record);
+        }
+    }
+    hook_activity().record(observation_activity(event, tool, configs, outcomes, trusted));
+}
+
 /// Drops the compiled hooks so the next tool call reads the hooks files again.
 pub async fn invalidate_hooks_cache() {
     if let Some(cache) = HOOKS_CACHE.get() {
@@ -1014,20 +1201,6 @@ pub async fn get_project_dir_string(app: AppState) -> String {
         .unwrap_or_default()
 }
 
-pub fn is_global_source(source: &CommandSource) -> bool {
-    matches!(
-        source,
-        CommandSource::GlobalClaude | CommandSource::GlobalRefact
-    )
-}
-
-pub fn is_project_source(source: &CommandSource) -> bool {
-    matches!(
-        source,
-        CommandSource::ProjectClaude(_) | CommandSource::ProjectRefact(_)
-    )
-}
-
 /// Whether a hook from `source` is allowed to run. Global hooks always run.
 /// Project hooks run only when their project root is listed in
 /// `hooks.trusted_projects`, so trusting one repository never trusts another.
@@ -1169,10 +1342,6 @@ impl PromptHookCancellation {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.token.is_cancelled()
-    }
-
-    pub(crate) async fn cancelled(&self) {
-        self.token.cancelled().await;
     }
 }
 
@@ -2261,7 +2430,11 @@ where
         return Err(PromptHookCheck::Stale);
     }
     if let Err(error) = check_hook_recursion(&event, payload.depth, limits.max_recursion_depth) {
-        hook_activity().record(recursion_activity(&event, None, &error));
+        record_event_activity(
+            &app,
+            payload.activity_owner.as_ref(),
+            recursion_activity(&event, None, &error),
+        );
         return Ok(ControlVerdict::Deny(error.to_string()));
     }
     payload.project_dir.clone_from(&view.project);
@@ -2326,14 +2499,16 @@ where
             };
         }
     }
-    hook_activity().record(control_activity(
+    record_control_activity(
+        &app,
+        payload.activity_owner.as_ref(),
         &event,
         None,
         &configs,
         &outcomes,
         &view.config.trusted_projects,
         &decision,
-    ));
+    );
     Ok(decision.verdict)
 }
 
@@ -2390,11 +2565,11 @@ async fn run_control_hooks_with_decider(
     let limits = HookLimits::from(&config);
     if let Err(error) = check_hook_recursion(&event, payload.depth, limits.max_recursion_depth) {
         tracing::warn!("hooks_runner: {}", error);
-        hook_activity().record(recursion_activity(
-            &event,
-            payload.tool_name.as_deref(),
-            &error,
-        ));
+        record_event_activity(
+            &app,
+            payload.activity_owner.as_ref(),
+            recursion_activity(&event, payload.tool_name.as_deref(), &error),
+        );
         return (ControlVerdict::Deny(error.to_string()), None);
     }
     let shutdown = app.gcx.shutdown.clone();
@@ -2424,14 +2599,16 @@ async fn run_control_hooks_with_decider(
         .iter()
         .map(|hook| hook.config.clone())
         .collect();
-    hook_activity().record(control_activity(
+    record_control_activity(
+        &app,
+        payload.activity_owner.as_ref(),
         &event,
         tool_name.as_deref(),
         &configs,
         &outcomes,
         &config.trusted_projects,
         &decision,
-    ));
+    );
     let decided_by = decision
         .decided_by
         .and_then(|index| configs.get(index))
@@ -2445,6 +2622,18 @@ pub async fn apply_permission_decision(
     project_dir: String,
     request: PermissionDecisionRequest,
 ) -> PermissionDecisionResult {
+    apply_credited_permission_decision(app, None, session_id, project_dir, request).await
+}
+
+/// `apply_permission_decision` for a decision the engine made for its own chat, credited to the
+/// owner it captured for that chat.
+pub(crate) async fn apply_credited_permission_decision(
+    app: AppState,
+    owner: Option<HookActivityOwner>,
+    session_id: String,
+    project_dir: String,
+    request: PermissionDecisionRequest,
+) -> PermissionDecisionResult {
     if !app.gcx.hooks_config.enabled {
         return PermissionDecisionResult {
             accepted: request.accepted,
@@ -2453,7 +2642,8 @@ pub async fn apply_permission_decision(
     }
     let event = HookEvent::PermissionDecision;
     let mut payload = HookPayload::new(&event, session_id, project_dir)
-        .with_tool(&request.tool_name, Some(request.tool_input));
+        .with_tool(&request.tool_name, Some(request.tool_input))
+        .credited_to(owner);
     payload.extra.insert(
         "decision".into(),
         serde_json::json!(if request.accepted {
@@ -2527,11 +2717,11 @@ pub async fn run_observation_hooks(
     let limits = HookLimits::from(&config);
     if let Err(error) = check_hook_recursion(&event, payload.depth, limits.max_recursion_depth) {
         tracing::warn!("hooks_runner: {}", error);
-        hook_activity().record(recursion_activity(
-            &event,
-            payload.tool_name.as_deref(),
-            &error,
-        ));
+        record_event_activity(
+            &app,
+            payload.activity_owner.as_ref(),
+            recursion_activity(&event, payload.tool_name.as_deref(), &error),
+        );
         return vec![ObservationOutcome::Skipped(error.to_string())];
     }
     let shutdown = app.gcx.shutdown.clone();
@@ -2561,13 +2751,15 @@ pub async fn run_observation_hooks(
         .iter()
         .map(|hook| hook.config.clone())
         .collect();
-    hook_activity().record(observation_activity(
+    record_observation_activity(
+        &app,
+        payload.activity_owner.as_ref(),
         &event,
         tool_name.as_deref(),
         &configs,
         &outcomes,
         &config.trusted_projects,
-    ));
+    );
     outcomes
 }
 
@@ -6176,6 +6368,37 @@ mod tests {
         let compiled = compile_hooks(configs);
         assert_eq!(compiled.len(), 1);
         assert_eq!(compiled[0].config.command, "cmd2");
+    }
+
+    #[test]
+    fn counted_hooks_read_worktree_mappings_only_for_a_project_hook_and_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let (own, other) = (base.join("own"), base.join("other"));
+        for dir in [&own, &other] {
+            fs::create_dir(dir).unwrap();
+        }
+        let project = own.to_string_lossy().into_owned();
+        let loads = std::sync::atomic::AtomicUsize::new(0);
+        let load = || {
+            loads.fetch_add(1, Ordering::Relaxed);
+            crate::files_correction::WorktreePathMappings::default()
+        };
+        let hook = |source| HookConfig {
+            source,
+            ..make_hook_config(HookEvent::PreToolUse, None, "hook")
+        };
+        let global = [hook(CommandSource::GlobalRefact), hook(CommandSource::GlobalClaude)];
+        assert_eq!(counted_hooks(&global, &project, load), [0, 1]);
+        assert_eq!(loads.load(Ordering::Relaxed), 0, "global hooks need no mappings");
+        let mixed = [
+            hook(CommandSource::GlobalRefact),
+            hook(CommandSource::ProjectRefact(own.clone())),
+            hook(CommandSource::ProjectClaude(own.clone())),
+            hook(CommandSource::ProjectRefact(other.clone())),
+        ];
+        assert_eq!(counted_hooks(&mixed, &project, load), [0, 1, 2]);
+        assert_eq!(loads.load(Ordering::Relaxed), 1, "read once for all the project hooks");
     }
 
     #[tokio::test]

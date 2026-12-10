@@ -37,29 +37,10 @@ fn clear_oauth_failure(instance_id: &str) -> bool {
 }
 
 #[cfg(test)]
-fn oauth_failed_instance_count_for_test() -> usize {
-    OAUTH_FAILED_INSTANCES
-        .lock()
-        .map(|failures| failures.len())
-        .unwrap_or(0)
-}
-
-#[cfg(test)]
 fn clear_refresh_tracking_for_test() {
     if let Ok(mut failures) = OAUTH_FAILED_INSTANCES.lock() {
         failures.clear();
     }
-}
-
-#[cfg(test)]
-fn collect_oauth_refresh_instances_for_base(
-    providers: Vec<(String, String)>,
-    base_provider: &str,
-) -> Vec<String> {
-    providers
-        .into_iter()
-        .filter_map(|(instance_id, base)| (base == base_provider).then_some(instance_id))
-        .collect()
 }
 
 #[derive(Clone)]
@@ -499,6 +480,7 @@ async fn prepare_oauth_receipt(
         .ok_or(unavailable)
 }
 
+#[cfg(test)]
 pub(crate) async fn refresh_oauth_model_for_retry(
     gcx: &Arc<GlobalContext>,
     model: &BaseModelRecord,

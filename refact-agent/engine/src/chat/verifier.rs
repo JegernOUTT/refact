@@ -2432,7 +2432,7 @@ pub mod test_support {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::chat::evidence::{gate_outcome_for_verdicts, specs_from_card, EvidenceVerdict};
+    use crate::chat::evidence::{gate_outcome_for_verdicts, EvidenceVerdict};
     use crate::tasks::types::{FinalReport, ScopeGuardMode, TaskBoard, TaskMeta, TaskStatus};
 
     fn run_in_isolated_verifier_process(test_name: &str) -> bool {

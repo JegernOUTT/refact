@@ -1,7 +1,6 @@
 use axum::extract::Path as AxumPath;
 use axum::extract::State;
 use axum::http::{Response, StatusCode};
-use futures::FutureExt;
 use hyper::Body;
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use refact_chat_api::FrozenRequestPrefix;
@@ -9,7 +8,7 @@ use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs;
@@ -329,13 +328,6 @@ const TRAJECTORY_META_TITLE_MAX_CHARS: usize = 120;
 pub const TRAJECTORY_LABEL_MAX_CHARS: usize = TRAJECTORY_META_TITLE_MAX_CHARS;
 
 pub use refact_chat_history::trajectory_event::TrajectoryEvent;
-
-fn rollout_switch_enabled<F>(cache: &OnceLock<bool>, read: F) -> bool
-where
-    F: FnOnce() -> bool,
-{
-    *cache.get_or_init(read)
-}
 
 pub fn trajectory_watcher_self_write_rollout_enabled() -> bool {
     trajectory_watcher_self_write_rollout_enabled_for(
@@ -734,23 +726,6 @@ fn clear_all_trajectory_self_writes() {
         .clear();
 }
 
-pub async fn get_session_state_for_chat(
-    sessions: &SessionsMap,
-    chat_id: &str,
-) -> (String, Option<String>) {
-    let session_arc = sessions.read().await.get(chat_id).cloned();
-    match session_arc {
-        Some(arc) => {
-            let session = arc.lock().await;
-            (
-                session.runtime.state.to_string(),
-                session.runtime.error.clone(),
-            )
-        }
-        None => (SessionState::Idle.to_string(), None),
-    }
-}
-
 async fn get_session_runtime_for_trajectory_source(
     sessions: &SessionsMap,
     chat_id: &str,
@@ -845,11 +820,9 @@ pub struct TrajectoryData {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct TrajectoryListData {
-    pub(crate) id: String,
-    pub(crate) updated_at: String,
     pub(crate) mode: Option<String>,
     #[serde(flatten)]
     pub(crate) extra: serde_json::Map<String, serde_json::Value>,
@@ -2183,53 +2156,6 @@ pub fn new_legacy_incomplete_frozen_request_prefix(
     }
 }
 
-#[cfg(test)]
-async fn persist_frozen_prefix(
-    gcx: Arc<GlobalContext>,
-    chat_id: &str,
-    frozen_request_prefix: FrozenRequestPrefix,
-) -> Result<(), String> {
-    validate_trajectory_id(chat_id).map_err(|e| e.message)?;
-    let Some(file_path) = find_trajectory_or_buddy_path(gcx.clone(), chat_id).await else {
-        return Ok(());
-    };
-
-    let content = tokio::fs::read_to_string(&file_path)
-        .await
-        .map_err(|e| format!("Failed to read trajectory: {}", e))?;
-    let json_result = tokio::task::spawn_blocking(move || {
-        let mut trajectory = serde_json::from_str::<serde_json::Value>(&content)
-            .map_err(|e| format!("Failed to parse trajectory: {}", e))?;
-        if trajectory
-            .get("frozen_request_prefix")
-            .is_some_and(|value| !value.is_null())
-        {
-            return Ok(None);
-        }
-        trajectory["frozen_request_prefix"] =
-            serde_json::to_value(frozen_request_prefix).map_err(|e| e.to_string())?;
-        trajectory["updated_at"] = serde_json::Value::String(chrono::Utc::now().to_rfc3339());
-        serde_json::to_string_pretty(&trajectory)
-            .map(Some)
-            .map_err(|e| format!("Failed to serialize trajectory: {}", e))
-    })
-    .await
-    .map_err(|e| format!("Trajectory prefix persistence task failed: {}", e))??;
-    let Some(json) = json_result else {
-        return Ok(());
-    };
-
-    let tmp_path = unique_trajectory_tmp_path(&file_path);
-    atomic_write_json_with_tmp_path(
-        &file_path,
-        &tmp_path,
-        Ok(json),
-        Some("Failed to write trajectory"),
-        Some(TrajectorySourceIdentity::Normal),
-    )
-    .await
-}
-
 pub fn ensure_frozen_prefix(
     session: &mut ChatSession,
     system_prompt: Option<String>,
@@ -3201,17 +3127,6 @@ fn trajectory_physical_writes_for_chat(chat_id: &str) -> usize {
         .get(chat_id)
         .copied()
         .unwrap_or(0)
-}
-
-#[cfg(test)]
-fn reset_test_trajectory_watcher_task() {
-    let mut guard = TRAJECTORY_WATCHER_TASK
-        .get_or_init(|| StdMutex::new(None))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(handle) = guard.take() {
-        handle.abort();
-    }
 }
 
 fn is_known_trajectory_top_level_key(key: &str) -> bool {
@@ -5080,7 +4995,7 @@ pub async fn save_initial_task_chat(
         empty_prompt_governance: None,
     };
 
-    match persist_trajectory_snapshot(gcx, snapshot, None, false, None, creation, None).await? {
+    match persist_trajectory_snapshot(gcx, snapshot, false, None, creation, None).await? {
         Some(publication) => publication.publish().await,
         None => Ok(()),
     }
@@ -5231,7 +5146,7 @@ pub async fn save_new_continuation_snapshot(
     destination_dir: Option<&Path>,
 ) -> Result<(), String> {
     let empty_pin = TrajectoryDiskPin { path: None, stamp: None };
-    persist_trajectory_snapshot(gcx, snapshot, None, false, Some(&empty_pin), None, destination_dir)
+    persist_trajectory_snapshot(gcx, snapshot, false, Some(&empty_pin), None, destination_dir)
         .await?
         .ok_or("Continuation destination has no snapshot")?
         .publish()
@@ -5250,7 +5165,6 @@ pub(crate) async fn stage_transition(
     let publication = persist_trajectory_snapshot(
         gcx,
         snapshot,
-        None,
         false,
         Some(&empty_pin),
         Some(INACTIVE_TRANSITION),
@@ -5277,7 +5191,7 @@ pub(crate) async fn activate_transition(
     pin: &TrajectoryDiskPin,
     destination_dir: Option<&Path>,
 ) -> Result<(), String> {
-    persist_trajectory_snapshot(gcx, snapshot, None, false, Some(pin), None, destination_dir)
+    persist_trajectory_snapshot(gcx, snapshot, false, Some(pin), None, destination_dir)
         .await?
         .ok_or("Transition destination has no snapshot")?
         .publish()
@@ -5411,7 +5325,7 @@ pub async fn save_trajectory_snapshot(
         Some(&snapshot.chat_id),
         None,
     );
-    let result = save_trajectory_snapshot_inner(gcx, snapshot, None).await;
+    let result = save_trajectory_snapshot_inner(gcx, snapshot).await;
     span.finish(
         if result.is_ok() {
             PerfOutcome::Success
@@ -5424,14 +5338,6 @@ pub async fn save_trajectory_snapshot(
         None,
     );
     result
-}
-
-#[derive(Default)]
-struct DetachedTrajectoryWriteCache {
-    backing_path: Option<PathBuf>,
-    existing_metadata: Option<Arc<serde_json::Map<String, serde_json::Value>>>,
-    source: Option<TrajectorySourceIdentity>,
-    backing_stamp: Option<TrajectoryFileStamp>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -5540,10 +5446,6 @@ async fn trajectory_file_stamp(path: &Path) -> Option<TrajectoryFileStamp> {
     })
 }
 
-async fn trajectory_stamp_matches(path: &Path, expected: &TrajectoryFileStamp) -> bool {
-    trajectory_file_stamp(path).await.as_ref() == Some(expected)
-}
-
 /// A backing file pin for explicit operations on a saved trajectory.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TrajectoryDiskPin {
@@ -5645,22 +5547,19 @@ fn cache_written_trajectory_metadata(
     chat_id: &str,
     trajectory: &serde_json::Value,
     stamp: Option<TrajectoryFileStamp>,
-) -> Option<(
-    TrajectoryFileStamp,
-    Arc<serde_json::Map<String, serde_json::Value>>,
-)> {
-    let metadata = Arc::new(preservable_trajectory_metadata(trajectory.as_object()?));
-    let stamp = stamp?;
+) {
+    let (Some(trajectory), Some(stamp)) = (trajectory.as_object(), stamp) else {
+        return;
+    };
     store_trajectory_metadata_cache_entry(
         path,
         TrajectoryMetadataCacheEntry {
             chat_id: chat_id.to_string(),
-            metadata: metadata.clone(),
-            stamp: stamp.clone(),
+            metadata: Arc::new(preservable_trajectory_metadata(trajectory)),
+            stamp,
             last_access: 0,
         },
     );
-    Some((stamp, metadata))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -6019,7 +5918,6 @@ async fn wait_for_test_snapshot_prepared(path: &Path) {
 async fn persist_trajectory_snapshot_file(
     gcx: Arc<GlobalContext>,
     snapshot: &TrajectorySnapshot,
-    write_cache: Option<&Arc<AMutex<DetachedTrajectoryWriteCache>>>,
     existing_no_meta_path: Option<PathBuf>,
     source: TrajectorySourceIdentity,
     trajectory: serde_json::Value,
@@ -6040,7 +5938,6 @@ async fn persist_trajectory_snapshot_file(
         match persist_trajectory_snapshot_file_coordinated(
             gcx.clone(),
             snapshot,
-            write_cache,
             existing_no_meta_path.clone(),
             source.clone(),
             trajectory.clone(),
@@ -6062,7 +5959,7 @@ async fn persist_trajectory_snapshot_file(
     Err("Trajectory changed during all four snapshot commit attempts".into())
 }
 
-type SavedSnapshotFile = (PathBuf, String, Value, [u8; 32], Option<[u8; 32]>);
+type SavedSnapshotFile = (PathBuf, String, Value, [u8; 32]);
 
 enum SnapshotPersistAttempt {
     Saved(SavedSnapshotFile),
@@ -6072,7 +5969,6 @@ enum SnapshotPersistAttempt {
 async fn persist_trajectory_snapshot_file_coordinated(
     gcx: Arc<GlobalContext>,
     snapshot: &TrajectorySnapshot,
-    write_cache: Option<&Arc<AMutex<DetachedTrajectoryWriteCache>>>,
     existing_no_meta_path: Option<PathBuf>,
     source: TrajectorySourceIdentity,
     mut trajectory: serde_json::Value,
@@ -6087,38 +5983,7 @@ async fn persist_trajectory_snapshot_file_coordinated(
             .as_ref()
             .map(|meta| meta.task_id.as_str()),
     )?;
-    let cached_entry = if bound_task {
-        None
-    } else if let Some(write_cache) = write_cache {
-        let write_cache = write_cache.lock().await;
-        if write_cache.source.as_ref() == Some(&source) {
-            match (
-                write_cache.backing_path.clone(),
-                write_cache.existing_metadata.clone(),
-                write_cache.backing_stamp.clone(),
-            ) {
-                (Some(path), Some(metadata), Some(stamp)) => Some((path, metadata, stamp)),
-                _ => None,
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let cached_path_and_metadata = match cached_entry {
-        Some((path, metadata, stamp))
-            if metadata.get("id").and_then(|value| value.as_str())
-                == Some(snapshot.chat_id.as_str())
-                && trajectory_stamp_matches(&path, &stamp).await =>
-        {
-            Some((path, metadata, stamp))
-        }
-        _ => None,
-    };
-    let file_path_result = if let Some((path, _, _)) = cached_path_and_metadata.as_ref() {
-        Ok(path.clone())
-    } else if let Some(ref task_meta) = snapshot.task_meta {
+    let file_path_result = if let Some(ref task_meta) = snapshot.task_meta {
         safe_new_task_trajectory_file(gcx.clone(), task_meta, &snapshot.chat_id).await
     } else if snapshot.buddy_meta.is_some() {
         safe_new_buddy_trajectory_file(gcx.clone(), &snapshot.chat_id).await
@@ -6149,10 +6014,6 @@ async fn persist_trajectory_snapshot_file_coordinated(
         }
     };
     let observed_stamp = trajectory_file_stamp(&file_path).await;
-    // A replay/reopen would independently select the other copy. Do not admit to either.
-    let competing_backing = existing_no_meta_path
-        .as_ref()
-        .is_some_and(|path| path != &file_path);
     if expected.is_some_and(|pin| {
         pin.stamp != observed_stamp || pin.path.as_ref().is_some_and(|path| *path != file_path)
     }) {
@@ -6165,11 +6026,8 @@ async fn persist_trajectory_snapshot_file_coordinated(
         );
         return Ok(SnapshotPersistAttempt::Conflict);
     }
-    let existing_trajectory = match cached_path_and_metadata.and_then(|(_, metadata, stamp)| {
-        (Some(&stamp) == observed_stamp.as_ref()).then_some(metadata)
-    }) {
-        Some(existing_trajectory) => Some(existing_trajectory),
-        None => match cached_existing_trajectory_object(&file_path, &snapshot.chat_id).await {
+    let existing_trajectory =
+        match cached_existing_trajectory_object(&file_path, &snapshot.chat_id).await {
             Ok(existing_trajectory) => existing_trajectory,
             Err(error) => {
                 serialize_span.finish(
@@ -6181,8 +6039,7 @@ async fn persist_trajectory_snapshot_file_coordinated(
                 );
                 return Err(error);
             }
-        },
-    };
+        };
 
     let updated_at = chrono::Utc::now().to_rfc3339();
     trajectory["updated_at"] = serde_json::Value::String(updated_at.clone());
@@ -6207,15 +6064,11 @@ async fn persist_trajectory_snapshot_file_coordinated(
     let serialize_tmp_path = tmp_path.clone();
     let serialized = tokio::task::spawn_blocking(move || {
         let write_result = write_pretty_json_to_tmp_file(&serialize_tmp_path, &trajectory);
-        let history = write_result
-            .as_ref()
-            .ok()
-            .and_then(|_| history_digest(&trajectory["messages"]).ok());
-        (trajectory, write_result, history)
+        (trajectory, write_result)
     })
     .await;
-    let (trajectory, write_result, history) = match serialized {
-        Ok((trajectory, write_result, history)) => {
+    let (trajectory, write_result) = match serialized {
+        Ok((trajectory, write_result)) => {
             serialize_span.finish(
                 if write_result.is_ok() {
                     PerfOutcome::Success
@@ -6227,7 +6080,7 @@ async fn persist_trajectory_snapshot_file_coordinated(
                 Some(snapshot.version),
                 None,
             );
-            (trajectory, write_result, history)
+            (trajectory, write_result)
         }
         Err(error) => {
             serialize_span.finish(
@@ -6343,23 +6196,7 @@ async fn persist_trajectory_snapshot_file_coordinated(
     #[cfg(test)]
     wait_for_test_rename(&snapshot.chat_id).await;
 
-    let backing_stamp = cache_written_trajectory_metadata(
-        &file_path,
-        &snapshot.chat_id,
-        &trajectory,
-        backing_stamp,
-    );
-    if let Some(write_cache) = write_cache {
-        let mut write_cache = write_cache.lock().await;
-        if let Some((stamp, metadata)) = backing_stamp {
-            write_cache.backing_path = Some(file_path.clone());
-            write_cache.existing_metadata = Some(metadata);
-            write_cache.source = Some(source);
-            write_cache.backing_stamp = Some(stamp);
-        } else {
-            *write_cache = DetachedTrajectoryWriteCache::default();
-        }
-    }
+    cache_written_trajectory_metadata(&file_path, &snapshot.chat_id, &trajectory, backing_stamp);
 
     info!(
         "Saved trajectory for chat {} ({} messages) to {:?}",
@@ -6370,7 +6207,6 @@ async fn persist_trajectory_snapshot_file_coordinated(
         updated_at,
         trajectory,
         source_sha256,
-        history,
     )))
 }
 
@@ -6493,7 +6329,6 @@ async fn publish_trajectory_snapshot_updates(
     gcx: Arc<GlobalContext>,
     app: &AppState,
     snapshot: &TrajectorySnapshot,
-    _source: &TrajectorySourceIdentity,
     file_path: &Path,
     trajectory: serde_json::Value,
     source_sha256: [u8; 32],
@@ -6602,9 +6437,8 @@ async fn publish_trajectory_snapshot_updates(
 async fn save_trajectory_snapshot_inner(
     gcx: Arc<GlobalContext>,
     snapshot: TrajectorySnapshot,
-    write_cache: Option<Arc<AMutex<DetachedTrajectoryWriteCache>>>,
 ) -> Result<(), String> {
-    save_trajectory_snapshot_inner_options(gcx, snapshot, write_cache, true).await
+    save_trajectory_snapshot_inner_options(gcx, snapshot, true).await
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -6612,7 +6446,7 @@ pub async fn save_tool_refresh_snapshot(
     gcx: Arc<GlobalContext>,
     snapshot: TrajectorySnapshot,
 ) -> Result<(), String> {
-    save_trajectory_snapshot_inner_options(gcx, snapshot, None, false)
+    save_trajectory_snapshot_inner_options(gcx, snapshot, false)
         .await
         .map(|_| ())
 }
@@ -6622,11 +6456,9 @@ pub(crate) struct SnapshotPublication {
     gcx: Arc<GlobalContext>,
     app: AppState,
     snapshot: TrajectorySnapshot,
-    source: TrajectorySourceIdentity,
     file_path: PathBuf,
     trajectory: serde_json::Value,
     source_sha256: [u8; 32],
-    history: Option<[u8; 32]>,
     message_count: usize,
     metrics: Option<TrajectoryMetrics>,
     background_messages_json: Option<Vec<serde_json::Value>>,
@@ -6641,7 +6473,6 @@ impl SnapshotPublication {
             self.gcx,
             &self.app,
             &self.snapshot,
-            &self.source,
             &self.file_path,
             self.trajectory,
             self.source_sha256,
@@ -6672,13 +6503,11 @@ fn trajectory_save_needs_metrics(snapshot: &TrajectorySnapshot) -> bool {
 async fn save_trajectory_snapshot_inner_options(
     gcx: Arc<GlobalContext>,
     snapshot: TrajectorySnapshot,
-    write_cache: Option<Arc<AMutex<DetachedTrajectoryWriteCache>>>,
     allow_background_generation: bool,
 ) -> Result<(), String> {
     match persist_trajectory_snapshot(
         gcx,
         snapshot,
-        write_cache,
         allow_background_generation,
         None,
         None,
@@ -6691,17 +6520,11 @@ async fn save_trajectory_snapshot_inner_options(
     }
 }
 
-fn history_digest(messages: &Value) -> Result<[u8; 32], serde_json::Error> {
-    use sha2::Digest;
-    Ok(sha2::Sha256::digest(serde_json::to_vec(messages)?).into())
-}
-
 /// Writes the snapshot's file; `None` when there is nothing to save. The index entry and the
 /// chat events are left to the returned publication.
 async fn persist_trajectory_snapshot(
     gcx: Arc<GlobalContext>,
     mut snapshot: TrajectorySnapshot,
-    write_cache: Option<Arc<AMutex<DetachedTrajectoryWriteCache>>>,
     allow_background_generation: bool,
     expected: Option<&TrajectoryDiskPin>,
     initial_planner_creation: Option<&str>,
@@ -6774,13 +6597,12 @@ async fn persist_trajectory_snapshot(
     } else {
         TrajectorySourceIdentity::Normal
     };
-    let (file_path, updated_at, trajectory, source_sha256, history) =
+    let (file_path, updated_at, trajectory, source_sha256) =
         persist_trajectory_snapshot_file(
             gcx.clone(),
             &snapshot,
-            write_cache.as_ref(),
             existing_no_meta_path,
-            source.clone(),
+            source,
             trajectory,
             message_count,
             serialize_span,
@@ -6792,11 +6614,9 @@ async fn persist_trajectory_snapshot(
         gcx,
         app,
         snapshot,
-        source,
         file_path,
         trajectory,
         source_sha256,
-        history,
         message_count,
         metrics,
         background_messages_json,
@@ -11528,7 +11348,7 @@ pub async fn list_all_trajectories_meta(
                 continue;
             }
             if seen_ids.insert(entry.id.clone()) {
-                let mut meta = trajectory_index::meta_from_entry(&trajectories_dir, entry);
+                let mut meta = trajectory_index::meta_from_entry(entry);
                 if let Some(worktree) = meta.worktree.clone() {
                     meta.worktree =
                         validate_loaded_worktree_strict(app.clone(), &meta.id, worktree).await;
@@ -12609,7 +12429,7 @@ mod tests {
             "Conversation",
             vec![ChatMessage::new("user".into(), "before".into())],
         );
-        save_trajectory_snapshot_inner(gcx.clone(), snapshot.clone(), None)
+        save_trajectory_snapshot_inner(gcx.clone(), snapshot.clone())
             .await
             .unwrap();
         let path = find_normal_trajectory_path(gcx.clone(), chat_id)
@@ -12624,7 +12444,7 @@ mod tests {
         snapshot
             .messages
             .push(ChatMessage::new("assistant".into(), "after".into()));
-        let saving = tokio::spawn(save_trajectory_snapshot_inner(gcx, snapshot, None));
+        let saving = tokio::spawn(save_trajectory_snapshot_inner(gcx, snapshot));
         tokio::time::timeout(Duration::from_secs(10), prepared.notified())
             .await
             .unwrap();
@@ -12662,7 +12482,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let (gcx, _) = make_app_with_workspace(workspace.path()).await;
         let snapshot = test_snapshot("snapshot-global-throughput", "Conversation", Vec::new());
-        save_trajectory_snapshot_inner(gcx.clone(), snapshot.clone(), None)
+        save_trajectory_snapshot_inner(gcx.clone(), snapshot.clone())
             .await
             .unwrap();
         let path = find_normal_trajectory_path(gcx.clone(), &snapshot.chat_id)
@@ -12688,7 +12508,7 @@ mod tests {
             }
         });
         locked.notified().await;
-        let saving = tokio::spawn(save_trajectory_snapshot_inner(gcx, snapshot, None));
+        let saving = tokio::spawn(save_trajectory_snapshot_inner(gcx, snapshot));
         let result = tokio::time::timeout(Duration::from_secs(10), prepared.notified()).await;
         unlock.notify_one();
         release.notify_one();
@@ -12702,7 +12522,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let (gcx, _) = make_app_with_workspace(workspace.path()).await;
         let snapshot = test_snapshot("snapshot-conflict-limit", "Conversation", Vec::new());
-        save_trajectory_snapshot_inner(gcx.clone(), snapshot.clone(), None)
+        save_trajectory_snapshot_inner(gcx.clone(), snapshot.clone())
             .await
             .unwrap();
         let path = find_normal_trajectory_path(gcx.clone(), &snapshot.chat_id)
@@ -12714,7 +12534,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(path.clone(), (prepared.clone(), release.clone()));
-        let saving = tokio::spawn(save_trajectory_snapshot_inner(gcx, snapshot, None));
+        let saving = tokio::spawn(save_trajectory_snapshot_inner(gcx, snapshot));
         for attempt in 0..4 {
             tokio::time::timeout(Duration::from_secs(10), prepared.notified())
                 .await
@@ -12823,19 +12643,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trajectory_writer_cache_preserves_external_metadata() {
+    async fn a_resave_preserves_metadata_written_to_the_file_externally() {
         let workspace = tempfile::tempdir().unwrap();
         let (gcx, _) = make_app_with_workspace(workspace.path()).await;
-        let chat_id = "detached-writer-cache";
+        let chat_id = "resave-external-metadata";
         let first = test_snapshot(
             chat_id,
             "First",
             vec![ChatMessage::new("user".to_string(), "first".to_string())],
         );
-        let write_cache = Arc::new(AMutex::new(DetachedTrajectoryWriteCache::default()));
-        save_trajectory_snapshot_inner(gcx.clone(), first, Some(write_cache.clone()))
-            .await
-            .unwrap();
+        save_trajectory_snapshot_inner(gcx.clone(), first).await.unwrap();
         let path = workspace
             .path()
             .join(".refact")
@@ -12854,13 +12671,48 @@ mod tests {
             "Second",
             vec![ChatMessage::new("user".to_string(), "second".to_string())],
         );
-        save_trajectory_snapshot_inner(gcx, second, Some(write_cache))
-            .await
-            .unwrap();
+        save_trajectory_snapshot_inner(gcx, second).await.unwrap();
 
         let saved: serde_json::Value =
             serde_json::from_str(&tokio::fs::read_to_string(path).await.unwrap()).unwrap();
         assert_eq!(saved["external_metadata"], json!({"preserved": true}));
+    }
+
+    #[tokio::test]
+    async fn a_save_writes_the_copy_a_reopen_selects() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (gcx, _) = make_app_with_workspace(workspace.path()).await;
+        let chat_id = "save-follows-reopen-copy";
+        let trajectories = workspace.path().join(".refact").join("trajectories");
+        let first = test_snapshot(
+            chat_id,
+            "First",
+            vec![ChatMessage::new("user".to_string(), "first".to_string())],
+        );
+        save_trajectory_snapshot_inner(gcx.clone(), first).await.unwrap();
+        let nested = trajectories.join(chat_id).join(format!("{chat_id}.json"));
+        let nested_before = tokio::fs::read_to_string(&nested).await.unwrap();
+        // A second valid copy in the flat location, which a reopen selects before the nested one.
+        let competing = trajectories.join(format!("{chat_id}.json"));
+        let mut copy: serde_json::Value = serde_json::from_str(&nested_before).unwrap();
+        copy["title"] = json!("Competing");
+        tokio::fs::write(&competing, serde_json::to_string_pretty(&copy).unwrap())
+            .await
+            .unwrap();
+        let reopened = find_normal_trajectory_file(gcx.clone(), chat_id).await.unwrap();
+        assert_eq!(reopened.json["title"], json!("Competing"));
+
+        let second = test_snapshot(
+            chat_id,
+            "Second",
+            vec![ChatMessage::new("user".to_string(), "second".to_string())],
+        );
+        save_trajectory_snapshot_inner(gcx.clone(), second).await.unwrap();
+
+        assert_eq!(tokio::fs::read_to_string(&nested).await.unwrap(), nested_before);
+        let reopened = find_normal_trajectory_file(gcx, chat_id).await.unwrap();
+        assert_same_path(&reopened.path, &competing);
+        assert_eq!(reopened.json["title"], json!("Second"));
     }
 
     #[serial(trajectory_perf)]
@@ -12971,10 +12823,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_cache_multi_save_bytes_match_full_metadata_pipeline() {
+    async fn multi_save_bytes_match_full_metadata_pipeline() {
         let workspace = tempfile::tempdir().unwrap();
         let (gcx, _) = make_app_with_workspace(workspace.path()).await;
-        let chat_id = "write-cache-byte-identity";
+        let chat_id = "multi-save-byte-identity";
         let path = workspace
             .path()
             .join(".refact")
@@ -13000,7 +12852,6 @@ mod tests {
         .await
         .unwrap();
 
-        let write_cache = Arc::new(AMutex::new(DetachedTrajectoryWriteCache::default()));
         let mut messages = Vec::new();
         for step in 0..5usize {
             if step == 3 {
@@ -13022,13 +12873,9 @@ mod tests {
             if step == 4 {
                 snapshot.parent_id = Some("parent-chat".to_string());
             }
-            save_trajectory_snapshot_inner(
-                gcx.clone(),
-                snapshot.clone(),
-                Some(write_cache.clone()),
-            )
-            .await
-            .unwrap();
+            save_trajectory_snapshot_inner(gcx.clone(), snapshot.clone())
+                .await
+                .unwrap();
 
             let written = tokio::fs::read_to_string(&path).await.unwrap();
             let written_value: serde_json::Value = serde_json::from_str(&written).unwrap();
@@ -13051,11 +12898,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_cache_retains_preservable_metadata_without_messages() {
+    async fn saved_metadata_cache_holds_preservable_metadata_without_messages() {
         let workspace = tempfile::tempdir().unwrap();
         let (gcx, _) = make_app_with_workspace(workspace.path()).await;
-        let chat_id = "write-cache-no-messages";
-        let write_cache = Arc::new(AMutex::new(DetachedTrajectoryWriteCache::default()));
+        let chat_id = "metadata-cache-no-messages";
         save_trajectory_snapshot_inner(
             gcx.clone(),
             test_snapshot(
@@ -13066,7 +12912,6 @@ mod tests {
                     "large payload".to_string(),
                 )],
             ),
-            Some(write_cache.clone()),
         )
         .await
         .unwrap();
@@ -13082,27 +12927,23 @@ mod tests {
             .as_array()
             .is_some_and(|m| !m.is_empty()));
 
-        let cache = write_cache.lock().await;
-        let metadata = cache.existing_metadata.as_ref().expect("cached metadata");
-        assert!(!metadata.contains_key("messages"));
-        assert!(!metadata.contains_key("title"));
-        assert_eq!(metadata.get("id"), Some(&json!(chat_id)));
-        assert_eq!(metadata.get("created_at"), written.get("created_at"));
-        let global = trajectory_metadata_cache()
+        let metadata = trajectory_metadata_cache()
             .lock()
             .unwrap()
             .get(&trajectory_metadata_cache_key(&path))
             .map(|entry| entry.metadata.clone())
             .expect("global metadata cache entry");
-        assert!(Arc::ptr_eq(&global, metadata));
+        assert!(!metadata.contains_key("messages"));
+        assert!(!metadata.contains_key("title"));
+        assert_eq!(metadata.get("id"), Some(&json!(chat_id)));
+        assert_eq!(metadata.get("created_at"), written.get("created_at"));
     }
 
     #[tokio::test]
-    async fn trajectory_writer_cache_rejects_replaced_trajectory_for_another_chat() {
+    async fn a_save_refuses_a_file_replaced_by_another_chat() {
         let workspace = tempfile::tempdir().unwrap();
         let (gcx, _) = make_app_with_workspace(workspace.path()).await;
-        let chat_id = "detached-writer-cache-replaced";
-        let write_cache = Arc::new(AMutex::new(DetachedTrajectoryWriteCache::default()));
+        let chat_id = "save-replaced-by-another-chat";
         save_trajectory_snapshot_inner(
             gcx.clone(),
             test_snapshot(
@@ -13110,7 +12951,6 @@ mod tests {
                 "First",
                 vec![ChatMessage::new("user".to_string(), "first".to_string())],
             ),
-            Some(write_cache.clone()),
         )
         .await
         .unwrap();
@@ -13136,7 +12976,6 @@ mod tests {
                 "Second",
                 vec![ChatMessage::new("user".to_string(), "second".to_string())],
             ),
-            Some(write_cache),
         )
         .await
         .unwrap_err();
@@ -13144,17 +12983,6 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_str(&tokio::fs::read_to_string(path).await.unwrap()).unwrap();
         assert_eq!(saved["id"], "other-chat");
-    }
-
-    fn coalesce_test_snapshot(chat_id: &str, index: usize) -> TrajectorySnapshot {
-        test_snapshot(
-            chat_id,
-            &format!("Title {index}"),
-            vec![ChatMessage::new(
-                "user".to_string(),
-                format!("message {index}"),
-            )],
-        )
     }
 
     #[test]
@@ -13285,7 +13113,7 @@ mod tests {
         );
         tokio::time::timeout(
             Duration::from_secs(5),
-            save_trajectory_snapshot_inner(gcx, snapshot, None),
+            save_trajectory_snapshot_inner(gcx, snapshot),
         )
         .await
         .expect("a direct save must not wait for unrelated index work")
@@ -13339,7 +13167,7 @@ mod tests {
             snapshot.title = title.into();
             tokio::time::timeout(
                 Duration::from_secs(5),
-                save_trajectory_snapshot_inner(gcx.clone(), snapshot.clone(), None),
+                save_trajectory_snapshot_inner(gcx.clone(), snapshot.clone()),
             )
             .await
             .expect("an internal snapshot must not consult the blocked shared index")
@@ -13856,15 +13684,6 @@ mod tests {
             .await
             .unwrap();
         tokio::fs::write(path, serde_json::to_string(&trajectory).unwrap())
-            .await
-            .unwrap();
-    }
-
-    async fn write_schema_incomplete_trajectory_file(path: &Path, id: &str) {
-        tokio::fs::create_dir_all(path.parent().unwrap())
-            .await
-            .unwrap();
-        tokio::fs::write(path, serde_json::to_string(&json!({"id": id})).unwrap())
             .await
             .unwrap();
     }
@@ -14833,23 +14652,6 @@ mod tests {
         assert!(dir.join("linked.json").exists());
     }
 
-    fn assert_prune_throttle_is_bounded_and_isolates_directories() {
-        let mut throttle = PruneThrottle::default();
-        let left = PathBuf::from("/tmp/left");
-        let right = PathBuf::from("/tmp/right");
-
-        assert!(throttle.claim(&left, 1, 3600));
-        assert!(throttle.claim(&right, 1, 3600));
-        assert!(!throttle.claim(&left, 1, 3600));
-
-        for index in 0..PRUNE_THROTTLE_MAX_ENTRIES {
-            assert!(throttle.claim(&PathBuf::from(format!("/tmp/prune-{index}")), 1, 3600));
-        }
-
-        assert!(throttle.entries.len() <= PRUNE_THROTTLE_MAX_ENTRIES);
-        assert!(throttle.claim(&right, 3601, 3600));
-    }
-
     #[test]
     fn index_entry_file_names_accept_one_folder_level_only() {
         assert!(trajectory_index::index_entry_file_name_is_valid("a.json"));
@@ -15042,26 +14844,6 @@ mod tests {
             .await;
             dirs.push(dir);
         }
-        dirs
-    }
-
-    async fn sync_every_trajectory_dir(gcx: &Arc<GlobalContext>, app: &AppState) -> Vec<PathBuf> {
-        let dirs = list_trajectory_dirs(gcx).await;
-        for dir in &dirs {
-            trajectory_index::list_trajectory_entries_with_rollout_shared_for(
-                &app.chat.trajectory_index_coordinator,
-                dir,
-                None,
-                trajectory_index::TrajectoryIndexListingCaller::Sidebar,
-            )
-            .await
-            .unwrap();
-        }
-        assert!(app
-            .chat
-            .trajectory_index_coordinator
-            .unsynced_directories(&dirs)
-            .is_empty());
         dirs
     }
 
@@ -15473,10 +15255,6 @@ mod tests {
                 last_title
             )
         });
-    }
-
-    fn trajectory_worktree_sample() -> WorktreeMeta {
-        trajectory_worktree_sample_with_id("wt-1")
     }
 
     fn trajectory_worktree_sample_with_id(id: &str) -> WorktreeMeta {
@@ -15967,8 +15745,6 @@ mod tests {
     #[test]
     fn displayable_chat_predicates_follow_mode_not_task_scope() {
         let review = TrajectoryListData {
-            id: "review-chat".to_string(),
-            updated_at: "2024-01-01T00:00:00Z".to_string(),
             mode: Some("review".to_string()),
             extra: serde_json::from_value(json!({
                 "parent_id": "planner-chat",
@@ -15980,8 +15756,6 @@ mod tests {
         assert!(trajectory_list_data_is_displayable_chat(&review));
 
         let planner = TrajectoryListData {
-            id: "planner-chat".to_string(),
-            updated_at: "2024-01-01T00:00:00Z".to_string(),
             mode: Some("task_planner".to_string()),
             extra: serde_json::from_value(json!({
                 "task_meta": { "task_id": "task-list", "role": "planner" }
@@ -15991,8 +15765,6 @@ mod tests {
         assert!(!trajectory_list_data_is_displayable_chat(&planner));
 
         let buddy = TrajectoryListData {
-            id: "buddy-chat".to_string(),
-            updated_at: "2024-01-01T00:00:00Z".to_string(),
             mode: Some("review".to_string()),
             extra: serde_json::from_value(json!({ "buddy_meta": { "is_buddy_chat": true } }))
                 .unwrap(),
@@ -16000,8 +15772,6 @@ mod tests {
         assert!(!trajectory_list_data_is_displayable_chat(&buddy));
 
         let subagent = TrajectoryListData {
-            id: "subagent-chat".to_string(),
-            updated_at: "2024-01-01T00:00:00Z".to_string(),
             mode: Some("agent".to_string()),
             extra: serde_json::from_value(json!({
                 "parent_id": "project-chat",
@@ -21575,8 +21345,6 @@ mod tests {
             task_goal_verifier_revision: None,
             trajectory_committed_version: 0,
             trajectory_save_in_flight: false,
-            trajectory_save_task: None,
-            trajectory_writer_live: None,
             trajectory_save_queued: false,
             trajectory_save_mutex: Arc::new(AMutex::new(())),
             trajectory_commit_notify: Arc::new(Notify::new()),
@@ -21781,8 +21549,6 @@ mod tests {
             task_goal_verifier_revision: None,
             trajectory_committed_version: 0,
             trajectory_save_in_flight: false,
-            trajectory_save_task: None,
-            trajectory_writer_live: None,
             trajectory_save_queued: false,
             trajectory_save_mutex: Arc::new(AMutex::new(())),
             trajectory_commit_notify: Arc::new(Notify::new()),

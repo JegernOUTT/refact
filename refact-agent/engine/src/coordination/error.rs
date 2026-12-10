@@ -93,20 +93,6 @@ impl WorkError {
         error
     }
 
-    pub fn for_provenance_request(mut self, guidance: &str, attaching: bool) -> Self {
-        if self.cause != Some(WorkFailureCause::ProvenanceCapacity) {
-            return self;
-        }
-        let phase = if attaching {
-            "while attaching response privacy provenance"
-        } else {
-            "while preparing the requested projection"
-        };
-        self.message = format!("Complete privacy/provenance cannot fit within the bounded response {phase}; provenance was not truncated or omitted. Reducing limit or repeating an unchanged request does not resolve this capacity failure. {guidance}");
-        self.retryable = false;
-        self
-    }
-
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new("invalid_argument", message, false)
     }

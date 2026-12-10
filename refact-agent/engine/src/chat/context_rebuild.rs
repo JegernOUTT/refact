@@ -12,8 +12,8 @@ use crate::ext::hooks::HookEvent;
 use crate::ext::hooks_runner::{ControlVerdict, HookPayload, get_project_dir_string};
 use crate::chat::types::{ChatSession, ThreadParams, SessionState, CompressionPhase, CompressionReason};
 use refact_core::active_context::{
-    active_context, active_context_mutable_start, legacy_rebuild_input, make_reconstruction_report,
-    requires_explicit_rebuild, ReconstructionMetadata, COMPRESSION_REPORT_KEY,
+    active_context, legacy_rebuild_input, make_reconstruction_report, requires_explicit_rebuild,
+    ReconstructionMetadata,
 };
 use refact_chat_api::role_projection::{fold_role_messages, ProjectedRole, ProjectionLimits};
 use refact_core::provider_types::ImageTokenMode;
@@ -802,6 +802,7 @@ pub(crate) struct RebuildSource {
 }
 
 impl RebuildSource {
+    #[cfg(test)]
     pub(crate) fn capture(session: &ChatSession) -> Result<Self, String> {
         Self::capture_for(session, false, None)
     }
@@ -1799,13 +1800,8 @@ async fn rebuild_session_reserved(
                 .tools
                 .clone(),
         };
-        let canonical = crate::chat::prepare::build_canonical_openai_tools(
-            gcx.clone(),
-            &tools,
-            record.supports_strict_tools,
-            record.supports_tools,
-        )
-        .await;
+        let canonical =
+            crate::chat::prepare::build_canonical_openai_tools(&tools, record.supports_tools);
         let meta = crate::call_validation::ChatMeta {
             chat_id: thread.id.clone(),
             chat_mode: thread.mode.clone(),

@@ -1,34 +1,57 @@
 // Also compiled under `test-support` for `prepare_request`; the tests themselves are `cfg(test)`.
-#![cfg_attr(not(test), allow(dead_code, unused_imports))]
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use indexmap::IndexMap;
-use refact_chat_api::{ClaudeCodeIdentity, FrozenRequestPrefix};
-use refact_tool_api::{ToolDesc, ToolSource, ToolSourceType};
-use serde_json::{json, Value};
+use refact_chat_api::FrozenRequestPrefix;
+use refact_tool_api::ToolDesc;
 use tokio::sync::Mutex as AMutex;
 
 use crate::app_state::AppState;
 use crate::at_commands::at_commands::AtCommandsContext;
-use crate::call_validation::{ChatContent, ChatMessage, ChatMeta, SamplingParameters};
-use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
-use crate::chat::cache_diagnostics::compute_provider_request_hashes;
-use crate::chat::cache_guard::{is_append_only_prefix, sanitize_body_for_cache_guard};
+use crate::call_validation::{ChatMessage, ChatMeta, SamplingParameters};
+use crate::caps::BaseModelRecord;
 use crate::chat::prepare::{prepare_chat_passthrough, ChatPrepareOptions};
+use crate::chat::types::ThreadParams;
+use crate::global_context::GlobalContext;
+use crate::llm::CacheControl;
+use crate::scratchpad_abstract::HasTokenizerAndEot;
+
+#[cfg(test)]
+use std::collections::HashMap;
+#[cfg(test)]
+use indexmap::IndexMap;
+#[cfg(test)]
+use refact_chat_api::ClaudeCodeIdentity;
+#[cfg(test)]
+use refact_tool_api::{ToolSource, ToolSourceType};
+#[cfg(test)]
+use serde_json::{json, Value};
+#[cfg(test)]
+use crate::call_validation::ChatContent;
+#[cfg(test)]
+use crate::caps::{ChatModelRecord, CodeAssistantCaps};
+#[cfg(test)]
+use crate::chat::cache_diagnostics::compute_provider_request_hashes;
+#[cfg(test)]
+use crate::chat::cache_guard::{is_append_only_prefix, sanitize_body_for_cache_guard};
+#[cfg(test)]
 use crate::chat::trajectories::{
     load_trajectory_for_chat, save_trajectory_snapshot, TrajectorySnapshot,
 };
-use crate::chat::types::{ChatSession, ThreadParams};
-use crate::global_context::GlobalContext;
+#[cfg(test)]
+use crate::chat::types::ChatSession;
+#[cfg(test)]
 use crate::llm::adapter::{AdapterSettings, LlmWireAdapter};
+#[cfg(test)]
 use crate::llm::adapters::anthropic::AnthropicAdapter;
+#[cfg(test)]
 use crate::llm::adapters::openai_chat::OpenAiChatAdapter;
-use crate::llm::{CacheControl, CommonParams, LlmRequest, WireFormat};
-use crate::scratchpad_abstract::HasTokenizerAndEot;
+#[cfg(test)]
+use crate::llm::{CommonParams, LlmRequest, WireFormat};
+#[cfg(test)]
 use crate::yaml_configs::customization_types::{ModeConfig, ProjectRegistry};
 
+#[cfg(test)]
 fn goal_tool_desc() -> ToolDesc {
     ToolDesc {
         name: "update_goal".to_string(),
@@ -56,6 +79,7 @@ fn goal_tool_desc() -> ToolDesc {
     }
 }
 
+#[cfg(test)]
 fn mode_config(id: &str, title: &str, description: &str) -> ModeConfig {
     ModeConfig {
         schema_version: 1,
@@ -79,6 +103,7 @@ fn mode_config(id: &str, title: &str, description: &str) -> ModeConfig {
     }
 }
 
+#[cfg(test)]
 fn model_record(model_id: &str, wire_format: WireFormat, auth_token: &str) -> Arc<ChatModelRecord> {
     Arc::new(ChatModelRecord {
         base: BaseModelRecord {
@@ -97,6 +122,7 @@ fn model_record(model_id: &str, wire_format: WireFormat, auth_token: &str) -> Ar
     })
 }
 
+#[cfg(test)]
 fn reasoning_model_record(model_id: &str) -> Arc<ChatModelRecord> {
     Arc::new(ChatModelRecord {
         base: BaseModelRecord {
@@ -113,6 +139,7 @@ fn reasoning_model_record(model_id: &str) -> Arc<ChatModelRecord> {
     })
 }
 
+#[cfg(test)]
 fn install_project_registry(
     gcx: &Arc<GlobalContext>,
     workspace: &std::path::Path,
@@ -131,6 +158,7 @@ fn install_project_registry(
         .insert(workspace.to_path_buf(), registry);
 }
 
+#[cfg(test)]
 async fn gcx_with_models_and_modes(
     models: Vec<Arc<ChatModelRecord>>,
     modes: Vec<ModeConfig>,
@@ -167,6 +195,7 @@ async fn gcx_with_models_and_modes(
     (gcx, temp)
 }
 
+#[cfg(test)]
 fn frozen_prefix(system_prompt: &str, tools_canonical: Value) -> FrozenRequestPrefix {
     FrozenRequestPrefix {
         schema_version: 1,
@@ -177,6 +206,7 @@ fn frozen_prefix(system_prompt: &str, tools_canonical: Value) -> FrozenRequestPr
     }
 }
 
+#[cfg(test)]
 fn openai_settings(model_name: &str) -> AdapterSettings {
     AdapterSettings {
         api_key: "test-key".to_string(),
@@ -195,6 +225,7 @@ fn openai_settings(model_name: &str) -> AdapterSettings {
     }
 }
 
+#[cfg(test)]
 fn claude_code_settings(model_name: &str) -> AdapterSettings {
     AdapterSettings {
         auth_token: "cc-oauth-token".to_string(),
@@ -305,6 +336,7 @@ pub async fn prepare_request(
     }
 }
 
+#[cfg(test)]
 fn openai_body(req: &LlmRequest, model_name: &str) -> Value {
     OpenAiChatAdapter
         .build_http(
@@ -315,6 +347,7 @@ fn openai_body(req: &LlmRequest, model_name: &str) -> Value {
         .body
 }
 
+#[cfg(test)]
 fn claude_body(req: &LlmRequest, model_name: &str) -> Value {
     AnthropicAdapter
         .build_http(
@@ -325,6 +358,7 @@ fn claude_body(req: &LlmRequest, model_name: &str) -> Value {
         .body
 }
 
+#[cfg(test)]
 fn normalize_claude_code_cache_body(mut body: Value) -> Value {
     body.as_object_mut().unwrap().remove("metadata");
     if let Some(system) = body.get_mut("system").and_then(Value::as_array_mut) {
@@ -338,18 +372,22 @@ fn normalize_claude_code_cache_body(mut body: Value) -> Value {
     body
 }
 
+#[cfg(test)]
 fn user(text: &str) -> ChatMessage {
     ChatMessage::new("user".to_string(), text.to_string())
 }
 
+#[cfg(test)]
 fn system(text: &str) -> ChatMessage {
     ChatMessage::new("system".to_string(), text.to_string())
 }
 
+#[cfg(test)]
 fn assistant(text: &str) -> ChatMessage {
     ChatMessage::new("assistant".to_string(), text.to_string())
 }
 
+#[cfg(test)]
 fn tool(text: &str) -> ChatMessage {
     ChatMessage {
         role: "tool".to_string(),
@@ -359,6 +397,7 @@ fn tool(text: &str) -> ChatMessage {
     }
 }
 
+#[cfg(test)]
 fn cache_tool() -> Value {
     json!({
         "type": "function",

@@ -7032,6 +7032,7 @@ async fn lock_current_session<'a>(
     owner.is_owner(session_arc).then_some((owner, session))
 }
 
+#[cfg(test)]
 fn receipt_ownership(
     session: &super::types::ChatSession,
     reference: &refact_core::chat_types::DeferredJobRef,
@@ -7174,6 +7175,7 @@ fn format_landing_messages(
 /// guards fence lifecycle and thread changes; native output is never placed in
 /// a pending envelope, even transiently. A concurrent second resolver loses the
 /// pending-id comparison and therefore cannot append twice.
+#[cfg(test)]
 pub(crate) async fn land_deferred_jobs(
     app: &AppState,
     session_arc: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,

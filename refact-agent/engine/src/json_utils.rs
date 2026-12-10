@@ -14,9 +14,3 @@ pub fn extract_json_object<T: for<'de> serde::Deserialize<'de>>(text: &str) -> R
 
     serde_json::from_str(&text[start..=end]).map_err_to_string()
 }
-
-#[cfg(test)]
-mod tests {
-
-    use serde::Deserialize;
-}

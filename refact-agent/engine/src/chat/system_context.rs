@@ -371,18 +371,6 @@ fn format_file_list(files: &[String], max_show: usize) -> String {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SystemContext {
-    pub system_info: SystemInfo,
-    pub detected_environments: Vec<DetectedEnvironment>,
-    pub instruction_files: Vec<InstructionFile>,
-    pub project_configs: Vec<ProjectConfig>,
-    pub project_tree: Option<String>,
-    pub environment_instructions: String,
-    pub git_info: Vec<GitInfo>,
-    pub memories: Vec<MemoRecord>,
-}
-
 impl SystemInfo {
     pub fn gather() -> Self {
         let os = std::env::consts::OS.to_string();
@@ -1550,115 +1538,6 @@ pub fn truncate_to_chars(s: &str, max_chars: usize) -> String {
     format!("{}{}", kept, MARKER)
 }
 
-pub async fn gather_system_context(
-    gcx: Arc<GlobalContext>,
-    include_tree: bool,
-    tree_max_depth: usize,
-) -> Result<SystemContext, String> {
-    let config = load_project_information_config(gcx.clone()).await;
-
-    if !config.enabled {
-        return Ok(SystemContext {
-            system_info: SystemInfo::gather(),
-            detected_environments: vec![],
-            instruction_files: vec![],
-            project_configs: vec![],
-            project_tree: None,
-            environment_instructions: String::new(),
-            git_info: vec![],
-            memories: vec![],
-        });
-    }
-
-    let system_info = SystemInfo::gather();
-    let project_dirs = get_unscoped_project_dirs(gcx.clone()).await;
-
-    let need_environments = config.sections.detected_environments.enabled
-        || config.sections.environment_instructions.enabled;
-    let all_environments = if need_environments {
-        detect_environments(&project_dirs).await
-    } else {
-        vec![]
-    };
-
-    let detected_environments = if config.sections.detected_environments.enabled {
-        let max_items = config
-            .sections
-            .detected_environments
-            .max_items
-            .unwrap_or(50);
-        all_environments.iter().take(max_items).cloned().collect()
-    } else {
-        vec![]
-    };
-
-    let instruction_files = gather_context_instruction_files(&config, &project_dirs, None).await;
-
-    let project_configs = if config.sections.project_configs.enabled {
-        let max_items = config.sections.project_configs.max_items.unwrap_or(30);
-        let configs = find_project_configs(&project_dirs).await;
-        configs.into_iter().take(max_items).collect()
-    } else {
-        vec![]
-    };
-
-    let git_info = if config.sections.git_info.enabled {
-        gather_git_info(&project_dirs).await
-    } else {
-        vec![]
-    };
-
-    let effective_max_depth = config
-        .sections
-        .project_tree
-        .max_depth
-        .unwrap_or(tree_max_depth);
-    let project_tree = if include_tree && config.sections.project_tree.enabled {
-        let max_chars = config.sections.project_tree.max_chars.unwrap_or(16000);
-        match generate_compact_project_tree(gcx.clone(), effective_max_depth).await {
-            Ok(tree) => {
-                if tree.chars().count() > max_chars {
-                    Some(truncate_to_chars(&tree, max_chars))
-                } else {
-                    Some(tree)
-                }
-            }
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-
-    let environment_instructions = if config.sections.environment_instructions.enabled {
-        let max_chars = config
-            .sections
-            .environment_instructions
-            .max_chars
-            .unwrap_or(6000);
-        let instructions = generate_environment_instructions(&all_environments);
-        if instructions.chars().count() > max_chars {
-            truncate_to_chars(&instructions, max_chars)
-        } else {
-            instructions
-        }
-    } else {
-        String::new()
-    };
-
-    let memories = gather_context_memories(gcx, &config, &project_dirs).await;
-
-    Ok(SystemContext {
-        system_info,
-        detected_environments,
-        instruction_files,
-        project_configs,
-        project_tree,
-        environment_instructions,
-        git_info,
-        memories,
-    })
-}
-
 /// Instruction files of the chat's `project_dirs` and its project memories; memories are `None`
 /// when the index is busy without a committed read.
 pub(crate) async fn gather_preamble_context(
@@ -1728,25 +1607,6 @@ async fn gather_context_instruction_files(
     } else {
         vec![]
     }
-}
-
-async fn gather_context_memories(
-    gcx: Arc<GlobalContext>,
-    config: &crate::yaml_configs::project_information::ProjectInformationConfig,
-    project_dirs: &[PathBuf],
-) -> Vec<MemoRecord> {
-    if !config.sections.memories.enabled {
-        return vec![];
-    }
-    let max_items = context_memory_limit(config);
-    let memories = crate::memories::load_context_memories_by_tags_from_index(
-        gcx,
-        MEMORY_TAGS_FOR_CONTEXT,
-        project_dirs,
-        max_items,
-    )
-    .await;
-    context_memories(config, project_dirs, memories)
 }
 
 /// Turn preparation never waits for an index writer; see `PreambleCache::memories`.

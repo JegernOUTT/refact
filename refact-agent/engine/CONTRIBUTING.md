@@ -119,7 +119,7 @@ and the project itself as a workspace dir:
 cargo build && target/debug/refact-lsp --http-port 8001 --reset-memory --experimental --workspace-folder . --logs-stderr
 ```
 
-CodeGraph source indexing starts with the engine, stores SQLite data under `~/.cache/refact/codegraph/`, and exposes readiness through `/v1/codegraph-status` and the CodeGraph fields in `/v1/rag-status`.
+CodeGraph source indexing starts with the engine, stores SQLite data under `~/.cache/refact/codegraph/`, and exposes readiness through the `workspace.indexing` event-bus topic (`/v1/event-bus`).
 
 Running those tests is still manual. To make sure your work didn't break other features,
 run tests for things you might have broken.
