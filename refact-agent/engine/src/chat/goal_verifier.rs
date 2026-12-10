@@ -2054,7 +2054,7 @@ mod tests {
     };
     use refact_chat_api::FrozenRequestPrefix;
     use serde_json::json;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     fn verifier_pending(session: &ChatSession) -> VerifierReadinessContinuation {
         VerifierReadinessContinuation {
@@ -2480,79 +2480,6 @@ mod tests {
         );
         session.set_runtime_state(SessionState::ExecutingTools, None);
         session
-    }
-
-    fn finite_goal_budget() -> GoalBudget {
-        GoalBudget {
-            supervised: true,
-            max_turns: Some(3),
-            max_minutes: None,
-            max_tokens: None,
-            max_cost_cents: None,
-            cooldown_ms: 1_500,
-            no_progress_token_threshold: 50,
-            no_progress_turns: Some(2),
-            explicit: false,
-        }
-    }
-
-    fn use_finite_goal_budget(session: &mut ChatSession) -> GoalBudget {
-        let budget = finite_goal_budget();
-        session.goal.as_mut().unwrap().budget = budget.clone();
-        budget
-    }
-
-    fn drain_runtime_states(session: &mut ChatSession) -> Vec<SessionState> {
-        let mut rx = session.subscribe();
-        session.set_runtime_state(SessionState::ExecutingTools, None);
-        session.goal_set_status(GoalStatus::Verifying);
-        apply_goal_verdict(
-            session,
-            "task_done",
-            GoalVerifierReply {
-                verdict: GoalVerdict::Met,
-                verifier_reply: "GOAL: MET".to_string(),
-                tokens: 7,
-                criteria_verdicts: Vec::new(),
-            },
-            None,
-        );
-        let mut states = Vec::new();
-        while let Ok(raw) = rx.try_recv() {
-            let envelope: EventEnvelope = serde_json::from_str(&raw).unwrap();
-            if let ChatEvent::RuntimeUpdated {
-                state, ..
-            } = envelope.event
-            {
-                states.push(state);
-            }
-        }
-        states
-    }
-
-    fn goal_pursuit_event_count(session: &ChatSession) -> usize {
-        session
-            .goal
-            .as_ref()
-            .map(|goal| {
-                goal.events
-                    .iter()
-                    .filter(|event| event.kind == "goal_pursuit")
-                    .count()
-            })
-            .unwrap_or_default()
-    }
-
-    fn reloaded_session_from_messages(session: &ChatSession) -> ChatSession {
-        ChatSession::new_with_trajectory(
-            "goal-verifier-reloaded".to_string(),
-            session.messages.clone(),
-            session.thread.clone(),
-            session.created_at.clone(),
-            None,
-            vec![],
-            None,
-        )
     }
 
     #[test]

@@ -538,7 +538,6 @@ impl CompressionCapFence {
 #[derive(Clone)]
 pub(crate) struct SendPin {
     pub(in crate::chat) timing: Option<Arc<crate::chat::request_timing::RequestTiming>>,
-    pub(in crate::chat) digest: Option<[u8; 32]>,
     pub(in crate::chat) settings: SettingsPin,
     pub(in crate::chat) ordinary: Arc<PinnedOrdinary>,
     pub(in crate::chat) hook_cancellation: crate::ext::hooks_runner::PromptHookCancellation,
@@ -552,11 +551,10 @@ impl std::ops::Deref for SendPin {
 }
 
 impl SendPin {
-    pub(crate) fn admit(session: &ChatSession, request_id: &str, digest: [u8; 32]) -> Self {
+    pub(crate) fn admit(session: &ChatSession, request_id: &str) -> Self {
         let revision = session.settings.lock().unwrap().cas.current();
         Self {
             timing: None,
-            digest: Some(digest),
             settings: SettingsPin {
                 revision,
                 request_id: request_id.to_owned(),
@@ -740,21 +738,6 @@ impl SettingsPin {
             .then_some(())
             .ok_or("auto_compression_cap_changed")
     }
-
-    pub(crate) fn reject(&self, session: &mut ChatSession, reason: &str, phase: &str) {
-        let revision = session.settings_revision();
-        session.emit(ChatEvent::Ack {
-            client_request_id: self.request_id.clone(),
-            accepted: false,
-            result: Some(conflict_payload(reason, revision, phase)),
-        });
-        session.publish_send_event(SendEvent::SubmissionRejected {
-            request_id: self.request_id.clone(),
-            reason: reason.to_owned(),
-            phase: phase.to_owned(),
-            retryable: true,
-        });
-    }
 }
 
 pub(crate) const SETTINGS_BUSY: &str = "settings_busy";
@@ -850,8 +833,6 @@ pub(crate) async fn with_cache_only_caps<F: Future>(future: F) -> F::Output {
 
 pub(crate) const SETTINGS_DISPATCH_REFUSED: &str =
     "Message recorded. Reply didn't start because its settings or session changed.";
-pub(crate) const MANAGED_CLOUD_CREDENTIALS_NOT_SUPPORTED: &str =
-    "managed_cloud_credentials_not_supported";
 
 pub(crate) fn guarded_claude_transport_allowed(config: &ClaudeTransportConfig) -> bool {
     let bearer = config
@@ -1038,10 +1019,7 @@ pub(crate) async fn verify_provider_retry() -> Result<(), LlmStreamError> {
     provider_boundary(false, true, |_| Ok(())).await
 }
 
-pub(crate) async fn admit_provider_request() -> Result<(), LlmStreamError> {
-    admit_provider_request_checked(false, || Ok(())).await
-}
-
+#[cfg(test)]
 pub(crate) async fn admit_provider_request_checked(
     retry: bool,
     check: impl FnOnce() -> Result<(), LlmStreamError>,
@@ -1049,6 +1027,7 @@ pub(crate) async fn admit_provider_request_checked(
     admit_provider_request_with_session_check(retry, |_| check()).await
 }
 
+#[cfg(test)]
 pub(crate) async fn admit_provider_request_with_session_check(
     retry: bool,
     check: impl FnOnce(Option<&mut ChatSession>) -> Result<(), LlmStreamError>,
@@ -1792,7 +1771,6 @@ fn admit_test_send(
         .unwrap_or_default();
     let pin = SendPin {
         timing: None,
-        digest: None,
         settings: SettingsPin {
             revision: session.settings_revision(),
             request_id: request.client_request_id.clone(),

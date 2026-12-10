@@ -80,8 +80,10 @@ pub fn effective_tools(
 
 pub const INTRO: &str = "Run Python 3 (Monty subset), including top-level await, to compose tools. The last expression is returned. Nested tools return ToolResult dictionaries (ok, data, text, files, diffs, images, error, truncated). Use result['ok'] and result['text'], not result.ok or result.text. Await async tools with named arguments; do not await synchronous helpers like read and grep. PermissionError means a call was denied; TypeError means invalid arguments. Scripts can write to ARTIFACTS_DIR; other direct file changes require an auto-approved equivalent editing tool. Call the editing tool if approval is needed. Variables persist per chat; restart clears variables, not files. If Python is stuck, call with action: hard_restart instead of code. Recovery requires approval and keeps files. A long run continues in the background; its result arrives in this chat by itself and starts your next turn. Do not poll or start another Python run while it is active.\n\n";
 
+#[cfg(test)]
 pub(crate) const CODE_MODE_INTRO: &str = "Code mode is active. Call tool functions from this python tool; discover them with tools() and help(name).\n\n";
 
+#[cfg(test)]
 pub(crate) fn describe_code_mode(tool: &mut ToolDesc) {
     tool.description = format!(
         "{CODE_MODE_INTRO}{}",

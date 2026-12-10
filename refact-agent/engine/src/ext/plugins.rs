@@ -610,7 +610,6 @@ pub async fn uninstall_plugin(app: AppState, plugin_name: &str) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ext::config_dirs::CommandSource;
 
     #[test]
     fn test_validate_plugin_name_accepts_valid() {

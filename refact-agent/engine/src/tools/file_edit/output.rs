@@ -58,11 +58,7 @@ impl EditFileOutput {
     }
 }
 
-pub(crate) fn attach(
-    messages: &mut [ContextEnum],
-    _tool_call_id: &str,
-    output: &impl serde::Serialize,
-) {
+pub(crate) fn attach(messages: &mut [ContextEnum], output: &impl serde::Serialize) {
     if let Some(message) = messages.iter_mut().find_map(|item| match item {
         ContextEnum::ChatMessage(message) if message.role == "diff" || message.role == "tool" => {
             Some(message)
@@ -102,7 +98,6 @@ mod tests {
         .unwrap();
         attach(
             &mut messages,
-            "call",
             &EditOutput {
                 files: vec![],
             },

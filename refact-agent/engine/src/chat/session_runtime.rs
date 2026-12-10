@@ -1063,6 +1063,7 @@ async fn create_ordinary_chat(
     drop(roots);
     result?;
     let thread = unpublished.thread.clone();
+    let scope = crate::yaml_configs::mode_scope::ScopeBinding::of(&unpublished);
     drop(unpublished);
     drop(map);
 
@@ -1070,8 +1071,10 @@ async fn create_ordinary_chat(
         let hook_app = app.clone();
         let hook_id = chat_id.clone();
         tokio::spawn(async move {
+            let owner = crate::ext::hooks_runner::HookActivityOwner::capture(scope);
             let project_dir = get_project_dir_string(hook_app.clone()).await;
-            let payload = HookPayload::new(&HookEvent::SessionStart, hook_id, project_dir);
+            let payload = HookPayload::new(&HookEvent::SessionStart, hook_id, project_dir)
+                .credited_to(Some(owner));
             run_observation_hooks(hook_app, HookEvent::SessionStart, payload).await;
         });
     }
@@ -1088,7 +1091,7 @@ async fn create_ordinary_chat(
         let status = crate::yaml_configs::customization_registry::with_committed_modes(
             &app.gcx,
             Some(modes),
-            super::generation::compute_code_mode_status(&app, &thread, Vec::new(), None),
+            super::generation::compute_code_mode_status(&app, &thread, None),
         ).await;
         let mut owner = session.lock().await;
         if !owner.closed && owner.messages.is_empty() && owner.settings_revision() == revision {
@@ -1997,7 +2000,7 @@ async fn get_or_create_session_under_transition(
     }
     let thread = candidate.lock().await.thread.clone();
     let code_mode = crate::yaml_configs::customization_registry::with_committed_modes(
-        &gcx, send_modes, super::generation::compute_code_mode_status(&app, &thread, Vec::new(), None),
+        &gcx, send_modes, super::generation::compute_code_mode_status(&app, &thread, None),
     ).await;
     let candidate_scope = {
         let mut candidate = candidate.lock().await;
@@ -2189,9 +2192,12 @@ async fn get_or_create_session_under_transition(
     if inserted && is_new {
         let app_hook = AppState::from_gcx(gcx.clone()).await;
         let chat_id_clone = chat_id.to_string();
+        let scope = crate::yaml_configs::mode_scope::ScopeBinding::of(&*session_arc.lock().await);
         tokio::spawn(async move {
+            let owner = crate::ext::hooks_runner::HookActivityOwner::capture(scope);
             let project_dir = get_project_dir_string(app_hook.clone()).await;
-            let payload = HookPayload::new(&HookEvent::SessionStart, chat_id_clone, project_dir);
+            let payload = HookPayload::new(&HookEvent::SessionStart, chat_id_clone, project_dir)
+                .credited_to(Some(owner));
             run_observation_hooks(app_hook, HookEvent::SessionStart, payload).await;
         });
     }
@@ -2339,10 +2345,7 @@ async fn finish_restored_open(
     .await
     {
         Ok(()) if session_arc.lock().await.trajectory_version != version => {
-            Box::pin(super::trajectories::maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            ));
+            super::trajectories::maybe_save_trajectory_background(app.clone(), session_arc.clone());
         }
         Ok(()) => {}
         Err(error) => warn!(%chat_id, %error, "Task goal hydration on open refused"),
@@ -2839,12 +2842,18 @@ async fn schedule_idle_session(
             let Some(live) = session.upgrade() else {
                 return;
             };
-            if !live.lock().await.is_idle_for_cleanup() {
-                continue;
-            }
+            let scope = {
+                let live = live.lock().await;
+                if !live.is_idle_for_cleanup() {
+                    continue;
+                }
+                crate::yaml_configs::mode_scope::ScopeBinding::of(&live)
+            };
             if cleanup_idle_session(app.clone(), &app.chat.sessions, &chat_id, live).await {
+                let owner = crate::ext::hooks_runner::HookActivityOwner::capture(scope);
                 let project_dir = get_project_dir_string(app.clone()).await;
-                let payload = HookPayload::new(&HookEvent::SessionEnd, chat_id, project_dir);
+                let payload = HookPayload::new(&HookEvent::SessionEnd, chat_id, project_dir)
+                    .credited_to(Some(owner));
                 run_observation_hooks(app, HookEvent::SessionEnd, payload).await;
                 return;
             }
@@ -2863,7 +2872,7 @@ mod tests {
     use super::super::types::{
         ChatCommand, CommandRequest, PauseReason, TaskMeta, session_idle_timeout,
     };
-    use crate::call_validation::{ChatContent, ChatMessage, ChatToolCall, ChatToolFunction};
+    use crate::call_validation::{ChatMessage, ChatToolCall, ChatToolFunction};
     use crate::exec::{ExecMode, ExecProcessId, ExecProcessMeta};
     use std::sync::Arc;
     use std::sync::atomic::Ordering;

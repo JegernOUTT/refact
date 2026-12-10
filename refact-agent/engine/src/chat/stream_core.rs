@@ -25,7 +25,6 @@ use crate::call_validation::ChatUsage;
 use crate::caps::BaseModelRecord;
 use crate::chat::diagnostics::safe_provider_error_diagnostic;
 use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
-use crate::global_context::SharedGlobalContext;
 use crate::llm::{LlmRequest, LlmStreamDelta, WireFormat, get_adapter, safe_truncate};
 use crate::llm::adapter::{AdapterSettings, HttpParts, StreamParseError};
 use crate::privacy::filename_filter;
@@ -304,10 +303,6 @@ fn reserve_model_send(
     }
 }
 
-fn is_abort_error(error: &str) -> bool {
-    error == ABORT_ERROR_MESSAGE
-}
-
 type LlmHttpAttemptResponse = (reqwest::Response, Option<XaiQuotaOrigin>);
 type XaiQuotaSource<'a> = (&'a tokio::sync::RwLock<ProviderRegistry>, &'a str);
 
@@ -579,6 +574,7 @@ fn is_claude_console_oauth(config: &refact_core::claude_backend::ClaudeTransport
         && config.auth_type == refact_core::claude_backend::ClaudeAuthType::Oauth
 }
 
+#[cfg(test)]
 fn claude_code_instance_id(model_rec: &BaseModelRecord) -> Option<&str> {
     if let Some(value) = model_rec
         .extra_headers
@@ -3946,11 +3942,7 @@ impl CountHandoff {
         self.0.lock().unwrap().is_some()
     }
 
-    pub(super) fn verify(
-        &self,
-        _session: &mut ChatSession,
-        registry: &ProviderRegistry,
-    ) -> Result<(), LlmStreamError> {
+    pub(super) fn verify(&self, registry: &ProviderRegistry) -> Result<(), LlmStreamError> {
         let handoff = self.0.lock().unwrap();
         let fence = handoff
             .as_ref()
@@ -11663,69 +11655,6 @@ mod tests {
 
         assert!(merged.metering_usd.is_some());
         assert_eq!(merged.metering_usd.unwrap().total_usd, 0.006);
-    }
-
-    /// Helper: simulate accumulator finalization (same logic as run_llm_stream).
-    fn finalize_accumulator(acc: ChoiceAccumulator) -> ChoiceFinal {
-        let keyed_reasoning = joined_keyed_reasoning(&acc);
-        let reasoning = if !acc.reasoning_per_key.is_empty() {
-            keyed_reasoning
-        } else if !acc.finalized_reasoning_per_block.is_empty() {
-            let mut blocks: Vec<_> = acc.finalized_reasoning_per_block.into_iter().collect();
-            blocks.sort_by_key(|(block_index, _)| *block_index);
-            blocks
-                .into_iter()
-                .map(|(_, text)| text)
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        } else {
-            acc.finalized_reasoning.unwrap_or(acc.reasoning)
-        };
-        let thinking_blocks = if !acc.thinking_blocks.is_empty() && !reasoning.is_empty() {
-            acc.thinking_blocks
-                .into_iter()
-                .map(|mut block| {
-                    if let Some(obj) = block.as_object_mut() {
-                        let is_anthropic_thinking =
-                            obj.get("type").and_then(|t| t.as_str()) == Some("thinking");
-                        let thinking_is_empty = obj
-                            .get("thinking")
-                            .and_then(|v| v.as_str())
-                            .map_or(true, |s| s.trim().is_empty());
-                        if is_anthropic_thinking && thinking_is_empty {
-                            let block_idx = obj.get("index").and_then(|v| v.as_u64());
-                            let reasoning_text = block_idx
-                                .and_then(|idx| acc.reasoning_per_block.get(&idx))
-                                .unwrap_or(&reasoning);
-                            if !reasoning_text.is_empty() {
-                                obj.insert("thinking".to_string(), json!(reasoning_text.clone()));
-                            }
-                        }
-                    }
-                    block
-                })
-                .collect()
-        } else if acc.thinking_blocks.is_empty() && !reasoning.is_empty() {
-            vec![json!({
-                "type": "reasoning",
-                "summary": [{"type": "summary_text", "text": reasoning.clone()}]
-            })]
-        } else {
-            acc.thinking_blocks
-        };
-
-        ChoiceFinal {
-            content: acc.content,
-            raw_content: String::new(),
-            reasoning,
-            thinking_blocks,
-            tool_calls_raw: acc.tool_calls.finalize(),
-            citations: acc.citations,
-            server_content_blocks: acc.server_content_blocks,
-            extra: acc.extra,
-            finish_reason: acc.finish_reason,
-            usage: acc.usage,
-        }
     }
 
     #[test]

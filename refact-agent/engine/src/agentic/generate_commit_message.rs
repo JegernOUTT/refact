@@ -1,16 +1,11 @@
 pub use refact_agentic::generate_commit_message::remove_fencing;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use crate::call_validation::{ChatContent, ChatMessage};
-use crate::files_correction::CommandSimplifiedDirExt;
 use crate::global_context::GlobalContext;
 use crate::subchat::{run_subchat_once_with_abort, TraceParent};
 use crate::yaml_configs::customization_registry::get_subagent_config;
-use hashbrown::HashMap;
-use tracing::warn;
-use crate::files_in_workspace::detect_vcs_for_a_file_path;
 
 const SUBAGENT_ID: &str = "commit_message";
 const COMMIT_MESSAGE_TITLE_PREFIX: &str = "Commit message: ";
@@ -242,60 +237,6 @@ async fn generate_commit_message_by_diff_with_abort_body(
         },
     )
     .await
-}
-
-pub async fn _generate_commit_message_for_projects(
-    gcx: Arc<GlobalContext>,
-) -> Result<HashMap<PathBuf, String>, String> {
-    let project_folders = gcx
-        .documents_state
-        .workspace_folders
-        .lock()
-        .unwrap()
-        .clone();
-    let mut commit_messages = HashMap::new();
-
-    for folder in project_folders {
-        let (command, command_args): (&str, &[&str]) = if let Some((_, vcs_type)) =
-            detect_vcs_for_a_file_path(&folder).await
-        {
-            match vcs_type {
-                "git" => ("git", &["diff"]),
-                "svn" => ("svn", &["diff"]),
-                "hg" => ("hg", &["diff"]),
-                other => {
-                    warn!("Unrecognizable version control detected for the folder {folder:?}: {other}");
-                    continue;
-                }
-            }
-        } else {
-            warn!("There's no recognizable version control detected for the folder {folder:?}");
-            continue;
-        };
-
-        let output = tokio::process::Command::new(command)
-            .args(command_args)
-            .current_dir_simplified(&folder)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await
-            .map_err(|e| format!("Failed to execute command for folder {folder:?}: {e}"))?;
-
-        if !output.status.success() {
-            warn!(
-                "Command failed for folder {folder:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            continue;
-        }
-
-        let diff_output = String::from_utf8_lossy(&output.stdout).to_string();
-        let commit_message =
-            generate_commit_message_by_diff(gcx.clone(), &diff_output, &None, None).await?;
-        commit_messages.insert(folder, commit_message);
-    }
-
-    Ok(commit_messages)
 }
 
 #[cfg(test)]

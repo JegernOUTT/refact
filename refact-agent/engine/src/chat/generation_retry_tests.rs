@@ -65,7 +65,7 @@ async fn run_generation_with_admission(
         // introducing queue, enrichment, title or hook requests into the POST oracle.
         let caps = app.gcx.caps_state.read().await.caps.clone().unwrap();
         let mut session = session_arc.lock().await;
-        let mut pin = super::handlers::instant_settings::SendPin::admit(&session, "scoped-http-send", [0; 32]);
+        let mut pin = super::handlers::instant_settings::SendPin::admit(&session, "scoped-http-send");
         pin.refresh_before_preparation(&session, Ok(caps));
         assert_eq!(pin.settings.model_id, session.thread.model);
         session.attach_send_dispatch(pin);
@@ -143,7 +143,7 @@ async fn local_context_overflow_rebuilds_before_sending_the_reply() {
             s.confirm_provider_usage(&reply_id);
             s.add_message(ChatMessage::new("user".into(), "Preserve this latest question.".into()));
             if admit_send {
-                let mut pin = super::handlers::instant_settings::SendPin::admit(&s, "overflow-send", [0; 32]);
+                let mut pin = super::handlers::instant_settings::SendPin::admit(&s, "overflow-send");
                 pin.refresh_before_preparation(&s, Ok(caps));
                 s.attach_send_dispatch(pin);
                 assert!(s.has_pending_settings_dispatch());

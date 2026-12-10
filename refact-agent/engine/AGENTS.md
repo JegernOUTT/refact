@@ -980,7 +980,7 @@ session and durable stores, so a single hook call may perform the inline action 
 
 Base: `http://127.0.0.1:{port}/v1/`. Middleware: permissive CORS, 15MB body limit.
 
-Key endpoints: `/ping`, `/caps`, `/graceful-shutdown`, `/p/{project_id}/v1/chats/{id}/commands`, `/p/{project_id}/v1/chats/subscribe` (project-scoped chat protocol; `daemon::chat_client::ProxyChatClient` is the in-tree client), `/chat` (legacy), `/code-lens`, `/tools`, `/tools-check-if-confirmation-needed`, `/ast-file-symbols`, `/ast-status` (legacy alias to CodeGraph status), `/rag-status`, `/codegraph-search`, `/codegraph-status`, `/code-intel/*`, `/git-commit`, `/integrations`, `/integration-get`, `/integration-save`, `/knowledge/update-memory`, `/knowledge/delete-memory`, `/knowledge-graph`, `/voice/transcribe`, `/voice/stream/{id}`, `/voice/stream/{id}/chunk`.
+Key endpoints: `/ping`, `/caps`, `/graceful-shutdown`, `/p/{project_id}/v1/chats/{id}/commands`, `/p/{project_id}/v1/chats/subscribe` (project-scoped chat protocol; `daemon::chat_client::ProxyChatClient` is the in-tree client), `/chat` (legacy), `/code-lens`, `/tools`, `/tools-check-if-confirmation-needed`, `/ast-file-symbols`, `/codegraph-search`, `/event-bus` (topic streams, CodeGraph indexing status among them), `/indexing/refresh`, `/code-intel/*`, `/git-commit`, `/integrations`, `/integration-get`, `/integration-save`, `/knowledge/update-memory`, `/knowledge/delete-memory`, `/knowledge-graph`, `/voice/transcribe`, `/voice/stream/{id}`, `/voice/stream/{id}/chunk`.
 
 ## CodeGraph and indexing
 
@@ -996,14 +996,13 @@ Knowledge retrieval uses `KnowledgeIndex` lexical matching with graph expansion 
 
 Status and code-intelligence surfaces:
 
-- `GET /v1/codegraph-status` returns `{ counts: { nodes, edges, files, fts_docs }, queued, cross_file_edges, cross_file_ready, throughput_files_per_min, eta_seconds, state, error }`.
+- CodeGraph status is the event-bus topic `workspace.indexing` (`GET /v1/event-bus`, subscribed through `POST /v1/event-bus/control`): a snapshot, then ordered updates, shaped `{ counts: { nodes, edges, files, fts_docs }, queued, cross_file_edges, cross_file_ready, throughput_files_per_min, eta_seconds, state, parse_failures, parse_failure_note, file_index }`. `POST /v1/indexing/refresh` (rate-limited) republishes the cached status without rescanning. The former `GET /v1/ast-status`, `/v1/rag-status` and `/v1/codegraph-status` reads and the `/v1/client-state/*` routes are gone; refact-server's `v1_router_routes_each_domain_and_keeps_shared_layers` test asserts they answer 404.
 - `state` is one of `turned_off`, `indexing`, `working`, or `error`.
 - `POST /v1/codegraph-search` accepts `{ "query": string, "top_n": number }` and returns `{ query_text, results: [{ path, line1, line2, symbol, score }] }`.
-- `GET /v1/rag-status` embeds `codegraph` plus top-level `codegraph_alive` and `codegraph_error`, alongside inactive legacy compatibility fields.
-- `GET /v1/ast-status` is a legacy compatibility alias that returns CodeGraph status; `/v1/ast-file-symbols` reads file definitions from CodeGraph.
+- `/v1/ast-file-symbols` reads file definitions from CodeGraph.
 - `/v1/code-intel/overview`, `/graph`, `/communities`, `/dead-code`, `/health`, `/git-risk`, `/duplication`, `/pr-blast`, and `/security-scan` back the GUI code-intelligence page and mirror the tool implementations where applicable. Overview/graph/health/pr-blast responses carry top-level `index_state`; `/communities` returns an array with readiness attached per item; `/dead-code` returns a `DeadCodeReport` envelope (`entries`, `index_state`, `partial`, optional `warning`); PR blast also returns `partial` and `warning` when impact may be under-reported. Response structs live in `src/codegraph/code_intel_api.rs` and are shared with the agent tools, so changing one changes both surfaces.
 
-Worker flags `--ast` and `--wait-ast` remain for compatibility. CodeGraph opens during startup and readiness is observed through the status routes. Do not add CodeGraph-specific CLI switches to docs unless they exist in `global_context.rs`.
+Worker flags `--ast` and `--wait-ast` remain for compatibility. CodeGraph opens during startup and readiness is observed through the `workspace.indexing` event-bus topic. Do not add CodeGraph-specific CLI switches to docs unless they exist in `global_context.rs`.
 
 ### Concurrent-chat performance switches
 

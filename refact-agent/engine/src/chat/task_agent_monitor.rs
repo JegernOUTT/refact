@@ -266,7 +266,6 @@ async fn record_agent_attention(
     task_id: &str,
     card_id: &str,
     expected_agent_id: Option<&str>,
-    _planner_chat_id: Option<&str>,
     kind: &str,
     reason: &str,
 ) -> Result<(), String> {
@@ -627,7 +626,6 @@ async fn notify_planner_about_reasoning_token_limit(
     task_id: &str,
     card_id: &str,
     agent_chat_id: &str,
-    _planner_chat_id: &str,
     prompt: String,
     finish_reason: &str,
     usage: Option<&ChatUsage>,
@@ -715,9 +713,9 @@ pub async fn handle_agent_reasoning_token_limit_stop(
     let Some(card_id) = task_meta.card_id.clone() else {
         return Ok(());
     };
-    let Some(planner_chat_id) = task_meta.planner_chat_id.clone() else {
+    if task_meta.planner_chat_id.is_none() {
         return Ok(());
-    };
+    }
 
     let prompt = reasoning_token_limit_resume_prompt(&card_id, &finish_reason, usage.as_ref());
     let planner_notified = notify_planner_about_reasoning_token_limit(
@@ -725,7 +723,6 @@ pub async fn handle_agent_reasoning_token_limit_stop(
         &task_meta.task_id,
         &card_id,
         &agent_chat_id,
-        &planner_chat_id,
         prompt,
         &finish_reason,
         usage.as_ref(),
@@ -950,16 +947,7 @@ async fn mark_agent_as_failed(
     failure_kind: AgentFailureKind,
 ) -> Result<(), String> {
     if let Some(kind) = agent_failure_attention_kind(failure_kind) {
-        return record_agent_attention(
-            app,
-            task_id,
-            card_id,
-            expected_agent_id,
-            planner_chat_id,
-            kind,
-            reason,
-        )
-        .await;
+        return record_agent_attention(app, task_id, card_id, expected_agent_id, kind, reason).await;
     }
 
     let _ = update_card_heartbeat(app.clone(), task_id, card_id).await;
@@ -1916,7 +1904,7 @@ async fn reconcile_monitor(
                         && missing_session_deadline.is_some_and(|at| next.wall_ready(clock, at))
                     {
                         record_agent_attention(
-                            app.clone(), task_id, &card.id, card.assignee.as_deref(), None,
+                            app.clone(), task_id, &card.id, card.assignee.as_deref(),
                             "no_session", &format!("Agent appears stuck (no agent_chat_id, no activity for {})", humantime::format_duration(AGENT_STUCK_TIMEOUT)),
                         ).await?;
                     }
@@ -1957,8 +1945,7 @@ async fn reconcile_monitor(
                     && missing_session_deadline.is_some_and(|at| next.wall_ready(clock, at))
                 {
                     record_agent_attention(
-                        app.clone(), task_id, &card.id, card.assignee.as_deref(),
-                        Some(agent_chat_id), "no_session",
+                        app.clone(), task_id, &card.id, card.assignee.as_deref(), "no_session",
                         "Agent setup has no local session or admission; inspect and restart from the owning planner",
                     ).await?;
                 }
@@ -1984,7 +1971,6 @@ async fn reconcile_monitor(
                     task_id,
                     &card.id,
                     card.assignee.as_deref(),
-                    None,
                     "interrupted",
                     &reason,
                 )
@@ -2033,7 +2019,6 @@ async fn reconcile_monitor(
             }
 
             let activity = Instant::from_std(session.last_activity);
-            let planner_chat_id = session.thread.task_meta.as_ref().and_then(|meta| meta.planner_chat_id.clone());
             let card_asker = crate::questions::board_card_asker(task_id, &card.id);
             let waiting_on_question = crate::questions::has_open_question(
                 app,
@@ -2067,7 +2052,6 @@ async fn reconcile_monitor(
                     task_id,
                     &card.id,
                     card.assignee.as_deref(),
-                    planner_chat_id.as_deref(),
                     "stall",
                     &format!(
                         "{} for {}",
@@ -2431,7 +2415,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn idle_doing_agent_without_finish_notifies_planner() {
-        let (_temp, app, task_id, agent_chat_id, agent_arc, planner_arc) =
+        let (_temp, app, task_id, _, agent_arc, planner_arc) =
             setup_monitor_case("doing", SessionState::Idle, Duration::from_secs(90), vec![]).await;
 
         check_for_stuck_agents(app.clone()).await.unwrap();
@@ -2766,7 +2750,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stream_stall_notifies_planner() {
-        let (_temp, app, task_id, agent_chat_id, agent_arc, planner_arc) = setup_monitor_case(
+        let (_temp, app, task_id, _, agent_arc, planner_arc) = setup_monitor_case(
             "doing",
             SessionState::Generating,
             STREAM_STALL_TIMEOUT + Duration::from_secs(10),
@@ -2826,7 +2810,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn tool_stall_notifies_planner() {
-        let (_temp, app, task_id, agent_chat_id, agent_arc, planner_arc) = setup_monitor_case(
+        let (_temp, app, task_id, _, agent_arc, planner_arc) = setup_monitor_case(
             "doing",
             SessionState::ExecutingTools,
             TOOL_STALL_TIMEOUT + Duration::from_secs(10),

@@ -402,6 +402,7 @@ pub(crate) fn enrichment_identity_from_context(message: &ChatMessage) -> Option<
         .flatten()
 }
 
+#[cfg(test)]
 pub(crate) fn record_enrichment_identity_on_user_message(
     message: &mut ChatMessage,
     identity: &str,

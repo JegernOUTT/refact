@@ -742,25 +742,6 @@ impl Hub {
         wake(&self.interests);
     }
 
-    pub fn revoke(&self, principal: &Principal) {
-        let mut state = self.write();
-        let mut released = Vec::new();
-        let State {
-            clients,
-            watched,
-            ..
-        } = &mut *state;
-        for client in clients
-            .values_mut()
-            .filter(|c| c.principal.same_actor(principal) && c.closing.is_none())
-        {
-            client.shut(ErrorCode::Revoked, watched, &mut released);
-        }
-        state.forget_unwatched(released);
-        drop(state);
-        wake(&self.changes);
-        wake(&self.interests);
-    }
 
     pub fn revoke_key(&self, key: &TopicKey) {
         let mut state = self.write();

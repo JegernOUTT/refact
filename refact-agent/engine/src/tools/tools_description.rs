@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use tokio::sync::Mutex as AMutex;
 
 use crate::at_commands::at_commands::AtCommandsContext;
-use crate::call_validation::{ChatUsage, ContextEnum};
+use crate::call_validation::ContextEnum;
 use crate::custom_error::MapErrToString;
 use crate::wiring::integrations::integr_abstract::IntegrationConfirmation;
 
@@ -285,15 +285,6 @@ pub trait Tool: Send + Sync {
     fn tool_depends_on(&self) -> Vec<String> {
         vec![]
     }
-
-    #[allow(dead_code)] // Trait method for future usage tracking
-    fn usage(&mut self) -> &mut Option<ChatUsage> {
-        static mut DEFAULT_USAGE: Option<ChatUsage> = None;
-        #[allow(static_mut_refs)]
-        unsafe {
-            &mut DEFAULT_USAGE
-        }
-    }
 }
 
 pub async fn set_tool_config(
@@ -377,52 +368,6 @@ impl WaitInterrupt {
             _ = self.abort.cancelled() => {},
             _ = self.wait_only.cancelled() => {},
             _ = self.shutdown.cancelled() => {},
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct FakeTool {
-        name: String,
-        config_path: String,
-    }
-
-    #[async_trait]
-    impl Tool for FakeTool {
-        async fn tool_execute(
-            &mut self,
-            _ccx: Arc<AMutex<AtCommandsContext>>,
-            _tool_call_id: &String,
-            _args: &HashMap<String, Value>,
-        ) -> Result<(bool, Vec<ContextEnum>), String> {
-            Ok((false, vec![]))
-        }
-
-        fn tool_description(&self) -> ToolDesc {
-            ToolDesc {
-                name: self.name.clone(),
-                experimental: false,
-                allow_parallel: true,
-                description: String::new(),
-                input_schema: serde_json::json!({"type": "object", "properties": {}}),
-                output_schema: None,
-                annotations: None,
-                display_name: self.name.clone(),
-                source: ToolSource {
-                    source_type: ToolSourceType::Builtin,
-                    config_path: self.config_path.clone(),
-                },
-            }
-        }
-    }
-
-    fn tool(name: &str, config_path: &str) -> FakeTool {
-        FakeTool {
-            name: name.to_string(),
-            config_path: config_path.to_string(),
         }
     }
 }

@@ -159,15 +159,11 @@ pub async fn get_provider_yaml_paths(config_dir: &Path) -> (Vec<PathBuf>, Vec<St
     (yaml_paths, errors)
 }
 
-pub fn post_process_provider(
-    provider: &mut CapsProvider,
-    include_disabled_models: bool,
-    experimental: bool,
-) {
+pub fn post_process_provider(provider: &mut CapsProvider, include_disabled_models: bool) {
     let catalog_models: std::collections::HashSet<String> =
         provider.running_models.iter().cloned().collect();
     add_running_models(provider);
-    populate_model_records(provider, experimental, Some(&catalog_models));
+    populate_model_records(provider, Some(&catalog_models));
     apply_models_dict_patch(provider);
     add_name_and_id_to_model_records(provider);
     if !include_disabled_models {
@@ -178,7 +174,6 @@ pub fn post_process_provider(
 pub async fn read_providers_d(
     prev_providers: Vec<CapsProvider>,
     config_dir: &Path,
-    _experimental: bool,
 ) -> (Vec<CapsProvider>, Vec<YamlError>) {
     let providers_dir = config_dir.join("providers.d");
     let mut providers = prev_providers;
@@ -346,40 +341,6 @@ fn add_running_models(provider: &mut CapsProvider) {
     }
 }
 
-/// Returns the latest modification timestamp in seconds of any YAML file in the providers.d directory
-pub async fn get_latest_provider_mtime(config_dir: &Path) -> Option<u64> {
-    let (yaml_paths, reading_errors) = get_provider_yaml_paths(config_dir).await;
-
-    for error in reading_errors {
-        tracing::error!("{error}");
-    }
-
-    let mut latest_mtime = None;
-    for path in yaml_paths {
-        match tokio::fs::metadata(&path).await {
-            Ok(metadata) => {
-                if let Ok(mtime) = metadata.modified() {
-                    latest_mtime = match latest_mtime {
-                        Some(current_latest) if mtime > current_latest => Some(mtime),
-                        None => Some(mtime),
-                        _ => latest_mtime,
-                    };
-                }
-            }
-            Err(e) => {
-                tracing::error!("Failed to get metadata for {}: {}", path.display(), e);
-            }
-        }
-    }
-
-    latest_mtime.map(|mtime| {
-        mtime
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    })
-}
-
 pub fn add_models_to_caps(caps: &mut CodeAssistantCaps, providers: Vec<CapsProvider>) {
     fn add_provider_details_to_model(
         base_model_rec: &mut BaseModelRecord,
@@ -462,7 +423,6 @@ fn apply_models_dict_patch(provider: &mut CapsProvider) {
 
 fn populate_model_records(
     provider: &mut CapsProvider,
-    _experimental: bool,
     catalog_models: Option<&std::collections::HashSet<String>>,
 ) {
     let had_declared_chat_models = !provider.chat_models.is_empty();
@@ -523,46 +483,6 @@ pub fn resolve_provider_api_key(provider: &CapsProvider, cmdline_api_key: &str) 
 }
 
 #[cfg(test)]
-pub async fn get_provider_from_template_and_config_file(
-    config_dir: &Path,
-    name: &str,
-    config_file_must_exist: bool,
-    post_process: bool,
-    experimental: bool,
-) -> Result<CapsProvider, String> {
-    use crate::custom_error::MapErrToString;
-    let mut provider = get_provider_templates()
-        .get(name)
-        .cloned()
-        .ok_or("Provider template not found")?;
-
-    let provider_path = config_dir.join("providers.d").join(format!("{name}.yaml"));
-    let config_file_value = match tokio::fs::read_to_string(&provider_path).await {
-        Ok(content) => serde_yaml::from_str::<serde_yaml::Value>(&content)
-            .map_err_with_prefix(format!("Error parsing file {}:", provider_path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !config_file_must_exist => {
-            serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
-        }
-        Err(e) => {
-            return Err(format!(
-                "Failed to read file {}: {}",
-                provider_path.display(),
-                e
-            ));
-        }
-    };
-
-    provider.apply_override(config_file_value)?;
-    provider.base_provider = name.to_string();
-
-    if post_process {
-        post_process_provider(&mut provider, true, experimental);
-    }
-
-    Ok(provider)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -590,11 +510,11 @@ mod tests {
         )
         .await;
 
-        let (mut providers, errors) = read_providers_d(Vec::new(), temp.path(), false).await;
+        let (mut providers, errors) = read_providers_d(Vec::new(), temp.path()).await;
         assert!(errors.is_empty(), "{}", errors.len());
         providers.sort_by(|a, b| a.name.cmp(&b.name));
         for provider in &mut providers {
-            post_process_provider(provider, false, false);
+            post_process_provider(provider, false);
         }
 
         let mut caps = CodeAssistantCaps::default();
@@ -638,7 +558,7 @@ mod tests {
             write_provider_config(&temp, name, yaml).await;
         }
 
-        let (providers, errors) = read_providers_d(Vec::new(), temp.path(), false).await;
+        let (providers, errors) = read_providers_d(Vec::new(), temp.path()).await;
 
         assert!(providers.is_empty());
         assert_eq!(errors.len(), 3);

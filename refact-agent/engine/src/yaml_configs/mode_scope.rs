@@ -178,7 +178,6 @@ pub struct ToolRecoveryBinding {
     pub allowed_tools: Vec<String>,
     pub settings_only: bool,
     pub closed: bool,
-    pub(crate) revision: u64,
 }
 
 impl ToolRecoveryBinding {
@@ -222,7 +221,7 @@ impl ToolRecoveryBinding {
             autonomous_no_confirm: live.autonomous_no_confirm,
             ..Default::default()
         };
-        Self { scope, thread, allowed_tools, settings_only, closed: session.closed, revision: session.trajectory_version }
+        Self { scope, thread, allowed_tools, settings_only, closed: session.closed }
     }
 }
 

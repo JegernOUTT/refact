@@ -296,16 +296,6 @@ pub async fn rebuild_task_index_from_disk(tasks_dir: &Path) -> Result<Vec<TaskMe
     Ok(metas)
 }
 
-pub async fn refresh_task_index_from_metas(
-    tasks_dir: &Path,
-    metas: &[TaskMeta],
-) -> Result<(), String> {
-    let lock = get_task_index_lock(tasks_dir).await;
-    let _guard = lock.lock().await;
-    let index = build_task_index(tasks_dir, metas);
-    write_task_index_atomic(tasks_dir, &index).await
-}
-
 pub async fn list_tasks_from_index_or_rebuild(tasks_dir: &Path) -> Result<Vec<TaskMeta>, String> {
     let index = match read_task_index(tasks_dir).await {
         Ok(Some(index)) => index,

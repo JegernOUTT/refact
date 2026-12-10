@@ -176,6 +176,10 @@ pub struct ExecuteToolsOptions {
     pub results_for_script: bool,
     pub direct_result: Option<Arc<GuiDirectResult>>,
     pub goal_pause_receipt: Option<crate::tools::tool_goal_pursuit_controls::GoalPauseReceipt>,
+    /// The Hooks-panel owner the caller captured from this same session for its batch, so the
+    /// batch's hooks share one resolution of it. `None` captures one from the session. Only core
+    /// captures an owner; other crates can only pass one along.
+    pub activity_owner: Option<crate::ext::hooks_runner::HookActivityOwner>,
 }
 
 // The persisted session turn is authoritative, even if the provider prompt predates it.
@@ -1901,6 +1905,71 @@ pub(super) mod tests {
         .0
     }
 
+    /// What `/v1/tools-execute` does: run caller-supplied calls for a thread whose id the request
+    /// names, with no engine-captured owner. Naming a live chat must not credit its Hooks panel.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial(permission_decision_hooks)]
+    async fn a_stateless_tools_execute_naming_a_live_chat_stays_out_of_its_hooks_panel() {
+        use crate::ext::hooks_catalog::test_support::{
+            hooks_app, live_owner, published_catalog, write_hooks,
+        };
+        crate::ext::hooks_runner::clear_hook_cache_for_tests();
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        write_hooks(&base.join("config"), "PostToolUse", "echo flagged >&2; exit 2");
+        let workspace = base.join("workspace");
+        let hooked = hooks_app(&base, std::slice::from_ref(&workspace)).await;
+        let app = AppState {
+            tool_registry: Arc::new(
+                crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+                    hooked.gcx.clone(),
+                    Arc::new(|| {
+                        vec![Box::new(DeterministicTool {
+                            name: "output_fixture".into(),
+                            confirmation_result: MatchConfirmDenyResult::PASS,
+                            runtime_failure: false,
+                        })
+                            as Box<dyn crate::tools::tools_description::Tool + Send>]
+                    }),
+                ),
+            ),
+            ..hooked
+        };
+        // The live chat's own owner would be credited to this panel; the stateless run has none.
+        let live = live_owner(&app, "live-chat", Some(&workspace), None).await;
+        assert_eq!(
+            live.resolved_project(&app.gcx),
+            Some(crate::ext::hooks_runner::get_project_dir_string(app.clone()).await)
+        );
+
+        execute_tools(
+            app.clone(),
+            &[deterministic_tool_call("stateless-call", "output_fixture")],
+            &[],
+            &ThreadParams {
+                id: "live-chat".into(),
+                model: "model".into(),
+                ..Default::default()
+            },
+            "agent",
+            None,
+            ExecuteToolsOptions::default(),
+        )
+        .await;
+
+        assert!(
+            crate::ext::hooks_runner::hook_activity()
+                .recent(10)
+                .iter()
+                .any(|record| record.event == "PostToolUse"
+                    && record.tool.as_deref() == Some("output_fixture")),
+            "the PostToolUse hook ran and is in the global hook log"
+        );
+        let snapshot = published_catalog(&app.gcx).await;
+        assert_eq!(snapshot["recent"], serde_json::json!([]), "{snapshot}");
+    }
+
     #[test]
     fn tool_results_are_truncated_for_the_model_by_default() {
         assert!(!ExecuteToolsOptions::default().results_for_script);
@@ -2086,10 +2155,6 @@ pub(super) mod tests {
         (outcome, sink, session)
     }
 
-
-    fn recorded_components(sink: &MemoryPerfSink) -> Vec<&'static str> {
-        sink.events().iter().map(|event| event.component).collect()
-    }
 
     #[test]
     fn job_policy_exempts_control_not_ordinary_work() {
@@ -4196,7 +4261,6 @@ source:
             "deny"
         );
     }
-
 }
 
 fn tool_result_allows_goal_pause_stop(result: &ChatMessage) -> bool {
@@ -4691,12 +4755,16 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
             return ToolStepOutcome::Stop;
         }
     }
-    let (session_id, project_dir) = {
+    let (session_id, session_scope, project_dir) = {
         let session = session_arc.lock().await;
         let session_id = session.chat_id.clone();
+        let session_scope = crate::yaml_configs::mode_scope::ScopeBinding::of(&session);
         drop(session);
-        (session_id, get_project_dir_string(app.clone()).await)
+        (session_id, session_scope, get_project_dir_string(app.clone()).await)
     };
+    // Hook activity is credited to this session's own project. Its scope is captured before any
+    // hook runs; the batch's hooks, these and those of its execution, share one resolution of it.
+    let activity_owner = crate::ext::hooks_runner::HookActivityOwner::capture(session_scope);
     let mut pre_hook_blocked_ids: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut pre_hook_rewrites: std::collections::HashMap<String, String> =
@@ -4727,7 +4795,8 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
             session_id.clone(),
             project_dir.clone(),
         )
-        .with_tool(&tc.function.name, args_value);
+        .with_tool(&tc.function.name, args_value)
+        .credited_to(Some(activity_owner.clone()));
         #[cfg(test)]
         let verdict = match TEST_PRE_TOOL_VERDICT.try_with(Clone::clone) {
             Ok(Some(verdict)) => verdict,
@@ -4951,6 +5020,7 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
             assistant_message_id: Some(tool_message_id.clone()),
             goal_execution: goal_execution.clone(),
             goal_pause_receipt: goal_pause_receipt.clone(),
+            activity_owner: Some(activity_owner),
             ..Default::default()
         },
     );
@@ -5798,6 +5868,7 @@ pub async fn execute_tools_with_session(
         session_allowed_tools,
         session_catalog,
         session_turn_tool_pool,
+        session_scope,
     ) = {
         let session = session_arc.lock().await;
         let msgs = tool_execution_messages(messages, &session.last_prompt_messages);
@@ -5807,8 +5878,14 @@ pub async fn execute_tools_with_session(
             session.active_command.allowed_tools.clone(),
             session.tool_catalog.clone(),
             session.turn_tool_pool.clone(),
+            crate::yaml_configs::mode_scope::ScopeBinding::of(&session),
         )
     };
+    // The hook events of this execution belong to this session, whatever chat id they carry: to
+    // the owner its batch captured from it, else to one captured here.
+    let activity_owner = options.activity_owner.take().unwrap_or_else(|| {
+        crate::ext::hooks_runner::HookActivityOwner::capture(session_scope)
+    });
     if options.allowed_tools.is_empty() {
         options.allowed_tools = session_allowed_tools;
     }
@@ -5889,6 +5966,7 @@ pub async fn execute_tools_with_session(
 
     {
         let mut cgcx = ccx.lock().await;
+        cgcx.set_hook_activity_owner(Some(activity_owner));
         if let Some(pin) = options.goal_execution.as_ref() {
             cgcx.goal_execution = Some(pin.clone());
         }
@@ -7187,12 +7265,16 @@ async fn execute_single_tool_owned(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let frozen_project = ccx
-        .lock()
-        .await
-        .execution_scope
-        .as_ref()
-        .map(|scope| scope.effective_root().to_string_lossy().into_owned());
+    let (frozen_project, activity_owner) = {
+        let context = ccx.lock().await;
+        (
+            context
+                .execution_scope
+                .as_ref()
+                .map(|scope| scope.effective_root().to_string_lossy().into_owned()),
+            context.hook_activity_owner(),
+        )
+    };
     let project_dir = match frozen_project {
         Some(project) => project,
         None => get_project_dir_string(app.clone()).await,
@@ -7204,7 +7286,8 @@ async fn execute_single_tool_owned(
         .map(|m| serde_json::Value::Object(m.into_iter().collect()));
     let post_payload = HookPayload::new(&HookEvent::PostToolUse, session_id, project_dir)
         .with_tool(&tool_call.function.name, args_value)
-        .with_tool_output(tool_output_text);
+        .with_tool_output(tool_output_text)
+        .credited_to(activity_owner);
     #[cfg(test)]
     wait_durable_tool_boundary(DurableToolBoundary::PostHook).await;
     if goal_execution.is_some()
@@ -7938,25 +8021,6 @@ async fn execute_parallel_batch(
     join_all(futures).await
 }
 
-#[cfg(test)]
-async fn tool_runtime_event_lines(
-    app: AppState,
-    tool_name: &str,
-    chat_label: &str,
-) -> (String, Option<String>) {
-    let (fallback_title, fallback_speech) =
-        fallback_tool_runtime_event_lines(tool_name, chat_label);
-    let workflow_summary = format!("Using {} to help with '{}'...", tool_name, chat_label);
-    let Some((title, speech)) = app
-        .buddy_event_sink
-        .render_runtime_event_fast(tool_name, &workflow_summary, "started")
-        .await
-    else {
-        return (fallback_title, fallback_speech);
-    };
-    runtime_event_lines_with_fallback(title, speech, fallback_title, fallback_speech)
-}
-
 fn fallback_tool_runtime_event_lines(
     tool_name: &str,
     chat_label: &str,
@@ -7968,25 +8032,6 @@ fn fallback_tool_runtime_event_lines(
             tool_name, chat_label
         )),
     )
-}
-
-#[cfg(test)]
-fn runtime_event_lines_with_fallback(
-    title: String,
-    speech: Option<String>,
-    fallback_title: String,
-    fallback_speech: Option<String>,
-) -> (String, Option<String>) {
-    let title = if title.trim().is_empty() {
-        fallback_title
-    } else {
-        title
-    };
-    let speech = match speech {
-        Some(s) if !s.trim().is_empty() => Some(s),
-        _ => fallback_speech,
-    };
-    (title, speech)
 }
 
 async fn begin_thread_board_preparation(

@@ -519,9 +519,9 @@ pub fn execution_state(agent_chat_id: &str) -> Option<crate::agents::execution::
 pub enum StaleReason {
     RunnerConfigMismatch,
     SessionClosed,
-    SourceRootMissing,
-    SourceRootUnresolved,
+    #[cfg(test)]
     TaskDirUnavailable,
+    #[cfg(test)]
     TaskDirForeign,
     BoardUnreadable,
     PlannerUnbound,
@@ -540,9 +540,9 @@ impl StaleReason {
         match self {
             Self::RunnerConfigMismatch => "runner_config_mismatch",
             Self::SessionClosed => "session_closed",
-            Self::SourceRootMissing => "source_root_missing",
-            Self::SourceRootUnresolved => "source_root_unresolved",
+            #[cfg(test)]
             Self::TaskDirUnavailable => "task_dir_unavailable",
+            #[cfg(test)]
             Self::TaskDirForeign => "task_dir_foreign",
             Self::BoardUnreadable => "board_unreadable",
             Self::PlannerUnbound => "planner_unbound",
@@ -572,9 +572,9 @@ pub enum ExecutionUnavailable {
 impl ExecutionUnavailable {
     pub(crate) fn persistent(self) -> bool {
         match self {
-            Self::StaleBinding(StaleReason::TaskDirUnavailable | StaleReason::BoardUnreadable) => {
-                false
-            }
+            #[cfg(test)]
+            Self::StaleBinding(StaleReason::TaskDirUnavailable) => false,
+            Self::StaleBinding(StaleReason::BoardUnreadable) => false,
             Self::StaleBinding(_)
             | Self::Missing
             | Self::Cancelled

@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use refact_core::chat_types::{ChatContent, ChatMessage};
 use refact_privacy::{CompiledPolicy, Destination, DestinationId, PolicyLoad, PrivacyPolicy};
 
-use crate::chat::types::ChatSession;
 use crate::files_correction::WorktreePathMappings;
 use crate::global_context::{GlobalContext, SharedGlobalContext};
 
@@ -376,10 +375,6 @@ impl FilenameSnapshot {
             Some(error) => Err(error.clone()),
             None => Ok(&self.policy),
         }
-    }
-
-    pub(crate) fn refusals(&self) -> &[Refusal] {
-        &self.inputs.refusals
     }
 
     /// Mappings withheld because their source root is missing.

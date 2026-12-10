@@ -20,11 +20,8 @@ use refact_buddy_core::user_action::UserAction;
 use crate::files_correction::{canonical_path, resolve_codegraph_queue_path, CommandSimplifiedDirExt};
 use crate::git::operations::git_ls_files;
 use crate::global_context::{get_app_searchable_id, GlobalContext};
-use crate::file_filter::{is_valid_file, SOURCE_FILE_EXTENSIONS};
-use crate::privacy::{
-    check_file_privacy, load_privacy_if_needed, LegacyPrivacyMatcher, FilePrivacyLevel,
-    PrivacySettings,
-};
+use crate::file_filter::is_valid_file;
+use crate::privacy::{LegacyPrivacyMatcher, FilePrivacyLevel};
 use crate::files_blocklist::{IndexingEverywhere, is_blocklisted, reload_indexing_everywhere_if_needed};
 use crate::files_in_jsonl::enqueue_all_docs_from_jsonl_but_read_first;
 
@@ -400,7 +397,6 @@ pub async fn get_file_text_from_memory_or_disk_for_model_context(
 pub struct FileReadContext {
     filename_snapshot: Result<Option<Arc<crate::privacy::filename_filter::FilenameSnapshot>>, String>,
     privacy_matcher: LegacyPrivacyMatcher,
-    privacy_settings: Arc<PrivacySettings>,
     worktree_mappings: crate::files_correction::WorktreePathMappings,
     filename_filter_model: Option<String>,
 }
@@ -429,38 +425,6 @@ impl FileReadContext {
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn refresh_review_mappings(&mut self, cache_dir: &Path) {
-        self.worktree_mappings = Arc::new(
-            crate::files_correction::registered_worktree_path_mappings_uncached(cache_dir),
-        );
-    }
-
-    /// Configuration identity only: never memoizes a path decision or filesystem fact.
-    pub(crate) fn same_inputs(&self, other: &Self) -> bool {
-        let same_snapshot = match (&self.filename_snapshot, &other.filename_snapshot) {
-            (Ok(Some(a)), Ok(Some(b))) => Arc::ptr_eq(a, b),
-            (Ok(None), Ok(None)) => true,
-            (Err(a), Err(b)) => a == b,
-            _ => false,
-        };
-        same_snapshot
-            && self.privacy_settings.privacy_rules.blocked == other.privacy_settings.privacy_rules.blocked
-            && self
-                .privacy_settings
-                .privacy_rules
-                .only_send_to_servers_I_control
-                == other
-                    .privacy_settings
-                    .privacy_rules
-                    .only_send_to_servers_I_control
-            && self.privacy_matcher.same_read_configuration(&other.privacy_matcher)
-            && self.worktree_mappings == other.worktree_mappings
-    }
-
-    pub(crate) fn worktree_mappings(&self) -> &crate::files_correction::WorktreePathMappings {
-        &self.worktree_mappings
     }
 }
 
@@ -545,7 +509,6 @@ pub async fn prepare_file_read_context(
             &global_context.config_dir,
             user_read_rules_disabled,
         ),
-        privacy_settings,
         worktree_mappings,
         filename_snapshot: filename_snapshot.map(Some),
         filename_filter_model: None,
@@ -767,33 +730,6 @@ impl PendingFileEvent {
             DebouncedFileEventKind::Upsert => 1,
         }
     }
-}
-
-pub async fn update_document_text_from_disk(
-    doc: &mut Document,
-    gcx: Arc<GlobalContext>,
-) -> Result<(), String> {
-    crate::privacy::check_builtin_read_privacy(&gcx, &doc.doc_path)?;
-    match read_file_from_disk(load_privacy_if_needed(gcx.clone()).await, &doc.doc_path).await {
-        Ok(res) => {
-            doc.doc_text = Some(res);
-            return Ok(());
-        }
-        Err(e) => return Err(e),
-    }
-}
-
-pub async fn get_document_text_or_read_from_disk(
-    doc: &mut Document,
-    gcx: Arc<GlobalContext>,
-) -> Result<String, String> {
-    crate::privacy::check_builtin_read_privacy(&gcx, &doc.doc_path)?;
-    if doc.doc_text.is_some() {
-        return Ok(doc.doc_text.as_ref().unwrap().to_string());
-    }
-    read_file_from_disk(load_privacy_if_needed(gcx.clone()).await, &doc.doc_path)
-        .await
-        .map(|x| x.to_string())
 }
 
 #[derive(Clone)]
@@ -1688,18 +1624,6 @@ async fn read_file_from_disk_without_privacy_check_limited(
     Ok(Rope::from_str(&text))
 }
 
-pub async fn read_file_from_disk(
-    privacy_settings: Arc<PrivacySettings>,
-    path: &PathBuf,
-) -> Result<Rope, String> {
-    check_file_privacy(
-        privacy_settings,
-        path,
-        &FilePrivacyLevel::AllowToSendAnywhere,
-    )?;
-    read_file_from_disk_without_privacy_check(path).await
-}
-
 async fn _run_command(
     cmd: &str,
     args: &[&str],
@@ -2478,14 +2402,6 @@ fn order_workspace_files_for_initial_enqueue(
     primary
 }
 
-pub fn is_path_to_enqueue_valid(path: &PathBuf) -> Result<(), String> {
-    let extension = path.extension().unwrap_or_default();
-    if !SOURCE_FILE_EXTENSIONS.contains(&extension.to_str().unwrap_or_default()) {
-        return Err(format!("Unsupported file extension {:?}", extension).into());
-    }
-    Ok(())
-}
-
 pub async fn enqueue_some_docs_with_read_paths(gcx: Arc<GlobalContext>, paths: &[QueuedPath]) {
     if paths.is_empty() {
         return;
@@ -2886,31 +2802,6 @@ pub async fn add_folder(gcx: Arc<GlobalContext>, fpath: &PathBuf) {
             "Folder {} already in workspace, skipping",
             canonical_path.display()
         );
-    }
-}
-
-pub async fn remove_folder(gcx: Arc<GlobalContext>, path: &PathBuf) {
-    let canonical_path =
-        crate::files_correction::canonical_path(path.to_string_lossy().to_string());
-    let was_removed = match crate::privacy::change_workspace_roots(&gcx, |folders| {
-        let before = folders.len();
-        folders.retain(|p| *p != canonical_path && *p != *path);
-        folders.len() < before
-    }).await {
-        Ok(changed) => changed,
-        Err(error) => {
-            tracing::warn!(%error, "Workspace folders unchanged");
-            return;
-        }
-    };
-    if was_removed {
-        gcx.enrichment_generation.fetch_add(1, Ordering::SeqCst);
-        gcx.knowledge_generation.fetch_add(1, Ordering::SeqCst);
-        crate::event_bus_core::signals::insight::KNOWLEDGE_CHANGED.bump();
-        tracing::info!("Removed folder {} from workspace", path.display());
-        on_workspaces_init(gcx.clone()).await;
-    } else {
-        tracing::debug!("Folder {} not found in workspace, skipping", path.display());
     }
 }
 
@@ -3949,6 +3840,7 @@ pub async fn files_in_workspace_init_task(gcx: Arc<GlobalContext>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::privacy::{check_file_privacy, PrivacySettings};
 
     fn registration_modes(
         plan: &[WatchRegistration],
@@ -4065,12 +3957,6 @@ mod tests {
         )
         .await;
         files
-    }
-
-    async fn cache_dirty_value(gcx: &Arc<GlobalContext>) -> f64 {
-        let dirty = { gcx.documents_state.cache_dirty.clone() };
-        let value = *dirty.lock().await;
-        value
     }
 
     fn allow_all_privacy(gcx: &Arc<GlobalContext>) {
@@ -4264,14 +4150,6 @@ mod tests {
             Err("privacy level Blocked".to_string())
         );
         assert_eq!(check_file_privacy_with_context(&allowed, &file), Ok(()));
-    }
-
-    fn path_counts(paths: &[PathBuf]) -> HashMap<PathBuf, usize> {
-        let mut counts = HashMap::new();
-        for path in paths {
-            *counts.entry(path.clone()).or_insert(0) += 1;
-        }
-        counts
     }
 
     #[test]
@@ -4631,7 +4509,6 @@ mod tests {
         let controlled_context = FileReadContext {
             filename_snapshot: Ok(None),
             privacy_matcher: LegacyPrivacyMatcher::new(&controlled_settings),
-            privacy_settings: controlled_settings,
             worktree_mappings: mappings.clone(),
             filename_filter_model: None,
         };
@@ -4645,13 +4522,6 @@ mod tests {
 
         let blocked_alias_context = FileReadContext {
             filename_snapshot: Ok(None),
-            privacy_settings: Arc::new(PrivacySettings {
-                privacy_rules: crate::privacy::FilePrivacySettings {
-                    only_send_to_servers_I_control: vec![source_file.to_string_lossy().to_string()],
-                    blocked: vec![worktree_file.to_string_lossy().to_string()],
-                },
-                loaded_ts: 0,
-            }),
             privacy_matcher: LegacyPrivacyMatcher::new(&PrivacySettings {
                 privacy_rules: crate::privacy::FilePrivacySettings {
                     only_send_to_servers_I_control: vec![source_file.to_string_lossy().to_string()],
@@ -4867,12 +4737,6 @@ mod tests {
                 .add_path(knowledge);
         file_watcher_event(knowledge_event, Arc::downgrade(&gcx)).await;
         assert_eq!(gcx.knowledge_generation.load(Ordering::SeqCst), 1);
-    }
-
-    fn write_head(repo_path: &Path, content: &str) {
-        let git_dir = repo_path.join(".git");
-        std::fs::create_dir_all(&git_dir).unwrap();
-        std::fs::write(git_dir.join("HEAD"), content).unwrap();
     }
 
     fn git_signature() -> git2::Signature<'static> {

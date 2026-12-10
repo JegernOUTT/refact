@@ -461,8 +461,8 @@ async fn try_count_input_tokens(
         {
             return Err("Cloud count provider changed".to_owned().into());
         }
-        if let (Some(handoff), Some(session)) = (&handoff, session) {
-            handoff.verify(session, providers)?;
+        if let (Some(handoff), Some(_)) = (&handoff, session) {
+            handoff.verify(providers)?;
         } else {
             filename_filter::check_messages(gcx, &req.messages, &model_rec.id)?;
         }
@@ -493,18 +493,6 @@ pub fn cloud_input_exceeds_context(
     output_token_reserve: usize,
 ) -> bool {
     context_limit > 0 && usage.prompt_tokens.saturating_add(output_token_reserve) > context_limit
-}
-
-pub fn cloud_context_limit_message(
-    usage: &ChatUsage,
-    model_rec: &BaseModelRecord,
-    context_limit: usize,
-    output_token_reserve: usize,
-) -> String {
-    format!(
-        "Cloud token count for model '{}' is {} input tokens plus {} reserved output tokens, exceeding the configured context window of {} tokens",
-        model_rec.id, usage.prompt_tokens, output_token_reserve, context_limit
-    )
 }
 
 #[cfg(test)]

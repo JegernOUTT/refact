@@ -1,6 +1,6 @@
 use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -263,7 +263,6 @@ impl Tool for ToolShell {
             cancellation,
             execution_scope,
             chat_id,
-            current_model,
         ) = {
             let ccx_lock = ccx.lock().await;
             (
@@ -273,7 +272,6 @@ impl Tool for ToolShell {
                 ccx_lock.execution_cancellation.clone(),
                 ccx_lock.execution_scope.clone(),
                 ccx_lock.chat_id.clone(),
-                ccx_lock.current_model.clone(),
             )
         };
         let shell_policy = shell_gate::load_policy(gcx.clone()).await;
@@ -2016,14 +2014,6 @@ mod tests {
         }
     }
 
-    fn delayed_success_command() -> String {
-        if cfg!(target_os = "windows") {
-            "Start-Sleep -Milliseconds 20; [Console]::Out.Write('hello')".to_string()
-        } else {
-            "sleep 0.02; printf hello".to_string()
-        }
-    }
-
     fn stderr_command() -> String {
         if cfg!(target_os = "windows") {
             "[Console]::Error.Write('warn')".to_string()
@@ -2061,14 +2051,6 @@ mod tests {
             "[Console]::Out.Write('background-ready'); Start-Sleep -Seconds 30".to_string()
         } else {
             "printf background-ready; sleep 30".to_string()
-        }
-    }
-
-    fn multiline_command() -> String {
-        if cfg!(target_os = "windows") {
-            "[Console]::Out.Write(\"line1`nline2`nline3`nline4`nline5`n\")".to_string()
-        } else {
-            "printf 'line1\nline2\nline3\nline4\nline5\n'".to_string()
         }
     }
 

@@ -366,7 +366,6 @@ pub async fn run_engine(cmdline: global_context::CommandLine, foreground_workspa
             gcx.clone(),
             ask_shutdown_receiver,
             cmdline,
-            &config_dir,
             foreground_workspace,
         ),
     )
@@ -377,7 +376,6 @@ async fn serve_engine(
     gcx: std::sync::Arc<global_context::GlobalContext>,
     ask_shutdown_receiver: std::sync::mpsc::Receiver<String>,
     cmdline: global_context::CommandLine,
-    config_dir: &std::path::PathBuf,
     foreground_workspace: bool,
 ) -> Result<(), String> {
     // Buddy starts in background tasks below, so startup import runtime events are best-effort.
@@ -392,7 +390,7 @@ async fn serve_engine(
     // Start or connect to mcp servers
     let _ = wiring::integrations::load_integrations(gcx.clone(), &["**/*".to_string()]).await;
 
-    let mut background_tasks = start_background_tasks(gcx.clone(), config_dir).await;
+    let mut background_tasks = start_background_tasks(gcx.clone()).await;
 
     let should_start_http = foreground_workspace || cmdline.http_port != 0;
     let should_start_lsp = (cmdline.lsp_port == 0 && cmdline.lsp_stdin_stdout == 1)

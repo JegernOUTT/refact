@@ -12,8 +12,8 @@ use crate::call_validation::ContextFile;
 use crate::files_correction::{canonical_path, correct_to_nearest_dir_path, get_unscoped_project_dirs};
 use crate::files_in_workspace::{
     check_file_privacy_for_model_context, check_file_privacy_for_send,
-    filter_privacy_allowed_files, filter_privacy_allowed_files_for_model_context, ls_files,
-    ls_files_limited, LsFilesLimited,
+    filter_privacy_allowed_files, filter_privacy_allowed_files_for_model_context, ls_files_limited,
+    LsFilesLimited,
 };
 use crate::global_context::GlobalContext;
 use crate::worktrees::scope::ExecutionScope;
@@ -97,49 +97,9 @@ async fn resolve_existing_path_with_execution_scope_impl(
     }))
 }
 
-async fn list_files_under_dir(
-    gcx: Arc<GlobalContext>,
-    dir: &PathBuf,
-    recursive: bool,
-    privacy_filter: bool,
-) -> Result<Vec<PathBuf>, String> {
-    let indexing_everywhere =
-        crate::files_blocklist::reload_indexing_everywhere_if_needed(gcx.clone()).await;
-    let files = ls_files(&indexing_everywhere, dir, recursive)?;
-    if privacy_filter {
-        Ok(filter_privacy_allowed_files(gcx, files).await)
-    } else {
-        Ok(files)
-    }
-}
-
-pub async fn list_scoped_files_under_dir(
-    gcx: Arc<GlobalContext>,
-    dir: &PathBuf,
-    recursive: bool,
-    privacy_filter: bool,
-) -> Result<Vec<PathBuf>, String> {
-    list_files_under_dir(gcx, dir, recursive, privacy_filter).await
-}
-
 pub fn is_worktree_root_alias(scope: &str) -> bool {
     let scope = scope.trim().trim_end_matches(&['/', '\\'][..]);
     scope.is_empty() || scope == "." || scope == "workspace"
-}
-
-pub async fn list_execution_scope_root(
-    gcx: Arc<GlobalContext>,
-    execution_scope: &ExecutionScope,
-    recursive: bool,
-) -> Result<Vec<PathBuf>, String> {
-    execution_scope.ensure_active_root()?;
-    list_files_under_dir(
-        gcx,
-        &execution_scope.effective_root().to_path_buf(),
-        recursive,
-        true,
-    )
-    .await
 }
 
 pub struct ScopedListingLimited {
@@ -330,76 +290,6 @@ async fn resolve_scope_legacy(gcx: Arc<GlobalContext>, scope: &str) -> Result<Ve
     }
 }
 
-#[allow(dead_code)]
-pub async fn resolve_scope(gcx: Arc<GlobalContext>, scope: &str) -> Result<Vec<String>, String> {
-    resolve_scope_legacy(gcx, scope).await
-}
-
-pub async fn resolve_scope_with_execution_scope(
-    gcx: Arc<GlobalContext>,
-    execution_scope: Option<&ExecutionScope>,
-    scope: &str,
-) -> Result<ScopedFiles, String> {
-    let Some(execution_scope) = execution_scope else {
-        return Ok(ScopedFiles {
-            files: resolve_scope_legacy(gcx, scope).await?,
-            notices: vec![],
-        });
-    };
-    execution_scope.ensure_active_root()?;
-    if !execution_scope.is_enforced() {
-        return Ok(ScopedFiles {
-            files: resolve_scope_legacy(gcx, scope).await?,
-            notices: vec![],
-        });
-    }
-
-    if is_worktree_root_alias(scope) {
-        let files = list_execution_scope_root(gcx, execution_scope, true)
-            .await?
-            .into_iter()
-            .map(|file| path_to_string(&file))
-            .collect();
-        return Ok(ScopedFiles {
-            files,
-            notices: vec![],
-        });
-    }
-
-    let scope_is_dir = scope.ends_with('/') || scope.ends_with('\\');
-    let scoped = execution_scope.resolve_existing_path(&PathBuf::from(scope))?;
-    if scoped.path.is_file() {
-        if scope_is_dir {
-            return Err(format!(
-                "⚠️ '{}' is a file, not a directory. 💡 Remove the trailing slash or use a directory scope",
-                scope
-            ));
-        }
-        check_file_privacy_for_send(gcx, &scoped.path).await?;
-        return Ok(ScopedFiles {
-            files: vec![path_to_string(&scoped.path)],
-            notices: scoped_path_notices(&scoped),
-        });
-    }
-    if !scoped.path.is_dir() {
-        return Err(format!(
-            "Path '{}' is not a file or directory",
-            scoped.path.display()
-        ));
-    }
-
-    let files = list_files_under_dir(gcx, &scoped.path, true, true)
-        .await?
-        .into_iter()
-        .map(|file| path_to_string(&file))
-        .collect();
-
-    Ok(ScopedFiles {
-        files,
-        notices: scoped_path_notices(&scoped),
-    })
-}
-
 pub async fn resolve_scope_with_execution_scope_limited(
     gcx: Arc<GlobalContext>,
     execution_scope: Option<&ExecutionScope>,
@@ -555,243 +445,6 @@ async fn resolve_scope_with_execution_scope_limited_impl(
     })
 }
 
-fn escape_path_for_scope_filter(path: &str) -> String {
-    path.replace('"', "")
-        .replace('%', r"\%")
-        .replace('_', r"\_")
-}
-
-async fn create_scope_filter_legacy(
-    gcx: Arc<GlobalContext>,
-    scope: &str,
-) -> Result<Option<String>, String> {
-    if scope == "workspace" {
-        return Ok(None);
-    }
-
-    let project_dirs = get_unscoped_project_dirs(gcx.clone()).await;
-    let scope_string = scope.to_string();
-    let scope_is_dir = scope.ends_with('/') || scope.ends_with('\\');
-
-    if scope_is_dir {
-        let dir_path = return_one_candidate_or_a_good_error(
-            gcx.clone(),
-            &scope_string,
-            &correct_to_nearest_dir_path(gcx.clone(), &scope_string, false, 10).await,
-            &project_dirs,
-            true,
-        )
-        .await?;
-
-        let dir_path_with_sep = if dir_path.ends_with(std::path::MAIN_SEPARATOR) {
-            dir_path.clone()
-        } else {
-            format!("{}{}", dir_path, std::path::MAIN_SEPARATOR)
-        };
-        return Ok(Some(format!(
-            r#"(scope LIKE "{}%" ESCAPE '\')"#,
-            escape_path_for_scope_filter(&dir_path_with_sep)
-        )));
-    }
-
-    match return_one_candidate_or_a_good_error(
-        gcx.clone(),
-        &scope_string,
-        &file_repair_candidates(gcx.clone(), &scope_string, 10, false).await,
-        &project_dirs,
-        false,
-    )
-    .await
-    {
-        Ok(file_path) => Ok(Some(format!(
-            "(scope = \"{}\")",
-            escape_path_for_scope_filter(&file_path)
-        ))),
-        Err(file_err) => {
-            match return_one_candidate_or_a_good_error(
-                gcx.clone(),
-                &scope_string,
-                &correct_to_nearest_dir_path(gcx.clone(), &scope_string, false, 10).await,
-                &project_dirs,
-                true,
-            )
-            .await
-            {
-                Ok(dir_path) => {
-                    let dir_path_with_sep = if dir_path.ends_with(std::path::MAIN_SEPARATOR) {
-                        dir_path.clone()
-                    } else {
-                        format!("{}{}", dir_path, std::path::MAIN_SEPARATOR)
-                    };
-                    Ok(Some(format!(
-                        r#"(scope LIKE "{}%" ESCAPE '\')"#,
-                        escape_path_for_scope_filter(&dir_path_with_sep)
-                    )))
-                }
-                Err(_) => Err(file_err),
-            }
-        }
-    }
-}
-
-#[allow(dead_code)]
-pub async fn create_scope_filter(
-    gcx: Arc<GlobalContext>,
-    scope: &str,
-) -> Result<Option<String>, String> {
-    create_scope_filter_legacy(gcx, scope).await
-}
-
-fn indexed_path_for_scoped_path(execution_scope: &ExecutionScope, path: &Path) -> PathBuf {
-    if path.starts_with(execution_scope.effective_root()) {
-        if let Ok(relative) = path.strip_prefix(execution_scope.effective_root()) {
-            return execution_scope.source_workspace_root().join(relative);
-        }
-    }
-    path.to_path_buf()
-}
-
-pub fn is_worktree_only_path(execution_scope: &ExecutionScope, path: &Path) -> bool {
-    if !path.starts_with(execution_scope.effective_root()) {
-        return false;
-    }
-    let Ok(relative) = path.strip_prefix(execution_scope.effective_root()) else {
-        return false;
-    };
-    !execution_scope
-        .source_workspace_root()
-        .join(relative)
-        .is_file()
-}
-
-pub struct WorktreeOnlyListingLimited {
-    pub files: Vec<String>,
-    pub candidate_truncated: bool,
-    pub traversal_truncated: bool,
-}
-
-/// Resolve a scope with a hard traversal budget, then apply the candidate cap only after
-/// privacy/ignore filtering and source-to-worktree mapping have established that a file exists
-/// solely in the active worktree.
-pub async fn resolve_worktree_only_scope_limited(
-    gcx: Arc<GlobalContext>,
-    execution_scope: &ExecutionScope,
-    scope: &str,
-    max_candidates: usize,
-    max_visited_entries: usize,
-    abort: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<WorktreeOnlyListingLimited, String> {
-    let traversal_notice = truncation_notice(max_visited_entries);
-    let scoped = resolve_scope_with_execution_scope_limited(
-        gcx,
-        Some(execution_scope),
-        scope,
-        max_visited_entries,
-        abort,
-    )
-    .await?;
-    let traversal_truncated = scoped
-        .notices
-        .iter()
-        .any(|notice| notice == &traversal_notice);
-    let mut files = Vec::new();
-    for (idx, file) in scoped.files.into_iter().enumerate() {
-        if (idx & 0x3f) == 0
-            && abort.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            return Err("⚠️ Worktree-only file listing was aborted before completion.".to_string());
-        }
-        if is_worktree_only_path(execution_scope, Path::new(&file)) {
-            files.push(file);
-        }
-    }
-    files.sort();
-    let candidate_truncated = files.len() > max_candidates;
-    files.truncate(max_candidates);
-
-    Ok(WorktreeOnlyListingLimited {
-        files,
-        candidate_truncated,
-        traversal_truncated,
-    })
-}
-
-pub async fn create_scope_filter_with_execution_scope(
-    gcx: Arc<GlobalContext>,
-    execution_scope: Option<&ExecutionScope>,
-    scope: &str,
-) -> Result<ScopedScopeFilter, String> {
-    create_scope_filter_with_execution_scope_impl(gcx, execution_scope, scope, false).await
-}
-
-pub async fn create_scope_filter_with_execution_scope_for_model_context(
-    gcx: Arc<GlobalContext>,
-    execution_scope: Option<&ExecutionScope>,
-    scope: &str,
-) -> Result<ScopedScopeFilter, String> {
-    create_scope_filter_with_execution_scope_impl(gcx, execution_scope, scope, true).await
-}
-
-async fn create_scope_filter_with_execution_scope_impl(
-    gcx: Arc<GlobalContext>,
-    execution_scope: Option<&ExecutionScope>,
-    scope: &str,
-    for_model_context: bool,
-) -> Result<ScopedScopeFilter, String> {
-    let Some(execution_scope) = execution_scope else {
-        return Ok(ScopedScopeFilter {
-            filter: create_scope_filter_legacy(gcx, scope).await?,
-            notices: vec![],
-        });
-    };
-    execution_scope.ensure_active_root()?;
-    if !execution_scope.is_enforced() {
-        return Ok(ScopedScopeFilter {
-            filter: create_scope_filter_legacy(gcx, scope).await?,
-            notices: vec![],
-        });
-    }
-
-    execution_scope.ensure_active_root()?;
-    if is_worktree_root_alias(scope) {
-        return Ok(ScopedScopeFilter {
-            filter: Some(format!(
-                r#"(scope LIKE "{}%" ESCAPE '\')"#,
-                escape_path_for_scope_filter(&path_with_sep(
-                    execution_scope.source_workspace_root()
-                ))
-            )),
-            notices: vec![],
-        });
-    }
-
-    let scope_is_dir = scope.ends_with('/') || scope.ends_with('\\');
-    let scoped = execution_scope.resolve_existing_path(&PathBuf::from(scope))?;
-    if scoped.path.is_file() {
-        if for_model_context {
-            check_file_privacy_for_model_context(gcx, &scoped.path).await?;
-        } else {
-            check_file_privacy_for_send(gcx, &scoped.path).await?;
-        }
-    }
-    let indexed_path = indexed_path_for_scoped_path(execution_scope, &scoped.path);
-    let filter = if scoped.path.is_dir() || scope_is_dir {
-        Some(format!(
-            r#"(scope LIKE "{}%" ESCAPE '\')"#,
-            escape_path_for_scope_filter(&path_with_sep(&indexed_path))
-        ))
-    } else {
-        Some(format!(
-            "(scope = \"{}\")",
-            escape_path_for_scope_filter(&indexed_path.to_string_lossy())
-        ))
-    };
-    Ok(ScopedScopeFilter {
-        filter,
-        notices: scoped_path_notices(&scoped),
-    })
-}
-
 pub async fn remap_context_file_for_execution_scope(
     gcx: Arc<GlobalContext>,
     execution_scope: Option<&ExecutionScope>,
@@ -901,14 +554,6 @@ async fn remap_context_file_for_execution_scope_impl(
             normalized_path.display()
         )],
     )))
-}
-
-pub async fn remap_context_files_for_execution_scope(
-    gcx: Arc<GlobalContext>,
-    execution_scope: Option<&ExecutionScope>,
-    context_files: Vec<ContextFile>,
-) -> Result<(Vec<ContextFile>, Vec<String>), String> {
-    remap_context_files_for_execution_scope_impl(gcx, execution_scope, context_files, false).await
 }
 
 pub async fn remap_context_files_for_execution_scope_for_model_context(

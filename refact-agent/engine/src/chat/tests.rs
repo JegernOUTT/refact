@@ -7,38 +7,9 @@ mod tests {
     use crate::call_validation::{ChatMessage, ChatContent, ChatUsage, ChatToolCall, ChatToolFunction};
     use crate::scratchpads::multimodality::MultimodalElement;
     use crate::chat::types::{
-        BackgroundAgentSummary, ChatEvent, ChatSession, DeltaOp, EventEnvelope, SessionState,
-        PauseReason, QueuedItem, RuntimeState, ThreadParams,
+        BackgroundAgentSummary, ChatEvent, ChatSession, EventEnvelope, PauseReason, QueuedItem,
     };
-    use crate::exec::{ExecMode, ExecProcessId, ExecStatus, ProcessCompletionEvent};
     use std::collections::HashSet;
-
-    fn extract_extra_fields(
-        json_val: &serde_json::Value,
-    ) -> serde_json::Map<String, serde_json::Value> {
-        let mut result = serde_json::Map::new();
-        if let Some(obj) = json_val.as_object() {
-            for (key, val) in obj {
-                if val.is_null() {
-                    continue;
-                }
-                let dominated = key.starts_with("metering_")
-                    || key.starts_with("billing_")
-                    || key.starts_with("cost_")
-                    || key.starts_with("cache_")
-                    || key == "system_fingerprint";
-                if dominated {
-                    result.insert(key.clone(), val.clone());
-                }
-            }
-        }
-        if let Some(psf) = json_val.get("provider_specific_fields") {
-            if !psf.is_null() {
-                result.insert("provider_specific_fields".to_string(), psf.clone());
-            }
-        }
-        result
-    }
 
     fn background_agent_summary() -> BackgroundAgentSummary {
         BackgroundAgentSummary {
@@ -300,59 +271,6 @@ mod tests {
         }
     }
 
-    fn merge_tool_calls(existing: &mut Vec<ChatToolCall>, new_calls: &[serde_json::Value]) {
-        for call_val in new_calls {
-            let index = call_val
-                .get("index")
-                .and_then(|v| {
-                    v.as_u64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                })
-                .map(|i| i as usize);
-
-            let id = call_val
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let call_type = call_val
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("function")
-                .to_string();
-
-            let func = call_val.get("function");
-            let name = func
-                .and_then(|f| f.get("name"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let args = func
-                .and_then(|f| f.get("arguments"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            if let Some(name) = name {
-                let new_call = ChatToolCall {
-                    id: id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                    index,
-                    function: ChatToolFunction {
-                        name,
-                        arguments: args,
-                    },
-                    tool_type: call_type,
-                    extra_content: None,
-                    started_at_ms: None,
-                    completed_at_ms: None,
-                };
-                existing.push(new_call);
-            } else if !args.is_empty() {
-                if let Some(last) = existing.last_mut() {
-                    last.function.arguments.push_str(&args);
-                }
-            }
-        }
-    }
-
     #[test]
     fn test_chat_event_serialization_stream_finished() {
         let event = ChatEvent::StreamFinished {
@@ -424,66 +342,6 @@ mod tests {
         let reasons = json.get("reasons").unwrap().as_array().unwrap();
         assert_eq!(reasons.len(), 1);
         assert_eq!(reasons[0].get("tool_call_id"), Some(&json!("tc-1")));
-    }
-
-    fn normalize_tool_call(tc: &serde_json::Value) -> Option<ChatToolCall> {
-        let function = tc.get("function")?;
-        let name = function
-            .get("name")
-            .and_then(|n| n.as_str())
-            .filter(|s| !s.is_empty())?;
-
-        let id = tc
-            .get("id")
-            .and_then(|i| i.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                format!(
-                    "call_{}",
-                    uuid::Uuid::new_v4().to_string().replace("-", "")[..24].to_string()
-                )
-            });
-
-        let arguments = match function.get("arguments") {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(v) if !v.is_null() => serde_json::to_string(v).unwrap_or_default(),
-            _ => String::new(),
-        };
-
-        let tool_type = tc
-            .get("type")
-            .and_then(|t| t.as_str())
-            .unwrap_or("function")
-            .to_string();
-
-        let index = tc.get("index").and_then(|i| i.as_u64()).map(|i| i as usize);
-
-        Some(ChatToolCall {
-            id,
-            index,
-            function: ChatToolFunction {
-                name: name.to_string(),
-                arguments,
-            },
-            tool_type,
-            extra_content: None,
-            started_at_ms: None,
-            completed_at_ms: None,
-        })
-    }
-
-    fn is_thinking_enabled(
-        sampling_parameters: &crate::call_validation::SamplingParameters,
-    ) -> bool {
-        sampling_parameters
-            .thinking
-            .as_ref()
-            .and_then(|t| t.get("type"))
-            .and_then(|t| t.as_str())
-            .map(|t| t == "enabled")
-            .unwrap_or(false)
-            || sampling_parameters.reasoning_effort.is_some()
-            || sampling_parameters.enable_thinking == Some(true)
     }
 
     #[test]

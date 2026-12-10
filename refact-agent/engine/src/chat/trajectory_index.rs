@@ -34,7 +34,7 @@ pub const TRAJECTORY_INDEX_LOCK_ORDER: &str =
     "release_global_and_session_locks_before_trajectory_index_io";
 
 const MAX_CACHED_TRAJECTORY_DIRECTORIES: usize = 4096;
-#[cfg_attr(test, allow(dead_code))]
+#[cfg(not(test))]
 const DIRECTORY_GENERATION_TTL: Duration = Duration::from_millis(500);
 const JOURNAL_CHECKPOINT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const JOURNAL_CHECKPOINT_MAX_AGE: Duration = Duration::from_secs(5 * 60);
@@ -1322,65 +1322,6 @@ type SharedIndexLoad = Shared<BoxFuture<'static, Result<Arc<CoordinatorLoadResul
 type RecoveryHydration = Vec<(TrajectoryIndexEntry, Option<TrajectoryIndexEntry>)>;
 type SharedRecoveryHydration = Shared<BoxFuture<'static, Result<Arc<RecoveryHydration>, String>>>;
 
-pub(super) struct PreparedRequiredUpsert {
-    state: Arc<AMutex<TrajectoryIndexDirectoryState>>,
-    before: Option<Arc<TrajectoryIndex>>,
-    after: Option<Arc<TrajectoryIndex>>,
-    mutation: TrajectoryIndexMutation,
-    locations: Arc<StdMutex<TrajectoryIndexEntryLocations>>,
-}
-
-impl PreparedRequiredUpsert {
-    pub(super) fn commit(
-        self,
-        still_installed: impl FnOnce() -> bool,
-        send: impl FnOnce(),
-    ) -> Result<(), String> {
-        let Self { state, before, after, mutation, locations } = self;
-        let TrajectoryIndexMutation::Upsert(entry) = &mutation else { unreachable!() };
-        let id = entry.id.clone();
-        let displayable = entry_counts_as_displayable_chat(entry);
-        let mut staged = Some((after, mutation, send));
-        let mut state = state.try_lock().map_err(|_| "Trajectory index directory busy")?;
-        if !match (&before, &state.index) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        } {
-            return Err("Trajectory index changed while preparing Required projection".into());
-        }
-        state.pending.try_reserve(1).map_err(|e| e.to_string())?;
-        let mut locations = locations.try_lock().map_err(|_| "Trajectory index locations busy")?;
-        // Only a pointer swap, pre-reserved queue append and synchronous broadcast after the
-        // source check. Drop retired directory-sized caches outside the mutation scope.
-        let retired = super::trajectory_archive::try_with_trajectory_mutation_lock(|| {
-            if !still_installed() {
-                return Err("Required snapshot was displaced before projection");
-            }
-            let (after, mutation, send) = staged.take().expect("projection commits once");
-            let retired = (std::mem::replace(&mut state.index, after), state.entries.take(), state.generation.take());
-            state.work_validation = None;
-            state.work_serialized_size = None;
-            state.generation_verified_at = None;
-            state.next_sequence += 1;
-            let sequence = state.next_sequence;
-            state.pending.push(PendingTrajectoryIndexMutation { sequence, mutation });
-            send();
-            Ok(retired)
-        }).ok_or("Trajectory mutation busy during Required projection")??;
-        // Still serialized with every upsert/remove in this directory. Hints do not contain
-        // snapshot contents, and a subsequent B publication cannot be overtaken here.
-        locations.register(&state.key, &id, displayable);
-        locations.set_verified_at(&state.key, None);
-        drop(locations);
-        drop(state);
-        drop(retired);
-        crate::coordination::catalog_cache::publish_session(&id);
-        record_coordinator_event(PerfComponent::TrajectoryIndexEnqueue);
-        Ok(())
-    }
-}
-
 impl Default for TrajectoryIndexCoordinator {
     fn default() -> Self {
         Self::new()
@@ -1808,27 +1749,6 @@ impl TrajectoryIndexCoordinator {
             return Err("Work history exceeds configured projection limits".into());
         }
         Ok(index)
-    }
-
-    pub(super) async fn prepare_required_upsert(
-        &self,
-        dir: &Path,
-        entry: TrajectoryIndexEntry,
-    ) -> Result<PreparedRequiredUpsert, String> {
-        validate_trajectory_index_entry(&entry)?;
-        let state = self.directory_state(dir).await?;
-        let before = state.try_lock().map_err(|_| "Trajectory index directory busy")?.index.clone();
-        let source = before.clone();
-        let (mutation, after) = tokio::task::spawn_blocking(move || {
-            let mutation = TrajectoryIndexMutation::Upsert(entry);
-            let after = source.map(|index| {
-                let mut index = (*index).clone();
-                apply_mutation_to_index(&mut index, &mutation)?;
-                Ok::<_, String>(Arc::new(index))
-            }).transpose()?;
-            Ok::<_, String>((mutation, after))
-        }).await.map_err(|e| e.to_string())??;
-        Ok(PreparedRequiredUpsert { state, before, after, mutation, locations: self.entry_locations.clone() })
     }
 
     pub async fn upsert(&self, dir: &Path, entry: TrajectoryIndexEntry) -> Result<(), String> {
@@ -4394,34 +4314,6 @@ pub async fn remove_trajectory_index_entries(
     write_trajectory_index_atomic_owned(dir, index).await
 }
 
-pub async fn remove_trajectory_index_entry(dir: &Path, chat_id: &str) -> Result<(), String> {
-    let diagnostics_enabled = perf_diagnostics::is_enabled();
-    let lock_span = diagnostics_enabled.then(|| {
-        let index_path = trajectory_index_path(dir);
-        perf_diagnostics::span(
-            PerfComponent::TrajectoryIndexLockWait,
-            Some(chat_id),
-            Some(&index_path),
-        )
-    });
-    let lock = get_trajectory_index_lock(dir).await;
-    let _guard = lock.lock().await;
-    if let Some(lock_span) = lock_span {
-        lock_span.finish(PerfOutcome::Success, None, None, None, None);
-    }
-    let mut index = match read_trajectory_index(dir).await? {
-        Some(index) => index,
-        None => return Ok(()),
-    };
-    let before = index.entries.len();
-    index.entries.retain(|entry| entry.id != chat_id);
-    if index.entries.len() == before {
-        return Ok(());
-    }
-    index.updated_at = Utc::now().to_rfc3339();
-    write_trajectory_index_atomic_owned(dir, index).await
-}
-
 pub async fn remove_trajectory_index_entries_with_rollout(
     coordinator: &TrajectoryIndexCoordinator,
     dir: &Path,
@@ -5081,13 +4973,13 @@ pub(crate) fn list_candidate_from_entry(
         id: entry.id.clone(),
         updated_at: entry.updated_at.clone(),
         path: trajectory_file_path_for_entry(dir, entry),
-        indexed_meta: Some(meta_from_entry(dir, entry)),
+        indexed_meta: Some(meta_from_entry(entry)),
         indexed_file_len: Some(entry.file_len),
         indexed_file_modified_unix_ms: Some(entry.file_modified_unix_ms),
     }
 }
 
-pub fn meta_from_entry(_dir: &Path, entry: &TrajectoryIndexEntry) -> TrajectoryMeta {
+pub fn meta_from_entry(entry: &TrajectoryIndexEntry) -> TrajectoryMeta {
     let source = TrajectorySourceIdentity::from(&entry.source);
     let (task_id, task_role, agent_id, card_id) = match &entry.source {
         TrajectoryIndexSource::Task {
@@ -5341,20 +5233,6 @@ mod tests {
             assert!(!rendered.contains("Retained checkpoint title"));
             assert!(!rendered.contains("recovered"));
             assert!(!rendered.contains(temp.path().to_str().unwrap()));
-        }
-    }
-
-    struct WallClock {
-        origin: Instant,
-    }
-
-    impl PerfClock for WallClock {
-        fn now_us(&self) -> u64 {
-            self.origin
-                .elapsed()
-                .as_micros()
-                .try_into()
-                .unwrap_or(u64::MAX)
         }
     }
 

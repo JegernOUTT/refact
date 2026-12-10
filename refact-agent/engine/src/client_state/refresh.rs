@@ -340,6 +340,7 @@ impl MetadataRefresh {
         self.discovered.lock().1.clone()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn discovery_sequence(&self) -> u64 {
         self.discovered.lock().0
     }

@@ -86,7 +86,7 @@ async fn opening_a_live_chat_again_changes_nothing() {
         .cloned()
         .unwrap();
     let (mut events, version) = {
-        let mut session = session.lock().await;
+        let session = session.lock().await;
         (session.subscribe(), session.trajectory_version)
     };
 

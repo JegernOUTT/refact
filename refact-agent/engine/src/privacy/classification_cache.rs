@@ -131,10 +131,6 @@ impl ClearanceStamp {
         &self.key.policy
     }
 
-    pub(crate) fn mappings(&self) -> &WorktreePathMappings {
-        &self.key.mappings
-    }
-
     pub(crate) fn workspaces(&self) -> &[PathBuf] {
         &self.key.workspaces
     }

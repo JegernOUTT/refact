@@ -887,33 +887,11 @@ impl PythonWorkspace {
         let known: Vec<&str> = known.iter().map(String::as_str).collect();
         self.collect_generations(&[], &known).await
     }
-    pub async fn list_artifacts(&self, cap: usize) -> Result<Vec<PathBuf>, String> {
-        list(&self.artifacts_dir(), cap).await
-    }
-    pub async fn list_runs(&self, cap: usize) -> Result<Vec<PathBuf>, String> {
-        list(&self.runs_dir(), cap).await
-    }
     pub async fn disk_usage(&self) -> Result<u64, String> {
         tree_size(&self.dir).await
     }
     async fn key(&self) -> Result<Vec<u8>, String> {
         Self::signing_key(&self.key_path).await
-    }
-
-    pub(crate) fn signing_key_path(&self) -> &Path {
-        &self.key_path
-    }
-
-    pub(crate) async fn read_signing_key(key_path: &Path) -> Result<Vec<u8>, String> {
-        let meta = fs::symlink_metadata(key_path).await.map_err(|e| e.to_string())?;
-        if !meta.is_file() || super::run_output::is_reparse_point(&meta) {
-            return Err("Python state signing key is not a real file".into());
-        }
-        let key = fs::read(key_path).await.map_err(|e| e.to_string())?;
-        if key.len() != 32 {
-            return Err("Invalid Python state signing key".into());
-        }
-        Ok(key)
     }
 
     pub(crate) async fn signing_key(key_path: &Path) -> Result<Vec<u8>, String> {

@@ -54,9 +54,9 @@ impl PrivacyCommit {
             return;
         }
         let error = u64::from(next.error.is_some());
-        let advance = |state: u64| Some(((state >> 1).wrapping_add(1) << 1) | error);
+        let advance = |state: u64| ((state >> 1).wrapping_add(1) << 1) | error;
         let ordering = std::sync::atomic::Ordering::SeqCst;
-        let _ = self.0.fetch_update(ordering, ordering, advance);
+        self.0.update(ordering, ordering, advance);
     }
 }
 
@@ -1030,11 +1030,6 @@ impl LegacyPrivacyMatcher {
         matcher
     }
 
-    pub(crate) fn same_read_configuration(&self, other: &Self) -> bool {
-        self.user_read_rules_disabled == other.user_read_rules_disabled
-            && self.read_credentials_path == other.read_credentials_path
-    }
-
     pub(crate) fn check_read_builtins(&self, path: &Path) -> Result<(), String> {
         if let Some(credentials_path) = &self.read_credentials_path {
             check_builtin_read_path(credentials_path, path)?;
@@ -1093,6 +1088,7 @@ pub fn check_file_privacy(
     LegacyPrivacyMatcher::new(&privacy_settings).check(path, min_allowed_privacy_level)
 }
 
+#[cfg(test)]
 pub(crate) fn check_file_privacy_for_read_preparation(
     privacy_settings: Arc<PrivacySettings>,
     path: &Path,

@@ -18,7 +18,7 @@ struct Fixture {
     app: AppState,
     sessions: [Arc<Mutex<ChatSession>>; 2],
     notifications: tokio::sync::broadcast::Receiver<NotificationEvent>,
-    workspace: tempfile::TempDir,
+    _workspace: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -46,7 +46,7 @@ impl Fixture {
             app,
             sessions,
             notifications,
-            workspace,
+            _workspace: workspace,
         }
     }
 
@@ -310,7 +310,7 @@ async fn a_new_user_message_keeps_the_question_answerable() {
     );
     assert_eq!(fixture.app.attention().blocked_runs(&id), 1);
     let (asked_at_ms, before) = {
-        let mut live = fixture.sessions[0].lock().await;
+        let live = fixture.sessions[0].lock().await;
         assert!(live.messages.iter().any(|m| m.content.content_text_only() == "A different message before I answer"));
         live.user_interrupt_flag.store(true, Ordering::SeqCst);
         (live.pending_questions[0].asked_at_ms, serde_json::to_value(&live.messages).unwrap())

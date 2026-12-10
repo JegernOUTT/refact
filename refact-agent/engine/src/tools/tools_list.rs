@@ -303,23 +303,6 @@ pub(crate) fn catalog_policy_for_tools(
         .collect()
 }
 
-#[cfg(test)]
-fn availability_build_counters() -> &'static std::sync::Mutex<HashMap<PathBuf, usize>> {
-    static COUNTERS: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, usize>>> =
-        std::sync::OnceLock::new();
-    COUNTERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-#[cfg(test)]
-fn availability_build_count(config_dir: &PathBuf) -> usize {
-    availability_build_counters()
-        .lock()
-        .unwrap()
-        .get(config_dir)
-        .copied()
-        .unwrap_or(0)
-}
-
 #[derive(Clone, Copy)]
 struct ToolAvailability {
     codegraph_on: bool,
@@ -330,15 +313,6 @@ struct ToolAvailability {
 
 impl ToolAvailability {
     async fn from_gcx(gcx: Arc<GlobalContext>) -> Self {
-        #[cfg(test)]
-        {
-            *availability_build_counters()
-                .lock()
-                .unwrap()
-                .entry(gcx.config_dir.clone())
-                .or_insert(0) += 1;
-        }
-
         let span = perf_diagnostics::span(PerfComponent::ToolAvailabilityCodegraphWait, None, None);
         let codegraph_on = gcx.codegraph.lock().await.is_some();
         span.finish_tool(PerfOutcome::Success, 1, 1, None);
@@ -384,6 +358,7 @@ impl ToolGroup {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn builtin_system_tools(config_path: String) -> Vec<Box<dyn Tool + Send>> {
     crate::wiring::tools::installed().system_tools(config_path)
 }
@@ -630,14 +605,11 @@ pub(crate) mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     use crate::tools::tools_description::{ToolSource, ToolSourceType};
     use crate::yaml_configs::customization_registry::RegistryCache;
-    use crate::yaml_configs::customization_types::{
-        ProjectRegistry, SubagentConfig, SubagentMessages, SubagentPrompts, SubchatConfig,
-    };
+    use crate::yaml_configs::customization_types::ProjectRegistry;
 
     use super::*;
 
@@ -862,65 +834,62 @@ pub(crate) mod tests {
         let ceiling = contract_described_tools(gcx.clone(), &contract_availability()).await;
         for mode in embedded_contract_modes() {
             for codegraph_on in [false, true] {
-                for native_web in [false, true] {
-                    let availability = ToolAvailability {
-                        codegraph_on,
-                        ..contract_availability()
-                    };
-                    // Expected entries are derived from actual registered dependencies,
-                    // not a second catalog copied from implementation module names.
-                    let expected = mode
-                        .tools
-                        .iter()
-                        .filter(|name| {
-                            ceiling.iter().any(|(_, desc, tool)| {
-                                &desc.name == *name
-                                    && availability.allows(tool)
-                                    && tool.config().unwrap_or_default().enabled
-                            })
+                let availability = ToolAvailability {
+                    codegraph_on,
+                    ..contract_availability()
+                };
+                // Expected entries are derived from actual registered dependencies,
+                // not a second catalog copied from implementation module names.
+                let expected = mode
+                    .tools
+                    .iter()
+                    .filter(|name| {
+                        ceiling.iter().any(|(_, desc, tool)| {
+                            &desc.name == *name
+                                && availability.allows(tool)
+                                && tool.config().unwrap_or_default().enabled
                         })
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    let mut described = contract_described_tools(gcx.clone(), &availability).await;
-                    for (category, name) in [
-                        (ToolGroupCategory::Integration, "contract_integration_probe"),
-                        (ToolGroupCategory::MCP, "mcp_contract_probe"),
-                        (
-                            ToolGroupCategory::ConfigSubagent,
-                            "contract_config_subagent_probe",
-                        ),
-                    ] {
-                        let desc = builtin_desc(name);
-                        described.push((category, desc.clone(), Box::new(TestTool(desc))));
-                    }
-                    let actual = selected_names(select_and_order_mode_tools(
-                        described,
-                        &mode.tools,
-                        mode.allow_integrations,
-                        mode.allow_mcp,
-                        mode.allow_subagents,
-                        native_web,
-                        None,
-                    ));
-                    let mut expected = expected;
-                    let mut extras = Vec::new();
-                    for (allowed, name) in [
-                        (mode.allow_integrations, "contract_integration_probe"),
-                        (mode.allow_mcp, "mcp_contract_probe"),
-                        (mode.allow_subagents, "contract_config_subagent_probe"),
-                    ] {
-                        if allowed {
-                            extras.push(name.to_string());
-                        }
-                    }
-                    extras.sort();
-                    expected.extend(extras);
-                    assert_eq!(
-                        actual, expected,
-                        "{}: codegraph={codegraph_on}, native_web={native_web}",
-                        mode.id
-                    );
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut described = contract_described_tools(gcx.clone(), &availability).await;
+                for (category, name) in [
+                    (ToolGroupCategory::Integration, "contract_integration_probe"),
+                    (ToolGroupCategory::MCP, "mcp_contract_probe"),
+                    (
+                        ToolGroupCategory::ConfigSubagent,
+                        "contract_config_subagent_probe",
+                    ),
+                ] {
+                    let desc = builtin_desc(name);
+                    described.push((category, desc.clone(), Box::new(TestTool(desc))));
                 }
+                let actual = selected_names(select_and_order_mode_tools(
+                    described,
+                    &mode.tools,
+                    mode.allow_integrations,
+                    mode.allow_mcp,
+                    mode.allow_subagents,
+                    None,
+                ));
+                let mut expected = expected;
+                let mut extras = Vec::new();
+                for (allowed, name) in [
+                    (mode.allow_integrations, "contract_integration_probe"),
+                    (mode.allow_mcp, "mcp_contract_probe"),
+                    (mode.allow_subagents, "contract_config_subagent_probe"),
+                ] {
+                    if allowed {
+                        extras.push(name.to_string());
+                    }
+                }
+                extras.sort();
+                expected.extend(extras);
+                assert_eq!(
+                    actual, expected,
+                    "{}: codegraph={codegraph_on}",
+                    mode.id
+                );
             }
         }
     }
@@ -988,7 +957,6 @@ pub(crate) mod tests {
                 mode.allow_integrations,
                 mode.allow_mcp,
                 mode.allow_subagents,
-                false,
                 None,
             ))
             .into_iter()
@@ -1520,149 +1488,6 @@ pub(crate) mod tests {
             .remove(&gcx.config_dir);
     }
 
-    #[derive(Clone)]
-    struct IntegrationTestState {
-        loads: Arc<AtomicUsize>,
-        tool_builds: Arc<AtomicUsize>,
-    }
-
-    struct IntegrationTestTool {
-        desc: ToolDesc,
-    }
-
-    #[async_trait::async_trait]
-    impl Tool for IntegrationTestTool {
-        async fn tool_execute(
-            &mut self,
-            _ccx: Arc<tokio::sync::Mutex<crate::at_commands::at_commands::AtCommandsContext>>,
-            _tool_call_id: &String,
-            _args: &HashMap<String, serde_json::Value>,
-        ) -> Result<(bool, Vec<crate::call_validation::ContextEnum>), String> {
-            unreachable!("test tools are only used to build the catalog")
-        }
-
-        fn tool_description(&self) -> ToolDesc {
-            self.desc.clone()
-        }
-    }
-
-    struct TestIntegration {
-        state: IntegrationTestState,
-        config_path: String,
-        tool_names: Vec<String>,
-    }
-
-    #[async_trait::async_trait]
-    impl IntegrationTrait for TestIntegration {
-        fn integr_schema(&self) -> &str {
-            "type: object"
-        }
-
-        async fn integr_settings_apply(
-            &mut self,
-            _gcx: Arc<GlobalContext>,
-            config_path: String,
-            _value: &serde_json::Value,
-        ) -> Result<(), serde_json::Error> {
-            self.config_path = config_path;
-            Ok(())
-        }
-
-        fn integr_settings_as_json(&self) -> serde_json::Value {
-            serde_json::json!({})
-        }
-
-        fn integr_common(&self) -> crate::wiring::integrations::integr_abstract::IntegrationCommon {
-            Default::default()
-        }
-
-        async fn integr_tools(&self, _integr_name: &str) -> Vec<Box<dyn Tool + Send>> {
-            let build_number = self.state.tool_builds.fetch_add(1, Ordering::SeqCst);
-            self.tool_names
-                .iter()
-                .map(|tool_name| {
-                    Box::new(IntegrationTestTool {
-                        desc: ToolDesc {
-                            name: tool_name.clone(),
-                            experimental: false,
-                            allow_parallel: true,
-                            description: format!("build {build_number}"),
-                            input_schema: serde_json::json!({"type":"object"}),
-                            output_schema: None,
-                            annotations: None,
-                            display_name: tool_name.clone(),
-                            source: ToolSource {
-                                source_type: ToolSourceType::Integration,
-                                config_path: self.config_path.clone(),
-                            },
-                        },
-                    }) as Box<dyn Tool + Send>
-                })
-                .collect()
-        }
-    }
-
-    fn write_test_integration_config(config_dir: &std::path::Path) {
-        let dir = config_dir.join("integrations.d");
-        std::fs::create_dir_all(&dir)
-            .unwrap_or_else(|error| panic!("failed to create config dir: {error}"));
-        std::fs::write(
-            dir.join("cmdline.yaml"),
-            "name: cmdline\ncommand: echo test\ntools:\n  cmdline:\n    enabled: true\n",
-        )
-        .unwrap_or_else(|error| panic!("failed to write integration config: {error}"));
-    }
-
-    async fn integration_test_gcx() -> Arc<GlobalContext> {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        write_test_integration_config(&gcx.config_dir);
-        gcx
-    }
-
-    async fn with_test_integrations<T>(
-        config_dir: PathBuf,
-        state: IntegrationTestState,
-        specs: Vec<(String, Vec<String>)>,
-        f: impl std::future::Future<Output = T>,
-    ) -> T {
-        let factory: TestIntegrationFactory = Arc::new(move |_gcx: Arc<GlobalContext>| {
-            state.loads.fetch_add(1, Ordering::SeqCst);
-            let mut integrations: LoadedIntegrations = indexmap::IndexMap::new();
-            for (integr_name, tool_names) in &specs {
-                integrations.insert(
-                    integr_name.clone(),
-                    Box::new(TestIntegration {
-                        state: state.clone(),
-                        config_path: format!("{integr_name}.yaml"),
-                        tool_names: tool_names.clone(),
-                    }),
-                );
-            }
-            (integrations, Vec::new())
-        });
-        test_integration_factory()
-            .lock()
-            .await
-            .insert(config_dir.clone(), factory);
-        let result = f.await;
-        test_integration_factory().lock().await.remove(&config_dir);
-        result
-    }
-
-    async fn with_test_integration_factory<T>(
-        config_dir: PathBuf,
-        state: IntegrationTestState,
-        f: impl std::future::Future<Output = T>,
-    ) -> T {
-        with_test_integrations(
-            config_dir,
-            state,
-            vec![("cmdline".to_string(), vec!["cmdline_tool".to_string()])],
-            f,
-        )
-        .await
-    }
-
     #[async_trait::async_trait]
     impl Tool for TestTool {
         async fn tool_execute(
@@ -1725,25 +1550,6 @@ pub(crate) mod tests {
         ));
     }
 
-    fn counting_state() -> IntegrationTestState {
-        IntegrationTestState {
-            loads: Arc::new(AtomicUsize::new(0)),
-            tool_builds: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    fn mcp_integration_specs() -> Vec<(String, Vec<String>)> {
-        vec![
-            (
-                "alpha".to_string(),
-                vec!["mcp_alpha_one".to_string(), "mcp_alpha_two".to_string()],
-            ),
-            ("beta".to_string(), vec!["mcp_beta_one".to_string()]),
-            ("plain".to_string(), vec!["plain_shell".to_string()]),
-            ("zeta".to_string(), vec!["mcp_zeta_one".to_string()]),
-        ]
-    }
-
     #[test]
     fn unlisted_provider_and_wildcard_keep_every_server() {
         let policy = policy_limiting("openai_codex", &["*"]);
@@ -1762,27 +1568,6 @@ pub(crate) mod tests {
             "",
             &mcp_desc("mcp_stdio_github.yaml", "mcp_github_create_issue")
         ));
-    }
-
-    fn exposed_subagent(id: &str) -> SubagentConfig {
-        SubagentConfig {
-            schema_version: 1,
-            id: id.to_string(),
-            title: id.to_string(),
-            description: String::new(),
-            specific: false,
-            expose_as_tool: true,
-            has_code: false,
-            tool: None,
-            subchat: SubchatConfig::default(),
-            messages: SubagentMessages::default(),
-            prompts: SubagentPrompts::default(),
-            gather_files: Default::default(),
-            tools: Vec::new(),
-            base: None,
-            match_models: None,
-            extra: HashMap::new(),
-        }
     }
 
     fn insert_registry(gcx: &Arc<GlobalContext>, registry: ProjectRegistry) {
@@ -1909,127 +1694,6 @@ pub(crate) mod tests {
         gcx
     }
 
-    fn read_default_task_mode(
-        mode_id: &str,
-    ) -> crate::yaml_configs::customization_types::ModeConfig {
-        let raw = crate::yaml_configs::project_configs_bootstrap::embedded_default(
-            "modes", &format!("{mode_id}.yaml"),
-        ).unwrap_or_else(|| panic!("missing shipped mode {mode_id}"));
-        serde_yaml::from_str(&raw)
-            .unwrap_or_else(|err| panic!("failed to parse {mode_id}: {err}"))
-    }
-
-    fn task_prompt_tool_references(prompt: &str) -> HashSet<String> {
-        let mut refs = HashSet::new();
-        let call_re = regex::Regex::new(r"\b([a-z][a-z0-9_]*)\(").unwrap();
-        for caps in call_re.captures_iter(prompt) {
-            refs.insert(caps[1].to_string());
-        }
-
-        let non_tool_code_terms = HashSet::from([
-            "agent_branch",
-            "cache_control",
-            "content",
-            "depends_on",
-            "description",
-            "executing_tools",
-            "exit_code",
-            "files_changed",
-            "followup_cards",
-            "node_modules",
-            "output_tail",
-            "path",
-            "relevant_documents",
-            "retain_worktree",
-            "run_in_background",
-            "suggested_steps",
-            "t_shell",
-            "target_files",
-            "test_name",
-            "test_pattern",
-            "tests_added_or_updated",
-            "worktree_path",
-        ]);
-        let code_span_re = regex::Regex::new(r"`([^`]+)`").unwrap();
-        let snake_re = regex::Regex::new(r"\b[a-z][a-z0-9_]*_[a-z0-9_]+\b").unwrap();
-        let toolish_span_re = regex::Regex::new(r"^([a-z][a-z0-9_]*)(?:\s*\(|$)").unwrap();
-        for caps in code_span_re.captures_iter(prompt) {
-            let span = &caps[1];
-            if span.contains('\n') {
-                continue;
-            }
-            if span.trim() != span {
-                continue;
-            }
-            if span.contains(" / ") {
-                for token in snake_re.find_iter(span) {
-                    let token = token.as_str();
-                    if !non_tool_code_terms.contains(token) {
-                        refs.insert(token.to_string());
-                    }
-                }
-                continue;
-            }
-            let span = span.trim();
-            if let Some(caps) = toolish_span_re.captures(span) {
-                let token = caps[1].to_string();
-                if !non_tool_code_terms.contains(token.as_str()) {
-                    refs.insert(token);
-                }
-            }
-        }
-
-        refs
-    }
-
-    async fn assert_task_mode_prompt_tool_contract(mode_id: &str) {
-        let mode = read_default_task_mode(mode_id);
-        let gcx = task_prompt_contract_gcx().await;
-        let registered_tools = get_available_tools(gcx.clone())
-            .await
-            .into_iter()
-            .map(|tool| tool.tool_description().name)
-            .collect::<HashSet<_>>();
-        let mode_tools = get_tools_for_mode(gcx, mode_id, None)
-            .await
-            .into_iter()
-            .map(|tool| tool.tool_description().name)
-            .collect::<HashSet<_>>();
-
-        let missing_registered = mode
-            .tools
-            .iter()
-            .filter(|name| !registered_tools.contains(*name))
-            .cloned()
-            .collect::<Vec<_>>();
-        assert!(
-            missing_registered.is_empty(),
-            "{mode_id} tools list references unregistered tools: {missing_registered:?}"
-        );
-
-        let missing_from_mode = mode
-            .tools
-            .iter()
-            .filter(|name| !mode_tools.contains(*name))
-            .cloned()
-            .collect::<Vec<_>>();
-        assert!(
-            missing_from_mode.is_empty(),
-            "{mode_id} tools list contains tools unavailable in the mode: {missing_from_mode:?}; available={mode_tools:?}"
-        );
-
-        let prompt_refs = task_prompt_tool_references(&mode.prompt);
-        let missing_prompt_refs = prompt_refs
-            .iter()
-            .filter(|name| !mode_tools.contains(*name))
-            .cloned()
-            .collect::<Vec<_>>();
-        assert!(
-            missing_prompt_refs.is_empty(),
-            "{mode_id} prompt references tools unavailable in the mode: {missing_prompt_refs:?}; refs={prompt_refs:?}; available={mode_tools:?}"
-        );
-    }
-
     #[test]
     fn every_mode_listing_python_contains_code_mode_placeholder() {
         for mode in embedded_contract_modes() {
@@ -2115,82 +1779,6 @@ pub(crate) mod tests {
             failures.is_empty(),
             "default mode prompt/tool policy regressions: {failures:?}"
         );
-    }
-
-    fn extract_chrome_examples(prompt: &str) -> Vec<String> {
-        let mut examples = Vec::new();
-        let mut rest = prompt;
-        while let Some(start) = rest.find("chrome({") {
-            let payload = &rest[start + "chrome(".len()..];
-            let mut depth = 0usize;
-            let mut end = None;
-            for (index, character) in payload.char_indices() {
-                match character {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = Some(index + character.len_utf8());
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let Some(end) = end else {
-                panic!(
-                    "unbalanced chrome example near: {}",
-                    &payload[..40.min(payload.len())]
-                );
-            };
-            examples.push(payload[..end].to_string());
-            rest = &payload[end..];
-        }
-        examples
-    }
-
-    struct CountingTool {
-        desc: ToolDesc,
-        calls: Arc<AtomicUsize>,
-    }
-
-    #[async_trait::async_trait]
-    impl Tool for CountingTool {
-        async fn tool_execute(
-            &mut self,
-            _ccx: Arc<tokio::sync::Mutex<crate::at_commands::at_commands::AtCommandsContext>>,
-            _tool_call_id: &String,
-            _args: &HashMap<String, serde_json::Value>,
-        ) -> Result<(bool, Vec<crate::call_validation::ContextEnum>), String> {
-            unreachable!("test tools are only used to build the catalog")
-        }
-
-        fn tool_description(&self) -> ToolDesc {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.desc.clone()
-        }
-
-        fn config(&self) -> Result<crate::tools::tools_description::ToolConfig, String> {
-            Ok(crate::tools::tools_description::ToolConfig::default())
-        }
-    }
-
-    fn described_builtin(name: &str) -> DescribedTool {
-        let tool_desc = builtin_desc(name);
-        (
-            ToolGroupCategory::Builtin,
-            tool_desc.clone(),
-            Box::new(TestTool(tool_desc)) as Box<dyn Tool + Send>,
-        )
-    }
-
-    fn described_integration(name: &str) -> DescribedTool {
-        let tool_desc = mcp_desc("stdio_test.yaml", name);
-        (
-            ToolGroupCategory::Integration,
-            tool_desc.clone(),
-            Box::new(TestTool(tool_desc)) as Box<dyn Tool + Send>,
-        )
     }
 
     fn selected_names(tools: Vec<Box<dyn Tool + Send>>) -> Vec<String> {
@@ -2341,17 +1929,8 @@ pub fn filter_chat_tools(tools: &mut Vec<ToolDesc>, has_parent: bool) {
 }
 
 /// A chat whose tool list is restricted (a command's `allowed_tools`, or a background agent
-/// whose tools are not all tools) gets no engine functions: not bound, not described.
-pub(crate) async fn python_engine_hidden(app: &crate::app_state::AppState, chat_id: &str) -> bool {
-    let allowed = match app.chat.sessions.committed_session(chat_id) {
-        Some(session) => session.lock().await.active_command.allowed_tools.clone(),
-        None => Vec::new(),
-    };
-    python_engine_hidden_with(app, chat_id, &allowed).await
-}
-
-/// `python_engine_hidden` for a turn whose command allowance is pinned: never takes the chat's
-/// lock.
+/// whose tools are not all tools) gets no engine functions: not bound, not described. Takes the
+/// turn's pinned command allowance and never takes the chat's lock.
 pub async fn python_engine_hidden_with(
     app: &crate::app_state::AppState,
     chat_id: &str,
@@ -2913,7 +2492,6 @@ fn select_and_order_mode_tools(
     allow_integrations: bool,
     allow_mcp: bool,
     allow_subagents: bool,
-    _native_web_search_enabled: bool,
     mcp_access: Option<(&refact_privacy::PrivacyPolicy, &str)>,
 ) -> Vec<Box<dyn Tool + Send>> {
     let allowed_tools: std::collections::HashSet<&str> =
@@ -3001,7 +2579,7 @@ impl StatelessRecoveryTools {
                 (group.category, tool.tool_description(), tool)
             }))
             .collect();
-        select_and_order_mode_tools(builtins, &self.names, false, false, false, false, None)
+        select_and_order_mode_tools(builtins, &self.names, false, false, false, None)
     }
 }
 
@@ -3144,7 +2722,6 @@ pub(crate) async fn get_tools_for_mode_in_scope(
         allow_optional_groups && mode_config.allow_integrations,
         allow_optional_groups && mode_config.allow_mcp,
         allow_optional_groups && mode_config.allow_subagents,
-        false,
         mcp_access
             .as_ref()
             .map(|(policy, provider)| (policy.as_ref(), provider.as_str())),
@@ -3196,7 +2773,6 @@ pub(crate) fn native_web_search_policy(
 pub(crate) async fn native_web_search_for_request(
     gcx: Arc<GlobalContext>,
     mode_id: &str,
-    _model_id: &str,
     capable: bool,
     wire_format: crate::llm::WireFormat,
     tools: &[ToolDesc],
@@ -3240,7 +2816,7 @@ mod native_search_policy_tests {
         assert!(tools.iter().any(|tool| tool.name == "web_search"));
         let wire = crate::llm::WireFormat::AnthropicMessages;
         assert!(
-            !native_web_search_for_request(gcx.clone(), "agent", "claude", true, wire, &tools)
+            !native_web_search_for_request(gcx.clone(), "agent", true, wire, &tools)
                 .await
         );
         crate::web_search_settings::save_web_search_settings(
@@ -3250,10 +2826,10 @@ mod native_search_policy_tests {
         .await
         .unwrap();
         assert!(
-            native_web_search_for_request(gcx.clone(), "agent", "claude", true, wire, &tools).await
+            native_web_search_for_request(gcx.clone(), "agent", true, wire, &tools).await
         );
         assert!(
-            !native_web_search_for_request(gcx.clone(), "agent", "claude", true, wire, &[]).await
+            !native_web_search_for_request(gcx.clone(), "agent", true, wire, &[]).await
         );
         let without_search = tools
             .iter()
@@ -3264,7 +2840,6 @@ mod native_search_policy_tests {
             !native_web_search_for_request(
                 gcx.clone(),
                 "agent",
-                "claude",
                 true,
                 wire,
                 &without_search
@@ -3278,19 +2853,18 @@ mod native_search_policy_tests {
             .clone();
         external.source.source_type = ToolSourceType::Integration;
         assert!(
-            !native_web_search_for_request(gcx.clone(), "agent", "claude", true, wire, &[external])
+            !native_web_search_for_request(gcx.clone(), "agent", true, wire, &[external])
                 .await
         );
 
         assert!(
-            !native_web_search_for_request(gcx.clone(), "NO_TOOLS", "claude", true, wire, &tools)
+            !native_web_search_for_request(gcx.clone(), "NO_TOOLS", true, wire, &tools)
                 .await
         );
         assert!(
             !native_web_search_for_request(
                 gcx.clone(),
                 "agent",
-                "claude",
                 true,
                 crate::llm::WireFormat::OpenaiResponses,
                 &tools
@@ -3303,7 +2877,7 @@ mod native_search_policy_tests {
         )
         .await
         .unwrap();
-        assert!(!native_web_search_for_request(gcx, "agent", "claude", true, wire, &tools).await);
+        assert!(!native_web_search_for_request(gcx, "agent", true, wire, &tools).await);
     }
 
     #[tokio::test]
@@ -3325,7 +2899,6 @@ mod native_search_policy_tests {
             !native_web_search_for_request(
                 gcx,
                 "agent",
-                "claude",
                 true,
                 crate::llm::WireFormat::AnthropicMessages,
                 &tools

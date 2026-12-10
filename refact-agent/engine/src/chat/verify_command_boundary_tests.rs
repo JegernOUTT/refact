@@ -11,7 +11,7 @@ use super::evidence::{
     VerificationSpec, EVIDENCE_POLICY_AUTHORITY,
 };
 use super::types::{ChatCommand, ChatSession, CommandRequest, GoalBudget, GoalCriterion};
-use super::verify_cmd::{VerifyCommandPolicy, VERIFY_COMMAND_DESCRIPTION};
+use super::verify_cmd::VerifyCommandPolicy;
 use crate::app_state::AppState;
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::tools::tools_description::Tool;

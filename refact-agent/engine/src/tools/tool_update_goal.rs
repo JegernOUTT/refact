@@ -345,11 +345,6 @@ fn update_goal_tool_result(
     })
 }
 
-#[cfg(test)]
-fn has_base_goal_including_queued(session: &ChatSession) -> Result<bool, String> {
-    Ok(goal_role::current_base_goal(&session.try_accepted_control_projection()?).is_some())
-}
-
 fn goal_delta_count_including_queued(session: &ChatSession) -> Result<usize, String> {
     Ok(goal_role::effective_goal_delta_count(
         &session.try_accepted_control_projection()?,
@@ -401,10 +396,9 @@ mod tests {
     use refact_chat_api::GoalBudget;
     use crate::app_state::AppState;
     use crate::call_validation::{ChatToolCall, ChatToolFunction};
-    use crate::chat::internal_roles::{EVENT_ROLE, GOAL_ROLE};
+    use crate::chat::internal_roles::EVENT_ROLE;
     use crate::llm::adapter::{AdapterSettings, LlmWireAdapter};
     use crate::llm::adapters::openai_chat::OpenAiChatAdapter;
-    use crate::tools::tools_list::get_tools_for_mode;
 
     const CHAT_ID: &str = "update-goal-chat";
 
@@ -463,10 +457,6 @@ mod tests {
             }
             ContextEnum::ContextFile(_) => panic!("expected tool chat message"),
         }
-    }
-
-    fn goal_delta_payload(message: &ChatMessage) -> &Value {
-        &message.extra["event"]["payload"]
     }
 
     fn assistant_tool_call(tool_call_id: &str, name: &str, arguments: &str) -> ChatMessage {

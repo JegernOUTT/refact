@@ -129,15 +129,6 @@ mod tests {
                 previous,
             }
         }
-
-        fn clear(key: &'static str) -> Self {
-            let previous = std::env::var_os(key);
-            std::env::remove_var(key);
-            Self {
-                key,
-                previous,
-            }
-        }
     }
 
     impl Drop for EnvVarGuard {

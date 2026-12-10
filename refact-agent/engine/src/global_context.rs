@@ -1520,30 +1520,6 @@ async fn publish_caps_rebuild(
     outcome
 }
 
-pub async fn look_for_piggyback_fields(
-    gcx: Arc<GlobalContext>,
-    anything_from_server: &serde_json::Value,
-) {
-    let state = gcx.caps_state.read().await;
-    if let Some(dict) = anything_from_server.as_object() {
-        let new_caps_version = dict
-            .get("caps_version")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        if new_caps_version > 0 {
-            if let Some(caps) = &state.caps {
-                if caps.caps_version < new_caps_version {
-                    info!(
-                        "detected biggyback caps version {} is newer than the current version {}",
-                        new_caps_version, caps.caps_version
-                    );
-                    gcx.client_state_refresh.caps_changed();
-                }
-            }
-        }
-    }
-}
-
 pub async fn block_until_signal(
     ask_shutdown_receiver: std::sync::mpsc::Receiver<String>,
     gcx: &GlobalContext,
@@ -1964,6 +1940,7 @@ pub mod tests {
     }
 
     /// Runs a full caps rebuild, discovery included, as the background refresh does.
+    #[cfg(test)]
     pub(crate) async fn rebuild_for_test(
         gcx: &Arc<GlobalContext>,
     ) -> Result<Arc<CodeAssistantCaps>, ScratchError> {
@@ -1974,6 +1951,7 @@ pub mod tests {
 
     /// Publishes `caps` as a completed full rebuild, through the rebuild's publication path,
     /// as if discovery had run against the committed providers.
+    #[cfg(test)]
     pub(crate) async fn publish_test_rebuild(
         gcx: &Arc<GlobalContext>,
         caps: CodeAssistantCaps,

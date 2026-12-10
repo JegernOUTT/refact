@@ -1002,7 +1002,7 @@ mod tests {
         assert!(text.contains("question"));
     }
 
-    use crate::call_validation::{ChatContent, ChatMessage};
+    use crate::call_validation::ChatMessage;
 
     #[test]
     fn reconstruction_cancellation_is_checked_before_work() {
@@ -1282,32 +1282,6 @@ mod tests {
             kept[0] >= kept[1],
             "calibrated density never keeps less: {kept:?}"
         );
-    }
-
-    struct TestPaths {
-        workspace_folders: Vec<PathBuf>,
-    }
-
-    impl TestPaths {
-        fn new(workspace_folders: Vec<PathBuf>) -> Self {
-            Self {
-                workspace_folders,
-            }
-        }
-    }
-
-    impl PathsAccess for TestPaths {
-        fn cache_dir(&self) -> PathBuf {
-            PathBuf::new()
-        }
-
-        fn config_dir(&self) -> PathBuf {
-            PathBuf::new()
-        }
-
-        fn workspace_folders(&self) -> Vec<PathBuf> {
-            self.workspace_folders.clone()
-        }
     }
 
     /// The body of one HTTP request with a Content-Length.

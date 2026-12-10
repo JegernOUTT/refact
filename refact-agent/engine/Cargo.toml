@@ -130,7 +130,6 @@ serde_yaml = "0.9.31"
 sha2 = "0.10.8"
 shell-words = "1.1.0"
 strip-ansi-escapes = "0.2.1"
-tokio-rusqlite = "0.5.0"
 unicode-width = "0.2"
 url = { version = "2", features = ["serde"] }
 walkdir = "2.3"
@@ -316,12 +315,6 @@ clap.workspace = true
 cap-std.workspace = true
 cap-fs-ext = "3.4"
 
-# Pinned transitive dep (via rustls -> aws-lc-rs): aws-lc-sys 0.42.0's build script
-# aborts with a false-positive "COMPILER BUG DETECTED" (gcc bug 95189) on the CI
-# toolchain, breaking the x86_64-unknown-linux-gnu engine build. 0.38.0 builds cleanly
-# and is compatible with aws-lc-rs 1.16.x. Cargo.lock is tracked; keep this pin here.
-aws-lc-sys = "=0.38.0"
-
 refact-core = { path = "crates/refact-core" }
 refact-apps-core = { path = "crates/refact-apps-core" }
 refact-scheduler-core = { path = "crates/refact-scheduler-core" }
@@ -382,7 +375,6 @@ filetime = "0.2.25"
 futures.workspace = true
 git2.workspace = true
 glob.workspace = true
-hashbrown = "0.15.2"
 headless_chrome.workspace = true
 home.workspace = true
 image.workspace = true
@@ -395,7 +387,6 @@ hyper.workspace = true
 indexmap.workspace = true
 itertools.workspace = true
 lazy_static.workspace = true
-log.workspace = true
 md5.workspace = true
 mimalloc = { version = "0.1", default-features = false }
 notify = { version = "8.0.0", features = ["serde"] }
@@ -428,7 +419,6 @@ sysinfo = { version = "0.35.2", default-features = false, features = ["system"] 
 tempfile.workspace = true
 libc.workspace = true
 tokio.workspace = true
-tokio-rusqlite.workspace = true
 tokio-util = { version = "0.7.12", features = ["compat", "rt"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
@@ -439,8 +429,6 @@ tower-http = { version = "0.4.0", features = ["cors"] }
 tracing.workspace = true
 tracing-appender = "0.2.3"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-tree-sitter.workspace = true
-tree-sitter-bash.workspace = true
 url.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
@@ -451,9 +439,6 @@ petgraph.workspace = true
 dirs.workspace = true
 tokenizers.workspace = true
 
-[package.metadata.cargo-machete]
-ignored = ["aws-lc-sys", "tokio-util", "proptest"]
-
 [dev-dependencies]
 refact-agents-core = { path = "crates/refact-agents-core", features = ["test-support"] }
 refact-exec = { path = "crates/refact-exec", features = ["test-support"] }
@@ -461,14 +446,12 @@ refact-scheduler-core = { path = "crates/refact-scheduler-core", features = ["te
 refact-worktrees = { path = "crates/refact-worktrees", features = ["test-support"] }
 serde_json.workspace = true
 tempfile.workspace = true
-proptest = "1.4"
 insta = "1.34"
 uuid.workspace = true
 chrono.workspace = true
 serial_test = "3"
 tower = { version = "0.4", features = ["util"] }
 tokio.workspace = true
-tokio-rustls = { version = "0.26", default-features = false }
 
 [patch.crates-io]
 headless_chrome = { path = "vendor/headless_chrome" }

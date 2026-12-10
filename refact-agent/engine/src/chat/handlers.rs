@@ -384,13 +384,9 @@ async fn prepare_snapshot_job(
             drop(session.lock().await);
             continue;
         };
-        let status = super::generation::compute_code_mode_status(
-            &app,
-            &thread,
-            allowed.clone(),
-            model_override.as_deref(),
-        )
-        .await;
+        let status =
+            super::generation::compute_code_mode_status(&app, &thread, model_override.as_deref())
+                .await;
         let captured = snapshot_work({
             let session = session.clone();
             let app = app.clone();
@@ -2623,7 +2619,7 @@ async fn admit_send(
     if let Some(scope) = admission_scope {
         session.admission_scope = Some(scope);
     }
-    let mut pin = instant_settings::SendPin::admit(&session, &request_id, digest);
+    let mut pin = instant_settings::SendPin::admit(&session, &request_id);
     let settings = session.settings.get_mut().unwrap();
     settings.fresh_modes = None;
     settings.last_admitted_modes.clone_from(&modes);
@@ -3243,10 +3239,9 @@ pub(super) async fn test_app_with_workspace(root: &std::path::Path) -> AppState 
 mod tests {
     use super::*;
     use crate::call_validation::{ChatContent, ChatToolCall, ChatToolFunction};
-    use crate::chat::perf_diagnostics::{self, MemoryPerfSink, PerfClock, PerfRecorder};
     use crate::chat::types::SessionState;
     use serde_json::json;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
 
     type SizingKey = (String, u64);
     static SIZING_GATES: std::sync::LazyLock<
@@ -3344,36 +3339,6 @@ mod tests {
                 || serde_json::to_vec(chunk).unwrap().len()
                     <= SNAPSHOT_CHUNK_TARGET_BYTES + SNAPSHOT_CHUNK_MAX_MESSAGES * 2
         }));
-    }
-
-    struct TestClock {
-        now: AtomicU64,
-    }
-
-    impl PerfClock for TestClock {
-        fn now_us(&self) -> u64 {
-            self.now.load(Ordering::SeqCst)
-        }
-    }
-
-    fn install_perf_recorder() -> (
-        perf_diagnostics::TestRecorderGuard,
-        Arc<MemoryPerfSink>,
-        Arc<PerfRecorder>,
-    ) {
-        let sink = Arc::new(MemoryPerfSink::new());
-        let recorder = Arc::new(PerfRecorder::with_salt(
-            Arc::new(TestClock {
-                now: AtomicU64::new(0),
-            }),
-            sink.clone(),
-            [11; 32],
-        ));
-        (
-            perf_diagnostics::install_test_recorder(recorder.clone()),
-            sink,
-            recorder,
-        )
     }
 
     #[tokio::test]

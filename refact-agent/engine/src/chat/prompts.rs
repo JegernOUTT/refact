@@ -516,7 +516,6 @@ pub async fn expand_artifacts_instructions(
     prompt: &str,
     chat_id: &str,
     tool_names: &HashSet<String>,
-    mode_id: &str,
 ) -> String {
     if !prompt.contains(ARTIFACTS_INSTRUCTIONS_MARKER) {
         return prompt.to_owned();
@@ -528,14 +527,13 @@ pub async fn expand_artifacts_instructions(
             .await
             .ok()
     };
-    render_artifacts_instructions(prompt, chat_id, tool_names, mode_id, workspace.as_ref())
+    render_artifacts_instructions(prompt, chat_id, tool_names, workspace.as_ref())
 }
 
 pub(crate) fn render_artifacts_instructions(
     prompt: &str,
     chat_id: &str,
     tool_names: &HashSet<String>,
-    _mode_id: &str,
     workspace: Option<&crate::python_tool::workspace::PythonWorkspace>,
 ) -> String {
     let rendered = match workspace {
@@ -652,22 +650,14 @@ pub(crate) async fn system_prompt_add_extra_instructions_for(
     // If config is globally disabled, treat as if include_project_info is false
     let include_project_info = include_project_info && config.enabled;
 
-    let mut system_prompt = expand_artifacts_instructions(
-        &app,
-        &system_prompt,
-        &chat_meta.chat_id,
-        &tool_names,
-        mode_id,
-    )
-    .await;
+    let mut system_prompt =
+        expand_artifacts_instructions(&app, &system_prompt, &chat_meta.chat_id, &tool_names).await;
 
     if system_prompt.contains(BUDDY_PERSONALITY_MARKER) {
-        let persona_only = system_prompt.trim() == BUDDY_PERSONALITY_MARKER;
         let buddy_block = buddy_persona_block(
             app.clone(),
             mode_id,
             pinned.map(|pinned| pinned.scope),
-            persona_only,
         )
         .await;
         system_prompt = system_prompt.replace(BUDDY_PERSONALITY_MARKER, &buddy_block);
@@ -937,7 +927,6 @@ async fn buddy_persona_block(
     app: AppState,
     mode_id: &str,
     scope: Option<&ModeScope>,
-    _persona_only: bool,
 ) -> Arc<str> {
     let mode_id = map_legacy_mode_to_id(mode_id).to_string();
     let project = scope.and_then(ModeScope::root).map(std::path::Path::to_path_buf);
@@ -1043,8 +1032,8 @@ pub mod persona_buddy_fixture {
         install_buddy(app_b.clone(), project_b.clone(), "Project B Persona").await;
         let scope_a = ModeScope::Project(project_a.canonicalize().unwrap());
         let scope_b = ModeScope::Project(project_b.canonicalize().unwrap());
-        let a = buddy_persona_block(app_a, "agent", Some(&scope_a), false).await;
-        let b = buddy_persona_block(app_b, "agent", Some(&scope_b), false).await;
+        let a = buddy_persona_block(app_a, "agent", Some(&scope_a)).await;
+        let b = buddy_persona_block(app_b, "agent", Some(&scope_b)).await;
         assert!(a.contains("Project A Persona"), "{a}");
         assert!(b.contains("Project B Persona"), "{b}");
         assert!(!b.contains("Project A Persona"), "cross-project persona leak: {b}");
@@ -1054,74 +1043,15 @@ pub mod persona_buddy_fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::persona_buddy_fixture::{prompt_test_lock, task_memory_test_app};
+    use super::persona_buddy_fixture::task_memory_test_app;
     use refact_privacy::{
         PolicyLoad, PrivacyPolicy, ProviderToolAccess, ToolAccess, Zone,
     };
     use crate::call_validation::{ChatContent, ChatMeta};
     use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
-    use crate::tasks::types::{BoardCard, TaskBoard};
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::Arc;
-
-    struct ModePromptCase {
-        label: &'static str,
-        lookup_mode: &'static str,
-        model_id: Option<&'static str>,
-        cache_mode: &'static str,
-    }
-
-    const SPECIFIED_MODES: &[ModePromptCase] = &[
-        ModePromptCase {
-            label: "agent",
-            lookup_mode: "agent",
-            model_id: None,
-            cache_mode: "agent",
-        },
-        ModePromptCase {
-            label: "explore",
-            lookup_mode: "explore",
-            model_id: None,
-            cache_mode: "explore",
-        },
-        ModePromptCase {
-            label: "buddy",
-            lookup_mode: "buddy",
-            model_id: None,
-            cache_mode: "buddy",
-        },
-        ModePromptCase {
-            label: "task_planner",
-            lookup_mode: "task_planner",
-            model_id: None,
-            cache_mode: "task_planner",
-        },
-        ModePromptCase {
-            label: "task_agent",
-            lookup_mode: "task_agent",
-            model_id: None,
-            cache_mode: "task_agent",
-        },
-        ModePromptCase {
-            label: "setup",
-            lookup_mode: "setup",
-            model_id: None,
-            cache_mode: "setup",
-        },
-        ModePromptCase {
-            label: "learn",
-            lookup_mode: "learn",
-            model_id: None,
-            cache_mode: "learn",
-        },
-        ModePromptCase {
-            label: "plan",
-            lookup_mode: "plan",
-            model_id: None,
-            cache_mode: "plan",
-        },
-    ];
 
     #[tokio::test]
     async fn existing_multimodal_head_is_unchanged_and_artifact_context_preserves_parts() {
@@ -1202,8 +1132,7 @@ mod tests {
         let (_temp, app, _) = task_memory_test_app("artifact-renderer").await;
         let marker = ARTIFACTS_INSTRUCTIONS_MARKER;
         let names = HashSet::from(["create_textdoc".to_string()]);
-        let full =
-            expand_artifacts_instructions(&app, marker, "artifact-chat", &names, "agent").await;
+        let full = expand_artifacts_instructions(&app, marker, "artifact-chat", &names).await;
         let workspace =
             crate::python_tool::workspace::PythonWorkspace::for_chat(&app, "artifact-chat")
                 .await
@@ -1212,23 +1141,16 @@ mod tests {
         assert!(full.contains("refact://artifact/artifact-chat/"));
         assert!(full.contains("Link every artifact"));
         assert!(!workspace.artifacts_dir().exists());
-        let readonly = expand_artifacts_instructions(
-            &app,
-            marker,
-            "artifact-chat",
-            &HashSet::new(),
-            "explore",
-        )
-        .await;
+        let readonly =
+            expand_artifacts_instructions(&app, marker, "artifact-chat", &HashSet::new()).await;
         assert!(readonly.contains("You cannot create files in this mode"));
         for id in ["", "../invalid"] {
-            let unavailable =
-                expand_artifacts_instructions(&app, marker, id, &names, "agent").await;
+            let unavailable = expand_artifacts_instructions(&app, marker, id, &names).await;
             assert!(unavailable.contains("This chat has no artifacts folder"));
             assert!(!unavailable.contains(marker));
         }
         assert_eq!(
-            expand_artifacts_instructions(&app, "unchanged", "", &names, "agent").await,
+            expand_artifacts_instructions(&app, "unchanged", "", &names).await,
             "unchanged"
         );
         let meta = ChatMeta {
@@ -1268,22 +1190,6 @@ mod tests {
         .unwrap();
     }
 
-    async fn write_task_document(task_dir: &Path, name: &str, frontmatter: &str, body: &str) {
-        tokio::fs::write(
-            task_dir.join("documents").join(name),
-            format!("---\n{}\n---\n\n{}", frontmatter.trim(), body),
-        )
-        .await
-        .unwrap();
-    }
-
-    async fn reset_task_briefing_tests() -> tokio::sync::MutexGuard<'static, ()> {
-        let guard = prompt_test_lock().lock().await;
-        clear_task_briefing_cache_for_tests().await;
-        clear_task_briefing_test_state().await;
-        guard
-    }
-
     fn task_meta(task_id: &str, role: &str, card_id: Option<&str>) -> crate::chat::types::TaskMeta {
         crate::chat::types::TaskMeta {
             task_id: task_id.to_string(),
@@ -1305,43 +1211,6 @@ mod tests {
             agent_id: Some(agent_id.to_string()),
             card_id: card_id.map(|id| id.to_string()),
             planner_chat_id: None,
-        }
-    }
-
-    fn board_card(id: &str, column: &str, depends_on: Vec<&str>) -> BoardCard {
-        let now = chrono::Utc::now().to_rfc3339();
-        BoardCard {
-            id: id.to_string(),
-            title: id.to_string(),
-            column: column.to_string(),
-            priority: "P1".to_string(),
-            depends_on: depends_on.into_iter().map(str::to_string).collect(),
-            instructions: String::new(),
-            assignee: None,
-            agent_chat_id: None,
-            status_updates: Vec::new(),
-            comments: vec![],
-            final_report: None,
-            final_report_structured: None,
-            verifier_report: None,
-            created_at: now,
-            started_at: None,
-            last_heartbeat_at: None,
-            paused_at: None,
-            paused_by: None,
-            completed_at: None,
-            agent_branch: None,
-            agent_worktree: None,
-            agent_worktree_name: None,
-            base_branch: None,
-            base_commit: None,
-            ab_variants: None,
-            team_members: vec![],
-            target_files: Vec::new(),
-            scope_guard_mode: Default::default(),
-            attention: None,
-            deliverable: None,
-            verification: Vec::new(),
         }
     }
 
@@ -1418,20 +1287,6 @@ mod tests {
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![temp.path().to_path_buf()];
         let app = AppState::from_gcx(gcx).await;
         (temp, app)
-    }
-
-    async fn set_models_info_config(root: &Path, enabled: bool, max_chars: Option<usize>) {
-        let max_chars = max_chars
-            .map(|max_chars| format!("\n    max_chars: {max_chars}"))
-            .unwrap_or_default();
-        let config = format!(
-            "enabled: true\nsections:\n  models_info:\n    enabled: {enabled}{max_chars}\n"
-        );
-        let config_dir = root.join(".refact");
-        tokio::fs::create_dir_all(&config_dir).await.unwrap();
-        tokio::fs::write(config_dir.join("project_information.yaml"), config)
-            .await
-            .unwrap();
     }
 
     async fn install_models_info_caps(app: &AppState) {
@@ -1753,7 +1608,6 @@ use crate::tools::tools_list::ProviderToolCeiling;
 pub(super) enum PromptAuthority<'a> {
     Live,
     Allowance(&'a [String], &'a ModeScope),
-    Projected(&'a ProviderToolCeiling, &'a ModeScope),
 }
 
 async fn python_instructions_for_tools(
@@ -1774,7 +1628,6 @@ async fn python_instructions_for_tools(
     let owned;
     let owned_scope;
     let (authority, scope) = match authority {
-        PromptAuthority::Projected(authority, scope) => (authority, scope),
         PromptAuthority::Allowance(allowed, scope) => {
             owned = provider_tool_ceiling_with(app, &thread.id, allowed.to_vec()).await;
             (&owned, scope)
@@ -2137,34 +1990,6 @@ async fn task_briefing_test_response(task_id: &str) -> Result<String, String> {
         .responses
         .pop_front()
         .unwrap_or_else(|| Err("task briefing test response missing".to_string()))
-}
-
-#[cfg(test)]
-async fn set_task_briefing_test_responses(task_id: &str, responses: Vec<Result<String, String>>) {
-    let mut state = task_briefing_test_state().lock().await;
-    state.enabled_task_id = Some(task_id.to_string());
-    state.calls = 0;
-    state.responses = responses.into_iter().collect();
-}
-
-#[cfg(test)]
-async fn clear_task_briefing_test_state() {
-    if let Some(state) = TASK_BRIEFING_TEST_STATE.get() {
-        let mut state = state.lock().await;
-        *state = TaskBriefingTestState::default();
-    }
-}
-
-#[cfg(test)]
-async fn task_briefing_test_calls() -> usize {
-    task_briefing_test_state().lock().await.calls
-}
-
-#[cfg(test)]
-async fn clear_task_briefing_cache_for_tests() {
-    if let Some(cache) = TASK_BRIEFING_CACHE.get() {
-        cache.lock().await.clear();
-    }
 }
 
 struct TaskMemoryForInjection {
@@ -2679,6 +2504,7 @@ fn task_context_cache_material(entries: &[TaskContextEntry]) -> String {
         .join("\n")
 }
 
+#[cfg(not(test))]
 fn task_briefing_prompt(role: &str, source: &str) -> String {
     format!(
         "Summarize the following project memories and task documents into a \"What you need to know\" briefing for the {} on this task.\n\nFormat:\n## Active Plans\n- bullet\n\n## Key Decisions\n- bullet (cite source [path])\n\n## Gotchas / Risks\n- bullet (cite source [path])\n\n## Current State\n- bullet\n\nKeep to 8 bullets total. Cite memory paths in [brackets] so the agent can cat them.\n\nMemories and documents:\n{}",

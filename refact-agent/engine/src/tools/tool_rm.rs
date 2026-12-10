@@ -304,7 +304,6 @@ impl Tool for ToolRm {
                 }));
                 crate::tools::file_edit::output::attach(
                     &mut messages,
-                    tool_call_id,
                     &RmOutput {
                         removed: vec![],
                         dry_run,
@@ -346,7 +345,6 @@ impl Tool for ToolRm {
                 }));
                 crate::tools::file_edit::output::attach(
                     &mut messages,
-                    tool_call_id,
                     &RmOutput {
                         removed: vec![],
                         dry_run,
@@ -430,7 +428,6 @@ impl Tool for ToolRm {
         crate::tools::file_edit::edit_output::finish_edit_output(&mut messages, content);
         crate::tools::file_edit::output::attach(
             &mut messages,
-            tool_call_id,
             &RmOutput {
                 removed: vec![corrected_path],
                 dry_run,

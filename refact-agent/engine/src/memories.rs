@@ -48,13 +48,6 @@ pub async fn with_memory_mutation_lock<F: std::future::Future>(future: F) -> F::
     MEMORY_MUTATION_HELD.scope((), future).await
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum StorageScope {
-    Local,
-    Global,
-}
-
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct MemoRecord {
     pub memid: String,
@@ -686,17 +679,6 @@ async fn get_first_knowledge_dir(gcx: Arc<GlobalContext>) -> Result<PathBuf, Str
     Ok(workspace_root.join(KNOWLEDGE_FOLDER_NAME))
 }
 
-#[allow(dead_code)]
-pub async fn get_knowledge_dir_for_scope(
-    gcx: Arc<GlobalContext>,
-    scope: StorageScope,
-) -> Result<PathBuf, String> {
-    match scope {
-        StorageScope::Local => get_first_knowledge_dir(gcx).await,
-        StorageScope::Global => Ok(get_global_knowledge_dir(gcx).await),
-    }
-}
-
 pub async fn memories_add(
     gcx: Arc<GlobalContext>,
     frontmatter: &KnowledgeFrontmatter,
@@ -1122,22 +1104,6 @@ pub(crate) fn context_memory_roots(gcx: &GlobalContext, project_dirs: &[PathBuf]
     roots
 }
 
-/// The same read without waiting, with the knowledge generation it reflects, sampled under the
-/// index's guard: `None` while another holder has the index.
-pub fn try_load_memories_by_tags_from_index(
-    gcx: &GlobalContext,
-    allowed_tags: &[&str],
-    max_items: usize,
-) -> Option<(u64, Vec<MemoRecord>)> {
-    let index = gcx.knowledge_index.try_lock().ok()?;
-    let generation = gcx
-        .knowledge_generation
-        .load(std::sync::atomic::Ordering::Acquire);
-    let matched = index.memos_by_tag_or_kind_substring(allowed_tags, max_items);
-    drop(index);
-    Some((generation, memo_records(matched)))
-}
-
 fn memo_records(matched: Vec<(crate::knowledge_index::KnowledgeCard, String)>) -> Vec<MemoRecord> {
     matched
         .into_iter()
@@ -1156,10 +1122,6 @@ fn memo_records(matched: Vec<(crate::knowledge_index::KnowledgeCard, String)>) -
 }
 
 const PREFERENCE_MIN_CONFIDENCE: f32 = 0.85;
-#[cfg(test)]
-const PREFERENCE_STATEMENT_MAX_CHARS: usize = 240;
-#[cfg(test)]
-const PREFERENCE_EVIDENCE_MAX_CHARS: usize = 600;
 
 pub fn normalize_preference_text_for_dedupe(text: &str) -> String {
     text.to_lowercase()
@@ -1235,145 +1197,6 @@ pub fn preference_statement_is_safe(statement: &str, confidence: f32) -> bool {
         "write ",
     ];
     preference_cues.iter().any(|cue| lower.contains(cue))
-}
-
-#[cfg(test)]
-fn redact_and_cap_preference_text(text: &str, max_chars: usize) -> String {
-    let redacted = refact_core::string_utils::redact_sensitive(text);
-    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
-    crate::llm::safe_truncate(&collapsed, max_chars)
-        .trim()
-        .to_string()
-}
-
-#[cfg(test)]
-fn preference_matches_existing(existing: &MemoRecord, normalized_statement: &str) -> bool {
-    let mut candidates = vec![existing.content.as_str()];
-    if let Some(title) = existing.title.as_deref() {
-        candidates.push(title);
-    }
-    candidates.into_iter().any(|text| {
-        let normalized = normalize_preference_text_for_dedupe(text);
-        let normalized_without_heading = normalized.strip_prefix("# ").unwrap_or(&normalized);
-        normalized == normalized_statement
-            || normalized_without_heading == normalized_statement
-            || normalized.contains(normalized_statement)
-            || normalized_statement.contains(&normalized)
-            || normalized_statement.contains(normalized_without_heading)
-    })
-}
-
-#[cfg(test)]
-fn preference_file_already_exists(knowledge_dirs: &[PathBuf], normalized_statement: &str) -> bool {
-    knowledge_dirs.iter().any(|knowledge_dir| {
-        if !knowledge_dir.exists() {
-            return false;
-        }
-        WalkDir::new(knowledge_dir)
-            .into_iter()
-            .filter_map(|entry| entry.ok())
-            .any(|entry| {
-                let path = entry.path();
-                if !path.is_file() || path_contains_component(path, "archive") {
-                    return false;
-                }
-                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                if ext != "md" && ext != "mdx" {
-                    return false;
-                }
-                let Ok(text) = std::fs::read_to_string(path) else {
-                    return false;
-                };
-                let (frontmatter, content_start) = KnowledgeFrontmatter::parse(&text);
-                if frontmatter.is_archived()
-                    || frontmatter.is_deprecated()
-                    || !frontmatter
-                        .tags
-                        .iter()
-                        .any(|tag| tag.to_lowercase().contains("preference"))
-                {
-                    return false;
-                }
-                let content = text[content_start..].trim();
-                let record = MemoRecord {
-                    memid: path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                    tags: frontmatter.tags,
-                    content: content.to_string(),
-                    file_path: Some(path.to_path_buf()),
-                    line_range: None,
-                    title: frontmatter.title,
-                    created: frontmatter.created,
-                    kind: frontmatter.kind,
-                    score: None,
-                };
-                preference_matches_existing(&record, normalized_statement)
-            })
-    })
-}
-
-#[cfg(test)]
-pub async fn memories_add_preference_if_new(
-    gcx: Arc<GlobalContext>,
-    statement: &str,
-    evidence: &str,
-    confidence: f32,
-) -> Result<Option<PathBuf>, String> {
-    with_memory_mutation_lock(async {
-        if !preference_statement_is_safe(statement, confidence) {
-            return Ok(None);
-        }
-
-        let statement = redact_and_cap_preference_text(statement, PREFERENCE_STATEMENT_MAX_CHARS);
-        let evidence = redact_and_cap_preference_text(evidence, PREFERENCE_EVIDENCE_MAX_CHARS);
-        let normalized_statement = normalize_preference_text_for_dedupe(&statement);
-        if normalized_statement.is_empty() {
-            return Ok(None);
-        }
-
-        let existing = load_memories_by_tags(gcx.clone(), &["preference"], 200).await?;
-        if existing
-            .iter()
-            .any(|memory| preference_matches_existing(memory, &normalized_statement))
-        {
-            return Ok(None);
-        }
-
-        let knowledge_dirs = get_all_knowledge_dirs(gcx.clone()).await;
-        if preference_file_already_exists(&knowledge_dirs, &normalized_statement) {
-            return Ok(None);
-        }
-
-        let tags = vec![
-            "preference".to_string(),
-            "buddy".to_string(),
-            "behavior_learner".to_string(),
-        ];
-        let empty = Vec::<String>::new();
-        let mut frontmatter =
-            create_frontmatter(Some(&statement), &tags, &empty, &empty, "preference");
-        frontmatter.summary = Some(statement.clone());
-        if !evidence.is_empty() {
-            frontmatter.description = Some(evidence.clone());
-        }
-        frontmatter.content_hash = Some(compute_content_hash_hex(&statement));
-        frontmatter.source_tool = Some("buddy_behavior_learner".to_string());
-
-        let content = if evidence.is_empty() {
-            format!("# {}\n\nConfidence: {:.2}", statement, confidence)
-        } else {
-            format!(
-                "# {}\n\nEvidence: {}\n\nConfidence: {:.2}",
-                statement, evidence, confidence
-            )
-        };
-
-        memories_add(gcx, &frontmatter, &content).await.map(Some)
-    })
-    .await
 }
 
 pub async fn memories_search(
@@ -1667,7 +1490,6 @@ pub async fn deprecate_document(
     gcx: Arc<GlobalContext>,
     doc_path: &PathBuf,
     superseded_by: Option<&str>,
-    _reason: &str,
 ) -> Result<(), String> {
     update_memory_document_frontmatter(gcx, doc_path, |frontmatter| {
         frontmatter.status = Some("deprecated".to_string());
@@ -2190,13 +2012,8 @@ pub async fn memories_add_enriched(
                 for decision in result.deprecate {
                     if decision.confidence >= 0.75 {
                         if let Some(doc) = kg.get_doc_by_id(&decision.target_id) {
-                            if let Err(e) = deprecate_document(
-                                gcx.clone(),
-                                &doc.path,
-                                Some(&new_doc_id),
-                                &decision.reason,
-                            )
-                            .await
+                            if let Err(e) =
+                                deprecate_document(gcx.clone(), &doc.path, Some(&new_doc_id)).await
                             {
                                 warn!("Failed to deprecate {}: {}", decision.target_id, e);
                             } else {
@@ -2352,7 +2169,7 @@ mod tests {
         let expected = KnowledgeFrontmatter::parse(original).0.extra;
         with_memory_mutation_lock(async {
             touch_memory_observation(gcx.clone(), &path).await.unwrap();
-            deprecate_document(gcx.clone(), &path, Some("replacement"), "superseded")
+            deprecate_document(gcx.clone(), &path, Some("replacement"))
                 .await
                 .unwrap();
         })
@@ -2610,14 +2427,7 @@ mod tests {
             *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().to_path_buf()];
         }
 
-        deprecate_document(
-            gcx.clone(),
-            &path,
-            Some("new-doc"),
-            "superseded by canonical memory",
-        )
-        .await
-        .unwrap();
+        deprecate_document(gcx.clone(), &path, Some("new-doc")).await.unwrap();
 
         assert!(path.exists());
         let text = tokio::fs::read_to_string(&path).await.unwrap();

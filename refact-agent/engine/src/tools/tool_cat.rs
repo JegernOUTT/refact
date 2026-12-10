@@ -486,8 +486,7 @@ async fn load_image(
         )),
     }?;
 
-    #[allow(deprecated)]
-    let m_content = base64::encode(&data);
+    let m_content = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data);
 
     MultimodalElement::new(f_type.clone(), m_content)
 }

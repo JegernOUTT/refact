@@ -123,15 +123,6 @@ pub fn reset_presence_cache_for_test() {
     with_presence_cache(|cache| cache.clear());
 }
 
-#[cfg(test)]
-pub fn presence_probes_for_test(path: &Path) -> u64 {
-    with_presence_cache(|cache| {
-        cache
-            .get(&display_path(path))
-            .map_or(0, |entry| entry.probes)
-    })
-}
-
 /// The root for a plain (non-worktree) project checkout.
 ///
 /// Presence is left `Unknown`: only [`load_project_roots`] probes the disk.
@@ -199,11 +190,6 @@ impl ProjectRoots {
                 .cloned(),
         );
         out
-    }
-
-    /// True when `root` belongs to this project.
-    pub fn contains_project(&self, root: &WorkRootRef) -> bool {
-        root.project == self.project
     }
 }
 

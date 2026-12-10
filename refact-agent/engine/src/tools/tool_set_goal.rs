@@ -279,27 +279,10 @@ fn string_arg(args: &HashMap<String, Value>, name: &str) -> Result<String, Strin
 mod tests {
     use super::*;
 
-    fn delivery_messages(session: &ChatSession) -> Vec<ChatMessage> {
-        session
-            .messages
-            .iter()
-            .filter(|message| message.extra.contains_key("delivery"))
-            .chain(
-                session
-                    .pending_deliveries
-                    .iter()
-                    .flat_map(|delivery| delivery.messages.iter()),
-            )
-            .cloned()
-            .collect()
-    }
-
     use crate::app_state::AppState;
     use crate::call_validation::{ChatToolCall, ChatToolFunction};
-    use crate::chat::internal_roles::{EVENT_ROLE, GOAL_ROLE};
     use crate::llm::adapter::{AdapterSettings, LlmWireAdapter};
     use crate::llm::adapters::openai_chat::OpenAiChatAdapter;
-    use crate::tools::tools_list::get_tools_for_mode;
 
     const CHAT_ID: &str = "set-goal-chat";
 

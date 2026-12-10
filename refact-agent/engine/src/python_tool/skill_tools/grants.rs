@@ -31,7 +31,7 @@ pub struct SkillToolGrants {
 impl SkillToolGrants {
     /// Internal entry point for a trusted temporary snapshot owner. The owner
     /// must cancel `lifetime` at expiry/revocation, even if no run is active.
-    #[allow(dead_code)] // used by integration fixtures; no user-facing trust setter
+    #[cfg(any(test, feature = "test-support"))]
     pub fn allow_temporary(
         &self,
         record: SkillToolGrant,

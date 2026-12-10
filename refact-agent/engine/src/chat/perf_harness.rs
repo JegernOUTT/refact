@@ -1766,300 +1766,6 @@ pub fn render_auto_enrichment_json(
         .map_err(|error| format!("failed to serialize enrichment benchmark report: {error}"))
 }
 
-pub fn validate_auto_enrichment_report_json(json: &str) -> Result<(), String> {
-    let value: serde_json::Value = serde_json::from_str(json)
-        .map_err(|error| format!("invalid enrichment benchmark JSON: {error}"))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| "enrichment benchmark JSON must be an object".to_string())?;
-    if object.get("schema").and_then(serde_json::Value::as_str)
-        != Some(AUTO_ENRICHMENT_BENCHMARK_SCHEMA)
-    {
-        return Err("enrichment benchmark schema is missing or unsupported".to_string());
-    }
-    let workloads = object
-        .get("workloads")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "enrichment benchmark workloads must be an array".to_string())?;
-    let chat_counts = workloads
-        .iter()
-        .filter_map(|workload| workload.get("workload"))
-        .filter_map(|workload| workload.get("chat_count"))
-        .filter_map(serde_json::Value::as_u64)
-        .collect::<BTreeSet<_>>();
-    if !chat_counts.is_superset(&BTreeSet::from([10, 50, 100])) {
-        return Err("enrichment benchmark must quantify 10/50/100 concurrent chats".to_string());
-    }
-    for workload in workloads {
-        for key in [
-            "workload",
-            "end_to_end_latency",
-            "stages",
-            "dominant_stages",
-            "repeated_work",
-            "inserted_contexts",
-            "injected_file_count",
-            "injected_char_count",
-            "injected_estimated_tokens",
-            "privacy_exclusion_violations",
-        ] {
-            if workload.get(key).is_none() {
-                return Err(format!("enrichment workload is missing {key}"));
-            }
-        }
-        if workload
-            .get("privacy_exclusion_violations")
-            .and_then(serde_json::Value::as_u64)
-            != Some(0)
-        {
-            return Err("enrichment benchmark has a privacy exclusion violation".to_string());
-        }
-    }
-    Ok(())
-}
-
-pub fn validate_report_json(json: &str) -> Result<(), String> {
-    let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|error| format!("invalid benchmark JSON: {error}"))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| "benchmark JSON must be an object".to_string())?;
-    if object.get("schema").and_then(serde_json::Value::as_str)
-        != Some(CONCURRENT_CHAT_BENCHMARK_SCHEMA)
-    {
-        return Err("benchmark JSON schema is missing or unsupported".to_string());
-    }
-    for key in [
-        "mode",
-        "warmup_samples",
-        "measured_samples",
-        "workloads",
-        "tool_pool_workload",
-    ] {
-        if !object.contains_key(key) {
-            return Err(format!("benchmark JSON is missing {key}"));
-        }
-    }
-    let workloads = object
-        .get("workloads")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "benchmark JSON workloads must be an array".to_string())?;
-    if workloads.is_empty() {
-        return Err("benchmark JSON workloads must not be empty".to_string());
-    }
-    for workload in workloads {
-        let workload = workload
-            .as_object()
-            .ok_or_else(|| "benchmark workload must be an object".to_string())?;
-        let variants = workload
-            .get("variants")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| "benchmark variants must be an array".to_string())?;
-        if variants.len() != 2
-            || variants[0]
-                .get("variant")
-                .and_then(serde_json::Value::as_str)
-                != Some("legacy")
-            || variants[1]
-                .get("variant")
-                .and_then(serde_json::Value::as_str)
-                != Some("coalesced")
-        {
-            return Err(
-                "benchmark workload must include legacy and coalesced variants".to_string(),
-            );
-        }
-        for key in [
-            "logical_history_bytes",
-            "materialized_history_bytes",
-            "counters",
-            "diagnostics",
-            "snapshot_latency",
-            "serialize_latency",
-            "atomic_write_latency",
-            "commit_latency",
-            "index_wait_latency",
-            "index_write_latency",
-            "catalog_acquisition_latency",
-            "checkpoint_return_latency",
-            "background_flush_latency",
-            "total_operation_latency",
-            "machine",
-        ] {
-            if variants.iter().any(|variant| variant.get(key).is_none()) {
-                return Err(format!("benchmark variant is missing {key}"));
-            }
-        }
-    }
-    let tool_pool_workload = object
-        .get("tool_pool_workload")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| "benchmark JSON tool_pool_workload must be an object".to_string())?;
-    let variants = tool_pool_workload
-        .get("variants")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "benchmark JSON tool pool variants must be an array".to_string())?;
-    if variants.len() != 2
-        || variants[0]
-            .get("variant")
-            .and_then(serde_json::Value::as_str)
-            != Some("legacy")
-        || variants[1]
-            .get("variant")
-            .and_then(serde_json::Value::as_str)
-            != Some("pooled")
-    {
-        return Err(
-            "benchmark tool pool workload must include legacy and pooled variants".to_string(),
-        );
-    }
-    for key in ["workload", "comparison"] {
-        if !tool_pool_workload.contains_key(key) {
-            return Err(format!("benchmark tool pool workload is missing {key}"));
-        }
-    }
-    for key in [
-        "counters",
-        "catalog_acquisition_latency",
-        "schema_alias_preparation_latency",
-        "warm_schema_alias_preparation_latency",
-        "confirmation_preflight_latency",
-        "execution_lookup_latency",
-        "tool_start_overhead_latency",
-        "tool_runtime_latency",
-        "machine",
-    ] {
-        if variants.iter().any(|variant| variant.get(key).is_none()) {
-            return Err(format!("benchmark tool pool variant is missing {key}"));
-        }
-    }
-    Ok(())
-}
-
-pub fn validate_full_soak_report_json(json: &str) -> Result<(), String> {
-    let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|error| format!("invalid full soak JSON: {error}"))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| "full soak JSON must be an object".to_string())?;
-    if object
-        .get("comparison_label")
-        .and_then(serde_json::Value::as_str)
-        != Some(
-            "synthetic same-version legacy rollout comparison; not a historical Wave 0 baseline",
-        )
-    {
-        return Err("full soak comparison label is missing or inaccurate".to_string());
-    }
-    let workloads = object
-        .get("workloads")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "full soak workloads must be an array".to_string())?;
-    let chat_counts = workloads
-        .iter()
-        .filter_map(|workload| workload.get("workload"))
-        .filter_map(|workload| workload.get("chat_count"))
-        .filter_map(serde_json::Value::as_u64)
-        .collect::<BTreeSet<_>>();
-    if chat_counts != BTreeSet::from([1, 4, 8, 16, 32]) {
-        return Err("full soak report must contain the 1/4/8/16/32 chat matrix".to_string());
-    }
-    for workload in workloads {
-        let variants = workload
-            .get("variants")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| "full soak variants must be an array".to_string())?;
-        if variants.len() != 2
-            || variants[0]
-                .get("variant")
-                .and_then(serde_json::Value::as_str)
-                != Some("legacy")
-            || variants[1]
-                .get("variant")
-                .and_then(serde_json::Value::as_str)
-                != Some("optimized")
-        {
-            return Err(
-                "full soak workload must include legacy and optimized variants".to_string(),
-            );
-        }
-        for variant in variants {
-            for key in [
-                "subsystems",
-                "rollout_switches",
-                "counters",
-                "queue_wait_latency",
-                "first_delta_latency",
-                "checkpoint_return_latency",
-                "required_flush_latency",
-                "tool_call_end_to_end_latency",
-                "tool_call_stages",
-                "sse_serialize_latency",
-                "sse_emit_latency",
-                "process_samples",
-            ] {
-                if variant.get(key).is_none() {
-                    return Err(format!("full soak variant is missing {key}"));
-                }
-            }
-            let rollout_switches = variant
-                .get("rollout_switches")
-                .and_then(serde_json::Value::as_object)
-                .ok_or_else(|| "full soak rollout switches must be an object".to_string())?;
-            for key in [
-                "trajectory_index_coordinator_enabled",
-                "trajectory_watcher_self_write_enabled",
-                "tool_catalog_snapshots_enabled",
-            ] {
-                if rollout_switches.get(key).is_none() {
-                    return Err(format!("full soak rollout switch is missing {key}"));
-                }
-            }
-            let subsystems = variant
-                .get("subsystems")
-                .and_then(serde_json::Value::as_object)
-                .ok_or_else(|| "full soak subsystems must be an object".to_string())?;
-            for key in [
-                "chat_sessions",
-                "queue_processors",
-                "trajectory_index_coordinator",
-                "trajectory_watcher",
-                "codegraph",
-                "buddy",
-                "agent_monitor",
-                "goal_monitor",
-                "scheduler",
-                "exec_registry",
-                "exec_registry_entries",
-                "session_cleanup",
-            ] {
-                if subsystems.get(key).is_none() {
-                    return Err(format!("full soak subsystem disclosure is missing {key}"));
-                }
-            }
-            let process_samples = variant
-                .get("process_samples")
-                .and_then(serde_json::Value::as_array)
-                .ok_or_else(|| "full soak process samples must be an array".to_string())?;
-            if process_samples.is_empty()
-                || process_samples.iter().any(|sample| {
-                    sample
-                        .get("sample_count")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0)
-                        < 2
-                })
-            {
-                return Err(
-                    "full soak process samples must include baseline and peak observations"
-                        .to_string(),
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 pub fn assert_ci_invariants(
     counters: &BenchmarkCounters,
     diagnostics: &DiagnosticCounters,
@@ -2097,29 +1803,6 @@ pub fn assert_ci_invariants(
         ));
     }
     Ok(())
-}
-
-pub fn workload_matrix_is_complete(workloads: &[ConcurrentChatWorkload]) -> bool {
-    let chat_counts = workloads
-        .iter()
-        .map(|workload| workload.chat_count)
-        .collect::<BTreeSet<_>>();
-    let history_mib = workloads
-        .iter()
-        .map(|workload| workload.history_mib)
-        .collect::<BTreeSet<_>>();
-    let descriptors = workloads
-        .iter()
-        .map(|workload| workload.tool_descriptors)
-        .collect::<BTreeSet<_>>();
-    chat_counts == BTreeSet::from([1, 4, 8, 16, 32])
-        && history_mib == BTreeSet::from([1, 10, 50])
-        && descriptors == BTreeSet::from([10, 50, 200])
-        && workloads.len() == 45
-        && workloads.iter().all(|workload| {
-            workload.same_index_directory_contention
-                && workload.rapid_same_chat_checkpoints == RAPID_CHECKPOINTS_PER_CHAT
-        })
 }
 
 struct FullSoakFixture {
@@ -2790,10 +2473,10 @@ async fn run_workload(
     workload: &ConcurrentChatWorkload,
     options: &BenchmarkOptions,
 ) -> Result<WorkloadBenchmarkReport, String> {
-    let variants = [("legacy", false), ("coalesced", true)];
+    let variants = ["legacy", "coalesced"];
     let mut reports = Vec::with_capacity(variants.len());
-    for (variant_name, writer_enabled) in variants {
-        reports.push(run_variant_workload(workload, options, variant_name, writer_enabled).await?);
+    for variant_name in variants {
+        reports.push(run_variant_workload(workload, options, variant_name).await?);
     }
     Ok(WorkloadBenchmarkReport {
         workload: workload.clone(),
@@ -2805,15 +2488,14 @@ async fn run_variant_workload(
     workload: &ConcurrentChatWorkload,
     options: &BenchmarkOptions,
     variant_name: &str,
-    writer_enabled: bool,
 ) -> Result<VariantBenchmarkReport, String> {
     for _ in 0..options.warmup_samples {
-        let sample = run_sample(workload, options.mode, writer_enabled).await?;
+        let sample = run_sample(workload, options.mode).await?;
         assert_ci_invariants(&sample.counters, &sample.diagnostics)?;
     }
 
     let sample_futures = (0..options.measured_samples)
-        .map(|_| run_sample(workload, options.mode, writer_enabled))
+        .map(|_| run_sample(workload, options.mode))
         .collect::<Vec<_>>();
     let mut samples = Vec::with_capacity(sample_futures.len());
     for sample in sample_futures {
@@ -3022,9 +2704,7 @@ async fn run_tool_pool_sample(
         catalog_acquisition_elapsed_us.push(elapsed_us(catalog_started));
 
         let schema_alias_started = Instant::now();
-        let canonical =
-            build_canonical_openai_tools(fixture.gcx.clone(), &catalog.index.tools, false, true)
-                .await;
+        let canonical = build_canonical_openai_tools(&catalog.index.tools, true);
         let resolved = resolve_tool_call_aliases_with_catalog(tool_calls.clone(), &catalog);
         schema_alias_preparation_elapsed_us.push(elapsed_us(schema_alias_started));
         // The request carries the fixed provider surface (native tools and `python`), not one
@@ -3043,13 +2723,7 @@ async fn run_tool_pool_sample(
 
         if snapshots_enabled {
             let warm_schema_alias_started = Instant::now();
-            let warm_canonical = build_canonical_openai_tools(
-                fixture.gcx.clone(),
-                &catalog.index.tools,
-                false,
-                true,
-            )
-            .await;
+            let warm_canonical = build_canonical_openai_tools(&catalog.index.tools, true);
             let warm_resolved =
                 resolve_tool_call_aliases_with_catalog(tool_calls.clone(), &catalog);
             warm_schema_alias_preparation_elapsed_us.push(elapsed_us(warm_schema_alias_started));
@@ -3337,14 +3011,6 @@ fn full_soak_tool_call_stage_sample(events: &[PerfEvent]) -> FullSoakToolCallSta
     }
 }
 
-#[cfg(test)]
-fn full_soak_stage_accounting_is_bounded(
-    end_to_end_us: u64,
-    stages: &FullSoakToolCallStageSample,
-) -> bool {
-    stages.accounted_us() <= end_to_end_us.saturating_add(stages.execution_wait_us)
-}
-
 fn tool_pool_errors(events: &[PerfEvent]) -> u64 {
     events
         .iter()
@@ -3393,7 +3059,6 @@ impl Drop for ToolCatalogSnapshotEnvGuard {
 async fn run_sample(
     workload: &ConcurrentChatWorkload,
     mode: HarnessMode,
-    writer_enabled: bool,
 ) -> Result<Sample, String> {
     let fixture = BenchmarkFixture::new(workload.tool_descriptors as usize).await?;
     let _diagnostic_lock = perf_diagnostics::PERF_RECORDER_TEST_LOCK
@@ -3422,8 +3087,7 @@ async fn run_sample(
         .tool_registry
         .get_tools_index_for_mode("agent", None)
         .await;
-    let canonical =
-        build_canonical_openai_tools(fixture.gcx.clone(), &catalog.tools, false, true).await;
+    let canonical = build_canonical_openai_tools(&catalog.tools, true);
     let policies = fixture
         .app
         .tool_registry

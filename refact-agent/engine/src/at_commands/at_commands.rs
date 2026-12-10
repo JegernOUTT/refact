@@ -31,10 +31,8 @@ pub struct AtCommandsContext {
     pub top_n: usize,
     pub tokens_for_rag: usize,
     pub messages: Vec<ChatMessage>,
-    #[allow(dead_code)]
     pub is_preview: bool,
     pub pp_skeleton: bool,
-    #[allow(dead_code)]
     pub correction_only_up_to_step: usize,
     pub chat_id: String,
     pub root_chat_id: String,
@@ -69,9 +67,24 @@ pub struct AtCommandsContext {
     pub activity_stamp: Option<Arc<AtomicU64>>,
     pub(crate) goal_pause_receipt:
         Option<crate::tools::tool_goal_pursuit_controls::GoalPauseReceipt>,
+    /// The Hooks-panel owner of hook events this execution raises, set only by the engine from
+    /// the chat owner that started it. A context built for a request (the stateless
+    /// `/v1/tools-execute` path) has none, so its hook events stay in the global hook log.
+    hook_activity_owner: Option<crate::ext::hooks_runner::HookActivityOwner>,
 }
 
 impl AtCommandsContext {
+    pub fn hook_activity_owner(&self) -> Option<crate::ext::hooks_runner::HookActivityOwner> {
+        self.hook_activity_owner.clone()
+    }
+
+    pub(crate) fn set_hook_activity_owner(
+        &mut self,
+        owner: Option<crate::ext::hooks_runner::HookActivityOwner>,
+    ) {
+        self.hook_activity_owner = owner;
+    }
+
     pub async fn new(
         global_context: Arc<GlobalContext>,
         n_ctx: usize,
@@ -262,6 +275,7 @@ impl AtCommandsContext {
             execution_cancellation,
             activity_stamp: None,
             goal_pause_receipt: None,
+            hook_activity_owner: None,
         }
     }
 
@@ -319,6 +333,7 @@ impl AtCommandsContext {
             execution_cancellation: self.execution_cancellation.clone(),
             activity_stamp: self.activity_stamp.clone(),
             goal_pause_receipt: self.goal_pause_receipt.clone(),
+            hook_activity_owner: self.hook_activity_owner.clone(),
         })
     }
 

@@ -666,7 +666,6 @@ pub async fn get_unscoped_project_dirs(gcx: Arc<GlobalContext>) -> Vec<PathBuf> 
     get_project_dirs(gcx).await
 }
 
-#[allow(dead_code)]
 pub async fn get_project_dirs_with_execution_scope(
     gcx: Arc<GlobalContext>,
     execution_scope: Option<&ExecutionScope>,
@@ -856,9 +855,8 @@ pub async fn check_if_its_inside_a_workspace_worktree_or_config(
 #[cfg(test)]
 mod tests {
     use super::{
-        canonicalize_normalized_path, correct_to_nearest_filename, get_active_project_path,
-        get_active_workspace_folder, get_unscoped_project_dirs, paths_from_anywhere,
-        project_dirs_for_unscoped_paths,
+        canonicalize_normalized_path, correct_to_nearest_filename, get_unscoped_project_dirs,
+        paths_from_anywhere,
     };
     use refact_worktrees::types::{WorktreeMeta, WorktreeRegistry, WorktreeRegistryRecord};
     #[cfg(all(

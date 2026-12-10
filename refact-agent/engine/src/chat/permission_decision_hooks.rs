@@ -6,7 +6,8 @@ use tokio::sync::Mutex as AMutex;
 use crate::app_state::AppState;
 use crate::chat::types::{ChatSession, ToolDecisionItem};
 use crate::ext::hooks_runner::{
-    apply_permission_decision, get_project_dir_string, PermissionDecisionRequest,
+    apply_credited_permission_decision, get_project_dir_string, HookActivityOwner,
+    PermissionDecisionRequest,
 };
 
 pub(crate) struct PermissionHookOutcome {
@@ -28,7 +29,7 @@ pub(crate) async fn apply_confirmation_permission_hooks(
     session_arc: &Arc<AMutex<ChatSession>>,
     decisions: &[ToolDecisionItem],
 ) -> PermissionHookOutcome {
-    let (session_id, targets) = {
+    let (session_id, scope, targets) = {
         let session = session_arc.lock().await;
         let mut seen = HashSet::new();
         let mut targets = Vec::new();
@@ -78,7 +79,11 @@ pub(crate) async fn apply_confirmation_permission_hooks(
                 reason_type: reason.reason_type.clone(),
             });
         }
-        (session.chat_id.clone(), targets)
+        (
+            session.chat_id.clone(),
+            crate::yaml_configs::mode_scope::ScopeBinding::of(&session),
+            targets,
+        )
     };
 
     let mut hooked_decisions = decisions.to_vec();
@@ -89,10 +94,13 @@ pub(crate) async fn apply_confirmation_permission_hooks(
             denial_reasons,
         };
     }
+    // One owner for every decision of the batch, resolved only if a hook's record credits it.
+    let owner = Some(HookActivityOwner::capture(scope));
     let project_dir = get_project_dir_string(app.clone()).await;
     for target in targets {
-        let result = apply_permission_decision(
+        let result = apply_credited_permission_decision(
             app.clone(),
+            owner.clone(),
             session_id.clone(),
             project_dir.clone(),
             PermissionDecisionRequest {

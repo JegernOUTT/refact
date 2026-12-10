@@ -30,6 +30,7 @@ pub(super) fn trajectory_mutation_scope_held() -> bool {
     HELD.try_with(|_| ()).is_ok()
 }
 
+#[cfg(test)]
 pub(super) fn try_with_trajectory_mutation_lock<T>(commit: impl FnOnce() -> T) -> Option<T> {
     if HELD.try_with(|_| ()).is_ok() {
         return Some(commit());
@@ -45,7 +46,7 @@ tokio::task_local! {
     )>>;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) async fn rename_ordinary_trajectory_snapshot(
     tmp: &Path,
     dest: &Path,

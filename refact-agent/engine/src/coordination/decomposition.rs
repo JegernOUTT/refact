@@ -326,34 +326,6 @@ fn retention_cap() -> usize {
         .store_max_decomposition_outcomes
 }
 
-/// Read-only projection: what the recorded runs of one work class say. Reading
-/// it mutates no scheduling state.
-pub async fn advise_with(
-    ledger: Option<&OutcomeLedger>,
-    work_class: &str,
-    min_samples: usize,
-) -> Advice {
-    let Some(ledger) = ledger else {
-        return Advice::Unavailable {
-            reason: NO_STORE.to_string(),
-        };
-    };
-    match ledger.outcomes(Some(work_class)).await {
-        Ok(records) => aggregate(&records, work_class, min_samples),
-        Err(error) => {
-            super::outbox::note_durability_unavailable(ledger.store_path(), error.to_string());
-            Advice::Unavailable {
-                reason: NO_STORE.to_string(),
-            }
-        }
-    }
-}
-
-pub async fn advise(app: &AppState, work_class: &str) -> Advice {
-    let ledger = ledger_for(app).await;
-    advise_with(ledger.as_ref(), work_class, min_samples()).await
-}
-
 /// The same projection, filtered for the model that is about to read it.
 pub async fn advise_for_model(
     app: &AppState,
@@ -517,45 +489,6 @@ mod tests {
                 .unwrap(),
         );
         OutcomeLedger::new(store, ProjectKey::new("alpha"))
-    }
-
-    fn agent(agent_id: &str, started_ms: i64, finished_ms: i64) -> BackgroundAgent {
-        let started = chrono::DateTime::from_timestamp_millis(started_ms).unwrap();
-        let finished = chrono::DateTime::from_timestamp_millis(finished_ms).unwrap();
-        let mut record: BackgroundAgent = serde_json::from_value(serde_json::json!({
-            "schema_version": 1,
-            "agent_id": agent_id,
-            "parent_chat_id": "parent",
-            "parent_root_chat_id": "root",
-            "parent_tool_call_id": null,
-            "child_chat_id": null,
-            "kind": "subagent",
-            "config_name": "subagent",
-            "title": agent_id,
-            "prompt": "prompt",
-            "target_files": ["src/a.rs"],
-            "status": "completed",
-            "progress": null,
-            "step_count": 7,
-            "last_activity": null,
-            "result_summary": null,
-            "result_payload_path": null,
-            "error": null,
-            "edited_files": [],
-            "diff_summary": null,
-            "conflict_summary": null,
-            "completion_message_id": null,
-            "completion_pushed_at": null,
-            "model": "model",
-            "created_at": started.to_rfc3339(),
-            "started_at": started.to_rfc3339(),
-            "finished_at": finished.to_rfc3339(),
-            "last_update_at": finished.to_rfc3339(),
-            "change_seq": 1
-        }))
-        .unwrap();
-        record.tokens_used = 1_000;
-        record
     }
 
     fn outcome(record_id: &str, sibling_count: i64, wall_clock_ms: i64, tokens: i64) -> RunOutcome {

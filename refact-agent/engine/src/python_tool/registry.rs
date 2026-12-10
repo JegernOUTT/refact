@@ -10,7 +10,6 @@ use refact_python_kernel::client::{
     WorkerCommand,
 };
 use refact_python_kernel::protocol::{KernelCommand, KernelEvent, VariableSize, MAX_CAPTURE_BYTES, SNAPSHOT_CHUNK_BYTES};
-use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
@@ -248,7 +247,7 @@ impl KernelRegistry {
         *self.0.worker_start_failure.lock().unwrap() = Some(ENGINE_CHANGED.into());
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub fn record_chat_worker_start_failure_for_test(&self, chat_id: &str, _reason: &str) {
+    pub fn record_chat_worker_start_failure_for_test(&self, chat_id: &str) {
         let ticket = self.reserve_turn(chat_id, "test-start-failure");
         *ticket.slot.start_failure.lock().unwrap() =
             Some((Instant::now(), CHAT_WORKER_NOT_READY.into()));
@@ -876,11 +875,7 @@ impl SessionLease {
         Ok(start)
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub async fn persist(
-        &mut self,
-        _app: &AppState,
-        run_id: &str,
-    ) -> Result<PersistOutcome, String> {
+    pub async fn persist(&mut self, run_id: &str) -> Result<PersistOutcome, String> {
         let s = self.session.as_mut().unwrap();
         s.last_run_id = run_id.into();
         persist_session(s, &self.slot).await

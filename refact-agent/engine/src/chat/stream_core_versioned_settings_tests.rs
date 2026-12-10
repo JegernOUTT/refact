@@ -1522,10 +1522,10 @@ async fn admitted_wake_cannot_authorize_count_after_auth_retry_boundary_or_stop(
             .unwrap();
         assert_eq!(result.is_ok(), stopped);
         assert!(scope.admitted.load(Ordering::Acquire));
-        let mut session = scope.session.lock().await;
+        let session = scope.session.lock().await;
         let registry = app.model.providers.read().await;
         if stopped {
-            assert!(handoff.verify(&mut session, &registry).is_ok(), "only Stop invalidates this count");
+            assert!(handoff.verify(&registry).is_ok(), "only Stop invalidates this count");
             params
                 .abort_flag
                 .as_ref()
@@ -1533,7 +1533,7 @@ async fn admitted_wake_cannot_authorize_count_after_auth_retry_boundary_or_stop(
                 .store(true, Ordering::Release);
         } else {
             assert!(
-                handoff.verify(&mut session, &registry).is_err(),
+                handoff.verify(&registry).is_err(),
                 "a rejection revokes the old count authority"
             );
         }

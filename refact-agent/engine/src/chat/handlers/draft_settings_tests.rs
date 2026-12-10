@@ -1281,7 +1281,7 @@ async fn recorded_first_send_keeps_enrichment_intent_after_ui_flip() {
     let mut session = ChatSession::new(id);
     session.thread = receipt.thread.clone();
     let revision = session.settings_revision();
-    let mut pin = instant_settings::SendPin::admit(&session, "first", [0; 32]);
+    let mut pin = instant_settings::SendPin::admit(&session, "first");
     pin.settings.draft_receipt = Some(receipt);
     session.append_admitted_input(refact_core::chat_types::ChatMessage::new("user".into(), "hello".into()));
 

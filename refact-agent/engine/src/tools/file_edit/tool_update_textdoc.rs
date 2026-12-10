@@ -185,7 +185,7 @@ impl Tool for ToolUpdateTextDoc {
             )],
         };
         super::edit_output::finish_edit_output(&mut out, model_content);
-        super::output::attach(&mut out, tool_call_id, &output);
+        super::output::attach(&mut out, &output);
         Ok((false, out))
     }
 

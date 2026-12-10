@@ -11,8 +11,8 @@ use crate::tools::tools_description::ToolDesc;
 use crate::tools::tools_list::get_available_tools;
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{
-    ChatContent, ChatMeta, ChatToolCall, SamplingParameters, ChatMessage, ChatUsage,
-    ReasoningEffort, ChatModelType, SubchatParameters, ContextFile,
+    ChatContent, ChatMeta, SamplingParameters, ChatMessage, ChatUsage, ReasoningEffort,
+    ChatModelType, SubchatParameters, ContextFile,
 };
 use crate::global_context::{GlobalContext, try_load_caps_quickly_if_not_present};
 use crate::scratchpad_abstract::HasTokenizerAndEot;
@@ -30,8 +30,6 @@ use refact_chat_api::internal_roles::ERROR_ROLE;
 use crate::chat::tools::{execute_tools, ExecuteToolsOptions};
 use crate::chat::types::{ChatSession, TaskMeta, ThreadParams};
 use crate::worktrees::types::WorktreeMeta;
-#[cfg(test)]
-use crate::chat::trajectories::save_trajectory_as;
 use crate::chat::trajectory_ops::sanitize_messages_for_new_thread;
 use crate::stats::event::{canonicalize_mode_for_stats, split_model_provider, LlmCallEvent};
 use crate::worktrees::service::WorktreeService;
@@ -49,6 +47,7 @@ const PARENT_COMPACTION_DIAGNOSTIC_REDACTION_LOOKAHEAD_CHARS: usize = 512;
 const PARENT_COMPACTION_DIAGNOSTIC_TRUNCATED: &str = "\n...[truncated]";
 const PARTIAL_OUTPUT_STREAM_ERROR: &str =
     "Stream interrupted after partial output. Review it, then retry or continue manually.";
+#[cfg(test)]
 pub(crate) const GUARDED_REPORT_INSTRUCTION: &str = "Guarded file contents may be used to complete the task, but do not quote or reproduce them verbatim in the final report.";
 
 fn partial_output_stream_error_message(original: &str) -> String {
@@ -1138,7 +1137,6 @@ pub struct SubchatResult {
     pub metering: serde_json::Map<String, serde_json::Value>,
     /// Set when `config.stateful == true`, allows caller to reference the saved trajectory.
     /// Intentionally public API - callers may use it for trajectory linking.
-    #[allow(dead_code)]
     pub chat_id: Option<String>,
     pub aborted: bool,
 }
@@ -3100,7 +3098,7 @@ async fn run_subchat_with_lease_scoped(
         publish_subchat_trace(&app, &thread, &progress_messages, &current_messages);
     }
 
-    let metering = aggregate_metering_from_messages(&current_messages);
+    let metering = serde_json::Map::new();
     finish_stateful_subchat_session(&app, &chat_id, &config).await;
     clear_unbound_openai_codex_websocket_session(&chat_id).await;
     if let Some(guard) = runner_guard.as_mut() {
@@ -3204,7 +3202,6 @@ pub async fn expand_subchat_artifacts(
                 crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER,
                 chat_id,
                 &names,
-                &config.mode,
             )
             .await
         } else {
@@ -3224,7 +3221,6 @@ pub async fn expand_subchat_artifacts(
                 crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER,
                 chat_id,
                 &names,
-                &config.mode,
                 workspace.as_ref(),
             )
         };
@@ -3480,7 +3476,6 @@ pub async fn run_subchat_once_with_parent(
 #[cfg(test)]
 mod progress_collector_tests {
     use super::SubchatProgressCollector;
-    use serde_json::json;
 
     #[test]
     fn test_append_tail_unicode_no_panic() {
@@ -5539,7 +5534,6 @@ async fn subchat_stream_for_thread(
             crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER,
             &thread.id,
             &tool_names,
-            &thread.mode,
         )
         .await;
         wire_messages.insert(
@@ -6159,12 +6153,6 @@ fn update_usage_from_messages(usage: &mut ChatUsage, messages: &[Vec<ChatMessage
     }
 }
 
-fn aggregate_metering_from_messages(
-    _messages: &[ChatMessage],
-) -> serde_json::Map<String, serde_json::Value> {
-    serde_json::Map::new()
-}
-
 pub(crate) async fn subchat_tool_catalog(gcx: Arc<GlobalContext>) -> Vec<ToolDesc> {
     get_available_tools(gcx)
         .await
@@ -6721,27 +6709,23 @@ mod subchat_tests {
         emit_parent_compaction_diagnostics,
         parent_compaction_diagnostic_status, parent_thread_worktree, parse_subchat_cache_control,
         partial_output_stream_error_message, prepare_subchat_messages,
-        resolve_subchat_config_with_parent, resolve_subagent_confirmation_defaults,
-        resolve_subchat_model, resolve_subchat_params, resolve_subchat_worktree,
-        safe_context_limit_error_for_log, stable_stream_chat_id, stable_subchat_chat_id,
+        resolve_subagent_confirmation_defaults, resolve_subchat_model, resolve_subchat_params,
+        resolve_subchat_worktree, safe_context_limit_error_for_log,
         should_compact_context_limit_error, should_persist_subchat_trajectory,
         stateful_thread_from_config, subchat_retries_allowed,
         trace_thread_from_config, save_failed_subchat_trajectory, new_subchat_progress,
-        wait_subchat_trace, SubchatConfig, SubchatProgress,
-        SubchatProgressCollector, ToolsPolicy, TraceParent,
+        wait_subchat_trace, SubchatConfig, SubchatProgress, ToolsPolicy, TraceParent,
         GUARDED_REPORT_INSTRUCTION, PARENT_COMPACTION_DIAGNOSTIC_MAX_CHARS,
         PARENT_COMPACTION_DIAGNOSTIC_REDACTION_LOOKAHEAD_CHARS,
         PARENT_COMPACTION_DIAGNOSTIC_TRUNCATED, PARTIAL_OUTPUT_STREAM_ERROR,
     };
-    use super::{final_step_wrap_up_message, needs_forced_final_answer, ERROR_ROLE};
+    use super::{needs_forced_final_answer, ERROR_ROLE};
     use crate::app_state::AppState;
     use crate::chat::diagnostics::{
         SAFE_PROVIDER_ERROR_DIAGNOSTIC_MAX_CHARS, SAFE_PROVIDER_ERROR_DIAGNOSTIC_TRUNCATED,
     };
 
-    use crate::chat::trajectory_ops::sanitize_messages_for_new_thread;
-    #[cfg(test)]
-use crate::chat::trajectories::save_trajectory_as;
+    use crate::chat::trajectories::save_trajectory_as;
     use crate::call_validation::{
         ChatContent, ChatMessage, ChatModelType, ReasoningEffort, SubchatParameters,
     };
@@ -6751,12 +6735,11 @@ use crate::chat::trajectories::save_trajectory_as;
     use crate::llm::params::CacheControl;
     use crate::worktrees::types::WorktreeMeta;
     use crate::yaml_configs::project_configs_bootstrap::global_configs_try_create_all;
-    use crate::chat::stream_core::StreamCollector;
     use std::fs;
     use std::path::Path;
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex as StdMutex};
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn chat_model_record(id: &str, n_ctx: usize, endpoint: &str) -> Arc<ChatModelRecord> {

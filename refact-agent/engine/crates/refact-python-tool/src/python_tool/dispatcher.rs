@@ -266,12 +266,15 @@ impl NestedDispatcher {
         call_id: &str,
     ) -> ControlVerdict {
         let c = &self.config;
+        // Credited to the chat whose run this is, from its engine-set execution context.
+        let owner = c.ccx.lock().await.hook_activity_owner();
         let mut payload = HookPayload::new(
             &HookEvent::PreToolUse,
             c.chat_id.clone(),
             get_project_dir_string(c.app.clone()).await,
         )
-        .with_tool(tool, Some(args));
+        .with_tool(tool, Some(args))
+        .credited_to(owner);
         payload
             .extra
             .insert("python_run_id".into(), json!(c.run_id));

@@ -744,13 +744,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(ready["counts"]["files"], 2);
-        let status = crate::codegraph::rag_status::get_rag_status(gcx.clone()).await;
-        assert_eq!(status.codegraph_alive, "working");
-        let exact = status.codegraph.unwrap();
-        assert_eq!(exact.counts.files, 2);
-        assert!(exact.cross_file_ready);
-        assert!(exact.cross_file_edges > 0);
-        assert_eq!(ready["cross_file_edges"], exact.cross_file_edges);
+        let status = crate::codegraph::cg_status::get_codegraph_status(gcx.clone()).await;
+        assert_eq!(status.state, "working");
+        assert_eq!(status.counts.files, 2);
+        assert!(status.cross_file_ready);
+        assert!(status.cross_file_edges > 0);
+        assert_eq!(ready["cross_file_edges"], status.cross_file_edges);
 
         let mut warm = subscribe_indexing(gcx).await;
         assert_eq!(next_indexing(&mut warm, "snapshot").await, ready);
@@ -898,9 +897,9 @@ mod tests {
         gcx.client_state_refresh.workspace_changed(&gcx);
         assert_eq!(next_indexing(&mut events, "snapshot").await, snapshot);
 
-        let status = crate::codegraph::rag_status::get_rag_status(gcx).await;
-        assert_eq!(status.codegraph_alive, "error");
-        assert!(!status.codegraph_error.is_empty());
+        let status = crate::codegraph::cg_status::get_codegraph_status(gcx).await;
+        assert_eq!(status.state, "error");
+        assert!(!status.error.is_empty());
     }
 
     async fn set_privacy(gcx: &Arc<GlobalContext>, blocked: Vec<String>) {

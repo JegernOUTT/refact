@@ -13,7 +13,7 @@ use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatMessage, ChatToolCall, ChatToolFunction};
 use crate::chat::task_agent_monitor::{check_for_stuck_agents, tests::setup_monitor_case};
 use crate::chat::types::{ChatSession, SessionState};
-use crate::tasks::{storage, types::TaskBoard};
+use crate::tasks::storage;
 use crate::tools::tool_agent_lifecycle::ToolCancelAgent;
 use crate::tools::tool_pause::{ToolPause, ToolResume};
 use crate::tools::tools_description::Tool;

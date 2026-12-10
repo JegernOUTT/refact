@@ -210,16 +210,6 @@ impl CausalRecorder {
             .collect()
     }
 
-    pub fn events_in_scope(&self, scope: &str) -> Vec<CausalEventRecord> {
-        self.events
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .filter(|event| event.scope == scope)
-            .cloned()
-            .collect()
-    }
-
     /// Events evicted by retention. Any trace reaching back past them is
     /// incomplete.
     pub fn dropped(&self) -> usize {

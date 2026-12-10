@@ -848,30 +848,23 @@ pub async fn project_model_defaults_state(
     (project_root, mtime)
 }
 
-#[allow(deprecated)]
 pub(crate) async fn load_caps(
     gcx: Arc<GlobalContext>,
     reuse: Option<ReusableProviderCaps<'_>>,
 ) -> Result<(Arc<CodeAssistantCaps>, RootNeutralDefaults, ProjectDefaults), String> {
-    let (config_dir, cmdline_api_key, experimental) = {
-        (
-            gcx.config_dir.clone(),
-            String::new(),
-            gcx.cmdline.experimental,
-        )
-    };
+    let (config_dir, cmdline_api_key) = (gcx.config_dir.clone(), String::new());
 
     let mut caps = CodeAssistantCaps::default();
     let server_providers = Vec::new();
 
     let (mut providers, error_log): (Vec<CapsProvider>, Vec<_>) =
-        read_providers_d(server_providers, &config_dir, experimental).await;
+        read_providers_d(server_providers, &config_dir).await;
     providers.retain(|p| p.enabled);
     for e in error_log {
         tracing::error!("{e}");
     }
     for provider in &mut providers {
-        post_process_provider(provider, false, experimental);
+        post_process_provider(provider, false);
         provider.api_key = resolve_provider_api_key(&provider, &cmdline_api_key);
         if !provider.base_provider.is_empty() && provider.base_provider != provider.name {
             caps.provider_base_names

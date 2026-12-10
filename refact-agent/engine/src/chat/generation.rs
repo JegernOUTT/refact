@@ -56,9 +56,8 @@ use crate::ext::hooks_runner::{HookPayload, get_project_dir_string, run_observat
 use crate::chat::diagnostics::{make_ui_only_error_message, safe_provider_error_diagnostic};
 use crate::chat::history_limit::ContextPressure;
 use refact_core::llm_types::BaseModelRecord;
-#[cfg(test)]
-use refact_core::provider_types::{ModelTypeDefaults, ProviderDefaults};
 
+#[cfg(test)]
 const MCP_LAZY_INDEX_MARKER: &str = "mcp_lazy_index";
 const LENGTH_STOP_NEAR_EMPTY_VISIBLE_CHARS: usize = 32;
 #[cfg(test)]
@@ -469,6 +468,7 @@ fn build_mcp_lazy_hint(total: usize) -> String {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn refresh_code_mode_mcp_hint(
     messages: &mut Vec<ChatMessage>,
     active: bool,
@@ -1901,7 +1901,6 @@ async fn ensure_session_preamble_inner(
     };
     if let Some(skills_info) = skills_info {
         super::send_events::publish_skills_changed(
-            &app,
             &chat_id,
             skills_info.available_count,
             skills_info.included_names.clone(),
@@ -2053,8 +2052,7 @@ pub(crate) async fn refresh_code_mode_status(
             session.active_command.model_override.clone(),
         )
     };
-    let status =
-        compute_code_mode_status(app, &thread, allowed.clone(), model_override.as_deref()).await;
+    let status = compute_code_mode_status(app, &thread, model_override.as_deref()).await;
     let mut session = session_arc.lock().await;
     if crate::tools::tools_list::same_provider_thread(&session.thread, &thread)
         && session.active_command.model_override == model_override
@@ -2067,7 +2065,6 @@ pub(crate) async fn refresh_code_mode_status(
 pub async fn compute_code_mode_status(
     app: &AppState,
     thread: &ThreadParams,
-    _allowed: Vec<String>,
     model_override: Option<&str>,
 ) -> Option<refact_chat_api::CodeModeStatus> {
     // The command ceiling governs Python's host bindings, not its availability.
@@ -2500,18 +2497,6 @@ async fn completion_activity(session_arc: &Arc<AMutex<ChatSession>>) -> ChatActi
     }
 }
 
-async fn spawn_completion_activity_reaction(app: AppState, session_arc: Arc<AMutex<ChatSession>>) {
-    let activity = completion_activity(&session_arc).await;
-    let mut session = session_arc.lock().await;
-    if session.closed {
-        return;
-    }
-    let handle = tokio::spawn(async move {
-        maybe_enqueue_chat_activity_reaction(app, activity).await;
-    });
-    session.track_post_turn_task(handle);
-}
-
 async fn spawn_chat_completion_side_effects(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
@@ -2524,10 +2509,13 @@ async fn spawn_chat_completion_side_effects(
     if session.closed {
         return;
     }
+    let scope = crate::yaml_configs::mode_scope::ScopeBinding::of(&session);
     let handle = tokio::spawn(async move {
         if run_stop_hook {
+            let owner = crate::ext::hooks_runner::HookActivityOwner::capture(scope);
             let project_dir = get_project_dir_string(app.clone()).await;
-            let payload = HookPayload::new(&HookEvent::Stop, chat_id.clone(), project_dir);
+            let payload = HookPayload::new(&HookEvent::Stop, chat_id.clone(), project_dir)
+                .credited_to(Some(owner));
             run_observation_hooks(app.clone(), HookEvent::Stop, payload).await;
         }
 
@@ -2557,26 +2545,6 @@ async fn ensure_claude_code_identity(
     }
 
     let mut session = session_arc.lock().await;
-    if let Some(identity) = session.thread.claude_code_identity.clone() {
-        return Some(identity);
-    }
-
-    let identity = crate::llm::adapters::claude_code_compat::generate_claude_code_identity();
-    session.thread.claude_code_identity = Some(identity.clone());
-    session.increment_version();
-    session.touch();
-    Some(identity)
-}
-
-#[cfg(test)]
-fn ensure_claude_code_identity_for_test(
-    session: &mut ChatSession,
-    model: &BaseModelRecord,
-) -> Option<crate::llm::ClaudeCodeIdentity> {
-    if !is_claude_code_model(model) {
-        return None;
-    }
-
     if let Some(identity) = session.thread.claude_code_identity.clone() {
         return Some(identity);
     }
@@ -5275,7 +5243,6 @@ async fn run_llm_generation_with_progress(
         parallel_tool_calls: thread.parallel_tool_calls,
         cache_control: CacheControl::Ephemeral,
         frozen_request_prefix: frozen_request_prefix.clone(),
-        code_mode: !reconciling && code_mode_active,
         code_mode_mcp_lazy: !reconciling && mcp_lazy_active,
         code_mode_execution_tools: (!reconciling && code_mode_active).then(|| catalog.index.tools.clone()),
         optional_skill_catalog,
@@ -7075,7 +7042,7 @@ mod tests {
                 .unwrap()
                 .active
         );
-        registry.record_chat_worker_start_failure_for_test(id, "local worker fixture");
+        registry.record_chat_worker_start_failure_for_test(id);
         let local = registry.chat_worker_start_failure(id).unwrap();
         refresh_code_mode_status(&app, &session).await;
         assert_eq!(
@@ -9582,15 +9549,6 @@ mod tests {
         }
     }
 
-    fn make_event_msg(content: &str) -> ChatMessage {
-        crate::chat::internal_roles::event(
-            crate::chat::internal_roles::EventSubkind::SystemNotice,
-            "test.generation",
-            serde_json::json!({}),
-            content.to_string(),
-        )
-    }
-
     fn make_assistant_msg(content: &str) -> ChatMessage {
         ChatMessage {
             role: "assistant".to_string(),
@@ -9677,45 +9635,8 @@ mod tests {
         }
     }
 
-    fn make_context_file_msg() -> ChatMessage {
-        ChatMessage {
-            role: "context_file".to_string(),
-            content: ChatContent::SimpleText("file content".to_string()),
-            ..Default::default()
-        }
-    }
-
     fn context_limit_error(message: &str, partial_output_emitted: bool) -> LlmStreamError {
         LlmStreamError::new(message, partial_output_emitted)
-    }
-
-    fn claude_code_model() -> BaseModelRecord {
-        BaseModelRecord {
-            wire_format: crate::llm::WireFormat::AnthropicMessages,
-            auth_token: "cc-oauth-token".to_string(),
-            ..Default::default()
-        }
-    }
-
-    fn shared_model_defaults() -> (ProviderDefaults, crate::caps::DefaultModels) {
-        (
-            ProviderDefaults {
-                chat: ModelTypeDefaults {
-                    temperature: Some(0.1),
-                    ..Default::default()
-                },
-                task_planner_agent_model: ModelTypeDefaults {
-                    temperature: Some(0.3),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            crate::caps::DefaultModels {
-                chat_default_model: "shared/model".to_string(),
-                task_planner_agent_model: "shared/model".to_string(),
-                ..Default::default()
-            },
-        )
     }
 
     fn final_context_limit_error_bound() -> usize {

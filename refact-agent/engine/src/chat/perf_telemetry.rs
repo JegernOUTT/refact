@@ -322,10 +322,6 @@ impl PerformanceTelemetry {
         }
     }
 
-    pub fn fixed_storage_words(&self) -> usize {
-        self.components.len() * (12 + HISTOGRAM_BUCKETS)
-    }
-
     fn aggregate_components(&self, components: &[PerfComponent]) -> PerformanceComponentAggregate {
         let mut aggregate = AggregateAccumulator::default();
         for component in components {

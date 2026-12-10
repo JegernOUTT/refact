@@ -505,6 +505,7 @@ fn reject_question_answers(session: &mut ChatSession, client_request_id: &str, e
     session.queue_notify.notify_one();
 }
 
+#[cfg(test)]
 fn release_answer_questions_failure(
     session: &mut ChatSession,
     client_request_id: &str,
@@ -2803,7 +2804,6 @@ pub(crate) async fn handle_tool_decisions_guarded(
             app,
             session_arc,
             decisions,
-            &hooked.denial_reasons,
             native_guard,
             request_id,
             root.as_deref(),
@@ -2870,7 +2870,6 @@ async fn handle_cache_guard_tool_decisions(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
     decisions: &[ToolDecisionItem],
-    _denial_reasons: &std::collections::HashMap<String, String>,
     native_guard: Option<&refact_chat_api::NativeApprovalGuard>,
     request_id: &str,
     root: Option<&str>,
@@ -3612,9 +3611,6 @@ mod tests {
     }
 
     use super::*;
-    use crate::exec::types::DEFAULT_EXEC_OUTPUT_LIMIT_BYTES;
-    use crate::exec::{ExecMode, ExecOwnerMeta, ExecProcessId, ExecProcessMeta};
-    use crate::yaml_configs::customization_types::{ModeOverride, ModeThreadDefaults, ProjectRegistry};
     use serde_json::json;
     use std::collections::HashMap;
     use std::path::Path;
@@ -4962,29 +4958,6 @@ mod tests {
         assert!(legacy.supervision_guard.is_none());
     }
 
-    fn test_mode_config(id: &str) -> ModeConfig {
-        ModeConfig {
-            schema_version: 1,
-            id: id.to_string(),
-            title: id.to_string(),
-            description: String::new(),
-            specific: false,
-            prompt: String::new(),
-            plan_template: String::new(),
-            tools: Vec::new(),
-            allow_integrations: false,
-            allow_mcp: false,
-            allow_subagents: false,
-            model_defaults: Default::default(),
-            tool_confirm: Default::default(),
-            thread_defaults: Default::default(),
-            ui: Default::default(),
-            base: None,
-            match_models: None,
-            override_config: None,
-        }
-    }
-
     #[tokio::test]
     async fn approval_continuation_yields_to_queue_before_delivery_wake() {
         let session = Arc::new(AMutex::new(ChatSession::new("approval-boundary".into())));
@@ -5698,23 +5671,6 @@ mod tests {
         .expect("restarted queue processor did not exit after session close");
     }
 
-    fn sample_worktree(id: &str) -> WorktreeMeta {
-        WorktreeMeta {
-            id: id.to_string(),
-            kind: "chat".to_string(),
-            root: std::path::PathBuf::from(format!("/tmp/{id}-worktree")),
-            source_workspace_root: std::path::PathBuf::from("/tmp/source"),
-            repo_root: std::path::PathBuf::from("/tmp/source"),
-            branch: Some(format!("refact/chat/{id}")),
-            base_branch: Some("main".to_string()),
-            base_commit: None,
-            task_id: None,
-            card_id: None,
-            agent_id: None,
-            enforce: true,
-        }
-    }
-
     fn run_git(cwd: &Path, args: &[&str]) {
         let output = Command::new("git")
             .args(args)
@@ -5739,57 +5695,6 @@ mod tests {
         std::fs::write(root.join("src/lib.rs"), "pub fn source() {}\n").unwrap();
         run_git(root, &["add", "."]);
         run_git(root, &["commit", "-m", "initial"]);
-    }
-
-    async fn register_running_process(
-        gcx: &crate::global_context::GlobalContext,
-        process_id: &str,
-        mode: ExecMode,
-        chat_id: &str,
-    ) -> ExecProcessId {
-        let snapshot = gcx
-            .exec_registry
-            .register(
-                ExecProcessMeta::new(mode, "test command".to_string())
-                    .with_process_id(ExecProcessId(process_id.to_string()))
-                    .with_owner(ExecOwnerMeta {
-                        chat_id: Some(chat_id.to_string()),
-                        ..ExecOwnerMeta::default()
-                    }),
-                DEFAULT_EXEC_OUTPUT_LIMIT_BYTES,
-            )
-            .await;
-        gcx.exec_registry
-            .mark_started(&snapshot.meta.process_id)
-            .await
-            .unwrap();
-        snapshot.meta.process_id
-    }
-
-    async fn wait_for_cleanup_notice(
-        rx: &mut tokio::sync::broadcast::Receiver<Arc<String>>,
-    ) -> ChatMessage {
-        tokio::time::timeout(QUEUE_TEST_TIMEOUT, async {
-            loop {
-                let json = rx.recv().await.unwrap();
-                let envelope: EventEnvelope = serde_json::from_str(&json).unwrap();
-                if let ChatEvent::MessageAdded {
-                    message, ..
-                } = envelope.event
-                {
-                    if message.role == "event"
-                        && message.extra.get("event").is_some_and(|event| {
-                            event["subkind"] == json!("system_notice")
-                                && event["source"] == json!("chat.session")
-                        })
-                    {
-                        return message;
-                    }
-                }
-            }
-        })
-        .await
-        .unwrap()
     }
 
     #[test]
@@ -7478,7 +7383,6 @@ mod tests {
             app,
             session_arc.clone(),
             "multimodal-user",
-            true,
         );
         let prepared = command_handlers::prepare_user_message_for_test(&context, content).await;
         assert!(command_handlers::add_user_messages_for_test(&context, prepared).await);
