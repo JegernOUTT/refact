@@ -3,5 +3,4 @@
 
 mod browser_profile_privacy;
 mod mcp_search_status;
-mod notifier_delivery;
 mod v1_router;

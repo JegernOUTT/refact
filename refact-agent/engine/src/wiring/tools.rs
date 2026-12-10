@@ -2,12 +2,13 @@
 //!
 //! Core owns the tool catalog (`tools::tools_list`: availability, modes, MCP proxies and
 //! config-subagent tools) and the builtin tools its own code and tests need, but the other builtin
-//! tool implementations live in `refact-tools`, a crate above this one. `refact_tools::install()`
+//! tool implementations live in `refact-tools`, a crate above this one (the tools of review, apps
+//! and the scheduler live in `refact-features`, and `refact-tools` builds them). `refact_tools::install()`
 //! registers them here before the engine starts: every binary calls it and `run_engine` refuses
 //! to start without it, so a build that forgets it fails at startup instead of serving an empty
 //! catalog. Core's own unit tests cannot install it; they build the catalog from a mirror of the
-//! factory (`core_test_tools`) in which the tools that live in `refact-tools` only report their
-//! descriptors.
+//! factory (`core_test_tools`) in which the tools that live in `refact-tools` or `refact-features`
+//! only report their descriptors.
 
 use std::any::TypeId;
 use std::sync::OnceLock;
@@ -140,7 +141,7 @@ pub mod core_test_tools {
         }
     }
 
-    /// The builtin tools this mirror only describes (the ones that live in `refact-tools`), in
+    /// The builtin tools this mirror only describes (the ones that live above core), in
     /// catalog order. `core_test_tool_descriptors.json` records exactly these.
     pub fn descriptor_only_names() -> Vec<&'static str> {
         let mut names = Vec::new();
@@ -202,7 +203,7 @@ pub mod core_test_tools {
             _args: &HashMap<String, Value>,
         ) -> Result<(bool, Vec<ContextEnum>), String> {
             Err(format!(
-                "{} lives in refact-tools; core's unit tests only see its descriptor",
+                "{} is built by refact-tools; core's unit tests only see its descriptor",
                 self.name
             ))
         }
@@ -274,9 +275,7 @@ pub mod core_test_tools {
             Box::new(crate::tools::tool_wait::ToolWait {
                 config_path: config_path.clone(),
             }),
-            Box::new(crate::tools::tool_schedule::ToolSchedule::new(
-                config_path.clone(),
-            )),
+            moved("schedule"),
             Box::new(crate::tools::tool_pause::ToolPause {
                 config_path: config_path.clone(),
             }),
@@ -544,36 +543,36 @@ pub mod core_test_tools {
             Box::new(crate::tools::tool_worktree_merge::ToolWorktreeMerge::new()),
         ];
 
-        let review_tools: Vec<Box<dyn Tool + Send>> = crate::tools::tool_review::ReviewToolKind::ALL
-            .into_iter()
-            .map(|kind| Box::new(crate::tools::tool_review::ToolReview(kind)) as Box<dyn Tool + Send>)
-            .collect();
+        let review_tools: Vec<Box<dyn Tool + Send>> = vec![
+            moved("review_open"),
+            moved("review_read"),
+            moved("review_tour"),
+            moved("review_finding"),
+            moved("review_source"),
+            moved("review_reply"),
+            moved("review_import_comments"),
+            moved("review_outbox"),
+            moved("review_prepare_execution"),
+            moved("review_record_evidence"),
+        ];
 
         vec![
             ToolGroup {
                 name: "Apps".into(),
                 description: "App authoring, state, bindings and supervised viewers".into(),
                 category: ToolGroupCategory::Builtin,
-                tools: [
-                    crate::tools::tool_app::Family::App,
-                    crate::tools::tool_app::Family::Build,
-                    crate::tools::tool_app::Family::State,
-                    crate::tools::tool_app::Family::Binding,
-                    crate::tools::tool_app::Family::Layout,
-                    crate::tools::tool_app::Family::View,
-                    crate::tools::tool_app::Family::Source,
-                    crate::tools::tool_app::Family::Event,
-                    crate::tools::tool_app::Family::Inspect,
-                    crate::tools::tool_app::Family::Screenshot,
-                ]
-                .into_iter()
-                .map(|family| {
-                    Box::new(crate::tools::tool_app::ToolApp {
-                        config_path: config_path.clone(),
-                        family,
-                    }) as Box<dyn Tool + Send>
-                })
-                .collect(),
+                tools: vec![
+                    moved("app"),
+                    moved("app_build"),
+                    moved("app_state"),
+                    moved("app_binding"),
+                    moved("app_layout"),
+                    moved("app_view"),
+                    moved("app_source"),
+                    moved("app_event"),
+                    moved("app_inspect"),
+                    moved("app_screenshot"),
+                ],
             },
             ToolGroup {
                 name: "Codebase Search".to_string(),
@@ -671,11 +670,13 @@ mod tests {
             .map(|desc| desc.name.clone())
             .collect();
         let moved = core_test_tools::descriptor_only_names();
-        for name in ["python", "shell", "create_textdoc", "cat", "glob", "app", "wait", "agent_finish", "review_open", "spawn_agent"] {
+        for name in ["python", "shell", "create_textdoc", "cat", "glob", "wait", "agent_finish", "spawn_agent"] {
             assert!(names.iter().any(|candidate| candidate == name), "{name} missing: {names:?}");
             assert!(!moved.contains(&name), "{name} lives in core");
         }
-        for name in ["tree", "subagent", "chrome", "board_get", "manage_mcp", "search_pattern", "merge_agent", "agents_overview"] {
+        // These live above core: the agent tools in refact-agents-rt, the review, app and
+        // schedule tools in refact-features.
+        for name in ["tree", "subagent", "chrome", "board_get", "manage_mcp", "search_pattern", "merge_agent", "agents_overview", "app", "review_open", "schedule"] {
             assert!(moved.contains(&name), "{name}");
         }
         // The file records exactly the tools the mirror only describes, each in the catalog once.

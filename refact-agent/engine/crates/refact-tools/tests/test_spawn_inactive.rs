@@ -58,6 +58,7 @@ async fn without_activation_test_spawn_is_an_unknown_config() {
     refact_tools::install();
     refact_agents_rt::install();
     refact_integrations_rt::install();
+    refact_features::install();
     refact_buddy::install();
     let work = tempfile::tempdir().unwrap();
     let cmdline = CommandLine::from_iter_safe(["test-spawn-inactive", "--no-scheduler"]).unwrap();

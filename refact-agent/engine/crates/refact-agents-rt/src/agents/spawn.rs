@@ -1120,7 +1120,9 @@ async fn accept_prepared_launch_body(
         )
         .await?;
     let agent_id = record.agent_id.clone();
-    if let Err(error) = crate::review::runs::record_accepted_launch(&app, &req, &record).await {
+    if let Err(error) =
+        crate::wiring::features::record_accepted_review_launch(&app, &req, &record).await
+    {
         let _ = app.agents.mark_failed(&agent_id, error.clone()).await;
         return Err(error);
     }
@@ -2821,7 +2823,7 @@ async fn revalidate_prepared_launch(
         .get(&req.parent_chat_id)
         .cloned()
         .ok_or("parent session unavailable")?;
-    let pinned_review = crate::review::runs::is_pinned_launch(
+    let pinned_review = crate::wiring::features::is_pinned_review_launch(
         app,
         &prepared.project_root,
         &req.parent_chat_id,

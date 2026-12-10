@@ -1,5 +1,6 @@
 //! An apps-topic test that subscribes through refact-server's event-bus endpoint, relocated from
-//! `refact-lsp` (`apps/tests.rs`).
+//! `refact-lsp` (`apps/tests.rs`); the apps topics are refact-features', installed with this
+//! crate's test engines (`install_for_tests`).
 
 use serde_json::json;
 

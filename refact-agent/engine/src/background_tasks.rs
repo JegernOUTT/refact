@@ -31,6 +31,19 @@ async fn shutdown_wait_observes_notification_and_late_subscription_without_advan
     assert_eq!(tokio::time::Instant::now(), started);
 }
 
+// Core's tests never install review, apps and the scheduler, so the full soak must refuse instead
+// of running, and reporting, an engine without its scheduler.
+#[cfg(test)]
+#[tokio::test]
+async fn full_soak_background_tasks_refuse_without_the_scheduler() {
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    let error = start_full_soak_background_tasks(gcx)
+        .await
+        .err()
+        .expect("the full soak needs the session scheduler");
+    assert!(error.contains("refact_features::install()"), "{error}");
+}
+
 async fn cache_maintenance_background_task(
     gcx: Arc<GlobalContext>,
     app: crate::app_state::AppState,
@@ -169,7 +182,7 @@ impl BackgroundTasksHolder {
                 {
                     tracing::warn!("python worker shutdown exceeded five seconds");
                 }
-                gcx.apps.shutdown().await;
+                crate::wiring::features::shutdown_apps(gcx.clone()).await;
             }
         }
         // Aborting callers may have queued rollback finalizers after the first
@@ -181,7 +194,20 @@ impl BackgroundTasksHolder {
     }
 }
 
-pub async fn start_full_soak_background_tasks(gcx: Arc<GlobalContext>) -> BackgroundTasksHolder {
+/// The full-soak benchmark's background tasks, and whether the session scheduler runner (which
+/// lives in refact-features) is among them.
+pub struct FullSoakBackgroundTasks {
+    pub tasks: BackgroundTasksHolder,
+    pub scheduler_started: bool,
+}
+
+/// Starts what a full engine runs in the background, for the full-soak benchmark. It refuses to
+/// start without review, apps and the scheduler installed: a soak without them would measure,
+/// and report on, a different engine.
+pub async fn start_full_soak_background_tasks(
+    gcx: Arc<GlobalContext>,
+) -> Result<FullSoakBackgroundTasks, String> {
+    crate::wiring::features::require_installed()?;
     let app_state = crate::app_state::AppState::from_gcx(gcx.clone()).await;
     let presence_app = app_state.clone();
     let goal_monitor_app = app_state.clone();
@@ -262,11 +288,13 @@ pub async fn start_full_soak_background_tasks(gcx: Arc<GlobalContext>) -> Backgr
     {
         bg.set_reconciliation(reconciliation);
     }
-    bg.push_back(crate::scheduler::runner::spawn(
-        crate::scheduler::runner::session_cron_store(),
-        gcx,
-    ));
-    bg
+    let scheduler = crate::wiring::features::spawn_session_scheduler(gcx);
+    let scheduler_started = scheduler.is_some();
+    bg.extend(scheduler);
+    Ok(FullSoakBackgroundTasks {
+        tasks: bg,
+        scheduler_started,
+    })
 }
 
 pub async fn start_background_tasks(gcx: Arc<GlobalContext>) -> BackgroundTasksHolder {
@@ -383,7 +411,7 @@ pub async fn start_background_tasks(gcx: Arc<GlobalContext>) -> BackgroundTasksH
     {
         bg.set_reconciliation(reconciliation);
     }
-    bg.extend(crate::scheduler::runner::spawn_from_active_project(gcx.clone()).await);
+    bg.extend(crate::wiring::features::spawn_scheduler(gcx.clone()).await);
     if !gcx.cmdline.daemon_endpoint.is_empty() {
         bg.push_back(tokio::spawn(crate::daemon_link::daemon_link_task(
             gcx.clone(),

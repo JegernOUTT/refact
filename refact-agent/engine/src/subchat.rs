@@ -5193,7 +5193,7 @@ async fn wait_for_subchat_readiness(
         biased;
         _ = cancellation.cancelled() => Err("Aborted".into()),
         _ = app.gcx.shutdown.cancelled() => Err("Aborted".into()),
-        result = crate::review::readiness::wait_for_readiness(app, chat_id, receipt, turn_nonce) => result,
+        result = crate::wiring::features::wait_for_review_readiness(app, chat_id, receipt, turn_nonce) => result,
         _ = tokio::time::sleep_until(deadline) => Err("Review readiness wait timed out".into()),
     }
 }

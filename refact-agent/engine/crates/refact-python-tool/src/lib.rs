@@ -8,14 +8,14 @@
 
 // The moved code keeps its `crate::…` paths: core's modules are visible here under their names.
 pub(crate) use refact_lsp::{
-    app_state, apps, at_commands, call_validation, caps, chat, codegraph,
-    coordination, custom_error, exec, ext, file_activity, files_blocklist, files_correction,
-    files_in_workspace, host, knowledge, knowledge_graph, llm, memories, privacy,
-    runtime_settings, scheduler, stats, subchat, tasks, tool_jobs, version, voice, worktrees,
-    yaml_configs,
+    app_state, at_commands, call_validation, caps, chat, codegraph, coordination, custom_error,
+    exec, ext, file_activity, files_blocklist, files_correction, files_in_workspace, host,
+    knowledge, knowledge_graph, llm, memories, privacy, runtime_settings, stats, subchat, tasks,
+    tool_jobs, version, voice, worktrees, yaml_configs,
 };
 // Core's providers with the LiteLLM MCP gateway, and the integrations themselves.
 pub(crate) use refact_integrations_rt::{integrations, providers};
+pub(crate) use refact_features::{apps, scheduler};
 pub(crate) use refact_buddy::buddy;
 // Core's agent modules with the background-agent runtime.
 pub(crate) use refact_agents_rt::agents;
@@ -39,8 +39,8 @@ pub mod tools {
 pub(crate) mod global_context {
     pub(crate) use refact_lsp::global_context::*;
 
-    /// Core's test contexts, with the Python tool runtime, the builtin tools and the integrations
-    /// runtime installed and test mode on first.
+    /// Core's test contexts, with the Python tool runtime, the builtin tools, the integrations
+    /// runtime and review, apps and the scheduler installed and test mode on first.
     #[cfg(test)]
     pub(crate) mod tests {
         pub(crate) use refact_lsp::global_context::tests::*;
@@ -98,13 +98,14 @@ pub fn install() {
 
 /// What the engines in this crate's tests need from a binary: this crate's runtime, the builtin
 /// tools, without which core cannot build a tool catalog, the integrations runtime, the
-/// background-agent runtime, Buddy and the HTTP server.
+/// background-agent runtime, review, apps and the scheduler, Buddy and the HTTP server.
 #[cfg(test)]
 pub(crate) fn install_for_tests() {
     install();
     refact_tools::install();
     refact_integrations_rt::install();
     refact_agents_rt::install();
+    refact_features::install();
     refact_buddy::install();
     refact_server::install();
 }
@@ -118,10 +119,12 @@ mod install_tests {
         assert_eq!(refact_lsp::wiring::python::require_installed(), Ok(()));
         assert!(refact_lsp::wiring::python::hooks().is_some());
         // The engine's startup check also needs the builtin tools, the integrations runtime, the
-        // background-agent runtime, Buddy and the HTTP server, which every binary installs.
+        // background-agent runtime, review, apps and the scheduler, Buddy and the HTTP server, which
+        // every binary installs.
         refact_tools::install();
         refact_integrations_rt::install();
         refact_agents_rt::install();
+        refact_features::install();
         refact_buddy::install();
         refact_server::install();
         assert_eq!(refact_lsp::wiring::require_installed(), Ok(()));

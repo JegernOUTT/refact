@@ -768,7 +768,7 @@ fn verifier_readiness_frontier_matches(
             .is_some_and(|message| message.role == "tool" && message.tool_call_id == tool_call_id)
 }
 
-pub(crate) fn readiness_allowed_tool_result(session: &ChatSession, nonce: &str) -> Option<String> {
+pub fn readiness_allowed_tool_result(session: &ChatSession, nonce: &str) -> Option<String> {
     let pending = session.verifier_readiness_pending.as_ref()?;
     (pending.nonce == nonce
         && !pending.cancelled.load(Ordering::SeqCst)
@@ -979,7 +979,8 @@ async fn defer_verifier_readiness(
     let subject = format!("{READINESS_WAIT_PREFIX}{}", receipt.job_id);
     tokio::spawn(async move {
         let ready =
-            crate::review::readiness::wait_for_readiness(&app, &chat_id, &receipt, &nonce).await;
+            crate::wiring::features::wait_for_review_readiness(&app, &chat_id, &receipt, &nonce)
+                .await;
         if cancelled.load(Ordering::SeqCst) || app.runtime.shutdown_flag.load(Ordering::Relaxed) {
             return;
         }

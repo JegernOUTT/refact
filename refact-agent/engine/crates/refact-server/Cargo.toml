@@ -96,6 +96,9 @@ refact-integrations-rt = { path = "../refact-integrations-rt", default-features 
 refact-tools = { path = "../refact-tools", default-features = false }
 # The background-agent runtime, which core's agent seam needs in these tests (`install_for_tests`).
 refact-agents-rt = { path = "../refact-agents-rt", default-features = false }
+# Review, apps and the scheduler, whose routes and topics register through core's seams in these
+# tests (`install_for_tests`).
+refact-features = { path = "../refact-features", default-features = false }
 # Buddy, which registers its routes and topics through core's seams in these tests (`install_for_tests`).
 refact-buddy = { path = "../refact-buddy", default-features = false, features = ["test-support"] }
 headless_chrome.workspace = true

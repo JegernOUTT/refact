@@ -16,7 +16,7 @@ pub(crate) use refact_lsp::{
     worktrees, yaml_configs,
 };
 #[cfg(test)]
-pub(crate) use refact_lsp::{scheduler, test_paths, test_tmp};
+pub(crate) use refact_lsp::{test_paths, test_tmp};
 
 pub mod integrations;
 #[cfg(test)]

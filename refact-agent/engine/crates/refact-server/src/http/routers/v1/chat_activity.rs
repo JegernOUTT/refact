@@ -12,7 +12,8 @@ use crate::chat::trajectories::is_internal_trace_link_type;
 use crate::chat::trajectory_index::{TrajectoryIndexEntry, TrajectoryIndexSource};
 use crate::chat::types::SessionState;
 use crate::global_context::GlobalContext;
-use crate::scheduler::{session_cron_store, Job, Trigger};
+use refact_scheduler_core::store::session_cron_store;
+use refact_scheduler_core::types::{Job, Trigger};
 
 // moved to crate::chat::activity_sessions
 pub use crate::chat::activity_sessions::{
@@ -482,7 +483,7 @@ impl DiskActivity {
         if rebuild || changes.schedules {
             let root = root.to_path_buf();
             self.jobs = tokio::task::spawn_blocking(move || {
-                crate::scheduler::store::read_durable_jobs(&root)
+                refact_scheduler_core::store::read_durable_jobs(&root)
             })
             .await
             .map_err(|err| format!("Schedule read task failed: {err}"))??

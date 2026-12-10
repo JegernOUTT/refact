@@ -416,8 +416,8 @@ pub struct ChatSession {
     pub stream_started_at: Option<Instant>,
     pub confirmation_paused_at: Option<(Instant, HashSet<String>)>,
     pub approval_wrapper_calls: HashMap<String, crate::call_validation::ChatToolCall>,
-    pub(crate) automation_approval_receipts:
-        HashMap<String, crate::scheduler::automation_approval::AutomationApprovalReceipt>,
+    pub automation_approval_receipts:
+        HashMap<String, refact_scheduler_core::automation_approval::AutomationApprovalReceipt>,
     pub(crate) app_workspace_mutation_lock: Arc<AMutex<()>>,
     pub last_tool_started_at: Option<Instant>,
     pub last_tool_progress_at: Option<Instant>,

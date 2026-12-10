@@ -9,11 +9,19 @@ use std::os::unix::fs::PermissionsExt;
 use refact_lsp::app_state::AppState;
 use refact_lsp::ext::hooks_runner::hook_surface;
 use refact_lsp::global_context::{create_global_context, CommandLine};
-use refact_lsp::review::remote::{Forge, Gh};
+use refact_features::review::remote::{Forge, Gh};
 
 // The only test in this binary, so nothing else reads the environment while it changes it.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_activation_hooks_read_home_claude_and_gh_starts() {
+    // An engine like the binary's: everything it installs, and no test mode.
+    refact_python_tool::install();
+    refact_tools::install();
+    refact_integrations_rt::install();
+    refact_agents_rt::install();
+    refact_features::install();
+    refact_buddy::install();
+    refact_server::install();
     let home = tempfile::tempdir().unwrap();
     let claude = home.path().join(".claude");
     std::fs::create_dir_all(&claude).unwrap();
@@ -40,13 +48,7 @@ async fn without_activation_hooks_read_home_claude_and_gh_starts() {
     .await;
     assert_eq!(answer, Ok(serde_json::json!({"stand_in": true})));
 
-    // Hooks: discovery and the prompt-hook metadata include `$HOME/.claude`, in an engine like the
-    // binary's.
-    refact_python_tool::install();
-    refact_tools::install();
-    refact_integrations_rt::install();
-    refact_agents_rt::install();
-    refact_buddy::install();
+    // Hooks: discovery and the prompt-hook metadata include `$HOME/.claude`.
     let work = tempfile::tempdir().unwrap();
     let cmdline = CommandLine::from_iter_safe(["test-mode-inactive", "--no-scheduler"]).unwrap();
     let (gcx, _shutdown) = create_global_context(

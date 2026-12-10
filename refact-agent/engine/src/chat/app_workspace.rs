@@ -15,7 +15,7 @@ pub(crate) const APP_WORKSPACE_KEY: &str = "app_workspace";
 
 /// The only mutation path for a live session's workspace. Leaves the session
 /// untouched on any error.
-pub(crate) fn apply_set_app_workspace_locked(
+pub fn apply_set_app_workspace_locked(
     session: &mut ChatSession,
     expected_revision: u64,
     workspace: AppWorkspace,
@@ -33,13 +33,13 @@ pub(crate) fn apply_set_app_workspace_locked(
     session.emit(ChatEvent::ThreadUpdated {
         params: serde_json::json!({ APP_WORKSPACE_KEY: &stored }),
     });
-    crate::event_bus::apps_topics::binding_workspace_changed(&session.chat_id);
+    crate::wiring::features::app_binding_workspace_changed(&session.chat_id);
     session.increment_version();
     session.touch();
     Ok(stored)
 }
 
-pub(crate) async fn set_app_workspace_in_session(
+pub async fn set_app_workspace_in_session(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
     expected_revision: u64,
@@ -50,13 +50,13 @@ pub(crate) async fn set_app_workspace_in_session(
 }
 
 /// Serializes binding changes with model app effects without holding ChatSession across IO.
-pub(crate) struct AppWorkspaceMutationLease {
+pub struct AppWorkspaceMutationLease {
     session: Arc<AMutex<ChatSession>>,
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl AppWorkspaceMutationLease {
-    pub(crate) async fn acquire(session: Arc<AMutex<ChatSession>>) -> Self {
+    pub async fn acquire(session: Arc<AMutex<ChatSession>>) -> Self {
         let lock = session.lock().await.app_workspace_mutation_lock.clone();
         let guard = lock.lock_owned().await;
         Self {
@@ -65,7 +65,7 @@ impl AppWorkspaceMutationLease {
         }
     }
 
-    pub(crate) async fn commit(
+    pub async fn commit(
         &self,
         app: AppState,
         expected_revision: u64,
@@ -167,7 +167,7 @@ pub(crate) fn install_forked_app_workspace(session: &mut ChatSession, forked: St
         params: serde_json::json!({ APP_WORKSPACE_KEY: &workspace }),
     });
     session.thread.app_workspace = Some(StoredAppWorkspace::Supported(workspace));
-    crate::event_bus::apps_topics::binding_workspace_changed(&session.chat_id);
+    crate::wiring::features::app_binding_workspace_changed(&session.chat_id);
 }
 
 #[cfg(test)]
@@ -255,7 +255,7 @@ mod transport_tests {
             .unwrap(),
             expected
         );
-        app.gcx.apps.shutdown().await;
+        crate::wiring::features::shutdown_apps(app.gcx.clone()).await;
     }
 
     #[tokio::test]
@@ -273,6 +273,6 @@ mod transport_tests {
             super::get_app_workspace(app.clone(), "closing-workspace").await,
             Err(crate::chat::session_runtime::SessionOpenError::Closed)
         );
-        app.gcx.apps.shutdown().await;
+        crate::wiring::features::shutdown_apps(app.gcx.clone()).await;
     }
 }

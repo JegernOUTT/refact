@@ -1,9 +1,8 @@
 //! The v1 router core assembles: the route sets whose handlers live in core (chat, trajectories,
-//! tool jobs, task chats, providers) and those of the route modules other subsystems still keep in
-//! core (apps, scheduler, organization, review and Buddy), every extension an upper crate
-//! registers through `crate::wiring::http` — refact-server registers the rest of the engine's HTTP
-//! API there (`refact_server::install()`), refact-integrations-rt the integration, browser and MCP
-//! routes — and the layers they all share.
+//! tool jobs, task chats, providers, browser settings), every extension an upper crate registers
+//! through `crate::wiring::http` — refact-server registers the rest of the engine's HTTP API there
+//! (`refact_server::install()`), refact-features the review, apps and scheduler routes,
+//! refact-integrations-rt the integration, browser and MCP routes — and the layers they all share.
 //!
 //! In a real engine refact-server must be installed: without it the router has none of the
 //! engine's own routes, so building it outside test mode panics (`wiring::uninstalled_fallback`).
@@ -31,15 +30,8 @@ use crate::providers::http::{
     handle_v1_provider_schema, handle_v1_provider_quotas, handle_v1_provider_update,
     handle_v1_provider_usage_redeem, handle_v1_provider_usage_resets,
 };
-use crate::http::routers::v1::scheduler::{
-    handle_v1_scheduler_cron_delete, handle_v1_scheduler_cron_get, handle_v1_scheduler_cron_patch,
-    handle_v1_scheduler_cron_post, handle_v1_scheduler_cron_run,
-};
 
-mod apps;
-pub mod automation_credentials;
 pub mod browser_settings;
-pub mod scheduler;
 pub mod tool_jobs;
 
 pub fn make_v1_router(app_state: AppState) -> Router<AppState> {
@@ -52,11 +44,7 @@ pub fn make_v1_router(app_state: AppState) -> Router<AppState> {
         .merge(tool_jobs::router())
         .merge(task_chats_routes())
         .merge(providers_routes())
-        .merge(apps_routes())
-        .merge(browser_settings_routes())
-        .merge(crate::review::http::router())
-        .merge(scheduler_routes())
-        .nest("/scheduler/credentials", automation_credentials::router());
+        .merge(browser_settings_routes());
 
     let builder = crate::wiring::http::apply(builder, &app_state);
     builder
@@ -201,15 +189,6 @@ fn providers_routes() -> Router<AppState> {
         .route("/project-defaults", post(handle_v1_project_defaults_update))
 }
 
-fn apps_routes() -> Router<AppState> {
-    Router::new()
-        .route("/apps/:app_id/document", get(apps::document))
-        .route(
-            "/apps/commands",
-            post(apps::commands).layer(axum::extract::DefaultBodyLimit::disable()),
-        )
-}
-
 fn browser_settings_routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -222,31 +201,3 @@ fn browser_settings_routes() -> Router<AppState> {
         )
 }
 
-fn scheduler_routes() -> Router<AppState> {
-    Router::new()
-        .route(
-            "/scheduler/automation",
-            post(scheduler::handle_v1_scheduler_automation_post),
-        )
-        .route(
-            "/scheduler/automation/:id",
-            delete(scheduler::handle_v1_scheduler_automation_delete)
-                .put(scheduler::handle_v1_scheduler_automation_put),
-        )
-        .route(
-            "/scheduler/automation/:id/control",
-            post(scheduler::handle_v1_scheduler_automation_control),
-        )
-        .route(
-            "/scheduler/cron",
-            get(handle_v1_scheduler_cron_get).post(handle_v1_scheduler_cron_post),
-        )
-        .route(
-            "/scheduler/cron/:id",
-            delete(handle_v1_scheduler_cron_delete).patch(handle_v1_scheduler_cron_patch),
-        )
-        .route(
-            "/scheduler/cron/:id/run",
-            post(handle_v1_scheduler_cron_run),
-        )
-}

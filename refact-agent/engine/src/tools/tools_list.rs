@@ -2735,7 +2735,8 @@ fn include_python(tools: &mut Vec<String>) {
     }
 }
 
-fn is_app_tool_name(name: &str) -> bool {
+/// Whether `name` is one of the builtin app tools (`app`, `app_build`, ...).
+pub fn is_app_tool_name(name: &str) -> bool {
     matches!(
         name,
         "app"

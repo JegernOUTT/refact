@@ -289,7 +289,7 @@ impl ForcedAsk {
         match self {
             ForcedAsk::ProtectedConfig => PROTECTED_CONFIG_APPROVAL,
             ForcedAsk::HumanAutomation => {
-                crate::scheduler::automation_approval::HUMAN_AUTOMATION_APPROVAL
+                refact_scheduler_core::automation_approval::HUMAN_AUTOMATION_APPROVAL
             }
             ForcedAsk::BoardReviewPolicy => {
                 "Changing the board review policy requires your approval"
@@ -320,7 +320,7 @@ impl ForcedAsk {
 }
 
 /// "Needs a person": one predicate over every forced-ask rule.
-pub(crate) fn requires_actual_human_approval(reason: &str) -> bool {
+pub fn requires_actual_human_approval(reason: &str) -> bool {
     ForcedAsk::ALL.iter().any(|forced| forced.rule() == reason)
 }
 
@@ -356,7 +356,7 @@ async fn get_effective_n_ctx(app: AppState, thread: &ThreadParams) -> usize {
     }
 }
 
-async fn build_tool_execution_context(
+pub async fn build_tool_execution_context(
     app: AppState,
     n_ctx: usize,
     messages: &[ChatMessage],
@@ -2185,152 +2185,6 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn actual_dispatch_review_activation_keeps_live_scope_and_does_not_replay() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("repo");
-        fs::create_dir(&source).unwrap();
-        let oid = {
-            let repo = git2::Repository::init(&source).unwrap();
-            let mut tree = repo.treebuilder(None).unwrap();
-            tree.insert(
-                "tracked.txt",
-                repo.blob(b"review input\n").unwrap(),
-                0o100644,
-            )
-            .unwrap();
-            let tree = repo.find_tree(tree.write().unwrap()).unwrap();
-            let sig = git2::Signature::now("Review", "review@localhost").unwrap();
-            let oid = repo
-                .commit(Some("HEAD"), &sig, &sig, "fixture", &tree, &[])
-                .unwrap();
-            repo.checkout_head(None).unwrap();
-            oid.to_string()
-        };
-        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-            temp.path().join("cache"),
-            temp.path().join("config"),
-        )
-        .await;
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
-        let base = AppState::from_gcx(gcx).await;
-        let app = AppState {
-            tool_registry: Arc::new(
-                crate::app_state::AppToolRegistry::with_fixture_tool_factory(
-                    base.gcx.clone(),
-                    Arc::new(|| {
-                        vec![Box::new(crate::tools::tool_review::ToolReview(
-                            crate::tools::tool_review::ReviewToolKind::Open,
-                        ))]
-                    }),
-                ),
-            ),
-            ..base
-        };
-        let mut live = ChatSession::new("review-actual-dispatch".into());
-        live.thread.model = "model".into();
-        live.work_project_root = Some(source.clone());
-        live.set_runtime_state(SessionState::ExecutingTools, None);
-        let mut user = ChatMessage::new(
-            "user".into(),
-            "Review tracked.txt in this local comparison".into(),
-        );
-        user.message_id = "dispatch-review-user".into();
-        live.add_message(user);
-        let mut source_call = deterministic_tool_call("dispatch-source", "cat");
-        source_call.function.arguments =
-            serde_json::json!({"paths":source.join("tracked.txt")}).to_string();
-        let mut source_invocation = ChatMessage::new("assistant".into(), String::new());
-        source_invocation.tool_calls = Some(vec![source_call]);
-        live.add_message(source_invocation);
-        // Captured native IO fixture with actual file content.
-        let mut source_result = ChatMessage::new(
-            "tool".into(),
-            fs::read_to_string(source.join("tracked.txt")).unwrap(),
-        );
-        source_result.tool_call_id = "dispatch-source".into();
-        source_result.tool_failed = Some(false);
-        live.add_message(source_result);
-        let thread = live.thread.clone();
-        let abort = live.abort_flag.clone();
-        let session = Arc::new(AMutex::new(live));
-        app.chat
-            .sessions
-            .write()
-            .await
-            .insert(thread.id.clone(), session.clone());
-        let context =
-            build_tool_execution_context(app.clone(), 4096, &[], &thread, Some(abort.clone()))
-                .await
-                .unwrap();
-        let mut call = deterministic_tool_call("review-activation", "review_open");
-        call.function.arguments = serde_json::json!({
-            "repository":session.lock().await.work_project_root,
-            "base":oid,"head":oid
-        })
-        .to_string();
-
-        let mut first = None;
-        let mut first_attachment = None;
-        for _ in 0..2 {
-            call.id = format!("review-activation-{}", uuid::Uuid::new_v4());
-            let mut invocation = ChatMessage::new("assistant".into(), String::new());
-            invocation.tool_calls = Some(vec![call.clone()]);
-            session.lock().await.add_message(invocation);
-            let thread = session.lock().await.thread.clone();
-            let (messages, corrections) = tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                execute_tools(
-                    app.clone(),
-                    &[call.clone()],
-                    &[],
-                    &thread,
-                    "agent",
-                    None,
-                    ExecuteToolsOptions {
-                        allowed_tools: vec!["review_open".into()],
-                        execution_context: Some(context.clone()),
-                        ..Default::default()
-                    },
-                ),
-            )
-            .await
-            .expect("scope writer must not wait for its own job lease");
-            assert!(!corrections, "{messages:?}");
-            assert_eq!(messages.len(), 1);
-            assert_eq!(messages[0].tool_call_id, call.id);
-            assert_eq!(messages[0].tool_failed, Some(false), "{messages:?}");
-            session.lock().await.add_message(messages[0].clone());
-            assert!(!messages[0].extra.contains_key("tool_job"));
-            assert_eq!(
-                messages[0].extra["tool_execution_policy"]["foreground_reason"],
-                "scope_writer"
-            );
-            let review_id = messages[0].extra["review"]["id"].as_str().unwrap();
-            let candidate_id = messages[0].extra["review"]["candidate_id"]
-                .as_str()
-                .unwrap();
-            assert!(!review_id.is_empty());
-            assert!(!candidate_id.is_empty());
-            let identity = (review_id.to_string(), candidate_id.to_string());
-            if let Some(first) = &first {
-                assert_eq!(first, &identity);
-            } else {
-                first = Some(identity);
-            }
-            let c = context.lock().await;
-            assert!(Arc::ptr_eq(&c.abort_flag, &abort));
-            let attached = session.lock().await.thread.worktree.clone().unwrap();
-            assert_eq!(attached.kind, "review");
-            assert_eq!(c.execution_scope_worktree(), Some(attached.clone()));
-            if let Some(first) = &first_attachment {
-                assert_eq!(first, &attached);
-            } else {
-                first_attachment = Some(attached);
-            }
-        }
-        app.runtime.tool_jobs.shutdown().await;
-    }
-    #[tokio::test]
     async fn actual_dispatch_returns_receipt_then_retains_one_native_result() {
         let started = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -3906,7 +3760,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn git_project_file_mutations_do_not_ask_but_shell_schedule_still_does() {
+    async fn git_project_file_mutations_do_not_ask() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         std::fs::create_dir(&project).unwrap();
@@ -3923,8 +3777,6 @@ pub(super) mod tests {
             ("remove", "rm", serde_json::json!({"path":".refact/privacy.yaml"})),
             ("move", "mv", serde_json::json!({"source":"a","destination":"b"})),
             ("edit", "create_textdoc", serde_json::json!({"path":"new.txt","content":"test"})),
-            ("prompt", "schedule", serde_json::json!({"action":"create","every":"1h","prompt":"check status"})),
-            ("command", "schedule", serde_json::json!({"action":"create","every":"1h","command":"echo test"})),
         ].map(|(id, name, args)| -> ChatToolCall {
             serde_json::from_value(serde_json::json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}})).unwrap()
         });
@@ -3935,7 +3787,7 @@ pub(super) mod tests {
             ).await;
             assert!(denials.is_empty(), "{denials:?}");
             let actual: Vec<_> = asks.iter().map(|ask| ask.tool_call_id.as_str()).collect();
-            let expected: &[&str] = if git { &["command"] } else { &["remove", "move", "edit", "command"] };
+            let expected: &[&str] = if git { &[] } else { &["remove", "move", "edit"] };
             assert_eq!(actual, expected);
         }
     }
@@ -5647,7 +5499,7 @@ pub async fn check_tools_confirmation_reporting_auto(
                     should_auto_approve_confirmation(thread, &resolved_tool_name)
                         || allowed_by_list;
                 let forced_automation_confirmation =
-                    match crate::scheduler::automation_approval::inspect_automation_approval(
+                    match crate::wiring::features::inspect_automation_approval(
                         &ccx,
                         tool_call,
                         &tool_call.function.parse_args().unwrap_or_default(),
@@ -5724,7 +5576,7 @@ pub async fn check_tools_confirmation_reporting_auto(
                 let recovery = resolved_tool_name == "python"
                     && crate::tools::tool_python::has_recovery_action(tool_call);
                 let scheduled_non_shell = if resolved_tool_name == "schedule" {
-                    match crate::tools::tool_schedule::is_shell_schedule(&ccx, &call_args).await {
+                    match crate::wiring::features::is_shell_schedule(&ccx, &call_args).await {
                         Ok(shell) => !shell,
                         Err(error) => {
                             denials.push(PauseReason {
@@ -5753,7 +5605,7 @@ pub async fn check_tools_confirmation_reporting_auto(
                     if protected_edit && action != "deny" {
                         action = "ask";
                     }
-                    if crate::tools::tool_app::family_for_tool(&resolved_tool_name).is_some()
+                    if crate::tools::tools_list::is_app_tool_name(&resolved_tool_name)
                         && action == "ask"
                     {
                         action = "allow";

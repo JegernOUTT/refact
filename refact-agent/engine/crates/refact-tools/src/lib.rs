@@ -30,7 +30,6 @@ pub(crate) use refact_lsp::{
     memories,
     postprocessing,
     privacy,
-    review,
     runtime_settings,
     scratchpads,
     subchat,
@@ -42,6 +41,8 @@ pub(crate) use refact_lsp::{
 };
 // The integrations themselves.
 pub(crate) use refact_integrations_rt::integrations;
+// Review lives in refact-features, below this crate.
+pub(crate) use refact_features::review;
 pub(crate) use refact_buddy::buddy;
 // Core's agent modules with the background-agent runtime.
 pub(crate) use refact_agents_rt::agents;
@@ -54,7 +55,8 @@ pub(crate) use refact_lsp::global_context;
 
 /// Core's global context. In this crate's tests its gcx fixtures also install the builtin tools,
 /// which every catalog lookup in these tests needs and core cannot build without, the
-/// integrations runtime and the background-agent runtime.
+/// integrations runtime, the background-agent runtime and review, apps and the scheduler, which
+/// every binary installs with them.
 #[cfg(test)]
 pub(crate) mod global_context {
     pub(crate) use refact_lsp::global_context::*;
@@ -69,6 +71,7 @@ pub(crate) mod global_context {
             crate::install();
             refact_integrations_rt::install();
             refact_agents_rt::install();
+            refact_features::install();
             refact_lsp::global_context::tests::make_test_gcx().await
         }
 
@@ -79,6 +82,7 @@ pub(crate) mod global_context {
             crate::install();
             refact_integrations_rt::install();
             refact_agents_rt::install();
+            refact_features::install();
             refact_lsp::global_context::tests::make_test_gcx_with_dirs(cache_dir, config_dir).await
         }
     }

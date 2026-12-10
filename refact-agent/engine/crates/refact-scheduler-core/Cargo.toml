@@ -29,8 +29,9 @@ uuid.workspace = true
 cap-primitives = "=3.4.6"
 
 [features]
-# Lets test fixtures keep private automation runtime state out of the user's cache directory
-# and exposes the test-only `AutomationService::publish_internal`.
+# Lets test fixtures keep private automation runtime state out of the user's cache directory,
+# exposes the test-only `AutomationService::publish_internal` and the test hooks
+# (`sources::test_hooks`) for the tests of the crates above this one.
 # Enabled only through dev-dependencies.
 test-support = []
 

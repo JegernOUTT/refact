@@ -854,7 +854,7 @@ impl DaemonState {
     }
 
     async fn automation_background_active(&self, root: &Path) -> Option<bool> {
-        if !refact_lsp::scheduler::runner::runner_enabled(&self.config.scheduler) {
+        if !refact_features::scheduler::runner::runner_enabled(&self.config.scheduler) {
             return Some(false);
         }
         // Re-observe in the stop predicate, not just on the coarse wake tick.

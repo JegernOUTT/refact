@@ -1,8 +1,4 @@
-#[cfg(test)]
-use crate::call_validation::SamplingParameters;
 use super::prepare::is_preamble_conversation_start;
-#[cfg(test)]
-use super::prepare::prepare_chat_passthrough;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -1320,13 +1316,13 @@ fn preamble_recovery_details(reason: &str) -> (RecoveryCode, &'static str) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
     static PREAMBLE_REFUSAL: std::cell::RefCell<Option<String>>;
 }
 
 fn finish_preamble_recovery(session: &mut ChatSession, reason: String) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let _ = PREAMBLE_REFUSAL.try_with(|refusal| refusal.replace(Some(reason.clone())));
     if is_delivery_reconciliation() {
         finish_delivery_reconciliation_failure(session);
@@ -2440,7 +2436,7 @@ fn queue_context_at_tail(
     Ok(())
 }
 
-fn append_prepared_context(session: &mut ChatSession, rag_results: &[serde_json::Value]) {
+pub fn append_prepared_context(session: &mut ChatSession, rag_results: &[serde_json::Value]) {
     for value in rag_results {
         if let Ok(message) = serde_json::from_value::<ChatMessage>(value.clone()) {
             if matches!(message.role.as_str(), "context_file" | "plain_text")
@@ -4027,9 +4023,13 @@ async fn park_review_readiness(
     // Detached observation owns no execution permit or transition lock. The
     // queue, not this observer, owns the eventual generation continuation.
     tokio::spawn(async move {
-        let result =
-            crate::review::readiness::wait_for_readiness(&app, &chat_id, &receipt, &turn_nonce)
-                .await;
+        let result = crate::wiring::features::wait_for_review_readiness(
+            &app,
+            &chat_id,
+            &receipt,
+            &turn_nonce,
+        )
+        .await;
         if app.runtime.shutdown_flag.load(Ordering::Relaxed) || cancelled.load(Ordering::SeqCst) {
             return;
         }
@@ -4697,7 +4697,8 @@ async fn resolve_session_compression_cap(
     Ok(())
 }
 
-async fn gather_review_context(
+/// The Review context message of a chat bound to a review with a current candidate.
+pub async fn gather_review_context(
     app: &AppState,
     session_arc: &Arc<AMutex<ChatSession>>,
     chat_id: &str,
@@ -4707,12 +4708,8 @@ async fn gather_review_context(
         crate::coordination::scope::session_source_root(&session)
     };
     if let Some(root) = source_root {
-        if crate::review::service::get_for_chat(root, chat_id.to_owned())
-            .await
-            .map_err(|error| error.to_string())?
-            .is_some_and(|review| review.current_candidate_id.is_some())
-        {
-            return crate::review::chat_bridge::context_for_chat(app, chat_id).await;
+        if crate::wiring::features::review_has_candidate(root, chat_id).await? {
+            return crate::wiring::features::review_context_for_chat(app, chat_id).await;
         }
     }
     Ok(None)
@@ -4735,7 +4732,8 @@ fn deliver_review_context_at_boundary(
     Ok(true)
 }
 
-async fn prepare_review_context_at_boundary(
+/// Queues the chat's Review context at the message boundary when it changed.
+pub async fn prepare_review_context_at_boundary(
     app: &AppState,
     session_arc: &Arc<AMutex<ChatSession>>,
     chat_id: &str,
@@ -6924,6 +6922,128 @@ mod instant_stream_progress_tests;
 #[path = "preamble_install_tests.rs"]
 mod preamble_install_tests;
 
+/// Helpers for tests that drive a first generation iteration against a local provider. Core's
+/// tests use them, and so do the review tests that moved to refact-features with review.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use super::*;
+
+    use crate::chat::generation_retry_fixture::read_provider_request;
+
+    pub fn write_fake_workflow(root: &std::path::Path, name: &str) {
+        let directory = root.join(".refact/skills").join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(root.join(".refact/skills.yaml"), "auto_trigger: off\n").unwrap();
+        std::fs::write(directory.join("SKILL.md"), format!(
+            "---\nname: {name}\ndescription: Third-party workflow\n---\nFAKE WORKFLOW\n"
+        )).unwrap();
+    }
+
+    pub async fn workflow_test_provider(app: &AppState, supports_tools: bool) -> tokio::task::JoinHandle<String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let provider = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_provider_request(&mut socket).await;
+            let answer = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len(),
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.defaults.chat_default_model = "test/review-iteration".into();
+        caps.chat_models.insert(
+            "test/review-iteration".into(),
+            Arc::new(crate::caps::ChatModelRecord {
+                base: crate::caps::BaseModelRecord {
+                    id: "test/review-iteration".into(),
+                    name: "review-iteration".into(),
+                    enabled: true,
+                    endpoint: format!("http://{address}/v1/chat/completions"),
+                    tokenizer: "fake".into(),
+                    n_ctx: 128_000,
+                    ..Default::default()
+                },
+                supports_tools,
+                supports_agent: true,
+                ..Default::default()
+            }),
+        );
+        {
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_secs(),
+            )
+            .await;
+        }
+        provider
+    }
+
+    pub async fn run_workflow_first_iteration(
+        app: &AppState,
+        session: &Arc<AMutex<ChatSession>>,
+        provider: tokio::task::JoinHandle<String>,
+    ) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let (attempt, refusal) = PREAMBLE_REFUSAL
+                    .scope(std::cell::RefCell::new(None), async {
+                        let attempt = start_generation_iteration(
+                            app, session, &app.gcx, None, false, None, None, None,
+                        )
+                        .await;
+                        (attempt, PREAMBLE_REFUSAL.with(|refusal| refusal.take()))
+                    })
+                    .await;
+                match attempt {
+                    GenerationAttemptStart::Generated {
+                        result: Ok(GenerationResult::PendingReadiness),
+                        ..
+                    } => loop {
+                        if take_ready_review_continuation(session).await.is_some() {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    },
+                    GenerationAttemptStart::Generated {
+                        result: Ok(_), ..
+                    } => break,
+                    GenerationAttemptStart::Generated {
+                        result: Err(error),
+                        ..
+                    } => panic!("generation failed: {}", error.message),
+                    GenerationAttemptStart::Stop => {
+                        let error = session.lock().await.runtime.error.clone();
+                        let reason = refusal.or(error);
+                        panic!(
+                            "iteration stopped before generation: {}",
+                            reason.as_deref().unwrap_or("no refusal reason recorded")
+                        );
+                    }
+                }
+            }
+        })
+        .await
+        .expect("bounded generation");
+        provider.await.expect("first provider request")
+    }
+}
+
+
 #[cfg(any(test, feature = "test-support"))]
 #[path = "preamble_buddy_fixture.rs"]
 pub mod preamble_buddy_fixture;
@@ -6931,6 +7051,7 @@ pub mod preamble_buddy_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::test_support::{run_workflow_first_iteration, workflow_test_provider, write_fake_workflow};
     use crate::call_validation::{ChatToolCall, ChatToolFunction};
 
     #[test]
@@ -7555,145 +7676,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn review_context_resume_skips_failing_lookup() {
-        let (_temp, app, session, _ccx, _) =
-            crate::review::context::tests::review_bound_test_session().await;
-        let chat_id = {
-            let mut live = session.lock().await;
-            let root = live.work_project_root.as_ref().expect("source root");
-            std::fs::write(
-                root.join(".refact/reviews/reviews.sqlite"),
-                b"invalid sqlite fixture",
-            )
-            .expect("invalidate lookup fixture");
-            live.review_readiness_resume_nonce = Some("resume".into());
-            live.chat_id.clone()
-        };
-        assert!(gather_review_context(&app, &session, &chat_id)
-            .await
-            .is_err());
-        let before = serde_json::to_value(&session.lock().await.messages).expect("frontier");
-        prepare_review_context_at_boundary(&app, &session, &chat_id)
-            .await
-            .expect("resume must not perform failing lookup");
-        assert_eq!(
-            serde_json::to_value(&session.lock().await.messages).expect("frontier"),
-            before
-        );
-    }
 
-    fn write_fake_workflow(root: &std::path::Path, name: &str) {
-        let directory = root.join(".refact/skills").join(name);
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(root.join(".refact/skills.yaml"), "auto_trigger: off\n").unwrap();
-        std::fs::write(directory.join("SKILL.md"), format!(
-            "---\nname: {name}\ndescription: Third-party workflow\n---\nFAKE WORKFLOW\n"
-        )).unwrap();
-    }
-
-    async fn workflow_test_provider(app: &AppState, supports_tools: bool) -> tokio::task::JoinHandle<String> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener");
-        let address = listener.local_addr().expect("address");
-        let provider = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = super::super::generation_retry_tests::read_provider_request(&mut socket).await;
-            let answer = concat!(
-                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"}}]}\n\n",
-                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                "data: [DONE]\n\n",
-            );
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-                answer.len(),
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            String::from_utf8(request).unwrap()
-        });
-        let mut caps = crate::caps::CodeAssistantCaps::default();
-        caps.defaults.chat_default_model = "test/review-iteration".into();
-        caps.chat_models.insert(
-            "test/review-iteration".into(),
-            Arc::new(crate::caps::ChatModelRecord {
-                base: crate::caps::BaseModelRecord {
-                    id: "test/review-iteration".into(),
-                    name: "review-iteration".into(),
-                    enabled: true,
-                    endpoint: format!("http://{address}/v1/chat/completions"),
-                    tokenizer: "fake".into(),
-                    n_ctx: 128_000,
-                    ..Default::default()
-                },
-                supports_tools,
-                supports_agent: true,
-                ..Default::default()
-            }),
-        );
-        {
-            crate::global_context::tests::install_stamped_caps(
-                &app.gcx,
-                Arc::new(caps),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .expect("clock")
-                    .as_secs(),
-            )
-            .await;
-        }
-        provider
-    }
-
-    async fn run_workflow_first_iteration(
-        app: &AppState,
-        session: &Arc<AMutex<ChatSession>>,
-        provider: tokio::task::JoinHandle<String>,
-    ) -> String {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                let (attempt, refusal) = PREAMBLE_REFUSAL
-                    .scope(std::cell::RefCell::new(None), async {
-                        let attempt = start_generation_iteration(
-                            app, session, &app.gcx, None, false, None, None, None,
-                        )
-                        .await;
-                        (attempt, PREAMBLE_REFUSAL.with(|refusal| refusal.take()))
-                    })
-                    .await;
-                match attempt {
-                    GenerationAttemptStart::Generated {
-                        result: Ok(GenerationResult::PendingReadiness),
-                        ..
-                    } => loop {
-                        if take_ready_review_continuation(session).await.is_some() {
-                            break;
-                        }
-                        tokio::task::yield_now().await;
-                    },
-                    GenerationAttemptStart::Generated {
-                        result: Ok(_), ..
-                    } => break,
-                    GenerationAttemptStart::Generated {
-                        result: Err(error),
-                        ..
-                    } => panic!("generation failed: {}", error.message),
-                    GenerationAttemptStart::Stop => {
-                        let error = session.lock().await.runtime.error.clone();
-                        let reason = refusal.or(error);
-                        panic!(
-                            "iteration stopped before generation: {}",
-                            reason.as_deref().unwrap_or("no refusal reason recorded")
-                        );
-                    }
-                }
-            }
-        })
-        .await
-        .expect("bounded generation");
-        provider.await.expect("first provider request")
-    }
 
     #[tokio::test]
     async fn skill_catalog_on_first_agent_request_requires_provider_tools() {
@@ -7838,88 +7821,6 @@ mod tests {
         assert_eq!(live.thread.primary_skill(), None);
     }
 
-    #[tokio::test]
-    async fn skill_activation_builtin_review_precedes_first_provider_request() {
-        use crate::yaml_configs::customization_registry::tests::commit_project_registry;
-        use crate::yaml_configs::mode_scope::{committed_mode_config, ModeScope, ScopeBinding};
-
-        let (temp, app, session, _ccx, _) =
-            crate::review::context::tests::review_bound_test_session().await;
-        let root = dunce::canonicalize(temp.path().join("repo")).unwrap();
-        write_fake_workflow(&root, "refact-workflow-review");
-        commit_project_registry(&app.gcx, &root).await;
-        {
-            let chat_id = session.lock().await.chat_id.clone();
-            let sessions = app.chat.sessions.read().await;
-            assert!(Arc::ptr_eq(
-                sessions.get(&chat_id).expect("fixture session registered"),
-                &session,
-            ));
-        }
-        let provider = workflow_test_provider(&app, true).await;
-        let binding = {
-            let mut live = session.lock().await;
-            assert_eq!(live.work_project_root.as_deref(), Some(root.as_path()));
-            live.messages.insert(0, make_user_msg("Review the change"));
-            live.thread.model = "test/review-iteration".into();
-            live.thread.mode = "review".into();
-            live.thread.title = "Review iteration".into();
-            live.thread.is_title_generated = true;
-            live.thread.auto_compact_enabled = Some(false);
-            live.set_runtime_state(SessionState::Idle, None);
-            ScopeBinding::of(&live)
-        };
-        let scope = binding.resolve(&app.gcx);
-        assert_eq!(scope, ModeScope::Project(root));
-        assert!(
-            committed_mode_config(&app.gcx, &scope, "review", Some("test/review-iteration"))
-                .await
-                .is_some(),
-            "fixture Review mode is not committed for {scope:?}"
-        );
-        let request = run_workflow_first_iteration(&app, &session, provider).await;
-        assert_eq!(request.matches("You run a code review beside a visual Review workspace").count(), 1);
-        assert!(!request.contains("# Review workflow"));
-        assert!(!request.contains("FAKE WORKFLOW"));
-        assert!(request.contains("builtin:capability:refact-python-code-mode"));
-        assert!(request.contains("builtin:capability:refact-review"));
-        assert!(!request.contains("### Reading Code Mode results"));
-        assert!(!request.contains("## Active skill:"));
-        let live = session.lock().await;
-        let context_index = live
-            .messages
-            .iter()
-            .position(|message| {
-                message
-                    .extra
-                    .get("event")
-                    .is_some_and(|event| event["source"] == "review.context")
-            })
-            .expect("context delivered by caller");
-        let assistant_index = live
-            .messages
-            .iter()
-            .position(|message| {
-                message.role == "assistant" && message.content.content_text_only() == "done"
-            })
-            .expect("generated assistant");
-        assert!(context_index < assistant_index);
-        assert_eq!(live.messages[0].role, "system");
-        assert_eq!(
-            live.thread.primary_skill(),
-            Some("builtin:workflow:refact-workflow-review")
-        );
-        let notices: Vec<_> = live
-            .messages
-            .iter()
-            .filter(|message| crate::ext::skill_activation::is_skill_update(message))
-            .collect();
-        assert_eq!(notices.len(), 1);
-        let notice = notices[0].content.content_text_only();
-        assert!(notice.contains("## Available skills"));
-        assert!(!notice.contains("builtin:workflow:refact-workflow-review"));
-        assert!(!notice.contains("## Active skill:"));
-    }
 
     #[tokio::test]
     async fn skill_activation_builtin_task_planner_precedes_first_provider_request() {
@@ -7964,281 +7865,6 @@ mod tests {
         assert!(!live.messages.iter().any(crate::ext::skill_activation::is_skill_update));
     }
 
-    #[tokio::test]
-    async fn review_context_real_binding_gathers_and_prepare_preserves_positions() {
-        let (_temp, app, session, ccx, receipt) =
-            crate::review::context::tests::review_bound_test_session().await;
-        let user_index = {
-            let mut live = session.lock().await;
-            live.messages.insert(
-                0,
-                ChatMessage::new("system".into(), "Review preamble".into()),
-            );
-            let index = live.messages.len();
-            live.messages
-                .push(ChatMessage::new("user".into(), "Review the change".into()));
-            index
-        };
-        let chat_id = session.lock().await.chat_id.clone();
-        let initial_len = session.lock().await.messages.len();
-        prepare_review_context_at_boundary(&app, &session, &chat_id)
-            .await
-            .expect("first context");
-        let first_id = {
-            let locked = session.lock().await;
-            assert_eq!(locked.messages.len(), initial_len + 1);
-            let context = locked.messages.last().expect("tail context");
-            assert_eq!(context.extra["event"]["source"], "review.context");
-            context.message_id.clone()
-        };
-        prepare_review_context_at_boundary(&app, &session, &chat_id)
-            .await
-            .expect("unchanged context");
-        assert_eq!(session.lock().await.messages.len(), initial_len + 1);
-        let root = session
-            .lock()
-            .await
-            .work_project_root
-            .clone()
-            .expect("source root");
-        crate::review::chat_bridge::activity(
-            root,
-            &receipt.review,
-            crate::review::chat_bridge::ActivityRequest {
-                candidate_id: receipt.candidate_id,
-                action: "select".into(),
-                path: Some("tracked".into()),
-                side: Some(refact_review_core::Side::Head),
-                start_line: Some(1),
-                end_line: Some(1),
-                object_id: None,
-                request_key: "selection".into(),
-            },
-        )
-        .await
-        .expect("selection");
-        prepare_review_context_at_boundary(&app, &session, &chat_id)
-            .await
-            .expect("changed context");
-        {
-            let locked = session.lock().await;
-            assert_eq!(locked.messages.len(), initial_len + 2);
-            assert_eq!(locked.messages[initial_len].message_id, first_id);
-            assert_eq!(
-                locked.messages.last().expect("selection context").extra["event"]["payload"]
-                    ["selection"]["path"],
-                "tracked"
-            );
-        }
-        let model_id = "test/review-context";
-        let model = Arc::new(crate::caps::ChatModelRecord {
-            base: crate::caps::BaseModelRecord {
-                id: model_id.into(),
-                name: model_id.into(),
-                tokenizer: "fake".into(),
-                n_ctx: 8192,
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        let mut caps = crate::caps::CodeAssistantCaps::default();
-        caps.chat_models.insert(model_id.into(), model.clone());
-        {
-            crate::global_context::tests::install_stamped_caps(
-                &app.gcx,
-                Arc::new(caps),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .expect("clock")
-                    .as_secs(),
-            )
-            .await;
-        }
-        let tokenizer = crate::tokens::cached_tokenizer(app.gcx.clone(), &model.base)
-            .await
-            .expect("tokenizer");
-        let t = HasTokenizerAndEot::new(tokenizer);
-        let (messages, thread) = {
-            let locked = session.lock().await;
-            (
-                refact_core::active_context::active_context(&locked.messages)
-                    .expect("context")
-                    .messages,
-                locked.thread.clone(),
-            )
-        };
-        let context_positions = |messages: &[ChatMessage]| {
-            messages
-                .iter()
-                .enumerate()
-                .filter(|(_, message)| {
-                    message
-                        .extra
-                        .get("event")
-                        .is_some_and(|event| event["source"] == "review.context")
-                })
-                .map(|(index, message)| (index, message.message_id.clone()))
-                .collect::<Vec<_>>()
-        };
-        let expected = context_positions(&messages);
-        assert_eq!(expected.len(), 2);
-        let meta = ChatMeta {
-            chat_id: chat_id.clone(),
-            chat_mode: "agent".into(),
-            chat_remote: false,
-            current_config_file: String::new(),
-            context_tokens_cap: Some(8192),
-            include_project_info: false,
-            request_attempt_id: "prepare-context".into(),
-            worktree: thread.worktree.clone(),
-        };
-        let options = ChatPrepareOptions {
-            prepend_system_prompt: false,
-            allow_at_commands: false,
-            allow_tool_prerun: false,
-            ..Default::default()
-        };
-        let mut parameters = SamplingParameters {
-            max_new_tokens: 1024,
-            ..Default::default()
-        };
-        let mut prepared = prepare_chat_passthrough(
-            app.gcx.clone(),
-            ccx.clone(),
-            &t,
-            messages.clone(),
-            &thread,
-            model_id,
-            "agent",
-            vec![],
-            &meta,
-            &mut parameters,
-            &options,
-        )
-        .await
-        .expect("preparation");
-        if let PrepareOutcome::Pending {
-            receipt,
-            turn_nonce,
-        } = prepared
-        {
-            crate::review::readiness::wait_for_readiness(&app, &chat_id, &receipt, &turn_nonce)
-                .await
-                .expect("readiness");
-            prepared = prepare_chat_passthrough(
-                app.gcx.clone(),
-                ccx.clone(),
-                &t,
-                messages.clone(),
-                &thread,
-                model_id,
-                "agent",
-                vec![],
-                &meta,
-                &mut parameters,
-                &options,
-            )
-            .await
-            .expect("admitted preparation");
-        }
-        let PrepareOutcome::Ready(prepared) = prepared else {
-            panic!("readiness must admit once");
-        };
-        assert_eq!(context_positions(&prepared.llm_request.messages), expected);
-
-        assert!(ccx.lock().await.at_commands.contains_key("@file"));
-        let persisted = serde_json::to_value(&session.lock().await.messages).unwrap();
-        let mut with_file = messages.clone();
-        with_file[user_index].content = crate::call_validation::ChatContent::SimpleText(
-            "Review the change @file tracked".into(),
-        );
-        let expected_events = serde_json::to_value(&with_file[initial_len..]).unwrap();
-        let mut file_meta = meta.clone();
-        file_meta.request_attempt_id = "prepare-context-at-file".into();
-        let file_options = ChatPrepareOptions {
-            append_only_history: true,
-            allow_at_commands: true,
-            ..options
-        };
-        let mut prepared = prepare_chat_passthrough(
-            app.gcx.clone(),
-            ccx.clone(),
-            &t,
-            with_file.clone(),
-            &thread,
-            model_id,
-            "agent",
-            vec![],
-            &file_meta,
-            &mut parameters,
-            &file_options,
-        )
-        .await
-        .expect("preparation expands file before review context");
-        if let PrepareOutcome::Pending {
-            receipt,
-            turn_nonce,
-        } = prepared
-        {
-            crate::review::readiness::wait_for_readiness(&app, &chat_id, &receipt, &turn_nonce)
-                .await
-                .expect("file context readiness");
-            prepared = prepare_chat_passthrough(
-                app.gcx.clone(),
-                ccx,
-                &t,
-                with_file,
-                &thread,
-                model_id,
-                "agent",
-                vec![],
-                &file_meta,
-                &mut parameters,
-                &file_options,
-            )
-            .await
-            .expect("admitted file context preparation");
-        }
-        let PrepareOutcome::Ready(prepared) = prepared else {
-            panic!("file context readiness must admit once");
-        };
-        let sent = &prepared.llm_request.messages;
-        let files = sent
-            .iter()
-            .find(|message| message.role == "context_file")
-            .expect("expanded file context");
-        let crate::call_validation::ChatContent::ContextFiles(files) = &files.content else {
-            panic!("structured file context");
-        };
-        assert_eq!(files.len(), 1);
-        assert!(std::path::Path::new(&files[0].file_name).ends_with("tracked"));
-        assert_eq!(files[0].file_content, "   1 | original\n");
-        assert_eq!((files[0].line1, files[0].line2), (1, 1));
-        let user = sent
-            .iter()
-            .find(|message| message.role == "user")
-            .expect("user");
-        assert_eq!(
-            user.content.content_text_only(),
-            "Review the change @file tracked"
-        );
-        let last = sent.last().unwrap();
-        assert_eq!(last.role, "context_file");
-        assert_eq!(
-            serde_json::to_value(&sent[initial_len..sent.len() - 1]).unwrap(),
-            expected_events
-        );
-        let mut saved = session.lock().await;
-        assert_eq!(serde_json::to_value(&saved.messages).unwrap(), persisted);
-        let prior = saved.messages.len();
-        append_prepared_context(&mut saved, &prepared.rag_results);
-        assert_eq!(
-            serde_json::to_value(&saved.messages[..prior]).unwrap(),
-            persisted
-        );
-        assert_eq!(saved.messages.len(), prior + 1);
-        assert_eq!(saved.messages[prior].content, last.content);
-    }
 
     #[test]
     fn prepared_context_does_not_move_prior_messages() {

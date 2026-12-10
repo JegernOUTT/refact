@@ -2481,7 +2481,7 @@ pub async fn close_all_chat_sessions(
             }
         }
     }
-    let readiness = app.runtime.review_readiness.shutdown();
+    let readiness = crate::wiring::features::shutdown_review_readiness(app.gcx.clone());
     tokio::pin!(readiness);
     let readiness = loop {
         tokio::select! {

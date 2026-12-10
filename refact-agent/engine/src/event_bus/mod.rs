@@ -1,5 +1,6 @@
 //! Core's half of the event bus surface: the project-key validation every producer and the broker
-//! share, the topic producers other subsystems still keep in core (apps, Buddy) and [`start`]. The
+//! share, the start of the topic producers other subsystems install through core's seams (review,
+//! apps and the scheduler through `crate::wiring::features`, Buddy) and [`start`]. The
 //! hub, keys and change signals live in `crate::event_bus_core` and stay reachable here under their
 //! old paths. The engine's own topic producers, the task-state topics and the broker endpoints live
 //! in refact-server (`refact_server::event_bus`), which plugs into [`start`] and into topic
@@ -16,7 +17,6 @@ use refact_runtime_api::event_bus::{ErrorCode, Scope, ScopeKind, Topic, TopicKey
 
 use crate::global_context::GlobalContext;
 
-pub mod apps_topics;
 pub mod device;
 pub mod state_topics;
 
@@ -180,7 +180,7 @@ pub fn validate_project_key(key: &TopicKey, expected: &str) -> Result<(), ErrorC
 /// context's start after the install check, so a refused start leaves it unclaimed. The engine's
 /// producers live in refact-server: once `refact_server::install()` ran this is their full start.
 /// Without it only tests may start the bus (`crate::wiring::uninstalled_fallback`), and then only
-/// the topics core owns and the installed integrations' topics run; anywhere else it panics.
+/// the installed subsystems' topics run; anywhere else it panics.
 pub async fn start(gcx: &Arc<GlobalContext>) {
     let server = crate::wiring::server::hooks();
     if server.is_none() {
@@ -194,7 +194,7 @@ pub async fn start(gcx: &Arc<GlobalContext>) {
     }
     publish_identity(gcx);
     crate::wiring::integrations::start_mcp_events(gcx);
-    apps_topics::start(gcx);
+    crate::wiring::features::start_topics(gcx);
     crate::wiring::buddy::start_event_bus(gcx);
     crate::wiring::integrations::start_browser_topics(
         &crate::app_state::AppState::from_gcx(gcx.clone()).await,

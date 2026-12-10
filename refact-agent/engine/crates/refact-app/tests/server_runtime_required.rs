@@ -11,6 +11,7 @@ async fn an_otherwise_wired_engine_refuses_to_start_without_the_server() {
     refact_tools::install();
     refact_integrations_rt::install();
     refact_agents_rt::install();
+    refact_features::install();
     refact_buddy::install();
 
     let missing = refact_lsp::wiring::server::require_installed().unwrap_err();

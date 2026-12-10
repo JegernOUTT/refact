@@ -5,7 +5,7 @@ use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use crate::apps::context::{self, Ticket};
+use refact_apps_core::context::{self, Ticket};
 use crate::supervision::authority::{chat_is_supervised, test_native_job_owner};
 use crate::chat::app_context;
 const DEADLINE: Duration = Duration::from_secs(10);

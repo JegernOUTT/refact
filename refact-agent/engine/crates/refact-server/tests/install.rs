@@ -23,15 +23,16 @@ async fn the_engine_needs_the_server_installed_and_fails_loudly_without_it() {
     // Nothing is installed in this process: the startup check names every missing install, the
     // server last, and both entry points refuse with it before reading the environment.
     let all = refact_lsp::wiring::require_installed().unwrap_err();
-    assert_eq!(all.lines().count(), 6, "{all}");
+    assert_eq!(all.lines().count(), 7, "{all}");
     assert!(all.lines().last().unwrap().contains("refact_server::install()"), "{all}");
     // The entry points moved here from core, so this also covers the startup tests of the Python
-    // tool, the builtin tools, the integrations runtime, the background-agent runtime and Buddy: the
-    // check names each of them, the Python tool first.
+    // tool, the builtin tools, the integrations runtime, the background-agent runtime, review/apps/
+    // scheduler and Buddy: the check names each of them, the Python tool first.
     assert!(all.lines().next().unwrap().contains("refact_python_tool::install()"), "{all}");
     assert!(all.contains("refact_tools::install()"), "{all}");
     assert!(all.contains("refact_integrations_rt::install()"), "{all}");
     assert!(all.contains("refact_agents_rt::install()"), "{all}");
+    assert!(all.contains("refact_features::install()"), "{all}");
     assert!(all.contains("refact_buddy::install()"), "{all}");
     let cmdline = refact_lsp::global_context::CommandLine::from_iter_safe(["refact-lsp"]).unwrap();
     assert_eq!(refact_server::run_engine(cmdline, false).await.unwrap_err(), all);
@@ -65,7 +66,7 @@ async fn the_engine_needs_the_server_installed_and_fails_loudly_without_it() {
     refact_server::install();
     assert_eq!(refact_lsp::wiring::server::require_installed(), Ok(()));
     let remaining = refact_lsp::wiring::require_installed().unwrap_err();
-    assert_eq!(remaining.lines().count(), 5, "{remaining}");
+    assert_eq!(remaining.lines().count(), 6, "{remaining}");
     assert!(!remaining.contains("refact_server::install()"), "{remaining}");
     let _router = refact_lsp::http::routers::make_refact_http_server(app);
 }

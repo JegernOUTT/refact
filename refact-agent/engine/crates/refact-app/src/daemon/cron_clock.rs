@@ -13,7 +13,7 @@ use crate::daemon::config::DaemonConfig;
 use crate::daemon::projects::ProjectEntry;
 use crate::daemon::state::{now_ms, DaemonState};
 use crate::daemon::supervisor::WorkerState;
-use refact_lsp::scheduler::{
+use refact_features::scheduler::{
     next_run_ms, recurring_missed_grace_state, scheduled_tasks_path, scheduler_timezone, Job,
     MissedRunGraceConfig,
 };
@@ -77,7 +77,7 @@ pub(crate) async fn status(state: &DaemonState) -> CronClockStatus {
 }
 
 fn cron_clock_enabled(config: &DaemonConfig) -> bool {
-    refact_lsp::scheduler::runner::runner_enabled(&config.scheduler)
+    refact_features::scheduler::runner::runner_enabled(&config.scheduler)
 }
 
 pub(crate) struct CronClock {
@@ -447,7 +447,7 @@ mod tests {
     use crate::daemon::config::DaemonConfig;
     use crate::daemon::events::EventBus;
     use crate::daemon::projects::ProjectSettings;
-    use refact_lsp::scheduler::DEFAULT_RECURRING_AUTO_EXPIRE_AFTER_MS;
+    use refact_features::scheduler::DEFAULT_RECURRING_AUTO_EXPIRE_AFTER_MS;
 
     /// Removes only cache storage created for a unique temporary project root.
     struct TestJournalStorage(std::path::PathBuf);
@@ -644,7 +644,7 @@ mod tests {
 
     #[test]
     fn legacy_transition_observes_each_meaningful_trigger_and_disable_gate() {
-        use refact_lsp::scheduler::Trigger;
+        use refact_features::scheduler::Trigger;
         let now = utc_ms(2026, 1, 1, 0, 0);
         let cron = task("cron", "*/1 * * * *", now);
         let mut interval = cron.clone();
@@ -1000,11 +1000,11 @@ mod tests {
         let now = utc_ms(2026, 1, 1, 0, 10);
         let mut task = task("overdue", "*/1 * * * *", utc_ms(2026, 1, 1, 0, 0));
         task.last_fired_at_ms = Some(utc_ms(2026, 1, 1, 0, 0));
-        let mut jitter_cfg = refact_lsp::scheduler::jitter::JitterConfig::default();
+        let mut jitter_cfg = refact_features::scheduler::jitter::JitterConfig::default();
         jitter_cfg.recurring_frac = 0.0;
 
         let clock_next = next_fire_for_task(&task, now, chrono_tz::UTC).unwrap();
-        let runner_next = refact_lsp::scheduler::runner::scheduled_fire_at_ms(
+        let runner_next = refact_features::scheduler::runner::scheduled_fire_at_ms(
             &task,
             now,
             &jitter_cfg,

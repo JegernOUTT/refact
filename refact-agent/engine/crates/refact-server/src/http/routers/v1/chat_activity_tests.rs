@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::chat::types::ChatSession;
 
 use hyper::StatusCode;
-use crate::scheduler::CronStore;
+use refact_scheduler_core::store::CronStore;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
@@ -89,7 +89,7 @@ async fn activity_unopened_work_and_cold_schedules_are_deduplicated() {
         .insert(live.chat_id.clone(), Arc::new(Mutex::new(live)));
     let cold = ChatSession::new("cold".into());
     persist(&app, &cold).await;
-    let store = crate::scheduler::JsonFileCronStore::new(root.path()).unwrap();
+    let store = refact_scheduler_core::store::JsonFileCronStore::new(root.path()).unwrap();
     store
         .add(job(
             "cron",
@@ -212,7 +212,7 @@ async fn activity_excludes_other_project_hidden_chats_and_non_time_targets() {
         .await
         .insert(other.chat_id.clone(), Arc::new(Mutex::new(other)));
     persist(&app, &ChatSession::new("idle".into())).await;
-    let store = crate::scheduler::JsonFileCronStore::new(root.path()).unwrap();
+    let store = refact_scheduler_core::store::JsonFileCronStore::new(root.path()).unwrap();
     store
         .add(job("manual", "idle", Trigger::Manual))
         .await
@@ -234,9 +234,9 @@ async fn activity_excludes_other_project_hidden_chats_and_non_time_targets() {
             at_ms: 100,
         },
     );
-    isolated.action = crate::scheduler::Action::AgentTurn {
+    isolated.action = refact_scheduler_core::types::Action::AgentTurn {
         prompt: "secret".into(),
-        target: crate::scheduler::AgentTarget::Isolated,
+        target: refact_scheduler_core::types::AgentTarget::Isolated,
         mode: None,
         model: None,
         tools: None,
@@ -546,7 +546,7 @@ async fn activity_stream_tracks_cold_job_creation_pause_and_deletion() {
     persist(&app, &ChatSession::new("scheduled-cold".into())).await;
     let mut body = connect_activity(&app).await;
     assert_eq!(next_chats(&mut body).await, json!({"chats": []}));
-    let store = crate::scheduler::JsonFileCronStore::new(root.path()).unwrap();
+    let store = refact_scheduler_core::store::JsonFileCronStore::new(root.path()).unwrap();
     let mut job = job(
         "activity-cold-job",
         "scheduled-cold",

@@ -1,3 +1,4 @@
+pub mod context;
 mod schema;
 mod store;
 

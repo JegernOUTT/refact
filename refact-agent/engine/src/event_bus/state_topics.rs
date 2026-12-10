@@ -1,10 +1,9 @@
 //! The state topics' scope rules: which accept a chat id or a variant, and key validation. The
-//! apps topics stay in core; the work, workspace, insight and review topics live in refact-server,
-//! which validates them through `crate::wiring::server`.
+//! review, apps and scheduler topics live in refact-features, which validates them through
+//! `crate::wiring::features`; the work, workspace and insight topics live in refact-server, which
+//! validates them through `crate::wiring::server`.
 
 use refact_runtime_api::event_bus::{ErrorCode, Topic, TopicKey};
-
-use super::apps_topics;
 
 // moved to crate::event_bus_core::signals::state
 #[doc(hidden)]
@@ -43,7 +42,13 @@ pub(crate) fn accepts_variant(topic: Topic) -> bool {
 
 pub fn validate(key: &TopicKey) -> Result<(), ErrorCode> {
     match key.topic {
-        Topic::AppsCatalog | Topic::AppsViews => apps_topics::validate(key),
+        // Published by review, apps and the scheduler (refact-features).
+        Topic::AppsCatalog
+        | Topic::AppsViews
+        | Topic::ReviewStatus
+        | Topic::ReviewDeliveries
+        | Topic::SchedulerAutomation
+        | Topic::SchedulerCron => crate::wiring::features::validate_topic(key),
         Topic::WorkOverview
         | Topic::WorkCausal
         | Topic::Attention
@@ -52,11 +57,7 @@ pub fn validate(key: &TopicKey) -> Result<(), ErrorCode> {
         | Topic::WorkspaceFiles
         | Topic::WorkspaceGit
         | Topic::WorkspaceWorktrees
-        | Topic::CodeintelStatus
-        | Topic::SchedulerAutomation
-        | Topic::SchedulerCron
-        | Topic::ReviewStatus
-        | Topic::ReviewDeliveries => crate::wiring::server::validate_topic(key),
+        | Topic::CodeintelStatus => crate::wiring::server::validate_topic(key),
         _ => Err(ErrorCode::UnsupportedTopic),
     }
 }

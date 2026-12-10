@@ -1527,6 +1527,23 @@ class InventoryTests(unittest.TestCase):
         self.assertIsNotNone(helper)
         installs = re.findall(r'\b(refact_\w+)::install\(\);', helper.group(1))
         self.assertIn('refact_buddy', installs)
+        # Review, apps and the scheduler (refact-features) install between the background-agent
+        # runtime and Buddy, as every binary does.
+        self.assertIn('refact_features', installs)
+        self.assertLess(installs.index('refact_agents_rt'), installs.index('refact_features'))
+        self.assertLess(installs.index('refact_features'), installs.index('refact_buddy'))
+        # The deliberate negative fixtures keep explicit install lists: every runtime the binaries
+        # install, so each refuses only for the one it leaves out (installed late, or never).
+        for fixture, left_out in (('tests/agents_runtime_required.rs', 'refact_agents_rt'),
+                                  ('tests/server_runtime_required.rs', 'refact_server'),
+                                  ('tests/features_not_installed.rs', 'refact_features')):
+            source = (engine / 'crates/refact-app' / fixture).read_text()
+            self.assertNotIn('install_runtimes', source, fixture)
+            for runtime in installs:
+                if runtime == left_out == 'refact_features':
+                    self.assertNotIn(f'{runtime}::install();', source, fixture)
+                else:
+                    self.assertIn(f'{runtime}::install();', source, f'{fixture}: {runtime}')
         for source in ('src/main.rs', 'src/bin/refact.rs', 'src/bin/concurrent_chat_bench.rs', full_soak['path']):
             self.assertIn('refact_app::install_runtimes();', (engine / 'crates/refact-app' / source).read_text(), source)
         # Its Buddy-never-starts case runs in a process of its own (shutting the fixture down closes

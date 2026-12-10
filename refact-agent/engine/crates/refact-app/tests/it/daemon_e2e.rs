@@ -29,7 +29,7 @@ mod skill_typed_workflows;
 mod skill_portable_activation;
 
 fn future_minute_cron(offset_secs: i64) -> (String, u64) {
-    let tz = refact_lsp::scheduler::scheduler_timezone();
+    let tz = refact_features::scheduler::scheduler_timezone();
     let target = Utc::now().with_timezone(&tz) + chrono::Duration::seconds(offset_secs);
     let target = target
         .with_second(0)
@@ -47,7 +47,7 @@ fn future_minute_cron(offset_secs: i64) -> (String, u64) {
 }
 
 fn past_minute_cron() -> (String, u64, u64) {
-    let tz = refact_lsp::scheduler::scheduler_timezone();
+    let tz = refact_features::scheduler::scheduler_timezone();
     let target = (Utc::now().with_timezone(&tz) - chrono::Duration::minutes(1))
         .with_second(0)
         .and_then(|dt| dt.with_nanosecond(0))

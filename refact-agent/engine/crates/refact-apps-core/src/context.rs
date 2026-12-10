@@ -1,0 +1,318 @@
+//! App context tickets: text a supervised app view staged for its chat, claimed by the message
+//! that references it and consumed once that message is appended.
+//!
+//! The store is pure and process-wide; chat admission (core) and the apps runtime that stages
+//! tickets both use it, so it lives here, below both.
+
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+pub const MAX_TEXT_CHARS: usize = 8192;
+pub const MAX_LABEL_CHARS: usize = 80;
+pub const MAX_IDS_PER_MESSAGE: usize = 8;
+/// How long a staged, unclaimed ticket lives.
+pub const TTL: Duration = Duration::from_secs(600);
+/// A claim pins the ticket while its message waits in the chat queue.
+const CLAIMED_TTL: Duration = Duration::from_secs(3600);
+const MAX_LIVE_PER_CHAT: usize = 16;
+const MAX_TOTAL: usize = 512;
+
+#[derive(Clone, Debug)]
+pub struct Ticket {
+    pub app_id: Uuid,
+    pub view_id: Uuid,
+    pub chat_id: String,
+    pub binding_id: Uuid,
+    pub revision: String,
+    pub label: String,
+    pub text: String,
+    pub captured_at: String,
+}
+
+struct Entry {
+    ticket: Ticket,
+    expires: Instant,
+    claim: Option<String>,
+    consumed: bool,
+}
+
+#[derive(Default)]
+pub struct TicketStore {
+    entries: HashMap<String, Entry>,
+}
+
+impl TicketStore {
+    fn prune(&mut self, now: Instant) {
+        self.entries.retain(|_, e| e.expires > now);
+    }
+
+    fn extend_claimed(entry: &mut Entry, now: Instant) {
+        entry.expires = now + CLAIMED_TTL;
+    }
+
+    pub fn insert(&mut self, ticket: Ticket, now: Instant) -> Result<String, String> {
+        self.prune(now);
+        if self.entries.len() >= MAX_TOTAL {
+            return Err("app context capacity reached".into());
+        }
+        let live = self
+            .entries
+            .values()
+            .filter(|e| !e.consumed && e.ticket.chat_id == ticket.chat_id)
+            .count();
+        if live >= MAX_LIVE_PER_CHAT {
+            return Err("too many staged app contexts for this chat".into());
+        }
+        let id = Uuid::new_v4().to_string();
+        self.entries.insert(
+            id.clone(),
+            Entry {
+                ticket,
+                expires: now + TTL,
+                claim: None,
+                consumed: false,
+            },
+        );
+        Ok(id)
+    }
+
+    fn usable<'a>(
+        entries: &'a mut HashMap<String, Entry>,
+        chat_id: &str,
+        request_id: &str,
+        id: &str,
+    ) -> Result<&'a mut Entry, String> {
+        let entry = entries
+            .get_mut(id)
+            .ok_or("app context expired or unavailable")?;
+        if entry.ticket.chat_id != chat_id {
+            return Err("app context expired or unavailable".into());
+        }
+        if entry.consumed {
+            return Err("app context already consumed".into());
+        }
+        if entry.claim.as_deref().is_some_and(|c| c != request_id) {
+            return Err("app context is claimed by another message".into());
+        }
+        Ok(entry)
+    }
+
+    /// All-or-nothing claim at enqueue time; re-claiming by the same request is idempotent.
+    pub fn claim(
+        &mut self,
+        chat_id: &str,
+        request_id: &str,
+        ids: &[String],
+        now: Instant,
+    ) -> Result<(), String> {
+        self.prune(now);
+        check_ids(ids)?;
+        for id in ids {
+            Self::usable(&mut self.entries, chat_id, request_id, id)?;
+        }
+        for id in ids {
+            let entry = self.entries.get_mut(id).unwrap();
+            entry.claim = Some(request_id.to_string());
+            Self::extend_claimed(entry, now);
+        }
+        Ok(())
+    }
+
+    /// Tickets claimed by `request_id`, in request order; nothing is consumed.
+    pub fn resolve(
+        &mut self,
+        chat_id: &str,
+        request_id: &str,
+        ids: &[String],
+        now: Instant,
+    ) -> Result<Vec<(String, Ticket)>, String> {
+        self.prune(now);
+        check_ids(ids)?;
+        ids.iter()
+            .map(|id| {
+                let entry = Self::usable(&mut self.entries, chat_id, request_id, id)?;
+                if entry.claim.is_none() {
+                    return Err("app context was not claimed by this message".into());
+                }
+                Ok((id.clone(), entry.ticket.clone()))
+            })
+            .collect()
+    }
+
+    /// Marks claimed tickets consumed once the message is appended; text is dropped, tombstone stays until TTL.
+    pub fn commit(&mut self, chat_id: &str, request_id: &str) {
+        for entry in self.entries.values_mut() {
+            if entry.ticket.chat_id == chat_id
+                && entry.claim.as_deref() == Some(request_id)
+                && !entry.consumed
+            {
+                entry.consumed = true;
+                entry.ticket.text.clear();
+            }
+        }
+    }
+
+    /// Returns claimed but unconsumed tickets to the staged pool after a rejected send.
+    pub fn release(&mut self, chat_id: &str, request_id: &str) {
+        for entry in self.entries.values_mut() {
+            if entry.ticket.chat_id == chat_id
+                && entry.claim.as_deref() == Some(request_id)
+                && !entry.consumed
+            {
+                entry.claim = None;
+                entry.expires = entry.expires.min(Instant::now() + TTL);
+            }
+        }
+    }
+}
+
+pub fn check_ids(ids: &[String]) -> Result<(), String> {
+    if ids.len() > MAX_IDS_PER_MESSAGE {
+        return Err("too many app contexts in one message".into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        if Uuid::parse_str(id).is_err() || !seen.insert(id.as_str()) {
+            return Err("invalid app context id".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn tickets() -> &'static Mutex<TicketStore> {
+    static STORE: OnceLock<Mutex<TicketStore>> = OnceLock::new();
+    STORE.get_or_init(Default::default)
+}
+
+pub fn store() -> std::sync::MutexGuard<'static, TicketStore> {
+    tickets().lock().unwrap_or_else(|p| p.into_inner())
+}
+
+pub fn sanitize_label(label: Option<String>) -> String {
+    let label: String = label
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_LABEL_CHARS)
+        .collect();
+    let label = label.trim();
+    if label.is_empty() {
+        "App context".into()
+    } else {
+        label.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ticket(chat: &str) -> Ticket {
+        Ticket {
+            app_id: Uuid::new_v4(),
+            view_id: Uuid::new_v4(),
+            chat_id: chat.into(),
+            binding_id: Uuid::new_v4(),
+            revision: "r".into(),
+            label: "l".into(),
+            text: "secret".into(),
+            captured_at: "t".into(),
+        }
+    }
+
+    #[test]
+    fn claim_is_owned_idempotent_and_single_use() {
+        let mut s = TicketStore::default();
+        let now = Instant::now();
+        let id = s.insert(ticket("c1"), now).unwrap();
+        let ids = vec![id.clone()];
+        assert!(s.claim("other-chat", "r1", &ids, now).is_err());
+        assert!(
+            s.resolve("c1", "r1", &ids, now).is_err(),
+            "unclaimed must not resolve"
+        );
+        s.claim("c1", "r1", &ids, now).unwrap();
+        s.claim("c1", "r1", &ids, now).unwrap();
+        assert!(s.claim("c1", "r2", &ids, now).is_err());
+        let got = s.resolve("c1", "r1", &ids, now).unwrap();
+        assert_eq!(got[0].1.text, "secret");
+        s.commit("c1", "r1");
+        assert_eq!(
+            s.claim("c1", "r1", &ids, now).unwrap_err(),
+            "app context already consumed"
+        );
+        assert!(s.resolve("c1", "r1", &ids, now).is_err());
+    }
+
+    #[test]
+    fn release_restores_and_claim_is_all_or_nothing() {
+        let mut s = TicketStore::default();
+        let now = Instant::now();
+        let a = s.insert(ticket("c"), now).unwrap();
+        let b = s.insert(ticket("c"), now).unwrap();
+        s.claim("c", "r1", &[a.clone()], now).unwrap();
+        assert!(s.claim("c", "r2", &[b.clone(), a.clone()], now).is_err());
+        s.claim("c", "r3", &[b.clone()], now).unwrap();
+        s.release("c", "r1");
+        s.claim("c", "r2", &[a.clone()], now).unwrap();
+        assert!(s.claim("c", "r2", &[a.clone(), a.clone()], now).is_err());
+    }
+
+    #[test]
+    fn same_request_id_in_other_chat_cannot_consume_or_release_ticket() {
+        let mut s = TicketStore::default();
+        let now = Instant::now();
+        let left = s.insert(ticket("left"), now).unwrap();
+        let right = s.insert(ticket("right"), now).unwrap();
+        s.claim("left", "shared-request", &[left], now).unwrap();
+        s.claim("right", "shared-request", &[right.clone()], now)
+            .unwrap();
+
+        s.commit("left", "shared-request");
+        assert_eq!(
+            s.resolve("right", "shared-request", &[right.clone()], now)
+                .unwrap()[0]
+                .1
+                .text,
+            "secret",
+            "another chat consumed the ticket"
+        );
+        s.release("left", "shared-request");
+        assert!(
+            s.claim("right", "different-request", &[right], now)
+                .is_err(),
+            "another chat released the ticket"
+        );
+    }
+
+    #[test]
+    fn expiry_and_caps() {
+        let mut s = TicketStore::default();
+        let now = Instant::now();
+        let id = s.insert(ticket("c"), now).unwrap();
+        assert!(s
+            .claim("c", "r", &[id], now + TTL + Duration::from_secs(1))
+            .is_err());
+        for _ in 0..MAX_LIVE_PER_CHAT {
+            s.insert(ticket("full"), now).unwrap();
+        }
+        assert!(s.insert(ticket("full"), now).is_err());
+        assert!(s.insert(ticket("free"), now).is_ok());
+        assert!(check_ids(&["not-a-uuid".into()]).is_err());
+        assert!(check_ids(&vec![Uuid::new_v4().to_string(); 1]).is_ok());
+    }
+
+    #[test]
+    fn label_is_sanitized() {
+        assert_eq!(sanitize_label(Some("a\nb\u{0}c".into())), "abc");
+        assert_eq!(sanitize_label(Some("  ".into())), "App context");
+        assert_eq!(
+            sanitize_label(Some("x".repeat(200))).chars().count(),
+            MAX_LABEL_CHARS
+        );
+    }
+}

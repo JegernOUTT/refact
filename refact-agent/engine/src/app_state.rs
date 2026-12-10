@@ -56,7 +56,6 @@ pub struct RuntimeServices {
     pub ask_shutdown_sender: Arc<StdMutex<std::sync::mpsc::Sender<String>>>,
     pub exec_registry: Arc<ExecRegistry>,
     pub tool_jobs: Arc<crate::tool_jobs::JobRuntime>,
-    pub(crate) review_readiness: Arc<crate::review::readiness::ReadinessRegistry>,
 }
 
 #[derive(Clone)]
