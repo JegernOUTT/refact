@@ -578,11 +578,10 @@ async fn bus_view_never_falls_back_to_same_id_in_shared_or_sibling_storage() {
     ];
     let view = bus_view(&app, id, &binding).await.unwrap();
     assert!(!view.exists);
+    // Compared as paths: Windows joins with `\`, the expectation spells `/`.
     assert_eq!(
-        view.workspace_dir,
-        project
-            .join(".refact/trajectories/root-chat/python/same-id")
-            .to_string_lossy()
+        Path::new(&view.workspace_dir),
+        project.join(".refact/trajectories/root-chat/python/same-id")
     );
     assert!(!Path::new(&view.workspace_dir).exists());
     let own = write_bus_fixture(
