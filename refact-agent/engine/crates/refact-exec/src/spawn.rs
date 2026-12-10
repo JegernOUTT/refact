@@ -55,10 +55,15 @@ struct PtyRuntimeProcess {
     process_id: Option<u32>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Option<Box<dyn MasterPty + Send>>,
+    /// Only where the Windows startup replies are installed (see crate::pty).
+    teardown: Option<crate::pty::PtyTeardown>,
 }
 
 impl Drop for PtyRuntimeProcess {
     fn drop(&mut self) {
+        if let Some(teardown) = self.teardown.as_ref() {
+            teardown.begin();
+        }
         if let Some(master) = self.master.take() {
             drop_pty_master(master);
         }
@@ -711,6 +716,7 @@ async fn monitor_process(
     timeout: Option<Duration>,
     output_drain_timeout: Option<Duration>,
     abort_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    startup_replies: Option<crate::pty::PtyTeardown>,
     mut stdout_task: AbortOnDropTask,
     mut stderr_task: AbortOnDropTask,
 ) {
@@ -822,6 +828,11 @@ async fn monitor_process(
         }
     };
 
+    // From here no new startup reply is admitted, though a write admitted before may still
+    // complete; this comes before the child is stopped or its pseudoconsole released.
+    if let Some(teardown) = startup_replies.as_ref() {
+        teardown.begin();
+    }
     if matches!(
         terminal_status,
         ExecStatus::Failed { .. }
@@ -832,6 +843,10 @@ async fn monitor_process(
             quiescent = false;
             tracing::warn!("exec kill/reap failed for {process_id}: {error}");
         }
+    }
+    #[cfg(test)]
+    if let Some(teardown) = startup_replies.as_ref() {
+        teardown.releasing_master();
     }
     release_pty_master(&child).await;
 
@@ -1080,6 +1095,7 @@ impl ExecRegistry {
             request.timeout,
             request.output_drain_timeout,
             request.abort_flag.clone(),
+            None,
             stdout_task,
             stderr_task,
         ))
@@ -1133,11 +1149,19 @@ impl ExecRegistry {
             crate::pty::spawn_pty(command, crate::pty::pty_size(request.rows, request.cols))?;
         let child_process_id = child.process_id();
         let stdin_writer = Arc::new(Mutex::new(pty_handle.writer));
+        // The GUI's terminal is attached to interactive sessions from the start and answers the
+        // Windows console host's startup queries itself (see crate::pty).
+        let (output, startup_replies) = crate::pty::answer_pseudoconsole_startup(
+            pty_handle.reader,
+            &stdin_writer,
+            matches!(request.mode, ExecMode::Interactive),
+        );
         let child = Arc::new(Mutex::new(RuntimeChild::Pty(PtyRuntimeProcess {
             child,
             process_id: child_process_id,
             writer: stdin_writer.clone(),
             master: Some(pty_handle.master),
+            teardown: startup_replies.clone(),
         })));
         let (control_tx, control_rx) = mpsc::channel(8);
         let monitor_tx = control_tx.downgrade();
@@ -1166,7 +1190,7 @@ impl ExecRegistry {
             self.clone(),
             process_id.clone(),
             ExecOutputStream::Combined,
-            pty_handle.reader,
+            output,
             request.output_progress_tx.clone(),
         );
         let stderr_task = AbortOnDropTask(tokio::spawn(async {}));
@@ -1192,6 +1216,7 @@ impl ExecRegistry {
             request.timeout,
             request.output_drain_timeout,
             request.abort_flag.clone(),
+            startup_replies,
             stdout_task,
             stderr_task,
         ))
@@ -1435,63 +1460,81 @@ mod tests {
 
     #[cfg(windows)]
     async fn powershell_experiment_native_case(case: usize, tty: bool) {
+        // The last field is the wrapped run's stdout where it differs from the direct run's.
         let cases = [
             (
                 "param([string]$value='parameter')\n[Console]::Out.Write($value)",
                 "parameter",
                 "",
                 0,
+                None,
             ),
             (
                 "using namespace System.Text\n[Console]::Out.Write([StringBuilder]::new('using').ToString())",
                 "using",
                 "",
                 0,
+                None,
             ),
             (
                 "data value { 'data' }; [Console]::Out.Write($value)",
                 "data",
                 "",
                 0,
+                None,
             ),
             (
                 "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\n[Console]::Out.Write(\"single' double`\" β 😀`nnext\") # trailing comment",
                 "single' double\" β 😀\nnext",
                 "",
                 0,
+                None,
             ),
             (
                 "[Console]::Out.Write('out'); [Console]::Error.Write('err'); exit 17",
                 "out",
                 "err",
                 17,
+                None,
             ),
             (
                 "[Console]::Out.Write(('args={0};path={1};root={2};success={3};last={4}' -f $args.Count,$PSCommandPath,$PSScriptRoot,$?,$LASTEXITCODE))",
                 "args=0;path=;root=;success=True;last=",
                 "",
                 0,
+                None,
             ),
             (
                 "$value='scope'; function Read-ExperimentScope { $value }; [Console]::Out.Write((Read-ExperimentScope))",
                 "scope",
                 "",
                 0,
+                None,
             ),
-            ("[Console]::Out.Write(('invocation={0}' -f $MyInvocation.InvocationName))", "invocation=", "", 0),
+            // The wrapper dot-sources the block (the scope case relies on that), so the block's
+            // $MyInvocation.InvocationName is "." there, where `-Command` leaves it empty.
+            (
+                "[Console]::Out.Write(('invocation={0}' -f $MyInvocation.InvocationName))",
+                "invocation=",
+                "",
+                0,
+                Some("invocation=."),
+            ),
         ];
-        let (script, stdout, stderr, exit) = cases[case];
-        let expected = (
-            ExecStatus::Exited {
-                exit_code: Some(exit),
-            },
-            if tty {
-                format!("{stdout}{stderr}")
-            } else {
-                stdout.into()
-            },
-            if tty { String::new() } else { stderr.into() },
-        );
+        let (script, stdout, stderr, exit, wrapped_stdout) = cases[case];
+        let expected = |stdout: &str| {
+            (
+                ExecStatus::Exited {
+                    exit_code: Some(exit),
+                },
+                if tty {
+                    format!("{stdout}{stderr}")
+                } else {
+                    stdout.into()
+                },
+                if tty { String::new() } else { stderr.into() },
+            )
+        };
         let direct = powershell_experiment_run(script.into(), tty).await;
         let wrapped = powershell_experiment_run(
             powershell_experiment_command(script, POWERSHELL_EXPERIMENT_MANIFEST),
@@ -1500,12 +1543,12 @@ mod tests {
         .await;
         assert_eq!(
             direct.as_ref().unwrap(),
-            &expected,
+            &expected(stdout),
             "direct tty={tty} script={script}; wrapped={wrapped:?}"
         );
         assert_eq!(
             wrapped.unwrap(),
-            expected,
+            expected(wrapped_stdout.unwrap_or(stdout)),
             "wrapped tty={tty} script={script}"
         );
     }
@@ -2090,6 +2133,7 @@ mod tests {
             process_id: child_process_id,
             writer: stdin_writer.clone(),
             master: Some(pty_handle.master),
+            teardown: Default::default(),
         })));
         let (control_tx, control_rx) = mpsc::channel(8);
         let monitor_tx = control_tx.downgrade();
@@ -2125,6 +2169,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             stdout_task,
             stderr_task,
         )
@@ -2141,6 +2186,130 @@ mod tests {
             Err("pty is already released; process is not running".to_string())
         );
         assert!(child.lock().await.take_pty_master().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn monitor_teardown_stops_startup_replies_before_the_pty_is_released() {
+        /// Pty output that holds a startup request back until the test lets it through.
+        struct HeldRequest(Option<std::sync::mpsc::Receiver<()>>);
+
+        impl Read for HeldRequest {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let Some(release) = self.0.take() else {
+                    return Ok(0);
+                };
+                let _ = release.recv();
+                buffer[..4].copy_from_slice(b"\x1b[6n");
+                Ok(4)
+            }
+        }
+
+        /// Counts every write attempted on the pty input.
+        #[derive(Clone, Default)]
+        struct WriteAttempts(Arc<std::sync::atomic::AtomicUsize>);
+
+        impl Write for WriteAttempts {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let registry = ExecRegistry::new();
+        let request = ExecSpawnRequest::background("exit 0").with_tty(true);
+        let command = pty_command(&request).unwrap();
+        let (meta, process_id) = build_process_meta(&request).unwrap();
+        let (pty_handle, pty_child) =
+            crate::pty::spawn_pty(command, crate::pty::default_pty_size()).unwrap();
+        // Production installs the startup replies only on Windows; the test installs them here.
+        let teardown = crate::pty::PtyTeardown::default();
+        let attempts = WriteAttempts::default();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (visible_tx, visible_rx) = std::sync::mpsc::channel();
+        // When the monitor goes to release the pseudoconsole, record whether teardown was already
+        // visible, and only then let a startup request through, as one still buffered would be.
+        teardown.on_master_release(move |teardown_visible| {
+            let _ = visible_tx.send(teardown_visible);
+            let _ = release_tx.send(());
+        });
+        let output = crate::pty::PseudoconsoleStartupReplies::new(
+            Box::new(HeldRequest(Some(release_rx))),
+            Arc::new(Mutex::new(Box::new(attempts.clone()))),
+            teardown.clone(),
+        );
+        let child_process_id = pty_child.process_id();
+        let child = Arc::new(Mutex::new(RuntimeChild::Pty(PtyRuntimeProcess {
+            child: pty_child,
+            process_id: child_process_id,
+            writer: Arc::new(Mutex::new(pty_handle.writer)),
+            master: Some(pty_handle.master),
+            teardown: Some(teardown.clone()),
+        })));
+        let (control_tx, control_rx) = mpsc::channel(8);
+        let monitor_tx = control_tx.downgrade();
+        registry
+            .register_new_with_runtime(
+                meta,
+                crate::transcript::DEFAULT_MAX_BYTES,
+                ExecProcessRuntime {
+                    control_tx,
+                    terminal: Arc::new(Notify::new()),
+                    stdin_writer: None,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let stdout_task = pump_pty_output(
+            registry.clone(),
+            process_id.clone(),
+            ExecOutputStream::Combined,
+            Box::new(output),
+            None,
+        );
+        let stderr_task = AbortOnDropTask(tokio::spawn(async {}));
+        registry.mark_started(&process_id).await.unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            monitor_process(
+                registry.clone(),
+                process_id.clone(),
+                child.clone(),
+                control_rx,
+                monitor_tx,
+                None,
+                None,
+                None,
+                Some(teardown),
+                stdout_task,
+                stderr_task,
+            ),
+        )
+        .await
+        .expect("the monitor settles once the held output ends");
+
+        assert_eq!(
+            visible_rx.try_recv(),
+            Ok(true),
+            "teardown must be visible when the pseudoconsole is released"
+        );
+        assert_eq!(
+            attempts.0.load(Ordering::SeqCst),
+            0,
+            "no startup reply may be attempted once teardown is visible"
+        );
+        let raw = registry.read_raw_since(&process_id, 0, None).await.unwrap();
+        assert!(
+            raw.text.contains("\x1b[6n"),
+            "the unanswered request stays in the output: {:?}",
+            raw.text
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -2311,6 +2480,7 @@ mod tests {
             process_id: None,
             writer: Arc::new(Mutex::new(Box::new(std::io::sink()))),
             master: None,
+            teardown: Default::default(),
         })));
         let id = ExecProcessId::new();
         let mut retry = Box::pin(retry_reap(&id, &child));
@@ -2463,6 +2633,7 @@ mod tests {
                             child,
                             control_rx,
                             monitor_tx,
+                            None,
                             None,
                             None,
                             None,
@@ -2709,6 +2880,7 @@ mod tests {
                 Arc::new(Mutex::new(RuntimeChild::Tokio(child))),
                 control_rx,
                 control_tx.downgrade(),
+                None,
                 None,
                 None,
                 None,
