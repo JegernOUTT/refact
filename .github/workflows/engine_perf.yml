@@ -97,6 +97,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang mold lld
 
+      # refact-lsp's library-test harness (test profile, line-tables debuginfo) needs ~13 GiB on
+      # 1ed5d9e24, close to the 16 GB runner: its runner was shut down mid-build on 1b32ef2d4
+      # (job 148040543759). The other Linux engine test jobs add the same swap.
+      - name: Add swap space
+        run: |
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo dd if=/dev/zero of=/swapfile bs=128M count=64
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
       - name: Restore cached cargo
         uses: swatinem/rust-cache@v2
         with:

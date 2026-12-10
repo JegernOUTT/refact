@@ -132,8 +132,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang mold lld
 
-      - name: Add swap space (Linux cross-compilation needs extra RAM for LTO)
-        if: matrix.cross
+      # The refact-lsp ci-release library compile alone peaks at 12.4 GiB RSS on 1ed5d9e24 (15.0 GiB
+      # on 0c5314324, 18.3 GiB on e29399cc2), nearly all of it rustc analysis and metadata rather than
+      # LLVM; the hosted Linux x64 and arm64 runners have 16 GB. Containers started without --memory
+      # (cross and the ARM docker build) can use this host swap.
+      - name: Add swap space (headroom for the refact-lsp release compile)
+        if: runner.os == 'Linux'
         run: |
           sudo swapoff /swapfile 2>/dev/null || true
           sudo rm -f /swapfile
@@ -142,6 +146,7 @@ jobs:
           sudo mkswap /swapfile
           sudo swapon /swapfile
           free -h
+          df -h /
 
       - name: Restore cached cargo
         uses: swatinem/rust-cache@v2
@@ -201,7 +206,9 @@ jobs:
       - name: Build linux-like artifact
         if: matrix.cross
         env:
-          CARGO_BUILD_JOBS: "2"
+          # One job: refact-lsp's dependents start on its metadata while it is still in codegen, so
+          # two jobs peak at 16.4 GiB on 1ed5d9e24 (24.4 GiB on e29399cc2), more than the runner's RAM.
+          CARGO_BUILD_JOBS: "1"
           CROSS_CONTAINER_OPTS: >-
             --volume "${{ github.workspace }}/refact-agent/gui:/gui:rw"
             --mount "type=bind,source=${{ github.workspace }}/tools/dev/ci_test_inventory.json,target=/tools/dev/ci_test_inventory.json,readonly"
@@ -220,7 +227,8 @@ jobs:
       - name: Build native linux ARM artifact
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         env:
-          CARGO_BUILD_JOBS: "2"
+          # One job, as for the cross build above.
+          CARGO_BUILD_JOBS: "1"
           CARGO_PROFILE_CI_RELEASE_LTO: thin
           OPENSSL_STATIC: "1"
         run: |

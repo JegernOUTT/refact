@@ -45,6 +45,10 @@ pub(crate) mod tests {
         static BEFORE_BRIDGE_OWNER_CHECK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
         static RETRY_IDS: RefCell<std::collections::HashMap<String, Vec<String>>> =
             RefCell::new(std::collections::HashMap::new());
+        /// Whether the bridge had a timed retry armed at its last loop pass.
+        static BRIDGE_RETRY_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Whether the bridge's last loop pass had nothing in flight (false before its first).
+        static BRIDGE_IDLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     struct HookReset;
     impl Drop for HookReset {
@@ -66,8 +70,85 @@ pub(crate) mod tests {
             FORCED_REFUSAL.with(|forced| *forced.borrow_mut() = None);
             BRIDGE_START_FAILURE.with(|fail| fail.set(false));
             RETRY_IDS.with(|slot| slot.borrow_mut().clear());
+            BRIDGE_RETRY_ARMED.with(|armed| armed.set(false));
+            BRIDGE_IDLE.with(|idle| idle.set(false));
         }
     }
+    /// Diagnostic bound for a wait on an observable step: a stall fails the test with a message
+    /// instead of hanging it. It is not a budget the step must meet; on a loaded machine these
+    /// steps took longer than the old 3-10 s budgets.
+    pub(crate) const WATCHDOG: Duration = Duration::from_secs(120);
+
+    /// The watchdog ran out before the step finished.
+    #[derive(Debug)]
+    pub(crate) struct WatchdogExpired;
+
+    impl std::fmt::Display for WatchdogExpired {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "watchdog: no progress within {WATCHDOG:?}")
+        }
+    }
+
+    /// `step`, or `Err` once [`WATCHDOG`] of wall-clock time has passed. A std thread keeps the
+    /// time, so the watchdog registers no tokio timer: on a paused clock it neither expires when
+    /// the clock jumps nor gives auto-advance a deadline to jump to.
+    pub(crate) async fn watch<T>(
+        step: impl std::future::Future<Output = T>,
+    ) -> Result<T, WatchdogExpired> {
+        let (expired, alarm) = tokio::sync::oneshot::channel::<()>();
+        let (finished, done) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(WATCHDOG) {
+                let _ = expired.send(());
+            }
+        });
+        tokio::pin!(step);
+        let outcome = tokio::select! {
+            biased;
+            value = &mut step => Ok(value),
+            _ = alarm => Err(WatchdogExpired),
+        };
+        drop(finished);
+        outcome
+    }
+
+    /// Moves a paused clock through the bridge's retry ticks until `done()` holds.
+    ///
+    /// Tokio advances a paused clock by itself whenever the runtime has nothing to run, and it
+    /// does not wait for work outside its timers and blocking pool (sockets, other threads). A
+    /// bridge attempt waiting on such work let the clock run ahead of it, to the test's own
+    /// deadline, with only a few attempts made. Here the clock moves only between attempts: this
+    /// loop never lets the runtime park (it only yields), so only its own advances move the clock,
+    /// and it advances only while the bridge's last loop pass had nothing in flight. As on a real
+    /// clock, an attempt finishes before time moves on.
+    async fn step_paused_bridge(what: &str, mut done: impl FnMut() -> bool) {
+        // The timer wheel counts whole milliseconds from the runtime's start and rounds a deadline
+        // up: on a clock paused between two milliseconds, advancing by exactly one interval stops
+        // short of the tick due at the new time.
+        let step = BRIDGE_RECONCILE_INTERVAL + Duration::from_millis(1);
+        watch(async {
+            loop {
+                while !BRIDGE_IDLE.with(std::cell::Cell::get) {
+                    tokio::task::yield_now().await;
+                }
+                if done() {
+                    return;
+                }
+                tokio::time::advance(step).await;
+                // The test body is polled before the tasks the advance woke: let the bridge take
+                // its tick before reading its state again.
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("watchdog: {what} did not happen within {WATCHDOG:?}"));
+    }
+
+    /// Whether the bridge had a timed retry armed at its last loop pass.
+    fn bridge_retry_armed() -> bool {
+        BRIDGE_RETRY_ARMED.with(std::cell::Cell::get)
+    }
+
     pub(super) fn landing_hook(stage: &str, session: &super::super::types::ChatSession) {
         LANDING_HOOK.with(|hook| {
             if let Some(hook) = hook.borrow_mut().as_mut() {
@@ -149,6 +230,11 @@ pub(crate) mod tests {
         BEFORE_FINAL_AUDIT.with(|hook| hook.borrow_mut().take())
     }
 
+    /// How long a parked audit waits before the gate releases it by itself: longer than
+    /// [`WATCHDOG`], so a step that wrongly waits for a parked audit fails by the watchdog first
+    /// instead of passing once the gate let the audit go.
+    const AUDIT_GATE_SELF_RELEASE: Duration = Duration::from_secs(300);
+
     /// Parks every final landing audit, not only the first, until released.
     #[derive(Default)]
     struct AuditGate {
@@ -156,6 +242,7 @@ pub(crate) mod tests {
         changed: std::sync::Condvar,
         entered: tokio::sync::Notify,
         parked: std::sync::atomic::AtomicUsize,
+        self_released: std::sync::atomic::AtomicBool,
     }
 
     impl AuditGate {
@@ -164,10 +251,14 @@ pub(crate) mod tests {
             self.parked.fetch_add(1, SeqCst);
             self.entered.notify_one();
             let released = self.released.lock().unwrap();
-            let _ = self
+            let (released, wait) = self
                 .changed
-                .wait_timeout_while(released, Duration::from_secs(30), |released| !*released)
+                .wait_timeout_while(released, AUDIT_GATE_SELF_RELEASE, |released| !*released)
                 .unwrap();
+            drop(released);
+            if wait.timed_out() {
+                self.self_released.store(true, SeqCst);
+            }
             self.parked.fetch_sub(1, SeqCst);
         }
 
@@ -178,6 +269,20 @@ pub(crate) mod tests {
 
         fn parked(&self) -> usize {
             self.parked.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Whether a parked audit was let go by the gate's own timeout, not by the test.
+        fn self_released(&self) -> bool {
+            self.self_released.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// Releases the gate when dropped, so a failing test never leaves audits parked.
+    struct ReleaseGateOnDrop(Arc<AuditGate>);
+
+    impl Drop for ReleaseGateOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
         }
     }
 
@@ -214,7 +319,9 @@ pub(crate) mod tests {
 
     pub(super) fn observe_retries<T>(
         retries: &std::collections::HashMap<String, std::collections::HashMap<String, T>>,
+        armed: bool,
     ) {
+        BRIDGE_RETRY_ARMED.with(|slot| slot.set(armed));
         RETRY_IDS.with(|slot| {
             *slot.borrow_mut() = retries
                 .iter()
@@ -227,7 +334,12 @@ pub(crate) mod tests {
         RETRY_IDS.with(|slot| slot.borrow().get(chat).cloned().unwrap_or_default())
     }
 
-    pub(super) fn bridge_scan_done() {
+    /// The bridge passed its loop, `idle` when nothing was in flight.
+    pub(super) fn bridge_loop_pass(idle: bool) {
+        BRIDGE_IDLE.with(|slot| slot.set(idle));
+        if !idle {
+            return;
+        }
         BRIDGE_SCAN_DONE.with(|hook| {
             if let Some(done) = hook.borrow().as_ref() {
                 done.notify_one();
@@ -1159,13 +1271,14 @@ pub(crate) mod tests {
                 }));
             });
             ensure_bridge(&app);
-            tokio::time::timeout(
-                Duration::from_secs(3),
-                app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id),
+            watch(
+                app.runtime
+                    .tool_jobs
+                    .wait_background_ack_for_test(chat, &receipt.job_id),
             )
             .await
             .unwrap_or_else(|_| panic!("{chat}: bridge did not acknowledge the retained result"));
-            tokio::time::timeout(Duration::from_secs(10), async {
+            watch(async {
                 loop {
                     let live = session.lock().await;
                     let queue_started = live.queue_processor_counters.processor_starts
@@ -1400,7 +1513,9 @@ pub(crate) mod tests {
         tokio::time::pause();
         ensure_bridge(&app);
         for _ in 0..=MAX_BRIDGE_RECONCILE_ATTEMPTS {
-            tokio::time::timeout(Duration::from_secs(10), idle.notified()).await.unwrap();
+            watch(idle.notified())
+                .await
+                .expect("each bridge reconcile attempt must finish");
         }
         // Outlast every timed retry: only the caps publication wake can land it now.
         tokio::time::sleep(Duration::from_secs(600)).await;
@@ -1427,12 +1542,14 @@ pub(crate) mod tests {
         let guard = app.gcx.hold_chat_caps_publication();
         ensure_bridge(&app);
         for _ in 0..=MAX_BRIDGE_RECONCILE_ATTEMPTS {
-            tokio::time::timeout(Duration::from_secs(10), idle.notified()).await.unwrap();
+            watch(idle.notified())
+                .await
+                .expect("each bridge reconcile attempt must finish");
         }
         assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 0);
         drop(guard);
         app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        watch(async {
             loop {
                 let live = session.lock().await;
                 if live.queue_processor_counters.processor_starts
@@ -1711,7 +1828,7 @@ pub(crate) mod tests {
         runtime.wait_background_ack_for_test(chat, &receipts[1].job_id).await;
         // A transient refusal can end alpha's first attempt before its guard and schedule a
         // retry while the bridge is idle, so wait for alpha's own guard visit, not for idle.
-        tokio::time::timeout(Duration::from_secs(10), async {
+        watch(async {
             while audited("before_guard", &receipts[0].job_id) == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1800,7 +1917,7 @@ pub(crate) mod tests {
 
     async fn read_loopback_continuation(listener: tokio::net::TcpListener) -> serde_json::Value {
         use tokio::io::AsyncWriteExt;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        watch(async {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = super::super::generation_retry_tests::read_provider_request(&mut socket).await;
             let body = concat!(
@@ -1865,14 +1982,19 @@ pub(crate) mod tests {
             panic!("metadata attachment worker must not hold the chat mutex");
         }
         app.gcx.published_chat_caps.store(Some(caps));
-        let response = tokio::time::timeout(Duration::from_secs(5),
-            super::super::handlers::handle_v1_chat_command(
-                State(app.clone()), Path(chat.into()),
-                serde_json::to_vec(&serde_json::json!({
-                    "type": "user_message", "client_request_id": "unlocked-metadata",
-                    "content": "send while metadata attachment is checked",
-                })).unwrap().into(),
-            )).await.expect("send must not wait for the metadata worker").unwrap();
+        let response = watch(super::super::handlers::handle_v1_chat_command(
+            State(app.clone()),
+            Path(chat.into()),
+            serde_json::to_vec(&serde_json::json!({
+                "type": "user_message", "client_request_id": "unlocked-metadata",
+                "content": "send while metadata attachment is checked",
+            }))
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .expect("send must not wait for the metadata worker")
+        .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
         assert_eq!(session.lock().await.command_queue.front().unwrap().client_request_id,
             "unlocked-metadata");
@@ -2086,7 +2208,7 @@ pub(crate) mod tests {
     async fn wait_for_continuation_start(
         session: &Arc<tokio::sync::Mutex<super::super::types::ChatSession>>,
     ) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        watch(async {
             loop {
                 let live = session.lock().await;
                 let started = live
@@ -2150,7 +2272,7 @@ pub(crate) mod tests {
         });
         let landed = count_landing_stage("appended");
         ensure_bridge(&app);
-        tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        watch(entered_rx)
             .await
             .expect("the bridge must reach its final audit")
             .unwrap();
@@ -2164,7 +2286,7 @@ pub(crate) mod tests {
         runtime
             .wait_background_ack_for_test(chat, &receipt.job_id)
             .await;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        watch(async {
             loop {
                 let live = session.lock().await;
                 if live
@@ -2230,7 +2352,7 @@ pub(crate) mod tests {
             let (app, chat, job_id) = (app.clone(), chat.to_owned(), job_id.to_owned());
             async move { checked_snapshot(&app, &chat, &job_id).await }
         });
-        tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        watch(entered_rx)
             .await
             .expect("the inspection must reach its audit worker")
             .unwrap();
@@ -2469,7 +2591,11 @@ pub(crate) mod tests {
         let _reset = HookReset;
         tokio::time::pause();
         ensure_bridge(&app);
-        tokio::time::sleep(Duration::from_secs(600)).await;
+        step_paused_bridge("the bounded timed retries", || {
+            audited("attempt", &receipt.job_id) > usize::from(MAX_BRIDGE_RECONCILE_ATTEMPTS)
+                && !bridge_retry_armed()
+        })
+        .await;
         let bounded = audited("attempt", &receipt.job_id);
         assert!(
             bounded > usize::from(MAX_BRIDGE_RECONCILE_ATTEMPTS),
@@ -2514,13 +2640,13 @@ pub(crate) mod tests {
             let (app, job_id) = (app.clone(), receipt.job_id.clone());
             async move { checked_snapshot(&app, chat, &job_id).await }
         });
-        tokio::time::timeout(Duration::from_secs(10), worker_entered_rx)
+        watch(worker_entered_rx)
             .await
             .expect("the fallback must check its scope without the chat lock")
             .unwrap();
         let held = session.lock().await;
         worker_release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        watch(entered_rx)
             .await
             .expect("the fallback must reach its session check")
             .unwrap();
@@ -2659,7 +2785,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        watch(entered.notified())
             .await
             .expect("the proxy must reach its concrete target");
         assert_eq!(
@@ -2713,8 +2839,8 @@ pub(crate) mod tests {
         runtime.shutdown().await;
     }
 
-    async fn wait_for_ack(app: &AppState, chat: &str, job_id: &str, limit: Duration) {
-        tokio::time::timeout(limit, async {
+    async fn wait_for_ack(app: &AppState, chat: &str, job_id: &str) {
+        watch(async {
             while app
                 .runtime
                 .tool_jobs
@@ -2795,7 +2921,7 @@ pub(crate) mod tests {
         // A busy final fence, released without any publication.
         HELD_FENCE.with(|slot| slot.set(Some(Fence::Caps)));
         release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        watch(async {
             while audited("before_guard", &second.job_id) == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -2804,7 +2930,7 @@ pub(crate) mod tests {
         .expect("the fresh envelope must reach its final fence");
         // The fresh envelope's own timer retries it; the exhausted one is not re-audited.
         let first_audits = audited("attempt", &first.job_id);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        watch(async {
             while audited("before_guard", &second.job_id) < 3 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -2817,7 +2943,7 @@ pub(crate) mod tests {
             "another envelope's retries never re-audit the exhausted one"
         );
         HELD_FENCE.with(|slot| slot.set(None));
-        wait_for_ack(&app, chat, &second.job_id, Duration::from_secs(10)).await;
+        wait_for_ack(&app, chat, &second.job_id).await;
         wait_for_continuation_start(&session).await;
         let live = session.lock().await;
         assert_eq!(landed_for(&live, &second.job_id), 1);
@@ -2848,14 +2974,19 @@ pub(crate) mod tests {
         let _reset = HookReset;
         tokio::time::pause();
         HELD_FENCE.with(|slot| slot.set(Some(Fence::Caps)));
+        let started = tokio::time::Instant::now();
         ensure_bridge(&app);
-        // Far past the bounded budget for changed destinations (about 13.5 s).
-        tokio::time::sleep(Duration::from_secs(120)).await;
+        // Hold the fence for 120 s, far past the bounded budget for changed destinations (about
+        // 13.5 s): contention must still be retried when the fence is released.
+        step_paused_bridge("the 120 s contention hold", || {
+            started.elapsed() >= Duration::from_secs(120)
+        })
+        .await;
         let attempts = audited("before_guard", &receipt.job_id);
         assert!(attempts > 20, "contention must keep retrying: {attempts}");
         assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 0);
         HELD_FENCE.with(|slot| slot.set(None));
-        wait_for_ack(&app, chat, &receipt.job_id, Duration::from_secs(60)).await;
+        wait_for_ack(&app, chat, &receipt.job_id).await;
         assert_eq!(landed_for(&*session.lock().await, &receipt.job_id), 1);
         assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1);
         app.runtime.tool_jobs.shutdown().await;
@@ -3045,7 +3176,7 @@ pub(crate) mod tests {
         let _reset = HookReset;
         ensure_bridge(&app);
         release.send(()).unwrap();
-        wait_for_ack(&app, chat, &receipt.job_id, Duration::from_secs(10)).await;
+        wait_for_ack(&app, chat, &receipt.job_id).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         let live = session.lock().await;
         assert!(live.messages.iter().all(|m| m.message_id != call_id));
@@ -3117,7 +3248,7 @@ pub(crate) mod tests {
         let _reset = HookReset;
         BRIDGE_START_FAILURE.with(|fail| fail.set(true));
         ensure_bridge(&app);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        watch(async {
             while !app.runtime.tool_jobs.completion_bridge_finished() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -3301,7 +3432,7 @@ pub(crate) mod tests {
         ensure_bridge(&app);
         release.send(()).unwrap();
         runtime.wait_terminal(chat, &job_id).await.unwrap();
-        wait_for_ack(&app, chat, &job_id, Duration::from_secs(10)).await;
+        wait_for_ack(&app, chat, &job_id).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         let live = session.lock().await;
         assert_eq!(landed_text(&live, &job_id), ["event: late result"]);
@@ -3339,7 +3470,7 @@ pub(crate) mod tests {
         ensure_bridge(&app);
         release.send(()).unwrap();
         runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
-        wait_for_ack(&app, chat, &receipt.job_id, Duration::from_secs(10)).await;
+        wait_for_ack(&app, chat, &receipt.job_id).await;
         let live = session.lock().await;
         assert_eq!(
             landed_text(&live, &receipt.job_id),
@@ -3367,7 +3498,7 @@ pub(crate) mod tests {
         runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
         let _reset = HookReset;
         ensure_bridge(&app);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        watch(async {
             loop {
                 let pending = session.lock().await.pending_deliveries.iter().any(|d| {
                     d.deferred_job
@@ -3396,7 +3527,7 @@ pub(crate) mod tests {
             .await
             .clear_pending_tool_calls_for_interruption();
         land_deferred_jobs(&app, &session).await;
-        wait_for_ack(&app, chat, &receipt.job_id, Duration::from_secs(10)).await;
+        wait_for_ack(&app, chat, &receipt.job_id).await;
         let live = session.lock().await;
         assert_eq!(landed_text(&live, &receipt.job_id), ["event: answer later"]);
         assert!(live.pending_deliveries.is_empty());
@@ -3420,7 +3551,7 @@ pub(crate) mod tests {
             }));
         });
         ensure_bridge(&app);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        watch(async {
             while landed_text(&*session.lock().await, &receipt.job_id).is_empty() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -3447,7 +3578,7 @@ pub(crate) mod tests {
         let parked = (receipt.job_id.clone(), Reconcile::Publication);
         FORCED_REFUSAL.with(|slot| *slot.borrow_mut() = Some(parked));
         ensure_bridge(&app);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        watch(async {
             while audited("attempt", &receipt.job_id) == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -3455,7 +3586,7 @@ pub(crate) mod tests {
         .await
         .expect("the envelope is parked");
         let id = session.lock().await.pending_deliveries[0].id.clone();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        watch(async {
             while !retry_ids(chat).contains(&id) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -3465,8 +3596,8 @@ pub(crate) mod tests {
         super::super::delivery::update_pending_delivery_in_chat(app.clone(), chat, &id, None, true)
             .await
             .unwrap();
-        wait_for_ack(&app, chat, &receipt.job_id, Duration::from_secs(10)).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        wait_for_ack(&app, chat, &receipt.job_id).await;
+        watch(async {
             while retry_ids(chat).contains(&id) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -3509,7 +3640,7 @@ pub(crate) mod tests {
             ensure_bridge(&app);
             release.send(()).unwrap();
             runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
-            wait_for_ack(&app, chat, &receipt.job_id, Duration::from_secs(10)).await;
+            wait_for_ack(&app, chat, &receipt.job_id).await;
             let live = session.lock().await;
             assert_eq!(landed_text(&live, &receipt.job_id), [notice], "{chat}");
             assert!(live.pending_deliveries.is_empty());
@@ -3574,7 +3705,7 @@ pub(crate) mod tests {
         ensure_bridge(&app);
         release.send(()).unwrap();
         let terminal = runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
-        wait_for_ack(&app, chat, &receipt.job_id, Duration::from_secs(10)).await;
+        wait_for_ack(&app, chat, &receipt.job_id).await;
         let live = session.lock().await;
         assert!(
             landed_text(&live, &receipt.job_id).is_empty(),
@@ -3626,7 +3757,7 @@ pub(crate) mod tests {
         ensure_bridge(&app);
         release.send(()).unwrap();
         let terminal = runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
-        wait_for_ack(&app, chat, &receipt.job_id, Duration::from_secs(10)).await;
+        wait_for_ack(&app, chat, &receipt.job_id).await;
         let live = session.lock().await;
         let landed = landed_text(&live, &receipt.job_id);
         if idless {
@@ -3661,8 +3792,13 @@ pub(crate) mod tests {
         let _reset = HookReset;
         tokio::time::pause();
         HELD_FENCE.with(|slot| slot.set(Some(Fence::Caps)));
+        let started = tokio::time::Instant::now();
         ensure_bridge(&app);
-        tokio::time::sleep(Duration::from_secs(300)).await;
+        // Hold the fence for 300 s: contention must still be retried when it is released.
+        step_paused_bridge("the 300 s contention hold", || {
+            started.elapsed() >= Duration::from_secs(300)
+        })
+        .await;
         let attempts = audited("before_guard", &receipt.job_id);
         assert!(attempts > 20, "far past the stale-audit budget: {attempts}");
         let runtime = app.runtime.tool_jobs.clone();
@@ -3670,7 +3806,7 @@ pub(crate) mod tests {
             *hook.borrow_mut() = Some(Box::new(move || runtime.evict_undelivered_over(0)));
         });
         HELD_FENCE.with(|slot| slot.set(None));
-        tokio::time::timeout(Duration::from_secs(60), async {
+        watch(async {
             while landed_text(&*session.lock().await, &receipt.job_id).is_empty() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -3697,7 +3833,7 @@ pub(crate) mod tests {
         let parked = (receipt.job_id.clone(), Reconcile::Publication);
         FORCED_REFUSAL.with(|slot| *slot.borrow_mut() = Some(parked));
         ensure_bridge(&app);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        watch(async {
             while audited("attempt", &receipt.job_id) == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -3708,7 +3844,7 @@ pub(crate) mod tests {
         assert!(landed_text(&*session.lock().await, &receipt.job_id).is_empty());
         FORCED_REFUSAL.with(|slot| *slot.borrow_mut() = None);
         app.runtime.tool_jobs.evict_undelivered_over(0);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        watch(async {
             while landed_text(&*session.lock().await, &receipt.job_id).is_empty() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -3755,9 +3891,7 @@ pub(crate) mod tests {
         let done = Arc::new(tokio::sync::Notify::new());
         BRIDGE_SCAN_DONE.with(|hook| *hook.borrow_mut() = Some(done.clone()));
         ensure_bridge(app);
-        tokio::time::timeout(Duration::from_secs(10), done.notified())
-            .await
-            .expect("bridge scan");
+        watch(done.notified()).await.expect("bridge scan");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3780,13 +3914,10 @@ pub(crate) mod tests {
                 super::super::types::ChatSession::new(unrelated.into()),
             )),
         );
-        let snapshot = tokio::time::timeout(
-            Duration::from_secs(10),
-            checked_snapshot(&app, chat, &receipt.job_id),
-        )
-        .await
-        .expect("unrelated writer blocked job result inspection")
-        .unwrap();
+        let snapshot = watch(checked_snapshot(&app, chat, &receipt.job_id))
+            .await
+            .expect("unrelated writer blocked job result inspection")
+            .unwrap();
         assert!(snapshot.result.is_some());
 
         let _reset = HookReset;
@@ -3864,6 +3995,7 @@ pub(crate) mod tests {
 
         // Park every final audit, so Send cannot finish if it awaits any of them.
         let gate = Arc::new(AuditGate::default());
+        let _release_gate = ReleaseGateOnDrop(gate.clone());
         FINAL_AUDIT_GATE.with(|slot| *slot.borrow_mut() = Some(gate.clone()));
         let (sent, wire) = oneshot::channel();
         let (finish, finish_rx) = oneshot::channel::<()>();
@@ -3885,29 +4017,27 @@ pub(crate) mod tests {
         // Establish the race we mean to test: the worker is already parked
         // before Send can open a draft and legitimately defer a new audit.
         app.runtime.tool_jobs.delivery_destinations.send(chat.into()).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
+        watch(gate.entered.notified())
             .await
             .expect("deferred result must reach its real audit");
-        // Admission must finish well before the gate's own 30 s safety release.
-        let response = tokio::time::timeout(
-            Duration::from_secs(5),
-            super::super::handlers::handle_v1_chat_command(
-                State(app.clone()),
-                Path(chat.into()),
-                serde_json::to_vec(&serde_json::json!({
-                    "type": "user_message", "client_request_id": "send-with-held-audit",
-                    "content": "deferred audit fixture question",
-                }))
-                .unwrap()
-                .into(),
-            ),
-        )
+        // Admission must finish while the audit is parked: the gate lets it go by itself only
+        // after the watchdog has failed the test.
+        let response = watch(super::super::handlers::handle_v1_chat_command(
+            State(app.clone()),
+            Path(chat.into()),
+            serde_json::to_vec(&serde_json::json!({
+                "type": "user_message", "client_request_id": "send-with-held-audit",
+                "content": "deferred audit fixture question",
+            }))
+            .unwrap()
+            .into(),
+        ))
         .await
         .expect("Send admission must not wait for a parked landing audit")
         .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
         assert!(gate.parked() >= 1, "the landing audit must still be parked");
-        let body = match tokio::time::timeout(Duration::from_secs(5), wire).await {
+        let body = match watch(wire).await {
             Ok(body) => body.expect("the loopback server must receive a valid request"),
             Err(error) => {
                 let live = session.lock().await;
@@ -3928,8 +4058,13 @@ pub(crate) mod tests {
 
         let done = Arc::new(tokio::sync::Notify::new());
         BRIDGE_SCAN_DONE.with(|hook| *hook.borrow_mut() = Some(done.clone()));
+        // Every parked audit was still held by the test, never let go by the gate itself.
+        assert!(
+            !gate.self_released(),
+            "a parked audit was released by the gate's own timeout"
+        );
         gate.release();
-        tokio::time::timeout(Duration::from_secs(10), done.notified())
+        watch(done.notified())
             .await
             .expect("bridge must finish its audit while the provider is held");
         assert_eq!(session.lock().await.pending_deliveries.len(), 1);
@@ -4020,7 +4155,7 @@ pub(crate) mod tests {
             .delivery_destinations
             .send(chat.into())
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), done.notified())
+        watch(done.notified())
             .await
             .expect("bridge must process the destination signal");
     }
@@ -4101,9 +4236,9 @@ pub(crate) mod tests {
             .delivery_destinations
             .send(chat.into())
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), done.notified())
+        watch(done.notified())
             .await
-            .unwrap();
+            .expect("the bridge must process the destination signal");
         assert_eq!(session.lock().await.messages.len(), 2);
         app.runtime.tool_jobs.shutdown().await;
     }
@@ -4114,11 +4249,7 @@ pub(crate) mod tests {
         let (_temp, app, _session, receipt) = policy_fixture(chat).await;
         app.gcx.tool_catalog_generations.advance_capabilities();
         let writer = app.gcx.caps_state.write().await;
-        let result = tokio::time::timeout(
-            Duration::from_secs(10),
-            checked_snapshot(&app, chat, &receipt.job_id),
-        )
-        .await;
+        let result = watch(checked_snapshot(&app, chat, &receipt.job_id)).await;
         drop(writer);
         let snapshot = result.expect("native inspection waited for caps bookkeeping").unwrap();
         assert_eq!(snapshot.receipt.job_id, receipt.job_id);
@@ -4133,7 +4264,7 @@ pub(crate) mod tests {
         let chat = "native-landing-during-caps-write";
         let (_temp, app, session, receipt) = policy_fixture(chat).await;
         let writer = app.gcx.caps_state.write().await;
-        let result = tokio::time::timeout(Duration::from_secs(10), land_deferred_jobs(&app, &session)).await;
+        let result = watch(land_deferred_jobs(&app, &session)).await;
         drop(writer);
         result.expect("native landing waited for caps bookkeeping");
         {
@@ -4156,13 +4287,10 @@ pub(crate) mod tests {
         app.runtime.tool_jobs.release_results_over(0);
 
         let writer = app.gcx.caps_state.write().await;
-        let snapshot = tokio::time::timeout(
-            Duration::from_secs(5),
-            checked_snapshot(&app, chat, &receipt.job_id),
-        )
-        .await
-        .expect("receipt inspection must not wait for the capability writer")
-        .expect("receipt inspection must not be refused by the capability writer");
+        let snapshot = watch(checked_snapshot(&app, chat, &receipt.job_id))
+            .await
+            .expect("receipt inspection must not wait for the capability writer")
+            .expect("receipt inspection must not be refused by the capability writer");
         assert_eq!(snapshot.receipt.job_id, receipt.job_id);
         assert_eq!(snapshot.status, JobStatus::Succeeded);
         assert!(snapshot.result_released);
@@ -4245,7 +4373,7 @@ pub(crate) mod tests {
             destinations.send("unrelated-destination".into()).unwrap();
         }
         assert!(matches!(witness.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))));
-        let recovered = tokio::time::timeout(Duration::from_secs(10), done.notified()).await;
+        let recovered = watch(done.notified()).await;
         drop(writer);
         recovered.expect("lag recovery must not wait for the global session-map writer");
 
@@ -4375,7 +4503,7 @@ pub(crate) mod tests {
         let destinations = &app.runtime.tool_jobs.delivery_destinations;
         destinations.send(blocked_id.into()).unwrap();
         destinations.send(chat.into()).unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(10), landed.notified()).await;
+        let result = watch(landed.notified()).await;
         drop(held);
         result.expect("an unrelated session lock blocked destination recovery");
         {
@@ -4421,7 +4549,7 @@ pub(crate) mod tests {
         let done = Arc::new(tokio::sync::Notify::new());
         BRIDGE_SCAN_DONE.with(|hook| *hook.borrow_mut() = Some(done.clone()));
         super::super::delivery::drain_deliveries_at_boundary(app.clone(), session.clone()).await;
-        tokio::time::timeout(Duration::from_secs(10), done.notified())
+        watch(done.notified())
             .await
             .expect("the bridge must process the production boundary");
         {
@@ -4738,9 +4866,9 @@ pub(crate) mod tests {
         let _reset = HookReset;
         BRIDGE_SCAN_DONE.with(|hook| *hook.borrow_mut() = Some(done.clone()));
         ensure_bridge(&app);
-        tokio::time::timeout(Duration::from_secs(10), done.notified())
+        watch(done.notified())
             .await
-            .unwrap();
+            .expect("the bridge scan must finish");
         {
             let locked = session.lock().await;
             assert_eq!(locked.trajectory_version, version);
@@ -4821,7 +4949,7 @@ pub(crate) mod tests {
             });
 
             let ((), ()) = tokio::join!(land_deferred_jobs(&app, &session), async {
-                tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                watch(entered_rx)
                     .await
                     .expect("final audit must be reached")
                     .unwrap();
@@ -4954,7 +5082,7 @@ pub(crate) mod tests {
                 }));
             });
             let ((), ()) = tokio::join!(land_deferred_jobs(&app, &session), async {
-                tokio::time::timeout(Duration::from_secs(10), entered_rx)
+                watch(entered_rx)
                     .await
                     .expect("must reach the real final path audit")
                     .unwrap();
@@ -6599,11 +6727,9 @@ pub(crate) fn ensure_bridge(app: &AppState) {
                         });
                     }
                     #[cfg(test)]
-                    tests::observe_retries(&retries.0);
+                    tests::observe_retries(&retries.0, retries.any_due());
                     #[cfg(test)]
-                    if active.is_empty() {
-                        tests::bridge_scan_done();
-                    }
+                    tests::bridge_loop_pass(active.is_empty());
                     // Keep intake open for other chats even when a single destination
                     // has many queued references. Compact stale hints, not live work.
                     if queue.added_since_compaction >= BRIDGE_COMPACT_INTERVAL {
