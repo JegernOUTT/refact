@@ -758,7 +758,11 @@ mod tests {
         use crate::scheduler::CronStore;
 
         let (gcx, router, dir) = fixture(false).await;
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+        // Canonical like every project root in production: the durable store opens a root one
+        // component at a time without following symlinks, so a temp dir under a symlink
+        // (macOS's `/var` -> `/private/var`) fails with ENOTDIR.
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
         let signals = local_signals();
         let mut bumps = signals.automation.subscribe();
         let opens = FailingOpens::new(&gcx);
@@ -784,7 +788,7 @@ mod tests {
             true,
             1,
         );
-        crate::scheduler::JsonFileCronStore::new(dir.path())
+        crate::scheduler::JsonFileCronStore::new(&root)
             .unwrap()
             .add(job)
             .await
