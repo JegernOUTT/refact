@@ -115,6 +115,7 @@ pub(crate) fn auth_policy(state: &DaemonState) -> crate::daemon::auth::DaemonAut
 
 pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
     let policy = auth_policy(&state);
+    let requests = state.requests_in_flight.clone();
     let control = Router::new()
         .merge(runtime_routes::routes())
         .merge(crate::daemon::console::routes(state.clone()))
@@ -278,7 +279,103 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
                         .unwrap_or(false)
                 })),
         )
+        .layer(middleware::from_fn(move |req, next| {
+            count_in_flight(requests.clone(), req, next)
+        }))
         .with_state((state, port))
+}
+
+/// The requests the daemon's server is handling, each counted from routing until its response
+/// body has been sent or dropped. A shutdown waits for these, not for connections: hyper's
+/// graceful shutdown also waits for a connection that has not sent its first request (an HTTP/1
+/// connection starts busy, not idle), which a racing HTTP client pool or a browser's preconnect
+/// leaves open for as long as it likes.
+#[derive(Default)]
+pub(crate) struct RequestsInFlight {
+    count: std::sync::atomic::AtomicUsize,
+    finished: tokio::sync::Notify,
+}
+
+impl RequestsInFlight {
+    fn begin(self: &Arc<Self>) -> RequestInFlight {
+        self.count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        RequestInFlight(self.clone())
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Resolves once no request is in flight.
+    pub(crate) async fn idle(&self) {
+        loop {
+            let finished = self.finished.notified();
+            tokio::pin!(finished);
+            finished.as_mut().enable();
+            if self.count() == 0 {
+                return;
+            }
+            finished.await;
+        }
+    }
+}
+
+struct RequestInFlight(Arc<RequestsInFlight>);
+
+impl Drop for RequestInFlight {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            self.0.finished.notify_waiters();
+        }
+    }
+}
+
+/// A response body that keeps its request counted in flight until it has been sent or dropped.
+struct CountedBody {
+    body: axum::body::BoxBody,
+    _in_flight: RequestInFlight,
+}
+
+impl axum::body::HttpBody for CountedBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_data(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Self::Data, Self::Error>>> {
+        std::pin::Pin::new(&mut self.body).poll_data(cx)
+    }
+
+    fn poll_trailers(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Option<HeaderMap>, Self::Error>> {
+        std::pin::Pin::new(&mut self.body).poll_trailers(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+async fn count_in_flight<B>(
+    requests: Arc<RequestsInFlight>,
+    request: axum::http::Request<B>,
+    next: middleware::Next<B>,
+) -> Response {
+    let in_flight = requests.begin();
+    next.run(request).await.map(|body| {
+        axum::body::boxed(CountedBody {
+            body,
+            _in_flight: in_flight,
+        })
+    })
 }
 
 pub(super) fn prepare(
@@ -1690,6 +1787,55 @@ mod tests {
     use super::*;
     use crate::daemon::events::EventBus;
     use crate::daemon::projects::ProjectRegistry;
+
+    #[tokio::test]
+    async fn a_request_stays_in_flight_until_its_response_body_is_done() {
+        use tower::ServiceExt;
+
+        let requests = Arc::new(RequestsInFlight::default());
+        let (frames, mut receiver) = tokio::sync::mpsc::channel::<&'static str>(1);
+        let receiver = Arc::new(std::sync::Mutex::new(Some(async_stream::stream! {
+            while let Some(frame) = receiver.recv().await {
+                yield Ok::<_, std::io::Error>(axum::body::Bytes::from(frame));
+            }
+        })));
+        let router = Router::new()
+            .route(
+                "/stream",
+                get(move || {
+                    let stream = receiver.lock().unwrap().take().unwrap();
+                    async move { axum::body::StreamBody::new(stream) }
+                }),
+            )
+            .route("/plain", get(|| async { "done" }))
+            .layer(middleware::from_fn({
+                let requests = requests.clone();
+                move |req, next| count_in_flight(requests.clone(), req, next)
+            }));
+        let request = |uri: &str| {
+            axum::http::Request::builder()
+                .uri(uri)
+                .body(hyper::Body::empty())
+                .unwrap()
+        };
+
+        let response = router.clone().oneshot(request("/stream")).await.unwrap();
+        assert_eq!(requests.count(), 1);
+        let idle = requests.idle();
+        tokio::pin!(idle);
+        assert!(futures::poll!(idle.as_mut()).is_pending());
+        frames.send("frame").await.unwrap();
+        drop(frames);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(body, "frame");
+        assert_eq!(requests.count(), 0);
+        idle.await;
+
+        let response = router.clone().oneshot(request("/plain")).await.unwrap();
+        assert_eq!(requests.count(), 1);
+        drop(response);
+        assert_eq!(requests.count(), 0);
+    }
 
     #[tokio::test]
     async fn rest_project_logs_are_root_only_and_follow_the_registered_owner() {

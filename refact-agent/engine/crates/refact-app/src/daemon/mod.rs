@@ -299,10 +299,32 @@ pub(crate) async fn run_daemon_entry_with_paths(
             state.supervisor.stop_all().await;
             tracing::info!("daemon shutdown: workers stopped in {:?}", stage.elapsed());
             workers_stopped = true;
-            tracing::info!("daemon shutdown: server drain started (up to {DAEMON_SHUTDOWN_DRAIN:?})");
+            tracing::info!(
+                "daemon shutdown: server drain started (up to {DAEMON_SHUTDOWN_DRAIN:?}; {} request(s) in flight)",
+                state.requests_in_flight.count()
+            );
             let stage = std::time::Instant::now();
-            match tokio::time::timeout(DAEMON_SHUTDOWN_DRAIN, &mut server_task).await {
-                Ok(joined) => match joined {
+            // The drain waits for the requests in flight, not for every connection: hyper's
+            // graceful shutdown also waits for a connection that has not sent a request yet.
+            let drained = tokio::time::timeout(DAEMON_SHUTDOWN_DRAIN, async {
+                tokio::select! {
+                    biased;
+                    joined = &mut server_task => Some(joined),
+                    _ = state.requests_in_flight.idle() => None,
+                }
+            })
+            .await;
+            match drained {
+                Ok(None) => {
+                    tracing::info!(
+                        "daemon shutdown: server drained in {:?}; no request in flight, so the connections still open are not waited for",
+                        stage.elapsed()
+                    );
+                    server_task.abort();
+                    let _ = server_task.await;
+                    stopped_payload = serde_json::json!({"reason": reason.clone()});
+                }
+                Ok(Some(joined)) => match joined {
                     Ok(Ok(())) => {
                         tracing::info!("daemon shutdown: server drained in {:?}", stage.elapsed());
                         stopped_payload = serde_json::json!({"reason": reason.clone()});
@@ -610,6 +632,60 @@ mod tests {
         assert!(response.status().is_success());
         assert_eq!(task.await.unwrap(), 0);
         assert!(!paths.daemon_json_path.exists());
+    }
+
+    /// A shutdown drains the server once no request is in flight: neither an event-bus stream its
+    /// client holds open nor a connection that has not sent a request yet (as a racing HTTP
+    /// client pool or a browser's preconnect leaves behind) may hold the drain until its timeout,
+    /// and the stream ends in order, with its closing frame.
+    #[tokio::test]
+    async fn shutdown_drains_with_an_open_bus_stream_and_a_silent_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path());
+        let task_paths = paths.clone();
+        let task = tokio::spawn(async move { run_test_daemon(loopback_config(), task_paths).await });
+        let info = wait_for_info(&paths.daemon_json_path).await;
+        let client = reqwest::Client::new();
+        let mut bus = client
+            .get(format!("http://127.0.0.1:{}/daemon/v1/event-bus", info.port))
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        if let Some(token) = info.auth_token.as_deref() {
+            bus = bus.bearer_auth(token);
+        }
+        let mut bus = bus.send().await.unwrap();
+        assert!(bus.status().is_success());
+        let hello = bus.chunk().await.unwrap().expect("event-bus hello");
+        assert!(String::from_utf8_lossy(&hello).contains("hello"), "{hello:?}");
+        // Connected before the shutdown request's connection, so the server accepts it first.
+        let silent = tokio::net::TcpStream::connect(("127.0.0.1", info.port))
+            .await
+            .unwrap();
+        let response = client
+            .post(format!("http://127.0.0.1:{}/daemon/v1/shutdown", info.port))
+            .json(&serde_json::json!({"reason": "test"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(task.await.unwrap(), 0);
+        let events = std::fs::read_to_string(&paths.events_jsonl_path).unwrap();
+        assert!(!events.contains("daemon_shutdown_forced"), "{events}");
+        let stopped = events
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|event| event["kind"] == "daemon_stopped")
+            .expect("daemon_stopped event");
+        assert_eq!(stopped["payload"], serde_json::json!({"reason": "test"}));
+        let mut tail = Vec::new();
+        while let Some(chunk) = bus.chunk().await.unwrap() {
+            tail.extend_from_slice(&chunk);
+        }
+        let tail = String::from_utf8(tail).unwrap();
+        assert!(
+            tail.contains(r#""type":"closing""#) && tail.contains(r#""code":"shutdown""#),
+            "{tail}"
+        );
+        drop(silent);
     }
 
     #[tokio::test(start_paused = true)]
