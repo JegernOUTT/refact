@@ -2264,7 +2264,7 @@ async fn python_action(
 #[tokio::test]
 async fn python_recovery_cancels_only_the_active_run_in_its_chat() {
     let (_dir, app, ccx) = fixture().await;
-    let workspace = PythonWorkspace::for_chat(&app, "python-test").await.unwrap();
+    PythonWorkspace::for_chat(&app, "python-test").await.unwrap();
     let other = app.python_tool.register_run("other-chat", "same-id", "unrelated");
     let other_cancel = other.cancellation_token();
     let root = crate::files_correction::get_active_project_path(app.gcx.clone()).await.unwrap();

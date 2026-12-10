@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
-    Mutex, OnceLock, TryLockError,
+    Mutex, OnceLock,
 };
 use std::time::Duration;
 use tokio::sync::watch;
@@ -205,12 +205,13 @@ impl RecoveryBudget {
         self.check()?;
         self.charge_send()
     }
+    #[cfg(test)]
     pub fn try_reserve_send(&self) -> Result<u32, String> {
         self.check_cancelled()?;
         let _gate = match self.deadline_gate.try_lock() {
             Ok(gate) => gate,
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(TryLockError::WouldBlock) => return Err("Recovery deadline busy".into()),
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err("Recovery deadline busy".into()),
         };
         self.check_cancelled()?;
         Self::check_deadline(self.deadline_remaining())?;

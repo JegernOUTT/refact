@@ -242,16 +242,6 @@ pub const DOCUMENT_RESERVED_NAMESPACES: &[&str] = &[
     "supervision_mandates",
     "supervision_links",
 ];
-pub fn document_namespace_class(namespace: &str) -> &'static str {
-    if namespace == "editorial" {
-        "current_aggregate_with_material_history"
-    } else if DOCUMENT_RESERVED_NAMESPACES.contains(&namespace) {
-        "native_reserved_or_ordinary"
-    } else {
-        "ordinary_admission"
-    }
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub struct DocumentGrowthSummary {
     pub snapshot: PolicySnapshot,

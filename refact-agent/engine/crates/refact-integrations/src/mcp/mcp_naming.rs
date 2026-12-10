@@ -21,15 +21,6 @@ pub fn detect_transport(config_name: &str) -> String {
     "stdio".to_string()
 }
 
-pub fn shorten_config_name(yaml_stem: &str) -> String {
-    for (_transport, prefix) in MCP_TRANSPORT_PREFIXES {
-        if let Some(stripped) = yaml_stem.strip_prefix(prefix) {
-            return format!("mcp_{}", stripped);
-        }
-    }
-    yaml_stem.to_string()
-}
-
 pub fn validate_config_filename(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("config name must not be empty".to_string());

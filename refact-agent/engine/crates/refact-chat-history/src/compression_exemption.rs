@@ -16,14 +16,6 @@ pub fn event_subkind(msg: &ChatMessage) -> Option<&str> {
         .and_then(|subkind| subkind.as_str())
 }
 
-pub fn event_source(msg: &ChatMessage) -> &str {
-    msg.extra
-        .get("event")
-        .and_then(|event| event.get("source"))
-        .and_then(|source| source.as_str())
-        .unwrap_or("unknown")
-}
-
 pub fn exemption_for(msg: &ChatMessage) -> CompressionExemption {
     if matches!(msg.role.as_str(), "plan" | "goal") {
         return CompressionExemption::Never;

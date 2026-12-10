@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use serde_json::Value;
 use tokenizers::Tokenizer;
 use tracing::warn;
 
@@ -30,7 +29,8 @@ impl FinishReason {
         }
     }
 
-    pub fn from_json_val(json: &Value) -> Result<FinishReason, String> {
+    #[cfg(test)]
+    pub fn from_json_val(json: &serde_json::Value) -> Result<FinishReason, String> {
         if json.is_null() {
             return Ok(FinishReason::None);
         }
@@ -50,10 +50,11 @@ impl FinishReason {
         }
     }
 
-    pub fn to_json_val(&self) -> Value {
+    #[cfg(test)]
+    pub fn to_json_val(&self) -> serde_json::Value {
         match self {
-            FinishReason::None => Value::Null,
-            _ => Value::String(self.to_string()),
+            FinishReason::None => serde_json::Value::Null,
+            _ => serde_json::Value::String(self.to_string()),
         }
     }
 

@@ -8,7 +8,6 @@ use crate::{app_state::AppState, chat::types::ChatSession, custom_error::Scratch
 
 // moved to crate::chat::native_decisions
 #[doc(hidden)]
-#[allow(unused_imports)]
 pub(crate) use crate::chat::native_decisions::{
     native_engine_identity, request_identity, source_version, validate_native_approval,
 };

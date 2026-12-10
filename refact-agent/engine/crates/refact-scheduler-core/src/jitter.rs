@@ -34,6 +34,7 @@ pub fn jitter_frac(task_id: &str) -> f64 {
     mantissa as f64 / (1_u64 << 53) as f64
 }
 
+#[cfg(test)]
 pub fn jittered_next_run_ms(
     expr: &str,
     from_ms: u64,
@@ -68,6 +69,7 @@ pub fn jittered_next_run_ms_for<T: ScheduleTarget + ?Sized>(
     Some(t1 + jitter)
 }
 
+#[cfg(test)]
 pub fn one_shot_jittered_next_run_ms(
     expr: &str,
     from_ms: u64,

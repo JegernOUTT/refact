@@ -66,10 +66,6 @@ Smoke tested: user classes and methods, f-strings, list comprehensions, try/exce
 
 Both crates are workspace members, internal version 0.1.0. `tests/monty_smoke.rs` is Cargo-auto-discovered. `tools/bump_release_version.py` automatically exempts internal 0.1.0 crates, so no registration is needed. `tools/dev/ci_test_inventory.json` and `tools/dev/ci_tests.py` do not exist in this checkout; no deny configuration was found. No files outside the assigned targets were modified.
 
-## Optional static type checking: lock compatibility
-
-The workspace uses Monty 1.7.0. For the optional `typecheck` feature, the lockfile keeps `salsa`, `salsa-macros`, and `salsa-macro-rules` at 0.28.5, matching the published Monty typechecker lockfile. Cargo can otherwise resolve 0.28.7, which fails to compile `ty_python_core` 0.0.21 because the Salsa macro supplies an additional closure argument.
-
 ## Machine/build facts
 
 Observed 32 logical CPUs; 125GiB RAM (60GiB available at measurement), 127GiB swap; worktree and `~/.cache` share `/dev/nvme1n1p1`, 1.8TiB total, 56GiB free (97% used). `tools/dev/setup-cache.sh --status`: effective rustc-wrapper unset; incremental unset; sccache executable exists but is not enabled. No cache-hit/daemon claim is made.

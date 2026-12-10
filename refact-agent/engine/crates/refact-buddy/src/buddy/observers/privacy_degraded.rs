@@ -9,8 +9,6 @@ use crate::buddy::types::BuddyThreadMeta;
 use crate::call_validation::ChatMessage;
 use crate::global_context::GlobalContext;
 
-static PRIVACY_DEGRADED_WARNING_CREATED: AtomicBool = AtomicBool::new(false);
-
 fn warning_text(reason: &str) -> String {
     let reason = crate::buddy::actor::redact_sensitive(reason);
     let reason = crate::llm::safe_truncate(reason.trim(), 500);
@@ -114,14 +112,6 @@ async fn warn_once_with_flag(
         return None;
     }
     Some(create_warning_chat(gcx, reason).await)
-}
-
-pub async fn warn_once(gcx: Arc<GlobalContext>, reason: &str) {
-    if let Some(Err(error)) =
-        warn_once_with_flag(gcx, reason, &PRIVACY_DEGRADED_WARNING_CREATED).await
-    {
-        tracing::warn!("failed to create privacy degraded Buddy chat: {error}");
-    }
 }
 
 #[cfg(test)]

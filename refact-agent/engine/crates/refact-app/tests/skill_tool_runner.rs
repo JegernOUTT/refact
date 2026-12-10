@@ -94,6 +94,14 @@ fn engine_program() -> Result<PathBuf, SkillToolError> {
     Ok(PathBuf::from(env!("CARGO_BIN_EXE_refact-lsp")))
 }
 
+#[test]
+fn source_errors_show_their_detail_verbatim() {
+    assert_eq!(
+        SkillToolError::Source("the skill source changed".into()).to_string(),
+        "the skill source changed"
+    );
+}
+
 #[tokio::test]
 async fn verified_inventory_is_qualified_and_revocable() {
     let fixture = Fixture::new(SOURCE);

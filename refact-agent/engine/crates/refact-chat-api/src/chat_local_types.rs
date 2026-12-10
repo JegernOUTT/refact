@@ -195,10 +195,3 @@ pub fn is_segment_summary(message: &ChatMessage) -> bool {
         .and_then(|value| value.as_str())
         == Some(SEGMENT_SUMMARY_KIND)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use refact_core::chat_types::ChatContent;
-    use serde_json::json;
-}

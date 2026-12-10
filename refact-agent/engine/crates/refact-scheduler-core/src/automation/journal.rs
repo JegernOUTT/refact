@@ -547,23 +547,7 @@ impl AutomationJournal {
         }
         Ok(())
     }
-    pub fn remove_legacy_job(&self, id: &str) -> Result<bool, String> {
-        self.owner_epoch_for_write()?;
-        if self.observer {
-            return Err("read-only automation observer".into());
-        }
-        let _gate = self.catalog_gate.lock().map_err(err)?;
-        let mut doc = self.catalog.read()?;
-        let before = doc.legacy_jobs.len();
-        doc.legacy_jobs.retain(|job| job.id != id);
-        if before != doc.legacy_jobs.len() {
-            self.commit_legacy_jobs(doc.revision, doc.legacy_jobs)?;
-        }
-        Ok(self
-            .write_execute("DELETE FROM cron_jobs WHERE id=?1", [id])
-            .map_err(err)?
-            > 0)
-    }
+    #[cfg(test)]
     pub fn claim_run(
         &self,
         job_id: &str,
@@ -1079,6 +1063,7 @@ impl AutomationJournal {
         Ok(changed > 0)
     }
     /// Cheap per-definition status, including failures whose payload aged out.
+    #[cfg(test)]
     pub fn failed_delivery_count_for_definition(&self, id: &str) -> Result<usize, String> {
         identifier(id)?;
         self.db()?
@@ -1090,6 +1075,7 @@ impl AutomationJournal {
             .map_err(err)
     }
     /// Bounded metadata-only operator inspection; no delivery payload is exposed.
+    #[cfg(test)]
     pub fn failed_deliveries(&self, limit: usize) -> Result<Vec<FailedDelivery>, String> {
         let db = self.db()?;
         let mut stmt = db.prepare("SELECT event_seq,target,attempts,failed_definition,EXISTS(SELECT 1 FROM events WHERE seq=outbox.event_seq) FROM outbox WHERE failed=1 ORDER BY event_seq DESC,target LIMIT ?1").map_err(err)?;
@@ -1109,6 +1095,7 @@ impl AutomationJournal {
     /// Host-operator-only recovery of one exact dead letter. Requires retained
     /// payload; callers must revalidate current target authority at delivery.
     /// This resets only delivery budget and never replays the original action.
+    #[cfg(test)]
     pub fn retry_failed_delivery(
         &self,
         id: i64,
@@ -1131,6 +1118,7 @@ impl AutomationJournal {
         self.check_owner(Some(&claim.owner_epoch))?;
         self.db()?.query_row("SELECT seq FROM events WHERE app='cron' AND source=?1 AND event_id=?2 AND digest=?3",params![claim.job_id,claim.run_id,claim.config_digest],|r|r.get(0)).optional().map_err(err)
     }
+    #[cfg(test)]
     pub fn enqueue_run_delivery(
         &self,
         claim: &RunClaim,
@@ -1183,9 +1171,6 @@ impl AutomationJournal {
                 |r| r.get(0),
             )
             .map_err(err)?)
-    }
-    pub fn migration_complete(&self) -> Result<bool, String> {
-        self.legacy_authority_retired()
     }
     /// Import is SQL-idempotent. The caller must retain the exclusive project lease.
     /// Rename the legacy authority before SQL import; a crash resumes from the backup.
@@ -1469,6 +1454,7 @@ impl AutomationJournal {
         all.truncate(limit.min(256));
         Ok(all)
     }
+    #[cfg(test)]
     pub fn wake_summary(&self) -> Result<WakeSummary, String> {
         self.wake_summary_in_timezone(chrono_tz::UTC)
     }
@@ -1481,6 +1467,7 @@ impl AutomationJournal {
             tz,
         )
     }
+    #[cfg(test)]
     pub fn wake_summary_at(&self, now_ms: u64) -> Result<WakeSummary, String> {
         self.wake_summary_at_in_timezone(now_ms, chrono_tz::UTC)
     }

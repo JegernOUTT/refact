@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::app_state::AppState;
 use crate::call_validation::{ChatMessage, ChatToolCall, ChatToolFunction};
 use crate::chat::tools::{execute_tools, ExecuteToolsOptions};

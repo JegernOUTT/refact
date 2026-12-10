@@ -53,6 +53,7 @@ pub fn parse_tree(lang: &str, text: &str) -> Option<tree_sitter::Tree> {
     }
 }
 
+#[cfg(test)]
 pub fn resolve_refs(refs: &[RawRef], resolver: &Resolver) -> Vec<Edge> {
     refs.iter()
         .filter_map(|r| {

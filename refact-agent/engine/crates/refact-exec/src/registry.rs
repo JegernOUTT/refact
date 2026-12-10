@@ -112,6 +112,7 @@ impl TestProcessRuntime {
         ));
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn fill_control_channel(&self) -> usize {
         let count = self.control_tx.max_capacity();
         assert_eq!(self.control_tx.capacity(), count);
@@ -138,6 +139,7 @@ impl TestProcessRuntime {
         count
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn drain_control_fillers(&mut self, count: usize) {
         for _ in 0..count {
             assert!(matches!(
@@ -152,6 +154,7 @@ impl TestProcessRuntime {
         self.assert_no_command();
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn acknowledge_kill(&mut self) {
         let Some(ExecProcessCommand::Kill {
             response,
@@ -163,6 +166,7 @@ impl TestProcessRuntime {
         let _ = response.send(result);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn lose_kill_acknowledgement(&mut self) {
         let Some(ExecProcessCommand::Kill {
             response,
@@ -868,33 +872,6 @@ impl ExecRegistry {
         snapshot
     }
 
-    pub async fn register_new(
-        &self,
-        meta: ExecProcessMeta,
-        transcript_limit_bytes: usize,
-    ) -> Result<ExecProcessSnapshot, String> {
-        let process_id = meta.process_id.clone();
-        let record =
-            ExecProcessRecord::new(meta, transcript_limit_bytes, false, self.spill_root.as_deref());
-        let snapshot = record.snapshot.clone();
-        let mut records = self.records.lock().await;
-        match records.get(&process_id) {
-            Some(existing) if !existing.snapshot.status.is_terminal() => {
-                return Err(format!("process already exists: {process_id}"));
-            }
-            Some(existing) if existing.child.is_some() => {
-                return Err(format!("process already exists: {process_id}"));
-            }
-            Some(existing) if existing.runtime.is_some() => {
-                return Err(format!("process already exists: {process_id}"));
-            }
-            Some(_) | None => {}
-        }
-        records.insert(process_id, record);
-        self.bump_revision();
-        Ok(snapshot)
-    }
-
     pub(crate) async fn register_new_with_runtime(
         &self,
         meta: ExecProcessMeta,
@@ -1424,6 +1401,7 @@ impl ExecRegistry {
         self.set_status(process_id, ExecStatus::Running).await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn mark_exited(
         &self,
         process_id: &ExecProcessId,
@@ -1459,6 +1437,7 @@ impl ExecRegistry {
         self.set_status(process_id, ExecStatus::Killed).await
     }
 
+    #[cfg(test)]
     pub async fn mark_timed_out(
         &self,
         process_id: &ExecProcessId,

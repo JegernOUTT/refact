@@ -32,6 +32,35 @@ fn resolves_package_stable_and_suffix_versions() {
 }
 
 #[test]
+fn package_version_reads_only_the_package_table() {
+    let manifest = "[workspace]\nversion = \"0.0.1\"\n[package]\nname = \"probe\"\nversion = '8.7.0'\n[dependencies]\nversion = \"9\"\n";
+    assert_eq!(
+        runtime_version::package_version(manifest).as_deref(),
+        Some("8.7.0")
+    );
+    assert_eq!(
+        runtime_version::package_version("[package]\nversion = 8\n"),
+        None
+    );
+    assert_eq!(
+        runtime_version::package_version("[dependencies]\nversion = \"9\"\n"),
+        None
+    );
+}
+
+#[test]
+fn emit_resolves_the_manifest_version_like_the_build_script() {
+    let scratch = tempfile::tempdir().unwrap();
+    let manifest = scratch.path().join("Cargo.toml");
+    std::fs::write(&manifest, "[package]\nname = \"probe\"\nversion = \"8.7.0\"\n").unwrap();
+    let expected = runtime_version::resolve(
+        "8.7.0",
+        std::env::var("REFACT_BUILD_VERSION").ok().as_deref(),
+    );
+    assert_eq!(Ok(runtime_version::emit(&manifest)), expected);
+}
+
+#[test]
 fn runtime_identity_consumers_agree() {
     let version = refact_lsp::version::VERSION;
     assert_eq!(

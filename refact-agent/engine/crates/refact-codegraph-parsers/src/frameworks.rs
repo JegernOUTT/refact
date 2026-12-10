@@ -22,13 +22,6 @@ impl FrameworkRegistry {
         self.detectors.push(detector);
     }
 
-    pub fn detect_all(&self, symbols: &[SymbolNode], source: &str) -> Vec<Edge> {
-        self.detectors
-            .iter()
-            .flat_map(|d| d.detect_routes(symbols, source))
-            .collect()
-    }
-
     pub fn len(&self) -> usize {
         self.detectors.len()
     }

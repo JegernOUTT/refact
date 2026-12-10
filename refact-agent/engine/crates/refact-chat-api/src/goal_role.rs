@@ -194,18 +194,6 @@ pub fn project_current_goal<S: GoalRoleSession + ?Sized>(
     ))
 }
 
-pub fn goal_history<S: GoalRoleSession + ?Sized>(session: &S) -> Vec<&ChatMessage> {
-    let mut goals: Vec<_> = versioned_goals(session).collect();
-    goals.sort_by(
-        |(left_index, left_version, _), (right_index, right_version, _)| {
-            right_version
-                .cmp(left_version)
-                .then_with(|| right_index.cmp(left_index))
-        },
-    );
-    goals.into_iter().map(|(_, _, message)| message).collect()
-}
-
 pub fn versioned_goals<'a, S: GoalRoleSession + ?Sized>(
     session: &'a S,
 ) -> impl Iterator<Item = (usize, u32, &'a ChatMessage)> + 'a {
@@ -476,7 +464,6 @@ pub fn current_goal_plan(
 mod tests {
     use super::*;
     use crate::{ChatEvent, EventEnvelope};
-    use refact_core::chat_types::ChatContent;
 
     #[derive(Default)]
     struct TestSession {

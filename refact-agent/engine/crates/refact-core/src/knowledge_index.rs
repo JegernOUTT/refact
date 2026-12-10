@@ -329,10 +329,6 @@ impl KnowledgeIndex {
         out
     }
 
-    pub fn add_card(&mut self, card: KnowledgeCard) {
-        self.add_card_with_content(card, None);
-    }
-
     pub fn add_card_with_content(&mut self, card: KnowledgeCard, content: Option<&str>) {
         self.by_path.insert(card.file_path.clone(), card.clone());
         for filename in &card.filenames {

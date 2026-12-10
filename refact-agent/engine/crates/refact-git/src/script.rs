@@ -14,8 +14,6 @@ use crate::read::{
 };
 
 pub const SUBCOMMANDS: &[&str] = &["status", "diff", "log", "show", "branches"];
-/// Keyword names the kernel gives the leading positional arguments of `git(...)`.
-pub const POSITIONAL: &[&str] = &["subcommand", "#1", "#2"];
 pub const MAX_DIFF_FILES: usize = 300;
 pub const MAX_FILE_PATCH_BYTES: usize = 64 * 1024;
 pub const MAX_TOTAL_PATCH_BYTES: usize = 512 * 1024;

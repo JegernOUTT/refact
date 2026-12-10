@@ -67,14 +67,6 @@ pub struct UserErrorInfo {
 }
 
 pub const MAX_LLM_RETRY_ATTEMPTS: usize = 5;
-pub const LLM_RETRY_DELAYS: [Duration; MAX_LLM_RETRY_ATTEMPTS] = [
-    Duration::from_secs(5),
-    Duration::from_secs(15),
-    Duration::from_secs(45),
-    Duration::from_secs(120),
-    Duration::from_secs(300),
-];
-
 const NON_RETRYABLE_STATUS_CODES: &[&str] = &[
     "400", "401", "402", "403", "404", "405", "409", "413", "415", "422", "423", "424", "426",
     "451",
@@ -771,13 +763,6 @@ pub fn should_retry_llm_error(error: &str, retry_attempt: usize, abort_flag: &At
     classify_llm_error_for_retry(error).is_retryable_transient()
         && retry_attempt < MAX_LLM_RETRY_ATTEMPTS
         && !abort_flag.load(Ordering::SeqCst)
-}
-
-pub fn retry_delay_for_attempt(retry_attempt: usize) -> Duration {
-    LLM_RETRY_DELAYS
-        .get(retry_attempt)
-        .copied()
-        .unwrap_or_else(|| *LLM_RETRY_DELAYS.last().unwrap())
 }
 
 pub async fn sleep_or_abort(delay: Duration, abort: &tokio_util::sync::CancellationToken) -> bool {

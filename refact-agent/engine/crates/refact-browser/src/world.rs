@@ -864,38 +864,6 @@ impl WorldManager {
         Ok(result.result.value.unwrap_or(Value::Null))
     }
 
-    pub(crate) fn eval_project_stream_metadata(
-        &self,
-        tab: &Tab,
-        frame_id: &str,
-        expression: &str,
-    ) -> Option<Value> {
-        let context_id = self.utility_world_for_frame(tab, frame_id).ok()?;
-        let unique_id =
-            self.utility_context_unique_id(tab.get_target_id(), frame_id, context_id)?;
-        let result = tab
-            .call_method(Runtime::CallFunctionOn {
-                function_declaration: format!("function() {{ return {expression}; }}"),
-                object_id: None,
-                arguments: None,
-                silent: Some(true),
-                return_by_value: Some(true),
-                generate_preview: None,
-                user_gesture: None,
-                await_promise: Some(false),
-                execution_context_id: None,
-                object_group: None,
-                throw_on_side_effect: None,
-                unique_context_id: Some(unique_id),
-                serialization_options: None,
-            })
-            .ok()?;
-        if result.exception_details.is_some() {
-            return None;
-        }
-        result.result.value
-    }
-
     pub fn call_injected(&self, tab: &Tab, method: &str, args: Value) -> Result<Value, String> {
         if !args.is_array() {
             return Err("Injected call arguments must be a JSON array".to_string());
@@ -1839,6 +1807,7 @@ impl WorldManager {
         }
     }
 
+    #[cfg(test)]
     fn utility_context_unique_id(
         &self,
         target_id: &str,

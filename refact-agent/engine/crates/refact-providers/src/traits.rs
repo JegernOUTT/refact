@@ -50,20 +50,13 @@ pub trait ProviderTrait: Send + Sync {
         self.name()
     }
 
-    #[allow(dead_code)]
     fn as_any(&self) -> &dyn Any;
 
-    #[allow(dead_code)]
     fn as_any_mut(&mut self) -> &mut dyn Any;
 
     fn clone_box(&self) -> Box<dyn ProviderTrait>;
 
     fn default_wire_format(&self) -> WireFormat;
-
-    #[allow(dead_code)]
-    fn supported_wire_formats(&self) -> Vec<WireFormat> {
-        vec![self.default_wire_format()]
-    }
 
     fn model_filter_regex(&self) -> Option<&'static str>;
 

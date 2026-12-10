@@ -477,7 +477,7 @@ pub fn observe_daemon_gui(binding: &GuiOwnerBinding) -> Result<serde_json::Value
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct LinuxRuntimeSnapshot {
+pub struct LinuxRuntimeSnapshot {
     pub arch: String,
     pub interpreter: String,
     pub kernel_release: String,
@@ -487,7 +487,7 @@ pub(crate) struct LinuxRuntimeSnapshot {
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct LinuxRuntimeFile {
+pub struct LinuxRuntimeFile {
     pub canonical_path: String,
     pub digest: String,
 }

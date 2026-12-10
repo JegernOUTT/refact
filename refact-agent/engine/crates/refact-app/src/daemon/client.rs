@@ -129,6 +129,7 @@ impl DaemonPingStatus {
         matches!(self, Self::Alive)
     }
 
+    #[cfg(test)]
     pub fn is_not_running(&self) -> bool {
         matches!(self, Self::NotRunning { .. })
     }
@@ -186,10 +187,6 @@ pub async fn ensure_daemon_running() -> Result<DaemonInfo, String> {
         return Ok(info);
     }
     ensure_daemon_running_with_starter(Some(uuid::Uuid::new_v4().to_string()), spawn_detached_daemon).await
-}
-
-pub async fn shutdown_for_upgrade_if_older(my_version: &str) -> Result<Option<DaemonInfo>, String> {
-    shutdown_for_upgrade_if_stale(my_version).await
 }
 
 pub async fn shutdown_for_upgrade_if_stale(my_version: &str) -> Result<Option<DaemonInfo>, String> {

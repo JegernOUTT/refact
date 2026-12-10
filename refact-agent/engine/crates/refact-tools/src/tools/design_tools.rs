@@ -828,17 +828,6 @@ pub fn parse_css_color_alpha(value: &str) -> Result<CssColor, String> {
     }
 }
 
-/// Opaque color for callers that compare pixels directly; fully transparent values are an
-/// error here because they have no color of their own — composite them with
-/// `composite_layers` instead.
-pub fn parse_css_color(value: &str) -> Result<Rgb, String> {
-    let color = parse_css_color_alpha(value)?;
-    if color.a <= 0.0 {
-        return Err(format!("color `{value}` is fully transparent"));
-    }
-    Ok(color.opaque())
-}
-
 fn relative_luminance(color: Rgb) -> f64 {
     fn channel(value: f64) -> f64 {
         let value = value / 255.0;
@@ -3143,18 +3132,6 @@ impl Tool for ToolVisualDiff {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn close(a: f64, b: f64) -> bool {
-        (a - b).abs() < 1.5
-    }
-
-    fn layer(background: &str, opacity: f64) -> RawContrastLayer {
-        RawContrastLayer {
-            background: background.to_string(),
-            opacity,
-            image: false,
-        }
-    }
 
     #[test]
     fn runtime_lookup_falls_back_past_the_regenerated_turn_chat_id() {

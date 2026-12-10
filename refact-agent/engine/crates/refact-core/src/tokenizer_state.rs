@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use tokenizers::Tokenizer;
@@ -22,7 +22,8 @@ impl TokenizerState {
         self.load_lock(TokenizerLoadKey::Model(model_id.to_string()))
     }
 
-    pub fn cache_lock(&self, path: &Path) -> Arc<AMutex<()>> {
+    #[cfg(test)]
+    pub fn cache_lock(&self, path: &std::path::Path) -> Arc<AMutex<()>> {
         self.load_lock(TokenizerLoadKey::Cache(path.to_path_buf()))
     }
 

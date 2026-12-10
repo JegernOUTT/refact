@@ -12,8 +12,6 @@ const MODE_TRANSITION_CONTEXT_BUDGET_PERCENT: usize = 30;
 const MODE_TRANSITION_FILES_BUDGET_PERCENT: usize = 70;
 const MODE_TRANSITION_MAX_IMAGES: usize = 8;
 
-pub const RECONSTRUCTION_PROVENANCE_KEY: &str = "reconstruction";
-
 lazy_static! {
     static ref MEMORY_PATH_REGEX: Regex = Regex::new(
         r"(?:^|[\s\n])(/[^\s]+\.refact/(?:knowledge|trajectories|tasks/[^/]+/memories)/[^\s\n,)]+\.(?:md|json))"

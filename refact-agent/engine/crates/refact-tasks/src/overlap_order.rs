@@ -104,6 +104,7 @@ pub struct WaveOrder {
 }
 
 impl WaveOrder {
+    #[cfg(test)]
     pub fn rank_of(&self, card_id: &str) -> Option<usize> {
         self.cards
             .iter()

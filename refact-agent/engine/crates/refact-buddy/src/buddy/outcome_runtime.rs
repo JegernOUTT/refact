@@ -512,23 +512,6 @@ impl OutcomeRuntime {
             .unwrap_or_default()
     }
 
-    pub(crate) async fn briefing_inputs(
-        &self,
-    ) -> Result<
-        (
-            Vec<super::types::BuddyOpportunity>,
-            Vec<super::receipts::BuddyReceipt>,
-        ),
-        OperatorStoreError,
-    > {
-        self.read(|store| {
-            let (opportunities, _) = super::legacy_work::projection_page(store, None, 200)?;
-            let receipts = super::legacy_work::latest_receipts(store, 10)?;
-            Ok((opportunities, receipts))
-        })
-        .await
-    }
-
     pub fn project(&self) -> ProjectIdentity {
         self.project.clone()
     }
@@ -1040,28 +1023,6 @@ impl OutcomeRuntime {
         })
         .await
         .map_err(|_| OperatorStoreError::Conflict("outcome writer task failed"))?
-    }
-
-    pub async fn checkpoint_and_finish(
-        &self,
-        start: WorkflowOutcomeStart,
-        checkpoint: WorkflowOutcomeCheckpoint,
-        terminal: WorkflowTerminal,
-    ) -> Result<Stored<RunOutcome>, OperatorStoreError> {
-        let run_id = start.run_id.clone();
-        let title = workflow_result_title(&workflow_display_title(&start.workflow), &terminal);
-        self.publish_report(
-            start,
-            title,
-            "The run ended with the recorded status and evidence.".into(),
-            checkpoint.evidence,
-            terminal,
-        )
-        .await
-        .map_err(|_| OperatorStoreError::Conflict("terminal report publication failed"))?;
-        self.get_run_outcome(run_id)
-            .await?
-            .ok_or(OperatorStoreError::Conflict("published run is unavailable"))
     }
 
     pub async fn publish_assessment(

@@ -459,51 +459,8 @@ mod tests {
     use super::*;
 
     use std::fs;
-    use std::io::{self, Write};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use std::time::SystemTime;
-    use tracing_subscriber::fmt::MakeWriter;
-
-    #[derive(Clone)]
-    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for SharedWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for SharedWriter {
-        type Writer = SharedWriter;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    struct RustLogGuard(Option<String>);
-
-    impl RustLogGuard {
-        fn set(value: &str) -> Self {
-            let previous = std::env::var("RUST_LOG").ok();
-            std::env::set_var("RUST_LOG", value);
-            Self(previous)
-        }
-    }
-
-    impl Drop for RustLogGuard {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(value) => std::env::set_var("RUST_LOG", value),
-                None => std::env::remove_var("RUST_LOG"),
-            }
-        }
-    }
 
     fn write_log(path: &Path, size: usize, age_secs: u64) {
         fs::write(path, vec![b'x'; size]).unwrap();

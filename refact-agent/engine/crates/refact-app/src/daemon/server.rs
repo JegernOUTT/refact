@@ -1437,6 +1437,7 @@ fn spawn_daemon_relaunch(state: &DaemonState) -> Result<(), String> {
         .map_err(|error| format!("spawn failed: {error}"))
 }
 
+#[cfg(not(test))]
 fn daemon_relaunch_command(executable: &std::path::Path) -> std::process::Command {
     let mut command = std::process::Command::new(executable);
     command

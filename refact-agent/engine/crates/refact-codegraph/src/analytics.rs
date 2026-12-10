@@ -27,13 +27,6 @@ impl GraphData {
     }
 }
 
-pub fn build_petgraph(
-    store: &Store,
-) -> Result<(DiGraph<i64, ()>, HashMap<i64, NodeIndex>), String> {
-    let data = GraphData::from_store(store)?;
-    Ok(build_petgraph_from_data(&data))
-}
-
 pub fn build_petgraph_from_data(data: &GraphData) -> (DiGraph<i64, ()>, HashMap<i64, NodeIndex>) {
     let mut g: DiGraph<i64, ()> = DiGraph::new();
     let mut idx: HashMap<i64, NodeIndex> = HashMap::new();
@@ -85,11 +78,6 @@ pub fn pagerank(g: &DiGraph<i64, ()>, damping: f64, iters: usize) -> HashMap<Nod
         std::mem::swap(&mut rank, &mut next);
     }
     g.node_indices().map(|i| (i, rank[i.index()])).collect()
-}
-
-pub fn betweenness_centrality(g: &DiGraph<i64, ()>) -> HashMap<NodeIndex, f64> {
-    let sources: Vec<NodeIndex> = g.node_indices().collect();
-    betweenness_centrality_for_sources(g, &sources, 1.0)
 }
 
 fn analytics_betweenness_centrality(g: &DiGraph<i64, ()>) -> HashMap<NodeIndex, f64> {
@@ -350,6 +338,7 @@ pub fn per_file_centrality(store: &Store, top_n: usize) -> Result<FileCentrality
         .truncated(top_n))
 }
 
+#[cfg(test)]
 pub fn compute_overview(store: &Store, top_n: usize) -> Result<GraphOverview, String> {
     Ok(compute_graph_analytics(store)?.overview.truncated(top_n))
 }

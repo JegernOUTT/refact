@@ -6,8 +6,6 @@ use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 use tokio::sync::Mutex as AMutex;
 
-#[cfg(test)]
-use crate::agents::registry::InboxMessage;
 use refact_core::chat_types::{PendingDelivery, PushMode};
 use crate::agents::types::BackgroundAgent;
 use crate::app_state::AppState;

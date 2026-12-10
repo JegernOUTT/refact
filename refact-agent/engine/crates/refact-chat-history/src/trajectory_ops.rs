@@ -1459,20 +1459,6 @@ mod tests {
         }
     }
 
-    fn make_plan_message() -> ChatMessage {
-        let mut extra = serde_json::Map::new();
-        extra.insert(
-            "plan".to_string(),
-            serde_json::json!({ "mode": "agent", "version": 1 }),
-        );
-        ChatMessage {
-            role: "plan".to_string(),
-            content: ChatContent::SimpleText("plan body".to_string()),
-            extra,
-            ..Default::default()
-        }
-    }
-
     #[test]
     fn report_insert_does_not_split_tool_pairs() {
         let messages = vec![
@@ -1623,14 +1609,6 @@ mod tests {
         }
     }
 
-    fn make_multi_context_file_msg(files: Vec<ContextFile>) -> ChatMessage {
-        ChatMessage {
-            role: "context_file".to_string(),
-            content: ChatContent::ContextFiles(files),
-            ..Default::default()
-        }
-    }
-
     fn make_assistant_with_tool_call(tool_call_id: &str, tool_name: &str) -> ChatMessage {
         ChatMessage {
             role: "assistant".to_string(),
@@ -1773,72 +1751,6 @@ mod tests {
         }
     }
 
-    fn make_v3_source_messages() -> Vec<ChatMessage> {
-        let mut assistant_source = make_assistant_msg("source answer");
-        assistant_source.message_id = "assistant-source".to_string();
-        let mut context_source = make_context_file_msg("src/ctx.rs", "ctx content");
-        context_source.message_id = "context-source".to_string();
-        vec![assistant_source, context_source]
-    }
-
-    fn make_v3_source_preserving_segment_summary_msg() -> ChatMessage {
-        let mut extra = serde_json::Map::new();
-        extra.insert(
-            "compression".to_string(),
-            serde_json::json!({
-                "schema_version": 3,
-                "kind": LLM_SEGMENT_SUMMARY_KIND,
-                "insert_mode": "source_preserving",
-                "source_hash": "source-hash",
-                "source_message_ids": ["assistant-source", "context-source", "plan-source"],
-                "summarized_source_message_ids": ["assistant-source", "context-source"],
-                "preserved_source_message_ids": ["plan-source"],
-                "created_at": "2026-06-04T00:00:00Z",
-                "summary_model": "test-model",
-            }),
-        );
-        extra.insert("unrelated".to_string(), serde_json::json!("strip me"));
-        ChatMessage {
-            role: "assistant".to_string(),
-            content: ChatContent::SimpleText("summary".to_string()),
-            summarization_tier: Some(LLM_SEGMENT_SUMMARY_KIND.to_string()),
-            extra,
-            ..Default::default()
-        }
-    }
-
-    fn make_v3_source_preserving_compression_report_msg() -> ChatMessage {
-        let mut extra = serde_json::Map::new();
-        extra.insert(
-            COMPRESSION_REPORT_EXTRA_KEY.to_string(),
-            serde_json::json!({
-                "schema_version": 3,
-                "kind": COMPRESSION_REPORT_KIND,
-                "compression_kind": LLM_SEGMENT_SUMMARY_KIND,
-                "insert_mode": "source_preserving",
-                "created_at": "2026-06-04T00:00:00Z",
-                "source_message_count": 2,
-                "source_message_ids": ["assistant-source", "context-source", "plan-source"],
-                "summarized_source_message_ids": ["assistant-source", "context-source"],
-                "preserved_source_message_ids": ["plan-source"],
-                "source_hash": "source-hash",
-                "summary_model": "test-model",
-                "tokens_before": 100,
-                "tokens_after": 20,
-                "estimated_tokens_saved": 80,
-                "reduction_percent": 80,
-            }),
-        );
-        extra.insert("unrelated".to_string(), serde_json::json!("strip me"));
-        ChatMessage {
-            role: COMPRESSION_REPORT_ROLE.to_string(),
-            content: ChatContent::SimpleText("visible report without summary body".to_string()),
-            summarization_tier: Some("tier1_llm".to_string()),
-            extra,
-            ..Default::default()
-        }
-    }
-
     fn make_assistant_with_extra() -> ChatMessage {
         let mut message = make_assistant_msg("response");
         message
@@ -1847,18 +1759,6 @@ mod tests {
         message
             .extra
             .insert("cache".to_string(), serde_json::json!(true));
-        message
-    }
-
-    fn make_assistant_with_non_summary_compression() -> ChatMessage {
-        let mut message = make_assistant_msg("response");
-        message.extra.insert(
-            "compression".to_string(),
-            serde_json::json!({
-                "kind": "other_compression",
-                "source_hash": "hash",
-            }),
-        );
         message
     }
 
@@ -1881,70 +1781,6 @@ mod tests {
         assert_eq!(
             message.extra["event"]["subkind"],
             serde_json::json!(subkind)
-        );
-        assert_eq!(message.extra.len(), 1);
-        assert!(!message.extra.contains_key("unrelated"));
-    }
-
-    fn assert_only_segment_summary_extra(message: &ChatMessage) {
-        assert_eq!(message.role, "assistant");
-        assert_eq!(
-            message.extra["compression"]["kind"],
-            serde_json::json!(LLM_SEGMENT_SUMMARY_KIND)
-        );
-        assert_eq!(message.extra["compression"]["summary_model"], "test-model");
-        assert_eq!(message.extra.len(), 1);
-        assert!(!message.extra.contains_key("unrelated"));
-    }
-
-    fn assert_v3_source_preserving_summary_metadata(message: &ChatMessage) {
-        assert_eq!(message.role, "assistant");
-        let metadata = &message.extra["compression"];
-        assert_eq!(metadata["schema_version"], serde_json::json!(3));
-        assert_eq!(
-            metadata["kind"],
-            serde_json::json!(LLM_SEGMENT_SUMMARY_KIND)
-        );
-        assert_eq!(
-            metadata["insert_mode"],
-            serde_json::json!("source_preserving")
-        );
-        assert_eq!(
-            metadata["summarized_source_message_ids"],
-            serde_json::json!(["assistant-source", "context-source"])
-        );
-        assert_eq!(
-            metadata["preserved_source_message_ids"],
-            serde_json::json!(["plan-source"])
-        );
-        assert_eq!(
-            metadata["created_at"],
-            serde_json::json!("2026-06-04T00:00:00Z")
-        );
-        assert_eq!(message.extra.len(), 1);
-        assert!(!message.extra.contains_key("unrelated"));
-    }
-
-    fn assert_v3_source_preserving_report_metadata(message: &ChatMessage) {
-        assert_eq!(message.role, COMPRESSION_REPORT_ROLE);
-        let metadata = &message.extra[COMPRESSION_REPORT_EXTRA_KEY];
-        assert_eq!(metadata["schema_version"], serde_json::json!(3));
-        assert_eq!(metadata["kind"], serde_json::json!(COMPRESSION_REPORT_KIND));
-        assert_eq!(
-            metadata["insert_mode"],
-            serde_json::json!("source_preserving")
-        );
-        assert_eq!(
-            metadata["summarized_source_message_ids"],
-            serde_json::json!(["assistant-source", "context-source"])
-        );
-        assert_eq!(
-            metadata["preserved_source_message_ids"],
-            serde_json::json!(["plan-source"])
-        );
-        assert_eq!(
-            metadata["created_at"],
-            serde_json::json!("2026-06-04T00:00:00Z")
         );
         assert_eq!(message.extra.len(), 1);
         assert!(!message.extra.contains_key("unrelated"));

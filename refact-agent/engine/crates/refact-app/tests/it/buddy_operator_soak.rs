@@ -197,7 +197,7 @@ fn fixed_spec_owner_admission_is_bounded_and_duplicate_safe() {
     use refact_buddy::buddy::operator_observability::DocumentGrowthPolicy;
     let root = tempfile::tempdir().unwrap();
     let project = identity(root.path());
-    let mut store = OperatorStore::open(root.path(), &project).unwrap();
+    let store = OperatorStore::open(root.path(), &project).unwrap();
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../../refact-buddy-core/tests/fixtures/operator_contract_v1.json"
     ))

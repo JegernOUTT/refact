@@ -205,12 +205,11 @@ async fn send_delivers_and_is_risky_for_autonomous_chats() {
     })
     .await;
     let s = target.lock().await;
-    let sent = s
+    assert!(s
         .messages
         .iter()
         .chain(s.pending_deliveries.iter().flat_map(|d| d.messages.iter()))
-        .find(|m| m.content.content_text_only() == "zone hello")
-        .unwrap();
+        .any(|m| m.content.content_text_only() == "zone hello"));
 }
 
 

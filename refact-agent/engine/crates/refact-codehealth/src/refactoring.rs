@@ -121,26 +121,6 @@ pub fn suggest_refactorings(lang: &str, text: &str) -> Vec<RefactoringSuggestion
     rank(suggestions)
 }
 
-pub fn break_cycle_suggestions(cycles: &[Vec<String>]) -> Vec<RefactoringSuggestion> {
-    rank(
-        cycles
-            .iter()
-            .filter(|cycle| cycle.len() >= 2)
-            .map(|cycle| RefactoringSuggestion {
-                kind: RefactoringKind::BreakCycle,
-                target: cycle.join(" -> "),
-                line: 1,
-                rationale: format!(
-                    "Dependency cycle across {} members; introduce an interface, invert one dependency, or extract shared code.",
-                    cycle.len()
-                ),
-                impact: cycle.len() as f64,
-                effort: String::new(),
-            })
-            .collect(),
-    )
-}
-
 pub fn rank(mut s: Vec<RefactoringSuggestion>) -> Vec<RefactoringSuggestion> {
     for suggestion in &mut s {
         suggestion.effort = if suggestion.impact >= 3.0 {

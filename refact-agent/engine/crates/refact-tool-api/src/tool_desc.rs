@@ -1,53 +1,14 @@
-use glob::Pattern;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::command_classify::extract_command_segments;
 use crate::command_rules::first_matching_rule;
 
-pub fn command_should_be_confirmed_by_user(
-    command: &String,
-    commands_need_confirmation_rules: &Vec<String>,
-) -> (bool, String) {
-    if let Some(rule) = commands_need_confirmation_rules.iter().find(|glob| {
-        let pattern = match Pattern::new(glob) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!("Invalid glob pattern '{}': {}", glob, e);
-                return false;
-            }
-        };
-        pattern.matches(&command)
-    }) {
-        return (true, rule.clone());
-    }
-    (false, "".to_string())
-}
-
 pub fn command_should_be_confirmed_by_user_segment_aware(
     command: &String,
     commands_need_confirmation_rules: &Vec<String>,
 ) -> (bool, String) {
     command_matches_rules_segment_aware(command, commands_need_confirmation_rules)
-}
-
-pub fn command_should_be_denied(
-    command: &String,
-    commands_deny_rules: &Vec<String>,
-) -> (bool, String) {
-    if let Some(rule) = commands_deny_rules.iter().find(|glob| {
-        let pattern = match Pattern::new(glob) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!("Invalid glob pattern '{}': {}", glob, e);
-                return false;
-            }
-        };
-        pattern.matches(&command)
-    }) {
-        return (true, rule.clone());
-    }
-    (false, "".to_string())
 }
 
 pub fn command_should_be_denied_segment_aware(

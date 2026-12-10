@@ -1496,43 +1496,6 @@ impl OperatorStore {
         })
     }
 
-    /// Latest retained receipt identities by source creation time, not import/change
-    /// sequence. Select only the current revision; undo/reimport must not duplicate
-    /// a receipt or make an old receipt look newly created. Public cursor paging
-    /// remains change-sequence based in list_documents.
-    pub(crate) fn latest_receipt_documents<T: DeserializeOwned>(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<Stored<T>>, OperatorStoreError> {
-        bounded(limit)?;
-        let mut statement = self.connection.prepare(
-            "SELECT d.payload,d.revision,d.change_seq FROM operator_documents d \
-             WHERE d.namespace='legacy_receipt' AND NOT EXISTS(\
-             SELECT 1 FROM operator_documents newer WHERE newer.namespace=d.namespace \
-             AND newer.id=d.id AND newer.revision>d.revision) \
-             ORDER BY julianday(json_extract(d.payload,'$.value.created_at')) DESC, \
-             json_extract(d.payload,'$.value.id') DESC LIMIT ?1",
-        )?;
-        let rows = statement.query_map(params![limit], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, u64>(1)?,
-                row.get::<_, u64>(2)?,
-            ))
-        })?;
-        let mut entries = Vec::new();
-        for row in rows {
-            let (payload, revision, change_seq) = row?;
-            self.validate_document(&payload)?;
-            entries.push(Stored {
-                value: decode(&payload)?,
-                revision,
-                change_seq,
-            });
-        }
-        Ok(entries)
-    }
-
     fn validate_document(&self, payload: &str) -> Result<(), OperatorStoreError> {
         let document: serde_json::Value = decode(payload)?;
         if document

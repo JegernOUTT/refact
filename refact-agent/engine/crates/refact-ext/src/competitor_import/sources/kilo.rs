@@ -8,17 +8,8 @@ use super::super::types::{
     Competitor, ConversionContext, ImportIssue, ImportKind, ImportPrivacyFilter, ImportScope,
     ImportStatus,
 };
-#[cfg(test)]
-use super::super::types::ImportSummary;
-#[cfg(test)]
-use super::super::writer::write_candidates;
 
 pub type KiloScan = OpenCodeScan;
-
-#[cfg(test)]
-pub fn scan_project_root(workspace_root: &Path) -> KiloScan {
-    scan_project_root_with_filter(workspace_root, &ImportPrivacyFilter::allow_all())
-}
 
 pub(crate) fn scan_project_root_with_filter(
     workspace_root: &Path,
@@ -81,21 +72,6 @@ pub(crate) fn scan_project_root_with_staging_and_filter(
     scan
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn scan_global_root(
-    home_dir: &Path,
-    config_root: &Path,
-    refact_config_root: &Path,
-) -> KiloScan {
-    scan_global_root_with_filter(
-        home_dir,
-        config_root,
-        refact_config_root,
-        &ImportPrivacyFilter::allow_all(),
-    )
-}
-
 pub(crate) fn scan_global_root_with_filter(
     home_dir: &Path,
     config_root: &Path,
@@ -107,20 +83,6 @@ pub(crate) fn scan_global_root_with_filter(
         .join("staging")
         .join("kilo");
     scan_global_root_with_staging_and_filter(home_dir, config_root, &staging_root, filter)
-}
-
-#[cfg(test)]
-pub fn scan_global_root_with_staging(
-    home_dir: &Path,
-    config_root: &Path,
-    staging_root: &Path,
-) -> KiloScan {
-    scan_global_root_with_staging_and_filter(
-        home_dir,
-        config_root,
-        staging_root,
-        &ImportPrivacyFilter::allow_all(),
-    )
 }
 
 pub(crate) fn scan_global_root_with_staging_and_filter(
@@ -143,29 +105,6 @@ pub(crate) fn scan_global_root_with_staging_and_filter(
         scan_global_legacy_root(&home_dir.join(".kilocode"), staging_root, filter),
     );
     scan
-}
-
-#[cfg(test)]
-pub async fn import_project_root(workspace_root: &Path) -> ImportSummary {
-    let scan = scan_project_root(workspace_root);
-    let mut summary = issues_summary(&scan);
-    let write_summary = write_candidates(&workspace_root.join(".refact"), &scan.candidates).await;
-    summary.merge(write_summary);
-    summary
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub async fn import_global_root(
-    home_dir: &Path,
-    config_root: &Path,
-    refact_config_root: &Path,
-) -> ImportSummary {
-    let scan = scan_global_root(home_dir, config_root, refact_config_root);
-    let mut summary = issues_summary(&scan);
-    let write_summary = write_candidates(refact_config_root, &scan.candidates).await;
-    summary.merge(write_summary);
-    summary
 }
 
 fn scan_global_config_root(
@@ -252,15 +191,6 @@ fn scan_global_legacy_root(
 fn append_scan(scan: &mut KiloScan, mut other: KiloScan) {
     scan.candidates.append(&mut other.candidates);
     scan.issues.append(&mut other.issues);
-}
-
-#[cfg(test)]
-fn issues_summary(scan: &KiloScan) -> ImportSummary {
-    let mut summary = ImportSummary::default();
-    for issue in &scan.issues {
-        summary.add_issue(issue.clone());
-    }
-    summary
 }
 
 fn report_project_rule_files(

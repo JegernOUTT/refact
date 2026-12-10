@@ -1,13 +1,11 @@
 use std::collections::BTreeMap;
 
-use refact_chat_api::{EventEnvelope, NotificationEvent};
+use refact_chat_api::NotificationEvent;
 use refact_chat_history::trajectory_event::TrajectoryEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::Identity;
-
-pub type ChatThreadPayload = EventEnvelope;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatPersistencePayload {
@@ -303,10 +301,4 @@ pub struct QuotaRefreshRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct QuotaRefreshAck {
     pub accepted: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ProviderQuotasPayload<T> {
-    pub quotas: Vec<T>,
-    pub truncated: bool,
 }

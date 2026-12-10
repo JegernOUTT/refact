@@ -11,19 +11,6 @@ pub trait NotifierBackend: Send + Sync {
     async fn send(&self, target: Option<&str>, text: &str) -> Result<(), String>;
 }
 
-pub async fn notifier_by_integration_id(
-    gcx: Arc<GlobalContext>,
-    integration_id: &str,
-) -> Option<Box<dyn NotifierBackend>> {
-    match notifier_by_integration_id_result(gcx, integration_id).await {
-        Ok(backend) => Some(backend),
-        Err(error) => {
-            tracing::warn!("failed to resolve notifier integration {integration_id}: {error}");
-            None
-        }
-    }
-}
-
 async fn notifier_by_integration_id_result(
     gcx: Arc<GlobalContext>,
     integration_id: &str,

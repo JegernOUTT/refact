@@ -1003,6 +1003,7 @@ impl DaemonState {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub async fn worker_rows(&self) -> Vec<WorkerRow> {
         self.worker_rows_impl(false).await
     }

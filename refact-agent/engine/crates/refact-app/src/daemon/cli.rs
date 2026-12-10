@@ -2358,14 +2358,6 @@ fn parse_sse_events(text: &str) -> Vec<DaemonEvent> {
         .collect()
 }
 
-pub fn doctor_exit_code(checks: &[DoctorCheck]) -> i32 {
-    if checks.iter().all(|check| check.ok) {
-        0
-    } else {
-        1
-    }
-}
-
 pub fn runtime_help_text() -> &'static str {
     "refact runtime <status|select|resolve|stage|plan> [--json]\n\n    status|plan [--manifest-digest <sha256> --revision <N>]\n    select --revision <N> --source <URL> --channel stable|preview|nightly\n    select --revision <N> --local <absolute-path>\n    resolve|stage --revision <N>\n\nUses an existing daemon only; never starts or replaces one. Select accepts revision 0 for the initial selection; resolve/stage require a positive revision. Status and plan only observe local state (plan is not a resolved update plan; use resolve for that). Stage prepares a cache, it does not install, activate, or restart. CLI, daemon, workers and embedded GUI belong together; VS Code and JetBrains plugins remain IDE-owned. Local paths are explicitly unmanaged and cannot be overwritten. Mutations require configured native-user Basic authentication. Actions URLs can be selected but resolution requires authentication and is unsupported by this public-only resolver. Pinned release/run URLs derive their channel from the manifest; --channel applies to repository/release-list URLs."
 }
@@ -2398,7 +2390,6 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::supervisor::WorkerState;
 
     fn runtime_args(args: &[&str]) -> Result<CliOptions, String> {
         parse_cli_args(
@@ -2940,33 +2931,6 @@ mod tests {
         assert_eq!(feeds.lock().unwrap().opened, 2);
         task.abort();
         let _ = task.await;
-    }
-
-    fn worker(project_id: &str, slug: &str) -> WorkerRow {
-        WorkerRow {
-            project_id: project_id.to_string(),
-            slug: slug.to_string(),
-            root: PathBuf::from("/tmp/demo"),
-            root_exists: true,
-            pinned: true,
-            last_active_ms: 0,
-            state: WorkerState::Ready,
-            pid: Some(42),
-            rss_bytes: None,
-            cpu_percent: None,
-            uptime_secs: None,
-            http_port: Some(8001),
-            lsp_port: Some(9001),
-            lsp_clients: 2,
-            busy_chats: 1,
-            exec_running: 0,
-            live_proxy_streams: 0,
-            cron_next_fire_ms: Some(123),
-            idle_deadline_ms: Some(456),
-            last_status_report_ms: Some(99),
-            last_error: None,
-            log_path: "/tmp/demo/logs/worker-demo.log".to_string(),
-        }
     }
 
     #[test]

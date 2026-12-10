@@ -6520,8 +6520,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
     async fn a_page_that_does_not_paint_never_blocks_other_tabs_with_real_chrome() {
-        use crate::integrations::browser_runtime::project_browser::open_project_tab;
-
         assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
         let live = LiveProject::start().await;
         let runtime = live.ensured.runtime.clone();
@@ -6672,17 +6670,6 @@ mod tests {
 
     pub(super) async fn gate_of(runtime: &RuntimeArc, tab_id: &str) -> Arc<TabGate> {
         runtime.lock().await.tab_gate(tab_id)
-    }
-
-    async fn wait_for_gate_holder(runtime: &RuntimeArc, tab_id: &str, holder: GateUse) {
-        let gate = gate_of(runtime, tab_id).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while gate.holder() != Some(holder) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the tab's gate must be taken");
     }
 
     async fn wait_for_dispatches(gate: &TabGate, count: usize) {
@@ -9734,24 +9721,6 @@ mod tests {
         live.app.gcx.shutdown_flag.store(true, Ordering::Relaxed);
         scheduler.await.unwrap();
         live.stop().await;
-    }
-
-    pub(super) async fn wait_for_page_string(
-        tab: &headless_chrome::Tab,
-        expression: &str,
-        expected: &str,
-    ) {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let value = blocking(|| tab.evaluate(expression, false).ok()?.value);
-                if value.as_ref().and_then(serde_json::Value::as_str) == Some(expected) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the page observed the expected semantic effect");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -512,6 +512,7 @@ impl Supervisor {
         *self.daemon_bind.write() = bind;
     }
 
+    #[cfg(test)]
     pub async fn set_daemon_port(&self, port: u16) {
         *self.daemon_port.write().await = port;
     }
@@ -2329,7 +2330,9 @@ impl ChildExitSignal {
             let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0_u32) };
             if fd >= 0 {
                 let fd = unsafe { OwnedFd::from_raw_fd(fd as _) };
-                if let Ok(pidfd) = tokio::io::unix::AsyncFd::new(fd) {
+                // SAFETY: `fd` owns the pidfd opened above, so it stays open and names the same
+                // file description for as long as the AsyncFd holds it.
+                if let Ok(pidfd) = unsafe { tokio::io::unix::AsyncFd::register(fd) } {
                     return Self {
                         pidfd: Some(Arc::new(pidfd)),
                     };
@@ -2602,25 +2605,6 @@ mod tests {
                     Some(value) => std::env::set_var(key, value),
                     None => std::env::remove_var(key),
                 }
-            }
-        }
-    }
-
-    struct RustLogGuard(Option<String>);
-
-    impl RustLogGuard {
-        fn set(value: &str) -> Self {
-            let previous = std::env::var("RUST_LOG").ok();
-            std::env::set_var("RUST_LOG", value);
-            Self(previous)
-        }
-    }
-
-    impl Drop for RustLogGuard {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(value) => std::env::set_var("RUST_LOG", value),
-                None => std::env::remove_var("RUST_LOG"),
             }
         }
     }

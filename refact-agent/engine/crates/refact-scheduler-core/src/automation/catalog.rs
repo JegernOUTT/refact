@@ -235,6 +235,7 @@ impl AutomationCatalog {
     ) -> Result<CatalogDocument, String> {
         self.compare_and_swap_document(expected_revision, definitions, None)
     }
+    #[cfg(test)]
     pub fn compare_and_swap_legacy_jobs(
         &self,
         expected_revision: u64,

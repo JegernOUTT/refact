@@ -2897,12 +2897,6 @@ mod tests {
         assert!(error.contains("is pinned"), "{error}");
     }
 
-    fn handoff_block(path: &str) -> String {
-        format!(
-            "Status: DONE\n\n```handoff\n{{\"gaps\":[{{\"category\":\"missing_file\",\"detail\":\"needed the retry rule\",\"path\":\"{path}\",\"extra_steps\":3}}]}}\n```\n"
-        )
-    }
-
     #[tokio::test]
     async fn unknown_profile_is_refused_before_any_record_or_ticket() {
         let (ccx, app, _parent, _workspace) = profile_parent().await;

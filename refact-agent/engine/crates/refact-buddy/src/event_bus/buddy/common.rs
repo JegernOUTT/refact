@@ -65,6 +65,7 @@ impl TopicWriter {
         project_key(gcx, self.topic)
     }
 
+    #[cfg(test)]
     pub(crate) fn revision(&self) -> u64 {
         self.state.lock().revision
     }
@@ -266,19 +267,6 @@ pub(crate) mod test_support {
 
         pub(crate) async fn next_data_within(&mut self, wait: Duration) -> Option<DataEnvelope> {
             tokio::time::timeout(wait, self.next_data()).await.ok()
-        }
-
-        pub(crate) async fn next_control(&mut self) -> ControlRecord {
-            loop {
-                match self.conn.next().await.expect("connection stays open") {
-                    WireRecord::Control(ControlEnvelope {
-                        record: ControlRecord::Heartbeat(_),
-                        ..
-                    }) => continue,
-                    WireRecord::Control(control) => return control.record,
-                    WireRecord::Data(_) => continue,
-                }
-            }
         }
     }
 

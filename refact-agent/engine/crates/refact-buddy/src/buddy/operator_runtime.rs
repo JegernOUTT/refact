@@ -13,7 +13,6 @@ use super::operator_store::OperatorStoreError;
 
 // moved to crate::chat::native_decisions
 #[doc(hidden)]
-#[allow(unused_imports)]
 pub(crate) use crate::chat::native_decisions::{bound_project_root, buddy_root_scope, BuddyRootScope};
 
 #[derive(Debug)]

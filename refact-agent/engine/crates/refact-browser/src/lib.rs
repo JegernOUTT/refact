@@ -214,7 +214,6 @@ pub struct BrowserBuffers {
     pub console_buffer: Vec<ConsoleEntry>,
     pub network_buffer: Vec<NetworkEntry>,
     pub mutation_summary: Vec<MutationSummaryEntry>,
-    pub toolbar_action_queue: Vec<String>,
     pub agent_action_buffer: Vec<AgentActionEntry>,
     pub last_send_action_cursor: usize,
     pub last_send_console_cursor: usize,
@@ -246,7 +245,6 @@ impl BrowserBuffers {
             console_buffer: Vec::new(),
             network_buffer: Vec::new(),
             mutation_summary: Vec::new(),
-            toolbar_action_queue: Vec::new(),
             agent_action_buffer: Vec::new(),
             last_send_action_cursor: 0,
             last_send_console_cursor: 0,
@@ -359,13 +357,8 @@ impl BrowserBuffers {
                             &mut self.last_send_mutation_cursor,
                         );
                     }
-                    RecorderEvent::ToolbarAction {
-                        action, ..
-                    } => {
-                        if self.toolbar_action_queue.len() < 50 {
-                            self.toolbar_action_queue.push(action.clone());
-                        }
-                    }
+                    // Toolbar clicks are not page actions, and nothing reads them from here.
+                    RecorderEvent::ToolbarAction { .. } => {}
                     _ => {
                         self.action_buffer.push(event);
                         enforce_buffer_limit_for(
@@ -426,6 +419,7 @@ impl BrowserBuffers {
         self.report_network_cursors.remove(target);
     }
 
+    #[cfg(test)]
     pub fn flush_report_console(&mut self) -> Vec<ConsoleEntry> {
         flush_buffer_since(&self.console_buffer, &mut self.last_report_console_cursor)
     }
@@ -434,16 +428,13 @@ impl BrowserBuffers {
         flush_buffer_since(&self.network_buffer, &mut self.last_send_network_cursor)
     }
 
+    #[cfg(test)]
     pub fn flush_report_network(&mut self) -> Vec<NetworkEntry> {
         flush_buffer_since(&self.network_buffer, &mut self.last_report_network_cursor)
     }
 
     pub fn flush_mutation_summary(&mut self) -> Vec<MutationSummaryEntry> {
         flush_buffer_since(&self.mutation_summary, &mut self.last_send_mutation_cursor)
-    }
-
-    pub fn drain_toolbar_actions(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.toolbar_action_queue)
     }
 
     pub fn drain_agent_actions(&mut self) -> Vec<AgentActionEntry> {
@@ -1026,11 +1017,6 @@ impl RuntimeOwnership {
         }
     }
 
-    /// Re-targets a runtime that a chat lookup found through one of its ancestor ids.
-    pub fn transfer_to(&self, chat_id: &str) {
-        self.set_attached(Some(chat_id.to_string()));
-    }
-
     pub fn set_connected(&self, connected: bool) {
         let changed = self
             .state
@@ -1076,11 +1062,6 @@ impl RuntimeOwnership {
             changes::notify(changes::BrowserChange::Runtime);
         }
         Some(connected)
-    }
-
-    pub fn probe_is_in_flight(&self) -> bool {
-        self.probe_in_flight
-            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Records that a bounded probe did not answer in time; returns the consecutive count.
@@ -2045,23 +2026,6 @@ impl BrowserRuntime {
         Ok(())
     }
 
-    pub fn set_block_service_workers(&mut self, block: bool) -> Result<(), String> {
-        let tabs = self
-            .browser
-            .get_tabs()
-            .lock()
-            .map_err(|error| format!("Failed to list tabs: {error}"))?
-            .clone();
-        for tab in tabs {
-            if let Err(error) = context_state::apply_block_service_workers(&tab, block) {
-                self.context_state_dirty = true;
-                return Err(error);
-            }
-        }
-        self.context_state.block_service_workers = block;
-        Ok(())
-    }
-
     pub fn set_http_credentials(
         &mut self,
         username: String,
@@ -2763,6 +2727,7 @@ pub fn setup_console_capture(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn setup_network_capture(
     tab: Arc<headless_chrome::Tab>,
     monitor: Arc<NetworkMonitorHandle>,

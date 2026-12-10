@@ -48,30 +48,12 @@ use refact_core::image_policy::{resize_to_policy, ImageFormat, ImagePolicy};
 use crate::global_context::GlobalContext;
 use crate::browser_settings;
 
-#[allow(dead_code)]
-const DEFAULT_WAIT_TIMEOUT_MS: u64 = 5_000;
-#[allow(dead_code)]
-const MAX_WAIT_TIMEOUT_MS: u64 = 60_000;
 const MAX_WAIT_SECONDS: f64 = 60.0;
 const MIN_WAIT_SECONDS: f64 = 0.0;
 const NAVIGATION_LIFECYCLE_EVENT: &str = "load";
 
-#[allow(dead_code)]
-const MAX_DOM_SNAPSHOT_CHARS: usize = 100_000;
-#[allow(dead_code)]
-const MAX_EXTRACT_LINKS: usize = 500;
-#[allow(dead_code)]
-const MAX_EXTRACT_TABLE_ROWS: usize = 100;
-#[allow(dead_code)]
-const DEFAULT_ALL_TEXTS: usize = 50;
 const MAX_ALL_TEXTS: usize = 500;
 const DEFAULT_EXTRACT_LINKS: usize = 50;
-#[allow(dead_code)]
-const DEFAULT_ARIA_SNAPSHOT_CHARS: usize = 20_000;
-#[allow(dead_code)]
-const MAX_ARIA_SNAPSHOT_CHARS: usize = 100_000;
-#[allow(dead_code)]
-const MAX_INLINE_SNAPSHOT_BYTES: usize = 6 * 1024;
 const SNAPSHOT_SUMMARY_LINES: usize = 40;
 
 const TAP_AMBIGUOUS_TARGET: &str = "tap requires either a locator or both x and y";
@@ -94,8 +76,6 @@ fn clamp_wait_seconds(requested: f64) -> f64 {
     }
 }
 
-#[allow(dead_code)]
-const DEFAULT_POLL_INTERVAL_MS: u64 = 200;
 const REPORT_STABILIZATION_TIMEOUT_MS: u64 = 3_000;
 const REPORT_STABILITY_INTERVAL_MS: u64 = 200;
 const CONSOLE_POLL_INTERVAL_MS: u64 = 50;
@@ -4468,39 +4448,6 @@ fn execute_instrumentation_step(
         }
     })();
     result.unwrap_or_else(|error| StepResult::failure(idx, "Browser instrumentation", error))
-}
-
-pub fn execute_step(
-    tab: &Tab,
-    step: &BrowserStep,
-    idx: usize,
-    image_policy: &ImagePolicy,
-) -> StepResult {
-    execute_step_with_world(tab, &WorldManager::default(), step, idx, image_policy)
-}
-
-fn execute_step_with_world(
-    tab: &Tab,
-    world: &WorldManager,
-    step: &BrowserStep,
-    idx: usize,
-    image_policy: &ImagePolicy,
-) -> StepResult {
-    let handlers = Arc::new(Mutex::new(LocatorHandlerRegistry::default()));
-    let mut mouse_state = MouseState::default();
-    let result = execute_single_step(
-        tab,
-        world,
-        step,
-        idx,
-        None,
-        image_policy,
-        Some(&handlers),
-        &mut Vec::new(),
-        &mut mouse_state,
-    );
-    let _ = world.release_all(tab);
-    result
 }
 
 pub async fn execute_request_with_runtime_validated(
@@ -14224,23 +14171,6 @@ fn truncate_chars(value: String, max_chars: usize) -> String {
     truncated
 }
 
-pub fn capture_viewport_screenshot(
-    tab: &Tab,
-    policy: &ImagePolicy,
-) -> Result<(String, String), String> {
-    let options = BrowserScreenshotOptions {
-        image_type: Some(match policy.format {
-            ImageFormat::Png => BrowserScreenshotType::Png,
-            ImageFormat::Jpeg => BrowserScreenshotType::Jpeg,
-            ImageFormat::Webp => BrowserScreenshotType::Webp,
-        }),
-        quality: policy.quality,
-        ..Default::default()
-    };
-    capture_screenshot(tab, &WorldManager::default(), &options, None, policy)
-        .map(|capture| (capture.data, capture.mime))
-}
-
 fn report_screenshot_requested(
     attach_screenshot: Option<bool>,
     page_context: PageContextMode,
@@ -16676,17 +16606,6 @@ mod tests {
         )));
     }
 
-    fn navigate_step(url: &str) -> BrowserStep {
-        BrowserStep::Navigate {
-            url: url.to_string(),
-            timeout_ms: None,
-        }
-    }
-
-    fn screenshot_step() -> BrowserStep {
-        serde_json::from_value(serde_json::json!({"action": "screenshot"})).unwrap()
-    }
-
     fn console_entry(level: &str, text: &str) -> refact_integrations::browser_types::ConsoleEntry {
         refact_integrations::browser_types::ConsoleEntry {
             timestamp: 1.0,
@@ -18036,20 +17955,6 @@ mod tests {
             BrowserPermissionState::Granted,
         );
         assert_eq!(regranted, vec!["geolocation"]);
-    }
-
-    fn download(state: DownloadState, failure_reason: Option<&str>) -> DownloadInfo {
-        DownloadInfo {
-            guid: "guid-1".to_string(),
-            url: "https://example.test/report.csv".to_string(),
-            frame_id: "frame".to_string(),
-            suggested_filename: "report.csv".to_string(),
-            local_path: "/tmp/report.csv".to_string(),
-            received_bytes: 4,
-            total_bytes: 9,
-            state,
-            failure_reason: failure_reason.map(str::to_string),
-        }
     }
 
     #[test]

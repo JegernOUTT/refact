@@ -115,6 +115,7 @@ pub fn plan_delta_history<S: PlanRoleSession + ?Sized>(session: &S) -> Vec<(u64,
         .collect()
 }
 
+#[cfg(test)]
 pub fn effective_plan_delta_count<S: PlanRoleSession + ?Sized>(session: &S) -> usize {
     let folded = current_base_plan(session)
         .and_then(|base| {
@@ -249,6 +250,7 @@ pub fn try_plan_delta_events<S: PlanRoleSession + ?Sized>(
         .collect())
 }
 
+#[cfg(test)]
 pub fn try_synthesize_current_plan<S: PlanRoleSession + ?Sized>(
     session: &S,
 ) -> Result<Option<String>, String> {

@@ -82,17 +82,6 @@ impl HumorService {
         }
     }
 
-    /// Create a service with an injected generator (used in tests).
-    #[cfg(test)]
-    pub fn new_with_generator(generator: Arc<dyn HumorGenerator>) -> Self {
-        Self {
-            cache: HashMap::new(),
-            used_this_hour: 0,
-            hour_started_at: Utc::now(),
-            generator,
-        }
-    }
-
     pub fn plan_humor(&mut self, primary_kind: BuddyFactKind, pulse: &BuddyPulse) -> HumorPlan {
         let now = Utc::now();
         self.reset_hour_if_needed(now);

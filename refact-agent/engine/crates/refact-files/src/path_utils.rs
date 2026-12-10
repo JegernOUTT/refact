@@ -210,10 +210,6 @@ static GLOB_PATTERN_CACHE: OnceLock<RwLock<HashMap<String, Option<Arc<glob::Patt
     OnceLock::new();
 static GLOB_PATTERN_COMPILATIONS: AtomicU64 = AtomicU64::new(0);
 
-pub fn glob_pattern_compile_count() -> u64 {
-    GLOB_PATTERN_COMPILATIONS.load(Ordering::Relaxed)
-}
-
 fn compiled_glob_pattern(glob: &str) -> Option<Arc<glob::Pattern>> {
     let cache = GLOB_PATTERN_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     if let Some(cached) = cache

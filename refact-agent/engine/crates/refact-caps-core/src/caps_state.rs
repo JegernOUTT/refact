@@ -18,11 +18,4 @@ pub struct CapsState {
 }
 
 impl CapsState {
-    pub fn project_root_changed(&self, current: &Option<PathBuf>) -> bool {
-        self.caps.is_some()
-            && self
-                .loaded_project_root
-                .as_ref()
-                .is_some_and(|loaded| loaded != current)
-    }
 }

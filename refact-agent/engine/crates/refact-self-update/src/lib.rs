@@ -1017,7 +1017,7 @@ fn replace_binary_inner(
     Ok(())
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn windows_install_failure_error(
     current_path: &Path,
     replacement_path: &Path,

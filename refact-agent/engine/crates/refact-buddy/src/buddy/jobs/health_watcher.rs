@@ -123,12 +123,3 @@ fn health_watcher_has_visible_output(
     let was_healthy = ctx.job_state.last_result.as_deref() == Some("healthy");
     !has_chat || !was_healthy
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use crate::buddy::types::{
-        BuddyJobState, BuddyOnboarding, BuddyPetState, BuddyPulse, BuddySuggestion,
-    };
-}

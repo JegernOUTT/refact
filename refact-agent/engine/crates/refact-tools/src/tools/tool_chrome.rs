@@ -138,11 +138,6 @@ impl SettingsChrome {
     }
 }
 
-#[cfg(test)]
-mod launch_options_tests {
-    use super::*;
-}
-
 #[derive(Default)]
 pub struct ToolChrome {
     pub settings_chrome: SettingsChrome,
@@ -905,8 +900,6 @@ impl Tool for ToolChrome {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
     use serde_json::json;
 

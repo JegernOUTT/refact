@@ -59,7 +59,7 @@ sha2.workspace = true
 shell-escape = "0.1.5"
 shell-words.workspace = true
 # SSE event decoding for the legacy MCP HTTP+SSE client transport (same crate rmcp uses internally).
-sse-stream = "0.2"
+sse-stream = "0.2.4"
 tempfile.workspace = true
 tokio.workspace = true
 tokio-util = { version = "0.7.12", features = ["compat", "rt"] }

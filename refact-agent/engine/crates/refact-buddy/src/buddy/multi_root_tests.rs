@@ -2,7 +2,6 @@ use crate::buddy::slot::BuddySlotExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axum::extract::State;
 use tokio::sync::Mutex;
 
 use crate::app_state::AppState;

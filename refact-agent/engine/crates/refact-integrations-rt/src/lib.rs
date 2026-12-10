@@ -6,6 +6,8 @@
 //! their routes join core's v1 router through `refact_lsp::wiring::http`. [`install`] connects
 //! both and must run before the engine starts.
 
+#![recursion_limit = "256"]
+
 // The moved code keeps its `crate::…` paths: core's modules are visible here under their names.
 pub(crate) use refact_lsp::{
     app_state, at_commands, background_tasks, browser_settings, call_validation, caps, chat,

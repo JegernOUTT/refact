@@ -1247,54 +1247,11 @@ pub async fn peek_runtime_for_chat(
     Some((selection.runtime_id, runtime))
 }
 
-#[allow(dead_code)]
-pub const RELAUNCH_SETTLE: Duration = Duration::from_millis(800);
-
-pub const RELAUNCH_WARNING: &str =
-    "browser session was dead; relaunched and retried (open tabs lost, cookies/localStorage kept)";
-
 pub const RELAUNCH_FENCE: &str = "the browser was relaunched after its previous process died, so every tab and all page state from before are gone and the active tab is about:blank";
 
 pub fn recovery_fence_error(reason: &str) -> String {
     format!(
         "{reason}; this step needs a live document, so it was refused — start the batch with navigate, open_tab or set_content and retry"
-    )
-}
-
-pub fn relaunch_resume_warning(resume_index: usize) -> String {
-    format!(
-        "browser session was dead; relaunched and resumed from step {resume_index} — open tabs were lost, cookies/storage persist via profile"
-    )
-}
-
-pub fn relaunch_replay_warning(
-    replayed_index: usize,
-    resume_index: usize,
-    replayed_summary: &str,
-) -> String {
-    let unreplayed = if replayed_index + 1 < resume_index {
-        format!(
-            "; steps {}..={} were NOT replayed, so page state produced by them may be lost",
-            replayed_index + 1,
-            resume_index - 1
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        "browser session was dead; relaunched, replayed step {replayed_index} ({replayed_summary}) to restore the document, then resumed from step {resume_index} — open tabs were lost, cookies/storage persist via profile{unreplayed}"
-    )
-}
-
-pub fn relaunch_url_restore_warning(url: &str, resume_index: usize) -> String {
-    format!(
-        "browser session was dead; relaunched, reopened the last committed document {url} (reached through earlier clicks or an earlier batch), then resumed from step {resume_index} — open tabs and in-page state were lost, cookies/storage persist via profile"
-    )
-}
-
-pub fn relaunch_without_page_context_warning(resume_index: usize) -> String {
-    format!(
-        "browser session was dead and was relaunched, but no navigate/open_tab/set_content step precedes step {resume_index} in this batch and the last document URL is not restorable, so the page could not be restored and the relaunched browser is at about:blank; steps {resume_index}+ were not run — navigate again and retry them"
     )
 }
 
@@ -1351,22 +1308,6 @@ pub async fn ensure_frame_emitter(
             ),
         );
     }
-}
-
-/// Preflight-only recovery. Never resumes a dispatched batch or replaces a live process.
-pub async fn reconnect_runtime_for_chat(
-    app: crate::app_state::AppState,
-    chat_id: &str,
-) -> Result<ReconnectOutcome, String> {
-    if project_browser::is_project_owner_id(chat_id) {
-        return Err("Reserved project browser owner is not a chat".into());
-    }
-    reconnect_runtime_for_chat_before_deadline(
-        app,
-        chat_id,
-        Instant::now() + Duration::from_secs(300),
-    )
-    .await
 }
 
 pub async fn reconnect_runtime_for_chat_before_deadline(

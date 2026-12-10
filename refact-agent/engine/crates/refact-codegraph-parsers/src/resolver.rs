@@ -68,6 +68,7 @@ impl Resolver {
         }
     }
 
+    #[cfg(test)]
     pub fn add_alias(&mut self, alias: &str, real: &str) {
         if alias.is_empty() || real.is_empty() {
             return;

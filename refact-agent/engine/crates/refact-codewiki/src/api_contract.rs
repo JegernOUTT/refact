@@ -157,10 +157,3 @@ pub fn detect_api_contract(parsed: &ParsedFile) -> bool {
         _ => false,
     }
 }
-
-pub fn count_newly_flagged(files: &[ParsedFile]) -> usize {
-    files
-        .iter()
-        .filter(|file| !file.is_api_contract && detect_api_contract(file))
-        .count()
-}

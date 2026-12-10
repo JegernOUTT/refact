@@ -303,7 +303,6 @@ fn sanitized_existing(
     })
 }
 
-#[allow(dead_code)]
 pub async fn write_provider_config(
     config_dir: &Path,
     instance_id: &str,
@@ -378,28 +377,6 @@ where
     F: FnOnce(Option<serde_yaml::Value>) -> Result<serde_yaml::Value, String>,
 {
     update_provider_config_with(config_dir, instance_id, |error| error, update).await
-}
-
-pub async fn update_provider_config_if<F>(
-    config_dir: &Path,
-    instance_id: &str,
-    update: F,
-) -> Result<Option<serde_yaml::Value>, String>
-where
-    F: FnOnce(Option<serde_yaml::Value>) -> Result<Option<serde_yaml::Value>, String>,
-{
-    validate_provider_instance_id(instance_id)?;
-    let path = provider_config_path(config_dir, instance_id);
-    let lock = provider_config_lock(&path);
-    let _guard = lock.lock().await;
-    let _file_guard = lock_provider_config_file(config_dir, instance_id).await?;
-    let existing = read_provider_config_value(&path).await?;
-    let Some(mut updated) = update(sanitized_existing(instance_id, existing))? else {
-        return Ok(None);
-    };
-    strip_legacy_litellm_fields(instance_id, &mut updated);
-    write_sanitized(&path, instance_id, &updated).await?;
-    Ok(Some(updated))
 }
 
 pub async fn update_provider_oauth_config_if<F>(

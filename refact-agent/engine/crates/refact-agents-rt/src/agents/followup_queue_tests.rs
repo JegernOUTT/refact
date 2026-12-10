@@ -19,7 +19,7 @@ use crate::chat::types::ChatSession;
 use crate::subchat::SubchatResult;
 use crate::tools::tool_agent_interact::ToolAgentMessage;
 use crate::tools::tools_description::Tool;
-use refact_core::chat_types::{DeliveryStatus, PendingDelivery, PushMode};
+use refact_core::chat_types::DeliveryStatus;
 
 const PARENT: &str = "followup-parent";
 

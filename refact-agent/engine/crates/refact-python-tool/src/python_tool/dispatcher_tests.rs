@@ -1050,7 +1050,7 @@ async fn autonomous_no_confirm_records_auto_without_card() {
 #[tokio::test]
 #[serial_test::serial(permission_decision_hooks)]
 async fn authority_refusal_precedes_hooks_and_approval() {
-    let (mut d, _run, config) = hook_fixture("touch authority-hook-ran").await;
+    let (d, _run, config) = hook_fixture("touch authority-hook-ran").await;
     d.config.ccx.lock().await.child_tool_ceiling =
         Some(crate::subchat::ToolsPolicy::Only(vec!["cat".into()]));
     let outcome = tokio::time::timeout(

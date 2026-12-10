@@ -1840,25 +1840,6 @@ impl TaskBoard {
         Ok(())
     }
 
-    pub fn dependencies_satisfied(&self, card_id: &str) -> Result<(), String> {
-        self.validate_dependencies()?;
-        let card = self
-            .get_card(card_id)
-            .ok_or_else(|| format!("Card {card_id} not found"))?;
-        for dependency in &card.depends_on {
-            let dependency_card = self
-                .get_card(dependency)
-                .ok_or_else(|| format!("Card {card_id} dependency {dependency} does not exist"))?;
-            if dependency_card.column != "done" {
-                return Err(format!(
-                    "Card {card_id} is blocked by dependency {dependency} in '{}'",
-                    dependency_card.column
-                ));
-            }
-        }
-        Ok(())
-    }
-
     pub fn authorize_owner(&mut self, chat_id: &str) -> Result<(), String> {
         match self.owner_chat_id.as_deref() {
             None => self

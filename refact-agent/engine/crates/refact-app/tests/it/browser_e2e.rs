@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use headless_chrome::Tab;
-use headless_chrome::protocol::cdp::{Page, Runtime};
 use refact_core::image_policy::ImagePolicy;
 use refact_lsp::call_validation::ChatContent;
 use refact_lsp::chat::browser_context::maybe_insert_browser_context;
@@ -16,8 +15,8 @@ use refact_integrations_rt::integrations::browser_controller::execute_steps_with
 use refact_integrations_rt::integrations::browser_models::{
     AccessibilitySnapshotOptions, BrowserActionRequest, BrowserComposeMode, BrowserConsoleLevel,
     BrowserElementState, BrowserExpectation, BrowserExpectedText, BrowserExpectedTextOrList,
-    BrowserHttpRequest, BrowserLoadState, BrowserLocator, BrowserPollMatcher, BrowserPseudoElement,
-    BrowserScreenshotOptions, BrowserStep, BrowserTextMode, CdpTarget, ClockTicks, ClockTime,
+    BrowserHttpRequest, BrowserLoadState, BrowserLocator, BrowserPseudoElement,
+    BrowserScreenshotOptions, BrowserStep, CdpTarget, ClockTicks, ClockTime,
     ExecutionReport, FieldKind, FillStrategy, LocatorHandlerAction, LocatorRegex,
     NetworkReportMode, PageContextMode, RouteHandler, SessionPolicy, TabTarget, UrlPattern,
     WebSocketEventKind, WebSocketFrameDisposition, WebSocketMessageAction, WebSocketRouteMode,
@@ -25,14 +24,12 @@ use refact_integrations_rt::integrations::browser_models::{
 use refact_lsp::refact_browser::{
     BrowserLaunchOptions, BrowserRuntime, CdpKeyboardDispatcher, CdpMouseDispatcher, CheckedState,
     HandleError, Keyboard, HitTargetController, HitTargetResult, Mouse, MouseButton,
-    UTILITY_WORLD_NAME,
 };
 use serde_json::json;
 use tempfile::{tempdir, TempDir};
 
 use crate::browser_common::{
-    discover_chrome, discover_chrome_with, e2e_enabled, e2e_launch_options, print_skip,
-    FixtureServer,
+    discover_chrome, e2e_enabled, e2e_launch_options, print_skip, FixtureServer,
 };
 
 fn execute_fixture_steps(

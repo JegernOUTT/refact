@@ -661,7 +661,7 @@ impl ProviderRegistry {
             .any(|provider| provider.name() == instance_id)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn instances_for_base(&self, base_provider: &str) -> Vec<&dyn ProviderTrait> {
         self.iter()
             .filter(|(_, provider)| provider.base_provider_name() == base_provider)
@@ -1102,15 +1102,6 @@ pub async fn load_providers_from_config(
     }
 
     Ok(registry)
-}
-
-#[allow(dead_code)]
-pub async fn save_provider_config(
-    config_dir: &Path,
-    name: &str,
-    settings: serde_yaml::Value,
-) -> Result<(), String> {
-    config_store::write_provider_config(config_dir, name, settings).await
 }
 
 pub async fn delete_provider_config(config_dir: &Path, name: &str) -> Result<(), String> {

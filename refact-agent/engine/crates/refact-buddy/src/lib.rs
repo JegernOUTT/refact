@@ -15,10 +15,6 @@ pub(crate) use refact_lsp::{
     knowledge_graph, knowledge_index, llm, memories, privacy, providers, runtime_settings,
     settings_files, stats, subchat, supervision, tasks, version, wiring, worktrees, yaml_configs,
 };
-// The integrations runtime, below this crate: moved code that names `crate::integrations` reaches
-// it here.
-#[allow(unused_imports)]
-pub(crate) use refact_integrations_rt::integrations;
 // Used only by tests.
 #[cfg(test)]
 pub(crate) use refact_lsp::{python_tool, test_tmp, tool_jobs};

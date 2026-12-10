@@ -183,6 +183,7 @@ pub fn detect_clones(lang: &str, text: &str) -> Vec<ClonePair> {
         .collect()
 }
 
+#[cfg(test)]
 pub fn detect_cross_file_clones(files: &[(String, String, String)]) -> Vec<CrossFileClonePair> {
     let tokenized: Vec<(&str, Vec<Token>)> = files
         .iter()
@@ -684,6 +685,7 @@ pub fn duplication_pct(lang: &str, text: &str) -> f64 {
     duplicated_count as f64 / tokens.len() as f64
 }
 
+#[cfg(test)]
 pub fn cross_file_duplication_pct(files: &[(String, String, String)]) -> f64 {
     let tokenized: Vec<(&str, Vec<Token>)> = files
         .iter()
@@ -703,6 +705,7 @@ pub fn cross_file_duplication_pct(files: &[(String, String, String)]) -> f64 {
     duplicated_count as f64 / total_tokens as f64
 }
 
+#[cfg(test)]
 pub fn per_file_duplicated_token_counts(
     files: &[(String, String, String)],
 ) -> HashMap<String, usize> {
@@ -722,6 +725,7 @@ pub fn per_file_duplicated_token_counts(
     counts
 }
 
+#[cfg(test)]
 fn cross_file_duplicated_token_bitmaps(tokenized: &[(&str, Vec<Token>)]) -> Vec<Vec<bool>> {
     let mut duplicated: Vec<Vec<bool>> = tokenized
         .iter()

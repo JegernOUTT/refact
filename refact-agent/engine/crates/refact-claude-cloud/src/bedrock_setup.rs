@@ -219,15 +219,6 @@ async fn identity(
     parse_identity(&body)
 }
 
-pub async fn verify_identity(config: &ClaudeTransportConfig) -> Result<Value, String> {
-    tokio::time::timeout(TOTAL_TIMEOUT, async {
-        let (region, creds) = resolve(config).await?;
-        identity(&client()?, &region, &creds).await
-    })
-    .await
-    .map_err(|_| "AWS identity verification timed out".to_string())?
-}
-
 fn profile_page(page: &Value, profiles: &mut Vec<Value>) -> Result<Option<String>, String> {
     let entries = page
         .get("inferenceProfileSummaries")

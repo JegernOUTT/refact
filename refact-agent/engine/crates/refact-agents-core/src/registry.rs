@@ -22,6 +22,7 @@ use crate::types::BgAgentKind;
 
 /// Native steering notes are bounded by the mandate's own note capacity; a
 /// full queue rejects instead of silently discarding an earlier authorization.
+#[cfg(test)]
 pub const MAX_NATIVE_NOTES: usize = 12;
 
 #[derive(Debug, Clone)]
@@ -131,6 +132,7 @@ impl PauseGate {
 
     /// Resolves once the loop has actually parked, or immediately if it is
     /// already parked. Deterministic test hook; never used by the owner path.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn quiesced(&self) {
         loop {
             let notified = self.quiescence.notified();
@@ -1024,6 +1026,7 @@ impl BackgroundAgentRegistry {
         .await
     }
 
+    #[cfg(test)]
     pub async fn reopen_capped(
         self: &Arc<Self>,
         agent_id: &str,
@@ -1523,6 +1526,7 @@ impl BackgroundAgentRegistry {
 
     /// Close this child: terminal, but its durable record and saved
     /// configuration stay resumable. Returns whether it was already closed.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn mark_closed(
         &self,
         agent_id: &str,
@@ -1640,6 +1644,7 @@ impl BackgroundAgentRegistry {
         .await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn set_completion_message_id(
         &self,
         agent_id: &str,
@@ -1702,19 +1707,6 @@ impl BackgroundAgentRegistry {
             notify.notify_waiters();
         }
         Ok(())
-    }
-
-    pub async fn count_active_for_parent_root(&self, parent_root_chat_id: &str) -> usize {
-        self.records
-            .read()
-            .await
-            .values()
-            .filter(|record| {
-                record.parent_root_chat_id.as_deref() == Some(parent_root_chat_id)
-                    || record.parent_chat_id == parent_root_chat_id
-            })
-            .filter(|record| !record.status.is_terminal())
-            .count()
     }
 
     pub async fn list_for_parent(
@@ -1887,6 +1879,7 @@ impl BackgroundAgentRegistry {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn set_last_update_at_for_test(
         &self,
         agent_id: &str,
@@ -1906,6 +1899,7 @@ impl BackgroundAgentRegistry {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn set_deferred_at_for_test(
         &self,
         agent_id: &str,
@@ -1916,18 +1910,6 @@ impl BackgroundAgentRegistry {
             .get_mut(agent_id)
             .ok_or_else(|| "agent not found".to_string())?;
         record.deferred_at = Some(deferred_at);
-        let snapshot: Vec<BackgroundAgent> = records.values().cloned().collect();
-        drop(records);
-        self.flush_records(snapshot).await
-    }
-
-    #[doc(hidden)]
-    pub async fn clear_result_summary_for_test(&self, agent_id: &str) -> Result<(), String> {
-        let mut records = self.records.write().await;
-        let record = records
-            .get_mut(agent_id)
-            .ok_or_else(|| "agent not found".to_string())?;
-        record.result_summary = None;
         let snapshot: Vec<BackgroundAgent> = records.values().cloned().collect();
         drop(records);
         self.flush_records(snapshot).await
@@ -2627,6 +2609,7 @@ impl BackgroundAgentRegistry {
             .map(|runtime| runtime.inbox.clone())
     }
 
+    #[cfg(test)]
     pub async fn push_inbox(&self, agent_id: &str, msg: InboxMessage) -> Result<(), String> {
         let record = self
             .records
@@ -2711,6 +2694,7 @@ impl BackgroundAgentRegistry {
         notes.drain(..).collect()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn request_pause(&self, agent_id: &str) -> Result<PauseStatus, String> {
         self.live_runtime(agent_id).await?.pause.request();
         self.pause_status(agent_id)
@@ -2718,6 +2702,7 @@ impl BackgroundAgentRegistry {
             .ok_or_else(|| "agent is not running in this process".to_string())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn set_parent_pause(
         &self,
         agent_id: &str,
@@ -2810,6 +2795,7 @@ impl BackgroundAgentRegistry {
                 .is_some_and(|runtime| runtime.pause.is_requested())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn release_pause(&self, agent_id: &str) -> Result<PauseStatus, String> {
         self.live_runtime(agent_id).await?.pause.release();
         self.pause_status(agent_id)
@@ -2835,6 +2821,7 @@ impl BackgroundAgentRegistry {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn overlap_warning(
         &self,
         parent_chat_id: &str,

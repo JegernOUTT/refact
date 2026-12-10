@@ -187,6 +187,7 @@ pub fn make_ui_only_error_message(error: &str) -> ChatMessage {
     }
 }
 
+#[cfg(test)]
 pub fn make_ui_only_retry_status_message(
     error: &str,
     attempt: usize,

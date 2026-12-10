@@ -20,13 +20,6 @@ const MAX_GIT_HISTORY_COCHANGE_COMMITS: usize = 10;
 const MAX_GIT_HISTORY_MESSAGE_CHARS: usize = 320;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitBranchInfo {
-    pub name: String,
-    pub is_head: bool,
-    pub upstream: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitHistoryOptions {
     pub max_commits: usize,
     pub since: Option<DateTime<Utc>>,
@@ -135,7 +128,6 @@ fn status_options(include_unmodified: bool, show: git2::StatusShow) -> git2::Sta
     options
 }
 
-#[allow(dead_code)]
 pub fn get_git_remotes(repository_path: &Path) -> Result<Vec<(String, String)>, String> {
     let repository = Repository::discover(repository_path)
         .map_err(|e| format!("Failed to open repository: {}", e))?;
@@ -182,33 +174,6 @@ pub fn git_ls_files(repository_path: &PathBuf) -> Option<Vec<PathBuf>> {
     } else {
         None
     }
-}
-
-pub fn list_branches(repository: &Repository) -> Result<Vec<GitBranchInfo>, String> {
-    let branches = repository
-        .branches(Some(git2::BranchType::Local))
-        .map_err_with_prefix("Failed to list branches:")?;
-    let mut result = Vec::new();
-    for branch_result in branches {
-        let (branch, _) = branch_result.map_err_with_prefix("Failed to read branch:")?;
-        let Some(name) = branch
-            .name()
-            .map_err_with_prefix("Failed to read branch name:")?
-        else {
-            continue;
-        };
-        let upstream = branch
-            .upstream()
-            .ok()
-            .and_then(|upstream| upstream.name().ok().flatten().map(ToString::to_string));
-        result.push(GitBranchInfo {
-            name: name.to_string(),
-            is_head: branch.is_head(),
-            upstream,
-        });
-    }
-    result.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(result)
 }
 
 fn is_changed_in_wt(status: git2::Status) -> bool {
@@ -492,30 +457,6 @@ pub fn mine_git_history_from_repo(
         hotspots,
         commit_cap_hit,
     })
-}
-
-#[allow(dead_code)]
-pub fn recent_git_commits(
-    repository_path: &Path,
-    max_commits: usize,
-    since: Option<DateTime<Utc>>,
-) -> Result<Vec<GitCommitSummary>, String> {
-    let repository = Repository::discover(repository_path)
-        .map_err(|e| format!("Failed to open repository: {}", e))?;
-    let head_oid = repository
-        .head()
-        .and_then(|head| head.peel_to_commit())
-        .map(|commit| commit.id())
-        .map_err_with_prefix("Failed to get HEAD commit:")?;
-    recent_git_commits_from(
-        &repository,
-        head_oid,
-        &GitHistoryOptions {
-            max_commits,
-            since,
-            ..GitHistoryOptions::default()
-        },
-    )
 }
 
 fn recent_git_commits_from(

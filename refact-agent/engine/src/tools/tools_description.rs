@@ -10,8 +10,8 @@ use crate::custom_error::MapErrToString;
 use crate::wiring::integrations::integr_abstract::IntegrationConfirmation;
 
 pub use refact_tool_api::{
-    command_should_be_confirmed_by_user, command_should_be_confirmed_by_user_segment_aware,
-    command_should_be_denied, command_should_be_denied_segment_aware, extract_command_segments,
+    command_should_be_confirmed_by_user_segment_aware,
+    command_should_be_denied_segment_aware, extract_command_segments,
     is_strict_compatible, json_schema_from_params, make_openai_tool_value, structural_flags,
     MatchConfirmDeny, MatchConfirmDenyResult, ToolConfig, ToolDesc, ToolGroupCategory, ToolSource,
     ToolSourceType,

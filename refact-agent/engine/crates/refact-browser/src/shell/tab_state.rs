@@ -300,6 +300,7 @@ fn history_publish(ownership: &RuntimeOwnership, event: HistoryEvent) {
     let _ = ownership.shell_tabs.history.send(event);
 }
 
+#[cfg(test)]
 pub fn history_events(ownership: &RuntimeOwnership) -> broadcast::Receiver<HistoryEvent> {
     ownership.shell_tabs.history.subscribe()
 }
@@ -334,10 +335,6 @@ pub fn refresh_close(ownership: &RuntimeOwnership, tab_id: &str) {
                 *at = Instant::now();
             }
         });
-}
-
-pub fn pending_user_closes(ownership: &RuntimeOwnership) -> usize {
-    pending_user_close_ids(ownership).len()
 }
 
 pub fn pending_user_close_ids(ownership: &RuntimeOwnership) -> Vec<String> {
@@ -450,6 +447,7 @@ pub fn remove_recent_closed(ownership: &RuntimeOwnership, entry: &ClosedTab) -> 
         .unwrap_or(false)
 }
 
+#[cfg(test)]
 pub fn take_recent_closed(ownership: &RuntimeOwnership) -> Option<ClosedTab> {
     ownership
         .shell_tabs

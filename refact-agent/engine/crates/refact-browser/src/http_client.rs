@@ -218,17 +218,6 @@ pub fn split_response_body(bytes: &[u8], content_type: Option<&str>) -> HttpResp
     }
 }
 
-pub fn response_body_extension(content_type: Option<&str>) -> &'static str {
-    let lowered = content_type.unwrap_or_default().to_ascii_lowercase();
-    if lowered.contains("json") {
-        "json"
-    } else if lowered.starts_with("text/") || lowered.contains("xml") || lowered.contains("html") {
-        "txt"
-    } else {
-        "bin"
-    }
-}
-
 pub fn save_response_body(
     bytes: &[u8],
     store: &ArtifactStore,

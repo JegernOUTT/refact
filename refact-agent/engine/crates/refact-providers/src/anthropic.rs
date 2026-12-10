@@ -173,8 +173,3 @@ available:
             .and_then(|config| config.pricing.clone())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

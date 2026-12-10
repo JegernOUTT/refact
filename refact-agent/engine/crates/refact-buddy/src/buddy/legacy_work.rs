@@ -794,21 +794,6 @@ pub fn receipt_history_page(
     Ok((receipts, page.next_after))
 }
 
-/// Bounded latest history for a briefing. Return chronological display order;
-/// this is deliberately separate from the public change-sequence cursor API.
-pub(crate) fn latest_receipts(
-    store: &OperatorStore,
-    limit: usize,
-) -> Result<Vec<BuddyReceipt>, OperatorStoreError> {
-    let mut receipts: Vec<_> = store
-        .latest_receipt_documents::<LegacyDocument<LegacyReceiptRecord>>(limit)?
-        .into_iter()
-        .filter_map(|stored| stored.value.value.project_receipt())
-        .collect();
-    receipts.reverse();
-    Ok(receipts)
-}
-
 /// Bounded activity history page from the Work authority.
 pub fn activity_history_page(
     store: &OperatorStore,

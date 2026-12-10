@@ -255,10 +255,10 @@ async fn chat_send_lands_after_this_turn_as_literal_script_text() {
 async fn queue_lists_commands_as_metadata_and_deliveries() {
     let (_dir, app, _) = fixture().await;
     let delivery = refact_chat_api::PendingDelivery::new(
-        vec![{
-            let mut m = ChatMessage::new("user".into(), "zone delivered text".into());
-            m
-        }],
+        vec![ChatMessage::new(
+            "user".into(),
+            "zone delivered text".into(),
+        )],
         refact_chat_api::PushMode::WhenIdle,
         "scheduler.cron",
         true,

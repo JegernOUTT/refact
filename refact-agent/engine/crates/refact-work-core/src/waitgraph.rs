@@ -64,10 +64,6 @@ impl WaitTarget {
             _ => None,
         }
     }
-
-    pub fn is_external(&self) -> bool {
-        !matches!(self, WaitTarget::Run(_))
-    }
 }
 
 impl fmt::Display for WaitTarget {
@@ -572,6 +568,7 @@ impl WaitRegistry {
         self.inner.lock().versions.get(run).copied().unwrap_or(0)
     }
 
+    #[cfg(test)]
     pub fn live_waits(&self) -> usize {
         self.inner.lock().waits.len()
     }

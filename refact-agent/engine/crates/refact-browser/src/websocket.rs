@@ -578,6 +578,7 @@ impl WebSocketRegistry {
         state.commands = pending;
     }
 
+    #[cfg(test)]
     pub fn has_pending_commands(&self, tab_target_id: &str) -> bool {
         self.state
             .lock()

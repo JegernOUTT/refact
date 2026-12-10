@@ -517,16 +517,7 @@ fn queue<'a>(
 ) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(async move {
         let session = this_session(ctx).await?;
-        let (items, deliveries) = {
-            let s = session.lock().await;
-            let deliveries: Vec<ChatMessage> = s
-                .pending_deliveries
-                .iter()
-                .chain(s.runner_pending_deliveries.iter())
-                .flat_map(|d| d.messages.iter().cloned())
-                .collect();
-            (s.build_queued_items(), deliveries)
-        };
+        let items = session.lock().await.build_queued_items();
         let delivery_count = items
             .iter()
             .filter(|i| i.command_type == refact_chat_api::DELIVERY_COMMAND_TYPE)
@@ -548,7 +539,7 @@ fn queue<'a>(
                 row
             })
             .collect();
-        let mut output = EngineOutput::new(
+        let output = EngineOutput::new(
             json!({"items":rows,"size":items.len()}),
             format!("{} queued ({delivery_count} deliveries)", items.len()),
         );
@@ -2120,7 +2111,7 @@ fn send_follow_up<'a>(
             "chat.send",
             &json!({"model":model,"resolved_model":resolved}),
         )?;
-        let mut message = ChatMessage::new(
+        let message = ChatMessage::new(
             "user".into(),
             args["text"].as_str().unwrap_or_default().to_string(),
         );

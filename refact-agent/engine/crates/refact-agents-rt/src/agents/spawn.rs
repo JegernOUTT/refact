@@ -1941,13 +1941,13 @@ mod bound_child_scope_tests {
     #[tokio::test]
     #[serial_test::serial(test_runner)]
     async fn stateless_child_prompt_uses_parent_project_when_active_workspace_is_elsewhere() {
-        let (_gcx, app, parent, project_a) = super::super::tests::app_with_parent_session("bound-child-parent").await;
+        let (_gcx, app, _, project_a) = super::super::tests::app_with_parent_session("bound-child-parent").await;
         let project_b = tempfile::tempdir().unwrap();
         let b_root = project_b.path().canonicalize().unwrap();
         *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![project_b.path().to_path_buf()];
         let request = super::super::tests::subagent_spawn_request("bound-child-parent", "src/a.rs");
         let scope = parent_mode_scope(&app, "bound-child-parent").await.unwrap();
-        let mut config = prepare_launch(&app, &request, "bound-child-stateless", project_a.path().canonicalize().unwrap()).await.unwrap().0.config;
+        let config = prepare_launch(&app, &request, "bound-child-stateless", project_a.path().canonicalize().unwrap()).await.unwrap().0.config;
         assert_eq!(config.bound_scope, Some(crate::yaml_configs::mode_scope::ModeScope::Project(project_a.path().canonicalize().unwrap())));
         assert_ne!(config.bound_scope.as_ref().and_then(crate::yaml_configs::mode_scope::ModeScope::root), Some(b_root.as_path()));
         assert_eq!(scope, config.bound_scope.clone().unwrap());
@@ -4165,36 +4165,6 @@ fn reconcile_resume_tool_pairs(
         messages.push(result);
     }
     Ok(())
-}
-
-#[cfg(test)]
-fn validate_resume_tool_pairs(messages: &[ChatMessage]) -> Result<(), String> {
-    let mut pending = std::collections::HashSet::new();
-    let mut seen = std::collections::HashSet::new();
-    for message in messages {
-        if !pending.is_empty() && matches!(message.role.as_str(), "assistant" | "user") {
-            return Err("saved child has an interrupted tool result batch".into());
-        }
-        if let Some(calls) = &message.tool_calls {
-            if !pending.is_empty() {
-                return Err("saved child has incomplete tool results".into());
-            }
-            for call in calls {
-                if call.id.is_empty() || !seen.insert(call.id.clone()) {
-                    return Err("saved child has duplicate tool calls".into());
-                }
-                pending.insert(call.id.clone());
-            }
-        }
-        if message.role == "tool" && !pending.remove(&message.tool_call_id) {
-            return Err("saved child has an unmatched tool result".into());
-        }
-    }
-    if pending.is_empty() {
-        Ok(())
-    } else {
-        Err("saved child has incomplete tool results".into())
-    }
 }
 
 async fn finish_resume_error(

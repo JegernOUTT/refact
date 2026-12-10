@@ -1282,11 +1282,6 @@ impl CoordinationSettings {
         Ok(self)
     }
 
-    pub fn overview_rows(&self, requested: Option<usize>) -> usize {
-        let rows = requested.unwrap_or(self.overview_default_rows);
-        rows.clamp(1, self.overview_max_rows.max(1))
-    }
-
     pub fn root_quantum(&self, root_id: &str) -> usize {
         self.root_fairness_quantum
             .saturating_mul(self.root_weights.get(root_id).copied().unwrap_or(1))
@@ -1302,10 +1297,6 @@ impl CoordinationSettings {
 
     pub fn recent_window(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.recent_window_secs)
-    }
-
-    pub fn attention_batch_window(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.attention_batch_window_ms)
     }
 }
 

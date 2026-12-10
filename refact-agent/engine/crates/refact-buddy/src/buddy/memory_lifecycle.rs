@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -14,7 +12,7 @@ use crate::git::operations::{
     GitCoChangePair, GitCommitClassification, GitCommitSummary, GitFileChangeStatus,
     GitHistoryReport, GitHotspot,
 };
-use crate::knowledge_graph::kg_structs::{KnowledgeDoc, KnowledgeFrontmatter};
+use crate::knowledge_graph::kg_structs::KnowledgeFrontmatter;
 use crate::memories::{
     create_frontmatter, get_global_knowledge_dir, memories_add, normalize_memory_tags,
     update_memory_document_frontmatter,
@@ -246,58 +244,6 @@ pub const MEMORY_OP_AUTO_APPLY_MIN_CONFIDENCE: f32 = 0.94;
 const MEMORY_OP_AUTO_APPLY_MIN_ALPHABETIC_CHARS: usize = 12;
 
 impl MemoryDocSnapshot {
-    pub fn from_knowledge_doc(doc: &KnowledgeDoc) -> Self {
-        let frontmatter = &doc.frontmatter;
-        let id = frontmatter
-            .id
-            .clone()
-            .unwrap_or_else(|| doc.path.to_string_lossy().to_string());
-        Self {
-            id,
-            path: doc.path.to_string_lossy().to_string(),
-            title: frontmatter.title.clone().unwrap_or_default(),
-            content: doc.content.clone(),
-            tags: frontmatter.tags.clone(),
-            filenames: frontmatter.filenames.clone(),
-            related_files: frontmatter.related_files.clone(),
-            links: frontmatter.links.clone(),
-            entities: if frontmatter.entities.is_empty() {
-                doc.entities.clone()
-            } else {
-                frontmatter.entities.clone()
-            },
-            status: frontmatter
-                .status
-                .clone()
-                .unwrap_or_else(|| "active".to_string()),
-            kind: frontmatter.kind_or_default().to_string(),
-            source_class: Some(memory_source_class(frontmatter)),
-            source_confidence: frontmatter.source_confidence,
-            source_id: frontmatter.source_id.clone(),
-            source_tool: frontmatter.source_tool.clone(),
-            source_chat_id: frontmatter.source_chat_id.clone(),
-            source_trajectory_id: frontmatter.source_trajectory_id.clone(),
-            source_message_range: frontmatter.source_message_range.clone(),
-            source_commit: frontmatter.source_commit.clone(),
-            topic: frontmatter.topic.clone(),
-            content_hash: frontmatter
-                .content_hash
-                .clone()
-                .unwrap_or_else(|| compute_content_hash(&doc.content)),
-            created_at: frontmatter
-                .created_at
-                .clone()
-                .or_else(|| frontmatter.created.clone()),
-            updated_at: frontmatter.updated.clone(),
-            review_after: frontmatter.review_after.clone(),
-            use_count: frontmatter.use_count,
-            last_used_at: frontmatter.last_used_at.clone(),
-            last_injected_at: frontmatter.last_injected_at.clone(),
-            dismissed_count: frontmatter.dismissed_count,
-        }
-        .normalized()
-    }
-
     pub fn from_parts(path: PathBuf, frontmatter: KnowledgeFrontmatter, content: String) -> Self {
         let id = frontmatter
             .id
@@ -509,35 +455,6 @@ pub fn score_memory_usefulness(
         duplicate_penalty,
         conflict_penalty,
     }
-}
-
-pub fn record_memory_usage_metadata(
-    frontmatter: &mut KnowledgeFrontmatter,
-    at: DateTime<Utc>,
-    injected: bool,
-    dismissed: bool,
-) -> bool {
-    let timestamp = at.to_rfc3339();
-    let mut changed = false;
-    if dismissed {
-        frontmatter.dismissed_count = frontmatter.dismissed_count.saturating_add(1);
-        changed = true;
-    } else {
-        let previous_use_count = frontmatter.use_count;
-        frontmatter.use_count = frontmatter.use_count.saturating_add(1);
-        if frontmatter.use_count != previous_use_count {
-            changed = true;
-        }
-        if frontmatter.last_used_at.as_deref() != Some(timestamp.as_str()) {
-            frontmatter.last_used_at = Some(timestamp.clone());
-            changed = true;
-        }
-    }
-    if injected && frontmatter.last_injected_at.as_deref() != Some(timestamp.as_str()) {
-        frontmatter.last_injected_at = Some(timestamp);
-        changed = true;
-    }
-    changed
 }
 
 pub fn detect_memory_lifecycle_ops(
@@ -1116,10 +1033,6 @@ fn memory_op_sort_rank(op_type: MemoryOpType) -> u8 {
         MemoryOpType::DeleteCandidate => 10,
         MemoryOpType::PromoteDigest => 11,
     }
-}
-
-pub fn status_is_pinned_or_user_authored(frontmatter: &KnowledgeFrontmatter) -> bool {
-    frontmatter.is_pinned() || memory_source_class(frontmatter) == MemorySourceClass::UserAuthored
 }
 
 pub async fn detect_memory_lifecycle_ops_from_knowledge_dirs(
@@ -1884,16 +1797,6 @@ fn apply_error_is_missing_approval(err: &str) -> bool {
     err.contains("requires approval") || err.contains("require approval")
 }
 
-fn destructive_memory_op(op_type: MemoryOpType) -> bool {
-    matches!(
-        op_type,
-        MemoryOpType::ArchiveCandidate
-            | MemoryOpType::Archive
-            | MemoryOpType::MergeArchive
-            | MemoryOpType::DeleteCandidate
-    )
-}
-
 async fn apply_create_memory(
     gcx: AppState,
     op: &MemoryLifecycleOp,
@@ -2604,30 +2507,10 @@ mod tests {
         assert!(!memory_op_auto_apply_eligible(&op));
     }
 
-    fn legacy_test_op(op_id: &str, evidence: &str, status: MemoryOpStatus) -> MemoryLifecycleOp {
-        let mut op = MemoryLifecycleOp::default();
-        op.op_id = op_id.to_string();
-        op.source = MemorySource::MemoryGarden;
-        op.op_type = MemoryOpType::CreateMemory;
-        op.target_paths = strings(&[".refact/knowledge/item.md"]);
-        op.evidence = evidence.to_string();
-        op.confidence = 0.91;
-        op.requires_approval = false;
-        op.status = status;
-        op.created_at = "2026-05-02T00:00:00Z".to_string();
-        op
-    }
-
     fn explicit_key_test_op(op_id: &str, key: &str, status: MemoryOpStatus) -> MemoryLifecycleOp {
         let mut op = test_op(op_id, key, status);
         op.idempotency_key = key.to_string();
         op
-    }
-
-    fn assert_no_raw_secret(text: &str) {
-        assert!(!text.contains("password=secret"));
-        assert!(!text.contains("secret"));
-        assert!(!text.contains("ghp_AbCdEfGhIj1234567890"));
     }
 
     async fn test_gcx_with_workspace(dir: &Path) -> AppState {
@@ -2700,10 +2583,6 @@ mod tests {
             ..Default::default()
         }
         .normalized()
-    }
-
-    fn op_types(ops: &[MemoryLifecycleOp]) -> Vec<MemoryOpType> {
-        ops.iter().map(|op| op.op_type).collect()
     }
 
     fn git_commit(
@@ -3534,10 +3413,4 @@ mod tests {
         assert_eq!(outcome.status, MemoryOpStatus::Applied);
         assert!(dir.path().join(KNOWLEDGE_FOLDER_NAME).read_dir().is_err());
     }
-}
-
-#[cfg(test)]
-mod buddy_memory_tools_checked_tests {
-    use super::*;
-    use crate::file_filter::KNOWLEDGE_FOLDER_NAME;
 }

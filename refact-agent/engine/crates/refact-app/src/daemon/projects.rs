@@ -419,21 +419,6 @@ pub async fn list_projects(State((state, _)): State<(Arc<DaemonState>, u16)>) ->
     Json(rows).into_response()
 }
 
-pub async fn get_project(
-    State((state, _)): State<(Arc<DaemonState>, u16)>,
-    AxumPath(id): AxumPath<String>,
-) -> impl IntoResponse {
-    let registry = state.projects.read().await;
-    match registry.get(&id) {
-        Some(entry) => Json(ProjectView {
-            entry: entry.clone(),
-            workspace_busy: state.supervisor.workspace_busy(&id),
-        })
-        .into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response(),
-    }
-}
-
 pub async fn restart_project_worker(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     AxumPath(id): AxumPath<String>,

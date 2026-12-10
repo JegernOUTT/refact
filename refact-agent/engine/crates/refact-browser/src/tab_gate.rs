@@ -91,6 +91,7 @@ struct PostCommitFence {
 
 /// How far the visual viewport of a snapshot may fall short of the view it shows: the visual
 /// viewport excludes scrollbars.
+#[cfg(test)]
 const SCROLLBAR_ALLOWANCE: f64 = 40.0;
 
 #[derive(Default)]
@@ -471,6 +472,7 @@ impl GateState {
     /// Whether a snapshot of `raster` device pixels, taken while the layout metrics reported a
     /// `css` visual viewport, shows the view the emulation gives the tab. Once the emulation was
     /// cleared after a late answer, any snapshot taken since shows Chrome's own viewport.
+    #[cfg(test)]
     fn snapshot_shows_view(&self, raster: (u32, u32), css: (f64, f64)) -> bool {
         let Some((width, height, dpr)) = self.emulated_size() else {
             return self.default_view;
@@ -717,6 +719,7 @@ impl TabGate {
     /// coordinate fence of the latest one. When nothing changed the view meanwhile and the
     /// emulation was written again after a late capture answer, a snapshot that shows that
     /// emulation verifies the view for coordinates sent without a token.
+    #[cfg(test)]
     pub fn snapshot_published(&self, mark: SnapshotMark, raster: (u32, u32), css: (f64, f64)) {
         let mut state = self.state();
         if state.commit_generation == mark.generation {
@@ -1405,6 +1408,7 @@ impl PaneWrite<'_> {
         self.settle(EffectiveEmulation::Pane(size), None);
     }
 
+    #[cfg(test)]
     pub fn acknowledge_emulation(&self, emulation: EffectiveEmulation) {
         self.settle(emulation, None);
     }

@@ -3,10 +3,6 @@ name = "refact-python-kernel"
 version = "0.1.0"
 edition = "2021"
 
-[features]
-default = []
-typecheck = ["dep:monty-type-checking"]
-
 [dependencies]
 base64.workspace = true
 refact-files = { path = "../refact-files" }
@@ -20,7 +16,6 @@ sha2 = "0.11"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-monty-type-checking = { workspace = true, optional = true }
 tokio.workspace = true
 sysinfo.workspace = true
 

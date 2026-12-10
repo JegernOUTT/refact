@@ -918,10 +918,6 @@ impl<R: AsyncActionRepository> ActionService<R> {
         self.run_async(request, false).await
     }
 
-    pub async fn preview_async(&self, request: &ActionRequest) -> ActionResult {
-        self.run_async(request, true).await
-    }
-
     async fn run_async(&self, request: &ActionRequest, preview: bool) -> ActionResult {
         if request.spec.parameter_ref != request.bound_parameter_ref {
             return ActionResult::Rejected(ActionRejection::BoundParametersDoNotMatchSpec);

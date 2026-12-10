@@ -1,9 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::{
-    changed_files_with_stats, config, mine_history, push_head_or_empty, CommitRecord, GitIntel,
-};
+use crate::{changed_files_with_stats, config, mine_history, CommitRecord, GitIntel};
 use git2::{Commit, Oid, Repository, Sort};
 use serde::{Deserialize, Serialize};
 
@@ -36,10 +34,11 @@ impl Default for IncrementalConfig {
     }
 }
 
+#[cfg(test)]
 pub fn mine_incremental(repo_path: &Path, cfg: &IncrementalConfig) -> Result<GitIntel, String> {
     let repo = Repository::open(repo_path).map_err(|e| format!("git open: {e}"))?;
     let mut revwalk = repo.revwalk().map_err(|e| format!("git revwalk: {e}"))?;
-    if !push_head_or_empty(&mut revwalk)? {
+    if !crate::push_head_or_empty(&mut revwalk)? {
         return Ok(GitIntel::default());
     }
     revwalk
@@ -83,17 +82,6 @@ pub fn mine_incremental(repo_path: &Path, cfg: &IncrementalConfig) -> Result<Git
     intel.commits_walked = walked;
 
     Ok(intel)
-}
-
-pub fn newest_commit_ts(repo_path: &Path) -> Result<Option<i64>, String> {
-    let repo = Repository::open(repo_path).map_err(|e| format!("git open: {e}"))?;
-    let Some(oid) = head_oid(&repo)? else {
-        return Ok(None);
-    };
-    let commit = repo
-        .find_commit(oid)
-        .map_err(|e| format!("git find_commit: {e}"))?;
-    Ok(Some(commit.time().seconds()))
 }
 
 pub fn mine_history_incremental(

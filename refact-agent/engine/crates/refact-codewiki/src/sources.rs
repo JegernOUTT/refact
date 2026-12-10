@@ -1,7 +1,5 @@
 use crate::decisions::*;
 use serde::{Deserialize, Serialize};
-
-pub const SOURCE_RANK_CLI: u8 = 9;
 pub const SOURCE_RANK_ADR: u8 = 8;
 pub const SOURCE_RANK_PR: u8 = 7;
 pub const SOURCE_RANK_COMMIT: u8 = 6;
@@ -9,8 +7,6 @@ pub const SOURCE_RANK_CHANGELOG: u8 = 5;
 pub const SOURCE_RANK_INLINE_MARKER: u8 = 4;
 pub const SOURCE_RANK_COMMENT: u8 = 3;
 pub const SOURCE_RANK_CODE_COMMENT: u8 = 2;
-pub const SOURCE_RANK_LLM_INFERRED: u8 = 1;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedDecision {
     pub statement: String,

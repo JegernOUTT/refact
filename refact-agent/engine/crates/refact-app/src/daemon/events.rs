@@ -89,6 +89,7 @@ impl EventBus {
         self.state.lock().await.ring.iter().cloned().collect()
     }
 
+    #[cfg(test)]
     pub async fn replay_after(&self, after_seq: u64) -> EventReplay {
         let state = self.state.lock().await;
         let oldest_seq = state.ring.front().map(|event| event.seq);

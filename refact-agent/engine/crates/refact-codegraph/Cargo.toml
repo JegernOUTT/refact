@@ -17,8 +17,10 @@ sha2.workspace = true
 hex.workspace = true
 rusqlite.workspace = true
 fd-lock.workspace = true
-same-file = "1.0.6"
 petgraph.workspace = true
+
+[target.'cfg(not(unix))'.dependencies]
+same-file = "1.0.6"
 
 [dev-dependencies]
 tempfile.workspace = true

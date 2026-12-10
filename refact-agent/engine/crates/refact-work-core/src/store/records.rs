@@ -91,14 +91,6 @@ impl DeliveryState {
     pub fn is_terminal(&self) -> bool {
         !matches!(self, DeliveryState::Pending | DeliveryState::InFlight)
     }
-
-    pub fn is_unknown_outcome(&self) -> bool {
-        matches!(self, DeliveryState::InFlight)
-    }
-
-    pub fn is_redeliverable(&self) -> bool {
-        matches!(self, DeliveryState::Pending)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -886,13 +878,6 @@ impl ClaimVerdict {
             } => Some(claim_id.as_str()),
         }
     }
-
-    pub fn is_contradiction(&self) -> bool {
-        matches!(
-            self,
-            ClaimVerdict::Contradicts { .. } | ClaimVerdict::ContradictsBelowThreshold { .. }
-        )
-    }
 }
 
 /// What reading the topic concluded, before anything is written.
@@ -979,11 +964,6 @@ impl ClaimRecord {
             ));
         }
         Ok(())
-    }
-
-    /// What this claim is about, as one comparable key.
-    pub fn topic_key(&self) -> String {
-        format!("{}|{}", self.subject, normalize_claim_text(&self.predicate))
     }
 
     pub fn same_topic(&self, other: &ClaimRecord) -> bool {

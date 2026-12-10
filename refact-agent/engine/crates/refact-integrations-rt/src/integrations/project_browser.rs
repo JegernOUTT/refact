@@ -482,6 +482,7 @@ pub fn chat_default_target(
 }
 
 /// Closes the project's Chrome; the durable profile is always kept.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn stop_project_runtime(
     app: &crate::app_state::AppState,
     scope: &ProjectBrowserScope,

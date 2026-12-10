@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::buddy::slot::BuddySlotExt;
 use std::sync::Arc;
 use std::collections::hash_map::DefaultHasher;
@@ -943,29 +941,6 @@ fn fallback_style(archetype_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn persona(archetype_id: &str) -> BuddyPersonalityProfile {
-        let mut profile = BuddyPersonalityProfile {
-            archetype_id: archetype_id.to_string(),
-            archetype_label: archetype_id.to_string(),
-            vibe: "bright".to_string(),
-            summary: "A helpful test buddy.".to_string(),
-            prompt: "Helpful and concise".to_string(),
-            traits: Default::default(),
-        };
-        profile.traits.playfulness = 77;
-        profile
-    }
-
-    fn voice_ctx<'a>(persona: &'a BuddyPersonalityProfile) -> VoiceCtx<'a> {
-        VoiceCtx {
-            persona,
-            identity_name: "Pixel",
-            pulse_one_liner: "Tests are running".to_string(),
-            workflow_id: Some("test_workflow"),
-            workflow_summary: Some("checking voice service"),
-        }
-    }
 
     #[test]
     fn chat_phrase_bank_rejects_escaped_redaction_markers() {

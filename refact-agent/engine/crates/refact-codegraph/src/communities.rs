@@ -75,10 +75,6 @@ impl LouvainGraph {
     }
 }
 
-pub fn detect_communities(store: &Store) -> Result<Vec<Community>, String> {
-    detect_communities_from_data(&GraphData::from_store(store)?)
-}
-
 pub fn detect_communities_from_data(data: &GraphData) -> Result<Vec<Community>, String> {
     let nodes = data.nodes.clone();
     if nodes.is_empty() {

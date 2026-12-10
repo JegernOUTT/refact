@@ -149,7 +149,7 @@ async fn sealed_child_refuses_user_messages() {
     let session = child(&fixture, child_id).await;
     let reason = seal_reason(&fixture.app, child_id).await.unwrap().message();
     let (count, state, mut events) = {
-        let mut session = session.lock().await;
+        let session = session.lock().await;
         (
             session.messages.len(),
             session.runtime.state,
