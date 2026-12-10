@@ -780,7 +780,30 @@ fn the_repository_holding_project_root_is_read_within_the_workspace_folders() {
         vec![("project/src/a.txt".into(), "MODIFIED".into())]
     );
     let status = run(&GitRequest::Status, &context).unwrap();
-    assert!(!status.data.to_string().contains("private"));
+    // Only the workspace folder's part of the repository is reported: "private/notes.txt" is in
+    // none of the file lists. (Not a substring check of the whole output: its "root" is the
+    // canonical repository path, which on macOS is under /private/var.)
+    let reported: Vec<&str> = status.data["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| change["path"].as_str().unwrap())
+        .chain(
+            status.data["untracked"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|path| path.as_str().unwrap()),
+        )
+        .chain(
+            status.data["conflicted"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|conflict| conflict["path"].as_str().unwrap()),
+        )
+        .collect();
+    assert_eq!(reported, ["project/src/a.txt"], "{}", status.data);
 }
 
 #[test]

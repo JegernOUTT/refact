@@ -896,7 +896,9 @@ async fn native_logout_invalidates_an_inflight_browser_callback() {
         .unwrap()
         .contains("Authentication Failed"));
     assert_eq!(issuer.transcript.lock().unwrap().grants.len(), 1);
-    assert_eq!(engine.detail(&config).await["auth_status"], "needs_login");
+    // The logout reloaded the server; read the state its new session settles on.
+    let detail = engine.settled_detail(&config).await;
+    assert_eq!(detail["auth_status"], "needs_login", "{detail}");
     assert_private_credentials(&config).await;
 }
 
