@@ -703,17 +703,30 @@ async fn within<T>(limit: Duration, future: impl std::future::Future<Output = T>
 }
 
 #[test]
-fn an_unloaded_childs_cancellation_completes_with_a_single_blocking_thread() {
-    // The engine may run with one blocking thread (REFACT_TOKIO_MAX_BLOCKING_THREADS=1).
+fn an_unloaded_stopped_childs_cancellation_is_refused_without_reading_the_saved_chat() {
+    // The engine may run with one blocking thread (REFACT_TOKIO_MAX_BLOCKING_THREADS=1);
+    // here other work holds it for the whole cancellation.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(1)
         .enable_all()
         .build()
         .unwrap();
-    let cancelled = runtime.block_on(async {
-        let chat = "single-blocking-thread-cancel";
-        let followup = quiet_note("Cancelled with one blocking thread.");
+    let chat = "unloaded-cancel-reads-nothing";
+    let (cancelled, untombstoned, still_queued) = runtime.block_on(async {
+        let followup = quiet_note("Kept by the stopped agent.");
         let (_temp, app, agent_id) = unloaded_stopped_child(chat, &followup).await;
+        // What the chat saved no longer parses: the answer must not depend on it.
+        let path = crate::chat::trajectories::find_trajectory_path(app.gcx.clone(), chat)
+            .await
+            .expect("the chat was saved");
+        std::fs::write(&path, "{\"id\": \"unreadable").unwrap();
+        let (occupied, held) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = occupied.send(());
+            let _ = released.recv();
+        });
+        held.await.unwrap();
         let cancelled = within(
             Duration::from_secs(30),
             crate::chat::delivery::update_pending_delivery_in_chat(
@@ -725,44 +738,112 @@ fn an_unloaded_childs_cancellation_completes_with_a_single_blocking_thread() {
             ),
         )
         .await;
-        if cancelled.as_ref().is_some_and(Result::is_ok) {
-            assert!(!durably_queued(&app, &agent_id, &followup.id).await);
-            assert!(app.agents.is_delivery_cancelled(&agent_id, &followup.id).await);
-        }
-        cancelled
+        let _ = release.send(());
+        blocker.await.unwrap();
+        (
+            cancelled,
+            !app.agents.is_delivery_cancelled(&agent_id, &followup.id).await,
+            durably_queued(&app, &agent_id, &followup.id).await,
+        )
     });
     runtime.shutdown_timeout(Duration::from_secs(5));
-    let cancelled = cancelled.expect("the cancellation never ended with one blocking thread");
-    assert!(cancelled.is_ok(), "{cancelled:?}");
+    let cancelled = cancelled.expect("the cancellation waited on the filesystem");
+    // Refused as on main: nothing tombstoned, the follow-up still the agent's.
+    assert_eq!(cancelled, Err(format!("chat '{chat}' is not active")));
+    assert!(untombstoned);
+    assert!(still_queued);
+}
+
+/// What an admitted delivery's caller checks under the chat's lock: here, nothing.
+fn admit_any(_: &ChatSession) -> Result<(), String> {
+    Ok(())
 }
 
 #[tokio::test]
-async fn a_cancellation_refuses_when_the_saved_chat_cannot_be_read() {
-    let chat = "unreadable-saved-chat-cancel";
-    let followup = quiet_note("Kept while the saved chat is unreadable.");
-    let (_temp, app, agent_id) = unloaded_stopped_child(chat, &followup).await;
-    // The saved chat is there, but it no longer parses.
-    let path = crate::chat::trajectories::find_trajectory_path(app.gcx.clone(), chat)
+async fn a_live_runners_cancellation_is_not_outrun_by_a_copy_in_its_reopened_chat() {
+    let chat = "live-runner-cancel-vs-reopen";
+    let OwnedChild {
+        app,
+        session,
+        agent_id,
+        config,
+        guard,
+        _temp,
+    } = owned_child(chat).await;
+    // The run lets its chat go, which is saved and unloaded; the agent's run stays live.
+    super::test_support::release_run_lease(&app, chat, &config, guard).await;
+    let snapshot = {
+        let live = session.lock().await;
+        crate::chat::trajectories::trajectory_snapshot_from_session(&live)
+    };
+    crate::chat::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot)
         .await
-        .expect("the chat was saved");
-    std::fs::write(&path, "{\"id\": \"unreadable").unwrap();
+        .unwrap();
+    app.chat.sessions.write().await.remove(chat);
+    drop(session);
+    assert!(app.agents.has_runtime(&agent_id).await);
+    // A delivery then waits in the live run's queue.
+    let queued = quiet_note("Cancelled while the run is live.");
+    crate::agents::delivery::deliver_to_agent(app.clone(), &agent_id, queued.clone())
+        .await
+        .unwrap();
+    assert!(durably_queued(&app, &agent_id, &queued.id).await);
 
-    let cancelled = bounded(
-        "the cancellation",
-        crate::chat::delivery::update_pending_delivery_in_chat(
+    // The cancellation, which the live run's registry decides alone, is held
+    // before its registry transaction.
+    let (entered, release) = refact_agents_core::registry::cancel_gate::arm(&queued.id);
+    let cancel = tokio::spawn({
+        let (app, id) = (app.clone(), queued.id.clone());
+        async move {
+            crate::chat::delivery::update_pending_delivery_in_chat(app, chat, &id, None, true).await
+        }
+    });
+    bounded("the cancellation reached its transaction", entered.notified()).await;
+
+    // The chat is reopened, and a copy of the delivery reaches it past the
+    // runner (an admitted delivery is not routed) while a draft keeps its
+    // append boundary closed.
+    assert_eq!(
+        crate::chat::session_runtime::restore_session_if_trajectory_exists(
             app.clone(),
+            &app.chat.sessions,
             chat,
-            &followup.id,
-            None,
-            true,
-        ),
-    )
-    .await;
-    assert!(
-        cancelled.is_err(),
-        "a cancellation succeeded without knowing what the saved chat holds"
+        )
+        .await,
+        crate::chat::session_runtime::SessionRestore::Open
     );
-    // Nothing was cancelled.
-    assert!(!app.agents.is_delivery_cancelled(&agent_id, &followup.id).await);
-    assert!(durably_queued(&app, &agent_id, &followup.id).await);
+    let reopened = app.chat.sessions.read().await.get(chat).cloned().unwrap();
+    reopened.lock().await.draft_message =
+        Some(ChatMessage::new("assistant".into(), "Drafting.".into()));
+    let (waits, _) = test_gates::arm("admission_waits_for_cancellation", chat);
+    let resend = tokio::spawn({
+        let (app, copy) = (app.clone(), queued.clone());
+        async move {
+            crate::chat::delivery::deliver_to_chat_admitted(app, chat, copy, &admit_any).await
+        }
+    });
+    // The copy was admitted, or waits for the cancellation it would outrun.
+    edit_reached_the_move(&resend, &waits).await;
+    release.notify_one();
+    let cancelled = bounded("the cancellation ended", cancel).await.unwrap();
+    let resent = bounded("the copy's delivery ended", resend).await.unwrap();
+
+    // The turn ends and the chat's queue drains.
+    let mut live = reopened.lock().await;
+    live.draft_message = None;
+    live.drain_pending_deliveries();
+    let held = has_text(&live.messages, "Cancelled while the run is live.")
+        || queued_here(&live, &queued.id);
+    assert!(
+        cancelled.is_err() || !held,
+        "the cancellation succeeded, yet the reopened chat holds the delivery"
+    );
+    // The cancellation looked first, and decided: the copy was refused.
+    assert!(cancelled.is_ok(), "{cancelled:?}");
+    let resent = resent.map(|receipt| receipt.outcome);
+    assert!(
+        matches!(resent, Ok(refact_chat_api::DeliveryOutcome::Duplicate)),
+        "{resent:?}"
+    );
+    assert!(!durably_queued(&app, &agent_id, &queued.id).await);
 }
