@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -53,6 +54,7 @@ pub struct DaemonProcess {
     base_url: String,
     token: String,
     client: reqwest::Client,
+    daemon_dir: PathBuf,
     pub bus: TestBus,
 }
 
@@ -117,6 +119,7 @@ impl DaemonProcess {
             base_url,
             token,
             client,
+            daemon_dir: dirs.daemon_dir.clone(),
             bus,
         }
     }
@@ -162,11 +165,180 @@ impl DaemonProcess {
         let _ = self
             .post_json("/daemon/v1/shutdown", json!({"reason": "test"}))
             .await;
-        tokio::time::timeout(Duration::from_secs(10), self.child.wait())
-            .await
-            .expect("owned daemon must finish graceful shutdown before restart")
-            .expect("reap owned daemon");
+        let requested = std::time::Instant::now();
+        if let Ok(status) = tokio::time::timeout(SHUTDOWN_BUDGET, self.child.wait()).await {
+            status.expect("reap owned daemon");
+            return;
+        }
+        // Over budget, which fails the test. Snapshot the processes now, then keep waiting to
+        // measure how long the shutdown really takes, and report where the time went.
+        let processes = process_tree(self.child.id());
+        let outcome = match tokio::time::timeout(SHUTDOWN_OBSERVATION, self.child.wait()).await {
+            Ok(status) => format!(
+                "the daemon exited {:.2} s after the shutdown request ({})",
+                requested.elapsed().as_secs_f64(),
+                status.map_or_else(|error| format!("wait failed: {error}"), |status| status.to_string()),
+            ),
+            Err(_) => format!(
+                "the daemon is still alive after {} s",
+                (SHUTDOWN_BUDGET + SHUTDOWN_OBSERVATION).as_secs()
+            ),
+        };
+        panic!(
+            "owned daemon must finish graceful shutdown before restart within {} s: {outcome}\n\n\
+             == daemon process tree when the {} s budget ran out ==\n{processes}{}",
+            SHUTDOWN_BUDGET.as_secs(),
+            SHUTDOWN_BUDGET.as_secs(),
+            shutdown_logs(&self.daemon_dir),
+        );
     }
+}
+
+/// How long the daemon may take from the shutdown request to its exit.
+const SHUTDOWN_BUDGET: Duration = Duration::from_secs(10);
+/// How much longer an over-budget shutdown is watched, to measure it, before the test fails.
+const SHUTDOWN_OBSERVATION: Duration = Duration::from_secs(30);
+/// How many trailing lines of each log the failure shows.
+const SHUTDOWN_LOG_LINES: usize = 200;
+
+/// The last lines of the daemon's log, of every project worker's log and of the daemon's events.
+fn shutdown_logs(daemon_dir: &Path) -> String {
+    let logs = daemon_dir.join("logs");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&logs)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| {
+                    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                        name.starts_with("daemon") || name.starts_with("project-worker-")
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files.push(daemon_dir.join("events.jsonl"));
+    let mut out = String::new();
+    for path in files {
+        out.push_str(&format!(
+            "\n== last {SHUTDOWN_LOG_LINES} lines of {} ==\n",
+            path.display()
+        ));
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let lines: Vec<&str> = text.lines().collect();
+                for line in &lines[lines.len().saturating_sub(SHUTDOWN_LOG_LINES)..] {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            Err(error) => out.push_str(&format!("({error})\n")),
+        }
+    }
+    out
+}
+
+/// The daemon and its descendants: from `/proc` (state, wait channel, command line and threads
+/// grouped by name, state and wait channel), or from `ps` where there is no `/proc`.
+fn process_tree(root: Option<u32>) -> String {
+    let Some(root) = root else {
+        return "(the daemon was already reaped)\n".into();
+    };
+    if Path::new("/proc/self/stat").exists() {
+        if let Some(tree) = proc_process_tree(root) {
+            return tree;
+        }
+    }
+    ps_process_tree(root)
+}
+
+/// State and parent of a process or thread from its `stat` file.
+fn proc_stat(path: &Path) -> Option<(String, String, u32)> {
+    let stat = std::fs::read_to_string(path).ok()?;
+    let (head, rest) = stat.rsplit_once(')')?;
+    let name = head.split_once('(')?.1.to_owned();
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.to_owned();
+    let parent = fields.next()?.parse().ok()?;
+    Some((name, state, parent))
+}
+
+fn proc_process_tree(root: u32) -> Option<String> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        if let Some((_, _, parent)) = proc_stat(&entry.path().join("stat")) {
+            children.entry(parent).or_default().push(pid);
+        }
+    }
+    let mut out = String::new();
+    let mut stack = vec![(root, 0)];
+    while let Some((pid, depth)) = stack.pop() {
+        let dir = PathBuf::from(format!("/proc/{pid}"));
+        let indent = "  ".repeat(depth);
+        let Some((name, state, parent)) = proc_stat(&dir.join("stat")) else {
+            out.push_str(&format!("{indent}pid {pid}: gone\n"));
+            continue;
+        };
+        let wchan = std::fs::read_to_string(dir.join("wchan")).unwrap_or_default();
+        let cmdline = std::fs::read(dir.join("cmdline"))
+            .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "{indent}pid {pid} (parent {parent}) {name} state {state} wchan {wchan}: {}\n",
+            cmdline.trim().chars().take(300).collect::<String>()
+        ));
+        let mut threads: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+        for task in std::fs::read_dir(dir.join("task")).into_iter().flatten().flatten() {
+            if let Some((name, state, _)) = proc_stat(&task.path().join("stat")) {
+                let wchan = std::fs::read_to_string(task.path().join("wchan")).unwrap_or_default();
+                *threads.entry((name, state, wchan)).or_default() += 1;
+            }
+        }
+        for ((name, state, wchan), count) in threads {
+            out.push_str(&format!("{indent}  {count} thread(s) {name} state {state} wchan {wchan}\n"));
+        }
+        let mut kids = children.remove(&pid).unwrap_or_default();
+        kids.sort_unstable_by(|a, b| b.cmp(a));
+        stack.extend(kids.into_iter().map(|kid| (kid, depth + 1)));
+    }
+    Some(out)
+}
+
+fn ps_process_tree(root: u32) -> String {
+    let output = match std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,stat=,etime=,command="])
+        .output()
+    {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+        Err(error) => return format!("(ps failed: {error})\n"),
+    };
+    let rows: Vec<(u32, u32, &str)> = output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let parent = fields.next()?.parse().ok()?;
+            Some((pid, parent, line.trim()))
+        })
+        .collect();
+    let mut out = String::new();
+    let mut stack = vec![(root, 0)];
+    while let Some((pid, depth)) = stack.pop() {
+        match rows.iter().find(|(row, _, _)| *row == pid) {
+            Some((_, _, line)) => out.push_str(&format!("{}{line}\n", "  ".repeat(depth))),
+            None => out.push_str(&format!("{}pid {pid}: gone\n", "  ".repeat(depth))),
+        }
+        stack.extend(
+            rows.iter()
+                .filter(|(_, parent, _)| *parent == pid)
+                .map(|(kid, _, _)| (*kid, depth + 1)),
+        );
+    }
+    out
 }
 
 impl Drop for DaemonProcess {

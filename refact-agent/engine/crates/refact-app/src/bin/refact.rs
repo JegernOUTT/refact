@@ -13,6 +13,9 @@ fn main() {
         refact_app::cli_dispatch::DispatchResult::Worker(cmdline) => {
             let runtime = refact_lsp::runtime_config::build_tokio_runtime();
             runtime.block_on(refact_server::run_with_cmdline(cmdline));
+            log_after_engine("worker: run_with_cmdline returned; dropping the tokio runtime, which waits for its blocking tasks");
+            drop(runtime);
+            log_after_engine("worker: tokio runtime dropped; exiting");
         }
         refact_app::cli_dispatch::DispatchResult::Daemon {
             foreground,
@@ -39,4 +42,10 @@ fn main() {
         }
         refact_app::cli_dispatch::DispatchResult::Exit(code) => std::process::exit(code),
     }
+}
+
+/// The engine's log writer is gone once `run_with_cmdline` returns, so these lines go to stderr,
+/// which the daemon appends to the worker's log, in the engine's log line format.
+fn log_after_engine(message: &str) {
+    eprintln!("{} INFO {message}", chrono::Local::now().format("%H%M%S%.3f"));
 }
