@@ -794,9 +794,6 @@ pub(crate) async fn commands_projection(app: AppState) -> SlashCommandsListRespo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ext::config_dirs::CommandSource;
-    use crate::ext::skills::SkillIndex;
-    use crate::ext::slash_commands::SlashCommand;
 
     #[test]
     fn command_completion_post_accepts_legacy_unscoped_requests() {
@@ -812,38 +809,5 @@ mod tests {
         let post: CommandCompletionPost = serde_json::from_value(body.clone()).unwrap();
         assert_eq!(post.chat_id.as_deref(), Some("chat-42"));
         assert_eq!(serde_json::to_value(post).unwrap(), body);
-    }
-
-    fn make_slash_command(name: &str, desc: &str, arg_hint: &str) -> SlashCommand {
-        SlashCommand {
-            name: name.to_string(),
-            description: desc.to_string(),
-            argument_hint: arg_hint.to_string(),
-            allowed_tools: vec![],
-            model: None,
-            body: String::new(),
-            source: CommandSource::GlobalRefact,
-            file_path: std::path::PathBuf::new(),
-        }
-    }
-
-    fn make_skill(name: &str, desc: &str, user_invocable: bool) -> SkillIndex {
-        SkillIndex {
-            name: name.to_string(),
-            description: desc.to_string(),
-            argument_hint: None,
-            user_invocable,
-            disable_model_invocation: false,
-            source: CommandSource::GlobalRefact,
-        }
-    }
-
-    fn make_arg(value: &str, pos1: i64, pos2: i64, focused: bool) -> QueryLineArg {
-        QueryLineArg {
-            value: value.to_string(),
-            pos1,
-            pos2,
-            focused,
-        }
     }
 }

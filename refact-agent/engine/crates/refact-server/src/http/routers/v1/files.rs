@@ -922,7 +922,7 @@ mod tests {
     use tower::ServiceExt;
     use refact_privacy::{PrivacyPolicy, Zone};
 
-    use super::{clamped_tree_limit, MAX_EDIT_BYTES, MAX_ENTRIES};
+    use super::MAX_EDIT_BYTES;
     use crate::app_state::AppState;
     use crate::global_context::{GlobalContext, SharedGlobalContext};
     use crate::privacy::{FilePrivacySettings, PrivacySettings};

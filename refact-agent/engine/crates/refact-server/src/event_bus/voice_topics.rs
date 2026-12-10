@@ -250,7 +250,6 @@ mod tests {
     use axum::body::Body;
     use axum::http::{header, Request, StatusCode};
     use axum::Router;
-    use base64::Engine;
     use refact_runtime_api::event_bus::{
         ControlEnvelope, ControlRecord, DataEnvelope, DataType, WireRecord,
     };
@@ -610,6 +609,8 @@ mod tests {
     #[cfg(not(feature = "voice"))]
     #[tokio::test]
     async fn a_failed_final_transcription_is_published_as_a_terminal_error() {
+        use base64::Engine;
+
         let env = Env::new().await;
         let id = "session-error";
         env.post("/voice/stream/session-error/start", json!({}))

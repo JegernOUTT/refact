@@ -135,9 +135,3 @@ pub async fn handle_v1_ast_file_symbols(
         .body(Body::from(json_string))
         .unwrap())
 }
-
-#[cfg(test)]
-mod tests {
-
-    use super::*;
-}
