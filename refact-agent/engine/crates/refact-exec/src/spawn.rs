@@ -1133,7 +1133,13 @@ impl ExecRegistry {
             crate::pty::spawn_pty(command, crate::pty::pty_size(request.rows, request.cols))?;
         let child_process_id = child.process_id();
         let stdin_writer = Arc::new(Mutex::new(pty_handle.writer));
-        let output = crate::pty::answer_pseudoconsole_startup(pty_handle.reader, &stdin_writer);
+        // The GUI's terminal is attached to interactive sessions from the start and answers the
+        // Windows console host's startup queries itself (see crate::pty).
+        let output = crate::pty::answer_pseudoconsole_startup(
+            pty_handle.reader,
+            &stdin_writer,
+            matches!(request.mode, ExecMode::Interactive),
+        );
         let child = Arc::new(Mutex::new(RuntimeChild::Pty(PtyRuntimeProcess {
             child,
             process_id: child_process_id,

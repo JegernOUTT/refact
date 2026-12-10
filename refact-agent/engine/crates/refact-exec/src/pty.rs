@@ -73,23 +73,28 @@ pub fn spawn_pty(
 // pipe. Hosts older than microsoft/terminal#17574 (July 2024) wait for it without a timeout, so
 // left unanswered the client never runs, never writes and never exits. Current hosts follow the
 // request with a primary device attributes request (DA1, `ESC [ c`) and wait up to a second for
-// that answer. The output reader answers this handshake as a terminal would: nothing is on screen
-// yet, so the cursor is at the origin, and no optional features are claimed.
+// that answer.
+//
+// A terminal attached from the start, as the GUI's is to interactive sessions, answers these
+// itself, from where its cursor really is, so its output is left alone. Every other pty process
+// has no terminal to answer, so the output reader answers the handshake as one would: nothing is
+// on screen yet, so the cursor is at the origin, and no optional features are claimed.
 //
 // Nothing else is answered. The client is held until the handshake is over, so the first CPR
 // request on the pipe is the host's own; the host answers its clients' later queries itself, and
 // reads a cursor report it did not ask for as an F3 key press. So only that first request is
 // answered, a DA1 request only when it directly follows it, as the host sends the pair, and none
 // past the start of the output. The answered requests are taken out of the output: a terminal
-// emulator shown the raw output, such as the GUI's, would otherwise answer them a second time, and
-// the host would hand that unrequested report to the shell as an F3 key press. All other output
-// passes through unchanged, later queries included. Unix ptys have no console host, so they are
-// left alone.
+// emulator shown the raw output later, such as the GUI's, would otherwise answer them a second
+// time, and the host would hand that unrequested report to the shell as an F3 key press. All other
+// output passes through unchanged, later queries included. Unix ptys have no console host, so
+// they are left alone.
 pub(crate) fn answer_pseudoconsole_startup(
     output: Box<dyn Read + Send>,
     input: &Arc<Mutex<Box<dyn Write + Send>>>,
+    terminal_attached: bool,
 ) -> Box<dyn Read + Send> {
-    if cfg!(windows) {
+    if cfg!(windows) && !terminal_attached {
         Box::new(PseudoconsoleStartupReplies::new(output, input.clone()))
     } else {
         output
@@ -453,10 +458,26 @@ mod tests {
     }
 
     #[test]
+    fn pseudoconsole_handshake_is_left_to_an_attached_terminal() {
+        let sent = Sent::default();
+        let output = answer_pseudoconsole_startup(
+            Box::new(Pieces::new(&[b"\x1b[6n\x1b[c"])),
+            &sent.input(),
+            true,
+        );
+        let (read, _) = read_to_end(output, &sent);
+        assert_eq!(read, b"\x1b[6n\x1b[c");
+        assert_eq!(sent.bytes(), b"");
+    }
+
+    #[test]
     fn only_windows_pty_output_answers_the_pseudoconsole_handshake() {
         let sent = Sent::default();
-        let output =
-            answer_pseudoconsole_startup(Box::new(Pieces::new(&[b"\x1b[6n\x1b[c"])), &sent.input());
+        let output = answer_pseudoconsole_startup(
+            Box::new(Pieces::new(&[b"\x1b[6n\x1b[c"])),
+            &sent.input(),
+            false,
+        );
         let (read, _) = read_to_end(output, &sent);
         if cfg!(windows) {
             assert_eq!(read, b"");
