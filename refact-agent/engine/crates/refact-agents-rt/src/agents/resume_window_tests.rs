@@ -1637,3 +1637,170 @@ async fn a_child_resumed_unloaded_after_a_restart_reports_the_jobs_the_restart_o
     assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
     assert_eq!(child.attempts.load(Ordering::SeqCst), 2);
 }
+
+/// The run that holds `chat` for `agent_id` (its lease, armed to hand the chat
+/// back on release as a run's own is).
+fn old_run_config(chat: &str, parent_id: &str, agent_id: &str) -> crate::subchat::SubchatConfig {
+    let mut config = crate::subchat::test_support::minimal_config(chat, parent_id);
+    config.background_agent_id = Some(agent_id.into());
+    config.runner_lease_token = Some(format!("{chat}-old-run"));
+    config.abort_flag = Some(Arc::new(AtomicBool::new(false)));
+    config
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn a_continue_draining_the_queue_during_an_old_hand_back_leaves_the_chat_no_copy() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "old-hand-back-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let chat = completed.child_chat_id.clone().unwrap();
+    // The run that ended still holds its chat, and a message reached the chat's
+    // own queue after the run's last import.
+    let config = old_run_config(&chat, parent_id, &completed.agent_id);
+    let guard = crate::subchat::test_support::claim_run_lease(&app, &session, &chat, &config)
+        .await
+        .unwrap();
+    let late = note("Late for the old run.");
+    let late_id = late.id.clone();
+    session.lock().await.enqueue_delivery(late).unwrap();
+
+    // The old run lets the chat go; its hand-back is held right after it put the
+    // message in the agent's queue.
+    let (entered, release) = crate::chat::test_gates::arm("hand_back", &chat);
+    let releasing = tokio::spawn({
+        let (app, chat, config) = (app.clone(), chat.clone(), config.clone());
+        async move {
+            crate::subchat::test_support::release_run_lease(&app, &chat, &config, guard).await;
+        }
+    });
+    bounded("the old hand-back queued the message", entered.notified()).await;
+
+    // A continue is accepted from a fresh inspect, and its run drains the queue.
+    let inspected = app.agents.get_any(&completed.agent_id).await.unwrap();
+    let continued = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let (queued, start) =
+                accept_queued_run(&app, parent_id, &inspected, "Go on.", false).await?;
+            start
+                .send(())
+                .map_err(|_| "the accepted run is gone".to_string())?;
+            Ok::<_, String>(queued)
+        }
+    });
+    // It gets as far as the old hand-back lets it: its run drains the message, or
+    // it waits for the chat the hand-back holds.
+    let resumed_with = child.resumed_with.clone();
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while !has_text(&*resumed_with.lock().await, "Late for the old run.") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    release.notify_one();
+    bounded("the old release ended", releasing).await.unwrap();
+    let queued = bounded("the continue was accepted", continued)
+        .await
+        .unwrap()
+        .unwrap();
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+
+    // The run took the message exactly once, and the chat keeps no copy of it
+    // that a cancellation could remove and report as cancelled.
+    assert_eq!(
+        count_text(&*child.resumed_with.lock().await, "Late for the old run."),
+        1
+    );
+    assert!(
+        !session_of(&app, &chat)
+            .await
+            .lock()
+            .await
+            .pending_deliveries
+            .iter()
+            .any(|pending| pending.id == late_id),
+        "the chat kept a copy of a message the continued run took"
+    );
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn a_refused_then_retried_unloaded_resume_still_reports_the_orphaned_jobs() {
+    let fixture = repo_fixture().await;
+    let app = fixture.app.clone();
+    let parent_id = "orphan-retry-parent";
+    install_parent(&fixture, parent_id).await;
+    let child = install_fake_child(FirstRun::Answers);
+    let (completed, session) = stopped_child(&fixture, parent_id, false).await;
+    let chat = completed.child_chat_id.clone().unwrap();
+    // Saved with the receipt of a job a restart orphaned, and not loaded.
+    let (thread, mut messages) = {
+        let live = session.lock().await;
+        (live.thread.clone(), live.messages.clone())
+    };
+    messages.extend(crate::chat::tool_job_test_support::orphaned_job_messages(
+        &chat,
+        "shell",
+        "orphaned-call",
+        "orphaned-turn",
+        "orphaned-job",
+    ));
+    app.chat.sessions.write().await.remove(&chat);
+    drop(session);
+    save_trajectory_as(app.gcx.clone(), &thread, &messages).await;
+
+    // The first resume loads the chat, then the record changes before its CAS:
+    // it is refused, and the chat stays loaded.
+    let (entered, release) = crate::chat::test_gates::arm("resume_acceptance_loaded", &chat);
+    let first = tokio::spawn({
+        let (app, completed) = (app.clone(), completed.clone());
+        async move { accept_queued_run(&app, parent_id, &completed, "Go on.", false).await }
+    });
+    bounded("the first resume loaded the chat", entered.notified()).await;
+    app.agents
+        .enqueue_agent_message(&completed.agent_id, note("A note that changes the record."))
+        .await
+        .unwrap();
+    release.notify_one();
+    assert!(bounded("the first resume ended", first)
+        .await
+        .unwrap()
+        .is_err());
+    assert!(app.chat.sessions.read().await.get(&chat).is_some());
+
+    // Retried from a fresh inspect, the resume takes the loaded chat and reports
+    // the orphaned job to its run all the same.
+    let inspected = app.agents.get_any(&completed.agent_id).await.unwrap();
+    let (queued, start) = accept_queued_run(&app, parent_id, &inspected, "Go on.", false)
+        .await
+        .unwrap();
+    let reopened = session_of(&app, &chat).await;
+    let reported = |pending: &PendingDelivery| {
+        pending.source == crate::chat::tool_job_test_support::ORPHAN_NOTICE_SOURCE
+    };
+    let in_chat = reopened
+        .lock()
+        .await
+        .pending_deliveries
+        .iter()
+        .any(reported);
+    let in_queue = app
+        .agents
+        .pending_deliveries(&completed.agent_id)
+        .await
+        .iter()
+        .any(reported);
+    assert!(
+        in_chat || in_queue,
+        "the retried resume never reported the orphaned job"
+    );
+    start.send(()).unwrap();
+    let done = generation_ends(&app, &completed.agent_id, queued.run_generation).await;
+    assert_eq!(done.status, BgAgentStatus::Completed, "{:?}", done.error);
+    assert_eq!(child.attempts.load(Ordering::SeqCst), 2);
+}

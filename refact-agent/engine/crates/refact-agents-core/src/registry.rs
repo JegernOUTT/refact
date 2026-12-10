@@ -24,6 +24,8 @@ use crate::types::BgAgentKind;
 /// full queue rejects instead of silently discarding an earlier authorization.
 #[cfg(test)]
 pub const MAX_NATIVE_NOTES: usize = 12;
+/// An enqueue that expected the agent's run generation it no longer has.
+pub const OWNER_MOVED: &str = "agent moved to another generation before message acceptance";
 
 #[derive(Debug, Clone)]
 pub struct InboxMessage {
@@ -2187,9 +2189,95 @@ impl BackgroundAgentRegistry {
         agent_id: &str,
         delivery: PendingDelivery,
     ) -> Result<DeliveryOutcome, String> {
-        self.enqueue_delivery_inner(agent_id, delivery, false, None, || Ok(()))
+        self.enqueue_delivery_inner(agent_id, delivery, false, None, || Ok(()), None)
             .await
             .map(|receipt| receipt.outcome)
+    }
+
+    /// A delivery a released chat hands back to its agent: accepted only while
+    /// the agent's run is still `generation`, checked in the same transaction
+    /// before anything in the queue changes, so a refusal trims, supersedes and
+    /// queues nothing. A sealed or finished agent keeps it as follow-up input for
+    /// its next run. Refused with [`OWNER_MOVED`] once a later run owns the agent.
+    pub async fn enqueue_handed_back(
+        &self,
+        agent_id: &str,
+        delivery: PendingDelivery,
+        generation: u64,
+    ) -> Result<AgentMessageReceipt, String> {
+        self.enqueue_delivery_inner(agent_id, delivery, true, None, || Ok(()), Some(generation))
+            .await
+    }
+
+    /// Cancels delivery `id` for good, in one storage transaction: a copy in
+    /// this agent's queue (pending, or follow-up input for its next run) is
+    /// removed, and the id is tombstoned (dropped as `Failed`), so no later
+    /// enqueue of it (a move out of the chat's queue, a replayed hand-back) and
+    /// no drain ever takes it. `held_by_chat` says the agent's chat still queues
+    /// a copy of its own, which the tombstone then guards. Refused, changing
+    /// nothing, once a run claimed the delivery or it was delivered.
+    pub async fn cancel_delivery(
+        &self,
+        agent_id: &str,
+        id: &str,
+        held_by_chat: bool,
+    ) -> Result<(), String> {
+        const CANCELLED_ALREADY: &str = "delivery was cancelled already";
+        let runtime = self.runtime.read().await.get(agent_id).cloned();
+        let state = match runtime.as_ref() {
+            Some(runtime) => Some(runtime.delivery_state.lock().await),
+            None => None,
+        };
+        if state
+            .as_ref()
+            .is_some_and(|state| state.claimed.contains(id))
+        {
+            return Err("delivery is already being applied".to_string());
+        }
+        let cancelled = self
+            .update_record(agent_id, |record, _| {
+                if record.delivery_ids.iter().any(|delivered| delivered == id) {
+                    return Err(format!("delivery '{id}' was already delivered"));
+                }
+                if let Some(status) = record
+                    .dropped_deliveries
+                    .iter()
+                    .rev()
+                    .find(|dropped| dropped.id == id)
+                    .map(|dropped| dropped.status)
+                {
+                    return Err(match status {
+                        DeliveryStatus::Failed => CANCELLED_ALREADY.to_string(),
+                        other => format!("delivery '{id}' already ended as {other:?}"),
+                    });
+                }
+                if record
+                    .pending_deliveries
+                    .iter()
+                    .chain(&record.followups)
+                    .any(|delivery| delivery.id == id && delivery.runner_recipient.is_some())
+                {
+                    return Err("runner-owned approval notices cannot be edited by chat ID".into());
+                }
+                let before = record.pending_deliveries.len() + record.followups.len();
+                record
+                    .pending_deliveries
+                    .retain(|delivery| delivery.id != id);
+                record.followups.retain(|delivery| delivery.id != id);
+                if before == record.pending_deliveries.len() + record.followups.len()
+                    && !held_by_chat
+                {
+                    return Err("pending delivery not found".to_string());
+                }
+                record_dropped_delivery(record, id.to_string(), DeliveryStatus::Failed);
+                Ok(())
+            })
+            .await;
+        match cancelled {
+            Ok(_) => Ok(()),
+            Err(error) if error == CANCELLED_ALREADY => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn enqueue_delivery_for_parent<G>(
@@ -2206,6 +2294,7 @@ impl BackgroundAgentRegistry {
             false,
             Some((chat_id, parent, incarnation)),
             admit,
+            None,
         )
         .await
         .map(|receipt| (parent.agent_id.clone(), receipt.outcome))
@@ -2216,7 +2305,8 @@ impl BackgroundAgentRegistry {
         agent_id: &str,
         delivery: PendingDelivery,
     ) -> Result<AgentMessageReceipt, String> {
-        self.enqueue_delivery_inner(agent_id, delivery, true, None, || Ok(())).await
+        self.enqueue_delivery_inner(agent_id, delivery, true, None, || Ok(()), None)
+            .await
     }
 
     async fn enqueue_delivery_inner<G>(
@@ -2226,11 +2316,15 @@ impl BackgroundAgentRegistry {
         allow_followup: bool,
         expected: Option<(&str, &ParentRun, Uuid)>,
         admit: impl FnOnce() -> Result<G, String> + Send,
+        expected_generation: Option<u64>,
     ) -> Result<AgentMessageReceipt, String> {
         if delivery.runner_recipient.is_some() {
             return Err("runner recipient is assigned at admission".into());
         }
-        let generation = self.get_any(agent_id).await?.run_generation;
+        let generation = match expected_generation {
+            Some(generation) => generation,
+            None => self.get_any(agent_id).await?.run_generation,
+        };
         let runtime = self.runtime.read().await.get(agent_id).cloned();
         let state = match &runtime {
             Some(runtime) => Some(runtime.delivery_state.lock().await),
@@ -2251,7 +2345,7 @@ impl BackgroundAgentRegistry {
         delivery.ensure_ttl_secs(now_ms(), settings.delivery_default_ttl_secs);
         self.update_record(agent_id, |record, now| {
             if record.run_generation != generation {
-                return Err("agent moved to another generation before message acceptance".into());
+                return Err(OWNER_MOVED.into());
             }
             let _owner = admit()?;
             if let Some((chat_id, parent, incarnation)) = expected {
@@ -2407,36 +2501,6 @@ impl BackgroundAgentRegistry {
                     .chain(&record.followups)
                     .any(|delivery| delivery.id == id)
             })
-    }
-
-    /// Takes back delivery `id`, which a move out of a chat's queue made here and
-    /// which the chat kept after all (it changed hands, or its copy was gone):
-    /// removed from the pending deliveries or the follow-ups, with no status of
-    /// its own, unless a run claimed it already. Returns whether it was here.
-    pub async fn withdraw_delivery(&self, agent_id: &str, id: &str) -> Result<bool, String> {
-        let runtime = self.runtime.read().await.get(agent_id).cloned();
-        let state = match runtime.as_ref() {
-            Some(runtime) => Some(runtime.delivery_state.lock().await),
-            None => None,
-        };
-        if state
-            .as_ref()
-            .is_some_and(|state| state.claimed.contains(id))
-        {
-            return Err("delivery is already being applied".to_string());
-        }
-        if !self.holds_delivery(agent_id, id).await {
-            return Ok(false);
-        }
-        self.update_record(agent_id, |record, _| {
-            record
-                .pending_deliveries
-                .retain(|delivery| delivery.id != id);
-            record.followups.retain(|delivery| delivery.id != id);
-            Ok(())
-        })
-        .await?;
-        Ok(true)
     }
 
     pub async fn acknowledge_delivery(&self, agent_id: &str, id: &str) -> Result<(), String> {

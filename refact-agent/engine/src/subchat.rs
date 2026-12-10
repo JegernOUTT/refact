@@ -180,6 +180,7 @@ async fn import_runner_local_deliveries(
     app: &AppState,
     agent_id: &str,
     chat_id: &str,
+    lease: Option<&str>,
     messages: &[ChatMessage],
 ) {
     let projected = match refact_core::active_context::active_context(messages) {
@@ -196,13 +197,14 @@ async fn import_runner_local_deliveries(
     let Some(session) = session else {
         return;
     };
-    // Edits of the queue wait for the move (see `update_pending_delivery_in_chat`).
-    let transfer = session.lock().await.runner_custody.transfer.clone();
-    let _transfer = transfer.lock().await;
-    let (deliveries, epoch) = {
-        let live = session.lock().await;
-        (live.pending_deliveries.clone(), live.runner_epoch())
-    };
+    // The chat's lock is held across each move (the agent's durable enqueue and
+    // the removal of the chat's copy), so no cancellation or claim of the chat
+    // comes between the two.
+    let mut live = session.lock().await;
+    if live.closed || lease.is_some_and(|lease| !live.runner_owned_by(Some(lease))) {
+        return;
+    }
+    let deliveries = live.pending_deliveries.clone();
     #[cfg(any(test, feature = "test-support"))]
     crate::chat::test_gates::pass("runner_import", chat_id).await;
     for mut delivery in deliveries {
@@ -231,17 +233,10 @@ async fn import_runner_local_deliveries(
         delivery.after_tool_call_id = None;
         let id = delivery.id.clone();
         match app.agents.enqueue_delivery(agent_id, delivery).await {
-            Ok(outcome) => {
-                // Moved only while no other claim of the chat came meanwhile.
-                crate::chat::delivery::settle_moved_delivery(
-                    app,
-                    &session,
-                    agent_id,
-                    &id,
-                    outcome == refact_chat_api::DeliveryOutcome::Queued,
-                    |live| !live.closed && live.runner_epoch() == epoch,
-                )
-                .await;
+            // Queued, or known to the agent's queue already (moved before,
+            // cancelled, delivered): the chat's copy is never input again.
+            Ok(_) => {
+                live.take_transferred_delivery(&id);
             }
             Err(error) => warn!(%agent_id, %id, %error, "Failed to import runner local delivery"),
         }
@@ -268,7 +263,8 @@ pub(crate) async fn drain_background_agent_inbox(
     let Some(agent_id) = agent_id else {
         return;
     };
-    import_runner_local_deliveries(&app, &agent_id, &chat_id, messages).await;
+    import_runner_local_deliveries(&app, &agent_id, &chat_id, runner_lease.as_deref(), messages)
+        .await;
     {
         let session_arc = app.chat.sessions.read().await.get(&chat_id).cloned();
         // Tool-job results that reached the chat while the runner owns it: the
@@ -2844,6 +2840,39 @@ pub(crate) fn stable_subchat_chat_id(
 pub mod test_support {
     use super::{SubchatConfig, ToolsPolicy, TraceParent};
 
+    /// Claims `session` for a run of `config` (its lease identity and its agent),
+    /// armed to hand the chat back on release as the run's own lease is.
+    pub async fn claim_run_lease(
+        app: &crate::app_state::AppState,
+        session: &std::sync::Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
+        chat_id: &str,
+        config: &SubchatConfig,
+    ) -> Result<super::RunnerLeaseGuard, String> {
+        let mut guard = {
+            let mut live = session.lock().await;
+            super::RunnerLeaseGuard::claim(session, &mut live, config)?
+        };
+        let agent = super::run_hand_back_agent(app, config).await;
+        guard.hand_off_on_drop(
+            app,
+            chat_id,
+            agent
+                .as_ref()
+                .map(|(id, generation)| (id.as_str(), *generation)),
+        );
+        Ok(guard)
+    }
+
+    /// Lets the chat go as the run's own release does (`release_runner_chat`).
+    pub async fn release_run_lease(
+        app: &crate::app_state::AppState,
+        chat_id: &str,
+        config: &SubchatConfig,
+        guard: super::RunnerLeaseGuard,
+    ) {
+        super::release_runner_chat(app, chat_id, config, &mut Some(guard)).await;
+    }
+
     pub fn minimal_config(chat_id: &str, parent: &str) -> SubchatConfig {
         SubchatConfig {
             parent_inherited_launch: None,
@@ -3009,9 +3038,25 @@ pub(crate) async fn release_runner_chat(
         return;
     };
     if guard.hand_off.is_none() {
-        guard.hand_off_on_drop(app, chat_id, config.background_agent_id.as_deref());
+        let agent = run_hand_back_agent(app, config).await;
+        guard.hand_off_on_drop(app, chat_id, agent.as_ref().map(|(id, g)| (id.as_str(), *g)));
     }
     guard.release_and_hand_back().await;
+}
+
+/// The agent a run of `config` hands its chat back to, with that run's
+/// generation: the registry takes the chat's queue only while the agent is
+/// still in it. An agent whose record is gone gets a generation no record has,
+/// so nothing is handed to it.
+async fn run_hand_back_agent(app: &AppState, config: &SubchatConfig) -> Option<(String, u64)> {
+    let agent_id = config.background_agent_id.as_ref()?;
+    let generation = app
+        .agents
+        .get_any(agent_id)
+        .await
+        .map(|record| record.run_generation)
+        .unwrap_or(u64::MAX);
+    Some((agent_id.clone(), generation))
 }
 
 async fn run_subchat_with_lease_scoped(
@@ -3041,8 +3086,18 @@ async fn run_subchat_with_lease_scoped(
     // However the run lets go of the chat, what reached it meanwhile is handed
     // back: by `release_runner_chat` on the way out, or by the lease's drop when
     // the run is cancelled, fails before that, or panics.
-    if let Some(guard) = runner_guard.as_mut() {
-        guard.hand_off_on_drop(&app, &chat_id, config.background_agent_id.as_deref());
+    if runner_guard
+        .as_ref()
+        .is_some_and(|guard| guard.hand_off.is_none())
+    {
+        let agent = run_hand_back_agent(&app, &config).await;
+        if let Some(guard) = runner_guard.as_mut() {
+            guard.hand_off_on_drop(
+                &app,
+                &chat_id,
+                agent.as_ref().map(|(id, g)| (id.as_str(), *g)),
+            );
+        }
     }
     let mut messages = messages;
     let mut migrated = false;
@@ -3124,8 +3179,13 @@ async fn run_subchat_with_lease_scoped(
                 source.as_deref(),
             )
             .await?;
+            let agent = run_hand_back_agent(&app, &config).await;
             if let Some(guard) = runner_guard.as_mut() {
-                guard.hand_off_on_drop(&app, &chat_id, config.background_agent_id.as_deref());
+                guard.hand_off_on_drop(
+                    &app,
+                    &chat_id,
+                    agent.as_ref().map(|(id, g)| (id.as_str(), *g)),
+                );
             }
         }
         if !resuming {
@@ -3217,7 +3277,14 @@ async fn run_subchat_with_lease_scoped(
                     // forced finals and wrap-up. The registry closes acceptance atomically
                     // with this drain so a successful enqueue cannot be stranded on exit.
                     let wake = if let Some(agent_id) = config.background_agent_id.as_deref() {
-                        import_runner_local_deliveries(&app, agent_id, &chat_id, &completed).await;
+                        import_runner_local_deliveries(
+                            &app,
+                            agent_id,
+                            &chat_id,
+                            config.runner_lease_token.as_deref().filter(|_| config.stateful),
+                            &completed,
+                        )
+                        .await;
                         let session_arc = app.chat.sessions.committed_session(&chat_id);
                         let session = match session_arc.as_ref() {
                             Some(session) => Some(session.lock().await),
@@ -3301,7 +3368,8 @@ pub struct RunnerLeaseGuard {
 struct RunnerHandOff {
     app: AppState,
     chat_id: String,
-    agent_id: Option<String>,
+    /// The chat's agent and the run generation of the run that held the chat.
+    agent: Option<(String, u64)>,
 }
 
 impl RunnerHandOff {
@@ -3309,7 +3377,9 @@ impl RunnerHandOff {
         crate::chat::delivery::hand_off_released_runner_chat(
             &self.app,
             &self.chat_id,
-            self.agent_id.as_deref(),
+            self.agent
+                .as_ref()
+                .map(|(agent_id, generation)| (agent_id.as_str(), *generation)),
             epoch,
         )
         .await;
@@ -3368,12 +3438,19 @@ impl RunnerLeaseGuard {
     /// Hands the chat back, as `release_runner_chat` does, should this lease be
     /// dropped instead of released: a run cancelled mid-step, failing before its
     /// release, or panicking still lets the chat go with what reached it meanwhile.
-    pub fn hand_off_on_drop(&mut self, app: &AppState, chat_id: &str, agent_id: Option<&str>) {
+    /// `agent` is the chat's agent with the run generation of the run that holds
+    /// the chat (see `run_hand_back_agent`).
+    pub fn hand_off_on_drop(&mut self, app: &AppState, chat_id: &str, agent: Option<(&str, u64)>) {
         self.hand_off = Some(RunnerHandOff {
             app: app.clone(),
             chat_id: chat_id.to_owned(),
-            agent_id: agent_id.map(str::to_owned),
+            agent: agent.map(|(agent_id, generation)| (agent_id.to_owned(), generation)),
         });
+    }
+
+    /// Whether letting the lease go hands the chat back (`hand_off_on_drop`).
+    pub fn hands_back(&self) -> bool {
+        self.hand_off.is_some()
     }
 
     /// Lets the chat go without handing it back, for an owner that hands it back
@@ -7442,7 +7519,8 @@ use crate::chat::trajectories::save_trajectory_as;
             content: ChatContent::SimpleText("slept".into()),
             ..Default::default()
         });
-        super::import_runner_local_deliveries(&app, "missing-agent", &chat_id, &messages).await;
+        super::import_runner_local_deliveries(&app, "missing-agent", &chat_id, None, &messages)
+            .await;
         assert_eq!(session.lock().await.pending_deliveries.len(), 3);
         super::drain_background_agent_inbox(&ccx, &mut messages).await;
         assert!(session.lock().await.pending_deliveries.is_empty());

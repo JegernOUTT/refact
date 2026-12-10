@@ -309,11 +309,10 @@ pub struct RunnerCustody {
     /// Counts runner claims of the chat: a runner hands its chat back only while
     /// no later claim has been made.
     pub(crate) epoch: u64,
-    /// Held across a move of the chat's queued deliveries into its agent's
-    /// durable queue (a runner's import, a released chat's hand-back), and across
-    /// an edit of a queued delivery, so that the edit finds the delivery in
-    /// exactly one of the two queues.
-    pub transfer: Arc<tokio::sync::Mutex<()>>,
+    /// Opened for a resume rather than by the chat's open path: the first
+    /// acceptance that takes the chat runs the open's reconciliation (reporting
+    /// jobs a restart orphaned), even after an earlier acceptance was refused.
+    pub reconcile_on_acceptance: bool,
 }
 
 pub struct ChatSession {

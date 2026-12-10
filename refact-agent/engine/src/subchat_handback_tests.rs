@@ -93,7 +93,13 @@ async fn owned_child(chat: &'static str) -> OwnedChild {
         let mut live = session.lock().await;
         RunnerLeaseGuard::claim(&session, &mut live, &config).unwrap()
     };
-    guard.hand_off_on_drop(&app, chat, Some(&agent.agent_id));
+    let generation = app
+        .agents
+        .get_any(&agent.agent_id)
+        .await
+        .unwrap()
+        .run_generation;
+    guard.hand_off_on_drop(&app, chat, Some((agent.agent_id.as_str(), generation)));
     OwnedChild {
         _temp: temp,
         app,
@@ -198,10 +204,11 @@ async fn cancelling_a_delivery_while_the_runner_imports_it_never_resurrects_it()
         app,
         session,
         agent_id,
+        config,
         guard,
         _temp,
-        ..
     } = owned_child(chat).await;
+    let lease = config.runner_lease_token.clone();
     let moving = note("Cancel me while I move.");
     let id = moving.id.clone();
     session.lock().await.enqueue_delivery(moving).unwrap();
@@ -212,7 +219,14 @@ async fn cancelling_a_delivery_while_the_runner_imports_it_never_resurrects_it()
     let import = tokio::spawn({
         let (app, agent_id) = (app.clone(), agent_id.clone());
         async move {
-            super::import_runner_local_deliveries(&app, &agent_id, chat, &history).await;
+            super::import_runner_local_deliveries(
+                &app,
+                &agent_id,
+                chat,
+                lease.as_deref(),
+                &history,
+            )
+            .await;
         }
     });
     bounded("the import picked the delivery", entered.notified()).await;
@@ -298,7 +312,7 @@ async fn a_hand_back_crossing_a_new_acceptance_leaves_the_new_owner_its_queue() 
     let id = waiting.id.clone();
     session.lock().await.enqueue_delivery(waiting).unwrap();
 
-    let (entered, release) = test_gates::arm("hand_back", chat);
+    let (entered, release) = test_gates::arm("hand_back_start", chat);
     let releasing = tokio::spawn({
         let app = app.clone();
         async move {
@@ -509,4 +523,63 @@ fn a_lease_dropped_outside_a_runtime_on_a_busy_chat_is_released_without_a_panic(
         std::thread::sleep(Duration::from_millis(5));
     }
     drop(runtime);
+}
+
+#[tokio::test]
+async fn a_hand_back_aborted_after_its_durable_enqueue_never_lets_a_cancelled_delivery_through() {
+    let chat = "abort-after-durable-enqueue";
+    let OwnedChild {
+        app,
+        session,
+        agent_id,
+        config,
+        guard,
+        _temp,
+    } = owned_child(chat).await;
+    let moving = note("Cancel me after I was queued for the agent.");
+    let id = moving.id.clone();
+    session.lock().await.enqueue_delivery(moving).unwrap();
+
+    // The run lets the chat go; its hand-back is held right after it queued the
+    // delivery in the agent's durable queue.
+    let (entered, _release) = test_gates::arm("hand_back", chat);
+    let releasing = tokio::spawn({
+        let (app, config) = (app.clone(), config.clone());
+        async move {
+            super::test_support::release_run_lease(&app, chat, &config, guard).await;
+        }
+    });
+    bounded("the hand-back queued the delivery", entered.notified()).await;
+    // A cancellation of the delivery waits for the move.
+    let (waiting, _) = test_gates::arm("delivery_update_waits", chat);
+    let cancel = tokio::spawn({
+        let (app, id) = (app.clone(), id.clone());
+        async move {
+            crate::chat::delivery::update_pending_delivery_in_chat(app, chat, &id, None, true).await
+        }
+    });
+    edit_reached_the_move(&cancel, &waiting).await;
+    // The mover is aborted there: after its durable enqueue, before anything else.
+    releasing.abort();
+    let _ = releasing.await;
+    let cancelled = bounded("the cancellation ended", cancel).await.unwrap();
+    assert!(cancelled.is_ok(), "{cancelled:?}");
+
+    // Whatever replays the hand-back afterwards (the lease's drop), the cancelled
+    // delivery is in no queue, so no run ever takes it.
+    bounded("the hand-back's replay settled", async {
+        loop {
+            if !session.lock().await.has_runner_lease() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(!queued_here(&*session.lock().await, &id));
+    assert!(
+        !durably_queued(&app, &agent_id, &id).await,
+        "the agent's queue kept a delivery whose cancellation succeeded"
+    );
 }

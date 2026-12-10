@@ -917,8 +917,14 @@ pub(crate) mod tests {
             live.add_message(step);
             Some(crate::subchat::RunnerLeaseGuard::claim(&session, &mut live, &config).unwrap())
         };
+        let generation = app
+            .agents
+            .get_any(&agent.agent_id)
+            .await
+            .unwrap()
+            .run_generation;
         if let Some(guard) = guard.as_mut() {
-            guard.hand_off_on_drop(&app, chat, Some(&agent.agent_id));
+            guard.hand_off_on_drop(&app, chat, Some((agent.agent_id.as_str(), generation)));
         }
         // The job's result comes behind that step: the bridge parks it, and the
         // runner takes no further boundary.

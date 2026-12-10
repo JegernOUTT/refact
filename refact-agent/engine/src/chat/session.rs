@@ -4476,6 +4476,29 @@ impl ChatSession {
         }
     }
 
+    /// Why still-pending delivery `delivery_id` cannot be cancelled now, if it
+    /// cannot: it is a plan or goal control with dependent updates queued behind it.
+    pub(crate) fn delivery_cancel_refusal(&self, delivery_id: &str) -> Option<String> {
+        let index = self
+            .pending_deliveries
+            .iter()
+            .position(|pending| pending.id == delivery_id)?;
+        let kinds: HashSet<_> = self.pending_deliveries[index]
+            .messages
+            .iter()
+            .filter_map(Self::control_kind)
+            .collect();
+        self.pending_deliveries
+            .iter()
+            .skip(index + 1)
+            .flat_map(|pending| pending.messages.iter())
+            .any(|message| Self::control_kind(message).is_some_and(|kind| kinds.contains(kind)))
+            .then(|| {
+                "pending plan/goal control has dependent updates; cancel later updates first"
+                    .to_string()
+            })
+    }
+
     /// Removes the chat's copy of delivery `id` once it was moved into its
     /// agent's durable queue, where it lives on. Unlike a cancellation, nothing
     /// refuses the move. Returns whether the chat still had it.
@@ -4539,22 +4562,8 @@ impl ChatSession {
 
         if cancel {
             let delivery_id = self.pending_deliveries[index].id.clone();
-            let kinds: HashSet<_> = self.pending_deliveries[index]
-                .messages
-                .iter()
-                .filter_map(Self::control_kind)
-                .collect();
-            if self
-                .pending_deliveries
-                .iter()
-                .skip(index + 1)
-                .flat_map(|pending| pending.messages.iter())
-                .any(|message| Self::control_kind(message).is_some_and(|kind| kinds.contains(kind)))
-            {
-                return Err(
-                    "pending plan/goal control has dependent updates; cancel later updates first"
-                        .into(),
-                );
+            if let Some(refusal) = self.delivery_cancel_refusal(&delivery_id) {
+                return Err(refusal);
             }
             self.pending_deliveries.remove(index);
             self.delivery_capacity.notify_waiters();

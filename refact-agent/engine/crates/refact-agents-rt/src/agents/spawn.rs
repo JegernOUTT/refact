@@ -4093,6 +4093,7 @@ fn resumed_session_from_trajectory(
     trajectory.bind_resumed_session(&mut session);
     session.set_goal_ledger(trajectory.goal_ledger.clone());
     session.goal_verification_blocked_until_ms = trajectory.goal_verification_blocked_until_ms;
+    session.runner_custody.reconcile_on_acceptance = true;
     session
 }
 
@@ -4131,6 +4132,9 @@ async fn accept_with_ownership(
                 );
             }
             sessions.insert(chat_id.to_string(), session.clone());
+            drop(sessions);
+            #[cfg(any(test, feature = "test-support"))]
+            crate::chat::test_gates::pass("resume_acceptance_loaded", chat_id).await;
             session
         }
     };
@@ -4196,13 +4200,17 @@ async fn accept_with_ownership(
             ));
         }
     };
+    // Opened for a resume rather than by the chat's open path (by this
+    // acceptance, or by an earlier one that was refused): reconciled as an open
+    // is, once, by the acceptance that takes it, so background jobs a restart
+    // orphaned are reported to the run.
+    let reconcile = std::mem::take(&mut session.runner_custody.reconcile_on_acceptance);
     drop(session);
     // Dropped instead of released (the queued run cancelled or panicking), the
-    // lease still hands the chat's queue back to the agent's durable queue.
-    lease.hand_off_on_drop(app, chat_id, Some(&old.agent_id));
-    if live_session.is_none() {
-        // Opened here rather than by the chat's open path: reconciled as an open
-        // is, so background jobs a restart orphaned are reported to the run.
+    // lease still hands the chat's queue back to the agent's durable queue, for
+    // as long as the agent is still in this accepted run.
+    lease.hand_off_on_drop(app, chat_id, Some((&old.agent_id, record.run_generation)));
+    if reconcile {
         crate::chat::delivery::report_orphaned_jobs(app, &session_arc).await;
     }
     Ok(AcceptedOwnership {
@@ -4289,8 +4297,18 @@ async fn release_ownership(
     lease: &mut Option<RunnerLeaseGuard>,
 ) {
     if let Some(mut lease) = lease.take() {
-        // What reached the chat while it was owned goes to the agent's queue.
-        lease.hand_off_on_drop(app, chat_id, Some(agent_id));
+        // What reached the chat while it was owned goes to the agent's queue: an
+        // accepted lease carries its hand-back; any other hands the chat to the
+        // agent's run as it is now.
+        if !lease.hands_back() {
+            let generation = app
+                .agents
+                .get_any(agent_id)
+                .await
+                .map(|record| record.run_generation)
+                .unwrap_or(u64::MAX);
+            lease.hand_off_on_drop(app, chat_id, Some((agent_id, generation)));
+        }
         lease.release_and_hand_back().await;
     }
 }
