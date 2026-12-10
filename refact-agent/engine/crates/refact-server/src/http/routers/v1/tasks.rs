@@ -22,6 +22,7 @@ use crate::tasks::types::{BoardCard, StatusUpdate, TaskBoard, TaskMeta, TaskStat
 #[cfg(test)]
 use crate::tasks::types::TrajectoryInfo;
 use crate::chat::trajectories::TrajectoryEvent;
+#[cfg(test)]
 use crate::tasks::events::TaskEvent;
 use crate::tasks::storage;
 use crate::tools::tool_task_documents::{
@@ -1509,7 +1510,7 @@ mod tests {
         assert_eq!(board.owner_custody[0].to, owner);
         assert!(!goal_path.exists());
 
-        handle_patch_board(
+        let _ = handle_patch_board(
             State(app.clone()),
             Path(task.into()),
             Json(create_card_request(board.rev, "T-1")),
@@ -1953,37 +1954,6 @@ mod tests {
             chat_id.to_string(),
             Arc::new(tokio::sync::Mutex::new(session)),
         );
-    }
-
-    async fn insert_live_planner_session_with_state(
-        gcx: Arc<GlobalContext>,
-        task_id: &str,
-        chat_id: &str,
-        state: crate::chat::types::SessionState,
-    ) {
-        let mut session = crate::chat::types::ChatSession::new(chat_id.to_string());
-        session.thread.task_meta = Some(ChatTaskMeta {
-            task_id: task_id.to_string(),
-            role: "planner".to_string(),
-            agent_id: None,
-            card_id: None,
-            planner_chat_id: Some(chat_id.to_string()),
-        });
-        session.set_runtime_state(state, None);
-        gcx.chat_sessions.write().await.insert(
-            chat_id.to_string(),
-            Arc::new(tokio::sync::Mutex::new(session)),
-        );
-    }
-
-    async fn insert_live_planner_session(gcx: Arc<GlobalContext>, task_id: &str, chat_id: &str) {
-        insert_live_planner_session_with_state(
-            gcx,
-            task_id,
-            chat_id,
-            crate::chat::types::SessionState::Idle,
-        )
-        .await;
     }
 
     fn status<T>(result: Result<Json<T>, (StatusCode, String)>) -> StatusCode {
@@ -3175,7 +3145,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let task_id = "task-doc-concurrent";
         let gcx = setup_task(temp.path(), task_id).await;
-        handle_create_task_document(
+        let _ = handle_create_task_document(
             State(app(gcx.clone())),
             Path(task_id.to_string()),
             Json(CreateDocumentRequest {

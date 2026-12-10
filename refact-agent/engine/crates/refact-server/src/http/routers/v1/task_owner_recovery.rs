@@ -606,7 +606,7 @@ mod tests {
         assert_eq!(after.rev, committed.rev);
         assert!(after.get_card("T-1").unwrap().status_updates.is_empty());
 
-        delete(deleted.clone(), true).await.unwrap();
+        let _ = delete(deleted.clone(), true).await.unwrap();
         assert!(crate::tasks::goal::move_planner_controller(
             app.gcx.clone(),
             &task,

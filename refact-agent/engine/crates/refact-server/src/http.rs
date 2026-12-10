@@ -241,7 +241,6 @@ pub(crate) fn start_server(
                 gcx.http_listening.send_replace(true);
                 let gcx_for_shutdown = gcx.clone();
                 let (stop_listener, listener_stopped) = tokio::sync::oneshot::channel();
-                let (drained, drain_completed) = tokio::sync::oneshot::channel();
                 let shutdown = tokio::spawn(async move {
                     crate::global_context::block_until_signal(ask_shutdown_receiver, &gcx_for_shutdown)
                         .await;
@@ -258,26 +257,12 @@ pub(crate) fn start_server(
                         .tool_jobs
                         .scopes
                         .begin_shutdown_requested("signal");
-                    if let Err(error) = crate::chat::close_all_chat_sessions(app.clone()).await {
-                        error!(
-                            ?error,
-                            "graceful shutdown blocked: job effects remain unresolved; tool admission is closed, restart the engine"
-                        );
-                        // The graceful-shutdown future must not resolve as if all
-                        // effects had stopped. The process can still be forced to
-                        // exit externally, but that is not a successful drain.
-                        std::future::pending::<()>().await;
-                    }
-                    let saved = match crate::chat::trajectories::flush_all_trajectories(app).await {
-                        Ok(()) => true,
-                        Err(errors) => {
-                            for error in errors {
-                                error!("graceful shutdown trajectory flush failed: {}", error);
-                            }
-                            false
-                        }
-                    };
-                    let _ = drained.send(saved);
+                    crate::chat::close_all_chat_sessions(app.clone()).await.map_err(|error| {
+                        format!("graceful shutdown could not confirm tool effects stopped: {error}")
+                    })?;
+                    crate::chat::trajectories::flush_all_trajectories(app).await.map_err(|errors| {
+                        format!("graceful shutdown trajectory flush failed: {}", errors.join("; "))
+                    })
                 });
                 let server = builder
                     .serve(router.into_make_service_with_connect_info::<SocketAddr>())
@@ -292,17 +277,8 @@ pub(crate) fn start_server(
                     shutdown.abort();
                     let _ = shutdown.await;
                     return Err(e);
-                } else {
-                    let confirmed = drain_completed.await;
-                    match (shutdown.await, confirmed) {
-                        (Ok(()), Ok(true)) => info!("clean shutdown"),
-                        (Ok(()), Ok(false)) => tracing::warn!("shutdown completed with unsaved chats"),
-                        (Ok(()), Err(_)) => error!("shutdown worker exited without confirming its drain"),
-                        (Err(error), _) => {
-                            error!(%error, "shutdown worker failed before drain completed")
-                        }
-                    }
                 }
+                shutdown.await.map_err(|error| format!("shutdown worker failed: {error}"))??;
             }
             Err(e) => return Err(e),
         }

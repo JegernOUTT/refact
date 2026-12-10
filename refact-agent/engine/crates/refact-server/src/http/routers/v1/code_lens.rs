@@ -154,8 +154,3 @@ fn build_code_lens_output(
     }
     output
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

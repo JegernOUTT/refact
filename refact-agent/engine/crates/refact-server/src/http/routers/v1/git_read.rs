@@ -568,17 +568,6 @@ mod tests {
         (dir, repo)
     }
 
-    async fn get_json(router: &axum::Router, uri: &str) -> (StatusCode, Value) {
-        let response = router
-            .clone()
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let status = response.status();
-        let bytes = hyper::body::to_bytes(response.into_body()).await.unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap())
-    }
-
     #[test]
     fn diff_for_repo_preserves_content_prefixes_and_cleans_metadata_origins() {
         let (dir, repo) = init_repo();

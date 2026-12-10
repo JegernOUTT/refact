@@ -99,7 +99,6 @@ pub mod bug_report;
 pub mod caps;
 pub mod chat_activity;
 pub mod chat_based_handlers;
-mod chat_modes;
 pub mod client_state;
 mod code_edit;
 pub mod code_intel;

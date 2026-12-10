@@ -1207,6 +1207,7 @@ impl AutomationService {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn publish_internal(&self, topic: &str, data: Value) -> Result<(), String> {
         let mut state = self.state.lock().await;
         if state.closed || state.suspended {
