@@ -1,0 +1,68 @@
+[package]
+name = "refact-features"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "refact_features"
+path = "src/lib.rs"
+
+[features]
+default = ["voice"]
+voice = ["refact-lsp/voice"]
+bench = ["refact-lsp/bench"]
+perf-tests = ["refact-lsp/perf-tests"]
+
+[dependencies]
+refact-lsp = { path = "../..", default-features = false }
+refact-apps-core = { path = "../refact-apps-core" }
+refact-chat-api = { path = "../refact-chat-api" }
+refact-codegraph = { path = "../refact-codegraph" }
+refact-core = { path = "../refact-core" }
+refact-privacy = { path = "../refact-privacy" }
+refact-review-core = { path = "../refact-review-core" }
+refact-runtime-api = { path = "../refact-runtime-api" }
+refact-scheduler-core = { path = "../refact-scheduler-core" }
+refact-tool-api = { path = "../refact-tool-api" }
+refact-work-core = { path = "../refact-work-core" }
+refact-worktrees = { path = "../refact-worktrees" }
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+cap-fs-ext = "3.4"
+cap-std.workspace = true
+chrono.workspace = true
+chrono-tz = "0.10"
+dunce.workspace = true
+futures.workspace = true
+git2.workspace = true
+hyper.workspace = true
+iana-time-zone = "0.1"
+image.workspace = true
+libc.workspace = true
+notify = { version = "8.0.0", features = ["serde"] }
+parking_lot = { version = "0.12.1", features = ["arc_lock", "send_guard", "serde"] }
+regex.workspace = true
+reqwest.workspace = true
+roxmltree = "0.20.0"
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shell-words.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7.12", features = ["compat", "rt"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+refact-lsp = { path = "../..", default-features = false, features = ["test-support"] }
+refact-agents-rt = { path = "../refact-agents-rt", default-features = false }
+refact-integrations-rt = { path = "../refact-integrations-rt", default-features = false, features = ["test-support"] }
+refact-scheduler-core = { path = "../refact-scheduler-core", features = ["test-support"] }
+# Tests only, never a normal or build dependency: the /event-bus endpoint moved into refact-server, and the review and scheduler topic tests drive it.
+refact-server = { path = "../refact-server", default-features = false }
+serde_yaml.workspace = true
+serial_test = "3"
+tempfile.workspace = true
+tower = { version = "0.4", features = ["util"] }

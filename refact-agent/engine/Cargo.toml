@@ -51,6 +51,7 @@ members = [
     "crates/refact-privacy",
     "crates/refact-agents-rt",
     "crates/refact-integrations-rt",
+    "crates/refact-features",
     "crates/refact-python-tool",
     "crates/refact-tools",
     "crates/refact-server",
@@ -60,6 +61,7 @@ default-members = [
     ".",
     "crates/refact-agents-rt",
     "crates/refact-integrations-rt",
+    "crates/refact-features",
     "crates/refact-buddy",
     "crates/refact-python-tool",
     "crates/refact-tools",
@@ -357,7 +359,6 @@ refact-runtime-api = { path = "crates/refact-runtime-api" }
 refact-exec = { path = "crates/refact-exec" }
 refact-agents-core = { path = "crates/refact-agents-core" }
 refact-work-core = { path = "crates/refact-work-core" }
-refact-review-core = { path = "crates/refact-review-core" }
 refact-self-update = { path = "crates/refact-self-update" }
 
 arc-swap = "1.9.3"

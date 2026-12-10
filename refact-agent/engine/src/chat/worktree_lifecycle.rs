@@ -55,7 +55,7 @@ pub fn try_transition_lock(
         .map_err(|_| "Parent checkout transition in progress; retain source and retry".into())
 }
 
-pub(crate) fn is_ordinary_worktree_lineage(
+pub fn is_ordinary_worktree_lineage(
     chat_id: &str,
     root: &str,
     thread: &ThreadParams,
@@ -78,7 +78,7 @@ pub(crate) fn is_ordinary_worktree_lineage(
     }
 }
 
-pub(crate) async fn check_ordinary_worktree_ancestry(
+pub async fn check_ordinary_worktree_ancestry(
     app: &crate::app_state::AppState,
     chat_id: &str,
     root: &str,

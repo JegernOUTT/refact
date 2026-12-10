@@ -137,7 +137,7 @@ async fn execute(
                 .filter(|id| !id.trim().is_empty())
                 .ok_or("id is required")?;
             let value =
-                crate::tools::tool_cron_update::set_schedule_enabled(ccx, id, resume).await?;
+                crate::wiring::features::set_schedule_enabled(ccx, id, resume).await?;
             Ok((
                 false,
                 vec![ContextEnum::ChatMessage(ChatMessage {

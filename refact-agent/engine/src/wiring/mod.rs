@@ -6,10 +6,12 @@
 
 pub mod agents;
 pub mod buddy;
+pub mod features;
 pub mod http;
 pub mod integrations;
 pub mod python;
 pub mod server;
+pub mod slots;
 pub mod tools;
 
 /// Guards a seam's answer for a runtime that is not installed.
@@ -37,6 +39,7 @@ pub fn require_installed() -> Result<(), String> {
         tools::require_installed(),
         integrations::require_installed(),
         agents::require_installed(),
+        features::require_installed(),
         buddy::require_installed(),
         server::require_installed(),
     ]
@@ -56,11 +59,12 @@ pub(crate) mod tests {
     /// install, one per line, the Python tool runtime first.
     pub(crate) fn nothing_installed() -> String {
         format!(
-            "{}\n{}\n{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}",
             super::python::require_installed().unwrap_err(),
             super::tools::require_installed().unwrap_err(),
             super::integrations::require_installed().unwrap_err(),
             super::agents::require_installed().unwrap_err(),
+            super::features::require_installed().unwrap_err(),
             super::buddy::require_installed().unwrap_err(),
             super::server::require_installed().unwrap_err()
         )
@@ -68,8 +72,9 @@ pub(crate) mod tests {
 
     #[test]
     fn core_tests_may_use_uninstalled_fallbacks() {
-        // Core's own tests always run in test mode; the refusal outside it is checked by a test
-        // binary of its own (`refact-integrations-rt/tests/uninstalled_outside_test_mode.rs`).
+        // Core's own tests always run in test mode; the refusal outside it is checked by test
+        // binaries of their own (`tests/uninstalled_outside_test_mode.rs` in refact-integrations-rt,
+        // refact-agents-rt, refact-features and refact-buddy).
         super::uninstalled_fallback("test", "never shown");
     }
 
@@ -80,6 +85,7 @@ pub(crate) mod tests {
         assert!(nothing_installed().contains("refact_tools::install()"));
         assert!(nothing_installed().contains("refact_integrations_rt::install()"));
         assert!(nothing_installed().contains("refact_agents_rt::install()"));
+        assert!(nothing_installed().contains("refact_features::install()"));
         assert!(nothing_installed().contains("refact_buddy::install()"));
         assert!(nothing_installed().contains("refact_server::install()"));
     }

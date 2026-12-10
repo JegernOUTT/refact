@@ -1,7 +1,8 @@
 //! The engine's event-bus topic producers (chat adapters, agent rosters, task state, metadata,
-//! providers, exec/voice devices and the work, workspace, insight and review state topics) and
-//! their start. Core keeps the hub, the project-key validation and the topics other subsystems
-//! own (`refact_lsp::event_bus`); it reaches this module through `refact_lsp::wiring::server`.
+//! providers, exec/voice devices and the work, workspace and insight state topics) and their
+//! start. Core keeps the hub and the project-key validation (`refact_lsp::event_bus`); it reaches
+//! this module through `refact_lsp::wiring::server`. The review, apps and scheduler topics live in
+//! refact-features, which core validates and starts through `refact_lsp::wiring::features`.
 //!
 //! The bus starts only through core's guarded entry point, `refact_lsp::event_bus::start`, which
 //! refuses to run without `refact_server::install()`. This module's own start is crate-private,
@@ -38,7 +39,6 @@ pub(crate) mod metadata;
 pub(crate) mod projections;
 pub(crate) mod provider_state;
 pub(crate) mod providers;
-pub(crate) mod review_topics;
 pub(crate) mod state_topics;
 pub(crate) mod task_state;
 pub(crate) mod voice_topics;
@@ -47,16 +47,15 @@ pub(crate) mod workspace_topics;
 
 // Core's half, under the paths the producers use.
 pub use refact_lsp::event_bus::{hub, keyed, validate_project_key, BROKER_SECRET_ENV};
-// Core's topics with their own partial starts; only this crate's full start uses them.
-pub(crate) use refact_lsp::event_bus::apps_topics;
 #[cfg(test)]
 pub(crate) use refact_lsp::event_bus::TEST_BROKER_SECRET;
 pub(crate) use refact_lsp::event_bus::{
     broker_authorized, buddy_broker_denied, chat_key, identity, project_id, project_key,
 };
 
-/// Starts every topic producer of the engine, once: the server's own, the apps topics core keeps,
-/// Buddy's (through `refact_lsp::wiring::buddy`) and the integrations' (MCP, browser, through
+/// Starts every topic producer of the engine, once: the server's own, review's, the apps' and the
+/// scheduler's (through `refact_lsp::wiring::features`), Buddy's (through
+/// `refact_lsp::wiring::buddy`) and the integrations' (MCP, browser, through
 /// `refact_lsp::wiring::integrations`). Reached
 /// only through core's guarded `refact_lsp::event_bus::start` (the installed `ServerHooks`), which
 /// claims the context's start, so it runs once per context.

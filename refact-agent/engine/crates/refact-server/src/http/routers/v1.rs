@@ -32,7 +32,6 @@ use crate::http::routers::v1::git_write::{
     handle_v1_git_commit_v2, handle_v1_git_file, handle_v1_git_rollback,
 };
 use crate::http::routers::v1::graceful_shutdown::handle_v1_graceful_shutdown;
-use crate::http::routers::v1::hooks::handle_v1_hooks_fire;
 use crate::http::routers::v1::links::handle_v1_links;
 use crate::http::routers::v1::lsp_like_handlers::{
     handle_v1_lsp_did_change, handle_v1_lsp_add_folder, handle_v1_lsp_initialize,
@@ -122,7 +121,6 @@ pub(crate) mod git_read;
 mod git_write;
 pub mod graceful_shutdown;
 mod gui_help_handlers;
-pub(crate) mod hooks;
 pub mod knowledge_enrichment;
 pub mod knowledge_graph;
 pub mod knowledge_ops;
@@ -268,7 +266,6 @@ fn core_routes() -> Router<AppState> {
             "/commit-message-from-diff",
             post(handle_v1_commit_message_from_diff),
         )
-        .route("/hooks/fire", post(handle_v1_hooks_fire))
 }
 
 fn coordination_routes() -> Router<AppState> {
@@ -927,11 +924,6 @@ mod router_tests {
             ("GET", "/trajectories/all"),
             ("POST", "/voice/stream/smoke/start"),
             ("POST", "/voice/stream/smoke/chunk"),
-            ("GET", "/scheduler/cron"),
-            ("POST", "/scheduler/automation"),
-            ("PUT", "/scheduler/automation/test"),
-            ("DELETE", "/scheduler/automation/test"),
-            ("POST", "/scheduler/automation/test/control"),
             ("GET", "/stats/llm/summary"),
             ("GET", "/ext/registry"),
             ("GET", "/skills_marketplace"),
@@ -1144,84 +1136,7 @@ mod router_tests {
             .unwrap();
         assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
         // Buddy's routes, which `refact_buddy::install()` adds, are checked in refact-buddy
-        // (`buddy::routes::tests`).
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn automation_router_accepts_any_origin_or_peer() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-            dir.path().join("cache"),
-            dir.path().join("config"),
-        )
-        .await;
-        let cmdline = &mut std::sync::Arc::get_mut(&mut gcx).unwrap().cmdline;
-        cmdline.daemon_auth_token = Some("automation-router-token".into());
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
-        let app = AppState::from_gcx(gcx).await;
-        let runtime = crate::scheduler::automation_api::active(&app)
-            .await
-            .unwrap();
-        let definition = serde_json::json!({"schema_version":1,"id":"private-automation","revision":1,
-            "owner":{"kind":"project"},"description":"private automation","enabled":false,
-            "trigger":{"kind":"continuous"},"action":{"kind":"collect","driver":{"type":"manual"}},
-            "deliveries":[],"lifecycle":{"kind":"on_demand"},
-            "policy":{"idempotent":false,"max_pending_events":10,"max_event_bytes":1024}});
-        let initial = runtime
-            .save(0, vec![serde_json::from_value(definition).unwrap()])
-            .await
-            .unwrap();
-        assert_eq!(initial.definitions.len(), 1);
-        let revision =
-            serde_json::json!({"expected_catalog_revision":initial.revision,"expected_revision":1});
-        let router = make_v1_router(app.clone()).with_state(app.clone());
-        let (status, body) = automation_request(
-            &router,
-            "DELETE",
-            "/scheduler/automation/private-automation",
-            revision,
-            None,
-            Some("192.0.2.7:7"),
-            Some("http://evil.example"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["removed"], true);
-        assert!(runtime.list().unwrap().definitions.is_empty());
-        runtime.shutdown().await;
-        runtime.sources.shutdown().await;
-    }
-
-    async fn automation_request(
-        router: &axum::Router,
-        method: &str,
-        uri: &str,
-        body: serde_json::Value,
-        token: Option<&str>,
-        peer: Option<&str>,
-        origin: Option<&str>,
-    ) -> (StatusCode, serde_json::Value) {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("host", "127.0.0.1:8001")
-            .header("content-type", "application/json");
-        if let Some(token) = token {
-            request = request.header("authorization", format!("Bearer {token}"));
-        }
-        if let Some(origin) = origin {
-            request = request.header("origin", origin);
-        }
-        let mut request = request.body(Body::from(body.to_string())).unwrap();
-        if let Some(peer) = peer {
-            request.extensions_mut().insert(axum::extract::ConnectInfo(
-                peer.parse::<std::net::SocketAddr>().unwrap(),
-            ));
-        }
-        let response = router.clone().oneshot(request).await.unwrap();
-        let status = response.status();
-        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-        (status, serde_json::from_slice(&body).unwrap())
+        // (`buddy::routes::tests`); review's, the apps' and the scheduler's, which
+        // `refact_features::install()` adds, in refact-features.
     }
 }

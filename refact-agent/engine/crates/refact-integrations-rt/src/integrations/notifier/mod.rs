@@ -75,7 +75,7 @@ async fn notifier_by_integration_id_result(
     }
 }
 
-pub(crate) async fn configured_notifier_backend(
+pub async fn configured_notifier_backend(
     gcx: Arc<GlobalContext>,
     integration_id: &str,
 ) -> Result<Box<dyn NotifierBackend>, String> {

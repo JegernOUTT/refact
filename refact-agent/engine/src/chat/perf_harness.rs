@@ -1808,10 +1808,62 @@ pub fn assert_ci_invariants(
 struct FullSoakFixture {
     base: BenchmarkFixture,
     background_tasks: crate::background_tasks::BackgroundTasksHolder,
+    /// Whether the session scheduler runner actually started (it lives in refact-features).
+    scheduler_started: bool,
+    trajectory_watcher: FixtureWatcher,
+}
+
+/// The fixture's own trajectory watcher, and whether it registered its roots. The engine's watcher
+/// (`start_trajectory_watcher`) is one per process and is not started again while an earlier
+/// sample's is still running, so it could not say whether this sample has one. However the sample
+/// ends, the watcher stops: [`FixtureWatcher::stop`] joins it, and dropping it unstopped (an early
+/// return or a panic) aborts it.
+struct FixtureWatcher {
+    gcx: Arc<crate::global_context::GlobalContext>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    ready: bool,
+}
+
+impl FixtureWatcher {
+    async fn start(gcx: Arc<crate::global_context::GlobalContext>) -> Self {
+        let (ready, registered) = tokio::sync::oneshot::channel();
+        let task = super::trajectories::spawn_trajectory_watcher(
+            gcx.clone(),
+            Some(ready),
+            #[cfg(test)]
+            None,
+        );
+        let ready = matches!(registered.await, Ok(Ok(_)));
+        Self {
+            gcx,
+            task: Some(task),
+            ready,
+        }
+    }
+
+    /// Stops the watcher (it ends at the shutdown request) and waits for it.
+    async fn stop(mut self) {
+        self.gcx.request_shutdown();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for FixtureWatcher {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            self.gcx.request_shutdown();
+            task.abort();
+        }
+    }
 }
 
 impl FullSoakFixture {
     async fn new(tool_count: usize) -> Result<Self, String> {
+        // The soak runs the scheduler among the engine's background tasks; refuse before building
+        // anything when it cannot, instead of reporting a scheduler that never ran.
+        crate::wiring::features::require_installed()?;
         Self::launch(tool_count)
             .await?
             .ready(FULL_SOAK_BUDDY_START)
@@ -1841,12 +1893,14 @@ impl FullSoakFixture {
         );
         *base.gcx.codegraph.lock().await = Some(service);
         crate::chat::start_session_cleanup_task(base.app.clone());
-        crate::chat::start_trajectory_watcher(base.gcx.clone());
-        let background_tasks =
-            crate::background_tasks::start_full_soak_background_tasks(base.gcx.clone()).await;
+        let trajectory_watcher = FixtureWatcher::start(base.gcx.clone()).await;
+        let background =
+            crate::background_tasks::start_full_soak_background_tasks(base.gcx.clone()).await?;
         Ok(Self {
             base,
-            background_tasks,
+            background_tasks: background.tasks,
+            scheduler_started: background.scheduler_started,
+            trajectory_watcher,
         })
     }
 
@@ -1865,6 +1919,7 @@ impl FullSoakFixture {
     async fn shutdown(mut self) {
         self.base.gcx.request_shutdown();
         self.background_tasks.abort().await;
+        self.trajectory_watcher.stop().await;
     }
 }
 
@@ -2017,6 +2072,16 @@ async fn run_full_soak_sample(
         .map_err(|_| "full soak performance recorder lock poisoned".to_string())?;
     let _env = FullSoakEnvGuard::set(optimized);
     let fixture = FullSoakFixture::new(TOOL_POOL_DESCRIPTOR_COUNT as usize).await?;
+    // The fixture's background tasks and trajectory watcher stop however the sample ends.
+    let sample = measure_full_soak_sample(&fixture, workload).await;
+    fixture.shutdown().await;
+    sample
+}
+
+async fn measure_full_soak_sample(
+    fixture: &FullSoakFixture,
+    workload: &FullSoakWorkload,
+) -> Result<FullSoakSample, String> {
     let sink = Arc::new(MemoryPerfSink::new());
     let recorder = Arc::new(PerfRecorder::with_salt(
         Arc::new(BenchmarkClock::default()),
@@ -2270,14 +2335,14 @@ async fn run_full_soak_sample(
         queue_processors: counters.queue_processors_started > 0,
         trajectory_index_coordinator:
             crate::chat::trajectory_index::trajectory_index_coordinator_rollout_enabled(),
-        trajectory_watcher: true,
+        trajectory_watcher: fixture.trajectory_watcher.ready,
         codegraph: fixture.base.gcx.codegraph.lock().await.is_some(),
         buddy: crate::wiring::buddy::service_project_root(&fixture.base.gcx)
             .await
             .is_some(),
         agent_monitor: true,
         goal_monitor: true,
-        scheduler: true,
+        scheduler: fixture.scheduler_started,
         exec_registry: true,
         session_cleanup: true,
         exec_registry_entries: u64::from(!exec_snapshot.meta.process_id.0.is_empty()),
@@ -2319,7 +2384,6 @@ async fn run_full_soak_sample(
         },
         process: process_sampler.finish()?,
     };
-    fixture.shutdown().await;
     Ok(sample)
 }
 
@@ -3925,6 +3989,59 @@ mod tests {
         assert!(variant.diagnostics.trajectory_atomic_write >= variant.counters.required_commits);
         assert!(variant.diagnostics.trajectory_index_write > 0);
         assert_ci_invariants(&variant.counters, &variant.diagnostics).expect("fixture invariants");
+    }
+
+    /// The full soak reports its trajectory watcher from that watcher's own registration (not
+    /// from the engine-wide watcher, one per process), and the fixture's shutdown stops it.
+    #[tokio::test]
+    async fn fixture_trajectory_watcher_reports_its_registration_and_stops_on_shutdown() {
+        let fixture = BenchmarkFixture::new(1).await.unwrap();
+        let watcher = FixtureWatcher::start(fixture.gcx.clone()).await;
+        assert!(watcher.ready, "the fixture workspace's trajectory roots were not watched");
+        let task = watcher.task.as_ref().unwrap().abort_handle();
+        assert!(!task.is_finished());
+        tokio::time::timeout(std::time::Duration::from_secs(120), watcher.stop())
+            .await
+            .expect("watchdog: the watcher did not stop at the shutdown request");
+        assert!(task.is_finished());
+    }
+
+    /// A watcher that registered no root is reported as not running.
+    #[tokio::test]
+    async fn fixture_trajectory_watcher_reports_a_failed_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        // No project, and the global task root cannot be created: nothing to watch.
+        std::fs::write(config.join("tasks"), "not a directory").unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"),
+            config,
+        )
+        .await;
+        let watcher = FixtureWatcher::start(gcx).await;
+        assert!(!watcher.ready, "a watcher without roots was reported as running");
+        tokio::time::timeout(std::time::Duration::from_secs(120), watcher.stop())
+            .await
+            .expect("watchdog: the watcher was not joined");
+    }
+
+    /// A fixture watcher dropped without being stopped (a sample that returned early or panicked)
+    /// does not keep running.
+    #[tokio::test]
+    async fn fixture_trajectory_watcher_stops_when_dropped() {
+        let fixture = BenchmarkFixture::new(1).await.unwrap();
+        let watcher = FixtureWatcher::start(fixture.gcx.clone()).await;
+        assert!(watcher.ready);
+        let task = watcher.task.as_ref().unwrap().abort_handle();
+        drop(watcher);
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            while !task.is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("watchdog: the dropped watcher kept running");
     }
 
     // `full_soak_ci_fixture_starts_required_subsystems` runs from refact-app

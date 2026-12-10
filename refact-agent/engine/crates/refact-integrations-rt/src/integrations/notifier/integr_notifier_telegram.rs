@@ -19,9 +19,45 @@ pub struct TelegramNotifierConfig {
     pub bot_token: String,
     #[serde(default)]
     pub default_chat_id: String,
-    #[cfg(test)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_base_for_test: Option<String>,
+}
+
+/// The Telegram API base that tests point a context's notifiers at instead of api.telegram.org.
+/// It is a setting of the context, not of the configuration, and only a process in test mode
+/// honours it.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+pub struct TestApiBase(std::sync::Mutex<Option<String>>);
+
+/// Points this context's Telegram notifiers at `api_base` (honoured only in test mode).
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_test_api_base(gcx: &GlobalContext, api_base: impl Into<String>) {
+    *gcx.slots
+        .get_or_default::<TestApiBase>()
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(api_base.into());
+}
+
+/// The test API base of this context, when this process is in test mode.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_api_base(gcx: &GlobalContext) -> Option<String> {
+    if !refact_lsp::test_mode::active() {
+        return None;
+    }
+    gcx.slots
+        .get::<TestApiBase>()?
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn api_base(_gcx: &GlobalContext) -> String {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(api_base) = test_api_base(_gcx) {
+        return api_base;
+    }
+    TELEGRAM_API_BASE.to_string()
 }
 
 #[derive(Default)]
@@ -75,17 +111,11 @@ pub async fn backend_from_config(
         .integr_settings_apply(gcx.clone(), config_path, value)
         .await
         .map_err(|error| format!("failed to apply Telegram notifier settings: {error}"))?;
-    let notifier = TelegramNotifier::new(integration.cfg, gcx.http_client.clone());
-    #[cfg(test)]
-    {
-        let mut notifier = notifier;
-        if let Some(api_base) = notifier.cfg.api_base_for_test.clone() {
-            notifier.api_base = api_base;
-        }
-        return Ok(Box::new(notifier));
-    }
-    #[cfg(not(test))]
-    Ok(Box::new(notifier))
+    Ok(Box::new(TelegramNotifier::with_api_base(
+        integration.cfg,
+        gcx.http_client.clone(),
+        api_base(&gcx),
+    )))
 }
 
 pub struct TelegramNotifier {
@@ -245,5 +275,32 @@ mod tests {
         assert!(!err.contains("secret-token"));
         assert!(err.contains("[REDACTED]"));
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn the_test_api_base_is_a_context_setting_not_a_config_key() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        // The configuration keeps the production schema: `api_base_for_test` is an unknown key,
+        // so it neither rejects the settings nor shows up in them.
+        let mut integration = IntegrationNotifierTelegram::default();
+        integration
+            .integr_settings_apply(
+                gcx.clone(),
+                String::new(),
+                &json!({"bot_token": "t", "default_chat_id": "c", "api_base_for_test": 42}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            integration.integr_settings_as_json(),
+            json!({"bot_token": "t", "default_chat_id": "c"})
+        );
+        // The override is set on one context; core's tests always run in test mode.
+        assert_eq!(api_base(&gcx), TELEGRAM_API_BASE);
+        set_test_api_base(&gcx, "http://127.0.0.1:9");
+        assert_eq!(test_api_base(&gcx).as_deref(), Some("http://127.0.0.1:9"));
+        assert_eq!(api_base(&gcx), "http://127.0.0.1:9");
+        let other = crate::global_context::tests::make_test_gcx().await;
+        assert_eq!(api_base(&other), TELEGRAM_API_BASE);
     }
 }

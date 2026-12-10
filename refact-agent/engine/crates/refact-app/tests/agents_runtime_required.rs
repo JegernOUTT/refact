@@ -11,6 +11,7 @@ async fn an_otherwise_wired_engine_refuses_to_start_without_the_agents_runtime()
     refact_python_tool::install();
     refact_tools::install();
     refact_integrations_rt::install();
+    refact_features::install();
     refact_buddy::install();
     refact_server::install();
     assert!(refact_lsp::wiring::agents::runtime().is_none());

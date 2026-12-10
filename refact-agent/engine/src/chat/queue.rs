@@ -3004,7 +3004,7 @@ async fn handle_regular_tool_decisions(
 
         for id in &outcome.accepted_ids {
             if let Err(error) =
-                crate::scheduler::automation_approval::accept_automation_approval(&mut session, id)
+                crate::wiring::features::accept_automation_approval(&mut session, id)
             {
                 session.automation_approval_receipts.remove(id);
                 tracing::warn!(tool_call_id = %id, "automation human approval refused: {error}");

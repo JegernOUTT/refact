@@ -758,7 +758,7 @@ impl JobRuntime {
         }
     }
 
-    pub(crate) async fn submit_readiness_with_token<F, Make>(
+    pub async fn submit_readiness_with_token<F, Make>(
         self: &Arc<Self>,
         binding: JobBinding,
         make: Make,
@@ -776,7 +776,7 @@ impl JobRuntime {
         }
     }
 
-    pub(crate) async fn ack_readiness(
+    pub async fn ack_readiness(
         &self,
         chat_id: &str,
         job_id: &str,

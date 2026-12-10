@@ -35,9 +35,8 @@ pub(crate) use refact_lsp::{
     event_bus_core, exec, ext, file_activity, file_filter, file_index, files_blocklist,
     files_correction, files_in_workspace, git, host, indexing_utils, knowledge,
     knowledge_graph, llm, memories, nicer_logs, postprocessing, privacy, providers,
-    python_tool, review, runtime_settings, scheduler, scratchpads, settings_files, stats, tasks,
-    tokens, tool_jobs, tools, version, voice, web_search_settings, wiring, workspace_roots,
-    worktrees, yaml_configs,
+    python_tool, runtime_settings, scratchpads, settings_files, stats, tasks, tokens, tool_jobs,
+    tools, version, voice, web_search_settings, wiring, workspace_roots, worktrees, yaml_configs,
 };
 #[cfg(test)]
 pub(crate) use refact_lsp::{attention, test_paths, test_tmp};
@@ -107,14 +106,15 @@ pub fn install() {
 }
 
 /// What the engines in this crate's tests need: the server, the builtin tools, without which core
-/// cannot build a tool catalog, the integrations runtime, the background-agent runtime, Buddy and
-/// the test broker secret core's own tests get without asking.
+/// cannot build a tool catalog, the integrations runtime, the background-agent runtime, review,
+/// apps and the scheduler, Buddy and the test broker secret core's own tests get without asking.
 #[cfg(test)]
 pub(crate) fn install_for_tests() {
     install();
     refact_tools::install();
     refact_integrations_rt::install();
     refact_agents_rt::install();
+    refact_features::install();
     refact_buddy::install();
     refact_lsp::event_bus_core::install_test_broker_secret();
 }
@@ -214,7 +214,8 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
 /// Runs the engine until it shuts down; refuses to start unless every subsystem is installed.
 pub async fn run_engine(cmdline: global_context::CommandLine, foreground_workspace: bool) -> Result<(), String> {
     // Before anything touches the user's directories: an engine without its Python tool
-    // runtime or its builtin tools must not start.
+    // runtime, its builtin tools, its integrations runtime, review, apps and the scheduler, Buddy
+    // or this server must not start.
     wiring::require_installed()?;
     chat::perf_diagnostics::initialize_from_environment();
 
@@ -423,7 +424,7 @@ async fn serve_engine(
 
     gcx.request_shutdown();
     gcx.tool_jobs.scopes.begin_shutdown();
-    if let Err(error) = gcx.review_readiness.shutdown().await {
+    if let Err(error) = wiring::features::shutdown_review_readiness(gcx.clone()).await {
         tracing::warn!("review readiness shutdown failed: {error}");
         shutdown_result = shutdown_result.and(Err(format!("review readiness shutdown failed: {error}")));
     }

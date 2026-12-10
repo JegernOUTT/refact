@@ -9,14 +9,15 @@ path = "src/lib.rs"
 
 [features]
 default = ["voice"]
-voice = ["refact-lsp/voice", "refact-agents-rt/voice", "refact-integrations-rt/voice", "refact-buddy/voice", "refact-server/voice"]
-bench = ["refact-lsp/bench", "refact-agents-rt/bench", "refact-integrations-rt/bench", "refact-buddy/bench", "refact-server/bench"]
-perf-tests = ["refact-lsp/perf-tests", "refact-agents-rt/perf-tests", "refact-integrations-rt/perf-tests", "refact-buddy/perf-tests", "refact-server/perf-tests"]
+voice = ["refact-lsp/voice", "refact-agents-rt/voice", "refact-integrations-rt/voice", "refact-features/voice", "refact-buddy/voice", "refact-server/voice"]
+bench = ["refact-lsp/bench", "refact-agents-rt/bench", "refact-integrations-rt/bench", "refact-features/bench", "refact-buddy/bench", "refact-server/bench"]
+perf-tests = ["refact-lsp/perf-tests", "refact-agents-rt/perf-tests", "refact-integrations-rt/perf-tests", "refact-features/perf-tests", "refact-buddy/perf-tests", "refact-server/perf-tests"]
 
 [dependencies]
 refact-lsp = { path = "../..", default-features = false }
 refact-agents-rt = { path = "../refact-agents-rt", default-features = false }
 refact-integrations-rt = { path = "../refact-integrations-rt", default-features = false }
+refact-features = { path = "../refact-features", default-features = false }
 refact-server = { path = "../refact-server", default-features = false }
 refact-buddy = { path = "../refact-buddy", default-features = false }
 refact-chat-api = { path = "../refact-chat-api" }

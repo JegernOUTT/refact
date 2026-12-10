@@ -30,9 +30,9 @@ pub struct OutboxRecovery {
     pub unadmitted: Vec<DeliveryOutboxRecord>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
-    pub(crate) static AUDIT_COMPLETED: Arc<tokio::sync::Notify>;
+    pub static AUDIT_COMPLETED: Arc<tokio::sync::Notify>;
 }
 
 pub(crate) fn schedule_observation(job: impl std::future::Future<Output = ()> + Send + 'static) {
@@ -42,12 +42,12 @@ pub(crate) fn schedule_observation(job: impl std::future::Future<Output = ()> + 
         tracing::warn!("Delivery audit queue is full; in-memory delivery is unchanged");
         return;
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let completed = AUDIT_COMPLETED.try_with(Arc::clone).ok();
     tokio::spawn(async move {
         let _permit = permit;
         job.await;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(completed) = completed {
             completed.notify_one();
         }

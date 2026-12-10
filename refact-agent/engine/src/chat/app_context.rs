@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use uuid::Uuid;
 
-use crate::apps::context::{self, Ticket};
+use refact_apps_core::context::{self, Ticket};
 use crate::call_validation::{ChatContent, ChatMessage, ContextFile};
 
 fn ids_of(command: &refact_chat_api::ChatCommand) -> Option<&[String]> {

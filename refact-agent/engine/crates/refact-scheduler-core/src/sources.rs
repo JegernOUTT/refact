@@ -154,6 +154,17 @@ pub struct EndpointGrant {
     pub allowed_private_ips: Vec<std::net::IpAddr>,
 }
 
+/// A source's configuration as one approval sees it, read under one lock: its definition, its
+/// policy, the digest of exactly that configuration, and the revision its app's sources were
+/// configured with.
+#[derive(Debug, Clone)]
+pub struct SourceSnapshot {
+    pub definition: SourceDefinition,
+    pub policy: SourcePolicy,
+    pub config_digest: String,
+    pub app_revision: Option<String>,
+}
+
 struct Source {
     definition: SourceDefinition,
     policy: SourcePolicy,
@@ -236,19 +247,42 @@ impl AutomationService {
     }
 
     fn new_inner(project_root: impl AsRef<Path>, suspended: bool) -> Result<Arc<Self>, String> {
-        static SERVICES: OnceLock<StdMutex<HashMap<PathBuf, Weak<AutomationService>>>> =
-            OnceLock::new();
+        /// A project's service. Its lock is held while the service opens, so callers for one
+        /// project wait for that open and share its service instead of opening the journal again.
+        #[derive(Default)]
+        struct Slot(StdMutex<Weak<AutomationService>>);
+        static SERVICES: OnceLock<StdMutex<HashMap<PathBuf, Arc<Slot>>>> = OnceLock::new();
         let root = std::fs::canonicalize(project_root).map_err(|e| e.to_string())?;
-        let mut services = SERVICES
-            .get_or_init(Default::default)
-            .lock()
-            .map_err(|e| e.to_string())?;
-        services.retain(|_, service| service.strong_count() > 0);
-        if let Some(service) = services.get(&root).and_then(Weak::upgrade) {
+        // The registry lock only finds the project's slot: opening a service (the journal's
+        // SQLite open and its fsync) under it would hold up every other project's.
+        let slot = {
+            let mut services = SERVICES
+                .get_or_init(Default::default)
+                .lock()
+                .map_err(|e| e.to_string())?;
+            // A slot only the registry holds is idle: drop it once its service is gone.
+            services.retain(|_, slot| {
+                Arc::strong_count(slot) > 1
+                    || slot.0.lock().is_ok_and(|service| service.strong_count() > 0)
+            });
+            services.entry(root.clone()).or_default().clone()
+        };
+        // A panic during an earlier open left no service behind: open again.
+        let mut current = slot.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(service) = current.upgrade() {
             return Ok(service);
         }
-        let lease = ProjectAutomationLease::acquire(&root)?;
-        let journal = AutomationJournal::open(&root)?;
+        let service = Self::open_service(&root, suspended)?;
+        *current = Arc::downgrade(&service);
+        Ok(service)
+    }
+
+    /// Opens `root`'s service: its lease, its journal and the sources the journal recorded.
+    fn open_service(root: &Path, suspended: bool) -> Result<Arc<Self>, String> {
+        let lease = ProjectAutomationLease::acquire(root)?;
+        #[cfg(any(test, feature = "test-support"))]
+        test_hooks::journal_open(root);
+        let journal = AutomationJournal::open(root)?;
         journal.activate_owner(&lease)?;
         let mut restored = State {
             suspended,
@@ -338,7 +372,7 @@ impl AutomationService {
             authority_validator: StdMutex::new(None),
             events: broadcast::channel(EVENT_CAPACITY).0,
             credential_resolver: StdMutex::new(None),
-            file_root: cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())
+            file_root: cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())
                 .map_err(|_| "project capability unavailable")?,
         });
         {
@@ -371,7 +405,6 @@ impl AutomationService {
                 }
             }
         }
-        services.insert(root, Arc::downgrade(&service));
         Ok(service)
     }
 
@@ -408,6 +441,39 @@ impl AutomationService {
             .authority_validator
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(validator);
+    }
+
+    /// What the installed authority validator answers for `app`'s `source` (tests only); `None`
+    /// without a validator.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn authority_for_test(&self, app: &str, source: &str) -> Option<Result<(), String>> {
+        let validator = self
+            .authority_validator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        validator.map(|validator| validator(app, source))
+    }
+
+    /// Whether the service is shut down (tests only).
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn closed_for_test(&self) -> bool {
+        self.state.lock().await.closed
+    }
+
+    /// Whether `app`'s `source` is granted, and the endpoint grant it holds (tests only); `None`
+    /// when it is not configured.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn grants_for_test(
+        &self,
+        app: &str,
+        source: &str,
+    ) -> Option<(bool, Option<EndpointGrant>)> {
+        let state = self.state.lock().await;
+        state
+            .sources
+            .get(&(app.into(), source.into()))
+            .map(|source| (source.granted, source.endpoint_grant.clone()))
     }
 
     fn check_authority(&self, key: &(String, String), source: &mut Source) -> bool {
@@ -682,6 +748,23 @@ impl AutomationService {
             .ok_or_else(|| "source not configured".into())
     }
 
+    /// The source's definition, policy and configuration digest and its app's configured revision,
+    /// read together: an approval checks them against what was approved and binds what it
+    /// approves to that one digest.
+    pub async fn source_snapshot(&self, app: &str, id: &str) -> Result<SourceSnapshot, String> {
+        let state = self.state.lock().await;
+        let source = state
+            .sources
+            .get(&(app.into(), id.into()))
+            .ok_or("source not configured")?;
+        Ok(SourceSnapshot {
+            definition: source.definition.clone(),
+            policy: source.policy.clone(),
+            config_digest: source.config_digest.clone(),
+            app_revision: state.revisions.get(app).cloned(),
+        })
+    }
+
     /// Trusted host-only policy port. Execution policy changes revoke approval before restart.
     pub async fn set_policy(
         self: &Arc<Self>,
@@ -750,6 +833,26 @@ impl AutomationService {
         .await
     }
 
+    /// [`Self::set_grant`] for exactly the configuration `expected_config_digest`: the digest check,
+    /// the grant and its persistence happen under one lock, so a source removed or replaced since
+    /// that configuration was approved is not granted.
+    pub async fn set_grant_exact(
+        self: &Arc<Self>,
+        app: &str,
+        source: &str,
+        expected_config_digest: &str,
+        granted: bool,
+    ) -> Result<(), String> {
+        self.control_expected(app, source, Some((expected_config_digest, false)), |s| {
+            if granted {
+                s.granted = true;
+            } else {
+                s.revoke();
+            }
+        })
+        .await
+    }
+
     /// Host-only exact file authorization, persisted bound to the source digest.
     pub async fn set_file_grant(
         self: &Arc<Self>,
@@ -800,46 +903,72 @@ impl AutomationService {
         source: &str,
         grant: Option<EndpointGrant>,
     ) -> Result<(), String> {
-        let key = (app.to_owned(), source.to_owned());
-        {
-            let mut state = self.state.lock().await;
-            if state.closed {
-                return Err("automation service shut down".into());
-            }
-            let source = state.sources.get_mut(&key).ok_or("source not configured")?;
-            if let Some(grant) = &grant {
-                let raw = match &source.definition.driver {
-                    SourceDriver::HttpPoll {
-                        url, ..
-                    }
-                    | SourceDriver::Sse {
-                        url,
-                    }
-                    | SourceDriver::Websocket {
-                        url,
-                    } => url,
-                    _ => return Err("not a network source".into()),
-                };
-                let origin = reqwest::Url::parse(raw)
-                    .map_err(|e| e.to_string())?
-                    .origin()
-                    .ascii_serialization();
-                if origin != grant.origin || grant.allowed_private_ips.len() > 32 {
-                    return Err("endpoint grant mismatch".into());
-                }
-            }
-            stop(source).await;
-            let unchanged = match (&source.endpoint_grant, &grant) {
-                (Some(old), Some(new)) => old.origin == new.origin && old.allowed_private_ips == new.allowed_private_ips,
-                (None, None) => true,
-                _ => false,
-            };
-            if !unchanged {
-                source.reset_view_authorization();
-            }
-            source.endpoint_grant = grant;
+        self.endpoint_grant(app, source, None, grant).await
+    }
+
+    /// [`Self::set_endpoint_grant`] for exactly the configuration `expected_config_digest`: the
+    /// digest and origin checks, the grant and its persistence happen under one lock, so a source
+    /// removed or replaced since that configuration was approved (at the same origin too) is not
+    /// granted.
+    pub async fn set_endpoint_grant_exact(
+        self: &Arc<Self>,
+        app: &str,
+        source: &str,
+        expected_config_digest: &str,
+        grant: EndpointGrant,
+    ) -> Result<(), String> {
+        self.endpoint_grant(app, source, Some(expected_config_digest), Some(grant))
+            .await
+    }
+
+    async fn endpoint_grant(
+        self: &Arc<Self>,
+        app: &str,
+        id: &str,
+        expected_config_digest: Option<&str>,
+        grant: Option<EndpointGrant>,
+    ) -> Result<(), String> {
+        let key = (app.to_owned(), id.to_owned());
+        let mut state = self.state.lock().await;
+        if state.closed {
+            return Err("automation service shut down".into());
         }
-        self.control(app, source, |_| {}).await
+        let source = state.sources.get_mut(&key).ok_or("source not configured")?;
+        if expected_config_digest.is_some_and(|digest| source.config_digest != digest) {
+            return Err("source config digest changed".into());
+        }
+        if let Some(grant) = &grant {
+            let raw = match &source.definition.driver {
+                SourceDriver::HttpPoll {
+                    url, ..
+                }
+                | SourceDriver::Sse {
+                    url,
+                }
+                | SourceDriver::Websocket {
+                    url,
+                } => url,
+                _ => return Err("not a network source".into()),
+            };
+            let origin = reqwest::Url::parse(raw)
+                .map_err(|e| e.to_string())?
+                .origin()
+                .ascii_serialization();
+            if origin != grant.origin || grant.allowed_private_ips.len() > 32 {
+                return Err("endpoint grant mismatch".into());
+            }
+        }
+        stop(source).await;
+        let unchanged = match (&source.endpoint_grant, &grant) {
+            (Some(old), Some(new)) => old.origin == new.origin && old.allowed_private_ips == new.allowed_private_ips,
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
+            source.reset_view_authorization();
+        }
+        source.endpoint_grant = grant;
+        self.control_locked(&mut state, app, id, None, |_| {}).await
     }
 
     pub async fn source_config_digest(&self, app: &str, id: &str) -> Result<String, String> {
@@ -989,8 +1118,21 @@ impl AutomationService {
         expected: Option<(&str, bool)>,
         change: impl FnOnce(&mut Source),
     ) -> Result<(), String> {
-        let key = (app.to_owned(), id.to_owned());
         let mut state = self.state.lock().await;
+        self.control_locked(&mut state, app, id, expected, change)
+            .await
+    }
+
+    /// [`Self::control_expected`] under the state lock its caller holds.
+    async fn control_locked(
+        self: &Arc<Self>,
+        state: &mut State,
+        app: &str,
+        id: &str,
+        expected: Option<(&str, bool)>,
+        change: impl FnOnce(&mut Source),
+    ) -> Result<(), String> {
+        let key = (app.to_owned(), id.to_owned());
         if state.closed {
             return Err("automation service shut down".into());
         }
@@ -2259,6 +2401,55 @@ fn public_address(ip: std::net::IpAddr) -> bool {
                 && s[0] != 0x2002
                 && !(s[0] == 0x2001 && s[1] < 0x200)
                 && !(s[0] == 0x2001 && s[1] == 0xdb8)
+        }
+    }
+}
+
+/// Hooks into a service's open for tests, here and (with `test-support`) in the crates above.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_hooks {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    type Hook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+    static JOURNAL_OPEN: Mutex<Vec<(u64, Hook)>> = Mutex::new(Vec::new());
+
+    /// Calls `hook` with the project root whenever a service is about to open that project's
+    /// journal (the slow part of an open: SQLite and its fsync), until the returned guard drops.
+    /// Every open runs every hook, so a hook checks the root it is about.
+    pub fn on_journal_open(hook: impl Fn(&Path) + Send + Sync + 'static) -> JournalOpenHook {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        JOURNAL_OPEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, Arc::new(hook)));
+        JournalOpenHook(id)
+    }
+
+    /// Removes its hook when dropped.
+    pub struct JournalOpenHook(u64);
+
+    impl Drop for JournalOpenHook {
+        fn drop(&mut self) {
+            JOURNAL_OPEN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(id, _)| *id != self.0);
+        }
+    }
+
+    pub(super) fn journal_open(root: &Path) {
+        let hooks: Vec<Hook> = JOURNAL_OPEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, hook)| hook.clone())
+            .collect();
+        for hook in hooks {
+            hook(root);
         }
     }
 }
@@ -3632,6 +3823,69 @@ mod tests {
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 
+    /// Opening one project's service (its journal's SQLite open and fsync) holds up neither
+    /// another project's open nor, by opening the journal twice, a second caller for the same
+    /// project: that caller waits for the open and shares its service.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_journal_open_holds_up_no_other_project_and_opens_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let slow = crate::test_support::tempdir();
+        let other = crate::test_support::tempdir();
+        let slow_root = std::fs::canonicalize(slow.path()).unwrap();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let (entered, opening) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let _hook = test_hooks::on_journal_open({
+            let opens = opens.clone();
+            let entered = StdMutex::new(entered);
+            let released = StdMutex::new(released);
+            move |root| {
+                if root == slow_root {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered.lock().unwrap().send(());
+                    // Held until the test releases it, or gives up and drops `release`.
+                    let _ = released.lock().unwrap().recv();
+                }
+            }
+        });
+        let open =
+            |root: PathBuf| std::thread::spawn(move || AutomationService::new_suspended(root));
+        let first = open(slow.path().to_path_buf());
+        opening
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the first open reaches the journal");
+        let second = open(slow.path().to_path_buf());
+        let (done, other_done) = mpsc::channel();
+        let third = std::thread::spawn({
+            let root = other.path().to_path_buf();
+            move || {
+                let service = AutomationService::new_suspended(root);
+                let _ = done.send(());
+                service
+            }
+        });
+        let other_opened = other_done.recv_timeout(Duration::from_secs(30));
+        release.send(()).unwrap();
+        drop(release);
+        assert!(
+            other_opened.is_ok(),
+            "another project's service waited for a journal open"
+        );
+        let first = first.join().unwrap().unwrap();
+        let second = second.join().unwrap().unwrap();
+        let third = third.join().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "one project shares one service");
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            1,
+            "the slow project's journal opened once"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn automation_lease_is_shared_with_project_owner() {
@@ -3853,5 +4107,110 @@ mod tests {
         }
         service.shutdown().await;
         assert!(service.set_grant("app", "clock", true).await.is_err());
+    }
+
+    /// The exact grants hold only for the configuration that was approved: a source replaced at
+    /// the same origin, or removed, is not granted; the approved configuration is, and its grant is
+    /// persisted.
+    #[tokio::test]
+    async fn exact_grants_hold_only_for_the_approved_configuration() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = AutomationService::new_suspended(temp.path()).unwrap();
+        let definition = |path: &str| SourceDefinition {
+            source_id: "secure".into(),
+            channel: "values".into(),
+            driver: SourceDriver::Sse {
+                url: format!("https://example.com/{path}"),
+            },
+            permissions: vec![],
+        };
+        let grant = EndpointGrant {
+            origin: "https://example.com".into(),
+            allowed_private_ips: vec![],
+        };
+        service
+            .configure("app", "r1".into(), vec![definition("events")])
+            .await
+            .unwrap();
+        let approved = service.source_snapshot("app", "secure").await.unwrap();
+        assert_eq!(
+            approved.config_digest,
+            service.source_config_digest("app", "secure").await.unwrap()
+        );
+        assert_eq!(approved.app_revision.as_deref(), Some("r1"));
+        assert_eq!(
+            serde_json::to_value(&approved.definition).unwrap(),
+            serde_json::to_value(definition("events")).unwrap()
+        );
+        // Replaced at the same origin by a configuration the approval never saw.
+        service
+            .configure("app", "r2".into(), vec![definition("other")])
+            .await
+            .unwrap();
+        assert_eq!(
+            service.source_snapshot("app", "secure").await.unwrap().app_revision.as_deref(),
+            Some("r2")
+        );
+        assert_ne!(
+            service.source_config_digest("app", "secure").await.unwrap(),
+            approved.config_digest
+        );
+        assert_eq!(
+            service
+                .set_endpoint_grant_exact("app", "secure", &approved.config_digest, grant.clone())
+                .await,
+            Err("source config digest changed".to_string())
+        );
+        assert_eq!(
+            service
+                .set_grant_exact("app", "secure", &approved.config_digest, true)
+                .await,
+            Err("source config digest changed".to_string())
+        );
+        let (granted, endpoint) = service.grants_for_test("app", "secure").await.unwrap();
+        assert!(!granted && endpoint.is_none(), "the replacement was granted");
+        // The approved configuration again: granted, with its endpoint grant persisted.
+        service
+            .configure("app", "r3".into(), vec![definition("events")])
+            .await
+            .unwrap();
+        let current = service.source_snapshot("app", "secure").await.unwrap();
+        assert_eq!(current.config_digest, approved.config_digest);
+        service
+            .set_endpoint_grant_exact("app", "secure", &approved.config_digest, grant.clone())
+            .await
+            .unwrap();
+        service
+            .set_grant_exact("app", "secure", &approved.config_digest, true)
+            .await
+            .unwrap();
+        let (granted, endpoint) = service.grants_for_test("app", "secure").await.unwrap();
+        assert!(granted);
+        assert_eq!(endpoint.map(|endpoint| endpoint.origin), Some(grant.origin.clone()));
+        let persisted = service
+            .journal
+            .source_state("app", "secure")
+            .unwrap()
+            .unwrap();
+        assert!(persisted.approved);
+        assert!(persisted
+            .grant
+            .and_then(|grant| grant.endpoint_grant)
+            .is_some());
+        // Removed: nothing to grant.
+        service.unconfigure("app").await.unwrap();
+        assert_eq!(
+            service
+                .set_grant_exact("app", "secure", &approved.config_digest, true)
+                .await,
+            Err("source not configured".to_string())
+        );
+        assert_eq!(
+            service
+                .set_endpoint_grant_exact("app", "secure", &approved.config_digest, grant)
+                .await,
+            Err("source not configured".to_string())
+        );
+        service.shutdown().await;
     }
 }

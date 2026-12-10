@@ -14,8 +14,8 @@
 // The moved code keeps its `crate::...` paths into core through these re-exports.
 pub(crate) use refact_lsp::{
     agentic, app_state, at_commands, call_validation, caps, coordination, ext, file_activity,
-    files_correction, files_in_workspace, llm, postprocessing, review, runtime_settings, subchat,
-    supervision, tool_jobs, worktrees, yaml_configs,
+    files_correction, files_in_workspace, llm, postprocessing, runtime_settings, subchat,
+    supervision, tool_jobs, wiring, worktrees, yaml_configs,
 };
 // Used by test-support code and tests only.
 #[cfg(any(test, feature = "test-support"))]

@@ -262,7 +262,7 @@ impl std::fmt::Display for PrepareError {
     }
 }
 
-pub(crate) struct OptionalSkillCatalog {
+pub struct OptionalSkillCatalog {
     pub message_id: String,
     pub without_catalog: Option<ChatMessage>,
     pub offered: Vec<String>,
@@ -270,7 +270,7 @@ pub(crate) struct OptionalSkillCatalog {
 
 pub struct ChatPrepareOptions {
     pub prepend_system_prompt: bool,
-    pub(crate) pinned_mode_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
+    pub pinned_mode_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
     pub allow_at_commands: bool,
     pub allow_tool_prerun: bool,
     pub supports_tools: bool,
@@ -278,12 +278,12 @@ pub struct ChatPrepareOptions {
     pub parallel_tool_calls: Option<bool>,
     pub cache_control: CacheControl,
     pub append_only_history: bool,
-    pub(crate) delivery_reconciliation: bool,
+    pub delivery_reconciliation: bool,
     pub frozen_request_prefix: Option<FrozenRequestPrefix>,
     pub code_mode_mcp_lazy: bool,
     pub code_mode_engine_restricted: bool,
     pub code_mode_execution_tools: Option<Vec<ToolDesc>>,
-    pub(crate) optional_skill_catalog: Option<OptionalSkillCatalog>,
+    pub optional_skill_catalog: Option<OptionalSkillCatalog>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -481,7 +481,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     };
     let task_meta = ccx.lock().await.task_meta.clone();
     let app = AppState::from_gcx(gcx.clone()).await;
-    crate::review::runs::verify_child_binding(&app, &meta.chat_id).await?;
+    crate::wiring::features::verify_review_child_binding(&app, &meta.chat_id).await?;
     let has_project_scope = app.chat.sessions.committed_session(&meta.chat_id);
     if let Some(session) = has_project_scope {
         let project_owned = {
@@ -489,12 +489,8 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             crate::coordination::scope::session_source_root(&session)
         };
         if let Some(root) = project_owned {
-            if crate::review::service::get_for_chat(root, meta.chat_id.clone())
-                .await
-                .map_err(|error| error.to_string())?
-                .is_some_and(|review| review.current_candidate_id.is_some())
-            {
-                if let Some(receipt) = crate::review::readiness::prepare_readiness(
+            if crate::wiring::features::review_has_candidate(root, &meta.chat_id).await? {
+                if let Some(receipt) = crate::wiring::features::prepare_review_readiness(
                     &app,
                     &meta.chat_id,
                     &meta.request_attempt_id,

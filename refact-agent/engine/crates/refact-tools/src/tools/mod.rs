@@ -7,6 +7,8 @@
 
 // Core's tools and the agent tools.
 pub use refact_agents_rt::tools::*;
+// The tools of review, apps and the scheduler live with their subsystems in refact-features.
+pub use refact_features::tools::{tool_app, tool_review, tool_schedule};
 // Buddy's tools live in `refact-buddy`; the builtin tool factory builds them from there.
 pub use refact_buddy::tools::{
     buddy, tool_buddy_create_draft, tool_buddy_create_issue, tool_buddy_get_context,

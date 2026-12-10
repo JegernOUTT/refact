@@ -9070,12 +9070,12 @@ pub fn start_trajectory_watcher(gcx: Arc<GlobalContext>) {
 }
 
 #[cfg(test)]
-struct TrajectoryWatcherRegistrationGate {
+pub(super) struct TrajectoryWatcherRegistrationGate {
     entered: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
 }
 
-fn spawn_trajectory_watcher(
+pub(super) fn spawn_trajectory_watcher(
     gcx: Arc<GlobalContext>,
     mut ready: Option<tokio::sync::oneshot::Sender<Result<Vec<PathBuf>, String>>>,
     #[cfg(test)] registration_gate: Option<TrajectoryWatcherRegistrationGate>,

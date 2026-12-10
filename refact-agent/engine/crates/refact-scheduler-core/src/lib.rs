@@ -1,4 +1,5 @@
 pub mod automation;
+pub mod automation_approval;
 pub mod cron_expr;
 pub mod jitter;
 pub mod retry;

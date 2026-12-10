@@ -61,6 +61,7 @@ CONFIG_FILES = (
     "refact-agent/engine/crates/refact-agents-rt/Cargo.toml",
     "refact-agent/engine/crates/refact-app/Cargo.toml",
     "refact-agent/engine/crates/refact-buddy/Cargo.toml",
+    "refact-agent/engine/crates/refact-features/Cargo.toml",
     "refact-agent/engine/crates/refact-integrations-rt/Cargo.toml",
     "refact-agent/engine/crates/refact-python-tool/Cargo.toml",
     "refact-agent/engine/crates/refact-server/Cargo.toml",

@@ -31,7 +31,7 @@ use refact_browser::BrowserRuntime;
 use refact_integrations::sessions::IntegrationSession;
 use crate::privacy::PrivacySettings;
 use crate::ext::hooks_runner::HooksConfig;
-use crate::scheduler::SchedulerConfig;
+use refact_core::scheduler_config::SchedulerConfig;
 use crate::voice::SharedVoiceService;
 use crate::yaml_configs::customization_registry::RegistryCacheManager;
 use crate::knowledge_index::KnowledgeIndex;
@@ -512,7 +512,8 @@ pub struct GlobalContext {
     pub exec_registry: Arc<ExecRegistry>,
     pub tool_jobs: Arc<crate::tool_jobs::JobRuntime>,
     pub python_tool: Arc<crate::python_tool::PythonToolRuntime>,
-    pub review_readiness: Arc<crate::review::readiness::ReadinessRegistry>,
+    /// State of the subsystems in crates above this one (see `crate::wiring::slots`).
+    pub slots: crate::wiring::slots::Slots,
     pub card_verifier_tasks: Arc<AMutex<tokio::task::JoinSet<()>>>,
     pub card_verifiers_shutting_down: AtomicBool,
     pub(crate) card_verifier_shutdown: CancellationToken,
@@ -611,7 +612,6 @@ pub struct GlobalContext {
     pub teams: crate::coordination::teams::TeamRegistry,
     pub broadcast_limits: crate::coordination::broadcast::BroadcastLimiter,
     pub wait_graph: refact_work_core::WaitRegistry,
-    pub apps: Arc<crate::apps::AppRuntimes>,
     pub scheduler_config: SchedulerConfig,
     pub hooks_config: HooksConfig,
     pub preamble_cache: crate::chat::preamble_cache::PreambleCache,
@@ -655,7 +655,6 @@ impl GlobalContext {
                 ask_shutdown_sender: self.ask_shutdown_sender.clone(),
                 exec_registry: self.exec_registry.clone(),
                 tool_jobs: self.tool_jobs.clone(),
-                review_readiness: self.review_readiness.clone(),
             },
             paths: PathServices {
                 cache_dir: self.cache_dir.clone(),
@@ -1652,7 +1651,7 @@ pub async fn create_global_context(
             crate::tool_jobs::RESULT_RETENTION_BYTES,
         ),
         python_tool: Arc::new(Default::default()),
-        review_readiness: Arc::new(Default::default()),
+        slots: Default::default(),
         card_verifier_tasks: Arc::new(AMutex::new(tokio::task::JoinSet::new())),
         card_verifiers_shutting_down: AtomicBool::new(false),
         card_verifier_shutdown: CancellationToken::new(),
@@ -1757,7 +1756,6 @@ pub async fn create_global_context(
         teams: Default::default(),
         broadcast_limits: Default::default(),
         wait_graph: Default::default(),
-        apps: Arc::new(Default::default()),
         scheduler_config,
         hooks_config,
         preamble_cache: Default::default(),
@@ -2471,7 +2469,7 @@ pub mod tests {
             ),
             ..Default::default()
         }),
-        review_readiness: Arc::new(Default::default()),
+        slots: Default::default(),
             card_verifier_tasks: Arc::new(AMutex::new(tokio::task::JoinSet::new())),
             card_verifiers_shutting_down: AtomicBool::new(false),
             card_verifier_shutdown: CancellationToken::new(),
@@ -2580,7 +2578,6 @@ pub mod tests {
             teams: Default::default(),
             broadcast_limits: Default::default(),
             wait_graph: Default::default(),
-        apps: Arc::new(Default::default()),
             scheduler_config: SchedulerConfig::default(),
             hooks_config: HooksConfig::default(),
             preamble_cache: Default::default(),

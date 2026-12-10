@@ -30,31 +30,6 @@ async fn exec_output_spills_into_the_test_context_cache() {
     assert!(log.is_file(), "{}", log.display());
 }
 
-/// A test process keeps private automation runtime state under its temporary root. Off Unix the
-/// private runtime fails closed instead (`scheduler::tests::non_unix_durable_project_store_fails_closed_without_private_runtime`).
-#[cfg(unix)]
-#[tokio::test]
-async fn automation_runtime_stays_under_the_test_process_root() {
-    let gcx = crate::global_context::tests::make_test_gcx().await;
-    let project = crate::test_paths::tempdir();
-    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.path().to_path_buf()];
-    crate::scheduler::automation_runtime::execution_owner(&gcx)
-        .await
-        .unwrap();
-    let journal = refact_scheduler_core::automation::journal_path(project.path()).unwrap();
-    assert!(journal.is_file(), "{}", journal.display());
-    // The runtime base is canonical; the process root is spelled as the temporary directory is,
-    // which can be a symlink (macOS `/var` -> `/private/var`).
-    let journal = dunce::canonicalize(&journal).unwrap();
-    let root = dunce::canonicalize(crate::test_tmp::process_root()).unwrap();
-    assert!(
-        journal.starts_with(&root),
-        "{} is outside {}",
-        journal.display(),
-        root.display()
-    );
-}
-
 #[cfg(unix)]
 fn entries_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
@@ -229,19 +204,24 @@ fn guard_snapshot_does_not_wait_for_a_busy_drain() {
 }
 
 /// Runs each fixture in a fresh child test process whose HOME is an empty directory: nothing may
-/// appear there. One process per fixture, so no fixture runs with test state (such as an activated
-/// test mode) that another fixture set up first.
+/// appear there. The scheduler's fixtures moved into `refact-features` with the scheduler; its lib
+/// tests run them under the same guard (`relocated_tests::home_isolation`).
 #[cfg(unix)]
 #[test]
 fn fixtures_leave_an_empty_home_untouched() {
-    const FIXTURES: [&str; 3] = [
+    assert_fixtures_leave_an_empty_home_untouched(&[
         "home_isolation_tests::exec_output_spills_into_the_test_context_cache",
-        "home_isolation_tests::automation_runtime_stays_under_the_test_process_root",
-        // Opens a durable store directly, without a test context.
-        "scheduler::tests::durable_store_open_signals_automation_change_only_for_a_legacy_import",
-    ];
+    ]);
+}
+
+/// Runs each of `fixtures`, tests of the calling test binary, in a fresh child process of that
+/// binary whose HOME is an empty directory: nothing may appear there. One process per fixture, so
+/// no fixture runs with test state (such as an activated test mode) that another fixture set up
+/// first.
+#[cfg(unix)]
+pub fn assert_fixtures_leave_an_empty_home_untouched(fixtures: &[&str]) {
     let real_home = home::home_dir().expect("the test runner has a home directory");
-    for fixture in FIXTURES {
+    for &fixture in fixtures {
         let home = tempfile::tempdir().unwrap();
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command

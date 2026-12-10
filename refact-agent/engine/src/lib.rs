@@ -35,7 +35,6 @@ pub mod fuzzy_search;
 
 pub mod agents;
 pub mod app_state;
-pub mod apps;
 pub mod background_tasks;
 pub mod browser_settings;
 pub mod cache_maintenance;
@@ -67,9 +66,7 @@ pub mod indexing_routing;
 
 pub mod codegraph;
 pub mod postprocessing;
-pub mod review;
 pub mod runtime_config;
-pub mod scheduler;
 pub mod scratchpad_abstract;
 pub mod scratchpads;
 pub mod self_exec;
@@ -125,7 +122,8 @@ pub mod test_paths;
 #[cfg(any(test, feature = "bench", feature = "test-support"))]
 pub mod test_tmp;
 
-#[cfg(test)]
-mod home_isolation_tests;
+/// Also the guard `refact-features`' lib tests run their fixtures under.
+#[cfg(any(test, feature = "test-support"))]
+pub mod home_isolation_tests;
 
 pub mod python_tool;

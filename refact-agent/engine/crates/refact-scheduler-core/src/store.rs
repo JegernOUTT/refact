@@ -69,6 +69,27 @@ impl InMemoryCronStore {
     }
 }
 
+static SESSION_CRON_STORE: OnceLock<Arc<InMemoryCronStore>> = OnceLock::new();
+static RUNNER_CHANGE_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
+
+/// The process-wide store of session (non-durable) schedules.
+pub fn session_cron_store() -> Arc<dyn CronStore> {
+    SESSION_CRON_STORE
+        .get_or_init(|| Arc::new(InMemoryCronStore::new()))
+        .clone()
+}
+
+/// Wakes every cron runner and watcher after a schedule change outside a store's own notify.
+pub fn runner_change_notify() -> Arc<Notify> {
+    RUNNER_CHANGE_NOTIFY
+        .get_or_init(|| Arc::new(Notify::new()))
+        .clone()
+}
+
+pub fn notify_runner_change() {
+    runner_change_notify().notify_waiters();
+}
+
 #[async_trait]
 impl CronStore for InMemoryCronStore {
     async fn add(&self, job: Job) -> Result<(), String> {

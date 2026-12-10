@@ -34,6 +34,12 @@ pub use generation::{
     ProviderGovernance,
 };
 pub use generation::effective_generation_model;
+// The review tests that moved to refact-features drive these directly.
+#[cfg(any(test, feature = "test-support"))]
+pub use generation::{
+    append_prepared_context, gather_review_context, prepare_review_context_at_boundary,
+    test_support as generation_test_support,
+};
 pub mod live_diagnostics;
 pub(crate) use generation::{length_stop_continue_instruction, LengthStopKind};
 pub use generation::{normalize_stop_reason, NormalizedStopReason};

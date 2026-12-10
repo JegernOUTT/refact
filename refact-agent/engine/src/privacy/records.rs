@@ -19,7 +19,7 @@ pub fn provider_destination(model_id: &str) -> Destination {
     }
 }
 
-pub(crate) fn record_path_candidates_with_workspaces(
+pub fn record_path_candidates_with_workspaces(
     gcx: &GlobalContext,
     path: &Path,
     mappings: &[RegisteredWorktreePathMapping],

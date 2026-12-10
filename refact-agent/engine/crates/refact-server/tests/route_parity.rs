@@ -2,7 +2,7 @@
 //! (main 69323bfab): every path routed there is routed here with the same methods, and every
 //! candidate path that was not routed is still not routed. The table is in `route_table_base.tsv`.
 //! Fully installed means every crate that registers routes, in a real binary's order: the
-//! integrations runtime, Buddy and this crate.
+//! integrations runtime, review/apps/scheduler (refact-features), Buddy and this crate.
 //!
 //! Scope: path and method classification only. Each of the 1,974 rows (435 routed, 1,539 falling
 //! back to 404) is probed with TRACE, which no route serves, and compared on the fallback, the status
@@ -54,6 +54,7 @@ async fn the_installed_router_serves_the_route_table_of_the_engine_before_the_sp
     // refact-app's binaries install these route-registering crates in this order, and
     // `wiring::http` applies the registered extensions in registration order.
     refact_integrations_rt::install();
+    refact_features::install();
     refact_buddy::install();
     refact_server::install();
     let dir = tempfile::tempdir().unwrap();
