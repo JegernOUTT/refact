@@ -229,6 +229,27 @@ impl Engine {
         }
     }
 
+    /// The server detail once its session is no longer connecting: a reload (such as a logout's)
+    /// starts a new session as `connecting`, with no auth status yet, and only its probe decides
+    /// the status a client then sees.
+    async fn settled_detail(&self, config: &str) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let detail = self.detail(config).await;
+            if !matches!(
+                detail["status"]["status"].as_str(),
+                Some("connecting" | "reconnecting")
+            ) {
+                return detail;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{config} did not finish connecting: {detail}"
+            );
+            sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     async fn detail(&self, config: &str) -> Value {
         let response = self
             .post("/v1/mcp/server/detail", json!({"config_path": config}))

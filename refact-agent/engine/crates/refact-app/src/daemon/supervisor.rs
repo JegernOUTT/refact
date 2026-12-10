@@ -1938,6 +1938,10 @@ impl Supervisor {
         } else {
             record.info.state = WorkerState::Stopped;
         }
+        // The exit already stopped the feed, which woke readiness waiters while the state still
+        // said `Starting`; one that looked then must be woken again by the state the exit settled
+        // on, or it sleeps until the readiness timeout.
+        slot.notify_readiness();
         (record.info.clone(), delay.filter(|_| wants_alive))
     }
 
@@ -2794,6 +2798,55 @@ mod tests {
         assert!(exists);
         assert_eq!(error, None);
         assert_eq!(lines, ["output before tracing", "tracing [REDACTED]"]);
+    }
+
+    /// The crash that ends a crash loop is the waiters' last state change. The exit stops the feed
+    /// (waking waiters) a moment before it records the crash; a waiter that read the state in
+    /// between, still `Starting`, used to sleep until the readiness timeout and report that
+    /// instead of the crash.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_readiness_waiter_sees_the_crash_that_ends_a_crash_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::new(
+            EventBus::new(dir.path().join("events.jsonl")),
+            dir.path().join("daemon"),
+            0,
+        );
+        let slot = supervisor.slot_for("crash-loop").await;
+        {
+            let mut record = slot.record.lock().await;
+            record.generation = 7;
+            record.info.state = WorkerState::Starting;
+            let now = now_ms();
+            for _ in 0..5 {
+                push_crash(&mut record.crash_history, now);
+            }
+        }
+        let waiter = tokio::spawn({
+            let supervisor = supervisor.clone();
+            async move { supervisor.wait_for_ready_state("crash-loop").await }
+        });
+        // The waiter reads `Starting` and waits, as one woken by the feed stopping would.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let (info, delay) = supervisor
+            .record_unexpected_exit(
+                &slot,
+                "crash-loop",
+                7,
+                Some(1),
+                "worker exited before readiness".to_string(),
+            )
+            .await;
+        assert_eq!(info.state, WorkerState::Crashed);
+        assert_eq!(delay, None);
+        // On the paused clock a waiter nobody wakes reaches its readiness timeout at once.
+        let error = waiter.await.unwrap().unwrap_err();
+        assert!(
+            error.contains("worker exited before readiness"),
+            "the waiter did not see the crash: {error}"
+        );
     }
 
     #[test]

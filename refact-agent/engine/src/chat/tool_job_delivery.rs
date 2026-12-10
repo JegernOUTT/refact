@@ -230,10 +230,10 @@ pub(crate) mod tests {
         BEFORE_FINAL_AUDIT.with(|hook| hook.borrow_mut().take())
     }
 
-    /// How long a parked audit waits before the gate releases it by itself: longer than
-    /// [`WATCHDOG`], so a step that wrongly waits for a parked audit fails by the watchdog first
-    /// instead of passing once the gate let the audit go.
-    const AUDIT_GATE_SELF_RELEASE: Duration = Duration::from_secs(300);
+    /// How long a test gate holds a worker or thread before letting it go by itself: longer than
+    /// [`WATCHDOG`], so a step that wrongly waits for a gated worker fails by the watchdog first,
+    /// and a slow step between parking and release does not make the gate give up.
+    const GATE_SELF_RELEASE: Duration = Duration::from_secs(300);
 
     /// Parks every final landing audit, not only the first, until released.
     #[derive(Default)]
@@ -253,7 +253,7 @@ pub(crate) mod tests {
             let released = self.released.lock().unwrap();
             let (released, wait) = self
                 .changed
-                .wait_timeout_while(released, AUDIT_GATE_SELF_RELEASE, |released| !*released)
+                .wait_timeout_while(released, GATE_SELF_RELEASE, |released| !*released)
                 .unwrap();
             drop(released);
             if wait.timed_out() {
@@ -1968,7 +1968,7 @@ pub(crate) mod tests {
         let (release, release_rx) = std::sync::mpsc::channel();
         METADATA_WORKER.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
             entered.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            release_rx.recv_timeout(GATE_SELF_RELEASE).unwrap();
         })));
         let inspect = checked_snapshot(&app, chat, &receipt.job_id);
         tokio::pin!(inspect);
@@ -2021,7 +2021,7 @@ pub(crate) mod tests {
             acquire_rx.recv().unwrap();
             let _held = gcx.documents_state.workspace_folders.lock().unwrap();
             acquired.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            release_rx.recv_timeout(GATE_SELF_RELEASE).unwrap();
         });
         // Release after checked_snapshot returns but before HTTP reauthorization reads roots.
         let release = Rc::new(RefCell::new(Some(release)));
@@ -2031,7 +2031,7 @@ pub(crate) mod tests {
         })));
         METADATA_BOUNDARY.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
             acquire.send(()).unwrap();
-            acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            acquired_rx.recv_timeout(WATCHDOG).unwrap();
         })));
         let router = crate::http::routers::v1::tool_jobs::router().with_state(app.clone());
         let uri = format!("/chats/{chat}/tool-jobs/{}/result", receipt.job_id);
@@ -2267,7 +2267,7 @@ pub(crate) mod tests {
         BEFORE_FINAL_AUDIT.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
                 entered.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                release_rx.recv_timeout(GATE_SELF_RELEASE).unwrap();
             }));
         });
         let landed = count_landing_stage("appended");
@@ -2340,7 +2340,7 @@ pub(crate) mod tests {
         let (release, release_rx) = std::sync::mpsc::channel::<()>();
         let worker: Box<dyn FnOnce() + Send> = Box::new(move || {
             entered.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            release_rx.recv_timeout(GATE_SELF_RELEASE).unwrap();
         });
         let slot = if metadata {
             &METADATA_WORKER
@@ -2629,7 +2629,7 @@ pub(crate) mod tests {
             *slot.borrow_mut() = Some(Box::new(move || {
                 worker_entered.send(()).unwrap();
                 worker_release_rx
-                    .recv_timeout(Duration::from_secs(10))
+                    .recv_timeout(GATE_SELF_RELEASE)
                     .unwrap();
             }))
         });
@@ -2684,12 +2684,12 @@ pub(crate) mod tests {
             let mut roots = gcx.documents_state.workspace_folders.lock().unwrap();
             roots.clear();
             acquired.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            release_rx.recv_timeout(GATE_SELF_RELEASE).unwrap();
         });
         METADATA_BOUNDARY.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move || {
                 acquire.send(()).unwrap();
-                acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                acquired_rx.recv_timeout(WATCHDOG).unwrap();
             }))
         });
         // Accepted residual: the writer has not published the detach yet, so the
@@ -4944,7 +4944,7 @@ pub(crate) mod tests {
             BEFORE_FINAL_AUDIT.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move || {
                     entered.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    release_rx.recv_timeout(GATE_SELF_RELEASE).unwrap();
                 }));
             });
 
@@ -5078,7 +5078,7 @@ pub(crate) mod tests {
             BEFORE_FINAL_AUDIT.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move || {
                     entered_tx.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    release_rx.recv_timeout(GATE_SELF_RELEASE).unwrap();
                 }));
             });
             let ((), ()) = tokio::join!(land_deferred_jobs(&app, &session), async {
@@ -5184,7 +5184,7 @@ pub(crate) mod tests {
                 if stage == "compared" {
                     start.wait();
                     assert!(
-                        probe_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                        probe_rx.recv_timeout(WATCHDOG).unwrap(),
                         "reload writer must be excluded after final comparison"
                     );
                 } else if stage == "appended" {
@@ -5253,7 +5253,7 @@ pub(crate) mod tests {
             *slot.borrow_mut() = Some(Box::new(move |stage, session| {
                 if stage == "compared" {
                     start.wait();
-                    assert!(probe_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+                    assert!(probe_rx.recv_timeout(WATCHDOG).unwrap());
                 } else if stage == "appended" {
                     assert!(matches!(
                         append_cache.try_write(),
@@ -5382,7 +5382,7 @@ pub(crate) mod tests {
             *hook.borrow_mut() = Some(Box::new(move |stage, session| {
                 if stage == "compared" {
                     start.wait();
-                    assert!(probe_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+                    assert!(probe_rx.recv_timeout(WATCHDOG).unwrap());
                 } else if stage == "appended" {
                     assert!(append_registry.config_writer_blocked_for_test());
                     assert_eq!(session.messages.len(), 3);
