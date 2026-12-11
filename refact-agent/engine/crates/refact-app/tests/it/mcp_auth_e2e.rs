@@ -93,7 +93,7 @@ impl Engine {
         refact_lsp::test_mode::isolate_private_runtime();
         let workspace = dirs.path().join("workspace");
         let config = dirs.path().join(".config/refact");
-        std::fs::create_dir_all(workspace.join(".refact/integrations.d")).unwrap();
+        std::fs::create_dir_all(workspace.join(".refact").join("integrations.d")).unwrap();
         std::fs::create_dir_all(config.join("integrations.d")).unwrap();
         let mut cmd = CommandLine::from_iter_safe([
             "mcp-auth-e2e",
@@ -148,9 +148,12 @@ impl Engine {
     }
 
     fn config(&self, name: &str) -> String {
-        self.dirs
-            .path()
-            .join("workspace/.refact/integrations.d")
+        // Discovery uses native paths under the canonical workspace root; MCP routes
+        // use that exact string as the admission key. The YAML may not exist yet.
+        dunce::canonicalize(self.dirs.path().join("workspace"))
+            .unwrap()
+            .join(".refact")
+            .join("integrations.d")
             .join(format!("{name}.yaml"))
             .to_str()
             .unwrap()
