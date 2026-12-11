@@ -47,6 +47,8 @@ pub(crate) async fn subscribe(app: &crate::app_state::AppState, keys: Vec<TopicK
     conn
 }
 
+// Its users drive a running app runtime, which only Unix starts.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) async fn subscribe_view(
     app: &crate::app_state::AppState,
     chat_id: Option<&str>,
