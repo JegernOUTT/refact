@@ -1,4 +1,4 @@
-import { X } from "lucide-react";
+import { LayoutGrid, MessageSquare, Send, Users, X } from "lucide-react";
 import { describe, expect, it } from "vitest";
 import { render, within } from "../../../utils/test-utils";
 import { Avatar } from "../../ui";
@@ -481,7 +481,6 @@ const gallery: CaseExpectation[] = [
         },
       ]),
     ],
-    unrendered: ["send icon on each row"],
   },
   {
     id: "spawn_agent",
@@ -580,11 +579,6 @@ const gallery: CaseExpectation[] = [
         },
       ]),
     ],
-    unrendered: [
-      "avatar seeded by lark-55",
-      "avatar seeded by vale-38",
-      "avatar seeded by rush-71",
-    ],
   },
   {
     id: "task_questions_list",
@@ -604,7 +598,6 @@ const gallery: CaseExpectation[] = [
         },
       ]),
     ],
-    unrendered: ["msg icon on each row"],
   },
   {
     id: "board_discover",
@@ -619,7 +612,6 @@ const gallery: CaseExpectation[] = [
         },
       ]),
     ],
-    unrendered: ["grid icon on each row"],
   },
   {
     id: "chats.mail · note",
@@ -770,6 +762,12 @@ const iconToneClass: Record<Tone, string> = {
   muted: iconStyles["tone-muted"],
   warn: iconStyles["tone-warning"],
   success: iconStyles["tone-success"],
+};
+
+const rowIconClass: Record<NonNullable<RowExpectation["icon"]>, string> = {
+  send: "lucide-send",
+  msg: "lucide-message-square",
+  grid: "lucide-layout-grid",
 };
 
 const badgeTones = [
@@ -958,11 +956,43 @@ function expectRowStatus(
   expect(badge.textContent).toBe(expected.text);
 }
 
-function expectRow(
-  item: HTMLElement,
-  expected: RowExpectation,
-  limits: readonly string[],
-) {
+function expectRowLeading(item: HTMLElement, expected: RowExpectation) {
+  const slots = Array.from(item.querySelectorAll(`.${listRowStyles.leading}`));
+  const avatars = Array.from(item.querySelectorAll(`.${avatarStyles.avatar}`));
+  expect(item.querySelectorAll("svg.lucide")).toHaveLength(
+    (expected.icon === undefined ? 0 : 1) +
+      (expected.status?.check === true ? 1 : 0),
+  );
+  if (expected.icon === undefined && expected.avatar === undefined) {
+    expect(slots).toHaveLength(0);
+    expect(avatars).toHaveLength(0);
+    return;
+  }
+  expect(slots).toHaveLength(1);
+  expect(slots[0].children).toHaveLength(1);
+  const visual = slots[0].children[0];
+  if (expected.icon !== undefined) {
+    expect(avatars).toHaveLength(0);
+    expect(visual.tagName.toLowerCase()).toBe("svg");
+    expect(visual).toHaveClass(
+      "lucide",
+      rowIconClass[expected.icon],
+      iconToneClass.muted,
+    );
+    expect(visual).toHaveAttribute("aria-hidden", "true");
+    expect(visual).not.toHaveAttribute("aria-label");
+    return;
+  }
+  expect(avatars).toEqual([visual]);
+  expect(visual).toHaveClass(avatarStyles.agent);
+  expect(visual).toHaveAttribute("aria-hidden", "true");
+  const expectedArt =
+    expected.avatar === undefined ? null : seededArt(expected.avatar);
+  expect(expectedArt).not.toBeNull();
+  expect(artOf(visual)).toBe(expectedArt);
+}
+
+function expectRow(item: HTMLElement, expected: RowExpectation) {
   const title = only(item, `.${listRowStyles.title}`);
   expect(title.textContent).toBe(expected.name);
   expect(title).toBeVisible();
@@ -976,27 +1006,13 @@ function expectRow(
   if (expected.status !== undefined) {
     expectRowStatus(badges[0], expected.status);
   }
-  const avatars = item.querySelectorAll(`.${avatarStyles.avatar}`);
-  expect(avatars).toHaveLength(expected.avatar === undefined ? 0 : 1);
-  if (expected.avatar !== undefined) {
-    expectAvatar(avatars[0], expected.avatar, limits);
-  }
-  if (
-    expected.icon !== undefined &&
-    item.querySelector("svg.lucide") === null
-  ) {
-    expect(limits).toContain(`${expected.icon} icon on each row`);
-  }
+  expectRowLeading(item, expected);
   expect(item.textContent).toBe(
     `${expected.name}${expected.secondary}${expected.status?.text ?? ""}`,
   );
 }
 
-function expectCard(
-  part: Element,
-  expected: CardExpectation,
-  limits: readonly string[],
-) {
+function expectCard(part: Element, expected: CardExpectation) {
   const header = only(part, `.${dialogStyles.header}`);
   const heading = within(header as HTMLElement).getByText(expected.heading);
   expect(heading).toBeVisible();
@@ -1010,7 +1026,7 @@ function expectCard(
   ).toEqual([expected.via]);
   const items = within(list).getAllByRole("listitem");
   expect(items).toHaveLength(expected.rows.length);
-  items.forEach((item, index) => expectRow(item, expected.rows[index], limits));
+  items.forEach((item, index) => expectRow(item, expected.rows[index]));
 }
 
 function expectGallery(container: HTMLElement, expected: CaseExpectation) {
@@ -1025,7 +1041,7 @@ function expectGallery(container: HTMLElement, expected: CaseExpectation) {
     const dialog = expected.dialogs[index];
     if (dialog.shape === "bubble") expectBubble(part, dialog, limits);
     else if (dialog.shape === "note") expectNote(part, dialog, limits);
-    else expectCard(part, dialog, limits);
+    else expectCard(part, dialog);
   });
 }
 
@@ -1644,27 +1660,168 @@ describe("AgentDialog gallery checks", () => {
     ).toThrow();
   });
 
-  it("rejects row avatars seeded by the wrong name when not recorded", () => {
-    const limits = expectationFor("check_agents").unrendered?.filter(
-      (limit) => !limit.startsWith("avatar seeded by"),
-    );
+  it.each<[string, Partial<AgentDialogCardRow>]>([
+    ["its composite title", { avatar: true }],
+    ["its card id", { avatar: { seed: "T-3" } }],
+    ["another row's alias", { avatar: { seed: "vale-38" } }],
+    ["no avatar", { avatar: false }],
+    ["an icon in place of its avatar", { avatar: false, icon: Users }],
+  ])("rejects the first check_agents avatar seeded by %s", (_case, change) => {
+    const dialog = cardOf("check_agents");
+    const changed = [
+      {
+        ...dialog,
+        rows: dialog.rows.map((row, at) =>
+          at === 0 ? { ...row, ...change } : row,
+        ),
+      },
+    ];
+    const limits = ["avatar seeded by lark-55"];
+    expect(checks("check_agents", changed)).toThrow();
     expect(
       checks(
         "check_agents",
-        galleryCase("check_agents").dialogs,
+        changed,
         { unrendered: limits },
         { unrendered: limits },
       ),
     ).toThrow();
   });
 
-  it("rejects missing row icons that are not recorded", () => {
+  it.each([
+    ["agent_mailbox", "send"],
+    ["task_questions_list", "msg"],
+    ["board_discover", "grid"],
+  ])("rejects %s rows without their %s icon, recorded or not", (id, icon) => {
+    const dialog = cardOf(id);
+    const plain = [
+      { ...dialog, rows: dialog.rows.map((row) => ({ ...row, icon: null })) },
+    ];
+    const limits = [`${icon} icon on each row`];
+    expect(checks(id, plain)).toThrow();
     expect(
-      checks(
+      checks(id, plain, { unrendered: limits }, { unrendered: limits }),
+    ).toThrow();
+  });
+
+  it.each([
+    ["agent_mailbox", MessageSquare],
+    ["task_questions_list", LayoutGrid],
+    ["board_discover", Send],
+  ])("rejects %s rows drawing the wrong icon", (id, icon) => {
+    const dialog = cardOf(id);
+    expect(
+      checks(id, [
+        { ...dialog, rows: dialog.rows.map((row) => ({ ...row, icon })) },
+      ]),
+    ).toThrow();
+  });
+
+  it("rejects row icons moved out of the leading slot", () => {
+    const container = renderDialogs(
+      "agent_mailbox",
+      galleryCase("agent_mailbox").dialogs,
+    );
+    for (const item of within(container).getAllByRole("listitem")) {
+      const slot = only(item, `.${listRowStyles.leading}`);
+      const icon = only(slot, "svg.lucide-send");
+      only(item, `.${listRowStyles.title}`).append(icon);
+      slot.remove();
+      expect(item.querySelector("svg.lucide-send")).not.toBeNull();
+    }
+    expect(() =>
+      expectCase(
+        container,
+        galleryCase("agent_mailbox"),
+        expectationFor("agent_mailbox"),
+      ),
+    ).toThrow();
+  });
+
+  it("rejects a status check standing in for a missing row icon", () => {
+    const dialog = cardOf("board_discover");
+    const [expected] = expectationFor("board_discover").dialogs;
+    if (expected.shape !== "card") throw new Error("board_discover is a card");
+    const withDone = {
+      dialogs: [
+        {
+          ...expected,
+          rows: expected.rows.map((row) => ({
+            ...row,
+            status: {
+              text: "Done",
+              tone: "success" as const,
+              check: true as const,
+            },
+          })),
+        },
+      ],
+    };
+    const done = (icon: typeof LayoutGrid | null) => [
+      {
+        ...dialog,
+        rows: dialog.rows.map((row) => ({
+          ...row,
+          status: "Done",
+          statusTone: "success" as const,
+          statusCheck: true,
+          icon,
+        })),
+      },
+    ];
+    expect(
+      checks("board_discover", done(LayoutGrid), {}, withDone),
+    ).not.toThrow();
+    expect(checks("board_discover", done(null), {}, withDone)).toThrow();
+  });
+
+  it("rejects a row icon that is not decorative or not muted", () => {
+    const changes = [
+      (icon: Element) => icon.removeAttribute("aria-hidden"),
+      (icon: Element) => icon.setAttribute("aria-label", "Sent"),
+      (icon: Element) =>
+        icon.classList.replace(
+          iconStyles["tone-muted"],
+          iconStyles["tone-accent"],
+        ),
+    ];
+    for (const change of changes) {
+      const container = renderDialogs(
         "agent_mailbox",
         galleryCase("agent_mailbox").dialogs,
-        { unrendered: [] },
-        { unrendered: [] },
+      );
+      const icon = container.querySelector(`.${listRowStyles.leading} svg`);
+      expect(icon).not.toBeNull();
+      if (icon !== null) change(icon);
+      expect(() =>
+        expectCase(
+          container,
+          galleryCase("agent_mailbox"),
+          expectationFor("agent_mailbox"),
+        ),
+      ).toThrow();
+    }
+  });
+
+  it("rejects a row that draws an icon beside its avatar", () => {
+    const container = renderDialogs(
+      "agent_status",
+      galleryCase("agent_status").dialogs,
+    );
+    const icons = renderDialogs(
+      "agent_mailbox",
+      galleryCase("agent_mailbox").dialogs,
+    );
+    const icon = icons.querySelector(`.${listRowStyles.leading} svg`);
+    expect(icon).not.toBeNull();
+    if (icon !== null) {
+      only(container, `.${listRowStyles.leading}`).append(icon);
+    }
+    expect(() =>
+      expectCase(
+        container,
+        galleryCase("agent_status"),
+        expectationFor("agent_status"),
       ),
     ).toThrow();
   });

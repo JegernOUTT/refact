@@ -25,7 +25,8 @@ export type AgentDialogCardRow = {
   status?: string | null;
   statusTone?: AgentDialogStatusTone | null;
   statusCheck?: boolean;
-  avatar?: boolean;
+  avatar?: boolean | { seed: string };
+  icon?: LucideIcon | null;
 };
 
 export type AgentDialogCardProps = {
@@ -59,6 +60,20 @@ const Note: React.FC<AgentDialogNoteProps> = ({ icon, text, via }) => (
   </div>
 );
 
+function avatarSeed(row: AgentDialogCardRow, name: string): string | null {
+  if (row.avatar === true) return name;
+  if (typeof row.avatar === "object") return nonBlank(row.avatar.seed) ?? name;
+  return null;
+}
+
+function rowLeading(row: AgentDialogCardRow, name: string): React.ReactNode {
+  const seed = avatarSeed(row, name);
+  if (seed !== null) {
+    return <Avatar name={seed} kind="agent" size="xs" decorative />;
+  }
+  return row.icon ? <Icon icon={row.icon} size="sm" tone="muted" /> : undefined;
+}
+
 const CardRow: React.FC<{ row: AgentDialogCardRow }> = ({ row }) => {
   const name = nonBlank(row.name) ?? row.id;
   const secondary = nonBlank(row.secondary);
@@ -67,11 +82,7 @@ const CardRow: React.FC<{ row: AgentDialogCardRow }> = ({ row }) => {
   return (
     <li className={styles.item}>
       <ListRow
-        leading={
-          row.avatar === true ? (
-            <Avatar name={name} kind="agent" size="xs" decorative />
-          ) : undefined
-        }
+        leading={rowLeading(row, name)}
         title={name}
         subtitle={secondary ?? undefined}
         trailing={

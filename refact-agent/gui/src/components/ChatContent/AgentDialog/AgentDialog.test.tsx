@@ -1,11 +1,12 @@
 import type { ReactElement } from "react";
 import { describe, expect, it } from "vitest";
-import { Send, Users } from "lucide-react";
+import { LayoutGrid, MessageSquare, Send, Users } from "lucide-react";
 import { render, screen, within } from "../../../utils/test-utils";
 import { Avatar } from "../../ui";
 import avatarStyles from "../../ui/Avatar/Avatar.module.css";
 import badgeStyles from "../../ui/Badge/Badge.module.css";
 import iconStyles from "../../ui/Icon/Icon.module.css";
+import listRowStyles from "../../ui/ListRow/ListRow.module.css";
 import {
   AgentDialog,
   type AgentDialogCardProps,
@@ -280,6 +281,161 @@ describe("AgentDialog card", () => {
       expect(avatar).toHaveAttribute("aria-hidden", "true");
     }
     expect(screen.queryByRole("img")).toBeNull();
+  });
+
+  it("seeds row avatars by their recorded seeds and keeps the visible titles", () => {
+    const list = renderCard({
+      rows: [
+        {
+          id: "T-3",
+          name: "T-3 · lark-55",
+          status: "Done",
+          avatar: { seed: "lark-55" },
+        },
+        { id: "T-4", name: "T-4 · vale-38", avatar: { seed: "vale-38" } },
+        { id: "T-5", name: null, avatar: { seed: "rush-71" } },
+      ],
+    });
+    const items = within(list).getAllByRole("listitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "T-3 · lark-55Done",
+      "T-4 · vale-38",
+      "T-5",
+    ]);
+    expect(items.map(artIn)).toEqual([
+      [agentArt("lark-55")],
+      [agentArt("vale-38")],
+      [agentArt("rush-71")],
+    ]);
+    expect(agentArt("lark-55")).not.toBe(agentArt("T-3 · lark-55"));
+    expect(agentArt("lark-55")).not.toBe(agentArt("vale-38"));
+    expect(agentArt("rush-71")).not.toBe(agentArt("T-5"));
+    for (const avatar of avatarsIn(list)) {
+      expect(avatar).toHaveClass(avatarStyles.agent);
+      expect(avatar).toHaveAttribute("aria-hidden", "true");
+    }
+    expect(screen.queryByRole("img")).toBeNull();
+  });
+
+  it("seeds by the visible title or id, never an alias inside it, without a recorded seed", () => {
+    const list = renderCard({
+      rows: [
+        { id: "T-3", name: "T-3 · lark-55", avatar: true },
+        { id: "T-4", name: "T-4 · vale-38", avatar: { seed: "  " } },
+        { id: "T-5", name: null, avatar: { seed: "" } },
+      ],
+    });
+    const items = within(list).getAllByRole("listitem");
+    expect(items.map(artIn)).toEqual([
+      [agentArt("T-3 · lark-55")],
+      [agentArt("T-4 · vale-38")],
+      [agentArt("T-5")],
+    ]);
+    expect(agentArt("T-3 · lark-55")).not.toBe(agentArt("lark-55"));
+    expect(agentArt("T-4 · vale-38")).not.toBe(agentArt("vale-38"));
+  });
+
+  it("draws a given row icon as the only, decorative leading visual", () => {
+    const list = renderCard({
+      heading: "Mailbox",
+      rows: [
+        {
+          id: "mail-1",
+          name: "→ otter-41",
+          secondary: "Message · delivered",
+          icon: Send,
+        },
+        {
+          id: "q-1",
+          name: "T-3",
+          secondary: "Question · open",
+          status: "Done",
+          statusTone: "success",
+          statusCheck: true,
+          icon: MessageSquare,
+        },
+      ],
+    });
+    const items = within(list).getAllByRole("listitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "→ otter-41Message · delivered",
+      "T-3Question · openDone",
+    ]);
+    items.forEach((item, index) => {
+      const slots = item.querySelectorAll(`.${listRowStyles.leading}`);
+      expect(slots).toHaveLength(1);
+      expect(slots[0].children).toHaveLength(1);
+      const icon = slots[0].children[0];
+      expect(icon).toHaveClass(
+        ["lucide-send", "lucide-message-square"][index],
+        iconStyles["tone-muted"],
+      );
+      expect(icon).toHaveAttribute("aria-hidden", "true");
+      expect(icon).not.toHaveAttribute("aria-label");
+      expect(avatarsIn(item)).toHaveLength(0);
+    });
+    const check = items[1].querySelector(`.${badgeStyles.badge} svg`);
+    expect(check).toHaveClass("lucide-check");
+    expect(items[1].querySelectorAll("svg.lucide")).toHaveLength(2);
+    expect(screen.queryByRole("img")).toBeNull();
+  });
+
+  it("draws only the avatar when a row is given both an avatar and an icon", () => {
+    const list = renderCard({
+      rows: [
+        { id: "chat-1", name: "fern-27", avatar: true, icon: Send },
+        {
+          id: "T-3",
+          name: "T-3 · lark-55",
+          avatar: { seed: "lark-55" },
+          icon: LayoutGrid,
+        },
+        { id: "chat-3", name: "moss-16", avatar: false, icon: Send },
+      ],
+    });
+    const [first, second, third] = within(list).getAllByRole("listitem");
+    for (const [item, seed] of [
+      [first, "fern-27"],
+      [second, "lark-55"],
+    ] as const) {
+      const slot = item.querySelector(`.${listRowStyles.leading}`);
+      expect(slot?.children).toHaveLength(1);
+      expect(artIn(item)).toEqual([agentArt(seed)]);
+      expect(item.querySelector("svg.lucide")).toBeNull();
+    }
+    expect(avatarsIn(third)).toHaveLength(0);
+    expect(
+      third.querySelectorAll(`.${listRowStyles.leading} svg.lucide-send`),
+    ).toHaveLength(1);
+  });
+
+  it("draws no leading visual and infers no icon when none is given", () => {
+    const list = renderCard({
+      heading: "Mailbox",
+      rows: [
+        { id: "mail-1", name: "→ otter-41", secondary: "Message · delivered" },
+        { id: "q-1", name: "T-3", secondary: "Question · open", icon: null },
+        { id: "b-1", name: "T-4 Share button in chats", avatar: false },
+        {
+          id: "done-1",
+          name: "Done",
+          status: "Done",
+          statusTone: "success",
+          statusCheck: true,
+        },
+      ],
+    });
+    const items = within(list).getAllByRole("listitem");
+    expect(items).toHaveLength(4);
+    for (const item of items) {
+      expect(item.querySelector(`.${listRowStyles.leading}`)).toBeNull();
+      expect(avatarsIn(item)).toHaveLength(0);
+    }
+    expect(
+      Array.from(list.querySelectorAll("svg")).map(
+        (svg) => svg.parentElement?.classList.contains(badgeStyles.badge),
+      ),
+    ).toEqual([true]);
   });
 
   it("omits absent row facts and draws no avatar unless asked", () => {
