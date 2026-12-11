@@ -4112,6 +4112,7 @@ mod tests {
     /// The exact grants hold only for the configuration that was approved: a source replaced at
     /// the same origin, or removed, is not granted; the approved configuration is, and its grant is
     /// persisted.
+    #[cfg(unix)]
     #[tokio::test]
     async fn exact_grants_hold_only_for_the_approved_configuration() {
         let temp = tempfile::tempdir().unwrap();

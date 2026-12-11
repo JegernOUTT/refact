@@ -1,2 +1,3 @@
 /src/defaults/**/*.yaml text eol=lf
 /src/defaults/**/*.yml text eol=lf
+/src/fixtures/agent-v50.yaml text eol=lf
