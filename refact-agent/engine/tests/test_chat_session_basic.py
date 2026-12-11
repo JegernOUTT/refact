@@ -76,7 +76,6 @@ async def test_draft_send_dispatches_during_unrelated_model_discovery(tmp_path):
     provider = RecordingProvider(workspace / "release", workspace / "counter", tool_call=False)
     discovery = HeldDiscovery(workspace / "release", workspace / "counter", tool_call=False)
     engine = None
-    passed = False
     try:
         await provider.start()
         await discovery.start()
@@ -139,20 +138,30 @@ async def test_draft_send_dispatches_during_unrelated_model_discovery(tmp_path):
             assert users.count(fresh_prompt) == 1, fresh_wire
             assert all(prompt not in content for content in users if content != fresh_prompt), fresh_wire
             assert not discovery.calls
-            passed = True
+    except Exception as error:
+        log_path = getattr(engine, "log_path", None)
+        if log_path is not None:
+            logs = Path(__file__).resolve().parents[3] / ".refact/verification/owned-chat-sessions"
+            _retain_discovery_log(error, log_path, logs)
+        raise
     finally:
         refresh_release.set()
         try:
             if engine is not None:
                 engine.stop()
-                log_path = getattr(engine, "log_path", None)
-                if not passed and log_path is not None and log_path.is_file():
-                    logs = Path(__file__).resolve().parents[3] / ".refact/verification/owned-chat-sessions"
-                    logs.mkdir(parents=True, exist_ok=True)
-                    # This engine uses only disposable config and loopback providers.
-                    with log_path.open("rb") as log:
-                        log.seek(max(0, log_path.stat().st_size - 64 * 1024))
-                        (logs / "draft-discovery.engine.log").write_bytes(log.read(64 * 1024))
         finally:
-            await discovery.stop()
-            await provider.stop()
+            try:
+                await discovery.stop()
+            finally:
+                await provider.stop()
+
+
+def _retain_discovery_log(error, log_path, logs):
+    try:
+        logs.mkdir(parents=True, exist_ok=True)
+        output = logs / f"draft-discovery-{uuid.uuid4().hex}.engine.log"
+        with log_path.open("rb") as log:
+            log.seek(max(0, os.fstat(log.fileno()).st_size - 64 * 1024))
+            output.write_bytes(log.read(64 * 1024))
+    except OSError as log_error:
+        error.add_note(f"Could not retain the discovery fixture log: {log_error}")
