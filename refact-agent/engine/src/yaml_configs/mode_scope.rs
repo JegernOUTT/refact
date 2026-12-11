@@ -314,8 +314,11 @@ pub(crate) fn governing_fresh_modes(gcx: &Arc<GlobalContext>, scope: &ModeScope)
     })
 }
 
+/// The canonical spelling of a project root: resolved like every other project root, without
+/// Windows' verbatim `\\?\` prefix (a no-op elsewhere), so scopes compare equal to the roots of
+/// sessions, workspace folders and registered worktrees.
 fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The project a registered worktree root belongs to.
@@ -827,7 +830,7 @@ mod tests {
     use crate::yaml_configs::customization_registry::tests::hold_registry_loads;
 
     fn project_with_mode(temp: &tempfile::TempDir, name: &str) -> PathBuf {
-        let root = temp.path().canonicalize().unwrap().join(name);
+        let root = dunce::canonicalize(temp.path()).unwrap().join(name);
         let modes = root.join(".refact/modes");
         std::fs::create_dir_all(&modes).unwrap();
         std::fs::write(
@@ -1030,7 +1033,7 @@ mod tests {
     #[test]
     fn a_restored_chat_belongs_to_the_project_its_trajectory_is_stored_in() {
         let temp = tempfile::tempdir().unwrap();
-        let project = temp.path().canonicalize().unwrap().join("stored");
+        let project = dunce::canonicalize(temp.path()).unwrap().join("stored");
         let path = project.join(".refact/trajectories/chat.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "{}").unwrap();

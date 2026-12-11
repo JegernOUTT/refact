@@ -676,7 +676,10 @@ async fn load_fresh_chat_modes(
     });
     let (registry, workspace) =
         crate::yaml_configs::customization_registry::load_unscoped_modes(gcx, raw_folders).await?;
-    let storage_root = tokio::fs::canonicalize(workspace.as_ref().unwrap_or(&gcx.config_dir)).await?;
+    // Without Windows' verbatim `\\?\` prefix, as every project root is spelled.
+    let storage_root = tokio::fs::canonicalize(workspace.as_ref().unwrap_or(&gcx.config_dir))
+        .await
+        .map(|root| dunce::simplified(&root).to_path_buf())?;
     Ok(FreshChatModes {
         registry: Arc::new(registry),
         policy_id: gcx.client_state_refresh.next_modes_policy.fetch_add(1, Ordering::Relaxed),
