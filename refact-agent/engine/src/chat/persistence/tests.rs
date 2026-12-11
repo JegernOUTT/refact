@@ -191,7 +191,7 @@ fn verification_rejects_an_in_place_edit_after_publish() {
         let sync: &dyn Fn(&Path) -> io::Result<()> =
             if round == 0 { &sync_directory } else { &no_sync };
         // publish_snapshot requires a canonical archive root.
-        let root = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let root = crate::test_paths::tempdir();
         let relative = Path::new("chat.json");
         let path = root.path().join(relative);
         let mut pin = None;

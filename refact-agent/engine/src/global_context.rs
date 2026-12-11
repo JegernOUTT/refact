@@ -2115,7 +2115,7 @@ pub mod tests {
     #[serial_test::serial(runtime_settings)]
     async fn cli_workspace_returns_with_its_privacy_already_published() {
         // --workspace-folder is stored canonical.
-        let temp = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let temp = crate::test_paths::tempdir();
         let cache = temp.path().join("cache");
         let config = temp.path().join("config");
         let root = temp.path().join("workspace");

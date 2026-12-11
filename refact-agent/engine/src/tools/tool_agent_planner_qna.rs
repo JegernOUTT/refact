@@ -1823,7 +1823,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_after_a_restart_settles_the_same_tracked_question() {
-        let temp = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let temp = crate::test_paths::tempdir();
         let gcx = write_task(
             temp.path(),
             vec![test_card(
@@ -2548,7 +2548,7 @@ mod tests {
     #[tokio::test]
     async fn planner_reply_to_idle_agent_is_delivered_and_missing_card_is_rejected() {
         use crate::chat::types::ChatSession;
-        let temp = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let temp = crate::test_paths::tempdir();
         let gcx = write_task(
             temp.path(),
             vec![test_card(

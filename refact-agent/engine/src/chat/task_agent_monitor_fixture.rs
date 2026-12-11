@@ -187,7 +187,7 @@ pub async fn setup_monitor_case(
     Arc<tokio::sync::Mutex<ChatSession>>,
 ) {
     // Canonical, so callers' `temp.path()` matches the canonical roots production stores.
-    let temp = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+    let temp = crate::test_paths::tempdir();
     let gcx = crate::global_context::tests::make_test_gcx().await;
     let app = AppState::from_gcx(gcx.clone()).await;
     *app.workspace

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 pub async fn app_with_workspace() -> (tempfile::TempDir, AppState) {
     // Canonical, like the roots production keys its state by (macOS: /var -> /private/var).
-    let workspace = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+    let workspace = crate::test_paths::tempdir();
     let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
     *app.workspace
         .documents_state

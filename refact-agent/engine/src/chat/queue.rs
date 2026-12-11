@@ -7439,7 +7439,7 @@ mod tests {
     #[tokio::test]
     async fn worktree_setparams_detach_clears_registry_reference() {
         // Worktree metadata is canonical; keep the workspace spelling canonical too.
-        let temp = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let temp = crate::test_paths::tempdir();
         let source = temp.path().join("repo");
         let cache = temp.path().join("cache");
         std::fs::create_dir_all(&source).unwrap();
@@ -8320,7 +8320,7 @@ mod tests {
     #[serial_test::serial(permission_decision_hooks)]
     async fn hook_denied_send_ignores_title_changes_but_checks_its_quarantined_batch() {
         for remove_context in [false, true] {
-            let dir = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+            let dir = crate::test_paths::tempdir();
             let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
                 dir.path().join("cache"),
                 dir.path().join("config"),
@@ -8594,7 +8594,7 @@ mod tests {
     async fn allowed_prompt_hook_waits_for_a_busy_session_and_dispatches() {
         use crate::ext::hooks_runner::prompt_hook_launch_fixture::Barrier;
 
-        let dir = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let dir = crate::test_paths::tempdir();
         let marker = dir.path().join("hook-ran");
         let hook = format!("cat >/dev/null; touch '{}'", marker.display());
         let chat_id = "busy-session-hook-send";

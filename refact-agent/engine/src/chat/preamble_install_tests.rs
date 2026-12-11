@@ -3324,9 +3324,9 @@ pub(super) mod confirmed {
         use crate::chat::{preamble_cache::Revision, system_context::gather_preamble_context};
         let gcx = crate::global_context::tests::make_test_gcx().await;
         // Discovery returns canonical paths; keep the fixture's spelling canonical too.
-        let root_a = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
-        let root_b = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
-        let links = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let root_a = crate::test_paths::tempdir();
+        let root_b = crate::test_paths::tempdir();
+        let links = crate::test_paths::tempdir();
         let alias = links.path().join("workspace-alias");
         let a_instruction = root_a.path().join("AGENTS.md");
         let b_instruction = root_b.path().join("AGENTS.md");

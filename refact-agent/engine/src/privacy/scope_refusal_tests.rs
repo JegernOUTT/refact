@@ -234,7 +234,7 @@ async fn cli_startup_with_a_corrupt_policy_starts_and_refuses_its_scope() {
     use crate::global_context::{create_global_context, CommandLine};
     for global_broken in [false, true] {
         // --workspace-folder is stored canonical.
-        let temp = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let temp = crate::test_paths::tempdir();
         let (cache, config, root) =
             (temp.path().join("cache"), temp.path().join("config"), temp.path().join("workspace"));
         let other = temp.path().join("other/notes.txt");
