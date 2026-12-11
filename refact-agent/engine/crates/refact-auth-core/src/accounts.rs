@@ -1,3 +1,8 @@
+mod session;
+
+#[cfg(test)]
+mod session_tests;
+
 use std::collections::HashSet;
 use std::fmt;
 use std::io;
@@ -12,8 +17,11 @@ use crate::password::{hash_password, parse_verifier, PasswordError};
 use crate::store_file::{StoreFile, StoreFileError};
 use crate::username::{Username, UsernameError};
 
+pub use session::{NewSession, SessionToken, SignInError};
+
 const VERSION: u64 = 1;
 const ID_LENGTH: usize = 32;
+const DIGEST_LENGTH: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MultiUserMode {
@@ -75,6 +83,9 @@ pub enum Inconsistency {
     MissingOwner,
     UnknownOwner,
     OwnerNotAdmin,
+    InvalidSessionDigest,
+    DuplicateSessionDigest,
+    UnknownSessionAccount,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,15 +104,24 @@ struct StoredDocument {
     mode: StoredMode,
     owner_account_id: Option<String>,
     accounts: Vec<StoredAccount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    browser_sessions: Vec<StoredSession>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredAccount {
     id: String,
     username: String,
     role: StoredRole,
     password_hash: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredSession {
+    account_id: String,
+    token_sha256: String,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -111,11 +131,16 @@ enum StoredMode {
     On,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum StoredRole {
     Admin,
     User,
+}
+
+struct Loaded {
+    state: AccountState,
+    document: StoredDocument,
 }
 
 impl AccountId {
@@ -124,11 +149,7 @@ impl AccountId {
     }
 
     fn parse(value: &str) -> Option<AccountId> {
-        let valid = value.len() == ID_LENGTH
-            && value
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-        valid.then(|| AccountId(value.to_owned()))
+        is_lowercase_hex(value, ID_LENGTH).then(|| AccountId(value.to_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -243,41 +264,63 @@ fn first_admin_document(admin: &NewAdmin) -> Result<UnambiguousJson, AccountStor
             role: StoredRole::Admin,
             password_hash: admin.password_hash.clone(),
         }],
+        browser_sessions: Vec::new(),
     };
     serde_json::to_value(document)
         .map(UnambiguousJson)
         .map_err(|_| StoreFileError::Encoding.into())
 }
 
+fn encode(document: StoredDocument) -> Result<UnambiguousJson, AccountStoreError> {
+    let document = serde_json::to_value(document)
+        .map(UnambiguousJson)
+        .map_err(|_| AccountStoreError::from(StoreFileError::Encoding))?;
+    load(Some(document.clone()))?;
+    Ok(document)
+}
+
 fn decode(document: Option<UnambiguousJson>) -> Result<AccountState, AccountStoreError> {
-    let Some(UnambiguousJson(document)) = document else {
-        return Ok(AccountState {
-            mode: MultiUserMode::Off,
-            owner: None,
+    load(document).map(|loaded| loaded.state)
+}
+
+fn load(document: Option<UnambiguousJson>) -> Result<Loaded, AccountStoreError> {
+    let document = match document {
+        Some(UnambiguousJson(document)) => parse(document)?,
+        None => StoredDocument {
+            version: VERSION,
+            mode: StoredMode::Off,
+            owner_account_id: None,
             accounts: Vec::new(),
-        });
+            browser_sessions: Vec::new(),
+        },
     };
+    let state = validate(&document).map_err(AccountStoreError::Inconsistent)?;
+    Ok(Loaded {
+        state,
+        document,
+    })
+}
+
+fn parse(document: Value) -> Result<StoredDocument, AccountStoreError> {
     match document.get("version").and_then(Value::as_u64) {
         Some(VERSION) => {}
         Some(_) => return Err(AccountStoreError::UnsupportedVersion),
         None => return Err(AccountStoreError::Malformed),
     }
-    let document: StoredDocument =
-        serde_json::from_value(document).map_err(|_| AccountStoreError::Malformed)?;
-    validate(document).map_err(AccountStoreError::Inconsistent)
+    serde_json::from_value(document).map_err(|_| AccountStoreError::Malformed)
 }
 
-fn validate(document: StoredDocument) -> Result<AccountState, Inconsistency> {
+fn validate(document: &StoredDocument) -> Result<AccountState, Inconsistency> {
     let mut ids = HashSet::new();
     let mut keys = HashSet::new();
     let mut accounts = Vec::with_capacity(document.accounts.len());
-    for account in document.accounts {
+    for account in &document.accounts {
         let id = AccountId::parse(&account.id).ok_or(Inconsistency::InvalidAccountId)?;
         let username =
             Username::parse(&account.username).map_err(|_| Inconsistency::InvalidUsername)?;
         parse_verifier(&account.password_hash)
             .map_err(|_| Inconsistency::InvalidPasswordVerifier)?;
-        if !ids.insert(account.id) {
+        if !ids.insert(account.id.as_str()) {
             return Err(Inconsistency::DuplicateAccountId);
         }
         if !keys.insert(username.key().to_owned()) {
@@ -290,9 +333,9 @@ fn validate(document: StoredDocument) -> Result<AccountState, Inconsistency> {
         });
     }
     let mode = document.mode.mode();
-    let owner = match document.owner_account_id {
+    let owner = match &document.owner_account_id {
         Some(owner) => {
-            let owner = AccountId::parse(&owner).ok_or(Inconsistency::InvalidAccountId)?;
+            let owner = AccountId::parse(owner).ok_or(Inconsistency::InvalidAccountId)?;
             let account = accounts
                 .iter()
                 .find(|account| account.id == owner)
@@ -307,11 +350,33 @@ fn validate(document: StoredDocument) -> Result<AccountState, Inconsistency> {
         }
         None => None,
     };
+    let mut digests = HashSet::new();
+    for session in &document.browser_sessions {
+        if AccountId::parse(&session.account_id).is_none() {
+            return Err(Inconsistency::InvalidAccountId);
+        }
+        if !is_lowercase_hex(&session.token_sha256, DIGEST_LENGTH) {
+            return Err(Inconsistency::InvalidSessionDigest);
+        }
+        if !ids.contains(session.account_id.as_str()) {
+            return Err(Inconsistency::UnknownSessionAccount);
+        }
+        if !digests.insert(session.token_sha256.as_str()) {
+            return Err(Inconsistency::DuplicateSessionDigest);
+        }
+    }
     Ok(AccountState {
         mode,
         owner,
         accounts,
     })
+}
+
+fn is_lowercase_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl<'de> Deserialize<'de> for UnambiguousJson {
@@ -418,6 +483,9 @@ impl fmt::Display for Inconsistency {
             Inconsistency::MissingOwner => "the owner account is missing",
             Inconsistency::UnknownOwner => "the owner account does not exist",
             Inconsistency::OwnerNotAdmin => "the owner account is not an admin",
+            Inconsistency::InvalidSessionDigest => "a session token digest is invalid",
+            Inconsistency::DuplicateSessionDigest => "session token digests are not unique",
+            Inconsistency::UnknownSessionAccount => "a session account does not exist",
         })
     }
 }

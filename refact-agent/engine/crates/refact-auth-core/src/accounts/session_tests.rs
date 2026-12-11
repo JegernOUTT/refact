@@ -1,0 +1,822 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+use crate::store_file::StoreFileError;
+use crate::{
+    AccountRole, AccountStore, AccountStoreError, AccountSummary, Inconsistency, MultiUserMode,
+    NewSession, SignInError, StorageError,
+};
+
+const FILE: &str = "multiuser.json";
+const LOCK: &str = "multiuser.json.lock";
+const PASSWORD: &str = "correct horse battery staple";
+const BOB_PASSWORD: &str = "bob's own passphrase";
+const ALICE_ID: &str = "0123456789abcdef0123456789abcdef";
+const BOB_ID: &str = "fedcba9876543210fedcba9876543210";
+const CAROL_ID: &str = "00000000000000000000000000000000";
+const KNOWN_TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+const KNOWN_DIGEST: &str = "2a8abfa8cb9906290437854193ca6bca41d4d4e26d1d454bd66a35158095e737";
+
+fn verifier(password: &str, salt: &[u8]) -> String {
+    let params = Params::new(
+        Params::MIN_M_COST,
+        Params::MIN_T_COST,
+        Params::MIN_P_COST,
+        None,
+    )
+    .expect("minimum argon2 parameters are valid");
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_with_salt(password.as_bytes(), salt)
+        .expect("fixture verifier is computable")
+        .to_string()
+}
+
+fn account(id: &str, username: &str, role: &str, verifier: &str) -> Value {
+    json!({"id": id, "username": username, "role": role, "password_hash": verifier})
+}
+
+fn alice() -> Value {
+    account(
+        ALICE_ID,
+        "Alice",
+        "admin",
+        &verifier(PASSWORD, b"alice salt bytes"),
+    )
+}
+
+fn bob() -> Value {
+    account(
+        BOB_ID,
+        "Bob",
+        "user",
+        &verifier(BOB_PASSWORD, b"bob's salt bytes"),
+    )
+}
+
+fn document(mode: &str) -> Value {
+    json!({"version": 1, "mode": mode, "owner_account_id": ALICE_ID, "accounts": [alice(), bob()]})
+}
+
+fn legacy() -> Value {
+    document("on")
+}
+
+fn record(account_id: &str, digest: &str) -> Value {
+    json!({"account_id": account_id, "token_sha256": digest})
+}
+
+fn edited(mut document: Value, edit: impl FnOnce(&mut Value)) -> Value {
+    edit(&mut document);
+    document
+}
+
+fn with_sessions(document: Value, sessions: Value) -> Value {
+    edited(document, |doc| doc["browser_sessions"] = sessions)
+}
+
+fn spliced(fields: &str) -> String {
+    let legacy = legacy().to_string();
+    format!("{},{fields}}}", &legacy[..legacy.len() - 1])
+}
+
+fn store_in(dir: &Path) -> AccountStore {
+    AccountStore::new(dir.join(FILE)).expect("fixture store path is absolute")
+}
+
+fn written(content: &str) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join(FILE), content).unwrap();
+    dir
+}
+
+fn rewrite(dir: &Path, document: &Value) {
+    fs::write(dir.join(FILE), document.to_string()).unwrap();
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn unchanged(dir: &Path, content: &str) -> bool {
+    fs::read(dir.join(FILE)).unwrap() == content.as_bytes()
+}
+
+fn persisted(dir: &Path) -> Value {
+    serde_json::from_slice(&fs::read(dir.join(FILE)).unwrap()).unwrap()
+}
+
+fn digest(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn signed_in(store: &AccountStore, username: &str, password: &str) -> NewSession {
+    store
+        .sign_in(username, password)
+        .unwrap_or_else(|error| panic!("signing in as {username:?} failed: {error:?}"))
+}
+
+fn denied(store: &AccountStore, username: &str, password: &str) -> SignInError {
+    match store.sign_in(username, password) {
+        Ok(session) => panic!("unexpectedly signed in as {:?}", session.account()),
+        Err(error) => error,
+    }
+}
+
+fn resolved(store: &AccountStore, token: &str) -> Option<AccountSummary> {
+    store
+        .session_account(token)
+        .unwrap_or_else(|error| panic!("resolving a token failed: {error:?}"))
+}
+
+fn assert_summary(summary: &AccountSummary, id: &str, username: &str, role: AccountRole) {
+    assert_eq!(summary.id().as_str(), id);
+    assert_eq!(summary.username().as_str(), username);
+    assert_eq!(summary.role(), role);
+}
+
+fn assert_refused_without_change(case: &str, content: &str, expected: AccountStoreError) {
+    let dir = written(content);
+    let store = store_in(dir.path());
+    assert_eq!(store.state().err(), Some(expected), "{case}");
+    for (username, password) in [("Alice", PASSWORD), ("Nobody", PASSWORD), ("", "")] {
+        assert_eq!(
+            store.sign_in(username, password).err(),
+            Some(SignInError::Store(expected)),
+            "{case}: {username:?}"
+        );
+    }
+    assert_eq!(
+        store.session_account(KNOWN_TOKEN).err(),
+        Some(expected),
+        "{case}"
+    );
+    assert_eq!(names(dir.path()), [FILE], "{case}");
+    assert!(
+        unchanged(dir.path(), content),
+        "{case}: the refused document was changed"
+    );
+}
+
+#[test]
+fn bootstrapped_admin_signs_in_and_the_token_resolves_after_reopening() {
+    let dir = TempDir::new().unwrap();
+    let admin = store_in(dir.path())
+        .bootstrap_first_admin("Alice.Admin", PASSWORD)
+        .expect("the first admin is created");
+    let id = admin.id().as_str();
+    let login = signed_in(&store_in(dir.path()), "alice.admin", PASSWORD);
+    let token = login.token().as_str();
+    assert_eq!(token.len(), 64);
+    assert!(
+        token
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "the token is not lowercase hex"
+    );
+    assert_summary(login.account(), id, "Alice.Admin", AccountRole::Admin);
+
+    let reopened = store_in(dir.path());
+    let account = resolved(&reopened, token).expect("the token resolves after reopening");
+    assert_summary(&account, id, "Alice.Admin", AccountRole::Admin);
+    let state = reopened.state().expect("the store still loads");
+    assert_eq!(state.mode(), MultiUserMode::On);
+    assert_eq!(state.owner(), Some(admin.id()));
+    assert_eq!(state.accounts().len(), 1);
+    assert!(
+        persisted(dir.path())["browser_sessions"] == json!([record(id, &digest(token))]),
+        "the store does not hold exactly the token digest"
+    );
+    assert_eq!(names(dir.path()), [FILE, LOCK]);
+}
+
+#[test]
+fn an_old_v1_document_reopens_unchanged_then_takes_a_first_login() {
+    let content = legacy().to_string();
+    let dir = written(&content);
+    let store = store_in(dir.path());
+    let state = store.state().expect("the legacy document loads");
+    assert_eq!(state.mode(), MultiUserMode::On);
+    assert_eq!(state.accounts().len(), 2);
+    assert!(resolved(&store, KNOWN_TOKEN).is_none());
+    assert!(
+        unchanged(dir.path(), &content),
+        "reading rewrote the legacy document"
+    );
+    assert_eq!(names(dir.path()), [FILE]);
+
+    let login = signed_in(&store_in(dir.path()), "Bob", BOB_PASSWORD);
+    let token = login.token().as_str();
+    assert_summary(login.account(), BOB_ID, "Bob", AccountRole::User);
+    assert!(
+        persisted(dir.path()) == with_sessions(legacy(), json!([record(BOB_ID, &digest(token))])),
+        "the first login changed more than the session list"
+    );
+    let account = resolved(&store_in(dir.path()), token).expect("the first login resolves");
+    assert_summary(&account, BOB_ID, "Bob", AccountRole::User);
+}
+
+#[test]
+fn logins_by_case_folded_name_get_distinct_tokens_and_store_only_digests() {
+    let dir = written(&legacy().to_string());
+    let logins = [
+        (
+            signed_in(&store_in(dir.path()), "alice", PASSWORD),
+            ALICE_ID,
+        ),
+        (
+            signed_in(&store_in(dir.path()), "ALICE", PASSWORD),
+            ALICE_ID,
+        ),
+        (
+            signed_in(&store_in(dir.path()), "bOB", BOB_PASSWORD),
+            BOB_ID,
+        ),
+    ];
+    let tokens: HashSet<&str> = logins
+        .iter()
+        .map(|(login, _)| login.token().as_str())
+        .collect();
+    assert_eq!(tokens.len(), logins.len());
+
+    let raw = fs::read_to_string(dir.path().join(FILE)).unwrap();
+    for token in &tokens {
+        assert!(!raw.contains(token), "a bearer token was persisted");
+    }
+    for password in [PASSWORD, BOB_PASSWORD] {
+        assert!(!raw.contains(password), "a password was persisted");
+    }
+    let records = logins
+        .iter()
+        .map(|(login, id)| record(id, &digest(login.token().as_str())))
+        .collect();
+    assert!(
+        persisted(dir.path()) == with_sessions(legacy(), Value::Array(records)),
+        "the store is not the legacy document plus one digest record per login"
+    );
+
+    let reopened = store_in(dir.path());
+    for (login, id) in &logins {
+        let account = resolved(&reopened, login.token().as_str()).expect("every login resolves");
+        assert_eq!(account.id().as_str(), *id);
+        assert_eq!(
+            account.username().as_str(),
+            login.account().username().as_str()
+        );
+    }
+}
+
+#[test]
+fn only_the_exact_token_text_resolves_its_sha256_record() {
+    let other = "another bearer token value";
+    let content = with_sessions(
+        legacy(),
+        json!([record(BOB_ID, KNOWN_DIGEST), record(BOB_ID, &digest(other))]),
+    )
+    .to_string();
+    let dir = written(&content);
+    let store = store_in(dir.path());
+    for token in [KNOWN_TOKEN, other] {
+        let account = resolved(&store, token).expect("a stored token resolves");
+        assert_summary(&account, BOB_ID, "Bob", AccountRole::User);
+    }
+    let near_misses = [
+        KNOWN_DIGEST.to_owned(),
+        KNOWN_TOKEN.to_uppercase(),
+        KNOWN_TOKEN[1..].to_owned(),
+        format!("{KNOWN_TOKEN} "),
+        format!("{KNOWN_TOKEN}0"),
+        String::new(),
+        BOB_ID.to_owned(),
+    ];
+    for (index, token) in near_misses.iter().enumerate() {
+        assert!(
+            resolved(&store, token).is_none(),
+            "near miss {index} resolved"
+        );
+    }
+    assert!(
+        unchanged(dir.path(), &content),
+        "a lookup changed the store"
+    );
+    assert_eq!(names(dir.path()), [FILE]);
+}
+
+#[test]
+fn rejected_logins_share_one_denial_and_leave_a_legacy_document_byte_identical() {
+    let content = legacy().to_string();
+    let dir = written(&content);
+    let store = store_in(dir.path());
+    let attempts = [
+        ("Alice", BOB_PASSWORD),
+        ("Alice", ""),
+        ("Alice", "correct horse battery stapl"),
+        ("Alice", "Correct horse battery staple"),
+        ("Alice", "correct horse battery staple "),
+        ("Bob", PASSWORD),
+        ("Carol", PASSWORD),
+        ("", PASSWORD),
+        ("a", PASSWORD),
+        ("-alice", PASSWORD),
+        ("Alice ", PASSWORD),
+        ("alice smith", PASSWORD),
+        ("Owner", PASSWORD),
+        ("chat-42", PASSWORD),
+    ];
+    for (index, (username, password)) in attempts.into_iter().enumerate() {
+        assert_eq!(
+            denied(&store, username, password),
+            SignInError::Denied,
+            "attempt {index}"
+        );
+    }
+    assert!(
+        unchanged(dir.path(), &content),
+        "a rejected login changed the legacy document"
+    );
+    assert_eq!(names(dir.path()), [FILE]);
+
+    let login = signed_in(&store, "Alice", PASSWORD);
+    assert_summary(login.account(), ALICE_ID, "Alice", AccountRole::Admin);
+}
+
+#[test]
+fn disabled_and_absent_stores_neither_issue_nor_resolve_sessions() {
+    let absent = TempDir::new().unwrap();
+    let store = store_in(absent.path());
+    assert_eq!(denied(&store, "Alice", PASSWORD), SignInError::Denied);
+    assert!(resolved(&store, KNOWN_TOKEN).is_none());
+    assert!(names(absent.path()).is_empty());
+
+    let with_known_session = |mode: &str| {
+        with_sessions(document(mode), json!([record(ALICE_ID, KNOWN_DIGEST)])).to_string()
+    };
+    let empty =
+        json!({"version": 1, "mode": "off", "owner_account_id": null, "accounts": []}).to_string();
+    for content in [empty, with_known_session("off")] {
+        let dir = written(&content);
+        let store = store_in(dir.path());
+        assert_eq!(
+            store.state().map(|state| state.mode()),
+            Ok(MultiUserMode::Off)
+        );
+        for (username, password) in [("Alice", PASSWORD), ("Bob", BOB_PASSWORD)] {
+            assert_eq!(
+                denied(&store, username, password),
+                SignInError::Denied,
+                "{username}"
+            );
+        }
+        assert!(resolved(&store, KNOWN_TOKEN).is_none());
+        assert!(
+            unchanged(dir.path(), &content),
+            "a disabled store was changed"
+        );
+        assert_eq!(names(dir.path()), [FILE]);
+    }
+
+    let dir = written(&with_known_session("on"));
+    let store = store_in(dir.path());
+    let account = resolved(&store, KNOWN_TOKEN).expect("the session resolves once enabled");
+    assert_summary(&account, ALICE_ID, "Alice", AccountRole::Admin);
+    signed_in(&store, "Bob", BOB_PASSWORD);
+}
+
+#[test]
+fn a_verified_password_is_rechecked_under_the_lock_before_a_session_is_minted() {
+    let stale: [(&str, &str, &str, fn(&mut Value)); 8] = [
+        ("mode turned off", "Alice", PASSWORD, |doc| {
+            doc["mode"] = json!("off")
+        }),
+        ("password changed", "Alice", PASSWORD, |doc| {
+            doc["accounts"][0]["password_hash"] = json!(verifier(BOB_PASSWORD, b"alice salt bytes"))
+        }),
+        ("same password re-hashed", "Alice", PASSWORD, |doc| {
+            doc["accounts"][0]["password_hash"] = json!(verifier(PASSWORD, b"a brand new salt"))
+        }),
+        ("account renamed", "Alice", PASSWORD, |doc| {
+            doc["accounts"][0]["username"] = json!("Alicia")
+        }),
+        ("display name changed", "Alice", PASSWORD, |doc| {
+            doc["accounts"][0]["username"] = json!("ALICE")
+        }),
+        ("name moved to another account", "Alice", PASSWORD, |doc| {
+            doc["accounts"][0]["id"] = json!(CAROL_ID);
+            doc["owner_account_id"] = json!(CAROL_ID);
+        }),
+        ("role changed", "Bob", BOB_PASSWORD, |doc| {
+            doc["accounts"][1]["role"] = json!("admin")
+        }),
+        ("account removed", "Bob", BOB_PASSWORD, |doc| {
+            doc["accounts"].as_array_mut().unwrap().remove(1);
+        }),
+    ];
+    for (case, username, password, edit) in stale {
+        let dir = written(&legacy().to_string());
+        let store = store_in(dir.path());
+        let verified = store
+            .verify_sign_in(username, password)
+            .unwrap_or_else(|error| panic!("{case}: verification failed: {error:?}"));
+        let content = edited(legacy(), edit).to_string();
+        fs::write(dir.path().join(FILE), &content).unwrap();
+        assert_eq!(
+            store.open_session(verified).err(),
+            Some(SignInError::Denied),
+            "{case}"
+        );
+        assert!(
+            unchanged(dir.path(), &content),
+            "{case}: the stale login changed the store"
+        );
+    }
+}
+
+#[test]
+fn unrelated_changes_between_verification_and_commit_keep_the_login() {
+    let unrelated: [(&str, &str, &str, fn(&mut Value)); 4] = [
+        ("nothing changed", "Alice", PASSWORD, |_| {}),
+        ("another account changed role", "Alice", PASSWORD, |doc| {
+            doc["accounts"][1]["role"] = json!("admin")
+        }),
+        ("another account was added", "Bob", BOB_PASSWORD, |doc| {
+            let carol = verifier("carol's passphrase", b"carol salt bytes");
+            let carol = account(CAROL_ID, "Carol", "user", &carol);
+            doc["accounts"].as_array_mut().unwrap().push(carol);
+        }),
+        (
+            "another login committed first",
+            "Bob",
+            BOB_PASSWORD,
+            |doc| doc["browser_sessions"] = json!([record(ALICE_ID, KNOWN_DIGEST)]),
+        ),
+    ];
+    for (case, username, password, edit) in unrelated {
+        let dir = written(&legacy().to_string());
+        let store = store_in(dir.path());
+        let verified = store
+            .verify_sign_in(username, password)
+            .unwrap_or_else(|error| panic!("{case}: verification failed: {error:?}"));
+        let changed = edited(legacy(), edit);
+        rewrite(dir.path(), &changed);
+        let login = store
+            .open_session(verified)
+            .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert_eq!(login.account().username().as_str(), username, "{case}");
+        let mut sessions = changed["browser_sessions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        sessions.push(record(
+            login.account().id().as_str(),
+            &digest(login.token().as_str()),
+        ));
+        assert!(
+            persisted(dir.path()) == with_sessions(changed, Value::Array(sessions)),
+            "{case}: the commit lost or changed data"
+        );
+    }
+}
+
+#[test]
+fn concurrent_logins_each_persist_their_own_session() {
+    const ATTEMPTS: usize = 4;
+    let dir = written(&legacy().to_string());
+    let barrier = Arc::new(Barrier::new(ATTEMPTS));
+    let attempts: Vec<_> = (0..ATTEMPTS)
+        .map(|attempt| {
+            let store = store_in(dir.path());
+            let barrier = Arc::clone(&barrier);
+            let (username, password) = [("Alice", PASSWORD), ("Bob", BOB_PASSWORD)][attempt % 2];
+            thread::spawn(move || {
+                let verified = store.verify_sign_in(username, password);
+                barrier.wait();
+                store.open_session(verified?)
+            })
+        })
+        .collect();
+    let logins: Vec<NewSession> = attempts
+        .into_iter()
+        .enumerate()
+        .map(|(attempt, handle)| {
+            handle
+                .join()
+                .unwrap()
+                .unwrap_or_else(|error| panic!("attempt {attempt}: {error:?}"))
+        })
+        .collect();
+
+    let issued: HashSet<String> = logins
+        .iter()
+        .map(|login| digest(login.token().as_str()))
+        .collect();
+    assert_eq!(issued.len(), ATTEMPTS);
+    let records = persisted(dir.path())["browser_sessions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let stored: HashSet<String> = records
+        .iter()
+        .map(|record| record["token_sha256"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(records.len(), ATTEMPTS);
+    assert!(stored == issued, "a concurrent login was lost");
+    let reopened = store_in(dir.path());
+    for login in &logins {
+        let account =
+            resolved(&reopened, login.token().as_str()).expect("every concurrent login resolves");
+        assert_eq!(account.id(), login.account().id());
+    }
+}
+
+#[test]
+fn lookup_reads_the_current_account_from_disk_every_time() {
+    let dir = written(&legacy().to_string());
+    let store = store_in(dir.path());
+    let login = signed_in(&store, "Bob", BOB_PASSWORD);
+    let token = login.token().as_str();
+    let renamed = edited(persisted(dir.path()), |doc| {
+        doc["accounts"][1]["username"] = json!("BOB");
+        doc["accounts"][1]["role"] = json!("admin");
+    });
+    rewrite(dir.path(), &renamed);
+    let account = resolved(&store, token).expect("the session follows the current account");
+    assert_summary(&account, BOB_ID, "BOB", AccountRole::Admin);
+
+    rewrite(
+        dir.path(),
+        &edited(renamed.clone(), |doc| doc["mode"] = json!("off")),
+    );
+    assert!(
+        resolved(&store, token).is_none(),
+        "a disabled store resolved a session"
+    );
+    rewrite(
+        dir.path(),
+        &edited(renamed.clone(), |doc| {
+            doc.as_object_mut().unwrap().remove("browser_sessions");
+        }),
+    );
+    assert!(
+        resolved(&store, token).is_none(),
+        "a removed session still resolved"
+    );
+    rewrite(dir.path(), &renamed);
+    assert!(
+        resolved(&store, token).is_some(),
+        "the restored session did not resolve"
+    );
+}
+
+#[test]
+fn store_problems_stay_errors_instead_of_denials() {
+    let cases = [
+        (
+            "truncated",
+            "{\"version\":1".to_owned(),
+            AccountStoreError::Malformed,
+        ),
+        (
+            "legacy sessions key",
+            edited(legacy(), |doc| doc["sessions"] = json!([])).to_string(),
+            AccountStoreError::Malformed,
+        ),
+        (
+            "unsupported version",
+            edited(legacy(), |doc| doc["version"] = json!(2)).to_string(),
+            AccountStoreError::UnsupportedVersion,
+        ),
+        (
+            "plaintext verifier",
+            edited(legacy(), |doc| {
+                doc["accounts"][0]["password_hash"] = json!(PASSWORD)
+            })
+            .to_string(),
+            AccountStoreError::Inconsistent(Inconsistency::InvalidPasswordVerifier),
+        ),
+        (
+            "missing owner",
+            edited(legacy(), |doc| doc["owner_account_id"] = Value::Null).to_string(),
+            AccountStoreError::Inconsistent(Inconsistency::MissingOwner),
+        ),
+    ];
+    for (case, content, expected) in cases {
+        assert_refused_without_change(case, &content, expected);
+    }
+
+    let dir = TempDir::new().unwrap();
+    fs::create_dir(dir.path().join(FILE)).unwrap();
+    let store = store_in(dir.path());
+    let unreadable = |error: AccountStoreError| {
+        matches!(
+            error,
+            AccountStoreError::Storage(StorageError(StoreFileError::Unreadable(_)))
+        )
+    };
+    match store.sign_in("Alice", PASSWORD) {
+        Err(SignInError::Store(error)) => assert!(unreadable(error), "{error:?}"),
+        other => panic!("expected a storage error, got {:?}", other.err()),
+    }
+    let lookup = store.session_account(KNOWN_TOKEN).err();
+    assert!(lookup.is_some_and(unreadable), "{lookup:?}");
+    assert!(dir.path().join(FILE).is_dir());
+}
+
+#[test]
+fn session_records_are_validated_with_the_document_and_refusals_keep_bytes() {
+    let sessions = |records: Value| with_sessions(legacy(), records).to_string();
+    let inconsistent = [
+        (
+            json!([record(&ALICE_ID.to_uppercase(), KNOWN_DIGEST)]),
+            Inconsistency::InvalidAccountId,
+        ),
+        (
+            json!([record(&ALICE_ID[1..], KNOWN_DIGEST)]),
+            Inconsistency::InvalidAccountId,
+        ),
+        (
+            json!([record("", KNOWN_DIGEST)]),
+            Inconsistency::InvalidAccountId,
+        ),
+        (
+            json!([record(CAROL_ID, KNOWN_DIGEST)]),
+            Inconsistency::UnknownSessionAccount,
+        ),
+        (
+            json!([record(ALICE_ID, "")]),
+            Inconsistency::InvalidSessionDigest,
+        ),
+        (
+            json!([record(ALICE_ID, &KNOWN_DIGEST[1..])]),
+            Inconsistency::InvalidSessionDigest,
+        ),
+        (
+            json!([record(ALICE_ID, &format!("{KNOWN_DIGEST}0"))]),
+            Inconsistency::InvalidSessionDigest,
+        ),
+        (
+            json!([record(ALICE_ID, &KNOWN_DIGEST.to_uppercase())]),
+            Inconsistency::InvalidSessionDigest,
+        ),
+        (
+            json!([record(ALICE_ID, &KNOWN_DIGEST.replace('a', "g"))]),
+            Inconsistency::InvalidSessionDigest,
+        ),
+        (
+            json!([
+                record(ALICE_ID, KNOWN_DIGEST),
+                record(ALICE_ID, KNOWN_DIGEST)
+            ]),
+            Inconsistency::DuplicateSessionDigest,
+        ),
+        (
+            json!([record(ALICE_ID, KNOWN_DIGEST), record(BOB_ID, KNOWN_DIGEST)]),
+            Inconsistency::DuplicateSessionDigest,
+        ),
+    ];
+    for (index, (records, problem)) in inconsistent.into_iter().enumerate() {
+        assert_refused_without_change(
+            &format!("inconsistent session {index}"),
+            &sessions(records),
+            AccountStoreError::Inconsistent(problem),
+        );
+    }
+
+    let malformed = [
+        sessions(json!({})),
+        sessions(Value::Null),
+        sessions(json!([KNOWN_DIGEST])),
+        sessions(json!([{"account_id": ALICE_ID}])),
+        sessions(json!([{"token_sha256": KNOWN_DIGEST}])),
+        sessions(json!([{"account_id": ALICE_ID, "token_sha256": 7}])),
+        sessions(
+            json!([{"account_id": ALICE_ID, "token_sha256": KNOWN_DIGEST, "token": KNOWN_TOKEN}]),
+        ),
+        sessions(json!([{"account_id": ALICE_ID, "token_sha256": KNOWN_DIGEST, "expires_at": 0}])),
+        spliced(&format!(
+            r#""browser_sessions":[{{"account_id":"{BOB_ID}","account_id":"{ALICE_ID}","token_sha256":"{KNOWN_DIGEST}"}}]"#
+        )),
+        spliced(&format!(
+            r#""browser_sessions":[{{"account_id":"{ALICE_ID}","token_sha256":"{KNOWN_DIGEST}","token_sha256":"{KNOWN_DIGEST}"}}]"#
+        )),
+        spliced(&format!(
+            r#""browser_sessions":[],"browser_sessions":[{{"account_id":"{ALICE_ID}","token_sha256":"{KNOWN_DIGEST}"}}]"#
+        )),
+    ];
+    for (index, content) in malformed.iter().enumerate() {
+        assert_refused_without_change(
+            &format!("malformed sessions {index}"),
+            content,
+            AccountStoreError::Malformed,
+        );
+    }
+}
+
+#[test]
+fn session_values_and_errors_reveal_no_secrets() {
+    let dir = TempDir::new().unwrap();
+    let store = store_in(dir.path());
+    store
+        .bootstrap_first_admin("Alice", PASSWORD)
+        .expect("the first admin is created");
+    let login = signed_in(&store, "Alice", PASSWORD);
+    let token = login.token().as_str();
+    let stored_digest = digest(token);
+    let verifier = persisted(dir.path())["accounts"][0]["password_hash"]
+        .as_str()
+        .expect("a stored verifier")
+        .to_owned();
+    let denial = denied(&store, "Alice", "not the password");
+    let rendered = [
+        format!("{login:?}"),
+        format!("{:?}", login.token()),
+        format!("{:?}", resolved(&store, token)),
+        format!("{:?}", store.state()),
+        format!("{denial:?}"),
+        denial.to_string(),
+    ];
+    let secrets = [
+        token,
+        stored_digest.as_str(),
+        PASSWORD,
+        verifier.as_str(),
+        "argon2",
+        "password_hash",
+        "token_sha256",
+    ];
+    for (index, text) in rendered.iter().enumerate() {
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "rendered value {index} reveals a secret"
+            );
+        }
+    }
+    assert_eq!(format!("{:?}", login.token()), "SessionToken(..)");
+}
+
+#[test]
+fn sign_in_errors_describe_the_failure_and_keep_store_distinctions() {
+    let inconsistent = |problem| AccountStoreError::Inconsistent(problem).to_string();
+    let cases = [
+        (
+            SignInError::Denied.to_string(),
+            "sign-in credentials were rejected",
+        ),
+        (
+            SignInError::Randomness.to_string(),
+            "secure randomness is unavailable",
+        ),
+        (
+            SignInError::Store(AccountStoreError::Malformed).to_string(),
+            "account store file is malformed",
+        ),
+        (
+            inconsistent(Inconsistency::InvalidSessionDigest),
+            "account store is inconsistent: a session token digest is invalid",
+        ),
+        (
+            inconsistent(Inconsistency::DuplicateSessionDigest),
+            "account store is inconsistent: session token digests are not unique",
+        ),
+        (
+            inconsistent(Inconsistency::UnknownSessionAccount),
+            "account store is inconsistent: a session account does not exist",
+        ),
+    ];
+    for (rendered, expected) in cases {
+        assert_eq!(rendered, expected);
+    }
+
+    let kind = io::ErrorKind::Other;
+    assert_eq!(
+        SignInError::from(StoreFileError::Corrupt),
+        SignInError::Store(AccountStoreError::Malformed)
+    );
+    assert_eq!(
+        SignInError::from(StoreFileError::Unsynced(kind)),
+        SignInError::Store(AccountStoreError::Unsynced(kind))
+    );
+    for error in [
+        StoreFileError::Locking(kind),
+        StoreFileError::Writing(kind),
+        StoreFileError::Publishing(kind),
+    ] {
+        assert_eq!(
+            SignInError::from(error),
+            SignInError::Store(AccountStoreError::Storage(StorageError(error)))
+        );
+    }
+}
