@@ -39,6 +39,7 @@ ENGINE_WORKFLOWS = ['agent_engine_check.yml', 'agent_browser_e2e.yml', 'engine_p
 OWNED_SUBJECT = re.compile(r'target/(?:\$\{\{ matrix\.target \}\}/|[a-z0-9_]+-[a-z0-9_-]+/)?(?:debug|ci-test)/([\w-]+)')
 # Env that only changes how tests run or how output looks; no build script or env!() in the engine graph tracks it.
 RUNTIME_ONLY_ENV = {'RUST_MIN_STACK', 'REFACT_DAEMON_E2E', 'PYTHON3', 'REFACT_BROWSER_E2E',
+                    'REFACT_TEST_WINDOWS_POWERSHELL_CACHE',
                     'CARGO_TERM_COLOR', 'CARGO_TERM_VERBOSE', 'RUST_BACKTRACE', 'NO_COLOR'}
 TARGET_DIR_ENV = ('CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR')
 CARGO_VALUE_FLAGS = {'--profile', '--target', '--target-dir', '--features', '-F', '-p', '--package', '--exclude',
