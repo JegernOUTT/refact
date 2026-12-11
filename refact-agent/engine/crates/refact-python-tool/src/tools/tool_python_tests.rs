@@ -592,13 +592,15 @@ async fn run(ccx: Arc<AMutex<AtCommandsContext>>, code: &str, restart: bool) -> 
                     .map_err(|error| (error.kind(), error.raw_os_error()));
                 (name, metadata)
             });
-            let run_still_marked_running = std::fs::read(dir.join("run.json"))
+            let run_metadata = std::fs::read(dir.join("run.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .map(|metadata| metadata["status"] == "running");
+                .map(|metadata| (metadata["status"].clone(), metadata["error"]["type"] == "RunAbandoned"));
+            let publish_error = &message.extra["sidecar_publication_error"];
             panic!(
                 "run sidecars were not published: {summary}: {error:?}; \
-                 files: {sidecars:?}; run.json still marked running: {run_still_marked_running:?}"
+                 files: {sidecars:?}; run.json (status, abandoned): {run_metadata:?}; \
+                 publication error: {publish_error}"
             );
         }
     }

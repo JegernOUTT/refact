@@ -1652,11 +1652,17 @@ pub async fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
             .create_new(true)
             .open(&tmp)
             .await
-            .map_err(|e| e.to_string())?;
-        file.write_all(data).await.map_err(|e| e.to_string())?;
-        file.sync_all().await.map_err(|e| e.to_string())?;
+            .map_err(|e| format!("opening the staging file: {e}"))?;
+        file.write_all(data)
+            .await
+            .map_err(|e| format!("writing the staging file: {e}"))?;
+        file.sync_all()
+            .await
+            .map_err(|e| format!("syncing the staging file: {e}"))?;
         drop(file);
-        crate::chat::trajectories::atomic_write_file(&tmp, path).await
+        crate::chat::trajectories::atomic_write_file(&tmp, path)
+            .await
+            .map_err(|e| format!("publishing the staging file: {e}"))
     }
     .await;
     if result.is_err() {

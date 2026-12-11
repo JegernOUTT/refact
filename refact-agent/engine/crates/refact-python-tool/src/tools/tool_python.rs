@@ -1164,7 +1164,7 @@ impl ExecutePython for ToolPython {
                     if is_write(&op) {
                         writes.insert(path, bytes);
                     } else {
-                        reads.insert(path);
+                        reads.insert(crate::python_tool::run_output::reported_read_path(path));
                     }
                 }
                 ClientEvent::Kernel(KernelEvent::Completed {
@@ -1423,16 +1423,21 @@ impl ExecutePython for ToolPython {
         for call in run_meta["calls"].as_array_mut().into_iter().flatten() {
             PythonCallRecord::strip_gui_only_fields(call);
         }
+        #[cfg(test)]
+        let mut summary_error = None;
         let publish: Result<(), String> = async {
             for (name, bytes) in &spilled_diffs {
-                crate::python_tool::workspace::atomic_write(&run_dir.join(name), bytes).await?;
+                crate::python_tool::workspace::atomic_write(&run_dir.join(name), bytes)
+                    .await.map_err(|error| format!("diff sidecar: {error}"))?;
             }
             let data = serde_json::to_vec_pretty(&result).map_err(|error| error.to_string())?;
-            crate::python_tool::workspace::atomic_write(&run_dir.join("stdout.txt"), stdout.as_bytes()).await?;
-            crate::python_tool::workspace::atomic_write(&run_dir.join("result.json"), &data).await?;
+            crate::python_tool::workspace::atomic_write(&run_dir.join("stdout.txt"), stdout.as_bytes())
+                .await.map_err(|error| format!("stdout.txt: {error}"))?;
+            crate::python_tool::workspace::atomic_write(&run_dir.join("result.json"), &data)
+                .await.map_err(|error| format!("result.json: {error}"))?;
             crate::python_tool::workspace::atomic_write(
                 &run_dir.join("run.json"), &serde_json::to_vec_pretty(&run_meta).map_err(|error| error.to_string())?,
-            ).await?;
+            ).await.map_err(|error| format!("run.json: {error}"))?;
             failed_run.disarm();
             let summary = serde_json::to_vec(&crate::python_tool::workspace::run_summary(&run_meta));
             let written = match summary {
@@ -1443,10 +1448,12 @@ impl ExecutePython for ToolPython {
             };
             if let Err(error) = written {
                 tracing::warn!(%error, run_id = %run, "Python run summary was not saved");
+                #[cfg(test)]
+                { summary_error = Some(format!("summary.json: {error}")); }
             }
             Ok(())
         }.await;
-        if let Err(error) = publish {
+        if let Err(error) = &publish {
             tracing::warn!(%error, run_id = %run, "Python run files were not saved");
         }
         let output_app = app.clone();
@@ -1519,6 +1526,10 @@ impl ExecutePython for ToolPython {
             message.content = ChatContent::Multimodal(parts);
         }
         message.extra.insert("python".into(), extra);
+        #[cfg(test)]
+        if let Some(error) = publish.err().or(summary_error) {
+            message.extra.insert("sidecar_publication_error".into(), json!(error));
+        }
         if let Some(engine) = &engine_state {
             engine.send_requested_shutdown_when_stored(&app, &chat, &run);
         }

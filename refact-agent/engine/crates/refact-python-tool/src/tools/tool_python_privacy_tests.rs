@@ -94,18 +94,23 @@ artifact.write_text(after)
     )
     .await;
     assert_eq!(result(&message).await, json!(["before\n", "after\n", "after\n"]));
-    assert_eq!(fs::read_to_string(source).unwrap(), "after\n");
-    assert_eq!(
-        fs::read_to_string(workspace.artifacts_dir().join("notes.txt")).unwrap(),
-        "after\n"
-    );
+    let artifact_path = workspace.artifacts_dir().join("notes.txt");
+    assert_eq!(fs::read_to_string(&source).unwrap(), "after\n");
+    assert_eq!(fs::read_to_string(&artifact_path).unwrap(), "after\n");
     let python = &message.extra["python"];
     assert_eq!(python["calls_total"], 0, "{python}");
-    assert_eq!(
-        python["files_read"].as_array().unwrap().len(),
-        2,
-        "{python}"
-    );
+    let reads = python["files_read"].as_array().unwrap();
+    assert_eq!(reads.len(), 2, "{python}");
+    for expected in [source, artifact_path] {
+        let expected = dunce::canonicalize(expected).unwrap();
+        assert!(
+            reads
+                .iter()
+                .any(|read| read.as_str().map(Path::new) == Some(expected.as_path())),
+            "missing reported read {}: {python}",
+            expected.display()
+        );
+    }
     assert_eq!(
         python["files_written"].as_array().unwrap().len(),
         2,
