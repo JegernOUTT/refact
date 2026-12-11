@@ -140,6 +140,61 @@ describe("AgentDialogBubble", () => {
     );
   });
 
+  it.each(["", "   ", "\t\n "])(
+    "shows and seeds each party by its id when the small name is %j",
+    (blank) => {
+      const bubble = renderBubble({
+        ariaLabel: "Request from chat-1 to chat-2",
+        sender: { id: "chat-1", name: blank, kind: "agent" },
+        recipient: { id: "chat-2", name: blank, kind: "person" },
+      });
+      const sender = within(bubble).getByText("chat-1");
+      const arrow = within(bubble).getByLabelText("to");
+      const recipient = within(bubble).getByText("chat-2");
+      expect(follows(sender, arrow)).toBe(true);
+      expect(follows(arrow, recipient)).toBe(true);
+      expect(sender.closest("[aria-hidden]")).toBeNull();
+      expect(recipient.closest("[aria-hidden]")).toBeNull();
+
+      const avatars = avatarsIn(bubble);
+      expect(avatars).toHaveLength(2);
+      expect(avatars[0].outerHTML).toBe(avatarMarkup("chat-1", "agent"));
+      expect(avatars[1].outerHTML).toBe(avatarMarkup("chat-2", "person"));
+      expect(avatarMarkup(blank, "agent")).not.toBe(
+        avatarMarkup("chat-1", "agent"),
+      );
+      expect(avatarMarkup(blank, "person")).not.toBe(
+        avatarMarkup("chat-2", "person"),
+      );
+    },
+  );
+
+  it("keeps a nonblank small name and falls back only for the blank party", () => {
+    const named = renderBubble({
+      ariaLabel: "Request from chat-1 to otter-41",
+      sender: { id: "chat-1", name: "  ", kind: "agent" },
+      recipient: { id: "chat-2", name: "otter-41", kind: "agent" },
+    });
+    expect(within(named).getByText("chat-1")).toBeInTheDocument();
+    expect(within(named).getByText("otter-41")).toBeInTheDocument();
+    expect(within(named).queryByText("chat-2")).toBeNull();
+    expect(avatarsIn(named)[1].outerHTML).toBe(
+      avatarMarkup("otter-41", "agent"),
+    );
+
+    const reversed = renderBubble({
+      ariaLabel: "Request from fern-27 to chat-2",
+      sender: { id: "chat-1", name: "fern-27", kind: "agent" },
+      recipient: { id: "chat-2", name: "", kind: "agent" },
+    });
+    expect(within(reversed).getByText("fern-27")).toBeInTheDocument();
+    expect(within(reversed).queryByText("chat-1")).toBeNull();
+    expect(within(reversed).getByText("chat-2")).toBeInTheDocument();
+    expect(avatarsIn(reversed)[0].outerHTML).toBe(
+      avatarMarkup("fern-27", "agent"),
+    );
+  });
+
   it("shows a status without metadata and omits the row when both are absent", () => {
     const withStatus = renderBubble({ meta: [] });
     expect(within(withStatus).getByText("replied")).toBeInTheDocument();

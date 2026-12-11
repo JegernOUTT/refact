@@ -31,7 +31,8 @@ export type AgentDialogBubbleProps = {
 };
 
 const Party: React.FC<{ party: AgentDialogParty }> = ({ party }) => {
-  const name = party.name ?? party.id;
+  const name =
+    party.name !== null && party.name.trim() !== "" ? party.name : party.id;
   return (
     <span className={styles.party}>
       <Avatar name={name} kind={party.kind} decorative />
