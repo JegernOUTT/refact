@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::password::{hash_password, PasswordError};
+use crate::password::{hash_password, parse_verifier, PasswordError};
 use crate::store_file::{StoreFile, StoreFileError};
 use crate::username::{Username, UsernameError};
 
@@ -69,6 +69,7 @@ pub enum AccountStoreError {
 pub enum Inconsistency {
     InvalidAccountId,
     InvalidUsername,
+    InvalidPasswordVerifier,
     DuplicateAccountId,
     DuplicateUsername,
     MissingOwner,
@@ -274,6 +275,8 @@ fn validate(document: StoredDocument) -> Result<AccountState, Inconsistency> {
         let id = AccountId::parse(&account.id).ok_or(Inconsistency::InvalidAccountId)?;
         let username =
             Username::parse(&account.username).map_err(|_| Inconsistency::InvalidUsername)?;
+        parse_verifier(&account.password_hash)
+            .map_err(|_| Inconsistency::InvalidPasswordVerifier)?;
         if !ids.insert(account.id) {
             return Err(Inconsistency::DuplicateAccountId);
         }
@@ -409,6 +412,7 @@ impl fmt::Display for Inconsistency {
         f.write_str(match self {
             Inconsistency::InvalidAccountId => "an account id is invalid",
             Inconsistency::InvalidUsername => "an account username is invalid",
+            Inconsistency::InvalidPasswordVerifier => "an account password verifier is invalid",
             Inconsistency::DuplicateAccountId => "account ids are not unique",
             Inconsistency::DuplicateUsername => "account usernames are not unique",
             Inconsistency::MissingOwner => "the owner account is missing",

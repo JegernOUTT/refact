@@ -1,7 +1,7 @@
 use std::fmt;
 
 use argon2::password_hash::Error as HashError;
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, Version, ARGON2ID_IDENT};
+use argon2::{Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version, ARGON2ID_IDENT};
 
 const MIN_LENGTH: usize = 8;
 
@@ -24,6 +24,15 @@ pub fn hash_password(password: &str) -> Result<String, PasswordError> {
 }
 
 pub fn verify_password(password: &str, encoded: &str) -> Result<bool, PasswordError> {
+    let hash = parse_verifier(encoded)?;
+    match Argon2::default().verify_password(password.as_bytes(), &hash) {
+        Ok(()) => Ok(true),
+        Err(HashError::PasswordInvalid) => Ok(false),
+        Err(_) => Err(PasswordError::MalformedVerifier),
+    }
+}
+
+pub(crate) fn parse_verifier(encoded: &str) -> Result<PasswordHash, PasswordError> {
     let hash = PasswordHash::new(encoded).map_err(|_| PasswordError::MalformedVerifier)?;
     if hash.algorithm != ARGON2ID_IDENT || hash.version != Some(Version::V0x13.into()) {
         return Err(PasswordError::UnsupportedAlgorithm);
@@ -31,11 +40,8 @@ pub fn verify_password(password: &str, encoded: &str) -> Result<bool, PasswordEr
     if hash.salt.is_none() || hash.hash.is_none() {
         return Err(PasswordError::MalformedVerifier);
     }
-    match Argon2::default().verify_password(password.as_bytes(), &hash) {
-        Ok(()) => Ok(true),
-        Err(HashError::PasswordInvalid) => Ok(false),
-        Err(_) => Err(PasswordError::MalformedVerifier),
-    }
+    Params::try_from(&hash).map_err(|_| PasswordError::MalformedVerifier)?;
+    Ok(hash)
 }
 
 impl fmt::Display for PasswordError {

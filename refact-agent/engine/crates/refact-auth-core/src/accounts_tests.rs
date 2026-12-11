@@ -10,8 +10,9 @@ use tempfile::TempDir;
 use crate::accounts::NewAdmin;
 use crate::store_file::StoreFileError;
 use crate::{
-    verify_password, AccountId, AccountRole, AccountState, AccountStore, AccountStoreError,
-    AccountSummary, Inconsistency, MultiUserMode, PasswordError, StorageError, UsernameError,
+    hash_password, verify_password, AccountId, AccountRole, AccountState, AccountStore,
+    AccountStoreError, AccountSummary, Inconsistency, MultiUserMode, PasswordError, StorageError,
+    UsernameError,
 };
 
 const FILE: &str = "multiuser.json";
@@ -78,7 +79,11 @@ fn persisted_verifier(dir: &Path) -> String {
 }
 
 fn account(id: &str, username: &str, role: &str) -> Value {
-    json!({"id": id, "username": username, "role": role, "password_hash": VERIFIER})
+    account_with_verifier(id, username, role, VERIFIER)
+}
+
+fn account_with_verifier(id: &str, username: &str, role: &str, verifier: &str) -> Value {
+    json!({"id": id, "username": username, "role": role, "password_hash": verifier})
 }
 
 fn document(mode: &str, owner: Value, accounts: Vec<Value>) -> Value {
@@ -120,23 +125,52 @@ fn raw_enabled(records: &str) -> String {
     ))
 }
 
+fn invalid_verifiers() -> Vec<String> {
+    let (without_output, output) = VERIFIER.rsplit_once('$').expect("output field");
+    let (without_salt, _) = without_output.rsplit_once('$').expect("salt field");
+    vec![
+        String::new(),
+        PASSWORD.to_owned(),
+        VERIFIER[1..].to_owned(),
+        format!(" {VERIFIER}"),
+        format!("{VERIFIER}\n"),
+        format!("{VERIFIER}$"),
+        without_output.to_owned(),
+        without_salt.to_owned(),
+        format!("{without_salt}$c2FsdA${output}"),
+        VERIFIER.replace("m=19456,", "m=7,"),
+        VERIFIER.replace("t=2,", "t=0,"),
+        VERIFIER.replace("p=1$", "p=0$"),
+        VERIFIER.replace("p=1$", "p=1,x=1$"),
+        VERIFIER.replace("$argon2id$", "$argon2i$"),
+        VERIFIER.replace("$argon2id$", "$argon2d$"),
+        VERIFIER.replace("$v=19$", "$v=16$"),
+        VERIFIER.replace("$v=19$", "$"),
+        "$scrypt$ln=16,r=8,p=1$aM15713r3Xsvxbi31lqr1Q$nFNh2CVHVjNldFVKDHDlm4CbdRSCdEBsjjJxD+iCs5E"
+            .to_owned(),
+    ]
+}
+
 fn assert_summary(summary: &AccountSummary, id: &str, username: &str, role: AccountRole) {
     assert_eq!(summary.id().as_str(), id);
     assert_eq!(summary.username().as_str(), username);
     assert_eq!(summary.role(), role);
 }
 
-fn assert_refused_without_change(content: &str, expected: AccountStoreError) {
+fn assert_refused_without_change(case: &str, content: &str, expected: AccountStoreError) {
     let dir = written(content);
     let store = store_in(dir.path());
-    assert_eq!(unloadable(&store), expected, "{content}");
+    assert_eq!(store.state().err(), Some(expected), "{case}");
     assert_eq!(
-        refused(store.bootstrap_first_admin("Mallory", PASSWORD)),
-        expected,
-        "{content}"
+        store.bootstrap_first_admin("Mallory", PASSWORD).err(),
+        Some(expected),
+        "{case}"
     );
-    assert_eq!(fs::read_to_string(dir.path().join(FILE)).unwrap(), content);
-    assert_eq!(names(dir.path()), [FILE, LOCK]);
+    assert!(
+        fs::read(dir.path().join(FILE)).unwrap() == content.as_bytes(),
+        "{case}: the refused document was changed"
+    );
+    assert_eq!(names(dir.path()), [FILE, LOCK], "{case}");
 }
 
 #[test]
@@ -433,8 +467,12 @@ fn malformed_documents_are_errors_and_stay_unchanged() {
                 .remove("password_hash");
         }),
     ];
-    for content in &cases {
-        assert_refused_without_change(content, AccountStoreError::Malformed);
+    for (index, content) in cases.iter().enumerate() {
+        assert_refused_without_change(
+            &format!("malformed document {index}"),
+            content,
+            AccountStoreError::Malformed,
+        );
     }
 }
 
@@ -450,8 +488,12 @@ fn unsupported_versions_are_refused_even_with_unknown_content() {
         }),
         json!({"version": 99}).to_string(),
     ];
-    for content in &cases {
-        assert_refused_without_change(content, AccountStoreError::UnsupportedVersion);
+    for (index, content) in cases.iter().enumerate() {
+        assert_refused_without_change(
+            &format!("unsupported document {index}"),
+            content,
+            AccountStoreError::UnsupportedVersion,
+        );
     }
 }
 
@@ -541,11 +583,122 @@ fn inconsistent_documents_are_errors_and_stay_unchanged() {
             Inconsistency::DuplicateAccountId,
         ),
     ];
-    for (document, problem) in cases {
+    for (index, (document, problem)) in cases.into_iter().enumerate() {
         assert_refused_without_change(
+            &format!("{problem:?} document {index}"),
             &document.to_string(),
             AccountStoreError::Inconsistent(problem),
         );
+    }
+}
+
+#[test]
+fn valid_password_verifiers_reload_after_reopening_without_rewrite() {
+    let cases = [
+        (
+            "library default verifier",
+            hash_password(PASSWORD).expect("the fixture password is long enough"),
+        ),
+        ("default cost fixture", VERIFIER.to_owned()),
+        (
+            "minimum cost",
+            VERIFIER.replace("m=19456,t=2,p=1", "m=8,t=1,p=1"),
+        ),
+        (
+            "higher cost",
+            VERIFIER.replace("m=19456,t=2,p=1", "m=65536,t=3,p=4"),
+        ),
+    ];
+    for (case, verifier) in &cases {
+        let content = document(
+            "on",
+            json!(OWNER_ID),
+            vec![
+                account_with_verifier(OWNER_ID, "Alice", "admin", verifier),
+                account_with_verifier(OTHER_ID, "Bob", "user", verifier),
+            ],
+        )
+        .to_string();
+        let dir = written(&content);
+        let store = store_in(dir.path());
+        for state in [store.state(), store_in(dir.path()).state()] {
+            let state = state.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            assert_eq!(state.mode(), MultiUserMode::On, "{case}");
+            assert_eq!(
+                state.owner().map(AccountId::as_str),
+                Some(OWNER_ID),
+                "{case}"
+            );
+            assert_eq!(state.accounts().len(), 2, "{case}");
+            assert_summary(&state.accounts()[0], OWNER_ID, "Alice", AccountRole::Admin);
+            assert_summary(&state.accounts()[1], OTHER_ID, "Bob", AccountRole::User);
+            assert!(
+                !format!("{state:?}").contains(verifier.as_str()),
+                "{case}: the state discloses the verifier"
+            );
+        }
+        assert!(
+            fs::read(dir.path().join(FILE)).unwrap() == content.as_bytes(),
+            "{case}: the document was rewritten"
+        );
+        assert_eq!(names(dir.path()), [FILE], "{case}");
+    }
+}
+
+#[test]
+fn invalid_password_verifiers_are_refused_without_change_or_disclosure() {
+    let expected = AccountStoreError::Inconsistent(Inconsistency::InvalidPasswordVerifier);
+    let owned_by = |mode: &str, verifier: &str| {
+        document(
+            mode,
+            json!(OWNER_ID),
+            vec![account_with_verifier(OWNER_ID, "Alice", "admin", verifier)],
+        )
+        .to_string()
+    };
+    let verifiers = invalid_verifiers();
+    for (index, verifier) in verifiers.iter().enumerate() {
+        assert_refused_without_change(
+            &format!("owner verifier {index}"),
+            &owned_by("on", verifier),
+            expected,
+        );
+    }
+    let others = [
+        String::new(),
+        PASSWORD.to_owned(),
+        VERIFIER.replace("m=19456,", "m=7,"),
+    ];
+    for (index, verifier) in others.iter().enumerate() {
+        let second = document(
+            "on",
+            json!(OWNER_ID),
+            vec![
+                account(OWNER_ID, "Alice", "admin"),
+                account_with_verifier(OTHER_ID, "Bob", "user", verifier),
+            ],
+        );
+        assert_refused_without_change(
+            &format!("second account verifier {index}"),
+            &second.to_string(),
+            expected,
+        );
+        assert_refused_without_change(
+            &format!("disabled owner verifier {index}"),
+            &owned_by("off", verifier),
+            expected,
+        );
+    }
+    for text in [format!("{expected:?}"), expected.to_string()] {
+        for secret in ["argon2", "password_hash", PASSWORD] {
+            assert!(!text.contains(secret), "the error discloses a credential");
+        }
+        for (index, verifier) in verifiers.iter().enumerate() {
+            assert!(
+                verifier.is_empty() || !text.contains(verifier.as_str()),
+                "the error discloses verifier {index}"
+            );
+        }
     }
 }
 
@@ -579,17 +732,28 @@ fn unambiguous_raw_documents_load_and_initialize() {
             ],
         ),
     ];
-    for (content, mode, owner, accounts) in cases {
+    for (index, (content, mode, owner, accounts)) in cases.into_iter().enumerate() {
         let dir = written(&content);
         let state = loaded(&store_in(dir.path()));
-        assert_eq!(state.mode(), mode, "{content}");
-        assert_eq!(state.owner().map(AccountId::as_str), owner, "{content}");
-        assert_eq!(state.accounts().len(), accounts.len(), "{content}");
+        assert_eq!(state.mode(), mode, "raw document {index}");
+        assert_eq!(
+            state.owner().map(AccountId::as_str),
+            owner,
+            "raw document {index}"
+        );
+        assert_eq!(
+            state.accounts().len(),
+            accounts.len(),
+            "raw document {index}"
+        );
         for (summary, (id, username, role)) in state.accounts().iter().zip(accounts) {
             assert_summary(summary, id, username, role);
         }
-        assert_eq!(fs::read_to_string(dir.path().join(FILE)).unwrap(), content);
-        assert_eq!(names(dir.path()), [FILE]);
+        assert!(
+            fs::read(dir.path().join(FILE)).unwrap() == content.as_bytes(),
+            "raw document {index} was rewritten"
+        );
+        assert_eq!(names(dir.path()), [FILE], "raw document {index}");
     }
 
     let dir = written(&escaped_disabled);
@@ -628,8 +792,12 @@ fn repeated_document_fields_are_malformed_and_stay_unchanged() {
         )),
         raw(r#"{"version":2,"sessions":[],"sessions":[]}"#),
     ];
-    for content in &cases {
-        assert_refused_without_change(content, AccountStoreError::Malformed);
+    for (index, content) in cases.iter().enumerate() {
+        assert_refused_without_change(
+            &format!("repeated document field {index}"),
+            content,
+            AccountStoreError::Malformed,
+        );
     }
 }
 
@@ -647,14 +815,19 @@ fn repeated_account_fields_are_malformed_and_stay_unchanged() {
             r#"{"id":"OTHER","username":"Bob","role":"user","role":"user","password_hash":"VERIFIER"}"#
         ),
     ];
-    for records in cases {
-        assert_refused_without_change(&raw_enabled(records), AccountStoreError::Malformed);
+    for (index, records) in cases.into_iter().enumerate() {
+        assert_refused_without_change(
+            &format!("repeated account field {index}"),
+            &raw_enabled(records),
+            AccountStoreError::Malformed,
+        );
     }
 }
 
 #[test]
 fn unambiguous_unknown_versions_stay_unsupported() {
     assert_refused_without_change(
+        "unknown version 2 content",
         r#"{"version":2,"mode":null,"sessions":[{"ttl":0.5,"skew":-1,"pinned":false,"token":"x"}]}"#,
         AccountStoreError::UnsupportedVersion,
     );
@@ -815,6 +988,10 @@ fn errors_describe_the_failure_without_store_contents() {
         (
             inconsistent(Inconsistency::InvalidUsername),
             "account store is inconsistent: an account username is invalid".to_owned(),
+        ),
+        (
+            inconsistent(Inconsistency::InvalidPasswordVerifier),
+            "account store is inconsistent: an account password verifier is invalid".to_owned(),
         ),
         (
             inconsistent(Inconsistency::DuplicateAccountId),

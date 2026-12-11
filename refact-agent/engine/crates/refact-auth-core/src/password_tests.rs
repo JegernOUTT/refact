@@ -1,5 +1,6 @@
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, Version};
 
+use crate::password::parse_verifier;
 use crate::{hash_password, verify_password, PasswordError};
 
 const PASSWORD: &str = "Tr0ub4dor & Caf\u{e9}";
@@ -114,6 +115,10 @@ fn verifiers_are_argon2id_phc_strings_with_library_defaults() {
         Params::DEFAULT_OUTPUT_LEN
     );
     assert_eq!(hash.to_string(), encoded);
+    assert_eq!(
+        parse_verifier(&encoded).map(|parsed| parsed.to_string()),
+        Ok(encoded)
+    );
 }
 
 #[test]
@@ -122,6 +127,10 @@ fn verifiers_keep_their_own_argon2id_cost_parameters() {
     assert!(
         encoded.starts_with("$argon2id$v=19$m=8,t=1,p=1$"),
         "{encoded}"
+    );
+    assert_eq!(
+        parse_verifier(&encoded).map(|parsed| parsed.to_string()),
+        Ok(encoded.clone())
     );
     assert_eq!(verify_password(PASSWORD, &encoded), Ok(true));
     assert_eq!(verify_password("Tr0ub4dor & Cafe", &encoded), Ok(false));
@@ -146,11 +155,19 @@ fn malformed_verifiers_are_errors_rather_than_mismatches() {
         valid.replace("m=8,", "m=7,"),
         valid.replace("t=1,", "t=0,"),
         valid.replace("p=1$", "p=1,x=1$"),
+        valid.replace("p=1$", "p=0$"),
+        valid.replace("p=1$", "p=2$"),
+        valid.replace("t=1,", "t=one,"),
     ];
     for encoded in &malformed {
         assert_eq!(
             verify_password(PASSWORD, encoded),
             Err(PasswordError::MalformedVerifier),
+            "{encoded:?}"
+        );
+        assert_eq!(
+            parse_verifier(encoded).err(),
+            Some(PasswordError::MalformedVerifier),
             "{encoded:?}"
         );
     }
@@ -174,6 +191,11 @@ fn verifiers_for_other_algorithms_or_versions_are_unsupported() {
         assert_eq!(
             verify_password(PASSWORD, encoded),
             Err(PasswordError::UnsupportedAlgorithm),
+            "{encoded:?}"
+        );
+        assert_eq!(
+            parse_verifier(encoded).err(),
+            Some(PasswordError::UnsupportedAlgorithm),
             "{encoded:?}"
         );
     }
