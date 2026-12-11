@@ -1,4 +1,6 @@
 pub mod env;
+#[cfg(unix)]
+pub mod process_group;
 pub mod pty;
 pub mod registry;
 pub mod spawn;
