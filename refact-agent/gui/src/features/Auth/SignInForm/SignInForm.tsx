@@ -1,8 +1,9 @@
 import classNames from "classnames";
-import { Eye, EyeOff, TriangleAlert } from "lucide-react";
+import { Clock, Eye, EyeOff, TriangleAlert } from "lucide-react";
 import React, { useId, useState } from "react";
 
 import { Button, Icon, IconButton } from "../../../components/ui";
+import { RefactIcon } from "../../../images/RefactIcon";
 import styles from "./SignInForm.module.css";
 
 export interface SignInFormProps {
@@ -19,6 +20,9 @@ export const SignInForm: React.FC<SignInFormProps> = ({ failed = false }) => {
     <main className={styles.root}>
       <div className={styles.card}>
         <header className={styles.header}>
+          <span aria-hidden="true" className={styles.logo}>
+            <RefactIcon className={styles.logoMark} />
+          </span>
           <h1 className={styles.title} id={titleId}>
             Sign in to Refact
           </h1>
@@ -31,13 +35,8 @@ export const SignInForm: React.FC<SignInFormProps> = ({ failed = false }) => {
           aria-labelledby={titleId}
           className={styles.form}
           method="post"
+          noValidate
         >
-          {failed ? (
-            <p className={styles.alert} role="alert">
-              <Icon icon={TriangleAlert} size="sm" tone="danger" />
-              Wrong username or password.
-            </p>
-          ) : null}
           <div className={styles.field}>
             <label className={styles.label} htmlFor={usernameId}>
               Username
@@ -45,10 +44,10 @@ export const SignInForm: React.FC<SignInFormProps> = ({ failed = false }) => {
             <input
               autoCapitalize="none"
               autoComplete="username"
+              autoCorrect="off"
               className={styles.input}
               id={usernameId}
               name="username"
-              required
               spellCheck={false}
               type="text"
             />
@@ -63,7 +62,6 @@ export const SignInForm: React.FC<SignInFormProps> = ({ failed = false }) => {
                 className={classNames(styles.input, styles.passwordInput)}
                 id={passwordId}
                 name="password"
-                required
                 type={passwordShown ? "text" : "password"}
               />
               <IconButton
@@ -77,6 +75,12 @@ export const SignInForm: React.FC<SignInFormProps> = ({ failed = false }) => {
               />
             </div>
           </div>
+          {failed ? (
+            <p className={styles.error} role="alert">
+              <Icon icon={TriangleAlert} size="sm" tone="danger" />
+              Wrong username or password.
+            </p>
+          ) : null}
           <Button
             className={styles.submit}
             size="lg"
@@ -85,19 +89,22 @@ export const SignInForm: React.FC<SignInFormProps> = ({ failed = false }) => {
           >
             Sign in
           </Button>
-          <p className={styles.note}>
-            This browser stays signed in until you sign out.
-          </p>
         </form>
-        <footer className={styles.footer}>
-          <p className={styles.footerLine}>
-            No account yet? Ask an admin for an invite link.
-          </p>
-          <p className={styles.footerLine}>
-            Forgot your password? An admin can make you a reset link.
-          </p>
-        </footer>
+        <p className={styles.note}>
+          <Icon
+            className={styles.noteIcon}
+            icon={Clock}
+            size="sm"
+            tone="muted"
+          />
+          <span>This browser stays signed in until you sign out.</span>
+        </p>
       </div>
+      <p className={styles.footer}>
+        No account yet? Ask an admin for an invite link.
+        <br />
+        Forgot your password? An admin can make you a reset link.
+      </p>
     </main>
   );
 };

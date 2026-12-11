@@ -42,6 +42,33 @@ function getInput(label: string): HTMLInputElement {
   return input;
 }
 
+function getElement(node: Node | null, description: string): HTMLElement {
+  if (!(node instanceof HTMLElement)) {
+    throw new Error(`Expected ${description} to be an HTML element`);
+  }
+  return node;
+}
+
+function getFooter(): HTMLElement {
+  return screen.getByText(
+    /^No account yet\? Ask an admin for an invite link\./,
+  );
+}
+
+function textLines(element: Element): string[] {
+  return Array.from(element.childNodes)
+    .map((node) => (node.nodeName === "BR" ? "\n" : node.textContent ?? ""))
+    .join("")
+    .split("\n");
+}
+
+function expectChildren(parent: Element, children: Element[]) {
+  expect(parent.children).toHaveLength(children.length);
+  children.forEach((child, index) => {
+    expect(parent.children.item(index)).toBe(child);
+  });
+}
+
 beforeEach(() => {
   submissions = [];
   document.addEventListener("submit", recordSubmission);
@@ -68,15 +95,14 @@ describe("SignInForm", () => {
     expect(username).toHaveAttribute("type", "text");
     expect(username).toHaveAttribute("autocomplete", "username");
     expect(username).toHaveAttribute("autocapitalize", "none");
+    expect(username).toHaveAttribute("autocorrect", "off");
     expect(username).toHaveAttribute("spellcheck", "false");
-    expect(username).toBeRequired();
     expect(username.value).toBe("");
 
     expect(password.form).toBe(form);
     expect(password).toHaveAttribute("name", "password");
     expect(password).toHaveAttribute("type", "password");
     expect(password).toHaveAttribute("autocomplete", "current-password");
-    expect(password).toBeRequired();
     expect(password.value).toBe("");
 
     expect(Array.from(new FormData(form).keys())).toEqual([
@@ -92,19 +118,70 @@ describe("SignInForm", () => {
     expect(
       screen.getByText("This browser stays signed in until you sign out."),
     ).toBeInTheDocument();
-    expect(
-      screen.getByText("No account yet? Ask an admin for an invite link."),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        "Forgot your password? An admin can make you a reset link.",
-      ),
-    ).toBeInTheDocument();
+    expect(textLines(getFooter())).toEqual([
+      "No account yet? Ask an admin for an invite link.",
+      "Forgot your password? An admin can make you a reset link.",
+    ]);
     expect(screen.getAllByRole("button")).toEqual([
       screen.getByRole("button", { name: "Show password" }),
       screen.getByRole("button", { name: "Sign in" }),
     ]);
     expect(screen.queryAllByRole("link")).toHaveLength(0);
+  });
+
+  it("arranges the branded header, form, note and help footer like the approved mockup", () => {
+    render(<SignInForm failed />);
+
+    const main = screen.getByRole("main");
+    const heading = screen.getByRole("heading", {
+      level: 1,
+      name: "Sign in to Refact",
+    });
+    const header = getElement(heading.parentElement, "the header");
+    const card = getElement(header.parentElement, "the card");
+    const logo = getElement(header.firstElementChild, "the logo");
+    const host = screen.getByText(window.location.host);
+    const form = getForm();
+    const username = getInput("Username");
+    const usernameField = getElement(username.parentElement, "username field");
+    const password = getInput("Password");
+    const passwordControl = getElement(password.parentElement, "password box");
+    const passwordField = getElement(
+      passwordControl.parentElement,
+      "password field",
+    );
+    const reveal = screen.getByRole("button", { name: "Show password" });
+    const alert = within(form).getByRole("alert");
+    const submit = within(form).getByRole("button", { name: "Sign in" });
+    const note = getElement(
+      screen.getByText("This browser stays signed in until you sign out.")
+        .parentElement,
+      "the sign-in note",
+    );
+    const footer = getFooter();
+
+    expectChildren(main, [card, footer]);
+    expectChildren(card, [header, form, note]);
+    expectChildren(header, [logo, heading, host]);
+    expectChildren(form, [usernameField, passwordField, alert, submit]);
+    expectChildren(usernameField, [screen.getByText("Username"), username]);
+    expectChildren(passwordField, [
+      screen.getByText("Password"),
+      passwordControl,
+    ]);
+    expectChildren(passwordControl, [password, reveal]);
+
+    expect(logo).toHaveAttribute("aria-hidden", "true");
+    expect(logo.querySelector("svg")).not.toBeNull();
+    expect(note.tagName).toBe("P");
+    expect(note.firstElementChild?.tagName.toLowerCase()).toBe("svg");
+    expect(alert.querySelector("svg")).not.toBeNull();
+    expect(reveal.querySelector("svg")).not.toBeNull();
+    const icons = Array.from(main.querySelectorAll("svg"));
+    expect(icons).toHaveLength(4);
+    for (const icon of icons) {
+      expect(icon.closest('[aria-hidden="true"]')).not.toBeNull();
+    }
   });
 
   it.each([
@@ -179,12 +256,26 @@ describe("SignInForm", () => {
     ]);
   });
 
-  it("does not submit empty credentials", async () => {
+  it("posts blank credentials for the server to reject (intentional alignment with the approved noValidate mockup)", async () => {
     const { user } = render(<SignInForm />);
+    const form = getForm();
+    const submit = screen.getByRole("button", { name: "Sign in" });
 
-    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(form).toHaveAttribute("novalidate");
+    expect(form.noValidate).toBe(true);
+    expect(getInput("Username")).not.toBeRequired();
+    expect(getInput("Password")).not.toBeRequired();
 
-    expect(submissions).toHaveLength(0);
+    await user.click(submit);
+
+    expect(submissions).toHaveLength(1);
+    const [submission] = submissions;
+    expect(submission.submitter).toBe(submit);
+    expect(submission.preventedByForm).toBe(false);
+    expect(submission.entries).toEqual([
+      ["username", ""],
+      ["password", ""],
+    ]);
   });
 
   it("shows one generic failure only when indicated", () => {
