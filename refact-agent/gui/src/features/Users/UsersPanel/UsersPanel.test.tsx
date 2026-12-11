@@ -167,6 +167,25 @@ function actionsButton(username: string) {
   });
 }
 
+function removalDialog(username: string): HTMLElement {
+  return screen.getByRole("alertdialog", { name: `Remove ${username}?` });
+}
+
+async function openRemoval(
+  user: ReturnType<typeof renderPanel>["user"],
+  username: string,
+): Promise<HTMLElement> {
+  await user.click(actionsButton(username));
+  await user.click(
+    screen.getByRole("menuitem", { name: `Remove ${username}…` }),
+  );
+  return removalDialog(username);
+}
+
+function removalDescription(username: string): string {
+  return `${username} loses access right away and needs a new invite to come back. Their messages stay in chats with their name.`;
+}
+
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
@@ -282,6 +301,10 @@ describe("UsersPanel", () => {
 
     await user.click(actionsButton("dmitry"));
     await user.click(screen.getByRole("menuitem", { name: "Remove dmitry…" }));
+    expect(handlers.onRemove).not.toHaveBeenCalled();
+    await user.click(
+      within(removalDialog("dmitry")).getByRole("button", { name: "Remove" }),
+    );
     expect(handlers.onRemove).toHaveBeenCalledOnce();
     expect(handlers.onRemove).toHaveBeenCalledWith(DMITRY.id);
 
@@ -509,6 +532,195 @@ describe("UsersPanel", () => {
       }),
     ).toBeNull();
     expectNoCalls(handlers);
+  });
+
+  it("asks before removing and does nothing on Cancel or Escape", async () => {
+    const { handlers, user } = renderPanel();
+
+    const dialog = await openRemoval(user, "dmitry");
+    expect(screen.queryByRole("button", { name: "Invite people" })).toBeNull();
+    expect(dialog).toHaveAccessibleDescription(removalDescription("dmitry"));
+    expect(
+      within(dialog)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual(["Cancel", "Remove"]);
+    expect(
+      within(dialog).getByRole("button", { name: "Cancel" }),
+    ).toHaveFocus();
+    expectNoCalls(handlers);
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expectNoCalls(handlers);
+
+    await openRemoval(user, "dmitry");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(rowFor("dmitry")).toBeInTheDocument();
+    expectNoCalls(handlers);
+  });
+
+  it("requests removal of exactly the displayed account once, after explicit confirmation", async () => {
+    const { handlers, props, rerender, user } = renderPanel({
+      viewer: OWNER_VIEWER,
+    });
+
+    const dialog = await openRemoval(user, "olga");
+    expect(handlers.onRemove).not.toHaveBeenCalled();
+    await user.click(within(dialog).getByRole("button", { name: "Remove" }));
+
+    expect(handlers.onRemove).toHaveBeenCalledOnce();
+    expect(handlers.onRemove).toHaveBeenCalledWith(OLGA.id);
+    expect(handlers.onRemove).not.toHaveBeenCalledWith("olga");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(rowFor("olga")).toBeInTheDocument();
+    expect(screen.queryByText(/removed/i)).toBeNull();
+
+    rerender(<UsersPanel {...props} />);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(handlers.onRemove).toHaveBeenCalledOnce();
+    expect(handlers.onResetPassword).not.toHaveBeenCalled();
+    expect(handlers.onChangeRole).not.toHaveBeenCalled();
+    expect(handlers.onRevokeInvite).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Partial<UsersPanelProps>]>([
+    [
+      "the account disappears",
+      { state: { ...ON_STATE, accounts: [OWNER, OLGA, MARIA] } },
+    ],
+    [
+      "another account takes over its name",
+      {
+        state: {
+          ...ON_STATE,
+          accounts: [
+            OWNER,
+            OLGA,
+            MARIA,
+            { ...DMITRY, id: "5d7f9b1c3e5a7c9e1b3d5f7a9c1e3b5d" },
+          ],
+        },
+      },
+    ],
+    [
+      "the server withdraws removal",
+      {
+        state: {
+          ...ON_STATE,
+          accounts: [
+            OWNER,
+            OLGA,
+            MARIA,
+            { ...DMITRY, capabilities: { ...ALLOWED, remove: false } },
+          ],
+        },
+      },
+    ],
+    [
+      "the account becomes the owner",
+      {
+        state: {
+          ...ON_STATE,
+          accounts: [
+            { ...OWNER, owner: false },
+            OLGA,
+            MARIA,
+            { ...DMITRY, owner: true },
+          ],
+        },
+      },
+    ],
+    [
+      "the viewer becomes that account",
+      { viewer: { kind: "account", accountId: DMITRY.id, role: "admin" } },
+    ],
+    [
+      "the viewer is no longer an admin",
+      { viewer: { ...ADMIN_VIEWER, role: "user" } },
+    ],
+    ["a different admin is viewing", { viewer: OWNER_VIEWER }],
+    ["multi-user mode turns off", { state: { status: "off" } }],
+    ["the list reloads", { state: { status: "loading" } }],
+  ])(
+    "closes the confirmation instead of retargeting it when %s",
+    async (_, change) => {
+      const { handlers, props, rerender, user } = renderPanel();
+      await openRemoval(user, "dmitry");
+
+      rerender(<UsersPanel {...props} {...change} />);
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+
+      rerender(<UsersPanel {...props} />);
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(rowFor("dmitry")).toBeInTheDocument();
+      expectNoCalls(handlers);
+    },
+  );
+
+  it("keeps the confirmation on the same account when unrelated rows change", async () => {
+    const { handlers, props, rerender, user } = renderPanel();
+    await openRemoval(user, "dmitry");
+
+    rerender(
+      <UsersPanel
+        {...props}
+        state={{ ...ON_STATE, accounts: [DMITRY, OWNER, OLGA] }}
+      />,
+    );
+    const dialog = removalDialog("dmitry");
+    await user.click(within(dialog).getByRole("button", { name: "Remove" }));
+    expect(handlers.onRemove).toHaveBeenCalledOnce();
+    expect(handlers.onRemove).toHaveBeenCalledWith(DMITRY.id);
+  });
+
+  it("shows markup-like display names as plain text and removes by id", async () => {
+    const name = '<img src=x onerror="alert(1)"><b>eve</b>';
+    const eve: AccountSummary = {
+      ...DMITRY,
+      id: "2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a",
+      username: name,
+    };
+    const { handlers, user } = renderPanel({
+      state: { ...ON_STATE, accounts: [OWNER, OLGA, eve] },
+    });
+
+    const dialog = await openRemoval(user, name);
+    expect(within(dialog).getByRole("heading")).toHaveTextContent(
+      `Remove ${name}?`,
+    );
+    expect(dialog).toHaveAccessibleDescription(removalDescription(name));
+    expect(dialog.querySelector("img, b")).toBeNull();
+
+    await user.click(within(dialog).getByRole("button", { name: "Remove" }));
+    expect(handlers.onRemove).toHaveBeenCalledOnce();
+    expect(handlers.onRemove).toHaveBeenCalledWith(eve.id);
+  });
+
+  it("leaves reset, invite and revoke immediate around a removal confirmation", async () => {
+    const { handlers, user } = renderPanel();
+
+    const dialog = await openRemoval(user, "dmitry");
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    await user.click(actionsButton("maria.k"));
+    await user.click(
+      screen.getByRole("menuitem", { name: "Create password reset link…" }),
+    );
+    expect(handlers.onResetPassword).toHaveBeenCalledOnce();
+    expect(handlers.onResetPassword).toHaveBeenCalledWith(MARIA.id);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Invite people" }));
+    expect(handlers.onInvite).toHaveBeenCalledOnce();
+    await user.click(
+      screen.getByRole("button", { name: /^Revoke admin invite/ }),
+    );
+    expect(handlers.onRevokeInvite).toHaveBeenCalledOnce();
+    expect(handlers.onRevokeInvite).toHaveBeenCalledWith("inv_9ftb");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(handlers.onRemove).not.toHaveBeenCalled();
   });
 
   it("lets both the owner and an admin request disabling without switching optimistically", async () => {

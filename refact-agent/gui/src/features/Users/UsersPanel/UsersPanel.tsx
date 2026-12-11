@@ -11,7 +11,7 @@ import {
   UserPlus,
   Users,
 } from "lucide-react";
-import { useId } from "react";
+import { useId, useState } from "react";
 
 import {
   Avatar,
@@ -31,6 +31,7 @@ import {
 import type { DataTableColumn } from "../../../components/ui";
 import { formatRelativeTime } from "../../Dashboard/dateUtils";
 import { SettingsSection } from "../../Settings/SettingsSection";
+import { RemoveAccountConfirmation } from "./RemoveAccountConfirmation";
 import type {
   AccessSummary,
   AccountSummary,
@@ -136,6 +137,42 @@ function roleLockReason(
   return null;
 }
 
+function canRemoveAccount(
+  account: AccountSummary,
+  selfId: string | null,
+): boolean {
+  return account.capabilities.remove && account.id !== selfId && !account.owner;
+}
+
+interface PendingRemoval {
+  accountId: string;
+  viewer: UsersViewer;
+}
+
+function sameViewer(a: UsersViewer, b: UsersViewer): boolean {
+  if (a.kind === "unauthenticated" || b.kind === "unauthenticated") {
+    return a.kind === b.kind;
+  }
+  return a.kind === b.kind && a.accountId === b.accountId;
+}
+
+function removalTarget(
+  pending: PendingRemoval | null,
+  viewer: UsersViewer,
+  state: UsersPanelState,
+): AccountSummary | null {
+  if (pending === null) return null;
+  if (viewer.kind === "unauthenticated" || !isAdministrator(viewer)) {
+    return null;
+  }
+  if (!sameViewer(pending.viewer, viewer) || state.status !== "on") return null;
+  const account = state.accounts.find(
+    (candidate) => candidate.id === pending.accountId,
+  );
+  if (!account || !canRemoveAccount(account, viewer.accountId)) return null;
+  return account;
+}
+
 function ModeRow({
   on,
   canToggle,
@@ -184,6 +221,7 @@ function ModeRow({
 function accountColumns(
   selfId: string | null,
   props: UsersPanelProps,
+  onRequestRemove: (accountId: string) => void,
 ): DataTableColumn<AccountSummary>[] {
   return [
     {
@@ -273,10 +311,7 @@ function accountColumns(
       hideLabelOnCard: true,
       cell: (account) => {
         const canReset = account.capabilities.resetPassword;
-        const canRemove =
-          account.capabilities.remove &&
-          account.id !== selfId &&
-          !account.owner;
+        const canRemove = canRemoveAccount(account, selfId);
         if (!canReset && !canRemove) return null;
         return (
           <Menu>
@@ -294,7 +329,7 @@ function accountColumns(
                 </Menu.Item>
               ) : null}
               {canRemove ? (
-                <Menu.Item onSelect={() => props.onRemove(account.id)}>
+                <Menu.Item onSelect={() => onRequestRemove(account.id)}>
                   Remove {account.username}…
                 </Menu.Item>
               ) : null}
@@ -357,6 +392,11 @@ export function UsersPanel(props: UsersPanelProps) {
   const peopleId = useId();
   const invitesId = useId();
   const { modeRequest, state, viewer } = props;
+  const [pendingRemoval, setPendingRemoval] = useState<PendingRemoval | null>(
+    null,
+  );
+  const removing = removalTarget(pendingRemoval, viewer, state);
+  if (pendingRemoval !== null && removing === null) setPendingRemoval(null);
 
   if (!isAdministrator(viewer)) {
     return (
@@ -463,7 +503,9 @@ export function UsersPanel(props: UsersPanelProps) {
         </h2>
         {state.accounts.length ? (
           <DataTable
-            columns={accountColumns(selfId, props)}
+            columns={accountColumns(selfId, props, (accountId) =>
+              setPendingRemoval({ accountId, viewer }),
+            )}
             getRowId={(account) => account.id}
             rows={state.accounts}
           />
@@ -491,6 +533,16 @@ export function UsersPanel(props: UsersPanelProps) {
           onRevokeInvite={props.onRevokeInvite}
         />
       </section>
+      {removing ? (
+        <RemoveAccountConfirmation
+          onCancel={() => setPendingRemoval(null)}
+          onConfirm={() => {
+            props.onRemove(removing.id);
+            setPendingRemoval(null);
+          }}
+          username={removing.username}
+        />
+      ) : null}
     </SettingsSection>
   );
 }
