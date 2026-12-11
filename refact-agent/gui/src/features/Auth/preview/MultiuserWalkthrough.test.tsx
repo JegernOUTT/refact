@@ -69,6 +69,14 @@ function manageAccess(name: string) {
   });
 }
 
+function expectOnlyTicked(sheet: HTMLElement, names: readonly string[]) {
+  const ticked = within(sheet).queryAllByRole("checkbox", { checked: true });
+  expect(ticked).toHaveLength(names.length);
+  for (const name of names) {
+    expect(ticked).toContain(within(sheet).getByRole("checkbox", { name }));
+  }
+}
+
 function shareDialog() {
   return screen.getByRole("dialog", { name: "Public link" });
 }
@@ -297,7 +305,7 @@ describe("MultiuserWalkthrough", () => {
       expect(screen.queryByRole("dialog")).toBeNull();
     });
     expect(result()).toHaveTextContent(
-      "Preview only: casey.demo’s access in Beacon is kept in this page. No grant was sent.",
+      "Preview only: casey.demo’s access in Beacon is kept in this page until you change the sample project or viewer. No grant was sent.",
     );
     expect(manageAccess("casey.demo")).toHaveAccessibleName(
       "Manage access for casey.demo: 1 chat, 1 task",
@@ -350,7 +358,7 @@ describe("MultiuserWalkthrough", () => {
       expect(screen.queryByRole("dialog")).toBeNull();
     });
     expect(result()).toHaveTextContent(
-      "Preview only: devon.demo’s access in Beacon is kept in this page. No grant was sent.",
+      "Preview only: devon.demo’s access in Beacon is kept in this page until you change the sample project or viewer. No grant was sent.",
     );
     expect(manageAccess("devon.demo")).toHaveAccessibleName(
       "Manage access for devon.demo: 2 chats",
@@ -397,6 +405,142 @@ describe("MultiuserWalkthrough", () => {
     expect(manageAccess("casey.demo")).toHaveAccessibleName(
       "Manage access for casey.demo: 1 chat",
     );
+  });
+
+  it("keeps saved sample access across screens until the sample project or viewer changes", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const { user } = render(<MultiuserWalkthrough />);
+    await user.click(step("Users and access"));
+    const openSheet = async (name: string) => {
+      await user.click(manageAccess(name));
+      return screen.getByRole("dialog", { name });
+    };
+    const closeSheet = async (sheet: HTMLElement) => {
+      await user.click(within(sheet).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog")).toBeNull();
+      });
+    };
+
+    const changed = await openSheet("casey.demo");
+    await user.click(
+      within(changed).getByRole("checkbox", {
+        name: "Chat: Release notes draft otter-41",
+      }),
+    );
+    await user.click(
+      within(changed).getByRole("checkbox", {
+        name: "Task: Launch plan lynx-07",
+      }),
+    );
+    await user.click(
+      within(changed).getByRole("button", { name: "Save access" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    expect(result()).toHaveTextContent(
+      "Preview only: casey.demo’s access in Atlas is kept in this page until you change the sample project or viewer. No grant was sent.",
+    );
+    expect(manageAccess("casey.demo")).toHaveAccessibleName(
+      "Manage access for casey.demo: 1 task",
+    );
+
+    await user.click(step("Public link"));
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Share one item" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("table")).toBeNull();
+    await user.click(step("Users and access"));
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(manageAccess("casey.demo")).toHaveAccessibleName(
+      "Manage access for casey.demo: 1 task",
+    );
+    expect(manageAccess("devon.demo")).toHaveAccessibleName(
+      "Manage access for devon.demo: Everything",
+    );
+    const kept = await openSheet("casey.demo");
+    expect(
+      within(kept).getByRole("radio", { name: "Selected chats and tasks" }),
+    ).toBeChecked();
+    expect(within(kept).getAllByRole("checkbox")).toHaveLength(4);
+    expectOnlyTicked(kept, [
+      "Task: Launch plan lynx-07",
+      "Chat: Onboarding copy heron-12 started by casey.demo",
+    ]);
+    expect(within(kept).getByText("1 selected")).toBeInTheDocument();
+    await closeSheet(kept);
+
+    await user.click(screen.getByRole("radio", { name: "Admin" }));
+    expect(manageAccess("casey.demo")).toHaveAccessibleName(
+      "Manage access for casey.demo: 1 chat",
+    );
+    const otherViewer = await openSheet("casey.demo");
+    expectOnlyTicked(otherViewer, [
+      "Chat: Release notes draft otter-41",
+      "Chat: Onboarding copy heron-12 started by casey.demo",
+    ]);
+    expect(within(otherViewer).getByText("1 selected")).toBeInTheDocument();
+    await closeSheet(otherViewer);
+
+    await user.click(step("Public link"));
+    await user.click(screen.getByRole("radio", { name: "Beacon" }));
+    await user.click(step("Users and access"));
+    expect(manageAccess("casey.demo")).toHaveAccessibleName(
+      "Manage access for casey.demo: Nothing yet",
+    );
+    expect(manageAccess("devon.demo")).toHaveAccessibleName(
+      "Manage access for devon.demo: 2 chats, 1 task",
+    );
+    const otherProject = await openSheet("casey.demo");
+    expect(within(otherProject).getAllByRole("checkbox")).toHaveLength(3);
+    expectOnlyTicked(otherProject, []);
+    expect(within(otherProject).getByText("0 selected")).toBeInTheDocument();
+    await closeSheet(otherProject);
+
+    await user.click(screen.getByRole("radio", { name: "Atlas" }));
+    await user.click(screen.getByRole("radio", { name: "Owner" }));
+    expect(manageAccess("casey.demo")).toHaveAccessibleName(
+      "Manage access for casey.demo: 1 chat",
+    );
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(storedText()).not.toContain("atlas-launch-plan");
+  });
+
+  it("does not carry form values or a sample link into the next visit of a screen", async () => {
+    const { user } = render(<MultiuserWalkthrough />);
+    await user.type(screen.getByLabelText("Username"), USERNAME);
+    await user.type(screen.getByLabelText("Password"), PASSWORD);
+
+    await user.click(step("Users and access"));
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    await user.click(step("Join with an invite"));
+    expect(screen.getByLabelText("Username")).toHaveValue("");
+    expect(screen.getByLabelText("Password")).toHaveValue("");
+
+    await user.click(step("Public link"));
+    await user.click(screen.getByRole("button", { name: "Share publicly…" }));
+    await user.click(
+      within(shareDialog()).getByRole("button", { name: "Create link" }),
+    );
+    expectSampleLink("chat", 1);
+    await user.click(
+      within(shareDialog()).getByRole("button", { name: "Done" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    await user.click(step("Users and access"));
+    await user.click(step("Public link"));
+    await user.click(screen.getByRole("button", { name: "Share publicly…" }));
+    expect(
+      within(shareDialog()).queryByRole("textbox", { name: "Public link" }),
+    ).toBeNull();
+    expect(
+      within(shareDialog()).getByRole("button", { name: "Create link" }),
+    ).toBeEnabled();
   });
 
   it("keeps member access to chats and tasks apart from public links", async () => {

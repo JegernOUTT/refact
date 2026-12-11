@@ -1,6 +1,6 @@
 import { FlaskConical, Share2 } from "lucide-react";
 import { useId, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import type { Dispatch, FormEvent, SetStateAction } from "react";
 
 import { Button, Icon, SegmentedControl } from "../../../components/ui";
 import { PublicLinkDialog } from "../../Sharing/PublicLinkDialog";
@@ -155,11 +155,13 @@ const SHARE_NOUNS: Record<PublicLinkKind, string> = {
   app: "published App",
 };
 
+type SampleGrants = Partial<Record<string, AccessGrant>>;
+
 interface ProjectFixture {
   id: string;
   name: string;
   choices: AccessChoice[];
-  grants: Partial<Record<string, AccessGrant>>;
+  grants: SampleGrants;
   shared: Record<PublicLinkKind, { id: string; title: string }>;
 }
 
@@ -313,9 +315,19 @@ interface StepProps {
   onResult: (text: string) => void;
 }
 
-function UsersStep({ project, viewer, onResult }: StepProps) {
+interface UsersStepProps extends StepProps {
+  grants: SampleGrants;
+  setGrants: Dispatch<SetStateAction<SampleGrants>>;
+}
+
+function UsersStep({
+  project,
+  viewer,
+  grants,
+  setGrants,
+  onResult,
+}: UsersStepProps) {
   const [now] = useState(() => Date.now());
-  const [grants, setGrants] = useState(project.grants);
   const [editing, setEditing] = useState<string | null>(null);
   const editingAccount = editing === null ? null : fixture(ACCOUNTS, editing);
   const nameOf = (accountId: string) => fixture(ACCOUNTS, accountId).username;
@@ -335,7 +347,7 @@ function UsersStep({ project, viewer, onResult }: StepProps) {
       [request.accountId]: request.grant,
     }));
     onResult(
-      `Preview only: ${name}’s access in ${savedIn.name} is kept in this page. No grant was sent.`,
+      `Preview only: ${name}’s access in ${savedIn.name} is kept in this page until you change the sample project or viewer. No grant was sent.`,
     );
     return Promise.resolve();
   };
@@ -475,6 +487,44 @@ function ShareStep({ project, viewer, onResult }: StepProps) {
   );
 }
 
+interface StageProps extends StepProps {
+  screen: Screen;
+  link: LinkVariant;
+}
+
+function SampleStage({ screen, link, project, viewer, onResult }: StageProps) {
+  const [grants, setGrants] = useState(project.grants);
+
+  return (
+    <div className={styles.stage}>
+      {screen === "join" ? (
+        <JoinForm
+          hash={INVITE_LINKS[link]}
+          invite={inviteFor(INVITE_LINKS[link])}
+        />
+      ) : null}
+      {screen === "reset" ? (
+        <ResetPasswordForm
+          account={CASEY.username}
+          code={resetCodeFor(RESET_LINKS[link])}
+        />
+      ) : null}
+      {screen === "users" ? (
+        <UsersStep
+          grants={grants}
+          onResult={onResult}
+          project={project}
+          setGrants={setGrants}
+          viewer={viewer}
+        />
+      ) : null}
+      {screen === "share" ? (
+        <ShareStep onResult={onResult} project={project} viewer={viewer} />
+      ) : null}
+    </div>
+  );
+}
+
 export function MultiuserWalkthrough() {
   const linkLabelId = useId();
   const projectLabelId = useId();
@@ -597,29 +647,14 @@ export function MultiuserWalkthrough() {
           {result}
         </p>
       </div>
-      <div
-        className={styles.stage}
-        key={JSON.stringify([screen, projectId, viewerId])}
-      >
-        {screen === "join" ? (
-          <JoinForm
-            hash={INVITE_LINKS[link]}
-            invite={inviteFor(INVITE_LINKS[link])}
-          />
-        ) : null}
-        {screen === "reset" ? (
-          <ResetPasswordForm
-            account={CASEY.username}
-            code={resetCodeFor(RESET_LINKS[link])}
-          />
-        ) : null}
-        {screen === "users" ? (
-          <UsersStep onResult={setResult} project={project} viewer={viewer} />
-        ) : null}
-        {screen === "share" ? (
-          <ShareStep onResult={setResult} project={project} viewer={viewer} />
-        ) : null}
-      </div>
+      <SampleStage
+        key={JSON.stringify([projectId, viewerId])}
+        link={link}
+        onResult={setResult}
+        project={project}
+        screen={screen}
+        viewer={viewer}
+      />
     </div>
   );
 }
