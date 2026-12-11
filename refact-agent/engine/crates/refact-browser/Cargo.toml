@@ -3,6 +3,10 @@ name = "refact-browser"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Test-only controls of the process-wide raw CDP poison (raw_cdp::test_support).
+test-support = []
+
 [dependencies]
 base64.workspace = true
 chrono.workspace = true

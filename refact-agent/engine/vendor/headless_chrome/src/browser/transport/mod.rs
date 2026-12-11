@@ -617,8 +617,40 @@ impl Transport {
         params: serde_json::Value,
         session: Option<&str>,
     ) -> Result<serde_json::Value> {
-        let _profile = ProfileCommand::new(method);
         let (deadline, local) = self.command_deadline();
+        self.call_method_json_until(method, params, session, deadline, local)
+    }
+
+    /// [`Self::call_method_json`] bounded by one absolute deadline, combined with the active
+    /// guard as in [`Self::call_method_with_deadline`]: nothing is sent once it has passed, and
+    /// the explicit cutoff is never attributed to a nested local guard, so a timeout after
+    /// sending stays a transport failure with an unknown effect.
+    pub fn call_method_json_with_deadline(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        session: Option<&str>,
+        deadline: Instant,
+    ) -> Result<serde_json::Value> {
+        let (cutoff, local) = self.command_deadline();
+        self.call_method_json_until(
+            method,
+            params,
+            session,
+            deadline.min(cutoff),
+            local && cutoff <= deadline,
+        )
+    }
+
+    fn call_method_json_until(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        session: Option<&str>,
+        deadline: Instant,
+        local: bool,
+    ) -> Result<serde_json::Value> {
+        let _profile = ProfileCommand::new(method);
         let call_id = self.unique_call_id();
         let mut frame = serde_json::json!({"id": call_id, "method": method});
         if !params.is_null() {
