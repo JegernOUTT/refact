@@ -230,6 +230,9 @@ impl WebSocketConnection {
                         {
                             continue;
                         }
+                        // Build the frame first, so only the write itself follows the final
+                        // deadline check.
+                        let frame = tungstenite::Message::text(request.text.clone());
                         let now = Instant::now();
                         if request.deadline <= now {
                             request.state.store(CANCELLED, Ordering::Release);
@@ -241,9 +244,7 @@ impl WebSocketConnection {
                             continue;
                         }
                         let limit = request.deadline.min(now + Duration::from_millis(100));
-                        let result = readiness_io(&readiness, || {
-                            connection.send(tungstenite::Message::text(request.text.clone()))
-                        });
+                        let result = readiness_io(&readiness, || connection.send(frame));
                         match result {
                             Ok(()) => {
                                 request.state.store(COMPLETED, Ordering::Release);
@@ -620,6 +621,96 @@ mod queue_tests {
         ));
         connection.shutdown();
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_queued_request_that_expires_before_the_owner_takes_it_is_never_written() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("ws://{}/test", listener.local_addr().unwrap())).unwrap();
+        let peer = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut ws = tungstenite::accept(socket).unwrap();
+            let mut methods = Vec::new();
+            // Keep reading until the client closes: any late frame would show up here.
+            while let Ok(message) = ws.read() {
+                let Ok(text) = message.into_text() else {
+                    continue;
+                };
+                let call: serde_json::Value = serde_json::from_str(&text).unwrap();
+                methods.push(call["method"].as_str().unwrap().to_string());
+                ws.send(tungstenite::Message::text(format!(
+                    r#"{{"id":{},"result":{{}}}}"#,
+                    call["id"]
+                )))
+                .unwrap();
+            }
+            methods
+        });
+        let (tx, replies) = mpsc::channel();
+        let connection = WebSocketConnection::new(&url, None, tx, None).unwrap();
+        // Wait until the socket owner is idle: it then makes no progress without a wake.
+        let mut idle = connection.iterations.load(Ordering::SeqCst);
+        let settle_by = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(
+                Instant::now() < settle_by,
+                "the socket owner never went idle"
+            );
+            std::thread::sleep(Duration::from_millis(40));
+            let now = connection.iterations.load(Ordering::SeqCst);
+            if now == idle {
+                break;
+            }
+            idle = now;
+        }
+        // The request enters the transport's queue while it is still in time and expires
+        // there; the owner provably does not run until the wake below.
+        let (done, expired) = mpsc::channel();
+        let state = Arc::new(AtomicU8::new(QUEUED));
+        connection
+            .outgoing
+            .try_send(Outgoing {
+                text: r#"{"id":1,"method":"must.not.dispatch"}"#.into(),
+                deadline: Instant::now() + Duration::from_millis(50),
+                done,
+                state: Arc::clone(&state),
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            connection.iterations.load(Ordering::SeqCst),
+            idle,
+            "the owner ran before the request expired"
+        );
+        connection.wake.wake().unwrap();
+        let error = expired
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err();
+        let timeout = error
+            .downcast_ref::<super::super::CommandTimeout>()
+            .unwrap();
+        assert!(!timeout.effect_unknown, "nothing was written");
+        assert_eq!(state.load(Ordering::Acquire), CANCELLED);
+        connection
+            .send_message(
+                r#"{"id":2,"method":"sentinel"}"#,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+        match replies.recv_timeout(Duration::from_secs(2)).unwrap() {
+            Message::Response(response) => assert_eq!(response.call_id, 2),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        connection.shutdown();
+        assert_eq!(
+            peer.join().unwrap(),
+            ["sentinel"],
+            "the expired frame was never written"
+        );
     }
 
     #[test]
