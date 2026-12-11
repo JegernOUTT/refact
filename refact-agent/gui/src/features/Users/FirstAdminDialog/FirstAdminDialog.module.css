@@ -1,0 +1,84 @@
+.form {
+  display: grid;
+  gap: calc(var(--rf-space-3) + var(--rf-space-2xs));
+}
+
+.field {
+  display: grid;
+  min-width: 0;
+  gap: calc(var(--rf-space-1) + var(--rf-hairline));
+}
+
+.label {
+  color: var(--rf-color-fg);
+  font-size: var(--rf-text-2);
+  font-weight: var(--rf-weight-semibold);
+  line-height: var(--rf-line-2);
+}
+
+.input {
+  width: 100%;
+  min-width: 0;
+  height: var(--rf-control-h-lg);
+  padding: 0 var(--rf-space-3);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-ctl);
+  background: var(--rf-surface-1);
+  color: var(--rf-color-fg);
+  font-family: var(--rf-font-ui);
+  font-size: var(--rf-text-3);
+  line-height: var(--rf-line-3);
+}
+
+.input:hover {
+  border-color: var(--rf-border-strong);
+  background: var(--rf-surface-2);
+}
+
+.input:focus-visible {
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: var(--rf-focus-ring-offset);
+}
+
+.passwordControl {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+
+.passwordInput {
+  padding-inline-end: calc(
+    var(--rf-control-h-icon-sm) + var(--rf-space-1) + var(--rf-space-xs)
+  );
+}
+
+.passwordControl > .reveal {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: var(--rf-space-1);
+  margin-block: auto;
+}
+
+.help {
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+}
+
+.error {
+  display: flex;
+  align-items: center;
+  gap: var(--rf-space-xs);
+  margin: 0;
+  color: var(--rf-color-danger);
+  font-size: var(--rf-text-2);
+  font-weight: var(--rf-weight-medium);
+  line-height: var(--rf-line-2);
+}
+
+.notice {
+  margin: 0;
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-2);
+  line-height: var(--rf-line-2);
+}
