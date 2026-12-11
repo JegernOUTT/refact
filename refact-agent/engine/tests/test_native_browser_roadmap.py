@@ -473,46 +473,65 @@ class Qualification:
         require(full['steps'][0]['data']['value'] == value and full['steps'][1]['ok'], 'full report omitted or changed results')
         self.oracle(name, 'timeouts===1')
 
-    CASES = {
-        'session_isolation_ownership_and_stale_uuid': 'session_case',
-        'search_frames_shadow_and_stale_ref': 'search_case',
-        'network_identity_redaction_redirect': 'network_case',
-        'armed_waits_and_no_replay': 'waits_case',
-        'reload_cookie_artifact_and_blank_popup_regressions': 'browser_regressions_case',
-        'help_preflight_touch_clock': 'preflight_touch_case',
-        'structured_report_limits': 'report_case',
-    }
-
     def run(self, base):
         self.base = base
         self.readiness()
-        for name, method in self.CASES.items():
-            self.case(name, getattr(self, method))
+        for name, fn in (('session_isolation_ownership_and_stale_uuid', self.session_case),
+                         ('search_frames_shadow_and_stale_ref', self.search_case),
+                         ('network_identity_redaction_redirect', self.network_case),
+                         ('armed_waits_and_no_replay', self.waits_case),
+                         ('reload_cookie_artifact_and_blank_popup_regressions', self.browser_regressions_case),
+                         ('help_preflight_touch_clock', self.preflight_touch_case),
+                         ('structured_report_limits', self.report_case)):
+            self.case(name, fn)
+
+
+REQUIRED_CASES = {
+    'session_isolation_ownership_and_stale_uuid': 'session_case',
+    'search_frames_shadow_and_stale_ref': 'search_case',
+    'network_identity_redaction_redirect': 'network_case',
+    'armed_waits_and_no_replay': 'waits_case',
+    'reload_cookie_artifact_and_blank_popup_regressions': 'browser_regressions_case',
+    'help_preflight_touch_clock': 'preflight_touch_case',
+    'structured_report_limits': 'report_case',
+}
 
 
 def cases_passed(cases):
-    return (isinstance(cases, dict) and cases.keys() == Qualification.CASES.keys()
-            and all(isinstance(result, dict) and result.get('passed') is True for result in cases.values()))
+    return (isinstance(cases, dict) and cases.keys() == REQUIRED_CASES.keys()
+            and all(result == {'passed': True} and result['passed'] is True for result in cases.values()))
 
 
 def verify_summary(summary):
     require(summary.get('passed') is True and cases_passed(summary.get('cases')),
             'Roadmap is missing a required passing case or reports a failure')
     require(summary.get('not_covered') == [], 'Roadmap reports uncovered scenarios')
-    require(summary.get('error') is None and summary.get('cleanup_errors') == [],
+    require('error' in summary and summary['error'] is None and summary.get('cleanup_errors') == [],
             'Roadmap reports an execution or cleanup error')
 
 
 def self_check():
     class HarnessTests(unittest.TestCase):
+        def test_runner_executes_the_expected_handlers_under_their_receipt_names(self):
+            with tempfile.TemporaryDirectory() as directory:
+                runner = Qualification(argparse.Namespace(output_dir=directory))
+                invoked = []
+                runner.readiness = lambda: None
+                runner.case = lambda name, fn: invoked.append((name, fn.__name__))
+                runner.run('unused')
+                self.assertCountEqual(invoked, REQUIRED_CASES.items())
+
         def test_retained_summary_requires_every_case_and_clean_completion(self):
-            cases = {name: {'passed': True} for name in Qualification.CASES}
+            cases = {name: {'passed': True} for name in REQUIRED_CASES}
             summary = {'passed': True, 'cases': cases, 'not_covered': [], 'cleanup_errors': [], 'error': None}
             verify_summary(summary)
+            with self.assertRaises(AssertionError):
+                verify_summary({k: v for k, v in summary.items() if k != 'error'})
             missing = cases.copy()
             del missing['reload_cookie_artifact_and_blank_popup_regressions']
             for changes in ({'cases': missing}, {'cases': {**missing, 'unknown': {'passed': True}}},
                             {'cases': {**cases, 'structured_report_limits': {'passed': False}}},
+                            {'cases': {**cases, 'structured_report_limits': {'passed': True, 'error': 'failed'}}},
                             {'passed': False}, {'not_covered': ['eviction']}, {'error': 'failed'},
                             {'cleanup_errors': ['incomplete']}):
                 with self.subTest(changes=changes), self.assertRaises(AssertionError):
