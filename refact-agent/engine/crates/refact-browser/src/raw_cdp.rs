@@ -10,9 +10,12 @@
 //! a device tab was refused, so this is more permissive only while raw CDP was never used.
 //!
 //! [`shared`] and [`exclusive`] order raw commands against device replay: a raw command holds
-//! a shared guard from poisoning through its completion, and reconnect holds the exclusive
-//! guard from its device eligibility check through the replay and verification it reports, so
-//! no raw command is in flight or starts inside that window. Both waits are bounded.
+//! a shared guard from poisoning until its outcome is settled (sent and answered, refused
+//! before sending, or timed out), and reconnect holds the exclusive guard from its device
+//! eligibility check through the replay and verification it reports, so no raw command is in
+//! flight or starts inside that window. Admission is bounded by the command's deadline; a
+//! settled outcome can land marginally after it (see `CdpSession::send_before`), so the
+//! shared guard can outlast the deadline by that margin.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};

@@ -1321,15 +1321,19 @@ fn document_identity(tab: &headless_chrome::Tab) -> Result<DocumentIdentity, Str
 impl BrowserRuntime {
     /// The only way to send an agent's raw CDP command. Unless it is a read-only query, it
     /// poisons chrome-tool device reattachment for the rest of the process, and it holds the
-    /// shared raw CDP gate from that point until the command completes or fails, so no
-    /// reconnect replays devices while it may still be in flight (see [`raw_cdp`]).
+    /// shared raw CDP gate from that point until the command's outcome is settled (sent and
+    /// answered, refused before sending, or timed out), so no reconnect replays devices while
+    /// it may still be in flight (see [`raw_cdp`]). One deadline, the inherited request
+    /// deadline capped at 30 s, bounds admission, queueing and the final pre-write check; the
+    /// settled outcome, and so the gate, can extend marginally past it.
     pub fn send_raw_cdp(
         &mut self,
         method: &str,
         params: Option<&serde_json::Value>,
         target_id: Option<&str>,
     ) -> Result<serde_json::Value, String> {
-        // One deadline bounds gate admission, the session connection, the attach and the send.
+        // One deadline governs gate admission, the session connection, the attach and the send
+        // (see `CdpSession::send_before` for what it does and does not cut off).
         let deadline = raw_cdp::command_deadline(
             headless_chrome::browser::transport::CommandDeadlineGuard::current_deadline(),
         );
