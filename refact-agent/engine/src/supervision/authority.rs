@@ -1467,21 +1467,29 @@ mod tests {
         let child = uuid::Uuid::new_v4().to_string();
         guard.bind_child(&child).unwrap();
         let ready = guard.run(&child, async { Ok(23) }).await;
-        let previous = std::cell::Cell::new(false);
+        let (unrelated, _) = spawn_fixture();
+        let started = std::cell::Cell::new(false);
+        let closed = std::cell::Cell::new(false);
         let mut pending = std::pin::pin!(guard.run(
             &child,
             std::future::poll_fn(|_| {
                 assert!(
-                    !previous.replace(true),
-                    "previously Pending work was repolled"
+                    !closed.get(),
+                    "previously Pending work was repolled after close"
                 );
+                if !started.replace(true) {
+                    // The global watch sees unrelated changes too: a grant
+                    // that is still live may poll again before this returns.
+                    invalidate(&unrelated.authority.mandate_id).unwrap();
+                }
                 Poll::<Result<(), String>>::Pending
             })
         ));
         let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
         assert!(pending.as_mut().poll(&mut cx).is_pending());
-        assert!(previous.get());
+        assert!(started.get());
         invalidate_chat(&child).unwrap();
+        closed.set(true);
         assert_eq!(ready, Ok(23));
         assert_eq!(
             pending.poll(&mut cx),
