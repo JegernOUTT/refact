@@ -1,5 +1,6 @@
 pub mod caller;
 pub mod event_bus;
+pub mod route_access;
 pub mod whoami;
 
 use std::any::Any;
