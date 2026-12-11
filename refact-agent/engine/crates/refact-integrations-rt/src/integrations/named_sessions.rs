@@ -1348,8 +1348,8 @@ mod tests {
                     eprintln!("live named fixture shutdown failed: {failure:?}");
                     // If normal shutdown did not finish, fall back to exact process
                     // handles only. Preserve profiles rather than deleting them blindly.
-                    let deadline = Instant::now() + Duration::from_secs(5);
                     for child in children {
+                        let deadline = Instant::now() + Duration::from_secs(5);
                         if let result @ (Err(_) | Ok(false)) = child.terminate_before(deadline) {
                             eprintln!("live named fixture child {}: {result:?}", child.id());
                         }
