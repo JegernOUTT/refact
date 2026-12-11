@@ -47,6 +47,8 @@ pub(crate) async fn subscribe(app: &crate::app_state::AppState, keys: Vec<TopicK
     conn
 }
 
+// Its users drive a running app runtime, which only Unix starts.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) async fn subscribe_view(
     app: &crate::app_state::AppState,
     chat_id: Option<&str>,
@@ -73,6 +75,34 @@ async fn runtime_refuses_process_sources_without_private_automation_permissions(
     };
     assert_eq!(error, "private automation runtime permissions unsupported");
     assert!(runtimes.projects.lock().await.is_empty());
+}
+
+/// Where the app runtime cannot start, the catalog producer publishes no snapshot
+/// (`event_bus::apps_topics`, `Projection::Unavailable` on a runtime error): the Apps catalog
+/// topic reads as unavailable instead of listing apps.
+#[cfg(not(unix))]
+#[tokio::test]
+async fn apps_bus_catalog_is_unavailable_without_private_automation_permissions() {
+    use refact_runtime_api::event_bus::Topic;
+
+    let dir = tempfile::tempdir().unwrap();
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+    let app = crate::app_state::AppState::from_gcx(gcx).await;
+    assert_eq!(
+        runtime(&app, &Caller::Host).await.err().as_deref(),
+        Some("private automation runtime permissions unsupported")
+    );
+    event_bus::apps_topics::start(&app.gcx);
+    let catalog = crate::event_bus_core::project_key(&app.gcx, Topic::AppsCatalog);
+    let mut catalog_stream = subscribe(&app, vec![catalog]).await;
+    next_apps_snapshot(
+        "unavailable catalog",
+        &mut catalog_stream,
+        Topic::AppsCatalog,
+        |p| p == &json!({"code": "unavailable"}),
+    )
+    .await;
 }
 
 #[cfg(unix)]
@@ -710,6 +740,12 @@ async fn next_apps_snapshot(
     })
 }
 
+// Apps run on the private automation runtime, which only Unix provides: elsewhere
+// `refact_scheduler_core::automation::journal::private_runtime_directory` refuses with "private
+// automation runtime permissions unsupported" (its `#[cfg(not(unix))]` branch), so the app
+// runtime never starts. `runtime_refuses_process_sources_without_private_automation_permissions`
+// and `apps_bus_catalog_is_unavailable_without_private_automation_permissions` pin that.
+#[cfg(unix)]
 #[tokio::test]
 async fn apps_bus_projects_catalog_store_mutation_and_stream_renewal_is_not_required() {
     use refact_runtime_api::event_bus::Topic;
@@ -857,6 +893,8 @@ async fn apps_bus_projects_catalog_store_mutation_and_stream_renewal_is_not_requ
     crate::apps::runtimes(&app.gcx).shutdown().await;
 }
 
+// Needs the app runtime, which only Unix can start (see the catalog test above).
+#[cfg(unix)]
 #[tokio::test]
 async fn apps_bus_retained_sources_follow_current_authorization() {
     use refact_runtime_api::event_bus::Topic;

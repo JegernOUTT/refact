@@ -979,7 +979,7 @@ mod tests {
 
         let f = Fixture::new(true, "confirmation: {ask_user: [], deny: []}\n").await;
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
         let a = root.join("allow");
         let b = root.join("deny");
         *f.app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![a.clone(), b.clone()];
