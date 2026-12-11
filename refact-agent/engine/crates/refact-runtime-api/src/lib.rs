@@ -1,5 +1,6 @@
 pub mod caller;
 pub mod event_bus;
+pub mod whoami;
 
 use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};
