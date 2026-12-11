@@ -966,8 +966,9 @@ async fn an_oversized_saved_file_is_refused_before_it_is_parsed() {
     let path = crate::chat::trajectories::find_trajectory_path(app.gcx.clone(), "zone-big")
         .await
         .unwrap();
+    // On Windows, an append-only handle is not sufficient for set_len.
     let file = std::fs::OpenOptions::new()
-        .append(true)
+        .write(true)
         .open(&path)
         .unwrap();
     file.set_len(97 * 1024 * 1024).unwrap();

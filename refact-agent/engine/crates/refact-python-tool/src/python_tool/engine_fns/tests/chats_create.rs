@@ -6,11 +6,23 @@ use refact_chat_api::PythonEngineClass as Class;
 /// Every file of another chat under the project's trajectories folder: not this chat's own files
 /// (its run workspace) and not the index.
 fn trajectory_files(dir: &tempfile::TempDir) -> Vec<std::path::PathBuf> {
+    let trajectories = dir
+        .path()
+        .join("project")
+        .join(".refact")
+        .join("trajectories");
+    let caller_workspace = trajectories
+        .join("python-test")
+        .join("python")
+        .join("python-test");
     let mut files = Vec::new();
-    let mut folders = vec![dir.path().join("project/.refact/trajectories")];
+    let mut folders = vec![trajectories];
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
             let path = entry.path();
+            if path == caller_workspace {
+                continue;
+            }
             if path.is_dir() {
                 folders.push(path);
             } else {
@@ -19,8 +31,11 @@ fn trajectory_files(dir: &tempfile::TempDir) -> Vec<std::path::PathBuf> {
         }
     }
     files.retain(|path| {
-        let path = path.to_string_lossy();
-        !path.contains("/python-test/") && !path.contains("index.json")
+        !path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("index.json")
     });
     files.sort();
     files
