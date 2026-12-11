@@ -148,6 +148,8 @@ pub(crate) const SKIP_ALREADY_ATTEMPTED: &str = "Rebuild was already attempted f
 pub(crate) const SKIP_PENDING_TOOLS: &str =
     "Rebuild requires nonempty context and completed tool results";
 const SKIP_CANCELLED: &str = "Context reconstruction cancelled";
+const SKIP_LIVE_CONTROL_BASE: &str =
+    "Rebuild must wait for the pending turn that contains an accepted goal or plan";
 
 pub(crate) fn is_routine_rebuild_skip(error: &str) -> bool {
     [
@@ -157,6 +159,7 @@ pub(crate) fn is_routine_rebuild_skip(error: &str) -> bool {
         SKIP_OTHER_PENDING,
         SKIP_ALREADY_ATTEMPTED,
         SKIP_PENDING_TOOLS,
+        SKIP_LIVE_CONTROL_BASE,
         SKIP_CANCELLED,
     ]
     .contains(&error)
@@ -615,6 +618,60 @@ fn raw_rebuild_input(messages: &[ChatMessage], explicit: bool) -> Result<Vec<Cha
         active_context(messages).map(|v| v.messages)
     }
     .map_err(|e| e.to_string())
+}
+
+fn rebuild_prefix(session: &ChatSession, explicit: bool) -> Result<Vec<ChatMessage>, String> {
+    let messages = raw_rebuild_input(&session.messages, explicit)?;
+    let live_ids = live_tool_call_ids(session);
+    let (messages, abandoned) = normalize_rebuild_input(&messages, &live_ids);
+    let (mut messages, live_tail) = split_live_suffix(&messages, &live_ids);
+    messages.extend(abandoned_calls_note(&abandoned));
+    if session.task_goal_messages.is_some() {
+        messages.retain(|message| {
+            !matches!(message.role.as_str(), "goal" | "plan")
+                && !matches!(
+                    message
+                        .extra
+                        .get("event")
+                        .and_then(|event| event.get("subkind"))
+                        .and_then(serde_json::Value::as_str),
+                    Some("goal_delta" | "plan_delta" | "goal_pursuit")
+                )
+        });
+        let tail_by_id: std::collections::HashMap<_, _> = live_tail
+            .iter()
+            .filter(|message| !message.message_id.is_empty())
+            .map(|message| (message.message_id.as_str(), message))
+            .collect();
+        let mut defer_for_live_base = false;
+        for control in session.try_accepted_control_projection()?.messages {
+            if let Some(stored) = tail_by_id.get(control.message_id.as_str()) {
+                // Accepted base metadata can change in place, and assembly needs the base.
+                if stored.role == control.role && matches!(control.role.as_str(), "goal" | "plan") {
+                    defer_for_live_base = true;
+                    continue;
+                }
+                // The report and the retained tail form one active history. Keep the tail copy.
+                let without_delivery = |message: &ChatMessage| {
+                    let mut message = message.clone();
+                    message.extra.remove("delivery");
+                    serde_json::to_value(message).map_err(|error| error.to_string())
+                };
+                if without_delivery(stored)? != without_delivery(&control)? {
+                    return Err(refact_core::active_context::ActiveContextError::InvalidPayload(
+                        "duplicate active message ID".into(),
+                    )
+                    .to_string());
+                }
+            } else {
+                messages.push(control);
+            }
+        }
+        if defer_for_live_base {
+            return Err(SKIP_LIVE_CONTROL_BASE.into());
+        }
+    }
+    Ok(messages)
 }
 
 fn pending_user_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
@@ -1555,25 +1612,7 @@ async fn rebuild_session_reserved(
         if !explicit && requires_explicit_rebuild(&session.messages) {
             return Err("Legacy context requires an explicit rebuild".into());
         }
-        let messages = raw_rebuild_input(&session.messages, explicit)?;
-        let (messages, abandoned) =
-            normalize_rebuild_input(&messages, &live_tool_call_ids(&session));
-        let (mut messages, _) = split_live_suffix(&messages, &live_tool_call_ids(&session));
-        messages.extend(abandoned_calls_note(&abandoned));
-        if session.task_goal_messages.is_some() {
-            messages.retain(|message| {
-                !matches!(message.role.as_str(), "goal" | "plan")
-                    && !matches!(
-                        message
-                            .extra
-                            .get("event")
-                            .and_then(|event| event.get("subkind"))
-                            .and_then(serde_json::Value::as_str),
-                        Some("goal_delta" | "plan_delta" | "goal_pursuit")
-                    )
-            });
-            messages.extend(session.try_accepted_control_projection()?.messages);
-        }
+        let messages = rebuild_prefix(&session, explicit)?;
         let (normalized, _) = normalize_rebuild_input(&messages, &live_tool_call_ids(&session));
         if messages.is_empty() || pending_tools(&normalized) {
             return Err(SKIP_PENDING_TOOLS.into());
@@ -2136,7 +2175,7 @@ pub(crate) fn record_rebuild_failure(s: &mut ChatSession, e: &str) -> Compaction
     }
     if is_routine_rebuild_skip(e) {
         tracing::info!("context rebuild skipped for {}: {e}", s.chat_id);
-        let reason = if e == SKIP_PENDING_TOOLS {
+        let reason = if matches!(e, SKIP_PENDING_TOOLS | SKIP_LIVE_CONTROL_BASE) {
             CompressionReason::PendingToolCalls
         } else {
             CompressionReason::SourceChanged
@@ -2529,6 +2568,113 @@ mod tests {
                 1
             );
             assert!(!source.matches(&session));
+        }
+    }
+
+    #[tokio::test]
+    async fn planner_rebuild_keeps_live_tail_goal_controls_once() {
+        use crate::chat::internal_roles::{event, goal, EventSubkind};
+        use refact_agentic::mode_transition::{
+            assemble_reconstruction_with_mandatory, ParsedDecisions, TransitionContextBudget,
+        };
+
+        let (mut session, _, _, _) = fixture();
+        session.thread.mode = "task_planner".into();
+        let goal = goal("task_planner", 1, "Coordinate the cards", None, true, Default::default());
+        let control = |text| event(EventSubkind::GoalPursuit, "test", serde_json::json!({}), text);
+        let canonical_only = control("canonical-only control");
+        let canonical_tail = control("live-tail control");
+        let mut stored_tail = canonical_tail.clone();
+        stored_tail.extra.insert("delivery".into(), serde_json::json!({"source": "test"}));
+        let mut call = ChatMessage::new("assistant".into(), "pending batch".into());
+        call.message_id = "question-call".into();
+        call.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+            "id": "pending", "type": "function",
+            "function": {"name": "ask_questions", "arguments": "{}"}
+        }))
+        .unwrap()]);
+        let mut result = ChatMessage::new("tool".into(), "Question registered".into());
+        result.message_id = "question-registered".into();
+        result.tool_call_id = "pending".into();
+        session.pending_questions.push(refact_chat_api::PendingQuestionSet {
+            tool_call_id: "pending".into(),
+            questions: vec![],
+            asked_at_ms: 0,
+            status: refact_chat_api::PendingQuestionStatus::Pending,
+            answers: vec![],
+            resolution_id: None,
+            response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
+            response: None,
+        });
+        session.messages.extend([goal.clone(), call, result, stored_tail.clone()]);
+        session.task_goal_messages = Some(vec![goal.clone(), canonical_only.clone(), canonical_tail]);
+        let suffix = serde_json::to_value(&session.messages[2..]).unwrap();
+        assert!(live_tool_call_ids(&session).contains("pending"));
+
+        let base = session.messages.remove(1);
+        session.messages.insert(3, base);
+        let before = serde_json::to_value(&session.messages).unwrap();
+
+        let mut conflict = stored_tail.clone();
+        conflict.content = crate::call_validation::ChatContent::SimpleText("Different accepted control".into());
+        let controls = session.task_goal_messages.as_mut().unwrap();
+        let last = controls.last_mut().unwrap();
+        let canonical = std::mem::replace(last, conflict);
+        assert_eq!(
+            rebuild_prefix(&session, true).unwrap_err(),
+            "Invalid reconstructed history: duplicate active message ID"
+        );
+        *session.task_goal_messages.as_mut().unwrap().last_mut().unwrap() = canonical;
+
+        session.task_goal_messages.as_mut().unwrap()[0].extra.get_mut("goal").unwrap()["budget"] =
+            serde_json::json!({"max_turns": 10});
+        let error = rebuild_prefix(&session, true).unwrap_err();
+        assert_eq!(error, SKIP_LIVE_CONTROL_BASE);
+        assert!(is_routine_rebuild_skip(&error));
+        assert_eq!(serde_json::to_value(&session.messages).unwrap(), before);
+        let base = session.messages.remove(3);
+        session.messages.insert(1, base);
+        session.task_goal_messages.as_mut().unwrap()[0] = goal.clone();
+
+        let prefix = rebuild_prefix(&session, true).unwrap();
+        let prefix = fold_controls_for_rebuild(prefix, ProjectionLimits::default());
+        let mut output = assemble_reconstruction_with_mandatory(
+            &prefix,
+            &ParsedDecisions {
+                summary: "Card work in progress".into(),
+                handoff_message: "Continue".into(),
+                ..Default::default()
+            },
+            "task_planner",
+            &[],
+            TransitionContextBudget {
+                previous_symbols: 16_000,
+                total_symbols: 8_000,
+                files_symbols: 0,
+                messages_symbols: 8_000,
+                max_images: 0,
+            },
+            true,
+            &Default::default(),
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+        for (index, message) in output.iter_mut().enumerate() {
+            if message.message_id.is_empty() {
+                message.message_id = format!("generated-{index}");
+            }
+        }
+        let report = make_reconstruction_report(output, Default::default()).unwrap();
+        let source = RebuildSource::capture(&session).unwrap();
+        commit_report(&mut session, report, &source, 1, &AtomicBool::new(false)).unwrap();
+
+        assert_eq!(serde_json::to_value(&session.messages[3..]).unwrap(), suffix);
+        let active = active_context(&session.messages).unwrap();
+        for expected in [goal, canonical_only, stored_tail] {
+            let actual = active.messages.iter().find(|m| m.message_id == expected.message_id).unwrap();
+            assert_eq!(serde_json::to_value(actual).unwrap(), serde_json::to_value(expected).unwrap());
         }
     }
 
