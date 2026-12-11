@@ -32,7 +32,7 @@ use crate::chat::types::{ChatSession, TaskMeta, ThreadParams};
 use crate::worktrees::types::WorktreeMeta;
 use crate::chat::trajectory_ops::sanitize_messages_for_new_thread;
 use crate::stats::event::{canonicalize_mode_for_stats, split_model_provider, LlmCallEvent};
-use crate::worktrees::service::WorktreeService;
+use crate::worktrees::service::{RunnerCheckoutCustody, WorktreeService};
 use crate::worktrees::types::WorktreeReference;
 
 pub(crate) mod background_budget;
@@ -179,6 +179,7 @@ async fn import_runner_local_deliveries(
     app: &AppState,
     agent_id: &str,
     chat_id: &str,
+    lease: Option<&str>,
     messages: &[ChatMessage],
 ) {
     let projected = match refact_core::active_context::active_context(messages) {
@@ -195,8 +196,23 @@ async fn import_runner_local_deliveries(
     let Some(session) = session else {
         return;
     };
-    let deliveries = session.lock().await.pending_deliveries.clone();
+    // The chat's lock is held across each move (the agent's durable enqueue and
+    // the removal of the chat's copy), so no cancellation or claim of the chat
+    // comes between the two.
+    let mut live = session.lock().await;
+    if live.closed || lease.is_some_and(|lease| !live.runner_owned_by(Some(lease))) {
+        return;
+    }
+    let deliveries = live.pending_deliveries.clone();
+    #[cfg(any(test, feature = "test-support"))]
+    crate::chat::test_gates::pass("runner_import", chat_id).await;
     for mut delivery in deliveries {
+        // A tool job's envelope carries a reference, not its result: the runner
+        // resolves it through the audited landing instead (see
+        // `land_deferred_jobs_for_runner`); importing it would lose the result.
+        if delivery.deferred_job.is_some() {
+            continue;
+        }
         if let Some(tool_id) = delivery.after_tool_call_id.as_deref() {
             let ready = projected.iter().enumerate().any(|(index, message)| {
                 message.role == "assistant"
@@ -216,11 +232,10 @@ async fn import_runner_local_deliveries(
         delivery.after_tool_call_id = None;
         let id = delivery.id.clone();
         match app.agents.enqueue_delivery(agent_id, delivery).await {
+            // Queued, or known to the agent's queue already (moved before,
+            // cancelled, delivered): the chat's copy is never input again.
             Ok(_) => {
-                let _ = session
-                    .lock()
-                    .await
-                    .update_pending_delivery(&id, None, true);
+                live.take_transferred_delivery(&id);
             }
             Err(error) => warn!(%agent_id, %id, %error, "Failed to import runner local delivery"),
         }
@@ -247,9 +262,18 @@ pub(crate) async fn drain_background_agent_inbox(
     let Some(agent_id) = agent_id else {
         return;
     };
-    import_runner_local_deliveries(&app, &agent_id, &chat_id, messages).await;
+    import_runner_local_deliveries(&app, &agent_id, &chat_id, runner_lease.as_deref(), messages)
+        .await;
     {
         let session_arc = app.chat.sessions.read().await.get(&chat_id).cloned();
+        // Tool-job results that reached the chat while the runner owns it: the
+        // audited landing hands them to the runner, which appends them here.
+        if let (Some(lease), Some(owner)) = (runner_lease.as_deref(), session_arc.as_ref()) {
+            let landed =
+                crate::chat::tool_job_delivery::land_deferred_jobs_for_runner(&app, owner, lease)
+                    .await;
+            append_runner_deliveries(messages, landed);
+        }
         let mut session = match session_arc.as_ref() {
             Some(session) => Some(session.lock().await),
             None => None,
@@ -1594,6 +1618,7 @@ async fn register_stateful_subchat_worktree(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
     thread: &ThreadParams,
+    custody: RunnerCheckoutCustody,
 ) -> Result<(), String> {
     let Some(worktree) = thread.worktree.clone() else {
         return Ok(());
@@ -1615,8 +1640,21 @@ async fn register_stateful_subchat_worktree(
             }
         };
 
-    if service.validate_worktree_meta_strict(&worktree).await? != worktree {
+    let (validated, deferred) = service
+        .validate_worktree_meta_for_runner(&worktree, custody)
+        .await?;
+    if validated != worktree {
         return Err("Runner checkout identity changed; retain current scope".into());
+    }
+    if let Some(deferred) = deferred {
+        // A rebase or bisect of the registered branch stopped half-way
+        // detaches HEAD; that is the child's work in progress, so its progress
+        // is kept and the branch assertion waits for completion.
+        warn!(
+            %chat_id,
+            worktree_id = %worktree.id,
+            "Runner progress saved during an in-progress git operation; branch check deferred to completion: {deferred}"
+        );
     }
     match service.add_reference(&worktree.id, reference).await {
         Ok(view) if view.meta == worktree => Ok(()),
@@ -2295,9 +2333,11 @@ async fn save_through_runner_session(
     config: &SubchatConfig,
     thread: &ThreadParams,
     messages: &[ChatMessage],
+    custody: RunnerCheckoutCustody,
 ) -> Option<Result<(), String>> {
     for attempt in 0..6 {
-        let result = save_through_runner_session_once(app, config, thread, messages).await;
+        let result =
+            save_through_runner_session_once(app, config, thread, messages, custody).await;
         let busy = matches!(&result, Some(Err(error)) if matches!(error.as_str(),
             "Runner session registry busy; retain progress" | "Runner session busy; retain progress" | "Parent checkout transition in progress; retain source and retry"));
         if !busy || attempt == 5 || app.runtime.shutdown_flag.load(Ordering::Acquire) {
@@ -2316,6 +2356,7 @@ async fn save_through_runner_session_once(
     config: &SubchatConfig,
     thread: &ThreadParams,
     messages: &[ChatMessage],
+    custody: RunnerCheckoutCustody,
 ) -> Option<Result<(), String>> {
     if !config.stateful {
         return None;
@@ -2369,7 +2410,7 @@ async fn save_through_runner_session_once(
         }
     }
     if let Err(error) =
-        register_stateful_subchat_worktree(app.gcx.clone(), &thread.id, thread).await
+        register_stateful_subchat_worktree(app.gcx.clone(), &thread.id, thread, custody).await
     {
         return Some(Err(error));
     }
@@ -2436,13 +2477,45 @@ async fn save_through_runner_session_once(
     Some(Ok(()))
 }
 
+/// Saves the runner's progress. A checkout part-way through a git operation
+/// (and so on a detached HEAD) is accepted here; see `RunnerCheckoutCustody`.
 async fn save_subchat_trajectory(
     app: &AppState,
     config: &SubchatConfig,
     thread: &ThreadParams,
     messages: &[ChatMessage],
 ) -> Result<(), String> {
-    save_through_runner_session(app, config, thread, messages)
+    save_subchat_trajectory_with(app, config, thread, messages, RunnerCheckoutCustody::Progress)
+        .await
+}
+
+/// The save that ends a stateful run. Finishing is where the checkout must be
+/// back on its registered branch; an aborted run is not finished work, so it
+/// keeps progress custody.
+async fn save_ended_subchat_trajectory(
+    app: &AppState,
+    config: &SubchatConfig,
+    chat_id: &str,
+    messages: &[ChatMessage],
+    aborted: bool,
+) -> Result<(), String> {
+    let thread = stateful_thread_from_config(chat_id, config);
+    let custody = if aborted {
+        RunnerCheckoutCustody::Progress
+    } else {
+        RunnerCheckoutCustody::Completion
+    };
+    save_subchat_trajectory_with(app, config, &thread, messages, custody).await
+}
+
+async fn save_subchat_trajectory_with(
+    app: &AppState,
+    config: &SubchatConfig,
+    thread: &ThreadParams,
+    messages: &[ChatMessage],
+    custody: RunnerCheckoutCustody,
+) -> Result<(), String> {
+    save_through_runner_session(app, config, thread, messages, custody)
         .await
         .expect("stateful runner snapshot requires a live owner")
 }
@@ -2516,6 +2589,95 @@ async fn refresh_context_window_for_thread(
     ccx.lock().await.n_ctx = window;
 }
 
+/// Acknowledges what the runner's history `messages` holds once the chat's
+/// committed history is shown to hold it: the agent's queued mail is consumed,
+/// and the chat's tool-job envelopes the runner landed are settled (removed, and
+/// their jobs acknowledged). Proof is the committed snapshot itself, never its
+/// version alone: what a newer snapshot lacks (an edit took it out before the
+/// writer captured it) is not acknowledged. Before that commit, or when it fails
+/// (a save failure, a backing conflict), nothing is acknowledged: the mail stays
+/// claimable and each job keeps its result for whoever owns the chat next.
+/// Returns whether everything held was acknowledged.
+pub async fn acknowledge_saved_runner_deliveries(
+    app: &AppState,
+    agent_id: &str,
+    chat_id: &str,
+    messages: &[ChatMessage],
+) -> bool {
+    let held = |id: &str| {
+        messages
+            .iter()
+            .any(|message| refact_core::chat_types::delivery_id_of_message(message) == Some(id))
+    };
+    let mail = app
+        .agents
+        .pending_deliveries(agent_id)
+        .await
+        .into_iter()
+        .filter(|delivery| held(&delivery.id))
+        .map(|delivery| delivery.id)
+        .collect::<Vec<_>>();
+    let session = app.chat.sessions.committed_session(chat_id);
+    let envelopes = match session.as_ref() {
+        Some(session) => session
+            .lock()
+            .await
+            .pending_deliveries
+            .iter()
+            .filter(|pending| pending.deferred_job.is_some() && held(&pending.id))
+            .cloned()
+            .collect::<Vec<_>>(),
+        None => Vec::new(),
+    };
+    let mut acknowledged = true;
+    if !mail.is_empty() || !envelopes.is_empty() {
+        let ids = mail
+            .iter()
+            .cloned()
+            .chain(envelopes.iter().map(|envelope| envelope.id.clone()))
+            .collect::<Vec<_>>();
+        let committed = match session.as_ref() {
+            Some(session) => {
+                crate::chat::trajectories::committed_deliveries(app, session, &ids).await
+            }
+            None => Err("Runner chat is no longer open".to_string()),
+        };
+        match committed {
+            Ok(durable) => {
+                for id in mail.iter().filter(|id| durable.contains(*id)) {
+                    if let Err(error) = app.agents.consume_delivery(agent_id, id).await {
+                        warn!(%agent_id, %id, %error, "Failed to mark durable runner delivery consumed");
+                        acknowledged = false;
+                    }
+                }
+                let durable_envelopes = envelopes
+                    .iter()
+                    .filter(|envelope| durable.contains(&envelope.id))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if let Some(session) = session.as_ref() {
+                    crate::chat::tool_job_delivery::settle_runner_landed_envelopes(
+                        app,
+                        session,
+                        &durable_envelopes,
+                    )
+                    .await;
+                }
+                if durable.len() < ids.len() {
+                    warn!(%agent_id, %chat_id, "Runner deliveries the committed history lacks stay unacknowledged");
+                    acknowledged = false;
+                }
+            }
+            Err(error) => {
+                warn!(%agent_id, %chat_id, %error, "Runner deliveries stay unacknowledged until their snapshot is saved");
+                acknowledged = false;
+            }
+        }
+    }
+    crate::agents::delivery::publish_runner_queue(app, agent_id).await;
+    acknowledged
+}
+
 async fn persist_subchat_progress(
     ccx: &Arc<AMutex<AtCommandsContext>>,
     config: &SubchatConfig,
@@ -2534,22 +2696,6 @@ async fn persist_subchat_progress(
 
     let thread = trace_thread_from_config(&chat_id, config);
     let app = AppState::from_gcx(gcx.clone()).await;
-    let acknowledgements = if let Some(agent_id) = config.background_agent_id.as_deref() {
-        app.agents
-            .pending_deliveries(agent_id)
-            .await
-            .into_iter()
-            .filter(|delivery| {
-                messages.iter().any(|message| {
-                    refact_core::chat_types::delivery_id_of_message(message)
-                        == Some(delivery.id.as_str())
-                })
-            })
-            .map(|delivery| delivery.id)
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
     if !config.stateful {
         publish_subchat_trace(&app, &thread, progress, messages);
     }
@@ -2561,12 +2707,7 @@ async fn persist_subchat_progress(
     match accepted {
         Ok(()) => {
             if let Some(agent_id) = config.background_agent_id.as_deref() {
-                for id in acknowledgements {
-                    if let Err(error) = app.agents.consume_delivery(agent_id, &id).await {
-                        warn!(%agent_id, %id, %error, "Failed to mark durable runner delivery consumed");
-                    }
-                }
-                crate::agents::delivery::publish_runner_queue(&app, agent_id).await;
+                acknowledge_saved_runner_deliveries(&app, agent_id, &chat_id, messages).await;
             }
         }
         Err(error) => {
@@ -2696,6 +2837,39 @@ pub(crate) fn stable_subchat_chat_id(
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use super::{SubchatConfig, ToolsPolicy, TraceParent};
+
+    /// Claims `session` for a run of `config` (its lease identity and its agent),
+    /// armed to hand the chat back on release as the run's own lease is.
+    pub async fn claim_run_lease(
+        app: &crate::app_state::AppState,
+        session: &std::sync::Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
+        chat_id: &str,
+        config: &SubchatConfig,
+    ) -> Result<super::RunnerLeaseGuard, String> {
+        let mut guard = {
+            let mut live = session.lock().await;
+            super::RunnerLeaseGuard::claim(session, &mut live, config)?
+        };
+        let agent = super::run_hand_back_agent(app, config).await;
+        guard.hand_off_on_drop(
+            app,
+            chat_id,
+            agent
+                .as_ref()
+                .map(|(id, generation)| (id.as_str(), *generation)),
+        );
+        Ok(guard)
+    }
+
+    /// Lets the chat go as the run's own release does (`release_runner_chat`).
+    pub async fn release_run_lease(
+        app: &crate::app_state::AppState,
+        chat_id: &str,
+        config: &SubchatConfig,
+        guard: super::RunnerLeaseGuard,
+    ) {
+        super::release_runner_chat(app, chat_id, config, &mut Some(guard)).await;
+    }
 
     pub fn minimal_config(chat_id: &str, parent: &str) -> SubchatConfig {
         SubchatConfig {
@@ -2849,6 +3023,40 @@ async fn run_subchat_with_lease_body(
     .await
 }
 
+/// Lets the chat go: releases this runner's lease on it, then hands back what
+/// reached the chat while the runner held it, unless another claim of the chat
+/// came since. Cancelled at any await, the guard's drop finishes both.
+pub(crate) async fn release_runner_chat(
+    app: &AppState,
+    chat_id: &str,
+    config: &SubchatConfig,
+    runner_guard: &mut Option<RunnerLeaseGuard>,
+) {
+    let Some(mut guard) = runner_guard.take() else {
+        return;
+    };
+    if guard.hand_off.is_none() {
+        let agent = run_hand_back_agent(app, config).await;
+        guard.hand_off_on_drop(app, chat_id, agent.as_ref().map(|(id, g)| (id.as_str(), *g)));
+    }
+    guard.release_and_hand_back().await;
+}
+
+/// The agent a run of `config` hands its chat back to, with that run's
+/// generation: the registry takes the chat's queue only while the agent is
+/// still in it. An agent whose record is gone gets a generation no record has,
+/// so nothing is handed to it.
+async fn run_hand_back_agent(app: &AppState, config: &SubchatConfig) -> Option<(String, u64)> {
+    let agent_id = config.background_agent_id.as_ref()?;
+    let generation = app
+        .agents
+        .get_any(agent_id)
+        .await
+        .map(|record| record.run_generation)
+        .unwrap_or(u64::MAX);
+    Some((agent_id.clone(), generation))
+}
+
 async fn run_subchat_with_lease_scoped(
     gcx: Arc<GlobalContext>,
     messages: Vec<ChatMessage>,
@@ -2873,6 +3081,22 @@ async fn run_subchat_with_lease_scoped(
     let chat_id = stable_subchat_chat_id(&config, || format!("subchat-{}", Uuid::new_v4()));
 
     let app = AppState::from_gcx(gcx.clone()).await;
+    // However the run lets go of the chat, what reached it meanwhile is handed
+    // back: by `release_runner_chat` on the way out, or by the lease's drop when
+    // the run is cancelled, fails before that, or panics.
+    if runner_guard
+        .as_ref()
+        .is_some_and(|guard| guard.hand_off.is_none())
+    {
+        let agent = run_hand_back_agent(&app, &config).await;
+        if let Some(guard) = runner_guard.as_mut() {
+            guard.hand_off_on_drop(
+                &app,
+                &chat_id,
+                agent.as_ref().map(|(id, g)| (id.as_str(), *g)),
+            );
+        }
+    }
     let mut messages = messages;
     let mut migrated = false;
     if let Some(guard) = runner_guard.as_ref().filter(|_| config.stateful) {
@@ -2953,6 +3177,14 @@ async fn run_subchat_with_lease_scoped(
                 source.as_deref(),
             )
             .await?;
+            let agent = run_hand_back_agent(&app, &config).await;
+            if let Some(guard) = runner_guard.as_mut() {
+                guard.hand_off_on_drop(
+                    &app,
+                    &chat_id,
+                    agent.as_ref().map(|(id, g)| (id.as_str(), *g)),
+                );
+            }
         }
         if !resuming {
             expand_subchat_artifacts(&app, &chat_id, &config, &mut messages).await;
@@ -3043,7 +3275,14 @@ async fn run_subchat_with_lease_scoped(
                     // forced finals and wrap-up. The registry closes acceptance atomically
                     // with this drain so a successful enqueue cannot be stranded on exit.
                     let wake = if let Some(agent_id) = config.background_agent_id.as_deref() {
-                        import_runner_local_deliveries(&app, agent_id, &chat_id, &completed).await;
+                        import_runner_local_deliveries(
+                            &app,
+                            agent_id,
+                            &chat_id,
+                            config.runner_lease_token.as_deref().filter(|_| config.stateful),
+                            &completed,
+                        )
+                        .await;
                         let session_arc = app.chat.sessions.committed_session(&chat_id);
                         let session = match session_arc.as_ref() {
                             Some(session) => Some(session.lock().await),
@@ -3075,22 +3314,18 @@ async fn run_subchat_with_lease_scoped(
                 .await;
             finish_stateful_subchat_session(&app, &chat_id, &config).await;
             clear_unbound_openai_codex_websocket_session(&chat_id).await;
+            release_runner_chat(&app, &chat_id, &config, &mut runner_guard).await;
             return Err(e);
         }
     };
 
     if config.stateful {
-        let thread = stateful_thread_from_config(&chat_id, &config);
-        if let Err(error) = save_subchat_trajectory(
-            &app,
-            &config,
-            &thread,
-            &current_messages,
-        )
-        .await
+        if let Err(error) =
+            save_ended_subchat_trajectory(&app, &config, &chat_id, &current_messages, aborted).await
         {
             finish_stateful_subchat_session(&app, &chat_id, &config).await;
             clear_unbound_openai_codex_websocket_session(&chat_id).await;
+            release_runner_chat(&app, &chat_id, &config, &mut runner_guard).await;
             return Err(error);
         }
     } else if should_persist_subchat_trajectory(&config) {
@@ -3101,9 +3336,7 @@ async fn run_subchat_with_lease_scoped(
     let metering = serde_json::Map::new();
     finish_stateful_subchat_session(&app, &chat_id, &config).await;
     clear_unbound_openai_codex_websocket_session(&chat_id).await;
-    if let Some(guard) = runner_guard.as_mut() {
-        guard.release().await;
-    }
+    release_runner_chat(&app, &chat_id, &config, &mut runner_guard).await;
 
     Ok(SubchatResult {
         messages: current_messages,
@@ -3116,6 +3349,57 @@ async fn run_subchat_with_lease_scoped(
 pub struct RunnerLeaseGuard {
     session: Arc<AMutex<crate::chat::types::ChatSession>>,
     token: String,
+    /// The chat's runner claim this lease is (`ChatSession::runner_epoch`): what
+    /// it hands back, it hands back only while no later claim of the chat exists.
+    epoch: u64,
+    /// The lease was let go; what may remain is its hand-back.
+    released: bool,
+    /// Where the chat goes back once the lease is gone (`hand_off_on_drop`). It
+    /// stays armed until the hand-back has run to its end, so a release cancelled
+    /// at any await leaves the guard's drop to finish it.
+    hand_off: Option<RunnerHandOff>,
+}
+
+/// A chat to hand back (`hand_off_released_runner_chat`) once its runner's
+/// lease is gone.
+#[derive(Clone)]
+struct RunnerHandOff {
+    app: AppState,
+    chat_id: String,
+    /// The chat's agent and the run generation of the run that held the chat.
+    agent: Option<(String, u64)>,
+}
+
+impl RunnerHandOff {
+    async fn run(&self, epoch: u64) {
+        crate::chat::delivery::hand_off_released_runner_chat(
+            &self.app,
+            &self.chat_id,
+            self.agent
+                .as_ref()
+                .map(|(agent_id, generation)| (agent_id.as_str(), *generation)),
+            epoch,
+        )
+        .await;
+    }
+
+    /// Runs the hand-back on its own task. A guard dropped outside a runtime
+    /// cannot: the chat's queue then waits for its next owner, or its next open.
+    fn spawn(self, epoch: u64) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            tracing::warn!(
+                chat_id = %self.chat_id,
+                "Dropped runner's chat not handed back: dropped outside a runtime"
+            );
+            return;
+        }
+        if let Err(error) = crate::agents::spawn_owners::track_spawn_owner(
+            async move { self.run(epoch).await },
+            true,
+        ) {
+            tracing::error!(%error, "Dropped runner's chat hand-back registration failed");
+        }
+    }
 }
 
 impl std::fmt::Debug for RunnerLeaseGuard {
@@ -3143,29 +3427,115 @@ impl RunnerLeaseGuard {
         Ok(Self {
             session: session_arc.clone(),
             token,
+            epoch: session.runner_epoch(),
+            released: false,
+            hand_off: None,
         })
     }
 
+    /// Hands the chat back, as `release_runner_chat` does, should this lease be
+    /// dropped instead of released: a run cancelled mid-step, failing before its
+    /// release, or panicking still lets the chat go with what reached it meanwhile.
+    /// `agent` is the chat's agent with the run generation of the run that holds
+    /// the chat (see `run_hand_back_agent`).
+    pub fn hand_off_on_drop(&mut self, app: &AppState, chat_id: &str, agent: Option<(&str, u64)>) {
+        self.hand_off = Some(RunnerHandOff {
+            app: app.clone(),
+            chat_id: chat_id.to_owned(),
+            agent: agent.map(|(agent_id, generation)| (agent_id.to_owned(), generation)),
+        });
+    }
+
+    /// Whether letting the lease go hands the chat back (`hand_off_on_drop`).
+    pub fn hands_back(&self) -> bool {
+        self.hand_off.is_some()
+    }
+
+    /// Lets the chat go without handing it back, for an owner that hands it back
+    /// itself. Cancelled before the lease is let go, the guard's drop does both.
     pub async fn release(&mut self) {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::chat::test_gates::pass("lease_release", &self.token).await;
         self.session.lock().await.release_runner(&self.token);
+        self.released = true;
+        self.hand_off = None;
+    }
+
+    /// Lets the chat go and hands it back (`hand_off_on_drop`). Cancelled at any
+    /// await, the guard's drop finishes what is left: the lease, then the
+    /// hand-back.
+    pub async fn release_and_hand_back(&mut self) {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::chat::test_gates::pass("lease_release", &self.token).await;
+        self.session.lock().await.release_runner(&self.token);
+        self.released = true;
+        if let Some(hand_off) = self.hand_off.clone() {
+            hand_off.run(self.epoch).await;
+        }
+        self.hand_off = None;
     }
 }
 
+/// A guard is normally let go by `release_and_hand_back`; dropped instead (its
+/// run cancelled, failed early or panicked), it lets the lease go and hands the
+/// chat back itself, on a task of the current runtime. Constraint: dropped
+/// outside any runtime, it still lets the lease go (on a thread of its own if
+/// the chat is busy), but cannot hand the chat back; its queue then waits for
+/// the chat's next owner or open.
 impl Drop for RunnerLeaseGuard {
     fn drop(&mut self) {
-        if let Ok(mut session) = self.session.try_lock() {
-            session.release_runner(&self.token);
-        } else {
-            let session = self.session.clone();
-            let token = self.token.clone();
-            if let Err(error) = crate::agents::spawn_owners::track_spawn_owner(
-                async move {
-                    session.lock().await.release_runner(&token);
-                },
-                true,
-            ) {
-                tracing::error!(%error, "Runner lease cleanup registration failed");
+        let hand_off = self.hand_off.take();
+        let epoch = self.epoch;
+        if self.released {
+            // Only the hand-back of a cancelled release is left.
+            if let Some(hand_off) = hand_off {
+                hand_off.spawn(epoch);
             }
+            return;
+        }
+        if let Ok(mut session) = self.session.try_lock() {
+            // Only a lease this guard still held hands anything back.
+            let held = session.runner_owned_by(Some(&self.token));
+            session.release_runner(&self.token);
+            drop(session);
+            if let Some(hand_off) = hand_off.filter(|_| held) {
+                hand_off.spawn(epoch);
+            }
+            return;
+        }
+        let session = self.session.clone();
+        let token = self.token.clone();
+        if tokio::runtime::Handle::try_current().is_err() {
+            if let Some(hand_off) = hand_off {
+                tracing::warn!(
+                    chat_id = %hand_off.chat_id,
+                    "Dropped runner's chat not handed back: dropped outside a runtime"
+                );
+            }
+            // No task to wait for the busy chat on: a thread of its own does.
+            if let Err(error) = std::thread::Builder::new()
+                .name("runner-lease-release".into())
+                .spawn(move || session.blocking_lock().release_runner(&token))
+            {
+                tracing::error!(%error, "Runner lease release thread failed to start");
+            }
+            return;
+        }
+        if let Err(error) = crate::agents::spawn_owners::track_spawn_owner(
+            async move {
+                let held = {
+                    let mut session = session.lock().await;
+                    let held = session.runner_owned_by(Some(&token));
+                    session.release_runner(&token);
+                    held
+                };
+                if let Some(hand_off) = hand_off.filter(|_| held) {
+                    hand_off.run(epoch).await;
+                }
+            },
+            true,
+        ) {
+            tracing::error!(%error, "Runner lease cleanup registration failed");
         }
     }
 }
@@ -3328,6 +3698,9 @@ pub async fn install_stateful_subchat_session(
         Some(RunnerLeaseGuard {
             session: session_arc.clone(),
             token,
+            epoch: session.runner_epoch(),
+            released: false,
+            hand_off: None,
         })
     };
     Ok(guard)
@@ -6292,6 +6665,10 @@ pub(crate) mod lazy_mcp_fixture {
 }
 
 #[cfg(test)]
+#[path = "subchat_handback_tests.rs"]
+mod handback_tests;
+
+#[cfg(test)]
 mod subchat_tests {
     #[tokio::test]
     async fn continuing_runner_keeps_request_preamble_out_of_history() {
@@ -7125,7 +7502,8 @@ mod subchat_tests {
             content: ChatContent::SimpleText("slept".into()),
             ..Default::default()
         });
-        super::import_runner_local_deliveries(&app, "missing-agent", &chat_id, &messages).await;
+        super::import_runner_local_deliveries(&app, "missing-agent", &chat_id, None, &messages)
+            .await;
         assert_eq!(session.lock().await.pending_deliveries.len(), 3);
         super::drain_background_agent_inbox(&ccx, &mut messages).await;
         assert!(session.lock().await.pending_deliveries.is_empty());
@@ -7847,6 +8225,502 @@ mod subchat_tests {
                 "{id}: {text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn runner_acknowledges_mail_and_job_results_only_after_their_snapshot_commits() {
+        let chat = "runner-commit-fence";
+        let (_temp, app, session, receipt) =
+            crate::chat::tool_job_delivery::tests::policy_race_fixture(chat).await;
+        // A background child whose run holds the chat; its job's result waits in
+        // the chat's queue and the parent's mail in the agent's queue.
+        let (agent, _, _) = app
+            .agents
+            .create(crate::agents::types::CreateAgentRequest {
+                parent_chat_id: "commit-fence-parent".into(),
+                parent_root_chat_id: None,
+                parent_tool_call_id: None,
+                kind: crate::agents::types::BgAgentKind::Subagent,
+                config_name: "subagent".into(),
+                title: "commit fence".into(),
+                prompt: "test".into(),
+                target_files: vec![],
+                model: "model".into(),
+                model_type: None,
+                goal_summary: None,
+                plan_present: false,
+                worktree_id: None,
+                worktree_branch: None,
+            })
+            .await
+            .unwrap();
+        app.agents
+            .mark_running(&agent.agent_id, chat.into())
+            .await
+            .unwrap();
+        let mut config = super::test_support::minimal_config(chat, "commit-fence-parent");
+        config.parent_id = None;
+        config.root_chat_id = None;
+        config.link_type = None;
+        config.model = "model".into();
+        config.tools = ToolsPolicy::Only(vec!["cat".into()]);
+        config.background_agent_id = Some(agent.agent_id.clone());
+        config.abort_flag = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let lease = session
+            .lock()
+            .await
+            .claim_runner(
+                "commit-fence-runner".into(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .unwrap();
+        config.runner_lease_token = Some(lease.clone());
+        app.agent_executions
+            .remember_config(&agent.agent_id, config.clone());
+        let mail = refact_chat_api::PendingDelivery::new(
+            vec![ChatMessage::new("user".into(), "Mail for the run.".into())],
+            refact_chat_api::PushMode::Append,
+            "test",
+            true,
+        );
+        let mail_id = mail.id.clone();
+        crate::agents::delivery::deliver_to_agent(app.clone(), &agent.agent_id, mail)
+            .await
+            .unwrap();
+        let ccx = Arc::new(tokio::sync::Mutex::new(
+            crate::at_commands::at_commands::AtCommandsContext::new_from_app(
+                app.clone(),
+                4096,
+                1,
+                false,
+                vec![],
+                chat.into(),
+                None,
+                "model".into(),
+                None,
+                None,
+            )
+            .await,
+        ));
+        {
+            let mut ccx = ccx.lock().await;
+            ccx.background_agent_id = Some(agent.agent_id.clone());
+            ccx.runner_delivery_lease = Some(lease.clone());
+        }
+        let count = |messages: &[ChatMessage], text: &str| {
+            messages
+                .iter()
+                .filter(|message| message.content.content_text_only().contains(text))
+                .count()
+        };
+        let mut messages = session.lock().await.messages.clone();
+        let progress = new_subchat_progress(messages.clone());
+
+        // The runner's boundary appends both; its save is cut off before the
+        // snapshot holding them is committed.
+        super::drain_background_agent_inbox(&ccx, &mut messages).await;
+        assert_eq!(count(&messages, "Mail for the run."), 1);
+        assert_eq!(count(&messages, "native race result"), 1);
+        crate::chat::trajectories::FAIL_SAVED_SNAPSHOT_WAIT
+            .scope(
+                "killed between the append and the commit".into(),
+                super::persist_subchat_progress(&ccx, &config, &progress, &messages),
+            )
+            .await
+            .unwrap();
+        // The reopened stores still hold both for the chat's next owner.
+        let reopened = refact_agents_core::registry::BackgroundAgentRegistry::new(
+            app.gcx.cache_dir.join(".refact").join("background_agents"),
+        )
+        .await
+        .unwrap();
+        let record = reopened.get_any(&agent.agent_id).await.unwrap();
+        assert!(record
+            .pending_deliveries
+            .iter()
+            .chain(&record.followups)
+            .any(|pending| pending.id == mail_id));
+        assert!(session
+            .lock()
+            .await
+            .pending_deliveries
+            .iter()
+            .any(|pending| pending.deferred_job.is_some()));
+        assert!(app
+            .runtime
+            .tool_jobs
+            .background_terminal_ref(chat, &receipt.job_id)
+            .is_some());
+
+        // The next boundary lands nothing twice; its committed save
+        // acknowledges both, once.
+        super::drain_background_agent_inbox(&ccx, &mut messages).await;
+        assert_eq!(count(&messages, "Mail for the run."), 1);
+        assert_eq!(count(&messages, "native race result"), 1);
+        super::persist_subchat_progress(&ccx, &config, &progress, &messages)
+            .await
+            .unwrap();
+        assert!(!app
+            .agents
+            .pending_deliveries(&agent.agent_id)
+            .await
+            .iter()
+            .any(|pending| pending.id == mail_id));
+        assert!(session
+            .lock()
+            .await
+            .pending_deliveries
+            .iter()
+            .all(|pending| pending.deferred_job.is_none()));
+        assert!(app
+            .runtime
+            .tool_jobs
+            .background_terminal_ref(chat, &receipt.job_id)
+            .is_none());
+        session.lock().await.release_runner(&lease);
+    }
+
+    #[tokio::test]
+    async fn a_released_runner_hands_its_chat_queue_back_and_wakes_its_turn() {
+        runner_hands_its_chat_queue_back("released-runner-wake", false).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_runner_hands_its_chat_queue_back_and_wakes_its_turn() {
+        runner_hands_its_chat_queue_back("cancelled-runner-wake", true).await;
+    }
+
+    /// A user's message accepted while a stateful runner of no background agent
+    /// owns its chat waits in the chat's queue, and gets its turn once the runner
+    /// lets the chat go: when its run ends, or when the run is cancelled mid-step
+    /// and its lease is dropped with it.
+    async fn runner_hands_its_chat_queue_back(chat_id: &str, cancel: bool) {
+        let ccx = abort_test_ccx().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let gcx = ccx.lock().await.global_context.clone();
+        *gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![workspace.path().to_path_buf()];
+        *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            "model".into(),
+            Arc::new(crate::caps::ChatModelRecord {
+                base: crate::caps::BaseModelRecord {
+                    id: "model".into(),
+                    tokenizer: "fake".into(),
+                    n_ctx: 32_768,
+                    ..Default::default()
+                },
+                supports_tools: true,
+                supports_agent: true,
+                ..Default::default()
+            }),
+        );
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
+        let app = ccx.lock().await.app.clone();
+        // A stateful runner of no background agent: a tool's own chat.
+        let mut config = test_subchat_config();
+        config.stateful = true;
+        config.n_ctx = 32_768;
+        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(
+            &gcx,
+        ));
+        config.chat_id = Some(chat_id.into());
+        config.title = Some("Released".into());
+        config.max_steps = 2;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        super::install_model_fixture_replies(
+            chat_id,
+            vec![Ok(super::ChoiceFinal {
+                content: "done".into(),
+                finish_reason: Some("stop".into()),
+                usage: Some(crate::call_validation::ChatUsage {
+                    total_tokens: 1,
+                    completion_tokens: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })],
+            None,
+            Some(gate.clone()),
+        );
+        let run = tokio::spawn(super::run_subchat_with_lease(
+            gcx.clone(),
+            vec![ChatMessage::new("user".into(), "work".into())],
+            config,
+            None,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while super::model_fixture_requests(chat_id).is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the runner reached its model call");
+        let session = app
+            .chat
+            .sessions
+            .read()
+            .await
+            .get(chat_id)
+            .cloned()
+            .unwrap();
+        assert!(session.lock().await.has_runner_lease());
+        // A user's message is accepted while the runner owns the chat: it waits
+        // in the chat's queue.
+        let outcome = crate::chat::delivery::deliver_to_chat(
+            app.clone(),
+            chat_id,
+            refact_chat_api::PendingDelivery::new(
+                vec![ChatMessage::new(
+                    "user".into(),
+                    "Answer this after the run.".into(),
+                )],
+                refact_chat_api::PushMode::Append,
+                "user",
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, refact_chat_api::DeliveryOutcome::Queued);
+        if cancel {
+            // Cancelled mid-step: the run's lease is dropped with it.
+            run.abort();
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+                .await
+                .expect("the run was dropped");
+            assert!(matches!(ended, Err(error) if error.is_cancelled()));
+        } else {
+            gate.add_permits(1);
+            tokio::time::timeout(std::time::Duration::from_secs(30), run)
+                .await
+                .expect("the run ended")
+                .unwrap()
+                .unwrap();
+        }
+        super::remove_model_fixture(chat_id);
+        // Released, the chat takes its queue as an idle chat does, and the
+        // delivery's wake starts its turn.
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                {
+                    let live = session.lock().await;
+                    let landed = live.messages.iter().any(|message| {
+                        message.content.content_text_only() == "Answer this after the run."
+                    });
+                    if landed
+                        && live.pending_deliveries.is_empty()
+                        && live.delivery_wake_sources.is_empty()
+                    {
+                        return;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the released chat landed the delivery and its turn took the wake");
+    }
+
+    #[tokio::test]
+    async fn a_goal_wait_settled_under_an_executing_runner_reaches_it_once_and_keeps_its_custody() {
+        let ccx = abort_test_ccx().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let chat_id = "runner-owned-goal-wait";
+        let gcx = ccx.lock().await.global_context.clone();
+        *gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![workspace.path().to_path_buf()];
+        ccx.lock().await.chat_id = chat_id.into();
+        *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            "model".into(),
+            Arc::new(crate::caps::ChatModelRecord {
+                base: crate::caps::BaseModelRecord {
+                    id: "model".into(),
+                    tokenizer: "fake".into(),
+                    n_ctx: 32_768,
+                    ..Default::default()
+                },
+                supports_tools: true,
+                supports_agent: true,
+                ..Default::default()
+            }),
+        );
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
+        let app = ccx.lock().await.app.clone();
+        // A background child whose goal waits on a build while its run executes.
+        let (agent, _, _) = app
+            .agents
+            .create(crate::agents::types::CreateAgentRequest {
+                parent_chat_id: "goal-wait-parent".into(),
+                parent_root_chat_id: None,
+                parent_tool_call_id: None,
+                kind: crate::agents::types::BgAgentKind::Subagent,
+                config_name: "subagent".into(),
+                title: "goal wait".into(),
+                prompt: "test".into(),
+                target_files: vec![],
+                model: "model".into(),
+                model_type: None,
+                goal_summary: None,
+                plan_present: false,
+                worktree_id: None,
+                worktree_branch: None,
+            })
+            .await
+            .unwrap();
+        app.agents
+            .mark_running(&agent.agent_id, chat_id.into())
+            .await
+            .unwrap();
+        let mut config = test_subchat_config();
+        config.stateful = true;
+        config.n_ctx = 32_768;
+        config.bound_scope = Some(crate::yaml_configs::mode_scope::ModeScope::for_new_chat(
+            &gcx,
+        ));
+        config.background_agent_id = Some(agent.agent_id.clone());
+        config.chat_id = Some(chat_id.into());
+        config.title = Some("Goal wait".into());
+        config.max_steps = 4;
+        let subject = crate::chat::types::GoalWaitSubject::Process {
+            process_id: "late-build".into(),
+        };
+        let mut session = crate::chat::types::ChatSession::new(chat_id.into());
+        session.thread = super::stateful_thread_from_config(chat_id, &config);
+        session.install_goal("agent", "ship it", true, Default::default());
+        assert!(
+            session.goal_begin_wait(crate::chat::types::GoalWait::new(subject.clone(), None), 1)
+        );
+        config.runner_lease_token = Some(
+            session
+                .claim_runner(
+                    "goal-wait-runner".into(),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                )
+                .unwrap(),
+        );
+        let mut initial = session.messages.clone();
+        initial.push(ChatMessage::new("user".into(), "work".into()));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.into(), Arc::new(tokio::sync::Mutex::new(session)));
+        {
+            let mut ccx = ccx.lock().await;
+            ccx.background_agent_id = Some(agent.agent_id.clone());
+            ccx.runner_delivery_lease = config.runner_lease_token.clone();
+        }
+        let usage = || crate::call_validation::ChatUsage {
+            total_tokens: 1,
+            completion_tokens: 1,
+            ..Default::default()
+        };
+        let call = |turn: usize| {
+            Ok(super::ChoiceFinal {
+                tool_calls_raw: vec![
+                    serde_json::json!({"id":format!("call-{turn}"),"type":"function","function":{"name":"cat","arguments":"{}"}}),
+                ],
+                finish_reason: Some("stop".into()),
+                usage: Some(usage()),
+                ..Default::default()
+            })
+        };
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        super::install_model_fixture_replies(
+            chat_id,
+            vec![
+                call(0),
+                call(1),
+                Ok(super::ChoiceFinal {
+                    content: "done".into(),
+                    finish_reason: Some("stop".into()),
+                    usage: Some(usage()),
+                    ..Default::default()
+                }),
+            ],
+            None,
+            Some(gate.clone()),
+        );
+        let run = {
+            let (ccx, config) = (ccx.clone(), config.clone());
+            tokio::spawn(async move {
+                let mut usage = crate::call_validation::ChatUsage::default();
+                let progress = new_subchat_progress(Vec::new());
+                super::run_subchat_loop(
+                    ccx,
+                    &config,
+                    initial,
+                    &ToolsPolicy::None,
+                    &mut usage,
+                    &progress,
+                )
+                .await
+            })
+        };
+        gate.add_permits(1);
+        // The runner took its first step and waits for its second reply.
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while super::model_fixture_requests(chat_id).len() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the runner reached its second model call");
+        // The build the goal waits on finishes now.
+        assert!(
+            crate::chat::goal_wait::settle_goal_wait(
+                app.clone(),
+                chat_id,
+                &subject,
+                crate::chat::types::GoalWaitResume::Settled,
+            )
+            .await
+        );
+        gate.add_permits(2);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+            .await
+            .expect("the run ended")
+            .unwrap();
+        let requests = super::model_fixture_requests(chat_id);
+        super::remove_model_fixture(chat_id);
+        let (messages, aborted) =
+            result.expect("an engine update under the runner does not break its custody");
+        assert!(!aborted);
+        let settled = |messages: &[ChatMessage]| {
+            messages
+                .iter()
+                .filter(|message| {
+                    message
+                        .content
+                        .content_text_only()
+                        .contains("Goal pursuit resumed")
+                })
+                .count()
+        };
+        assert_eq!(requests.len(), 3);
+        assert_eq!(settled(&requests[2].messages), 1);
+        assert_eq!(settled(&messages), 1);
+        assert_eq!(messages.last().unwrap().content.content_text_only(), "done");
     }
 
     #[tokio::test]
@@ -10760,6 +11634,127 @@ mod subchat_tests {
             .references
             .iter()
             .any(|reference| reference.chat_id.as_deref() == Some("child-ref-chat")));
+    }
+
+    #[tokio::test]
+    async fn runner_progress_survives_a_rebase_in_progress_but_finishing_needs_the_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("repo");
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&source).unwrap();
+        init_repo(&source);
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            cache.clone(),
+            crate::test_tmp::scratch_dir("cfg"),
+        )
+        .await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
+        let service = crate::worktrees::service::WorktreeService::new(cache, source).unwrap();
+        let branch = "refact/subagent/rebasing-child";
+        let created = service
+            .create_worktree(crate::worktrees::types::CreateWorktreeRequest {
+                branch: Some(branch.to_string()),
+                chat_id: Some("rebasing-parent".to_string()),
+                kind: Some("chat".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let root = created.worktree.meta.root.clone();
+        let chat_id = "rebasing-child";
+        let mut config = super::test_support::minimal_config(chat_id, "rebasing-parent");
+        config.worktree = Some(created.worktree.meta.clone());
+        config.runner_lease_token = Some("rebasing-runner".into());
+        config.abort_flag = Some(Arc::new(AtomicBool::new(false)));
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let mut messages = vec![ChatMessage::new("user".into(), "rewrite the branch".into())];
+        let _runner = super::install_stateful_subchat_session(&app, chat_id, &config, &messages, None)
+            .await
+            .unwrap();
+        let ccx = Arc::new(tokio::sync::Mutex::new(
+            crate::at_commands::at_commands::AtCommandsContext::new(
+                gcx.clone(),
+                4096,
+                1,
+                false,
+                vec![],
+                chat_id.to_string(),
+                None,
+                "model".to_string(),
+                None,
+                None,
+            )
+            .await,
+        ));
+        let progress = new_subchat_progress(Vec::new());
+        for name in ["one", "two"] {
+            fs::write(root.join(format!("{name}.txt")), name).unwrap();
+            run_git(&root, &["add", "."]);
+            run_git(&root, &["commit", "-m", name]);
+        }
+        // Like `git rebase -i` stopped at an `edit` step: HEAD is detached
+        // until the rebase is continued or aborted.
+        let stopped = Command::new("git")
+            .args(["rebase", "--exec", "false", "HEAD~1"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(!stopped.status.success());
+
+        messages.push(ChatMessage::new("assistant".into(), "stopped at the edit".into()));
+        super::persist_subchat_progress(&ccx, &config, &progress, &messages)
+            .await
+            .expect("progress made during a rebase is kept, not refused");
+        let session = app.chat.sessions.read().await.get(chat_id).cloned().unwrap();
+        assert_eq!(session.lock().await.messages.len(), messages.len());
+
+        // The save that ends a successful run (what `run_subchat` calls) needs
+        // the branch back, and says how to get there.
+        messages.push(ChatMessage::new("assistant".into(), "all done".into()));
+        let finishing = super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, false)
+            .await
+            .unwrap_err();
+        assert!(
+            finishing.contains("detached HEAD")
+                && finishing.contains(branch)
+                && finishing.contains("git rebase --continue")
+                && finishing.contains("git rebase --abort"),
+            "{finishing}"
+        );
+        // An aborted run is not finished work: it keeps progress custody.
+        super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, true)
+            .await
+            .expect("an aborted run mid-rebase keeps its progress");
+        assert_eq!(session.lock().await.messages.len(), messages.len());
+
+        // Without an operation in progress a detached HEAD is still refused.
+        run_git(&root, &["rebase", "--abort"]);
+        run_git(&root, &["checkout", "--detach"]);
+        messages.push(ChatMessage::new("assistant".into(), "detached".into()));
+        let refused = super::persist_subchat_progress(&ccx, &config, &progress, &messages)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.starts_with("Runner progress save refused; retained progress and delivery payloads:")
+                && refused.contains("detached HEAD"),
+            "{refused}"
+        );
+        for aborted in [false, true] {
+            let ended = super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, aborted)
+                .await
+                .unwrap_err();
+            assert!(ended.contains("detached HEAD"), "aborted={aborted}: {ended}");
+        }
+        let finishing = super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, false)
+            .await
+            .unwrap_err();
+        assert!(finishing.contains(&format!("Check out '{branch}' again")), "{finishing}");
+
+        run_git(&root, &["checkout", branch]);
+        super::save_ended_subchat_trajectory(&app, &config, chat_id, &messages, false)
+            .await
+            .unwrap();
+        assert_eq!(session.lock().await.messages.len(), messages.len());
     }
 
     #[test]

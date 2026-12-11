@@ -208,7 +208,8 @@ try {
     $env:RUST_MIN_STACK = '67108864'
     $env:REFACT_BROWSER_E2E = '1'
     Set-Location $engine
-    Run-Logged 'precompile-root-lib-tests' 'cargo' @('test','--locked','--profile','ci-test','--lib','--no-run')
+    # Same package set as the named test runs below; all default members' test harnesses do not fit the job.
+    Run-Logged 'precompile-browser-lib-tests' 'cargo' @('test','--locked','--profile','ci-test','-p','refact-integrations-rt','-p','refact-tools','--lib','--no-run')
     Run-Logged 'precompile-engine' 'cargo' @('build','--locked','--profile','ci-test','--bin','refact-lsp')
     # Isolate tests as well as worker; do not modify the hosted runner's real profile.
     if (-not $env:RUSTUP_HOME) { $env:RUSTUP_HOME = Join-Path $env:USERPROFILE '.rustup' }
@@ -229,9 +230,9 @@ try {
     'Launch-tracker spawned-child fault fixtures are Unix-only; Windows runs the missing-executable tracker test, owned-process tests, startup deadline test and real Chrome lifecycle.' | Set-Content -Encoding utf8 (Join-Path $evidence 'coverage-limitations.txt')
     try { $controlFailure = Invoke-PlainChromeControl $chrome } catch { $controlFailure = "$_" }
     if ($controlFailure) { Fail "Plain Chrome control: $controlFailure" }
-    Run-Logged 'named-sessions' 'cargo' @('test','--locked','--profile','ci-test','--lib','integrations::browser_runtime::named_sessions::tests','--','--include-ignored','--nocapture','--test-threads=1') $true
-    Run-Logged 'named-live-chrome' 'cargo' @('test','--locked','--profile','ci-test','--lib','live_named_children_are_isolated_and_generation_fenced','--','--include-ignored','--nocapture','--test-threads=1') $true
-    Run-Logged 'tool-chrome' 'cargo' @('test','--locked','--profile','ci-test','--lib','tools::tool_chrome::tests','--','--include-ignored','--nocapture','--test-threads=1') $true
+    Run-Logged 'named-sessions' 'cargo' @('test','--locked','--profile','ci-test','-p','refact-integrations-rt','-p','refact-tools','--lib','integrations::browser_runtime::named_sessions::tests','--','--include-ignored','--nocapture','--test-threads=1') $true
+    Run-Logged 'named-live-chrome' 'cargo' @('test','--locked','--profile','ci-test','-p','refact-integrations-rt','-p','refact-tools','--lib','live_named_children_are_isolated_and_generation_fenced','--','--include-ignored','--nocapture','--test-threads=1') $true
+    Run-Logged 'tool-chrome' 'cargo' @('test','--locked','--profile','ci-test','-p','refact-integrations-rt','-p','refact-tools','--lib','tools::tool_chrome::tests','--','--include-ignored','--nocapture','--test-threads=1') $true
     Run-Logged 'build-engine' 'cargo' @('build','--locked','--profile','ci-test','--bin','refact-lsp')
     $binary = (Resolve-Path 'target/ci-test/refact-lsp.exe').Path
     $hash = (Get-FileHash -Algorithm SHA256 $binary).Hash

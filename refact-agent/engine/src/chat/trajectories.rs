@@ -5234,6 +5234,86 @@ pub(crate) async fn publish_transition_source(
     }
 }
 
+/// Which of `ids` (stable delivery ids) the chat's committed history holds.
+/// Waits until the chat's live writer has committed the snapshot the chat holds
+/// now (its current `trajectory_version`) or a later one, then answers from what
+/// that commit wrote: a newer snapshot that lacks a delivery (an edit took it
+/// out before the writer captured it) does not prove it. A backing conflict, a
+/// closed writer or a timeout is an error: nothing is known to be durable, and
+/// nothing may be acknowledged anywhere else.
+pub async fn committed_deliveries(
+    app: &AppState,
+    owner: &Arc<AMutex<ChatSession>>,
+    ids: &[String],
+) -> Result<std::collections::HashSet<String>, String> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Ok(refusal) = FAIL_SAVED_SNAPSHOT_WAIT.try_with(Clone::clone) {
+        return Err(refusal);
+    }
+    bind_live_writer(app, owner).await?;
+    let (source, version) = {
+        let live = owner.lock().await;
+        (
+            live.persistence_source
+                .clone()
+                .ok_or("Trajectory writer unavailable")?,
+            live.trajectory_version,
+        )
+    };
+    let mut status = source.subscribe();
+    use refact_runtime_api::event_bus::payload::{ChatPersistenceFailure, ChatPersistenceState};
+    let outcome = tokio::time::timeout(
+        TRAJECTORY_FLUSH_TIMEOUT,
+        status.wait_for(|status| {
+            status.saved_version.is_some_and(|saved| saved >= version)
+                || matches!(
+                    status.state,
+                    ChatPersistenceState::Failed {
+                        reason: ChatPersistenceFailure::SourceConflict
+                    }
+                )
+        }),
+    )
+    .await
+    .map_err(|_| "Trajectory snapshot save timed out")?
+    .map_err(|_| "Trajectory writer closed")?;
+    if !outcome.saved_version.is_some_and(|saved| saved >= version) {
+        return Err("Trajectory backing changed before the snapshot was saved".into());
+    }
+    let (committed, held) = source
+        .committed_deliveries()
+        .ok_or("Trajectory writer has not committed a snapshot it can vouch for")?;
+    if committed < version {
+        return Err("Trajectory writer's last commit predates the snapshot".into());
+    }
+    Ok(ids
+        .iter()
+        .filter(|id| held.contains(id.as_str()))
+        .cloned()
+        .collect())
+}
+
+/// Stable delivery ids of the messages a snapshot of `history` writes.
+fn snapshot_delivery_ids(
+    history: &super::persistence::history::History,
+) -> Arc<std::collections::HashSet<String>> {
+    Arc::new(
+        history
+            .iter()
+            .filter(|message| retain_in_snapshot(message))
+            .filter_map(|message| refact_core::chat_types::delivery_id_of_message(message))
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+tokio::task_local! {
+    /// Makes `committed_deliveries` fail with this error, as a save failure or
+    /// a crash between a runner's append and its commit would.
+    pub static FAIL_SAVED_SNAPSHOT_WAIT: String;
+}
+
 pub async fn save_trajectory_snapshot(
     gcx: Arc<GlobalContext>,
     snapshot: TrajectorySnapshot,
@@ -6794,8 +6874,10 @@ fn register_live_writer(
                         (snapshot, session.persistence_history.clone())
                     };
                     let version = snapshot.version;
+                    let delivery_ids = snapshot_delivery_ids(&history);
                     Some(SnapshotView {
                         version,
+                        delivery_ids,
                         encode: Box::new(move |out| {
                             let mut value = trajectory_value_from_snapshot(&snapshot, Vec::new())
                                 .map_err(|err| serde_json::Error::io(std::io::Error::other(err)))?;
@@ -6823,6 +6905,13 @@ fn register_live_writer(
             },
         )
         .ok_or("Trajectory writer is closing")?;
+    if pin.is_some() && !session.trajectory_dirty {
+        // Bound clean over a committed file: that file holds this history.
+        source.seed_committed_deliveries(
+            session.trajectory_version,
+            snapshot_delivery_ids(&session.persistence_history),
+        );
+    }
     use crate::event_bus_core::{chat_key, hub::Partition};
     use refact_runtime_api::event_bus::Topic;
 
@@ -7261,7 +7350,15 @@ fn external_delete_matches_session(
 }
 
 fn can_apply_external_reload(session: &ChatSession) -> bool {
+    // A chat a runner or a native command owns keeps its history, model, mode
+    // and goal: an external change to its backing file waits as
+    // `external_reload_pending` (reported, never silently applied under it).
     session.runtime.state == SessionState::Idle
+        && !session.has_runner_lease()
+        && session
+            .native_commands_in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
         && session.app_workspace_mutation_lock.try_lock().is_ok()
         && !session.trajectory_dirty
         && session.pending_deliveries.is_empty()
@@ -8361,6 +8458,15 @@ async fn remove_stale_trajectory_index_entries(gcx: Arc<GlobalContext>, chat_id:
 #[cfg(test)]
 async fn process_trajectory_change(gcx: Arc<GlobalContext>, chat_id: &str, is_remove: bool) {
     process_trajectory_change_for_source(gcx, chat_id, is_remove, None).await;
+}
+
+/// What the trajectory watcher does for an external update of `chat_id`'s file.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn process_external_trajectory_update_for_test(
+    gcx: Arc<GlobalContext>,
+    chat_id: &str,
+) {
+    process_trajectory_change_for_source(gcx, chat_id, false, None).await;
 }
 
 async fn process_trajectory_change_for_source(
@@ -21088,6 +21194,7 @@ mod tests {
             instant_enrichment_epoch: 0,
             instant_enrichment_results: Default::default(),
             runner_lease: None,
+            runner_custody: Default::default(),
             runner_message_digest: None,
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
@@ -21334,6 +21441,7 @@ mod tests {
             instant_enrichment_epoch: 0,
             instant_enrichment_results: Default::default(),
             runner_lease: None,
+            runner_custody: Default::default(),
             runner_message_digest: None,
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
