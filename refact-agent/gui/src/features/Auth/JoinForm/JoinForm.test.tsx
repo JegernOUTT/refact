@@ -9,6 +9,7 @@ import type { JoinInvite, JoinReadyInvite } from "./JoinForm";
 import styles from "./JoinForm.module.css";
 
 type Submission = {
+  action: string | null;
   submitter: HTMLElement | null;
   preventedByForm: boolean;
   entries: [string, FormDataEntryValue][];
@@ -19,6 +20,8 @@ const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const CODE = "K7QM-2XPA";
 const HASH = `#/invite/${CODE}`;
+const CODE_B = "Q3ZT-8LNC";
+const HASH_B = `#/invite/${CODE_B}`;
 const PASSWORD = "hunter2-correct-horse";
 const USERNAME_HELP =
   "2–32 letters, digits, dots, dashes or underscores, starting with a letter or digit.";
@@ -28,11 +31,23 @@ const FAILURE =
 const STAY = "After joining you stay signed in on this browser.";
 const READY: JoinReadyInvite = {
   status: "ready",
+  code: CODE,
   role: "user",
   inviter: "maria-k",
   usesLeft: 1,
   expiresInSeconds: 6 * DAY + 5 * HOUR,
 };
+const READY_B: JoinReadyInvite = {
+  status: "ready",
+  code: CODE_B,
+  role: "admin",
+  inviter: "sam.lee",
+  usesLeft: 3,
+};
+const CHECKING = "Checking your invite link…";
+const UNUSABLE = "This invite link can't be used";
+const UNUSABLE_DETAIL =
+  "It may have been used or revoked, or it may have expired.";
 
 const initialHref = window.location.href;
 let submissions: Submission[] = [];
@@ -45,6 +60,7 @@ function recordSubmission(event: Event) {
     throw new Error("Expected a native form submit event");
   }
   submissions.push({
+    action: event.target.getAttribute("action"),
     submitter: event.submitter,
     preventedByForm: event.defaultPrevented,
     entries: Array.from(new FormData(event.target).entries()),
@@ -139,6 +155,17 @@ function expectSignInLink() {
   return link;
 }
 
+function expectChecking(container: HTMLElement) {
+  expect(
+    within(getCard("Join Refact")).getByRole("status", { name: CHECKING }),
+  ).toBeInTheDocument();
+  expectNoJoinForm(container);
+  expectSignInLink();
+  for (const fragment of ["K7QM", "2XPA", "k7qm", "2xpa", "Q3ZT", "8LNC"]) {
+    expect(document.body.innerHTML).not.toContain(fragment);
+  }
+}
+
 beforeEach(() => {
   submissions = [];
   document.addEventListener("submit", recordSubmission);
@@ -200,7 +227,12 @@ describe("JoinForm", () => {
     [{ role: "user" }, "You were invited as a User."],
     [{ role: "admin" }, "You were invited as an Admin."],
   ])("names the host and states the confirmed invite %o", (facts, sentence) => {
-    render(<JoinForm hash={HASH} invite={{ status: "ready", ...facts }} />);
+    render(
+      <JoinForm
+        hash={HASH}
+        invite={{ status: "ready", code: CODE, ...facts }}
+      />,
+    );
 
     const card = getCard("Join Refact");
     const row = getElement(card.children.item(1), "the inviter row");
@@ -241,7 +273,7 @@ describe("JoinForm", () => {
     render(
       <JoinForm
         hash={HASH}
-        invite={{ status: "ready", role: "user", ...facts }}
+        invite={{ status: "ready", code: CODE, role: "user", ...facts }}
       />,
     );
 
@@ -249,7 +281,12 @@ describe("JoinForm", () => {
   });
 
   it("does not invent an inviter or link limits that were not supplied", () => {
-    render(<JoinForm hash={HASH} invite={{ status: "ready", role: "user" }} />);
+    render(
+      <JoinForm
+        hash={HASH}
+        invite={{ status: "ready", code: CODE, role: "user" }}
+      />,
+    );
 
     expect(document.body.textContent).not.toMatch(
       /maria-k|works once|expires|more times|7 days/,
@@ -386,7 +423,9 @@ describe("JoinForm", () => {
     "posts from %s with code %s to the single-segment endpoint %s",
     (path, code, endpoint) => {
       window.history.pushState(null, "", `${path}#/invite/${code}`);
-      render(<JoinForm hash={window.location.hash} invite={READY} />);
+      render(
+        <JoinForm hash={window.location.hash} invite={{ ...READY, code }} />,
+      );
       const form = getForm();
 
       expect(form).toHaveAttribute("action", `v1/auth/invite/${code}`);
@@ -439,8 +478,11 @@ describe("JoinForm", () => {
 
   it.each<[string, JoinInvite]>([
     ["loading", { status: "loading" }],
-    ["unavailable with inviter", { status: "unavailable", inviter: "maria-k" }],
-    ["unavailable", { status: "unavailable" }],
+    [
+      "unavailable with inviter",
+      { status: "unavailable", code: CODE, inviter: "maria-k" },
+    ],
+    ["unavailable", { status: "unavailable", code: CODE }],
   ])(
     "offers no editable form or submit while the invite is %s",
     async (_, invite) => {
@@ -474,18 +516,19 @@ describe("JoinForm", () => {
     ["maria-k", "Ask maria-k for a new link."],
     [undefined, "Ask an admin for a new link."],
   ])(
-    "explains an expired, used or revoked invite from %s",
+    "explains an unusable invite from %s without claiming why or when it ended",
     (inviter, sentence) => {
       render(
-        <JoinForm hash={HASH} invite={{ status: "unavailable", inviter }} />,
+        <JoinForm
+          hash={HASH}
+          invite={{ status: "unavailable", code: CODE, inviter }}
+        />,
       );
 
-      const card = getCard("This invite link has expired");
+      const card = getCard(UNUSABLE);
       const heading = screen.getByRole("heading", { level: 1 });
       const header = getElement(heading.parentElement, "the header");
-      const detail = screen.getByText(
-        "It was already used, revoked, or is more than 7 days old.",
-      );
+      const detail = screen.getByText(UNUSABLE_DETAIL);
       const row = getElement(card.children.item(1), "the inviter row");
 
       expectChildren(card, [header, row, expectSignInLink()]);
@@ -503,6 +546,9 @@ describe("JoinForm", () => {
         );
       }
       expect(screen.queryByText(window.location.host)).not.toBeInTheDocument();
+      expect(document.body.textContent).not.toMatch(
+        /\d|seven|days?\b|hours?\b|has expired|more than|older than/i,
+      );
     },
   );
 
@@ -568,9 +614,9 @@ describe("JoinForm", () => {
     expect(getInput("Password").value).toBe(PASSWORD);
     expect(getInput("Password")).toHaveAttribute("type", "text");
 
-    rerender(<JoinForm hash="#/invite/Q3ZT-8LNC" invite={READY} />);
+    rerender(<JoinForm hash={HASH_B} invite={{ ...READY, code: CODE_B }} />);
 
-    expect(getForm()).toHaveAttribute("action", "v1/auth/invite/Q3ZT-8LNC");
+    expect(getForm()).toHaveAttribute("action", `v1/auth/invite/${CODE_B}`);
     expect(getInput("Username").value).toBe("");
     expect(getInput("Password").value).toBe("");
     expect(getInput("Password")).toHaveAttribute("type", "password");
@@ -581,6 +627,118 @@ describe("JoinForm", () => {
     expect(getIdentity().avatar.outerHTML).toBe(
       avatarMarkup("your-name", "xl"),
     );
+  });
+
+  it("keeps invite A's facts and form off invite B's link until B's own facts arrive", async () => {
+    const { container, rerender, user } = render(
+      <JoinForm hash={HASH} invite={READY} />,
+    );
+
+    await user.type(getInput("Username"), "ada");
+    await user.type(getInput("Password"), PASSWORD);
+    await user.click(screen.getByRole("button", { name: "Show password" }));
+    rerender(<JoinForm failed hash={HASH_B} invite={READY} />);
+
+    expectChecking(container);
+    expect(document.body.textContent).not.toMatch(
+      /maria-k|invited|\bUser\b|\bAdmin\b|works once|expires|\bada\b/,
+    );
+    await user.keyboard("{Enter}");
+    expect(submissions).toHaveLength(0);
+
+    rerender(<JoinForm hash={HASH_B} invite={READY_B} />);
+
+    const row = getElement(
+      getCard("Join Refact").children.item(1),
+      "the inviter row",
+    );
+    expect(row.textContent).toBe("sam.lee invited you as an Admin.");
+    expect(getNote().textContent).toBe(
+      `This link can be used 3 more times. ${STAY}`,
+    );
+    expect(document.body.textContent).not.toMatch(
+      /maria-k|\bUser\b|works once/,
+    );
+    expect(getForm()).toHaveAttribute("action", `v1/auth/invite/${CODE_B}`);
+    expect(getInput("Username").value).toBe("");
+    expect(getInput("Password").value).toBe("");
+    expect(getInput("Password")).toHaveAttribute("type", "password");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await user.type(getInput("Username"), "bea");
+    await user.type(getInput("Password"), `${PASSWORD}{Enter}`);
+
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0].action).toBe(`v1/auth/invite/${CODE_B}`);
+    expect(submissions[0].entries).toEqual([
+      ["username", "bea"],
+      ["password", PASSWORD],
+    ]);
+  });
+
+  it("keeps invite A's unavailable notice and inviter off invite B's link", () => {
+    const unavailableA: JoinInvite = {
+      status: "unavailable",
+      code: CODE,
+      inviter: "maria-k",
+    };
+    const { container, rerender } = render(
+      <JoinForm hash={HASH} invite={unavailableA} />,
+    );
+
+    expect(getCard(UNUSABLE)).toHaveTextContent("Ask maria-k for a new link.");
+
+    rerender(<JoinForm hash={HASH_B} invite={unavailableA} />);
+
+    expectChecking(container);
+    expect(document.body.textContent).not.toMatch(
+      /maria-k|can't be used|may have|new link/,
+    );
+
+    rerender(<JoinForm hash={HASH_B} invite={READY_B} />);
+
+    expect(
+      getElement(getCard("Join Refact").children.item(1), "the inviter row")
+        .textContent,
+    ).toBe("sam.lee invited you as an Admin.");
+    expect(getForm()).toHaveAttribute("action", `v1/auth/invite/${CODE_B}`);
+    expect(document.body.textContent).not.toMatch(/maria-k|can't be used/);
+  });
+
+  it.each<[string, JoinInvite]>([
+    ["ready facts for another link", { ...READY, code: CODE_B }],
+    [
+      "ready facts for a differently cased code",
+      { ...READY, code: "k7qm-2xpa" },
+    ],
+    [
+      "ready facts for a percent-encoded code",
+      { ...READY, code: "K7QM%2D2XPA" },
+    ],
+    ["ready facts for a shorter code", { ...READY, code: "K7QM-2XP" }],
+    ["ready facts for a padded code", { ...READY, code: ` ${CODE}` }],
+    ["ready facts for an empty code", { ...READY, code: "" }],
+    [
+      "unavailable facts for another link",
+      { status: "unavailable", code: CODE_B, inviter: "maria-k" },
+    ],
+    [
+      "unavailable facts for a differently cased code",
+      { status: "unavailable", code: "k7qm-2xpa", inviter: "maria-k" },
+    ],
+  ])("shows only the checking state for %s", async (_, invite) => {
+    const { container, user } = render(
+      <JoinForm failed hash={HASH} invite={invite} />,
+    );
+
+    expectChecking(container);
+    expect(document.body.textContent).not.toMatch(
+      /maria-k|invited|\bUser\b|works once|expires|can't be used/,
+    );
+
+    await user.keyboard("{Enter}");
+
+    expect(submissions).toHaveLength(0);
   });
 
   it("does not keep typed credentials across remounts", async () => {

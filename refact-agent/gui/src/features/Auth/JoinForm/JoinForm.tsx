@@ -17,6 +17,7 @@ export type JoinRole = "admin" | "user";
 
 export interface JoinReadyInvite {
   status: "ready";
+  code: string;
   role: JoinRole;
   inviter?: string;
   usesLeft?: number;
@@ -25,7 +26,7 @@ export interface JoinReadyInvite {
 
 export type JoinInvite =
   | { status: "loading" }
-  | { status: "unavailable"; inviter?: string }
+  | { status: "unavailable"; code: string; inviter?: string }
   | JoinReadyInvite;
 
 export interface JoinFormProps {
@@ -301,13 +302,15 @@ export const JoinForm: React.FC<JoinFormProps> = ({
       />
     );
   }
-  if (invite.status === "loading") return <CheckingLink />;
+  if (invite.status === "loading" || invite.code !== route.code) {
+    return <CheckingLink />;
+  }
   if (invite.status === "unavailable") {
     return (
       <LinkNotice
-        detail="It was already used, revoked, or is more than 7 days old."
+        detail="It may have been used or revoked, or it may have expired."
         inviter={invite.inviter}
-        title="This invite link has expired"
+        title="This invite link can't be used"
       />
     );
   }
