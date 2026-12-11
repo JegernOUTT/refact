@@ -585,8 +585,15 @@ describe("UsersPanel", () => {
 
     await user.keyboard("{Enter}");
     const remove = screen.getByRole("menuitem", { name: "Remove dmitry…" });
-    while (document.activeElement !== remove)
+    const menuItems = screen.getAllByRole("menuitem");
+    for (
+      let i = 0;
+      i < menuItems.length && document.activeElement !== remove;
+      i++
+    ) {
       await user.keyboard("{ArrowDown}");
+    }
+    expect(remove).toHaveFocus();
     await user.keyboard("{Enter}");
     expect(
       within(removalDialog("dmitry")).getByRole("button", { name: "Cancel" }),
