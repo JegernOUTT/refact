@@ -887,6 +887,207 @@ describe("groupToolRuns peer mail", () => {
   });
 });
 
+describe("groupToolRuns subagent launch", () => {
+  const LAUNCH = {
+    task: "Audit the parser for unchecked indexes",
+    expected_result: "Findings with evidence",
+  };
+  const AGENT_RUN = "Read 1 file · Searched 2× · Browsed 1× · Started 1 agent";
+
+  function rawCall(name: string, raw: string): ToolCall {
+    return { ...call(name), function: { name, arguments: raw } };
+  }
+
+  function renderedCalls(items: TranscriptDisplayItem[]): ToolCall[] {
+    return items.flatMap((item) =>
+      (item.type === "tool_run" ? item.members : [item]).flatMap((member) =>
+        member.type === "assistant"
+          ? member.view?.toolCalls ?? [
+              ...(member.message.server_executed_tools ?? []),
+              ...(member.message.tool_calls ?? []),
+            ]
+          : [],
+      ),
+    );
+  }
+
+  function viewCalls(item: TranscriptDisplayItem): ToolCall[] | undefined {
+    return item.type === "assistant" ? item.view?.toolCalls : undefined;
+  }
+
+  it.each<[string, string, Record<string, unknown>]>([
+    ["a default run", "subagent", LAUNCH],
+    ["the claude-code alias", "t_subagent", LAUNCH],
+    ["an explicit run", "subagent", { ...LAUNCH, action: "run" }],
+    ["a padded run", "subagent", { ...LAUNCH, action: " run " }],
+    ["a blank action", "subagent", { ...LAUNCH, action: "" }],
+    ["a null action", "subagent", { ...LAUNCH, action: null }],
+  ])("keeps %s launch standalone between grouped work", (_, name, args) => {
+    const before = [call("cat", { paths: "a.ts" }), call("tree")];
+    const launch = call(name, args);
+    const after = [call("glob"), call("web")];
+    const calls = [...before, launch, ...after];
+    const messages = turn(
+      assistant("a1", "", calls),
+      ...results(calls),
+      assistant("a2", "Delegated the audit"),
+    );
+    const built = buildDisplayItems(messages, false);
+    const items = groupToolRuns(built);
+    expect(shape(items)).toEqual([
+      "u1",
+      "run[a1]",
+      "a1:post:1",
+      "run[a1:post:2]",
+      "a2",
+    ]);
+    const standalone = viewCalls(items[2]);
+    expect(standalone).toHaveLength(1);
+    expect(standalone?.[0]).toBe(launch);
+    const first = items[1] as DisplayItemToolRun;
+    const second = items[3] as DisplayItemToolRun;
+    expect(first.owners.map((entry) => entry.call)).toEqual(before);
+    first.owners.forEach((entry, index) =>
+      expect(entry.call).toBe(before[index]),
+    );
+    second.owners.forEach((entry, index) =>
+      expect(entry.call).toBe(after[index]),
+    );
+    expect(second.owners).toHaveLength(after.length);
+    expect(runText(first)).toBe("Read 1 file · Searched 1×");
+    expect(runText(second)).toBe("Searched 1× · Browsed 1×");
+    expect(items[4]).toBe(built.find((item) => item.key === "a2"));
+    expect(renderedCalls(items)).toEqual(calls);
+    expect(
+      renderedCalls(items).filter((entry) => entry === launch),
+    ).toHaveLength(1);
+  });
+
+  it("keeps a launch message standalone between grouped messages", () => {
+    const before = [call("cat", { paths: "a.ts" }), call("tree")];
+    const launch = [call("subagent", LAUNCH)];
+    const after = [call("glob"), call("web")];
+    const messages = turn(
+      assistant("a1", "", before),
+      ...results(before),
+      notice("e1", "Process finished"),
+      assistant("a2", "", launch),
+      ...results(launch),
+      assistant("a3", "", after),
+      ...results(after),
+      assistant("a4", "Done"),
+    );
+    const built = buildDisplayItems(messages, false);
+    const items = groupToolRuns(built);
+    expect(shape(items)).toEqual(["u1", "run[a1,e1]", "a2", "run[a3]", "a4"]);
+    expect(items[2]).toBe(built.find((item) => item.key === "a2"));
+    expect(renderedCalls(items)).toEqual([...before, ...launch, ...after]);
+  });
+
+  it("restores the unsplit message when no neighbour can group", () => {
+    const calls = [call("cat"), call("subagent", LAUNCH), call("glob")];
+    const messages = turn(
+      assistant("a1", "", calls),
+      ...results(calls),
+      assistant("a2", "Done"),
+    );
+    const built = buildDisplayItems(messages, false);
+    const items = groupToolRuns(built);
+    expect(shape(items)).toEqual(["u1", "a1", "a2"]);
+    expect(items[1]).toBe(built[1]);
+    expect(renderedCalls(items)).toEqual(calls);
+  });
+
+  it("leaves live work after a launch ungrouped at the tail", () => {
+    const before = [call("cat"), call("tree")];
+    const launch = call("subagent", LAUNCH);
+    const after = [call("glob"), call("web")];
+    const calls = [...before, launch, ...after];
+    const messages = turn(assistant("a1", "", calls), ...results(calls));
+    const items = groupToolRuns(buildDisplayItems(messages, true));
+    expect(shape(items)).toEqual(["u1", "run[a1]", "a1:post:1", "a1:post:2"]);
+    expect(viewCalls(items[2])).toEqual([launch]);
+    expect(viewCalls(items[3])).toEqual(after);
+    expect(renderedCalls(items)).toEqual(calls);
+  });
+
+  it("keeps a lone live launch as its own unsplit message", () => {
+    const launch = [call("subagent", LAUNCH)];
+    const built = buildDisplayItems(turn(assistant("a1", "", launch)), true);
+    const items = groupToolRuns(built);
+    expect(shape(items)).toEqual(["u1", "a1"]);
+    expect(items[1]).toBe(built[1]);
+  });
+
+  it.each<[string, () => ToolCall, string]>([
+    [
+      "a preview",
+      () => call("subagent", { ...LAUNCH, action: "preview" }),
+      AGENT_RUN,
+    ],
+    [
+      "a padded preview",
+      () => call("subagent", { ...LAUNCH, action: " preview " }),
+      AGENT_RUN,
+    ],
+    [
+      "an unknown action",
+      () => call("subagent", { ...LAUNCH, action: "launch" }),
+      AGENT_RUN,
+    ],
+    [
+      "a non-string action",
+      () => call("subagent", { ...LAUNCH, action: 1 }),
+      AGENT_RUN,
+    ],
+    [
+      "a blank task",
+      () => call("subagent", { ...LAUNCH, task: " \n\t" }),
+      AGENT_RUN,
+    ],
+    [
+      "a missing task",
+      () => call("subagent", { expected_result: LAUNCH.expected_result }),
+      AGENT_RUN,
+    ],
+    [
+      "a non-string task",
+      () => call("subagent", { ...LAUNCH, task: ["Audit"] }),
+      AGENT_RUN,
+    ],
+    [
+      "malformed arguments",
+      () => rawCall("subagent", '{"task": "Audit the parser'),
+      AGENT_RUN,
+    ],
+    ["a legacy delegate", () => call("delegate", LAUNCH), AGENT_RUN],
+    ["a prefixed legacy delegate", () => call("t_delegate", LAUNCH), AGENT_RUN],
+    ["an unrelated spawn tool", () => call("spawn_agent", LAUNCH), AGENT_RUN],
+    [
+      "an ordinary tool",
+      () => call("cat", LAUNCH),
+      "Read 1 file · Searched 2× · Browsed 1×",
+    ],
+  ])("groups %s with its neighbours as before", (_, make, summary) => {
+    const before = [call("cat", { paths: "a.ts" }), call("tree")];
+    const candidate = make();
+    const after = [call("glob"), call("web")];
+    const calls = [...before, candidate, ...after];
+    const messages = turn(
+      assistant("a1", "", calls),
+      ...results(calls),
+      assistant("a2", "Done"),
+    );
+    const items = group(messages);
+    expect(shape(items)).toEqual(["u1", "run[a1]", "a2"]);
+    const run = runOf(items);
+    expect(run.owners).toHaveLength(calls.length);
+    run.owners.forEach((entry, index) => expect(entry.call).toBe(calls[index]));
+    expect(runText(run)).toBe(summary);
+    expect(renderedCalls(items)).toEqual(calls);
+  });
+});
+
 describe("groupToolRuns identity across rebuilds", () => {
   function groupsOf(items: TranscriptDisplayItem[]): DisplayItemToolRun[] {
     return items.filter(

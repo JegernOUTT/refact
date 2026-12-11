@@ -170,10 +170,6 @@ const VERIFIER_REPORT_SUBKIND = "verifier_report";
 
 const MIN_GROUP_STEPS = 2;
 
-function isToolRunBreaker(call: ToolCall): boolean {
-  return BREAKER_TOOLS.has(normalizeToolName(call.function.name) ?? "");
-}
-
 function parseArgs(raw: string): Record<string, unknown> {
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -185,6 +181,26 @@ function parseArgs(raw: string): Record<string, unknown> {
   } catch {
     return {};
   }
+}
+
+function isSubagentLaunch(call: ToolCall): boolean {
+  const name = call.function.name ?? "";
+  if (normalizeToolName(name) !== "subagent" || /delegate/iu.test(name)) {
+    return false;
+  }
+  const { action, task } = parseArgs(call.function.arguments);
+  const runs =
+    action === undefined ||
+    action === null ||
+    (typeof action === "string" && ["", "run"].includes(action.trim()));
+  return runs && typeof task === "string" && task.trim() !== "";
+}
+
+function isToolRunBreaker(call: ToolCall): boolean {
+  return (
+    BREAKER_TOOLS.has(normalizeToolName(call.function.name) ?? "") ||
+    isSubagentLaunch(call)
+  );
 }
 
 function execCategory(name: ExecToolName, call: ToolCall): ToolRunCategory {
