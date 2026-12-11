@@ -6,21 +6,30 @@ const PAGES = [`${ORIGIN}/`, `${ORIGIN}/p/project/`];
 const BASE64URL = "_gY1XqjdCuKJ1mkwFZ_KyRUygJ3TDEW4WG3-YCrmMW8";
 const HEX = "9a345a33fdd3fade1910705e273d64c060cd92334dc9532f0e4bbbf77f45ea93";
 const UUID = "3f2b8c1e-9a4d-4e6b-8f0a-2c7d5e1b9a63";
-const LONGEST = "x".repeat(256);
+const LONG = "x".repeat(257);
+const DOTTED = "v1.abc~def";
 
 const VALID: [string, AuthRoute][] = [
   ["#/sign-in", { type: "sign-in" }],
   [`#/invite/${BASE64URL}`, { type: "invite", code: BASE64URL }],
   [`#/invite/${UUID}`, { type: "invite", code: UUID }],
-  [`#/invite/${LONGEST}`, { type: "invite", code: LONGEST }],
+  [`#/invite/${LONG}`, { type: "invite", code: LONG }],
   [`#/reset/${HEX}`, { type: "reset", code: HEX }],
   [`#/reset/${BASE64URL}`, { type: "reset", code: BASE64URL }],
+  [`#/invite/${DOTTED}`, { type: "invite", code: DOTTED }],
+  [`#/reset/${DOTTED}`, { type: "reset", code: DOTTED }],
+  ["#/invite/a.", { type: "invite", code: "a." }],
+  [`#/invite/${BASE64URL}.`, { type: "invite", code: `${BASE64URL}.` }],
+  [`#/reset/${HEX}~`, { type: "reset", code: `${HEX}~` }],
+  ["#/invite/...", { type: "invite", code: "..." }],
+  ["#/reset/..a", { type: "reset", code: "..a" }],
 ];
 
 const INVALID: [string, AuthLinkKind][] = [
   ["#/sign-in/", "sign-in"],
   [`#/sign-in/${BASE64URL}`, "sign-in"],
   ["#/sign-in?next=%2F", "sign-in"],
+  ["#/sign-in/..", "sign-in"],
   ["#/invite", "invite"],
   ["#/invite/", "invite"],
   [`#/invite/${BASE64URL}/`, "invite"],
@@ -31,16 +40,26 @@ const INVALID: [string, AuthLinkKind][] = [
   [`#/invite/${BASE64URL}%2Fextra`, "invite"],
   [`#/invite%2F${BASE64URL}`, "invite"],
   [`#/invite/${BASE64URL}%252F`, "invite"],
+  [`#/invite/${BASE64URL}%5Cextra`, "invite"],
   [`#/invite/%5F${BASE64URL.slice(1)}`, "invite"],
+  ["#/invite/v1.abc%7Edef", "invite"],
   ["#/invite/%zz", "invite"],
   ["#/invite/%E0%A4%A", "invite"],
   [`#/invite/${BASE64URL.slice(0, 20)} ${BASE64URL.slice(20)}`, "invite"],
-  [`#/invite/${BASE64URL}.`, "invite"],
+  ["#/invite/.", "invite"],
   ["#/invite/..", "invite"],
+  [`#/invite/./${BASE64URL}`, "invite"],
+  [`#/invite/../${BASE64URL}`, "invite"],
+  ["#/invite/%2E", "invite"],
+  ["#/invite/%2e%2e", "invite"],
   [`#/invite/${UUID}\\x`, "invite"],
-  [`#/invite/${LONGEST}x`, "invite"],
   ["#/reset", "reset"],
   ["#/reset/", "reset"],
+  ["#/reset/.", "reset"],
+  ["#/reset/..", "reset"],
+  ["#/reset/.%2E", "reset"],
+  [`#/reset/${HEX}/.`, "reset"],
+  [`#/reset/${HEX}/..`, "reset"],
   [`#/reset/${HEX}/${HEX}`, "reset"],
   [`#/reset/${HEX};v=1`, "reset"],
   [`#/reset/${HEX}&x=1`, "reset"],
@@ -70,6 +89,9 @@ const UNRELATED = [
   `#/Invite/${BASE64URL}`,
   "#/SIGN-IN",
   `#/%69nvite/${BASE64URL}`,
+  `#/./invite/${BASE64URL}`,
+  `#/chat/../invite/${BASE64URL}`,
+  `#/app/my-app/../../reset/${HEX}`,
 ];
 
 describe("parseAuthRoute", () => {
@@ -93,6 +115,18 @@ describe("parseAuthRoute", () => {
       expect(parseAuthRoute(recipient(fragment).hash)).toStrictEqual({
         type: "none",
       });
+    });
+  });
+
+  it("accepts long codes and refuses them with an escape appended", () => {
+    const code = `v1.${"Ab9-_.~".repeat(20_000)}`;
+    expect(parseAuthRoute(`#/invite/${code}`)).toStrictEqual({
+      type: "invite",
+      code,
+    });
+    expect(parseAuthRoute(`#/reset/${code}%2F`)).toStrictEqual({
+      type: "invalid",
+      kind: "reset",
     });
   });
 

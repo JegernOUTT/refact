@@ -8,7 +8,7 @@ export type AuthRoute =
   | { type: "invalid"; kind: AuthLinkKind };
 
 const ROUTE_NAME = /^#\/([A-Za-z0-9_-]*)/u;
-const CODE_SEGMENT = /^\/([A-Za-z0-9_-]{1,256})$/u;
+const CODE_SEGMENT = /^\/([A-Za-z0-9._~-]+)$/u;
 
 export function parseAuthRoute(hash: string): AuthRoute {
   const kind = ROUTE_NAME.exec(hash)?.[1];
@@ -18,5 +18,7 @@ export function parseAuthRoute(hash: string): AuthRoute {
   if (kind === "sign-in")
     return rest === "" ? { type: "sign-in" } : { type: "invalid", kind };
   const code = CODE_SEGMENT.exec(rest)?.[1];
-  return code === undefined ? { type: "invalid", kind } : { type: kind, code };
+  return code === undefined || code === "." || code === ".."
+    ? { type: "invalid", kind }
+    : { type: kind, code };
 }
