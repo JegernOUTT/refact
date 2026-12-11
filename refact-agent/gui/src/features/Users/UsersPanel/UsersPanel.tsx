@@ -11,7 +11,7 @@ import {
   UserPlus,
   Users,
 } from "lucide-react";
-import { useId, useState } from "react";
+import { useCallback, useId, useMemo, useRef, useState } from "react";
 
 import {
   Avatar,
@@ -147,7 +147,15 @@ function canRemoveAccount(
 interface PendingRemoval {
   accountId: string;
   viewer: UsersViewer;
+  trigger: HTMLElement | null;
 }
+
+interface RemovalTarget {
+  account: AccountSummary;
+  trigger: HTMLElement | null;
+}
+
+type RequestRemove = (accountId: string, trigger: HTMLElement | null) => void;
 
 function sameViewer(a: UsersViewer, b: UsersViewer): boolean {
   if (a.kind === "unauthenticated" || b.kind === "unauthenticated") {
@@ -160,7 +168,7 @@ function removalTarget(
   pending: PendingRemoval | null,
   viewer: UsersViewer,
   state: UsersPanelState,
-): AccountSummary | null {
+): RemovalTarget | null {
   if (pending === null) return null;
   if (viewer.kind === "unauthenticated" || !isAdministrator(viewer)) {
     return null;
@@ -170,7 +178,7 @@ function removalTarget(
     (candidate) => candidate.id === pending.accountId,
   );
   if (!account || !canRemoveAccount(account, viewer.accountId)) return null;
-  return account;
+  return { account, trigger: pending.trigger };
 }
 
 function ModeRow({
@@ -218,10 +226,58 @@ function ModeRow({
   );
 }
 
+function AccountActions({
+  account,
+  canReset,
+  canRemove,
+  onResetPassword,
+  onRequestRemove,
+}: {
+  account: AccountSummary;
+  canReset: boolean;
+  canRemove: boolean;
+  onResetPassword: (accountId: string) => void;
+  onRequestRemove: RequestRemove;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  return (
+    <Menu onOpenChange={setOpen} open={open}>
+      <Menu.Trigger asChild ref={trigger}>
+        <IconButton
+          aria-label={`More actions for ${account.username}`}
+          icon={MoreHorizontal}
+          size="sm"
+        />
+      </Menu.Trigger>
+      <Menu.Content align="end">
+        {canReset ? (
+          <Menu.Item onSelect={() => onResetPassword(account.id)}>
+            Create password reset link…
+          </Menu.Item>
+        ) : null}
+        {canRemove ? (
+          <Menu.Item
+            onSelect={() => {
+              setOpen(false);
+              onRequestRemove(account.id, trigger.current);
+            }}
+          >
+            Remove {account.username}…
+          </Menu.Item>
+        ) : null}
+      </Menu.Content>
+    </Menu>
+  );
+}
+
 function accountColumns(
   selfId: string | null,
-  props: UsersPanelProps,
-  onRequestRemove: (accountId: string) => void,
+  props: Pick<
+    UsersPanelProps,
+    "onChangeRole" | "onManageAccess" | "onResetPassword"
+  >,
+  onRequestRemove: RequestRemove,
 ): DataTableColumn<AccountSummary>[] {
   return [
     {
@@ -314,27 +370,13 @@ function accountColumns(
         const canRemove = canRemoveAccount(account, selfId);
         if (!canReset && !canRemove) return null;
         return (
-          <Menu>
-            <Menu.Trigger asChild>
-              <IconButton
-                aria-label={`More actions for ${account.username}`}
-                icon={MoreHorizontal}
-                size="sm"
-              />
-            </Menu.Trigger>
-            <Menu.Content align="end">
-              {canReset ? (
-                <Menu.Item onSelect={() => props.onResetPassword(account.id)}>
-                  Create password reset link…
-                </Menu.Item>
-              ) : null}
-              {canRemove ? (
-                <Menu.Item onSelect={() => onRequestRemove(account.id)}>
-                  Remove {account.username}…
-                </Menu.Item>
-              ) : null}
-            </Menu.Content>
-          </Menu>
+          <AccountActions
+            account={account}
+            canRemove={canRemove}
+            canReset={canReset}
+            onRequestRemove={onRequestRemove}
+            onResetPassword={props.onResetPassword}
+          />
         );
       },
     },
@@ -391,12 +433,33 @@ function InviteList({
 export function UsersPanel(props: UsersPanelProps) {
   const peopleId = useId();
   const invitesId = useId();
-  const { modeRequest, state, viewer } = props;
+  const {
+    modeRequest,
+    onChangeRole,
+    onManageAccess,
+    onResetPassword,
+    state,
+    viewer,
+  } = props;
   const [pendingRemoval, setPendingRemoval] = useState<PendingRemoval | null>(
     null,
   );
   const removing = removalTarget(pendingRemoval, viewer, state);
   if (pendingRemoval !== null && removing === null) setPendingRemoval(null);
+  const selfId = viewer.kind === "unauthenticated" ? null : viewer.accountId;
+  const requestRemove = useCallback<RequestRemove>(
+    (accountId, trigger) => setPendingRemoval({ accountId, viewer, trigger }),
+    [viewer],
+  );
+  const columns = useMemo(
+    () =>
+      accountColumns(
+        selfId,
+        { onChangeRole, onManageAccess, onResetPassword },
+        requestRemove,
+      ),
+    [selfId, onChangeRole, onManageAccess, onResetPassword, requestRemove],
+  );
 
   if (!isAdministrator(viewer)) {
     return (
@@ -476,8 +539,6 @@ export function UsersPanel(props: UsersPanelProps) {
     );
   }
 
-  const selfId = viewer.kind === "unauthenticated" ? null : viewer.accountId;
-
   return (
     <SettingsSection
       actions={
@@ -503,9 +564,7 @@ export function UsersPanel(props: UsersPanelProps) {
         </h2>
         {state.accounts.length ? (
           <DataTable
-            columns={accountColumns(selfId, props, (accountId) =>
-              setPendingRemoval({ accountId, viewer }),
-            )}
+            columns={columns}
             getRowId={(account) => account.id}
             rows={state.accounts}
           />
@@ -537,10 +596,11 @@ export function UsersPanel(props: UsersPanelProps) {
         <RemoveAccountConfirmation
           onCancel={() => setPendingRemoval(null)}
           onConfirm={() => {
-            props.onRemove(removing.id);
+            props.onRemove(removing.account.id);
             setPendingRemoval(null);
           }}
-          username={removing.username}
+          returnFocusTo={removing.trigger}
+          username={removing.account.username}
         />
       ) : null}
     </SettingsSection>

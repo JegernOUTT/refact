@@ -1,6 +1,12 @@
+import type { act as DomAct } from "react-dom/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { render, screen, within } from "../../../utils/test-utils";
+import {
+  act as rtlAct,
+  render,
+  screen,
+  within,
+} from "../../../utils/test-utils";
 import { UsersPanel } from "./UsersPanel";
 import type { UsersPanelProps } from "./UsersPanel";
 import type {
@@ -10,6 +16,8 @@ import type {
   UsersPanelState,
   UsersViewer,
 } from "./types";
+
+const act = rtlAct as typeof DomAct;
 
 HTMLElement.prototype.hasPointerCapture = () => false;
 HTMLElement.prototype.releasePointerCapture = () => undefined;
@@ -560,6 +568,104 @@ describe("UsersPanel", () => {
     expect(rowFor("dmitry")).toBeInTheDocument();
     expectNoCalls(handlers);
   });
+
+  it("returns focus to the actions button that opened the removal after Cancel or Escape", async () => {
+    const { handlers, user } = renderPanel();
+    const trigger = actionsButton("dmitry");
+
+    const dialog = await openRemoval(user, "dmitry");
+    expect(
+      within(dialog).getByRole("button", { name: "Cancel" }),
+    ).toHaveFocus();
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(trigger).toHaveFocus();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expectNoCalls(handlers);
+
+    await user.keyboard("{Enter}");
+    const remove = screen.getByRole("menuitem", { name: "Remove dmitry…" });
+    while (document.activeElement !== remove)
+      await user.keyboard("{ArrowDown}");
+    await user.keyboard("{Enter}");
+    expect(
+      within(removalDialog("dmitry")).getByRole("button", { name: "Cancel" }),
+    ).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(trigger).toHaveFocus();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expectNoCalls(handlers);
+
+    const confirm = await openRemoval(user, "dmitry");
+    await user.click(within(confirm).getByRole("button", { name: "Remove" }));
+    expect(handlers.onRemove).toHaveBeenCalledOnce();
+    expect(handlers.onRemove).toHaveBeenCalledWith(DMITRY.id);
+  });
+
+  it("returns focus to the exact trigger the removal came from", async () => {
+    const { handlers, user } = renderPanel();
+    const tableTrigger = actionsButton("dmitry");
+    const otherTrigger = screen
+      .getAllByRole("button", { name: "More actions for dmitry" })
+      .find((button) => button !== tableTrigger);
+    if (!otherTrigger) throw new Error("No second actions button for dmitry");
+
+    await user.click(otherTrigger);
+    await user.click(screen.getByRole("menuitem", { name: "Remove dmitry…" }));
+    await user.keyboard("{Escape}");
+
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(otherTrigger).toHaveFocus();
+    expect(tableTrigger).not.toHaveFocus();
+    expectNoCalls(handlers);
+  });
+
+  it.each<[string, AccountSummary[]]>([
+    ["the account disappears", [OWNER, OLGA, MARIA]],
+    [
+      "another account takes over its name",
+      [
+        OWNER,
+        OLGA,
+        MARIA,
+        { ...DMITRY, id: "5d7f9b1c3e5a7c9e1b3d5f7a9c1e3b5d" },
+      ],
+    ],
+    [
+      "the server withdraws removal but keeps other actions",
+      [
+        OWNER,
+        OLGA,
+        MARIA,
+        { ...DMITRY, capabilities: { ...ALLOWED, remove: false } },
+      ],
+    ],
+  ])(
+    "moves focus to no account's actions when %s while confirming",
+    async (_, accounts) => {
+      const { handlers, props, rerender, user } = renderPanel();
+      await openRemoval(user, "dmitry");
+
+      rerender(<UsersPanel {...props} state={{ ...ON_STATE, accounts }} />);
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      for (const button of screen.getAllByRole("button", {
+        name: /^More actions for /,
+      })) {
+        expect(button).not.toHaveFocus();
+      }
+      expect(document.body).toHaveFocus();
+      await user.keyboard("{Enter}");
+      expect(screen.queryByRole("menu")).toBeNull();
+      expectNoCalls(handlers);
+    },
+  );
 
   it("requests removal of exactly the displayed account once, after explicit confirmation", async () => {
     const { handlers, props, rerender, user } = renderPanel({
