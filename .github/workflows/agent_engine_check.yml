@@ -397,7 +397,7 @@ jobs:
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
           set -o pipefail
-          cargo test --workspace --profile ci-test --lib --target ${{ matrix.target }} -- --nocapture --test-threads=1 2>&1 | tee test-output.txt
+          cargo test --workspace --profile ci-test --lib --target ${{ matrix.target }} --no-fail-fast -- --nocapture --test-threads=1 2>&1 | tee test-output.txt
           python ../../tools/dev/ci_tests.py verify-output test-output.txt
 
       # The macOS and Linux ARM library tests, integration runs and launcher smoke below reuse this
@@ -422,7 +422,7 @@ jobs:
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
           set -o pipefail
-          cargo test --workspace --profile ci-test --lib --target ${{ matrix.target }} 2>&1 | tee test-output.txt
+          cargo test --workspace --profile ci-test --lib --target ${{ matrix.target }} --no-fail-fast 2>&1 | tee test-output.txt
           python ../../tools/dev/ci_tests.py verify-output test-output.txt
 
       - name: Run workspace library tests (Linux ARM)
@@ -434,7 +434,7 @@ jobs:
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
           set -o pipefail
-          cargo test --workspace --profile ci-test --lib --target ${{ matrix.target }} 2>&1 | tee test-output.txt
+          cargo test --workspace --profile ci-test --lib --target ${{ matrix.target }} --no-fail-fast 2>&1 | tee test-output.txt
           python ../../tools/dev/ci_tests.py verify-output test-output.txt
 
       - name: Run workspace integration tests (Windows)
@@ -449,7 +449,7 @@ jobs:
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
           set -o pipefail
-          cargo test --locked --workspace --profile ci-test --test '*' --target ${{ matrix.target }} -- --nocapture --test-threads=1 2>&1 | tee test-output.txt
+          cargo test --locked --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-fail-fast -- --nocapture --test-threads=1 2>&1 | tee test-output.txt
           python ../../tools/dev/ci_tests.py verify-output test-output.txt
 
       - name: Run workspace integration tests (macOS)
@@ -461,7 +461,7 @@ jobs:
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
           set -o pipefail
-          cargo test --workspace --profile ci-test --test '*' --target ${{ matrix.target }} 2>&1 | tee test-output.txt
+          cargo test --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-fail-fast 2>&1 | tee test-output.txt
           python ../../tools/dev/ci_tests.py verify-output test-output.txt
 
       # The launcher is a binary of the integration-test build above, so this cargo test is a
@@ -504,7 +504,7 @@ jobs:
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
           set -o pipefail
-          cargo test --workspace --profile ci-test --test '*' --target ${{ matrix.target }} 2>&1 | tee test-output.txt
+          cargo test --workspace --profile ci-test --test '*' --target ${{ matrix.target }} --no-fail-fast 2>&1 | tee test-output.txt
           python ../../tools/dev/ci_tests.py verify-output test-output.txt
 
   browser-artifacts-windows:

@@ -1666,8 +1666,16 @@ class InventoryTests(unittest.TestCase):
         # Two jobs: see the step's comment (codegen of the plain refact-lsp library in time).
         self.assertEqual(compile_step['run'], prefix + command + ' --jobs 2 --no-run\n')
         self.assertEqual(run_step['run'], prefix + 'set -o pipefail\n' + command
-                         + ' -- --nocapture --test-threads=1 2>&1 | tee test-output.txt\n'
+                         + ' --no-fail-fast -- --nocapture --test-threads=1 2>&1 | tee test-output.txt\n'
                          + 'python ../../tools/dev/ci_tests.py verify-output test-output.txt\n')
+
+    def test_platform_test_runs_report_every_failing_crate(self):
+        import yaml
+        steps = yaml.safe_load((ci.ROOT / '.github/workflows/agent_engine_check.yml').read_text())['jobs']['platform-tests']['steps']
+        runs = [step for step in steps if 'cargo test' in step.get('run', '') and '--no-run' not in step['run']]
+        self.assertEqual(len(runs), 6)
+        for step in runs:
+            self.assertIn('--no-fail-fast', step['run'], step['name'])
 
     def test_windows_native_compilation_precedes_isolated_test_profiles(self):
         import yaml
