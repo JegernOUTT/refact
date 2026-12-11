@@ -2490,13 +2490,28 @@ async fn measure_full_soak_sample(
             sse_events,
         ));
     }
+    // `maybe_save_trajectory_background` only binds each chat's live writer; the writer commits on
+    // its own task, and a commit fsyncs the file and its directory, so under IO load it can land
+    // long after the tool step. Wait until each chat's writer has committed the snapshot the chat
+    // holds now before flushing the index, counting trajectory files and restoring the chats: the
+    // counters then measure what the soak persisted, not how fast the disk was. A writer that does
+    // not commit fails the sample with the reason.
+    for (session, ..) in &sessions {
+        if let Err(error) =
+            crate::chat::trajectories::committed_deliveries(&fixture.base.app, session, &[]).await
+        {
+            let chat_id = session.lock().await.chat_id.clone();
+            return Err(format!(
+                "full soak trajectory for {chat_id} was not committed: {error}"
+            ));
+        }
+    }
     fixture
         .base
         .gcx
         .trajectory_index_coordinator
         .flush_all()
         .await?;
-    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     let index_after = filesystem_snapshot(&fixture.base.workspace).await?;
     let (_, index_bytes_written) = filesystem_delta(&index_before, &index_after);
     let trajectory_files = count_trajectory_files(&fixture.base.workspace).await?;
