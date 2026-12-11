@@ -475,15 +475,16 @@ async fn registered_worktree_uses_project_catalog_and_binding() {
             "worktree-chat",
         )
     };
-    let registered = {
-        let mut owner = session.lock().await;
+    {
+        let _owner = session.lock().await;
         assert_eq!(
             sync_process().await.unwrap_err(),
             "process owner session busy"
         );
-        owner.thread.worktree.take().unwrap()
-    };
-    // Same chat and project, but a different checkout is not process authority.
+    }
+    sync_process().await.unwrap();
+    let registered = session.lock().await.thread.worktree.take().unwrap();
+    // An already-bound process must still reject the same chat in another checkout.
     assert_eq!(
         sync_process().await.unwrap_err(),
         "process source owner or checkout mismatch"
