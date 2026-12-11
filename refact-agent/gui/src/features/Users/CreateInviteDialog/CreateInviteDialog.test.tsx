@@ -66,6 +66,12 @@ const BILLING_REQUEST: CreateInviteRequest = {
 };
 
 const DENIED_TEXT = "Only the owner or an admin can invite people.";
+const CREATE_FAILED = "Couldn’t create the invite link. Try again.";
+
+const LEAK_MARKER = "leak-marker-41d7c0";
+const LEAKED_CODE = "Vn3t8Yq-LkP0wE5_x";
+const LEAKED_URL = `https://refact.example/#/invite/${LEAKED_CODE}`;
+const LEAKED_DETAIL = `Invite ${LEAKED_URL} refused, ref ${LEAK_MARKER}`;
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -151,6 +157,13 @@ const rowNames = (boxes: HTMLElement[]) =>
 
 async function readyDialog() {
   return screen.findByRole("dialog", { name: "Invite link ready" });
+}
+
+function expectNothingLeaked() {
+  for (const fragment of [LEAK_MARKER, LEAKED_CODE, LEAKED_URL]) {
+    expect(document.body.innerHTML).not.toContain(fragment);
+    expect(screen.queryByDisplayValue(fragment, { exact: false })).toBeNull();
+  }
 }
 
 describe("CreateInviteDialog", () => {
@@ -366,22 +379,25 @@ describe("CreateInviteDialog", () => {
     },
   );
 
-  const REFUSALS: [string, unknown, string][] = [
+  const REFUSALS: [string, unknown][] = [
+    ["an error that names an invite link", new Error(LEAKED_DETAIL)],
+    ["a non-error value", "denied"],
+    ["a thrown string that names an invite link", LEAKED_DETAIL],
     [
-      "an error",
-      new Error("Multi-user mode is off."),
-      "Couldn’t create the invite link. Multi-user mode is off.",
+      "a status body that names an invite link",
+      { status: 500, data: { detail: LEAKED_DETAIL } },
     ],
     [
-      "a non-error value",
-      "denied",
-      "Couldn’t create the invite link. Try again.",
+      "an error whose stack names an invite link",
+      Object.assign(new Error("Bad gateway"), {
+        stack: `Error: ${LEAKED_DETAIL}`,
+      }),
     ],
   ];
 
   it.each(REFUSALS)(
-    "reports a refusal with %s, shows no link and keeps the draft",
-    async (_label, failure, message) => {
+    "reports a refusal with %s in a fixed alert, shows no link and keeps the draft",
+    async (_label, failure) => {
       const { user, createInvite, copyText } = setup();
       createInvite.mockRejectedValueOnce(failure);
 
@@ -389,10 +405,17 @@ describe("CreateInviteDialog", () => {
       await user.click(radio("Expires", "Never"));
       await user.click(createButton());
 
-      expect(await screen.findByRole("alert")).toHaveTextContent(message);
+      expect((await screen.findByRole("alert")).textContent).toBe(
+        CREATE_FAILED,
+      );
+      expectNothingLeaked();
       expect(
         screen.getByRole("dialog", { name: "Invite people" }),
       ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("dialog", { name: "Invite link ready" }),
+      ).toBeNull();
+      expect(screen.queryByRole("status")).toBeNull();
       expect(linkBox()).toBeNull();
       expect(screen.queryByRole("button", { name: "Copy link" })).toBeNull();
       expect(checkbox(BILLING)).toBeChecked();
@@ -406,6 +429,7 @@ describe("CreateInviteDialog", () => {
       expect(createInvite.mock.calls).toStrictEqual([[expected], [expected]]);
       expect(screen.queryByRole("alert")).toBeNull();
       expect(linkBox()).toHaveValue(INVITE.url);
+      expectNothingLeaked();
       expect(copyText).not.toHaveBeenCalled();
     },
   );

@@ -150,10 +150,10 @@ function CreateInviteSession({
     try {
       const invite = await createInvite(request);
       setCreated({ request, invite: { id: invite.id, url: invite.url } });
-    } catch (failure) {
+    } catch {
       setNotice({
         role: "alert",
-        text: `Couldn’t create the invite link. ${failureText(failure)}`,
+        text: "Couldn’t create the invite link. Try again.",
       });
     }
     setPending(null);
@@ -539,11 +539,4 @@ function NoticeLine({ notice }: { notice: Notice | null }) {
       <span>{notice.text}</span>
     </p>
   );
-}
-
-function failureText(failure: unknown): string {
-  if (failure instanceof Error && failure.message.trim() !== "") {
-    return failure.message;
-  }
-  return "Try again.";
 }
