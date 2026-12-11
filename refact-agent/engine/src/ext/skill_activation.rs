@@ -1059,8 +1059,7 @@ fn scoped_paths(
     let Some(project) = project else {
         return vec![];
     };
-    // ExecutionScope resolves canonical paths in dunce's native spelling too.
-    let Ok(project) = dunce::canonicalize(project) else {
+    let Ok(project) = project.canonicalize() else {
         return vec![];
     };
     text.split_whitespace()
@@ -1081,19 +1080,19 @@ fn scoped_paths(
             {
                 return None;
             }
-            let candidate = if let Some(scope) = scope {
+            let (candidate, root) = if let Some(scope) = scope {
                 let resolved = scope.resolve_existing_path(path).ok()?;
                 if resolved.outside_absolute_path || resolved.remapped_from.is_some() {
                     return None;
                 }
-                resolved.path
+                (resolved.path, dunce::simplified(&project))
             } else {
-                dunce::canonicalize(project.join(path)).ok()?
+                (project.join(path).canonicalize().ok()?, project.as_path())
             };
             if !candidate.is_file() {
                 return None;
             }
-            candidate.strip_prefix(&project).ok().map(Path::to_path_buf)
+            candidate.strip_prefix(root).ok().map(Path::to_path_buf)
         })
         .collect()
 }
@@ -1846,6 +1845,19 @@ mod tests {
         assert_eq!(ids(&live.thread), ["fork"]);
         assert!(live.pending_skill_invocation.is_none());
         assert!(live.skill_invocation.is_none());
+    }
+
+    #[test]
+    fn unscoped_file_hints_preserve_a_long_project_relative_path() {
+        let workspace = crate::test_paths::tempdir();
+        let relative = PathBuf::from("a".repeat(140)).join("b".repeat(140));
+        let file = workspace.path().join(&relative);
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(
+            scoped_paths(Some(workspace.path()), None, relative.to_str().unwrap()),
+            vec![relative]
+        );
     }
 
     #[tokio::test]
