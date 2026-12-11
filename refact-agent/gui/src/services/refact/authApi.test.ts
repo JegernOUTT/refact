@@ -1,10 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { parseWhoami, readWhoami, type WhoamiSession } from "./authApi";
+import {
+  parseWhoami,
+  readWhoami,
+  type WhoamiAccount,
+  type WhoamiResult,
+  type WhoamiSession,
+} from "./authApi";
 
 const OWNER_ID = "4d2dba1506d74865922aafc7407c4280";
 const ADMIN_ID = "a3b510ca6e63402d93b75b1570e006ed";
 const USER_ID = "b4773739a9af49749b92f7d0039a4f9a";
 const RESET_CODE = "Qm9vdHN0cmFwLXJlc2V0LWNvZGUtMDAx";
+const WIRE_ID = "acct_42";
+const WIRE_NAME = "Ada Lovelace";
 
 const MODE_OFF: WhoamiSession = {
   mode: "off",
@@ -38,6 +46,12 @@ const USER: WhoamiSession = {
 
 const ownerAccount = { id: OWNER_ID, username: "Grace.Hopper", role: "admin" };
 const userAccount = { id: USER_ID, username: "alice", role: "user" };
+const wireAdmin: WhoamiAccount = {
+  id: WIRE_ID,
+  username: WIRE_NAME,
+  role: "admin",
+};
+const wireUser: WhoamiAccount = { ...wireAdmin, role: "user" };
 
 const REQUEST = {
   method: "GET",
@@ -84,6 +98,10 @@ function settleOnlyOnAbort() {
 
 function signedIn(account: Record<string, unknown>): unknown {
   return { mode: "on", caller: { kind: "account", account } };
+}
+
+function onCaller(kind: string, account: unknown): unknown {
+  return { mode: "on", caller: { kind, account } };
 }
 
 function without(
@@ -183,6 +201,163 @@ describe("readWhoami", () => {
     },
   );
 
+  it.each<[string, string]>([
+    ["a one-character name", "a"],
+    ["a 33-character name", "a".repeat(33)],
+    ["a leading underscore", "_alice"],
+    ["an inner space", "al ice"],
+    ["surrounding spaces", " alice "],
+    ["a non-ASCII letter", "ålice"],
+    ["a bidi override", "alice\u202Enimda"],
+    ["a trailing newline", "alice\n"],
+    ["a lone ellipsis", "…"],
+  ])("keeps a server username with %s verbatim", async (_name, username) => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(signedIn({ ...userAccount, username })),
+    );
+
+    await expect(readWhoami()).resolves.toStrictEqual({
+      ok: true,
+      session: {
+        mode: "on",
+        caller: {
+          kind: "account",
+          account: { id: USER_ID, username, role: "user" },
+        },
+      },
+    });
+  });
+
+  it.each<[string, string]>([
+    ["uppercase hex", USER_ID.toUpperCase()],
+    ["31 hex digits", USER_ID.slice(1)],
+    ["33 hex digits", `${USER_ID}0`],
+    ["surrounding spaces", ` ${WIRE_ID} `],
+    ["a lone ellipsis", "…"],
+  ])("keeps a server account id with %s verbatim", async (_name, id) => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(signedIn({ ...userAccount, id })),
+    );
+
+    await expect(readWhoami()).resolves.toStrictEqual({
+      ok: true,
+      session: {
+        mode: "on",
+        caller: {
+          kind: "account",
+          account: { id, username: "alice", role: "user" },
+        },
+      },
+    });
+  });
+
+  it.each<[string, string, WhoamiSession]>([
+    [
+      "the owner",
+      '{"mode":"on","caller":{"kind":"owner","account":{"id":"acct_42","username":"Ada Lovelace","role":"admin"}}}',
+      {
+        mode: "on",
+        caller: {
+          kind: "owner",
+          account: { id: "acct_42", username: "Ada Lovelace", role: "admin" },
+        },
+      },
+    ],
+    [
+      "a signed-in admin",
+      '{"mode":"on","caller":{"kind":"account","account":{"id":"acct_42","username":"Ada Lovelace","role":"admin"}}}',
+      {
+        mode: "on",
+        caller: {
+          kind: "account",
+          account: { id: "acct_42", username: "Ada Lovelace", role: "admin" },
+        },
+      },
+    ],
+    [
+      "a signed-in user",
+      '{"mode":"on","caller":{"kind":"account","account":{"id":"acct_42","username":"Ada Lovelace","role":"user"}}}',
+      {
+        mode: "on",
+        caller: {
+          kind: "account",
+          account: { id: "acct_42", username: "Ada Lovelace", role: "user" },
+        },
+      },
+    ],
+  ])("decodes the Rust wire DTO for %s", async (_name, body, session) => {
+    fetchMock.mockResolvedValueOnce(textResponse(body));
+
+    await expect(readWhoami()).resolves.toStrictEqual({ ok: true, session });
+  });
+
+  describe.each(["owner", "account"])("for an on/%s caller", (kind) => {
+    it("accepts the admin wire account verbatim", async () => {
+      fetchMock.mockResolvedValueOnce(jsonResponse(onCaller(kind, wireAdmin)));
+
+      await expect(readWhoami()).resolves.toStrictEqual({
+        ok: true,
+        session: { mode: "on", caller: { kind, account: wireAdmin } },
+      });
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ["the owner role", { ...wireAdmin, role: "owner" }],
+      ["a capitalised role", { ...wireAdmin, role: "Admin" }],
+      ["an empty role", { ...wireAdmin, role: "" }],
+      ["a role list", { ...wireAdmin, role: ["admin"] }],
+      ["a missing role", without(wireAdmin, "role")],
+      ["an empty id", { ...wireAdmin, id: "" }],
+      ["a numeric id", { ...wireAdmin, id: 42 }],
+      ["a null id", { ...wireAdmin, id: null }],
+      ["an id list", { ...wireAdmin, id: [WIRE_ID] }],
+      ["a missing id", without(wireAdmin, "id")],
+      ["an empty username", { ...wireAdmin, username: "" }],
+      ["a boolean username", { ...wireAdmin, username: true }],
+      ["a null username", { ...wireAdmin, username: null }],
+      ["a username object", { ...wireAdmin, username: { name: WIRE_NAME } }],
+      ["a missing username", without(wireAdmin, "username")],
+    ])("rejects %s as malformed with one request", async (_name, account) => {
+      fetchMock.mockResolvedValueOnce(jsonResponse(onCaller(kind, account)));
+
+      await expect(readWhoami()).resolves.toStrictEqual({
+        ok: false,
+        reason: "malformed",
+      });
+      expect(fetchMock).toHaveBeenCalledOnce();
+    });
+  });
+
+  it.each<[string, WhoamiResult]>([
+    [
+      "account",
+      {
+        ok: true,
+        session: { mode: "on", caller: { kind: "account", account: wireUser } },
+      },
+    ],
+    ["owner", { ok: false, reason: "malformed" }],
+  ])("decides the user role for an on/%s caller", async (kind, result) => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(onCaller(kind, wireUser)));
+
+    await expect(readWhoami()).resolves.toStrictEqual(result);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("never infers owner authority from account names", async () => {
+    const account: WhoamiAccount = {
+      id: "owner",
+      username: "owner",
+      role: "admin",
+    };
+    fetchMock.mockResolvedValueOnce(jsonResponse(signedIn(account)));
+
+    await expect(readWhoami()).resolves.toStrictEqual({
+      ok: true,
+      session: { mode: "on", caller: { kind: "account", account } },
+    });
+  });
+
   it.each<[string, unknown]>([
     ["null", null],
     ["an array", [MODE_OFF]],
@@ -264,39 +439,9 @@ describe("readWhoami", () => {
     ["a role list", signedIn({ ...userAccount, role: ["admin"] })],
     ["a missing role", signedIn(without(userAccount, "role"))],
     ["an empty id", signedIn({ ...userAccount, id: "" })],
-    ["a placeholder id", signedIn({ ...userAccount, id: "…" })],
-    [
-      "an uppercase id",
-      signedIn({ ...userAccount, id: USER_ID.toUpperCase() }),
-    ],
-    ["a short id", signedIn({ ...userAccount, id: USER_ID.slice(1) })],
-    ["a long id", signedIn({ ...userAccount, id: `${USER_ID}0` })],
     ["a numeric id", signedIn({ ...userAccount, id: 42 })],
     ["a missing id", signedIn(without(userAccount, "id"))],
     ["an empty username", signedIn({ ...userAccount, username: "" })],
-    ["a placeholder username", signedIn({ ...userAccount, username: "…" })],
-    ["a one-character username", signedIn({ ...userAccount, username: "a" })],
-    [
-      "a 33-character username",
-      signedIn({ ...userAccount, username: "a".repeat(33) }),
-    ],
-    [
-      "a username starting with punctuation",
-      signedIn({ ...userAccount, username: "_alice" }),
-    ],
-    [
-      "a username with a space",
-      signedIn({ ...userAccount, username: "al ice" }),
-    ],
-    [
-      "a username with a bidi override",
-      signedIn({ ...userAccount, username: "alice\u202Enimda" }),
-    ],
-    [
-      "a username with a newline",
-      signedIn({ ...userAccount, username: "alice\n" }),
-    ],
-    ["a non-ASCII username", signedIn({ ...userAccount, username: "ålice" })],
     ["a numeric username", signedIn({ ...userAccount, username: 7 })],
     ["a missing username", signedIn(without(userAccount, "username"))],
   ])(

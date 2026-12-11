@@ -22,8 +22,6 @@ export type WhoamiResult =
   | { ok: false; reason: WhoamiFailure };
 
 const WHOAMI_PATH = "v1/auth/whoami";
-const ACCOUNT_ID = /^[0-9a-f]{32}$/;
-const USERNAME = /^[A-Za-z0-9][A-Za-z0-9._-]{1,31}$/;
 
 function hasOwn(record: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(record, key);
@@ -33,13 +31,16 @@ function own(record: Record<string, unknown>, key: string): unknown {
   return hasOwn(record, key) ? record[key] : undefined;
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value !== "";
+}
+
 function parseAccount(value: unknown): WhoamiAccount | null {
   if (!isRecord(value)) return null;
   const id = own(value, "id");
   const username = own(value, "username");
   const role = own(value, "role");
-  if (typeof id !== "string" || !ACCOUNT_ID.test(id)) return null;
-  if (typeof username !== "string" || !USERNAME.test(username)) return null;
+  if (!isNonEmptyString(id) || !isNonEmptyString(username)) return null;
   if (role !== "admin" && role !== "user") return null;
   return { id, username, role };
 }
