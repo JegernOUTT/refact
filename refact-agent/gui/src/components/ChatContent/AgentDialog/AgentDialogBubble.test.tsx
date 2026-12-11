@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { render, screen, within } from "../../../utils/test-utils";
+import { render, screen, waitFor, within } from "../../../utils/test-utils";
+import { Markdown } from "../../Markdown";
 import { Avatar, type AvatarKind } from "../../ui";
 import avatarStyles from "../../ui/Avatar/Avatar.module.css";
 import {
@@ -21,6 +22,26 @@ const base: AgentDialogBubbleProps = {
     { label: "Work", value: "goal:chat-1:base" },
   ],
 };
+
+const linkBody = [
+  "[Open otter-41 ›](https://example.com/chat) or [docs](https://example.com/docs)",
+  "Ask [fern](mailto:fern@example.com) or open [thread](refact://chat/chat-2)",
+  "See [report](refact://artifact/chat-1/report.html), https://example.com/auto and <https://example.com/angle>",
+  "Run `npm test` _carefully_ **now**",
+  "![chart](https://host.example/c.png)",
+  '<a href="https://example.com/raw">raw</a> <button>Approve once</button>',
+  "",
+  "```html",
+  "<p>hello</p>",
+  "```",
+].join("\n");
+
+const CONTROLS =
+  'a, button, input, select, textarea, iframe, img, form, [href], [role="button"], [role="link"], [contenteditable]';
+
+function settle(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 50));
+}
 
 function renderBubble(props: Partial<AgentDialogBubbleProps> = {}) {
   const merged = { ...base, ...props };
@@ -223,5 +244,70 @@ describe("AgentDialogBubble", () => {
     expect(screen.queryByRole("button")).toBeNull();
     expect(screen.queryByRole("link")).toBeNull();
     expect(bubble.querySelector("a, button, input, iframe")).toBeNull();
+  });
+
+  it("shows link labels and formatting in the message without links, controls, images or embeds", async () => {
+    const bubble = renderBubble({ body: linkBody });
+    await settle();
+
+    for (const label of [
+      "Open otter-41 ›",
+      "docs",
+      "fern",
+      "thread",
+      "report",
+      "https://example.com/auto",
+      "https://example.com/angle",
+    ]) {
+      const text = within(bubble).getByText(label);
+      expect(text.tagName).toBe("SPAN");
+      expect(text.closest("a, [href]")).toBeNull();
+    }
+    expect(within(bubble).getByText("npm test").tagName).toBe("CODE");
+    expect(within(bubble).getByText("carefully").tagName).toBe("EM");
+    expect(within(bubble).getByText("now").tagName).toBe("STRONG");
+    expect(
+      within(bubble).getByText("chart (https://host.example/c.png)"),
+    ).toBeInTheDocument();
+    expect(bubble.textContent).toContain(
+      '<a href="https://example.com/raw">raw</a> <button>Approve once</button>',
+    );
+    expect(bubble.textContent).toContain("<p>hello</p>");
+
+    expect(bubble.querySelector(CONTROLS)).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("img")).toBeNull();
+  });
+
+  it("leaves links, images and embeds active in Markdown outside the message", async () => {
+    const { container: plain } = render(<Markdown>{linkBody}</Markdown>);
+    const { container: inert } = render(<Markdown inert>{linkBody}</Markdown>);
+
+    for (const [label, href] of [
+      ["Open otter-41 ›", "https://example.com/chat"],
+      ["docs", "https://example.com/docs"],
+      ["fern", "mailto:fern@example.com"],
+      ["https://example.com/auto", "https://example.com/auto"],
+      ["https://example.com/angle", "https://example.com/angle"],
+    ]) {
+      expect(within(plain).getByText(label).closest("a")).toHaveAttribute(
+        "href",
+        href,
+      );
+      expect(within(inert).getByText(label).closest("a")).toHaveAttribute(
+        "href",
+        href,
+      );
+    }
+    expect(within(plain).getByText("thread").closest("a")).toHaveAttribute(
+      "href",
+    );
+    expect(within(inert).getByText("thread").closest("a")).toBeNull();
+    expect(plain.querySelector("img")).toHaveAttribute(
+      "src",
+      "https://host.example/c.png",
+    );
+    await waitFor(() => expect(plain.querySelector("iframe")).not.toBeNull());
   });
 });

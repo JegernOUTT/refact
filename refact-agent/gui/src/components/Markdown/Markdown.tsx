@@ -64,6 +64,7 @@ export type MarkdownProps = Pick<
      * "alt (url)" text, artifact and diagram fences as plain code.
      */
     inert?: boolean;
+    linkPolicy?: "navigate" | "display";
     wrap?: boolean;
     variant?: "chat" | "tool" | "terminal";
   } & Partial<MarkdownControls>;
@@ -213,6 +214,7 @@ const _Markdown: React.FC<MarkdownProps> = ({
   onCopyClick,
   isStreaming,
   inert = false,
+  linkPolicy = "navigate",
 }) => {
   const [linkError, setLinkError] = useState<string | null>(null);
   const artifactsEnabled = !inert && canHaveInteractiveElements !== false;
@@ -305,6 +307,7 @@ const _Markdown: React.FC<MarkdownProps> = ({
         return <kbd {...props} />;
       },
       a({ color: _color, ref: _ref, node: _node, ...props }) {
+        if (linkPolicy === "display") return <span>{props.children}</span>;
         const artifact = parseArtifactLink(props.href);
         if (artifact) {
           if (!artifactsEnabled) return <span>{props.children}</span>;
@@ -374,6 +377,7 @@ const _Markdown: React.FC<MarkdownProps> = ({
     onCopyClick,
     isStreaming,
     inert,
+    linkPolicy,
   ]);
   const normalizedChildren =
     typeof children === "string"

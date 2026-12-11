@@ -78,7 +78,13 @@ export const AgentDialogBubble: React.FC<AgentDialogBubbleProps> = ({
               </Badge>
             </div>
             <div className={styles.body}>
-              <Markdown canHaveInteractiveElements={false}>{body}</Markdown>
+              <Markdown
+                canHaveInteractiveElements={false}
+                inert
+                linkPolicy="display"
+              >
+                {body}
+              </Markdown>
             </div>
             {(status !== null || meta.length > 0) && (
               <div className={styles.meta}>
