@@ -3,11 +3,12 @@ use std::fmt;
 use sha2::{Digest, Sha256};
 
 use super::{
-    encode, load, AccountId, AccountStore, AccountStoreError, AccountSummary, Inconsistency,
-    Loaded, MultiUserMode, StoredAccount, StoredDocument, StoredSession,
+    encode, load, AccountId, AccountState, AccountStore, AccountStoreError, AccountSummary,
+    Inconsistency, Loaded, MultiUserMode, StoredAccount, StoredDocument, StoredSession,
+    UnambiguousJson,
 };
 use crate::password::verify_password;
-use crate::store_file::StoreFileError;
+use crate::store_file::{StoreFile, StoreFileError};
 use crate::username::Username;
 
 const TOKEN_BYTES: usize = 32;
@@ -51,11 +52,18 @@ impl AccountStore {
         self.open_session(verified)
     }
 
+    pub fn state_with_session(
+        &self,
+        token: Option<&str>,
+    ) -> Result<(AccountState, Option<AccountSummary>), AccountStoreError> {
+        self.state_with_session_from(token, StoreFile::read)
+    }
+
     pub fn session_account(
         &self,
         token: &str,
     ) -> Result<Option<AccountSummary>, AccountStoreError> {
-        Ok(load(self.file.read()?)?.session_account(&token_digest(token)))
+        Ok(self.state_with_session(Some(token))?.1)
     }
 
     pub fn sign_out(&self, token: &str) -> Result<SignOut, AccountStoreError> {
@@ -113,6 +121,18 @@ impl AccountStore {
             token,
             account: credential.summary,
         })
+    }
+
+    pub(super) fn state_with_session_from(
+        &self,
+        token: Option<&str>,
+        read: impl FnOnce(
+            &StoreFile<UnambiguousJson>,
+        ) -> Result<Option<UnambiguousJson>, StoreFileError>,
+    ) -> Result<(AccountState, Option<AccountSummary>), AccountStoreError> {
+        let loaded = load(read(&self.file)?)?;
+        let account = token.and_then(|token| loaded.session_account(&token_digest(token)));
+        Ok((loaded.state, account))
     }
 
     pub(super) fn revoke(

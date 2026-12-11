@@ -13,8 +13,8 @@ use tempfile::TempDir;
 use super::{encode, load};
 use crate::store_file::StoreFileError;
 use crate::{
-    AccountId, AccountRole, AccountStore, AccountStoreError, AccountSummary, Inconsistency,
-    MultiUserMode, NewSession, SignInError, SignOut, StorageError,
+    AccountId, AccountRole, AccountState, AccountStore, AccountStoreError, AccountSummary,
+    Inconsistency, MultiUserMode, NewSession, SignInError, SignOut, StorageError,
 };
 
 const FILE: &str = "multiuser.json";
@@ -30,6 +30,18 @@ const ALICE_LAPTOP: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
 const ALICE_PHONE: &str = "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2";
 const BOB_LAPTOP: &str = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
 const FIXTURE_TOKENS: [&str; 3] = [ALICE_LAPTOP, ALICE_PHONE, BOB_LAPTOP];
+const ALICE: (&str, &str, AccountRole) = (ALICE_ID, "Alice", AccountRole::Admin);
+const BOB: (&str, &str, AccountRole) = (BOB_ID, "Bob", AccountRole::User);
+
+type Member = (String, String, AccountRole);
+
+#[derive(Debug, PartialEq)]
+struct Seen {
+    mode: MultiUserMode,
+    owner: Option<String>,
+    accounts: Vec<Member>,
+    account: Option<Member>,
+}
 
 fn verifier(password: &str, salt: &[u8]) -> String {
     let params = Params::new(
@@ -223,6 +235,49 @@ fn assert_refused_without_change(case: &str, content: &str, expected: AccountSto
         unchanged(dir.path(), content),
         "{case}: the refused document was changed"
     );
+}
+
+fn snapshot(store: &AccountStore, token: Option<&str>) -> (AccountState, Option<AccountSummary>) {
+    store
+        .state_with_session(token)
+        .unwrap_or_else(|error| panic!("reading the state with a session failed: {error:?}"))
+}
+
+fn member(account: &AccountSummary) -> Member {
+    (
+        account.id().as_str().to_owned(),
+        account.username().as_str().to_owned(),
+        account.role(),
+    )
+}
+
+fn seen((state, account): &(AccountState, Option<AccountSummary>)) -> Seen {
+    Seen {
+        mode: state.mode(),
+        owner: state.owner().map(|owner| owner.as_str().to_owned()),
+        accounts: state.accounts().iter().map(member).collect(),
+        account: account.as_ref().map(member),
+    }
+}
+
+fn view(mode: MultiUserMode, accounts: &[(&str, &str, AccountRole)], holder: Option<&str>) -> Seen {
+    let accounts: Vec<Member> = accounts
+        .iter()
+        .map(|&(id, username, role)| (id.to_owned(), username.to_owned(), role))
+        .collect();
+    let account = holder.map(|holder| {
+        accounts
+            .iter()
+            .find(|(id, _, _)| id == holder)
+            .cloned()
+            .expect("the session holder is a listed account")
+    });
+    Seen {
+        mode,
+        owner: Some(ALICE_ID.to_owned()),
+        accounts,
+        account,
+    }
 }
 
 #[test]
@@ -1275,4 +1330,296 @@ fn account_removal_can_drop_the_accounts_sessions_in_its_own_transaction() {
         persisted(dir.path()) == expected,
         "removing the account changed more than the account and its sessions"
     );
+}
+
+#[test]
+fn an_absent_store_reads_as_disabled_without_creating_storage() {
+    let dir = TempDir::new().unwrap();
+    let disabled = Seen {
+        mode: MultiUserMode::Off,
+        owner: None,
+        accounts: Vec::new(),
+        account: None,
+    };
+    for (case, store) in [
+        ("absent file", store_in(dir.path())),
+        ("absent directory", store_in(&dir.path().join("missing"))),
+    ] {
+        for (index, token) in [Some(KNOWN_TOKEN), Some(""), None].into_iter().enumerate() {
+            assert_eq!(
+                seen(&snapshot(&store, token)),
+                disabled,
+                "{case}: cookie {index}"
+            );
+        }
+    }
+    assert!(names(dir.path()).is_empty(), "a lookup created storage");
+}
+
+#[test]
+fn a_snapshot_names_the_caller_only_for_a_stored_session_in_an_enabled_store() {
+    let stored_digest = digest(ALICE_LAPTOP);
+    let uppercase = ALICE_LAPTOP.to_uppercase();
+    let wrong = [
+        Some(KNOWN_TOKEN),
+        Some(stored_digest.as_str()),
+        Some(uppercase.as_str()),
+        Some(&ALICE_LAPTOP[1..]),
+        Some(""),
+        Some(ALICE_ID),
+        None,
+    ];
+    for (name, mode) in [("on", MultiUserMode::On), ("off", MultiUserMode::Off)] {
+        let content = three_sessions(document(name)).to_string();
+        let dir = written(&content);
+        let store = store_in(dir.path());
+        let enabled = mode == MultiUserMode::On;
+        let mut rendered = Vec::new();
+        for (index, (token, holder)) in FIXTURE_TOKENS
+            .into_iter()
+            .zip([ALICE_ID, ALICE_ID, BOB_ID])
+            .enumerate()
+        {
+            let taken = snapshot(&store, Some(token));
+            assert_eq!(
+                seen(&taken),
+                view(mode, &[ALICE, BOB], enabled.then_some(holder)),
+                "{name}: fixture session {index}"
+            );
+            rendered.push(format!("{taken:?}"));
+        }
+        for (index, token) in wrong.into_iter().enumerate() {
+            assert_eq!(
+                seen(&snapshot(&store, token)),
+                view(mode, &[ALICE, BOB], None),
+                "{name}: cookie {index}"
+            );
+        }
+
+        let mut secrets = vec![
+            "password_hash".to_owned(),
+            "token_sha256".to_owned(),
+            "argon2".to_owned(),
+        ];
+        secrets.extend(FIXTURE_TOKENS.map(str::to_owned));
+        secrets.extend(FIXTURE_TOKENS.map(digest));
+        secrets.extend(
+            persisted(dir.path())["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|account| account["password_hash"].as_str().unwrap().to_owned()),
+        );
+        for (index, text) in rendered.iter().enumerate() {
+            for secret in &secrets {
+                assert!(
+                    !text.contains(secret.as_str()),
+                    "{name}: snapshot {index} reveals a secret"
+                );
+            }
+        }
+        assert!(
+            unchanged(dir.path(), &content),
+            "{name}: a lookup changed the store"
+        );
+        assert_eq!(names(dir.path()), [FILE], "{name}");
+    }
+}
+
+#[test]
+fn revoked_sessions_leave_later_snapshots_without_a_caller() {
+    let dir = written(&three_sessions(legacy()).to_string());
+    let store = store_in(dir.path());
+    let earlier = snapshot(&store, Some(ALICE_LAPTOP));
+    assert_eq!(store.sign_out(ALICE_LAPTOP), Ok(SignOut::Revoked));
+    assert_eq!(store.revoke_account_sessions(&id(BOB_ID)), Ok(1));
+
+    for (index, (token, holder)) in FIXTURE_TOKENS
+        .into_iter()
+        .zip([None, Some(ALICE_ID), None])
+        .enumerate()
+    {
+        assert_eq!(
+            seen(&snapshot(&store, Some(token))),
+            view(MultiUserMode::On, &[ALICE, BOB], holder),
+            "fixture session {index}"
+        );
+    }
+    assert_eq!(
+        seen(&earlier),
+        view(MultiUserMode::On, &[ALICE, BOB], Some(ALICE_ID)),
+        "a revocation rewrote an earlier snapshot"
+    );
+}
+
+#[test]
+fn unusable_stores_fail_a_snapshot_with_or_without_a_cookie() {
+    let cases = [
+        (
+            "truncated",
+            "{\"version\":1".to_owned(),
+            AccountStoreError::Malformed,
+        ),
+        (
+            "legacy sessions key",
+            edited(three_sessions(legacy()), |doc| doc["sessions"] = json!([])).to_string(),
+            AccountStoreError::Malformed,
+        ),
+        (
+            "unsupported version",
+            edited(three_sessions(legacy()), |doc| doc["version"] = json!(2)).to_string(),
+            AccountStoreError::UnsupportedVersion,
+        ),
+        (
+            "duplicate digest",
+            sessions_of(
+                legacy(),
+                &[(ALICE_ID, ALICE_LAPTOP), (BOB_ID, ALICE_LAPTOP)],
+            )
+            .to_string(),
+            AccountStoreError::Inconsistent(Inconsistency::DuplicateSessionDigest),
+        ),
+        (
+            "disabled store holding a session of a removed account",
+            sessions_of(
+                document("off"),
+                &[(ALICE_ID, ALICE_LAPTOP), (CAROL_ID, BOB_LAPTOP)],
+            )
+            .to_string(),
+            AccountStoreError::Inconsistent(Inconsistency::UnknownSessionAccount),
+        ),
+    ];
+    for (case, content, expected) in cases {
+        let dir = written(&content);
+        let store = store_in(dir.path());
+        for (index, token) in [Some(ALICE_LAPTOP), Some(KNOWN_TOKEN), None]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                store.state_with_session(token).err(),
+                Some(expected),
+                "{case}: cookie {index}"
+            );
+        }
+        assert_eq!(store.state().err(), Some(expected), "{case}");
+        assert_eq!(
+            store.session_account(ALICE_LAPTOP).err(),
+            Some(expected),
+            "{case}"
+        );
+        assert!(
+            unchanged(dir.path(), &content),
+            "{case}: the unusable store was changed"
+        );
+        assert_eq!(names(dir.path()), [FILE], "{case}");
+    }
+
+    let dir = TempDir::new().unwrap();
+    fs::create_dir(dir.path().join(FILE)).unwrap();
+    let store = store_in(dir.path());
+    for (index, token) in [Some(ALICE_LAPTOP), None].into_iter().enumerate() {
+        let error = store.state_with_session(token).err();
+        assert!(
+            matches!(
+                error,
+                Some(AccountStoreError::Storage(StorageError(
+                    StoreFileError::Unreadable(_)
+                )))
+            ),
+            "cookie {index}: {error:?}"
+        );
+    }
+    assert!(dir.path().join(FILE).is_dir());
+    assert_eq!(names(dir.path()), [FILE]);
+}
+
+#[test]
+fn a_snapshot_takes_its_mode_and_caller_from_the_one_image_it_read() {
+    let images = [
+        (
+            three_sessions(document("on")),
+            view(MultiUserMode::On, &[ALICE, BOB], Some(ALICE_ID)),
+        ),
+        (
+            three_sessions(document("off")),
+            view(MultiUserMode::Off, &[ALICE, BOB], None),
+        ),
+        (
+            sessions_of(document("on"), &[(BOB_ID, ALICE_LAPTOP)]),
+            view(MultiUserMode::On, &[ALICE, BOB], Some(BOB_ID)),
+        ),
+    ];
+    for (read, (image, expected)) in images.iter().enumerate() {
+        for (stored, (other, current)) in images.iter().enumerate() {
+            if stored == read {
+                continue;
+            }
+            let case = format!("image {read} read while image {stored} is stored");
+            let dir = written(&other.to_string());
+            let store = store_in(dir.path());
+            let mut reads = 0;
+            let taken = store
+                .state_with_session_from(Some(ALICE_LAPTOP), |file| {
+                    reads += 1;
+                    rewrite(dir.path(), image);
+                    let result = file.read();
+                    rewrite(dir.path(), other);
+                    result
+                })
+                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            assert_eq!(reads, 1, "{case}");
+            assert_eq!(seen(&taken), *expected, "{case}");
+
+            assert_eq!(
+                seen(&snapshot(&store, Some(ALICE_LAPTOP))),
+                *current,
+                "{case}: the next snapshot missed the stored image"
+            );
+            assert_eq!(
+                seen(&taken),
+                *expected,
+                "{case}: the earlier snapshot changed"
+            );
+            assert_eq!(names(dir.path()), [FILE], "{case}");
+        }
+    }
+}
+
+#[test]
+fn each_snapshot_follows_the_store_while_earlier_ones_keep_their_image() {
+    let dir = written(&legacy().to_string());
+    let store = store_in(dir.path());
+    let login = signed_in(&store, "Bob", BOB_PASSWORD);
+    let token = Some(login.token().as_str());
+    let first = snapshot(&store, token);
+
+    let promoted = edited(persisted(dir.path()), |doc| {
+        doc["accounts"][1]["username"] = json!("BOB");
+        doc["accounts"][1]["role"] = json!("admin");
+    });
+    rewrite(dir.path(), &promoted);
+    let second = snapshot(&store, token);
+    rewrite(
+        dir.path(),
+        &edited(promoted.clone(), |doc| doc["mode"] = json!("off")),
+    );
+    let third = snapshot(&store, token);
+    rewrite(dir.path(), &promoted);
+    let fourth = snapshot(&store, token);
+
+    let promoted_bob = (BOB_ID, "BOB", AccountRole::Admin);
+    let expected = [
+        view(MultiUserMode::On, &[ALICE, BOB], Some(BOB_ID)),
+        view(MultiUserMode::On, &[ALICE, promoted_bob], Some(BOB_ID)),
+        view(MultiUserMode::Off, &[ALICE, promoted_bob], None),
+        view(MultiUserMode::On, &[ALICE, promoted_bob], Some(BOB_ID)),
+    ];
+    for (index, (taken, expected)) in [first, second, third, fourth]
+        .iter()
+        .zip(expected)
+        .enumerate()
+    {
+        assert_eq!(seen(taken), expected, "snapshot {index}");
+    }
 }
