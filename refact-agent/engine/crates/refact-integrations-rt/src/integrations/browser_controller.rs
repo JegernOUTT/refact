@@ -3573,8 +3573,6 @@ fn is_raw_emulation_write(method: &str) -> bool {
 }
 
 fn fence_raw_emulation(runtime: &mut BrowserRuntime, method: &str, target_id: Option<&str>) {
-    // Any raw command except a read-only query may change emulation, whatever its domain.
-    runtime.note_raw_cdp(method, target_id);
     if is_raw_emulation_write(method) {
         if let Some(id) = target_id {
             runtime
@@ -3643,12 +3641,9 @@ fn execute_cdp_send_step(
         Err(error) => return StepResult::failure(idx, "cdp_send artifact store", error),
     };
     fence_raw_emulation(runtime, method, target_id.as_deref());
-    let session = match runtime.cdp_session() {
-        Ok(session) => session,
-        Err(error) => return StepResult::failure(idx, "cdp_send", error),
-    };
     runtime.touch();
-    match session.send(method, params, target_id.as_deref()) {
+    // Unless read-only, this poisons chrome-tool device reattachment for the process.
+    match runtime.send_raw_cdp(method, params, target_id.as_deref()) {
         Ok(mut result) => {
             hide_user_only_targets(&mut result, &runtime.tab_meta);
             cdp_send_result(method, target, warnings, result, idx, &store)

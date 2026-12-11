@@ -735,8 +735,6 @@ pub struct BrowserRuntime {
     tab_gates: HashMap<String, Arc<tab_gate::TabGate>>,
     pub tab_devices: HashMap<String, context_state::ViewportState>,
     pub legacy_tab_viewports: HashMap<String, context_state::ViewportState>,
-    /// [`raw_cdp::watermark`] at the time each chrome-tool device was recorded for replay.
-    legacy_device_since: HashMap<String, u64>,
     pub profile_dir: PathBuf,
     pub downloads_dir: PathBuf,
     pub artifacts_dir: PathBuf,
@@ -1221,23 +1219,19 @@ fn reconnect_device_refusal(
         .map(|(target_id, _)| target_id.clone())
         .collect();
     (!unknown.is_empty()).then(|| format!(
-        "Reconnect refused: the device emulation of tabs {unknown:?} is not known to be replayable (project device, stale record, or a raw CDP command since it was recorded); live process retained"
+        "Reconnect refused: the device emulation of tabs {unknown:?} is not known to be replayable (a project device, a stale record, or raw CDP was used in this engine process); live process retained"
     ))
 }
 
-/// The device is the chrome-tool viewport recorded for replay and no raw CDP command that
-/// could reach its tab was noted after it was recorded.
+/// The device is the chrome-tool viewport recorded for replay and no raw CDP command that could
+/// have changed it was ever dispatched in this process (see [`raw_cdp`]).
 fn legacy_device_replayable(
-    endpoint: &str,
     legacy_tab_viewports: &HashMap<String, ViewportState>,
-    legacy_device_since: &HashMap<String, u64>,
+    raw_cdp_poisoned: bool,
     target_id: &str,
     device: &ViewportState,
 ) -> bool {
-    legacy_tab_viewports.get(target_id) == Some(device)
-        && legacy_device_since
-            .get(target_id)
-            .is_some_and(|since| raw_cdp::untouched_since(endpoint, target_id, *since))
+    !raw_cdp_poisoned && legacy_tab_viewports.get(target_id) == Some(device)
 }
 
 fn reconnect_context_is_default(state: &ContextState) -> bool {
@@ -1325,50 +1319,47 @@ fn document_identity(tab: &headless_chrome::Tab) -> Result<DocumentIdentity, Str
 }
 
 impl BrowserRuntime {
-    /// Call before dispatching a raw CDP command. Unless it is a read-only query, it may change
-    /// the emulation of the tabs it can reach (every tab when it has no page target), so their
-    /// recorded devices are no longer restorable by replay.
-    pub fn note_raw_cdp(&self, method: &str, target_id: Option<&str>) {
-        raw_cdp::note(&self.ownership.endpoint, method, target_id);
+    /// The only way to send an agent's raw CDP command. Unless it is a read-only query, it
+    /// poisons chrome-tool device reattachment for the rest of the process, and it holds the
+    /// shared raw CDP gate from that point until the command completes or fails, so no
+    /// reconnect replays devices while it may still be in flight (see [`raw_cdp`]).
+    pub fn send_raw_cdp(
+        &mut self,
+        method: &str,
+        params: Option<&serde_json::Value>,
+        target_id: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let deadline =
+            headless_chrome::browser::transport::CommandDeadlineGuard::current_deadline()
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
+        let _in_flight = raw_cdp::shared(deadline)?;
+        raw_cdp::note(method);
+        #[cfg(any(test, feature = "test-support"))]
+        raw_cdp::test_support::at_raw_send();
+        self.cdp_session()?.send(method, params, target_id)
     }
 
-    /// Records a chrome-tool device for replay. `since` is [`raw_cdp::watermark`] read before
-    /// the device was applied, so a raw command racing the apply also taints it.
+    /// Records a chrome-tool device, kept in sync with its replay record.
     pub fn record_legacy_tab_device(
         &mut self,
         target_id: &str,
         viewport: context_state::ViewportState,
-        since: u64,
     ) {
         self.legacy_tab_viewports
             .insert(target_id.to_string(), viewport.clone());
         self.tab_devices.insert(target_id.to_string(), viewport);
-        self.legacy_device_since
-            .insert(target_id.to_string(), since);
-    }
-
-    fn legacy_device_replayable(&self, target_id: &str, device: &ViewportState) -> bool {
-        legacy_device_replayable(
-            &self.ownership.endpoint,
-            &self.legacy_tab_viewports,
-            &self.legacy_device_since,
-            target_id,
-            device,
-        )
     }
 
     /// The tab was restored to the shared context: drop its device and its replay record.
     pub fn forget_tab_device(&mut self, target_id: &str) {
         self.tab_devices.remove(target_id);
         self.legacy_tab_viewports.remove(target_id);
-        self.legacy_device_since.remove(target_id);
     }
 
     /// Every tab was restored to the shared context: drop all devices and replay records.
     pub fn forget_tab_devices(&mut self) {
         self.tab_devices.clear();
         self.legacy_tab_viewports.clear();
-        self.legacy_device_since.clear();
     }
 
     /// Call after successful work and before dispatch. A failed read clears the old baseline.
@@ -1426,6 +1417,18 @@ impl BrowserRuntime {
         if Instant::now() >= deadline {
             return Err("Reconnect refused: original deadline elapsed".into());
         }
+        // Device replay must not overlap a raw CDP command of any runtime: hold the exclusive
+        // gate from the device eligibility check below through replay and verification. Its
+        // own CDP traffic does not take the shared gate.
+        let _replay_gate = if self.tab_devices.is_empty() {
+            None
+        } else {
+            let gate = raw_cdp::exclusive(deadline)
+                .map_err(|error| format!("Reconnect refused: {error}; live process retained"))?;
+            #[cfg(any(test, feature = "test-support"))]
+            raw_cdp::test_support::at_reconnect();
+            Some(gate)
+        };
         let connection = Browser::connect_with_timeout(
             self.ownership.endpoint.clone(),
             self.launch_options.transport_read_timeout(),
@@ -1472,9 +1475,17 @@ impl BrowserRuntime {
             );
             // Checked against this fresh inventory: the old connection's cache never saw the
             // targets closed while its transport was dead.
+            let raw_cdp_poisoned = raw_cdp::poisoned();
             if let Some(refusal) = reconnect_device_refusal(
                 &self.tab_devices,
-                |target_id, device| self.legacy_device_replayable(target_id, device),
+                |target_id, device| {
+                    legacy_device_replayable(
+                        &self.legacy_tab_viewports,
+                        raw_cdp_poisoned,
+                        target_id,
+                        device,
+                    )
+                },
                 &required,
                 &inventory,
             ) {
@@ -1544,7 +1555,6 @@ impl BrowserRuntime {
         for target_id in &gone_devices {
             self.forget_tab_device(target_id);
         }
-        raw_cdp::retain_targets(&self.ownership.endpoint, &inventory);
         let mut replayed_devices = std::mem::take(&mut self.tab_devices);
         self.fetch_policies.clear();
         self.browser = connection;
@@ -1859,7 +1869,6 @@ impl BrowserRuntime {
             tab_gates: HashMap::new(),
             tab_devices: HashMap::new(),
             legacy_tab_viewports: HashMap::new(),
-            legacy_device_since: HashMap::new(),
             profile_dir,
             downloads_dir,
             artifacts_dir,
@@ -1953,7 +1962,6 @@ impl BrowserRuntime {
             tab_gates: HashMap::new(),
             tab_devices: HashMap::new(),
             legacy_tab_viewports: HashMap::new(),
-            legacy_device_since: HashMap::new(),
             profile_dir: PathBuf::new(),
             downloads_dir,
             artifacts_dir,
@@ -1991,7 +1999,7 @@ impl BrowserRuntime {
         self.buffers.mask_passwords
     }
 
-    pub fn cdp_session(&mut self) -> Result<Arc<cdp::CdpSession>, String> {
+    fn cdp_session(&mut self) -> Result<Arc<cdp::CdpSession>, String> {
         if let Some(session) = &self.cdp_session {
             return Ok(session.clone());
         }
@@ -2394,7 +2402,6 @@ impl BrowserRuntime {
         }
         self.tab_devices.remove(target_id);
         self.legacy_tab_viewports.remove(target_id);
-        self.legacy_device_since.remove(target_id);
         self.cpu_throttled_tabs.remove(target_id);
         self.clock.remove_tab(target_id);
     }
@@ -2525,8 +2532,6 @@ impl BrowserRuntime {
         });
         self.tab_devices.retain(|id, _| present.contains(id));
         self.legacy_tab_viewports
-            .retain(|id, _| present.contains(id));
-        self.legacy_device_since
             .retain(|id, _| present.contains(id));
         self.cpu_throttled_tabs.retain(|id| present.contains(id));
         self.clock.retain_tabs(&present);
@@ -4136,6 +4141,7 @@ mod tests {
         if std::env::var("REFACT_RECONNECT_CHROME").as_deref() != Ok("1") {
             return;
         }
+        let _scope = raw_cdp::test_support::poison_scope();
         let profile = tempfile::tempdir().unwrap();
         let mut runtime = BrowserRuntime::launch(
             profile.path().to_path_buf(),
@@ -4165,7 +4171,7 @@ mod tests {
             has_touch: false,
         };
         context_state::apply_viewport(&phone, &phone_viewport).unwrap();
-        runtime.record_legacy_tab_device(&phone_id, phone_viewport.clone(), raw_cdp::watermark());
+        runtime.record_legacy_tab_device(&phone_id, phone_viewport.clone());
         runtime.set_active_tab_target_id(primary_id.clone());
         assert!(!runtime.adopted_tab_target_ids.contains(&phone_id));
         runtime.checkpoint_document_identity().unwrap();
@@ -4183,6 +4189,259 @@ mod tests {
             runtime.legacy_tab_viewports.get(&phone_id),
             Some(&phone_viewport)
         );
+    }
+
+    /// An owned browser with an adopted chrome-tool phone tab (active) beside the primary tab.
+    fn owned_chrome_with_a_phone_device(
+        name: &str,
+    ) -> (tempfile::TempDir, BrowserRuntime, String, String) {
+        let profile = tempfile::tempdir().unwrap();
+        let mut runtime = BrowserRuntime::launch(
+            profile.path().to_path_buf(),
+            BrowserLaunchOptions {
+                headless: true,
+                chromium_sandbox: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        runtime.reattach(name);
+        setup_recording_for_runtime(&mut runtime).unwrap();
+        let primary_id = runtime
+            .get_active_tab()
+            .unwrap()
+            .get_target_id()
+            .to_string();
+        let phone = runtime.open_tab().unwrap();
+        let phone_id = phone.get_target_id().to_string();
+        // The chrome tool's order: set the tab up, apply its device, then record it.
+        setup_recording_for_tab(&mut runtime, phone.clone()).unwrap();
+        context_state::apply_viewport(&phone, &phone_viewport()).unwrap();
+        runtime.record_legacy_tab_device(&phone_id, phone_viewport());
+        runtime.set_active_tab_target_id(phone_id.clone());
+        (profile, runtime, phone_id, primary_id)
+    }
+
+    /// A second runtime of this process on the same browser, through a differently spelled
+    /// endpoint, as an explicit ws:// URL or container discovery can produce.
+    fn aliased_second_runtime(owner: &BrowserRuntime) -> BrowserRuntime {
+        let alias = owner.ownership.endpoint.replace("127.0.0.1", "localhost");
+        assert_ne!(alias, owner.ownership.endpoint);
+        BrowserRuntime::connect(
+            alias,
+            BrowserLaunchOptions {
+                headless: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn user_agent_override() -> serde_json::Value {
+        serde_json::json!({"userAgent": "Second Runtime Override/1"})
+    }
+
+    fn rendered_metrics(runtime: &BrowserRuntime, target_id: &str) -> Vec<f64> {
+        let rendered = runtime
+            .find_tab(target_id)
+            .unwrap()
+            .evaluate(
+                "JSON.stringify([screen.width, screen.height, innerWidth, innerHeight, devicePixelRatio])",
+                false,
+            )
+            .unwrap()
+            .value
+            .unwrap();
+        serde_json::from_str(rendered.as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    #[ignore = "launches an isolated owned Chrome; enable with REFACT_RECONNECT_CHROME=1"]
+    fn owned_chrome_a_raw_write_through_an_aliased_second_runtime_poisons_device_reattachment() {
+        if std::env::var("REFACT_RECONNECT_CHROME").as_deref() != Ok("1") {
+            return;
+        }
+        let _scope = raw_cdp::test_support::poison_scope();
+        let (_profile, mut owner, phone_id, _) =
+            owned_chrome_with_a_phone_device("owned-chrome-aliased-raw-write");
+        let mut second = aliased_second_runtime(&owner);
+        second
+            .send_raw_cdp(
+                "Network.setUserAgentOverride",
+                Some(&user_agent_override()),
+                Some(&phone_id),
+            )
+            .unwrap();
+        let user_agent = owner
+            .find_tab(&phone_id)
+            .unwrap()
+            .evaluate("navigator.userAgent", false)
+            .unwrap()
+            .value
+            .unwrap();
+        assert_eq!(
+            user_agent, "Second Runtime Override/1",
+            "the write reached the owner's tab"
+        );
+        owner.checkpoint_document_identity().unwrap();
+        owner.browser.disconnect_transport();
+        let refused = owner
+            .reconnect_same_process()
+            .expect_err("replay cannot restore what another runtime's raw write changed");
+        assert!(refused.contains(&phone_id), "{refused}");
+    }
+
+    #[test]
+    #[ignore = "launches an isolated owned Chrome; enable with REFACT_RECONNECT_CHROME=1"]
+    fn owned_chrome_reconnect_waits_for_an_in_flight_raw_write_then_refuses() {
+        if std::env::var("REFACT_RECONNECT_CHROME").as_deref() != Ok("1") {
+            return;
+        }
+        let _scope = raw_cdp::test_support::poison_scope();
+        let (_profile, mut owner, phone_id, _) =
+            owned_chrome_with_a_phone_device("owned-chrome-in-flight-raw-write");
+        let mut second = aliased_second_runtime(&owner);
+        owner.checkpoint_document_identity().unwrap();
+        owner.browser.disconnect_transport();
+        let hold = raw_cdp::test_support::hold_next_raw_send();
+        std::thread::scope(|scope| {
+            let target = phone_id.clone();
+            let second = &mut second;
+            let raw = scope.spawn(move || {
+                second.send_raw_cdp(
+                    "Network.setUserAgentOverride",
+                    Some(&user_agent_override()),
+                    Some(&target),
+                )
+            });
+            assert!(
+                hold.reached(Duration::from_secs(10)),
+                "the raw write took the shared gate"
+            );
+            let owner = &mut owner;
+            let reconnect = scope.spawn(move || owner.reconnect_same_process());
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                !reconnect.is_finished(),
+                "device replay must wait for the raw write in flight"
+            );
+            hold.release();
+            raw.join().unwrap().unwrap();
+            let refused = reconnect
+                .join()
+                .unwrap()
+                .expect_err("the raw write landed before replay, so the device is unknown");
+            assert!(refused.contains("raw CDP"), "{refused}");
+        });
+    }
+
+    #[test]
+    #[ignore = "launches an isolated owned Chrome; enable with REFACT_RECONNECT_CHROME=1"]
+    fn owned_chrome_a_raw_write_waits_for_device_replay_then_poisons() {
+        if std::env::var("REFACT_RECONNECT_CHROME").as_deref() != Ok("1") {
+            return;
+        }
+        let _scope = raw_cdp::test_support::poison_scope();
+        let (_profile, mut owner, phone_id, _) =
+            owned_chrome_with_a_phone_device("owned-chrome-raw-write-during-replay");
+        let as_phone = rendered_metrics(&owner, &phone_id);
+        assert_eq!(as_phone[0..2], [390.0, 844.0], "the tab renders its device");
+        let mut second = aliased_second_runtime(&owner);
+        owner.checkpoint_document_identity().unwrap();
+        owner.browser.disconnect_transport();
+        let hold = raw_cdp::test_support::hold_next_reconnect();
+        std::thread::scope(|scope| {
+            let owner = &mut owner;
+            let replayed = phone_id.clone();
+            let reconnect = scope.spawn(move || {
+                owner.reconnect_same_process().map(|outcome| {
+                    (
+                        outcome,
+                        rendered_metrics(owner, &replayed),
+                        owner.tab_devices.clone(),
+                    )
+                })
+            });
+            assert!(
+                hold.reached(Duration::from_secs(10)),
+                "reconnect took the exclusive gate"
+            );
+            let target = phone_id.clone();
+            let second = &mut second;
+            let raw = scope.spawn(move || {
+                second.send_raw_cdp(
+                    "Network.setUserAgentOverride",
+                    Some(&user_agent_override()),
+                    Some(&target),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                !raw.is_finished(),
+                "a raw write must wait for device replay"
+            );
+            assert!(!raw_cdp::poisoned(), "it has not been dispatched yet");
+            hold.release();
+            let (outcome, after, devices) = reconnect
+                .join()
+                .unwrap()
+                .unwrap_or_else(|error| panic!("no raw CDP preceded the replay: {error}"));
+            assert!(outcome.same_state_verified, "{outcome:?}");
+            assert_eq!(after, as_phone, "the device is replayed");
+            assert_eq!(devices.get(&phone_id), Some(&phone_viewport()));
+            raw.join().unwrap().unwrap();
+            assert!(raw_cdp::poisoned(), "the write is dispatched after replay");
+        });
+    }
+
+    #[test]
+    #[ignore = "launches an isolated owned Chrome; enable with REFACT_RECONNECT_CHROME=1"]
+    fn owned_chrome_a_device_tab_closed_while_disconnected_does_not_block_reattachment() {
+        if std::env::var("REFACT_RECONNECT_CHROME").as_deref() != Ok("1") {
+            return;
+        }
+        let _scope = raw_cdp::test_support::poison_scope();
+        let (_profile, mut owner, phone_id, primary_id) =
+            owned_chrome_with_a_phone_device("owned-chrome-poisoned-closed-device");
+        owner
+            .send_raw_cdp(
+                "Network.setUserAgentOverride",
+                Some(&user_agent_override()),
+                Some(&phone_id),
+            )
+            .unwrap();
+        assert!(raw_cdp::poisoned());
+        let endpoint = owner.ownership.endpoint.clone();
+        owner.set_active_tab_target_id(primary_id.clone());
+        owner.checkpoint_document_identity().unwrap();
+        owner.browser.disconnect_transport();
+        // The old connection's cache never learns about this close: its transport is dead.
+        let side = cdp::CdpSession::connect(&endpoint).unwrap();
+        side.send(
+            "Target.closeTarget",
+            Some(&serde_json::json!({"targetId": phone_id})),
+            None,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while side
+            .send("Target.getTargets", None, None)
+            .unwrap()
+            .to_string()
+            .contains(&phone_id)
+        {
+            assert!(Instant::now() < deadline, "the closed tab stayed listed");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            owner.tab_devices.contains_key(&phone_id),
+            "the stale record is still cached"
+        );
+        owner
+            .reconnect_same_process()
+            .unwrap_or_else(|error| panic!("a device tab that is gone must not block: {error}"));
+        assert!(!owner.tab_devices.contains_key(&phone_id));
+        assert!(!owner.legacy_tab_viewports.contains_key(&phone_id));
     }
 
     #[test]
@@ -4262,18 +4521,15 @@ mod tests {
     }
 
     #[test]
-    fn a_chrome_tool_device_is_replayable_only_as_recorded_and_untouched_by_raw_cdp() {
-        let endpoint = "ws://reconnect-policy-test/legacy-device";
+    fn a_chrome_tool_device_is_replayable_only_as_recorded_and_before_any_raw_cdp() {
         let phone = phone_viewport();
-        let since = raw_cdp::watermark();
         let recorded = HashMap::from([("phone-tab".to_string(), phone.clone())]);
-        let since_map = HashMap::from([("phone-tab".to_string(), since)]);
-        let replayable = |legacy: &HashMap<String, ViewportState>,
-                          since: &HashMap<String, u64>,
-                          target_id: &str| {
-            legacy_device_replayable(endpoint, legacy, since, target_id, &phone)
-        };
-        assert!(replayable(&recorded, &since_map, "phone-tab"));
+        assert!(legacy_device_replayable(
+            &recorded,
+            false,
+            "phone-tab",
+            &phone
+        ));
         let stale = HashMap::from([(
             "phone-tab".to_string(),
             ViewportState {
@@ -4281,16 +4537,22 @@ mod tests {
                 ..phone.clone()
             },
         )]);
-        assert!(!replayable(&stale, &since_map, "phone-tab"));
-        assert!(!replayable(&HashMap::new(), &since_map, "phone-tab"));
+        assert!(!legacy_device_replayable(
+            &stale,
+            false,
+            "phone-tab",
+            &phone
+        ));
+        assert!(!legacy_device_replayable(
+            &HashMap::new(),
+            false,
+            "phone-tab",
+            &phone
+        ));
         assert!(
-            !replayable(&recorded, &HashMap::new(), "phone-tab"),
-            "a device recorded without a raw-CDP watermark is not known to be replayable"
+            !legacy_device_replayable(&recorded, true, "phone-tab", &phone),
+            "after raw CDP was used, no device is known to be replayable"
         );
-        raw_cdp::note(endpoint, "Emulation.canEmulate", Some("phone-tab"));
-        assert!(replayable(&recorded, &since_map, "phone-tab"));
-        raw_cdp::note(endpoint, "Network.setUserAgentOverride", Some("phone-tab"));
-        assert!(!replayable(&recorded, &since_map, "phone-tab"));
     }
 
     #[test]

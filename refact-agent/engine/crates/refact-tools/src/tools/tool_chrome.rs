@@ -1706,6 +1706,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
     async fn legacy_device_tabs_keep_their_own_viewport_across_a_reconnect() {
+        let _scope = refact_browser::raw_cdp::test_support::poison_scope();
         assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
         let cache = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
@@ -1961,6 +1962,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
     async fn a_raw_emulation_write_on_a_legacy_device_tab_refuses_reattachment() {
+        let _scope = refact_browser::raw_cdp::test_support::poison_scope();
         let session = LegacyDeviceSession::open(
             "browser-legacy-raw-emulation",
             &[("phone", DeviceType::Mobile)],
@@ -1994,6 +1996,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
     async fn a_raw_user_agent_override_outside_the_emulation_domain_refuses_reattachment() {
+        let _scope = refact_browser::raw_cdp::test_support::poison_scope();
         let session = LegacyDeviceSession::open(
             "browser-legacy-raw-user-agent",
             &[("phone", DeviceType::Mobile)],
@@ -2039,6 +2042,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
     async fn a_read_only_raw_query_keeps_a_legacy_device_tab_reattachable() {
+        let _scope = refact_browser::raw_cdp::test_support::poison_scope();
         let session =
             LegacyDeviceSession::open("browser-legacy-raw-query", &[("phone", DeviceType::Mobile)])
                 .await;
@@ -2050,6 +2054,10 @@ mod tests {
                 "Emulation.canEmulate",
                 json!({}),
                 Default::default(),
+            );
+            assert!(
+                !refact_browser::raw_cdp::poisoned(),
+                "a read-only query does not poison"
             );
             let before = rendered_metrics(&rt.find_tab(&phone).unwrap());
             lose_connection(&mut rt, &phone);
@@ -2073,6 +2081,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
     async fn target_message_forwarding_refuses_reattachment_of_every_device_tab() {
+        let _scope = refact_browser::raw_cdp::test_support::poison_scope();
         use crate::integrations::browser_models::CdpTarget;
         let session = LegacyDeviceSession::open(
             "browser-legacy-raw-forwarding",
@@ -2130,15 +2139,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
-    async fn a_tainted_device_tab_closed_while_disconnected_does_not_block_reattachment() {
+    async fn a_device_tab_closed_while_disconnected_does_not_block_reattachment_after_raw_cdp() {
+        let _scope = refact_browser::raw_cdp::test_support::poison_scope();
         let session = LegacyDeviceSession::open(
             "browser-legacy-raw-closed",
-            &[("desk", DeviceType::Desktop), ("phone", DeviceType::Mobile)],
+            &[("phone", DeviceType::Mobile)],
         )
         .await;
         let phone = session.targets["phone"].clone();
-        let desk = session.targets["desk"].clone();
-        let (raw, desk_before, reconnected) = {
+        let (raw, reconnected) = {
             let mut rt = session.runtime.lock().await;
             let raw = LegacyDeviceSession::raw(
                 &mut rt,
@@ -2146,9 +2155,15 @@ mod tests {
                 json!({"width": 500, "height": 600, "deviceScaleFactor": 1, "mobile": false}),
                 Default::default(),
             );
-            let desk_before = rendered_metrics(&rt.find_tab(&desk).unwrap());
+            assert!(refact_browser::raw_cdp::poisoned());
+            let startup = rt
+                .adopted_tab_target_ids
+                .iter()
+                .find(|id| **id != phone)
+                .cloned()
+                .expect("the session's startup tab");
             let endpoint = rt.browser.get_ws_url();
-            lose_connection(&mut rt, &desk);
+            lose_connection(&mut rt, &startup);
             // The old connection's cache never learns about this close: its transport is dead.
             let side = refact_browser::cdp::CdpSession::connect(&endpoint).unwrap();
             side.send(
@@ -2175,29 +2190,25 @@ mod tests {
                 (
                     rt.tab_devices.contains_key(&phone),
                     rt.legacy_tab_viewports.contains_key(&phone),
-                    rt.tab_devices.contains_key(&desk),
-                    rendered_metrics(&rt.find_tab(&desk).unwrap()),
                 )
             });
-            (raw, desk_before, reconnected)
+            (raw, reconnected)
         };
         session.close().await;
         assert!(raw.ok, "{raw:?}");
-        let (phone_device, phone_record, desk_device, desk_after) =
-            reconnected.unwrap_or_else(|error| {
-                panic!("a tainted tab that is gone must not block reattachment: {error}")
-            });
+        let (phone_device, phone_record) = reconnected.unwrap_or_else(|error| {
+            panic!("a device tab that is gone must not block reattachment: {error}")
+        });
         assert!(
             !phone_device && !phone_record,
             "the gone tab's records are dropped"
         );
-        assert!(desk_device, "the surviving device keeps its record");
-        assert_eq!(desk_after, desk_before, "the surviving device is replayed");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
     async fn a_full_reset_drops_every_device_with_its_replay_record() {
+        let _scope = refact_browser::raw_cdp::test_support::poison_scope();
         let session = LegacyDeviceSession::open(
             "browser-legacy-full-reset",
             &[("desk", DeviceType::Desktop), ("phone", DeviceType::Mobile)],
@@ -2241,6 +2252,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
     async fn a_chat_reset_drops_the_replay_record_of_the_device_it_restored() {
+        let _scope = refact_browser::raw_cdp::test_support::poison_scope();
         assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
         use crate::integrations::browser_runtime::project_browser::open_project_tab;
         use refact_browser::context_state::{ViewportState, apply_viewport};
@@ -2267,9 +2279,8 @@ mod tests {
         };
         // Both tabs carry a chrome-tool device: applied, recorded and kept for replay.
         for tab in [&a, &b] {
-            let since = refact_browser::raw_cdp::watermark();
             apply_viewport(tab, &phone).unwrap();
-            runtime.record_legacy_tab_device(tab.get_target_id(), phone.clone(), since);
+            runtime.record_legacy_tab_device(tab.get_target_id(), phone.clone());
         }
         let a_id = a.get_target_id().to_string();
         let b_id = b.get_target_id().to_string();
@@ -3087,14 +3098,13 @@ async fn session_open_tab(
                 has_touch: false,
             };
             gate.set_effective_emulation(EffectiveEmulation::Unknown);
-            let since = refact_browser::raw_cdp::watermark();
             headless_tab
                 .call_method(method)
                 .map_err(|error| receipt(&error.to_string()))?;
             gate.set_effective_emulation(EffectiveEmulation::ToolTabDevice {
                 dpr: viewport.device_scale_factor,
             });
-            runtime.record_legacy_tab_device(&target_id, viewport, since);
+            runtime.record_legacy_tab_device(&target_id, viewport);
             let tab_lock = ChromeTab::new(headless_tab.clone(), device, tab_id);
             let tab_log = Arc::clone(&tab_lock.tab_log);
             tab_lock.headless_tab.enable_log().map_err(|error| {
