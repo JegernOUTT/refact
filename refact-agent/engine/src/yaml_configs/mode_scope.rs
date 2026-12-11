@@ -97,18 +97,12 @@ impl ModeScope {
         source_path: &Path,
         recorded: Option<&AdmissionScope>,
     ) -> Option<Self> {
-        let storage = canonical(source_path);
-        let project = storage
-            .ancestors()
-            .find(|dir| dir.file_name().is_some_and(|name| name == ".refact"))
-            .and_then(Path::parent);
-        if let Some(project) = project {
-            return Some(Self::Project(project.to_path_buf()));
-        }
-        if !storage.starts_with(canonical(&gcx.config_dir)) {
-            return None;
-        }
-        recorded.map(Self::from_admission)
+        // Containment is decided on one spelling, the plain canonical one: on Windows `dunce`
+        // keeps the verbatim `\\?\` prefix of a path it cannot simplify (one longer than
+        // MAX_PATH), so a simplified config dir would never contain a long trajectory path.
+        let resolved =
+            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        restored_provenance(&resolved(source_path), &resolved(&gcx.config_dir), recorded)
     }
 
     pub fn root(&self) -> Option<&Path> {
@@ -127,12 +121,15 @@ impl ModeScope {
         }
     }
 
+    /// A recorded scope, spelled as scope roots are now. Chats admitted on Windows before roots
+    /// were simplified recorded the verbatim `\\?\` spelling, which never equals the same
+    /// project's root today; only that spelling changes, the root is not resolved again.
     pub(crate) fn from_admission(scope: &AdmissionScope) -> Self {
         match scope {
             AdmissionScope::Global => Self::Global,
             AdmissionScope::Project {
                 root,
-            } => Self::Project(root.clone()),
+            } => Self::Project(dunce::simplified(root).to_path_buf()),
         }
     }
 
@@ -312,6 +309,29 @@ pub(crate) fn governing_fresh_modes(gcx: &Arc<GlobalContext>, scope: &ModeScope)
         let (_, Some(Ok(modes))) = committed_fresh_modes(gcx) else { return None; };
         modes_govern_scope(&modes, scope).then_some(modes)
     })
+}
+
+/// `ModeScope::for_restored` on a trajectory path and config dir resolved to the same spelling:
+/// a trajectory in a project's `.refact` belongs to that project, one in global storage keeps the
+/// scope it recorded, any other has no provenance. Only the root that is returned is simplified,
+/// as every scope root is: on Windows a long trajectory path keeps the verbatim `\\?\` prefix
+/// that its project root loses.
+fn restored_provenance(
+    storage: &Path,
+    config_dir: &Path,
+    recorded: Option<&AdmissionScope>,
+) -> Option<ModeScope> {
+    let project = storage
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == ".refact"))
+        .and_then(Path::parent);
+    if let Some(project) = project {
+        return Some(ModeScope::Project(dunce::simplified(project).to_path_buf()));
+    }
+    if !storage.starts_with(config_dir) {
+        return None;
+    }
+    recorded.map(ModeScope::from_admission)
 }
 
 /// The canonical spelling of a project root: resolved like every other project root, without
@@ -1069,5 +1089,150 @@ mod tests {
         let elsewhere = temp.path().join("loose.json");
         std::fs::write(&elsewhere, "{}").unwrap();
         assert_eq!(ModeScope::for_restored(&gcx, &elsewhere, None), None);
+    }
+
+    #[test]
+    fn restore_provenance_is_decided_on_the_paths_as_given() {
+        let config = Path::new("/home/dev/.config/refact");
+        let recorded = AdmissionScope::Project {
+            root: PathBuf::from("/home/dev/recorded"),
+        };
+        let stored = Path::new("/home/dev/repo/.refact/trajectories/chat.json");
+        assert_eq!(
+            restored_provenance(stored, config, Some(&recorded)),
+            Some(ModeScope::Project(PathBuf::from("/home/dev/repo"))),
+            "a recorded scope overrode the project the trajectory is stored in"
+        );
+        let global = config.join("trajectories").join("chat.json");
+        assert_eq!(
+            restored_provenance(&global, config, Some(&recorded)),
+            Some(ModeScope::Project(PathBuf::from("/home/dev/recorded")))
+        );
+        assert_eq!(
+            restored_provenance(&global, config, Some(&AdmissionScope::Global)),
+            Some(ModeScope::Global)
+        );
+        assert_eq!(restored_provenance(&global, config, None), None);
+        let loose = Path::new("/home/dev/loose.json");
+        assert_eq!(restored_provenance(loose, config, Some(&recorded)), None);
+    }
+
+    /// A recorded root is trusted as recorded: reading it back resolves nothing on disk.
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_admission_root_is_not_resolved_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let recorded = AdmissionScope::Project {
+            root: link.clone(),
+        };
+        assert_eq!(ModeScope::from_admission(&recorded), ModeScope::Project(link));
+        assert_eq!(ModeScope::from_admission(&AdmissionScope::Global), ModeScope::Global);
+    }
+
+    /// A chat admitted on Windows before scope roots were simplified recorded its root with the
+    /// verbatim prefix. Restored, it is governed by its project's fresh-chat publication, like a
+    /// chat admitted today, instead of missing it and loading a registry of its own.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_legacy_verbatim_admission_root_is_governed_by_its_project_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let root = project_with_mode(&temp, "legacy");
+        let legacy = std::fs::canonicalize(&root).unwrap();
+        assert!(legacy.to_string_lossy().starts_with(r"\\?\"), "{legacy:?}");
+        let restored = ModeScope::from_admission(&AdmissionScope::Project {
+            root: legacy,
+        });
+        assert_eq!(restored, ModeScope::Project(root.clone()));
+        let mut registry = ProjectRegistry::default();
+        let mut mode: ModeConfig =
+            serde_yaml::from_str("schema_version: 1\nid: scoped_fixture\nprompt: PUBLISHED\n")
+                .unwrap();
+        mode.id = "scoped_fixture".into();
+        registry.modes.insert("scoped_fixture".into(), mode);
+        let modes = Arc::new(FreshChatModes {
+            registry: Arc::new(registry),
+            policy_id: 1,
+            storage_root: root.clone(),
+            has_workspace: true,
+            effective_project_root: Some(root.clone()),
+        });
+        assert!(modes_govern_scope(&modes, &restored));
+        let held = hold_registry_loads(&gcx, &root);
+        gcx.committed_registries.fresh_modes_published(&gcx, &modes);
+        let mode = tokio::time::timeout(
+            Duration::from_secs(5),
+            committed_mode_config(&gcx, &restored, "scoped_fixture", None),
+        )
+        .await
+        .expect("the restored chat's scope waited for a registry load of its own")
+        .unwrap();
+        assert_eq!(mode.prompt, "PUBLISHED");
+        held.close();
+        gcx.committed_registries.settle().await;
+        // A root too long to simplify keeps its spelling, as `canonical` spells it today.
+        let long = PathBuf::from(r"\\?\C:\").join("l".repeat(255)).join("repo");
+        let recorded = AdmissionScope::Project {
+            root: long.clone(),
+        };
+        assert_eq!(ModeScope::from_admission(&recorded), ModeScope::Project(long));
+    }
+
+    /// On Windows a trajectory path longer than MAX_PATH keeps the verbatim prefix that its
+    /// config dir and its project root lose: containment never depends on which of them `dunce`
+    /// could simplify, and a project root is spelled as scope roots are.
+    #[cfg(windows)]
+    #[test]
+    fn restore_provenance_survives_a_trajectory_path_too_long_to_simplify() {
+        let long = "l".repeat(250);
+        let config = PathBuf::from(r"\\?\C:\Users\dev\.config\refact");
+        let global = config.join("trajectories").join(&long).join("chat.json");
+        assert_eq!(dunce::simplified(&global), global.as_path(), "the path must stay verbatim");
+        let recorded = AdmissionScope::Project {
+            root: PathBuf::from(r"\\?\C:\Users\dev\recorded"),
+        };
+        let recorded_scope = ModeScope::Project(PathBuf::from(r"C:\Users\dev\recorded"));
+        assert_eq!(
+            restored_provenance(&global, &config, Some(&recorded)),
+            Some(recorded_scope.clone())
+        );
+        let stored = PathBuf::from(r"\\?\C:\Users\dev\repo")
+            .join(".refact")
+            .join("trajectories")
+            .join(&long)
+            .join("chat.json");
+        assert_eq!(
+            restored_provenance(&stored, &config, None),
+            Some(ModeScope::Project(PathBuf::from(r"C:\Users\dev\repo")))
+        );
+
+        // The same through the filesystem: global storage, then a project's own storage.
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let gcx = runtime.block_on(crate::global_context::tests::make_test_gcx());
+        let global = gcx.config_dir.join("trajectories").join(&long).join("chat.json");
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::fs::write(&global, "{}").unwrap();
+        let resolved = std::fs::canonicalize(&global).unwrap();
+        assert_eq!(dunce::simplified(&resolved), resolved.as_path(), "the path must stay verbatim");
+        assert_eq!(
+            ModeScope::for_restored(&gcx, &global, Some(&recorded)),
+            Some(recorded_scope)
+        );
+        let project = dunce::canonicalize(temp.path()).unwrap().join("repo");
+        let stored = project.join(".refact").join("trajectories").join(&long).join("chat.json");
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, "{}").unwrap();
+        assert_eq!(
+            ModeScope::for_restored(&gcx, &stored, None),
+            Some(ModeScope::Project(project))
+        );
     }
 }
