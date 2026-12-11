@@ -46,6 +46,7 @@ use refact_python_catalog::PYTHON_TOOL_NAME;
 use refact_tool_api::ToolDesc;
 
 const GOAL_VERIFIER_SOURCE: &str = "chat.goal_verifier";
+const CARD_FINISH_SOURCE: &str = "chat.card_finish";
 const INCONCLUSIVE_GAP: &str = "verification inconclusive; continue";
 const GOAL_VERIFIER_MAX_TOKENS: usize = 1024;
 const GOAL_VERIFIER_TOOL_ROUND_TOKENS: usize = GOAL_VERIFIER_MAX_TOKENS / 2;
@@ -680,15 +681,56 @@ fn deliver_verifier_event(
     tool_call_id: Option<&str>,
     wake: bool,
 ) {
-    let mut delivery = PendingDelivery::new(vec![event], push, GOAL_VERIFIER_SOURCE, wake);
+    deliver_event(
+        session,
+        GOAL_VERIFIER_SOURCE,
+        event,
+        push,
+        tool_call_id,
+        wake,
+    );
+}
+
+fn deliver_event(
+    session: &mut ChatSession,
+    source: &str,
+    event: ChatMessage,
+    push: PushMode,
+    tool_call_id: Option<&str>,
+    wake: bool,
+) {
+    let mut delivery = PendingDelivery::new(vec![event], push, source, wake);
     delivery.after_tool_call_id = tool_call_id.map(str::to_string);
     match session.enqueue_delivery(delivery) {
         Ok(DeliveryOutcome::Delivered) if wake => {
             session.queue_notify.notify_one();
         }
-        Err(error) => tracing::warn!(%error, "Goal verifier delivery rejected"),
+        Err(error) => tracing::warn!(%error, source, "Goal verifier delivery rejected"),
         _ => {}
     }
+}
+
+fn open_card_after_completion(session: &ChatSession, trigger: &str) -> Option<String> {
+    if trigger != super::goal_completion::TRIGGER || session.runtime.state != SessionState::Idle {
+        return None;
+    }
+    super::session_runtime::restorable_worker(
+        session.thread.task_meta.clone(),
+        session.thread.link_type.as_deref(),
+    )
+    .and_then(|meta| meta.card_id)
+}
+
+fn card_finish_notice(card_id: &str) -> ChatMessage {
+    internal_roles::event(
+        EventSubkind::SystemNotice,
+        CARD_FINISH_SOURCE,
+        json!({"kind": "card_finish_required", "card_id": card_id}),
+        format!(
+            "Your goal is verified, but card {card_id} is still open. Call agent_finish now \
+             with your final report so the planner can review your work."
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -1973,6 +2015,7 @@ fn apply_goal_verdict_with_delivery(
         payload,
         event_text,
     );
+    let mut card_notice = None;
     let outcome = match reply.verdict {
         GoalVerdict::Wait(wait) => {
             if let Some(status) = held_status {
@@ -2002,7 +2045,10 @@ fn apply_goal_verdict_with_delivery(
                     );
                 }
             }
-            if trigger != "validate_goal" {
+            if let Some(card_id) = open_card_after_completion(session, trigger) {
+                session.set_runtime_state(SessionState::Idle, None);
+                card_notice = Some(card_finish_notice(&card_id));
+            } else if trigger != "validate_goal" {
                 session.set_runtime_state(SessionState::Completed, None);
             }
             GoalVerificationApplyOutcome::Finalized
@@ -2044,6 +2090,16 @@ fn apply_goal_verdict_with_delivery(
         tool_call_id,
         outcome == GoalVerificationApplyOutcome::Rearmed,
     );
+    if let Some(notice) = card_notice {
+        deliver_event(
+            session,
+            CARD_FINISH_SOURCE,
+            notice,
+            push,
+            tool_call_id,
+            true,
+        );
+    }
     outcome
 }
 
@@ -2955,6 +3011,221 @@ mod tests {
         assert_eq!(session.runtime.state, SessionState::ExecutingTools);
         assert_eq!(session.goal_status, Some(GoalStatus::Completed));
         assert!(session.command_queue.is_empty());
+    }
+
+    fn card_session(link_type: Option<&str>, card_id: Option<&str>) -> ChatSession {
+        let mut session = session_with_goal();
+        session.thread.link_type = link_type.map(str::to_string);
+        session.thread.task_meta = Some(TaskMeta {
+            task_id: "task-1".into(),
+            role: "agents".into(),
+            agent_id: Some("agent-1".into()),
+            card_id: card_id.map(str::to_string),
+            planner_chat_id: Some("planner-1".into()),
+        });
+        session.set_runtime_state(SessionState::Idle, None);
+        session.goal_set_status(GoalStatus::Verifying);
+        session
+    }
+
+    fn met_reply() -> GoalVerifierReply {
+        GoalVerifierReply {
+            verdict: GoalVerdict::Met,
+            verifier_reply: "GOAL: MET".to_string(),
+            tokens: 7,
+            criteria_verdicts: Vec::new(),
+        }
+    }
+
+    fn card_finish_notices(session: &ChatSession) -> usize {
+        session
+            .messages
+            .iter()
+            .filter(|message| {
+                message
+                    .extra
+                    .get("event")
+                    .is_some_and(|event| event["source"] == CARD_FINISH_SOURCE)
+            })
+            .count()
+    }
+
+    async fn assert_one_ordinary_wake(session: &Arc<AMutex<ChatSession>>) {
+        let selected = super::super::queue::select_next_command(session)
+            .await
+            .unwrap()
+            .command
+            .expect("the notice must wake the worker for another turn");
+        assert!(matches!(selected.command, ChatCommand::Regenerate {}));
+        assert!(!session.lock().await.goal_wake_turn);
+        let next = super::super::queue::select_next_command(session)
+            .await
+            .unwrap();
+        assert!(next.command.is_none());
+    }
+
+    #[tokio::test]
+    async fn passed_completion_report_leaves_a_card_worker_to_call_agent_finish() {
+        for link_type in [Some("task_agent"), None] {
+            let mut session = card_session(link_type, Some("T-4"));
+
+            let outcome = apply_goal_verdict(
+                &mut session,
+                super::super::goal_completion::TRIGGER,
+                met_reply(),
+                None,
+            );
+
+            assert_eq!(outcome, GoalVerificationApplyOutcome::Finalized);
+            assert_eq!(session.goal_status, Some(GoalStatus::Completed));
+            assert_eq!(session.runtime.state, SessionState::Idle, "{link_type:?}");
+            assert_eq!(card_finish_notices(&session), 1, "{link_type:?}");
+            let notice = session.messages.last().unwrap().content.content_text_only();
+            assert!(
+                notice.contains("T-4") && notice.contains("agent_finish"),
+                "{notice}"
+            );
+            assert_one_ordinary_wake(&Arc::new(AMutex::new(session))).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn passed_completion_tool_call_wakes_its_card_worker_after_the_verdict() {
+        let workspace = tempfile::tempdir().unwrap();
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![workspace.path().to_path_buf()];
+        let mut session = card_session(Some("task_agent"), Some("T-4"));
+        let goal_id = super::super::goal_role::current_base_goal(&session)
+            .unwrap()
+            .message_id;
+        let revision = super::super::goal_role::goal_revision(&session);
+        let mut result = ChatMessage::new("tool".into(), "verification_requested".into());
+        result.tool_call_id = "complete".into();
+        result.extra.insert(
+            super::super::goal_completion::REQUEST_KEY.into(),
+            json!({
+                "goal_id": goal_id, "revision": revision,
+                "report": {"summary": "Done", "report": "Verified work"},
+            }),
+        );
+        session.add_message(result);
+        let fork = GoalVerificationFork::capture(&session);
+        let session = Arc::new(AMutex::new(session));
+
+        let outcome = apply_goal_verdict_for_chat(
+            &app,
+            &session,
+            super::super::goal_completion::TRIGGER,
+            met_reply(),
+            fork,
+            PushMode::Append,
+            Some("complete"),
+        )
+        .await;
+
+        assert_eq!(outcome, GoalVerificationApplyOutcome::Finalized);
+        {
+            let live = session.lock().await;
+            assert_eq!(live.runtime.state, SessionState::Idle);
+            let after: Vec<String> = live
+                .messages
+                .iter()
+                .skip_while(|message| message.tool_call_id != "complete")
+                .skip(1)
+                .map(|message| match message.extra.get("event") {
+                    Some(event) => format!("{}@{}", event["subkind"], event["source"]),
+                    None => message.role.clone(),
+                })
+                .collect();
+            assert_eq!(
+                after,
+                [
+                    r#""goal_pursuit"@"chat.goal_verifier""#,
+                    r#""system_notice"@"chat.card_finish""#,
+                    "plain_text",
+                ]
+            );
+        }
+        assert_one_ordinary_wake(&session).await;
+    }
+
+    #[test]
+    fn other_passed_verdicts_keep_their_previous_session_state() {
+        let completion = super::super::goal_completion::TRIGGER;
+        let trace = super::super::trajectories::internal_trace_link_type("title_generation");
+        let mut ordinary = session_with_goal();
+        ordinary.goal_set_status(GoalStatus::Verifying);
+        let mut stopping = card_session(Some("task_agent"), Some("T-4"));
+        stopping.set_runtime_state(SessionState::ExecutingTools, None);
+        let mut asking = card_session(Some("task_agent"), Some("T-4"));
+        asking.set_runtime_state(SessionState::WaitingUserInput, None);
+        let worker = || card_session(Some("task_agent"), Some("T-4"));
+        let cases = [
+            (
+                "ordinary chat",
+                ordinary,
+                completion,
+                SessionState::Completed,
+            ),
+            (
+                "native subagent",
+                card_session(Some("subagent"), Some("T-4")),
+                completion,
+                SessionState::Completed,
+            ),
+            (
+                "delegate",
+                card_session(Some("delegate"), Some("T-4")),
+                completion,
+                SessionState::Completed,
+            ),
+            (
+                "internal trace",
+                card_session(Some(&trace), Some("T-4")),
+                completion,
+                SessionState::Completed,
+            ),
+            (
+                "worker without a card",
+                card_session(Some("task_agent"), None),
+                completion,
+                SessionState::Completed,
+            ),
+            (
+                "stop in the same step",
+                stopping,
+                completion,
+                SessionState::Completed,
+            ),
+            (
+                "question in the same step",
+                asking,
+                completion,
+                SessionState::Completed,
+            ),
+            (
+                "finished card",
+                worker(),
+                "agent_finish",
+                SessionState::Completed,
+            ),
+            (
+                "validated card",
+                worker(),
+                "validate_goal",
+                SessionState::Idle,
+            ),
+        ];
+        for (name, mut session, trigger, state) in cases {
+            let outcome = apply_goal_verdict(&mut session, trigger, met_reply(), None);
+
+            assert_eq!(outcome, GoalVerificationApplyOutcome::Finalized, "{name}");
+            assert_eq!(session.goal_status, Some(GoalStatus::Completed), "{name}");
+            assert_eq!(session.runtime.state, state, "{name}");
+            assert_eq!(card_finish_notices(&session), 0, "{name}");
+            assert!(session.delivery_wake_sources.is_empty(), "{name}");
+        }
     }
 
     #[test]

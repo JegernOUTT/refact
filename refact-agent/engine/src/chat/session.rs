@@ -4715,6 +4715,16 @@ impl ChatSession {
         Ok(projection)
     }
 
+    pub fn try_active_history_with_accepted_controls(&self) -> Result<Vec<ChatMessage>, String> {
+        let projection = self.try_accepted_control_projection()?;
+        let mut messages = refact_core::active_context::active_context(&self.messages)
+            .map_err(|error| error.to_string())?
+            .messages;
+        messages.retain(|message| Self::control_kind(message).is_none());
+        messages.extend(projection.messages);
+        Ok(messages)
+    }
+
     /// Legacy callers cannot return an error; retain the invalid boundary so
     /// fallible control readers still reject it rather than treating it as empty.
     pub fn accepted_control_projection(&self) -> ChatSession {
@@ -9654,6 +9664,42 @@ mod tests {
 
             session.rebuild_goal_projection_from_messages();
             assert_eq!(session.goal.as_ref().unwrap().events.len(), 2);
+        }
+
+        #[test]
+        fn active_history_with_accepted_controls_keeps_each_control_once() {
+            let mut session = make_session();
+            install(&mut session);
+            assert_eq!(session.messages.len(), 1);
+            let goal = session.messages[0].message_id.clone();
+            let mut user = ChatMessage::new("user".into(), "fix the card".into());
+            user.message_id = "user-turn".into();
+            let pursuit = pursuit_event(1_000);
+            let mut assistant = ChatMessage::new("assistant".into(), "verified".into());
+            assistant.message_id = "assistant-turn".into();
+            let mut queued =
+                crate::chat::internal_roles::goal_delta("test", json!({"seq": 1}), "queued delta");
+            queued.message_id = "queued-control".into();
+            let expected = [&user, &assistant]
+                .map(|message| message.message_id.clone())
+                .into_iter()
+                .chain([goal, pursuit.message_id.clone(), queued.message_id.clone()])
+                .collect::<Vec<_>>();
+            for message in [user, pursuit, assistant] {
+                session.add_message(message);
+            }
+            session.pending_deliveries.push_back(PendingDelivery::new(
+                vec![queued],
+                PushMode::WhenIdle,
+                "test",
+                false,
+            ));
+
+            let history = session.try_active_history_with_accepted_controls().unwrap();
+
+            refact_core::active_context::active_context(&history).unwrap();
+            let ids: Vec<String> = history.iter().map(|m| m.message_id.clone()).collect();
+            assert_eq!(ids, expected);
         }
     }
 

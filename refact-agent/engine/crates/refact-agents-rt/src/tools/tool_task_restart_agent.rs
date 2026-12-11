@@ -115,17 +115,7 @@ impl RestartRecovery {
                 return Err("Previous worker ID is occupied by an unbound live chat. Restart cannot stop or replace it, even with force; no changes were made.".into());
             }
             accepted_state = Some(Self::session_state(&session)?);
-            let projection = session.try_accepted_control_projection()?;
-            let mut messages = refact_core::active_context::active_context(&session.messages)
-                .map_err(|error| error.to_string())?
-                .messages;
-            messages.retain(|message| {
-                !matches!(message.role.as_str(), "goal" | "plan")
-                    && !message.extra.get("event").is_some_and(|event| {
-                        matches!(event["subkind"].as_str(), Some("goal_delta" | "plan_delta"))
-                    })
-            });
-            messages.extend(projection.messages);
+            let messages = session.try_active_history_with_accepted_controls()?;
             (
                 Some(session.thread.clone()),
                 messages,
@@ -2399,6 +2389,12 @@ mod tests {
             },
         );
         assert!(previous.goal_record_progress(137, true));
+        previous.add_message(event(
+            EventSubkind::GoalPursuit,
+            "chat.goal_verifier",
+            json!({"kind": "verification_gaps", "at_ms": 1, "gaps": ["missing test"]}),
+            "Goal verification found gaps:\nmissing test",
+        ));
         previous.runtime.interruption = Some(refact_chat_api::BoardInterruption {
             condition: "needs_fresh_admission".into(),
             expected: None,

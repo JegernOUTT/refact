@@ -1407,7 +1407,10 @@ impl Drop for RestoringMark {
     }
 }
 
-fn restorable_worker(meta: Option<TaskMeta>, link_type: Option<&str>) -> Option<TaskMeta> {
+pub(super) fn restorable_worker(
+    meta: Option<TaskMeta>,
+    link_type: Option<&str>,
+) -> Option<TaskMeta> {
     // Native subagents inherit task metadata; they are not the board worker.
     meta.filter(|meta| {
         matches!(meta.role.as_str(), "agent" | "agents")
