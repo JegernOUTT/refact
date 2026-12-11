@@ -1803,7 +1803,11 @@ mod tests {
                     .iter()
                     .zip(&opened)
                     .map(|((_, device, _), (_, target_id, _))| {
-                        read(&rt.find_tab(target_id).unwrap(), device)
+                        (
+                            read(&rt.find_tab(target_id).unwrap(), device),
+                            rt.tab_devices.get(target_id).cloned(),
+                            rt.legacy_tab_viewports.get(target_id).cloned(),
+                        )
                     })
                     .collect::<Vec<_>>()
             })
@@ -1818,10 +1822,16 @@ mod tests {
         }
         let after =
             reconnected.unwrap_or_else(|error| panic!("a live session must reattach: {error}"));
-        for (((tab_id, _, _), (_, _, expected)), after) in devices.iter().zip(&opened).zip(&after) {
+        for (((tab_id, _, _), (_, _, expected)), (after, device, recorded)) in
+            devices.iter().zip(&opened).zip(&after)
+        {
             assert_eq!(
                 after, expected,
                 "{tab_id}: Chrome drops a tab's emulation with its CDP session, so its device profile is replayed"
+            );
+            assert!(
+                device.is_some() && device == recorded,
+                "{tab_id}: the replayed tab keeps its per-tab device record ({device:?} vs {recorded:?})"
             );
         }
     }

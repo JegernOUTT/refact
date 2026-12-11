@@ -1188,11 +1188,24 @@ struct DocumentIdentity {
     frames: BTreeMap<String, String>,
 }
 
+/// A per-tab device survives reattachment only when it is a chrome-tool device whose exact
+/// viewport is recorded for replay. Project device emulation also overrides the user agent,
+/// which reconnect does not replay, so any other per-tab device refuses reattachment.
+fn reconnect_tab_devices_are_replayable(
+    tab_devices: &HashMap<String, ViewportState>,
+    legacy_tab_viewports: &HashMap<String, ViewportState>,
+) -> bool {
+    tab_devices
+        .iter()
+        .all(|(target_id, device)| legacy_tab_viewports.get(target_id) == Some(device))
+}
+
 fn reconnect_context_is_default(
     state: &ContextState,
     tab_devices: &HashMap<String, ViewportState>,
+    legacy_tab_viewports: &HashMap<String, ViewportState>,
 ) -> bool {
-    tab_devices.is_empty()
+    reconnect_tab_devices_are_replayable(tab_devices, legacy_tab_viewports)
         && state.viewport.is_none()
         && state.media.color_scheme.is_none()
         && state.media.reduced_motion.is_none()
@@ -1314,7 +1327,11 @@ impl BrowserRuntime {
             return Err("Reconnect refused: dirty context or session-bound clock/init scripts cannot be verified without replay".into());
         }
         if !self.cpu_throttled_tabs.is_empty()
-            || !reconnect_context_is_default(&self.context_state, &self.tab_devices)
+            || !reconnect_context_is_default(
+                &self.context_state,
+                &self.tab_devices,
+                &self.legacy_tab_viewports,
+            )
             || self.route_interception_enabled
             || !self.route_registry.is_empty()
             || self.coverage_manager.has_active_session()
@@ -1427,7 +1444,8 @@ impl BrowserRuntime {
         for (_, gate) in self.tab_gates.drain() {
             gate.retire();
         }
-        self.tab_devices.clear();
+        // Only replayable chrome-tool devices passed the gate; each is restored after its replay.
+        let mut replayed_devices = std::mem::take(&mut self.tab_devices);
         self.fetch_policies.clear();
         self.browser = connection;
         let epoch = self.ownership.connection.publish(self.browser.clone());
@@ -1490,6 +1508,9 @@ impl BrowserRuntime {
                 shell::install_tab(self, &tab)?;
                 self.apply_fetch_policy(&tab)?;
                 self.replay_launch_emulation(&tab)?;
+                if let Some(device) = replayed_devices.remove(tab.get_target_id()) {
+                    self.tab_devices.insert(tab.get_target_id().to_string(), device);
+                }
             }
             if verified
                 && !matches!((&baseline, &tab), (Some(before), Some(tab)) if document_identity(tab).is_ok_and(|after| after == *before))
@@ -4007,28 +4028,60 @@ mod tests {
     fn reconnect_context_policy_rejects_nondefault_configuration() {
         assert!(reconnect_context_is_default(
             &ContextState::default(),
+            &HashMap::new(),
             &HashMap::new()
         ));
         let mut state = ContextState::default();
         state.viewport = Some(ViewportState::default());
-        assert!(!reconnect_context_is_default(&state, &HashMap::new()));
+        assert!(!reconnect_context_is_default(&state, &HashMap::new(), &HashMap::new()));
         state = ContextState::default();
         state.offline = true;
-        assert!(!reconnect_context_is_default(&state, &HashMap::new()));
+        assert!(!reconnect_context_is_default(&state, &HashMap::new(), &HashMap::new()));
         state = ContextState::default();
         state.media.color_scheme = Some("dark".into());
-        assert!(!reconnect_context_is_default(&state, &HashMap::new()));
+        assert!(!reconnect_context_is_default(&state, &HashMap::new(), &HashMap::new()));
         state = ContextState::default();
         state.http_credentials = Some(("a".into(), "b".into()));
-        assert!(!reconnect_context_is_default(&state, &HashMap::new()));
+        assert!(!reconnect_context_is_default(&state, &HashMap::new(), &HashMap::new()));
     }
 
     #[test]
     fn reconnect_context_policy_refuses_per_tab_device_emulation() {
         let state = ContextState::default();
-        assert!(reconnect_context_is_default(&state, &HashMap::new()));
+        assert!(reconnect_context_is_default(&state, &HashMap::new(), &HashMap::new()));
         let devices = HashMap::from([("device-tab".into(), ViewportState::default())]);
-        assert!(!reconnect_context_is_default(&state, &devices));
+        assert!(!reconnect_context_is_default(&state, &devices, &HashMap::new()));
+    }
+
+    #[test]
+    fn reconnect_context_policy_accepts_only_exactly_recorded_chrome_tool_devices() {
+        let state = ContextState::default();
+        let phone = ViewportState {
+            width: 390,
+            height: 844,
+            device_scale_factor: 3.0,
+            is_mobile: true,
+            has_touch: false,
+        };
+        let devices = HashMap::from([("phone-tab".to_string(), phone.clone())]);
+        let recorded = HashMap::from([("phone-tab".to_string(), phone.clone())]);
+        assert!(reconnect_context_is_default(&state, &devices, &recorded));
+        let stale = HashMap::from([(
+            "phone-tab".to_string(),
+            ViewportState {
+                width: 768,
+                ..phone.clone()
+            },
+        )]);
+        assert!(!reconnect_context_is_default(&state, &devices, &stale));
+        let other_tab = HashMap::from([("other-tab".to_string(), phone.clone())]);
+        assert!(!reconnect_context_is_default(&state, &devices, &other_tab));
+        let mut project_device = devices.clone();
+        project_device.insert("project-tab".to_string(), phone);
+        assert!(!reconnect_context_is_default(&state, &project_device, &recorded));
+        let mut context = ContextState::default();
+        context.offline = true;
+        assert!(!reconnect_context_is_default(&context, &devices, &recorded));
     }
 
     #[test]
