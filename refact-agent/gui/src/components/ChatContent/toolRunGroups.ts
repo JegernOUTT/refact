@@ -36,6 +36,7 @@ import {
   type DisplayItem,
   type DisplayItemAssistant,
 } from "./ChatContentDisplayItems";
+import { peerMailOf } from "./PeerMailBubble/peerMail";
 
 type ToolRunCategory =
   | "edit"
@@ -757,7 +758,10 @@ function assistantPieces(item: DisplayItemAssistant): Piece[] {
 function isWorkCard(item: DisplayItem): boolean {
   switch (item.type) {
     case "event":
-      return item.event.subkind !== VERIFIER_REPORT_SUBKIND;
+      return (
+        item.event.subkind !== VERIFIER_REPORT_SUBKIND &&
+        peerMailOf(item.event) === null
+      );
     case "tool_job_result":
     case "context_files":
     case "diff_group":

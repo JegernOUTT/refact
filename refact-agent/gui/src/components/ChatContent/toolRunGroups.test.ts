@@ -24,6 +24,7 @@ import {
   type TranscriptDisplayItem,
 } from "./toolRunGroups";
 import { BuddyNotices, FoldedCards } from "./ToolRunGroups.stories";
+import { peerMailOf } from "./PeerMailBubble/peerMail";
 
 const NO_STATES: ReadonlyMap<string, ToolRunCallState> = new Map();
 
@@ -761,6 +762,127 @@ describe("groupToolRuns notices and cards", () => {
     ]);
     expect(runText(runOf(items))).toBe(
       "Edited 1 file +1 −1 · Read 1 file · Received 4 notices",
+    );
+  });
+});
+
+describe("groupToolRuns peer mail", () => {
+  function peerMail(
+    id: string,
+    mail: unknown = {
+      from_chat: "chat-7",
+      from_alias: "fern-27",
+      kind: "request",
+      request_id: "req-1",
+    },
+    source = "chat.mail",
+  ): EventMessage {
+    return notice(id, "[request from fern-27] please review the plan", {
+      source,
+      payload: { mail },
+    });
+  }
+
+  function keysOf(items: TranscriptDisplayItem[]): string[] {
+    return items.flatMap((item) =>
+      item.type === "tool_run"
+        ? item.members.map((member) => member.key)
+        : [item.key],
+    );
+  }
+
+  it("keeps real mail between tool runs as one standalone row", () => {
+    const before = [call("cat", { paths: "a.ts" }), call("tree")];
+    const after = [call("glob"), call("web")];
+    const messages = turn(
+      assistant("a1", "", before),
+      ...results(before),
+      peerMail("m1"),
+      assistant("a2", "", after),
+      ...results(after),
+      assistant("a3", "Done"),
+    );
+    const built = buildDisplayItems(messages, false);
+    const items = groupToolRuns(built);
+    expect(shape(items)).toEqual(["u1", "run[a1]", "m1", "run[a2]", "a3"]);
+    expect(keysOf(items).filter((key) => key === "m1")).toHaveLength(1);
+    const standalone = items[2];
+    expect(standalone).toBe(built.find((item) => item.key === "m1"));
+    expect(
+      standalone.type === "event" && peerMailOf(standalone.event)?.fromChat,
+    ).toBe("chat-7");
+    expect(runText(items[1] as DisplayItemToolRun)).toBe(
+      "Read 1 file · Searched 1×",
+    );
+    expect(runText(items[3] as DisplayItemToolRun)).toBe(
+      "Searched 1× · Browsed 1×",
+    );
+  });
+
+  it("splits notices after the final prose around real mail", () => {
+    const messages = turn(
+      assistant("a1", "Done"),
+      notice("e1", "Subagent finished"),
+      notice("e2", "Subagent stopped"),
+      peerMail("m1"),
+      notice("e3", "Process finished"),
+      notice("e4", "Lifecycle: bgagent-2 failed"),
+    );
+    expect(shape(group(messages))).toEqual([
+      "u1",
+      "a1",
+      "run[e1,e2]",
+      "m1",
+      "e3",
+      "e4",
+    ]);
+    const next: ChatMessages = [
+      ...messages,
+      { role: "user", content: "Thanks", message_id: "u2" },
+    ];
+    const items = group(next);
+    expect(shape(items)).toEqual([
+      "u1",
+      "a1",
+      "run[e1,e2]",
+      "m1",
+      "run[e3,e4]",
+      "u2",
+    ]);
+    expect(keysOf(items).filter((key) => key === "m1")).toHaveLength(1);
+  });
+
+  it.each<[string, EventMessage]>([
+    [
+      "mail-like ordinary text",
+      notice("x1", "[request from fern-27] please review the plan"),
+    ],
+    [
+      "mail payload from a wrong source",
+      peerMail("x1", undefined, "chat.mail.forged"),
+    ],
+    [
+      "mail without a sender",
+      peerMail("x1", { from_alias: "fern-27", kind: "request" }),
+    ],
+    ["mail with a blank sender", peerMail("x1", { from_chat: "  " })],
+    ["malformed mail payload", peerMail("x1", "from_chat: chat-7")],
+  ])("groups %s like an ordinary notice", (_, event) => {
+    expect(peerMailOf(event)).toBeNull();
+    const before = [call("cat", { paths: "a.ts" }), call("tree")];
+    const after = [call("glob"), call("web")];
+    const messages = turn(
+      assistant("a1", "", before),
+      ...results(before),
+      event,
+      assistant("a2", "", after),
+      ...results(after),
+      assistant("a3", "Done"),
+    );
+    const items = group(messages);
+    expect(shape(items)).toEqual(["u1", "run[a1,x1,a2]", "a3"]);
+    expect(runText(runOf(items))).toBe(
+      "Read 1 file · Searched 2× · Browsed 1× · Received 1 notice",
     );
   });
 });
