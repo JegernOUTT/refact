@@ -3,7 +3,7 @@ import {
   eventContentText,
   type EventMessage,
 } from "../../../services/refact/types";
-import { AgentDialogBubble, type AgentDialogMeta } from "../AgentDialog";
+import { AgentDialog, type AgentDialogMeta } from "../AgentDialog";
 import { peerMailBody, peerMailKindLabel, type PeerMail } from "./peerMail";
 
 export type PeerMailBubbleProps = {
@@ -24,7 +24,8 @@ export const PeerMailBubble: React.FC<PeerMailBubbleProps> = ({
   }
   if (mail.work !== null) meta.push({ label: "Work", value: mail.work });
   return (
-    <AgentDialogBubble
+    <AgentDialog
+      variant="bubble"
       ariaLabel={`${kind} from chat ${mail.fromAlias ?? mail.fromChat}`}
       direction="incoming"
       sender={{ id: mail.fromChat, name: mail.fromAlias, kind: "agent" }}

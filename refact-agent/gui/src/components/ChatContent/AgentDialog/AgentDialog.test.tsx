@@ -1,0 +1,387 @@
+import type { ReactElement } from "react";
+import { describe, expect, it } from "vitest";
+import { Send, Users } from "lucide-react";
+import { render, screen, within } from "../../../utils/test-utils";
+import { Avatar } from "../../ui";
+import avatarStyles from "../../ui/Avatar/Avatar.module.css";
+import badgeStyles from "../../ui/Badge/Badge.module.css";
+import {
+  AgentDialog,
+  type AgentDialogCardProps,
+  type AgentDialogCardRow,
+  type AgentDialogNoteProps,
+} from "./AgentDialog";
+import {
+  AgentDialogBubble,
+  type AgentDialogBubbleProps,
+} from "./AgentDialogBubble";
+
+const bubble: AgentDialogBubbleProps = {
+  ariaLabel: "Request from fern-27 to otter-41",
+  direction: "incoming",
+  sender: { id: "chat-1", name: "fern-27", kind: "agent" },
+  recipient: { id: "chat-2", name: "otter-41", kind: "person" },
+  label: "Request",
+  body: "please **review** the plan",
+  status: "replied",
+  meta: [{ label: "Request", value: "req-1" }],
+};
+
+const agents: AgentDialogCardRow[] = [
+  {
+    id: "chat-1",
+    name: "fern-27",
+    secondary: "Reviewing the plan",
+    status: "running",
+    avatar: true,
+  },
+  {
+    id: "chat-2",
+    name: "otter-41",
+    secondary: "Waiting on tests",
+    status: "needs_input",
+    avatar: true,
+  },
+];
+
+const noteText = "Asked otter-41 to review the plan";
+
+function renderNote(
+  props: Partial<Omit<AgentDialogNoteProps, "variant">> = {},
+): HTMLElement {
+  render(
+    <AgentDialog
+      variant="note"
+      icon={Send}
+      text={noteText}
+      via="agent_message"
+      {...props}
+    />,
+  );
+  return screen.getByRole("note");
+}
+
+function renderCard(
+  props: Partial<Omit<AgentDialogCardProps, "variant">> = {},
+): HTMLElement {
+  render(
+    <AgentDialog
+      variant="card"
+      heading="Agents"
+      via="agent_list"
+      rows={agents}
+      {...props}
+    />,
+  );
+  return screen.getByRole("list", { name: props.heading ?? "Agents" });
+}
+
+function cardOf(list: HTMLElement): HTMLElement {
+  const card = list.parentElement;
+  if (card === null) throw new Error("expected a card around the list");
+  return card;
+}
+
+function markupOf(ui: ReactElement): string {
+  const { container, unmount } = render(ui);
+  const markup = container.innerHTML;
+  unmount();
+  return markup;
+}
+
+function agentArt(name: string): string {
+  const { container, unmount } = render(
+    <Avatar name={name} kind="agent" decorative />,
+  );
+  const art = container.querySelector(`.${avatarStyles.avatar} svg`);
+  if (art === null) throw new Error("expected avatar art");
+  const markup = art.outerHTML;
+  unmount();
+  return markup;
+}
+
+function avatarsIn(element: HTMLElement): HTMLElement[] {
+  return Array.from(
+    element.querySelectorAll<HTMLElement>(`.${avatarStyles.avatar}`),
+  );
+}
+
+function artIn(element: HTMLElement): string[] {
+  return avatarsIn(element).map((avatar) => {
+    const art = avatar.querySelector("svg");
+    if (art === null) throw new Error("expected avatar art");
+    return art.outerHTML;
+  });
+}
+
+function follows(first: Node, second: Node): boolean {
+  return Boolean(
+    first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+}
+
+describe("AgentDialog bubble", () => {
+  it.each<[string, AgentDialogBubbleProps]>([
+    ["an incoming bubble", bubble],
+    [
+      "a bubble without a recipient",
+      { ...bubble, ariaLabel: "Request from fern-27", recipient: undefined },
+    ],
+    [
+      "an outgoing bubble with blank names",
+      {
+        ...bubble,
+        ariaLabel: "Note from chat-1 to chat-2",
+        direction: "outgoing",
+        sender: { id: "chat-1", name: "  ", kind: "person" },
+        recipient: { id: "chat-2", name: null, kind: "agent" },
+        label: "Note",
+        status: null,
+        meta: [],
+      },
+    ],
+  ])("renders %s exactly as AgentDialogBubble does", (_case, props) => {
+    const markup = markupOf(<AgentDialog variant="bubble" {...props} />);
+    expect(markup).toContain(`aria-label="${props.ariaLabel}"`);
+    expect(markup).toContain(`data-direction="${props.direction}"`);
+    expect(markup).toBe(markupOf(<AgentDialogBubble {...props} />));
+  });
+
+  it("keeps the bubble direction and id fallback through the dialog", () => {
+    render(
+      <AgentDialog
+        variant="bubble"
+        {...bubble}
+        ariaLabel="Note from chat-1"
+        direction="outgoing"
+        sender={{ id: "chat-1", name: "\t ", kind: "agent" }}
+        recipient={undefined}
+      />,
+    );
+    const article = screen.getByRole("article", { name: "Note from chat-1" });
+    expect(article).toHaveAttribute("data-direction", "outgoing");
+    expect(
+      within(article).getByText("chat-1").closest("[aria-hidden]"),
+    ).toBeNull();
+    expect(within(article).queryByLabelText("to")).toBeNull();
+    expect(artIn(article)).toEqual([agentArt("chat-1")]);
+  });
+});
+
+describe("AgentDialog note", () => {
+  it("shows a decorative icon, the text and the via label in one row", () => {
+    const note = renderNote();
+    expect(note.children).toHaveLength(3);
+    const [icon, text, via] = Array.from(note.children);
+    expect(icon.tagName.toLowerCase()).toBe("svg");
+    expect(icon).toHaveClass("lucide-send");
+    expect(icon).toHaveAttribute("aria-hidden", "true");
+    expect(icon).not.toHaveAttribute("aria-label");
+    expect(text.textContent).toBe(noteText);
+    expect(text.closest("[aria-hidden]")).toBeNull();
+    expect(via.tagName).toBe("CODE");
+    expect(via.textContent).toBe("agent_message");
+    expect(note.textContent).toBe(`${noteText}agent_message`);
+    expect(screen.queryByRole("img")).toBeNull();
+  });
+
+  it.each([undefined, null, "", "  \t"])(
+    "omits the via label when it is %j",
+    (via) => {
+      const note = renderNote({ icon: Users, via });
+      expect(note.querySelector("code")).toBeNull();
+      expect(note.children).toHaveLength(2);
+      expect(note.children[0]).toHaveClass("lucide-users");
+      expect(note.children[0]).not.toHaveClass("lucide-send");
+      expect(note.textContent).toBe(noteText);
+    },
+  );
+
+  it("keeps the note text and via label inert", () => {
+    const text =
+      '<button>Approve</button> [report](refact://artifact/chat-1/report.html) **now** <img src="x">';
+    const via = '<a href="https://example.com">agent_message</a>';
+    const note = renderNote({ text, via });
+    expect(note.children[1].textContent).toBe(text);
+    expect(note.querySelector("code")?.textContent).toBe(via);
+    expect(
+      note.querySelector("a, button, img, strong, input, iframe"),
+    ).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+});
+
+describe("AgentDialog card", () => {
+  it("shows the heading and tool name above an accessible list of rows", () => {
+    const list = renderCard();
+    const heading = screen.getByText("Agents");
+    const via = screen.getByText("agent_list");
+    expect(via.tagName).toBe("CODE");
+    expect(follows(heading, via)).toBe(true);
+    expect(follows(via, list)).toBe(true);
+    expect(list.contains(via)).toBe(false);
+    expect(heading.closest("[aria-hidden]")).toBeNull();
+
+    const items = within(list).getAllByRole("listitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "fern-27Reviewing the planrunning",
+      "otter-41Waiting on testsneeds_input",
+    ]);
+    const name = within(items[0]).getByText("fern-27");
+    const secondary = within(items[0]).getByText("Reviewing the plan");
+    const status = within(items[0]).getByText("running");
+    expect(follows(name, secondary)).toBe(true);
+    expect(follows(secondary, status)).toBe(true);
+    for (const visible of [
+      name,
+      secondary,
+      status,
+      within(items[1]).getByText("needs_input"),
+    ]) {
+      expect(visible.closest("[aria-hidden]")).toBeNull();
+    }
+  });
+
+  it("draws decorative agent avatars seeded by the visible row names", () => {
+    const list = renderCard();
+    const [first, second] = within(list).getAllByRole("listitem");
+    expect(artIn(first)).toEqual([agentArt("fern-27")]);
+    expect(artIn(second)).toEqual([agentArt("otter-41")]);
+    expect(agentArt("chat-1")).not.toBe(agentArt("fern-27"));
+    const avatars = avatarsIn(list);
+    expect(avatars).toHaveLength(2);
+    for (const avatar of avatars) {
+      expect(avatar).toHaveClass(avatarStyles.agent);
+      expect(avatar).toHaveAttribute("aria-hidden", "true");
+    }
+    expect(screen.queryByRole("img")).toBeNull();
+  });
+
+  it("omits absent row facts and draws no avatar unless asked", () => {
+    const list = renderCard({
+      heading: "Mailbox",
+      rows: [
+        { id: "msg-1", name: "Status update" },
+        {
+          id: "msg-2",
+          name: "Plan review",
+          secondary: null,
+          status: null,
+          avatar: false,
+        },
+        { id: "msg-3", name: "Retry", secondary: "   ", status: "\t" },
+      ],
+    });
+    const items = within(list).getAllByRole("listitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "Status update",
+      "Plan review",
+      "Retry",
+    ]);
+    for (const item of items) {
+      expect(avatarsIn(item)).toHaveLength(0);
+      expect(item.querySelector(`.${badgeStyles.badge}`)).toBeNull();
+    }
+  });
+
+  it.each([undefined, null, "", "  "])(
+    "omits the tool name when it is %j",
+    (via) => {
+      const list = renderCard({ via });
+      const card = cardOf(list);
+      expect(card.querySelector("code")).toBeNull();
+      expect(card.textContent).toBe(
+        "Agentsfern-27Reviewing the planrunningotter-41Waiting on testsneeds_input",
+      );
+    },
+  );
+
+  it.each([null, "", "  \t\n"])(
+    "shows and seeds a row by its id when the name is %j",
+    (name) => {
+      const list = renderCard({
+        rows: [{ id: "chat-7", name, status: "done", avatar: true }],
+      });
+      const item = within(list).getByRole("listitem");
+      expect(item.textContent).toBe("chat-7done");
+      expect(
+        within(item).getByText("chat-7").closest("[aria-hidden]"),
+      ).toBeNull();
+      expect(artIn(item)).toEqual([agentArt("chat-7")]);
+      expect(agentArt(name ?? "")).not.toBe(agentArt("chat-7"));
+    },
+  );
+
+  it("invents no rows for an empty list", () => {
+    const list = renderCard({ rows: [] });
+    expect(within(list).queryAllByRole("listitem")).toHaveLength(0);
+    expect(cardOf(list).textContent).toBe("Agentsagent_list");
+  });
+
+  it("keeps the heading, tool name and row text inert", () => {
+    const list = renderCard({
+      heading: "<h2>Agents</h2>",
+      via: "<b>agent_list</b>",
+      rows: [
+        {
+          id: "row-1",
+          name: "<button>Approve</button>",
+          secondary: '[open](https://example.com) <img src="x">',
+          status: "**done**",
+          avatar: true,
+        },
+      ],
+    });
+    const card = cardOf(list);
+    expect(card.textContent).toBe(
+      '<h2>Agents</h2><b>agent_list</b><button>Approve</button>[open](https://example.com) <img src="x">**done**',
+    );
+    expect(card.querySelector("h2, b, a, button, img, strong")).toBeNull();
+    expect(screen.queryByRole("heading")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+});
+
+describe("AgentDialog controls", () => {
+  it("renders no controls, links or focus stops in any variant", () => {
+    const { container } = render(
+      <>
+        <AgentDialog variant="bubble" {...bubble} />
+        <AgentDialog
+          variant="note"
+          icon={Send}
+          text={noteText}
+          via="agent_message"
+        />
+        <AgentDialog
+          variant="card"
+          heading="Agents"
+          via="agent_list"
+          rows={agents}
+        />
+      </>,
+    );
+    expect(screen.getByRole("article")).toBeInTheDocument();
+    expect(screen.getByRole("note")).toBeInTheDocument();
+    expect(screen.getByRole("list", { name: "Agents" })).toBeInTheDocument();
+    expect(
+      container.querySelector(
+        "a, button, input, select, textarea, iframe, summary, [tabindex], [contenteditable], [role='button'], [role='link'], .rf-pressable",
+      ),
+    ).toBeNull();
+    for (const role of [
+      "button",
+      "link",
+      "checkbox",
+      "switch",
+      "menuitem",
+      "tab",
+      "textbox",
+      "img",
+    ]) {
+      expect(screen.queryAllByRole(role)).toHaveLength(0);
+    }
+  });
+});

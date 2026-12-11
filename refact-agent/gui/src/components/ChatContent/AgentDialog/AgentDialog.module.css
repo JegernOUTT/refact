@@ -1,0 +1,69 @@
+.note {
+  display: flex;
+  align-items: center;
+  gap: var(--rf-space-2);
+  min-width: 0;
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-2);
+  line-height: var(--rf-line-2);
+}
+
+.text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.via {
+  min-width: 0;
+  padding: 0 var(--rf-space-1);
+  color: var(--rf-color-muted);
+  font-family: var(--rf-font-mono);
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+  overflow-wrap: anywhere;
+  background: var(--rf-surface-2);
+  border-radius: var(--rf-radius-chip);
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rf-space-1);
+  width: fit-content;
+  min-width: 0;
+  max-width: calc(100% - var(--rf-space-6));
+  padding: var(--rf-space-2) var(--rf-space-3);
+  background: var(--rf-surface-glass);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-card);
+  box-shadow: var(--rf-elev-panel);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: var(--rf-space-2);
+  min-width: 0;
+  color: var(--rf-color-fg);
+}
+
+.heading {
+  min-width: 0;
+  font-weight: var(--rf-weight-semibold);
+  overflow-wrap: anywhere;
+}
+
+.rows {
+  --rf-row-pad: var(--rf-space-1) 0;
+
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.item {
+  min-width: 0;
+}
