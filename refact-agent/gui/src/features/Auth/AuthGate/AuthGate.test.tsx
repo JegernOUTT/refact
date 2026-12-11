@@ -941,3 +941,149 @@ describe("AuthGate link cancellation", () => {
     expect(reset.signal.aborted).toBe(true);
   });
 });
+
+describe("AuthGate link loader failures", () => {
+  const FAILURES: [
+    string,
+    "return" | "throw",
+    (code: string) => Promise<never>,
+  ][] = [
+    [
+      "rejects",
+      "return",
+      (code) => Promise.reject(new Error(`Link ${code} failed: ${TOKEN}`)),
+    ],
+    [
+      "throws before returning a promise",
+      "throw",
+      (code) => {
+        throw new Error(`Link ${code} failed: ${TOKEN}`);
+      },
+    ],
+  ];
+
+  it.each(FAILURES)(
+    "shows the fixed invite retry screen when the loader %s, then retries only when asked",
+    async (_failure, result, fail) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const printed = watchConsole();
+      const gate = setup(`/#/invite/${CODE}`);
+      gate.invites.load.mockImplementationOnce(fail);
+
+      whoamiCall(0).reply(wire(USER));
+
+      const alert = await screen.findByRole("alert");
+      expect(
+        gate.invites.load.mock.results.map(({ type }) => type),
+      ).toStrictEqual([result]);
+      expect(alert.textContent).toBe(`${INVITE_FAILED}Try again`);
+      expect(screen.queryByText(CHECKING_INVITE)).not.toBeInTheDocument();
+      expect(screen.queryByRole("form")).not.toBeInTheDocument();
+      expect(document.body).not.toHaveTextContent("alice");
+      expect(document.documentElement.outerHTML).not.toContain(TOKEN);
+      expect(document.documentElement.outerHTML).not.toContain(CODE);
+      expect(gate.log).toStrictEqual([]);
+      await vi.advanceTimersByTimeAsync(TEN_MINUTES);
+      expect(gate.invites.load).toHaveBeenCalledTimes(1);
+      vi.useRealTimers();
+
+      await userEvent
+        .setup()
+        .click(within(alert).getByRole("button", { name: "Try again" }));
+
+      expect(screen.getByText(CHECKING_INVITE)).toBeInTheDocument();
+      expect(gate.invites.load.mock.calls.map(([code]) => code)).toStrictEqual([
+        CODE,
+        CODE,
+      ]);
+      loaderCall(gate.invites.calls, 0).resolve(READY_USER_INVITE);
+      expect(
+        await screen.findByRole("form", { name: JOIN_FORM }),
+      ).toHaveAttribute("action", `v1/auth/invite/${CODE}`);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(gate.log).toStrictEqual([]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(printed()).not.toContain(TOKEN);
+    },
+  );
+
+  it.each(FAILURES)(
+    "shows the fixed reset retry screen when the loader %s, then retries only when asked",
+    async (_failure, result, fail) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const printed = watchConsole();
+      const gate = setup(`/#/reset/${CODE}`);
+      gate.resets.load.mockImplementationOnce(fail);
+
+      whoamiCall(0).reply(wire(USER));
+
+      const alert = await screen.findByRole("alert");
+      expect(
+        gate.resets.load.mock.results.map(({ type }) => type),
+      ).toStrictEqual([result]);
+      expect(alert.textContent).toBe(`${RESET_FAILED}Try again`);
+      expect(screen.queryByText(CHECKING_RESET)).not.toBeInTheDocument();
+      expect(screen.queryByRole("form")).not.toBeInTheDocument();
+      expect(document.body).not.toHaveTextContent("alice");
+      expect(document.documentElement.outerHTML).not.toContain(TOKEN);
+      expect(document.documentElement.outerHTML).not.toContain(CODE);
+      expect(gate.log).toStrictEqual([]);
+      await vi.advanceTimersByTimeAsync(TEN_MINUTES);
+      expect(gate.resets.load).toHaveBeenCalledTimes(1);
+      vi.useRealTimers();
+
+      await userEvent
+        .setup()
+        .click(within(alert).getByRole("button", { name: "Try again" }));
+
+      expect(screen.getByText(CHECKING_RESET)).toBeInTheDocument();
+      expect(gate.resets.load.mock.calls.map(([code]) => code)).toStrictEqual([
+        CODE,
+        CODE,
+      ]);
+      loaderCall(gate.resets.calls, 0).resolve({
+        status: "ready",
+        account: "alice",
+      });
+      expect(
+        await screen.findByRole("form", { name: RESET_FORM }),
+      ).toHaveAttribute("action", `v1/auth/reset/${CODE}`);
+      expect(document.body).toHaveTextContent("for alice");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(gate.log).toStrictEqual([]);
+      expect(gate.invites.load).not.toHaveBeenCalled();
+      expect(printed()).not.toContain(TOKEN);
+    },
+  );
+
+  it("ignores a throw from the link check that StrictMode discarded", async () => {
+    const printed = watchConsole();
+    const gate = gateFixture(`/#/invite/${CODE}`);
+    gate.invites.load.mockImplementationOnce((code) => {
+      throw new Error(`Link ${code} failed: ${TOKEN}`);
+    });
+    render(<StrictMode>{gate.element}</StrictMode>);
+
+    whoamiCall(1).reply(wire(USER));
+
+    expect(await screen.findByText(CHECKING_INVITE)).toBeInTheDocument();
+    await waitFor(() => expect(gate.invites.load).toHaveBeenCalledTimes(2));
+    expect(
+      gate.invites.load.mock.results.map(({ type }) => type),
+    ).toStrictEqual(["throw", "return"]);
+    const live = loaderCall(gate.invites.calls, 0);
+    expect(live.signal.aborted).toBe(false);
+    await settle();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByText(CHECKING_INVITE)).toBeInTheDocument();
+
+    live.resolve(READY_USER_INVITE);
+
+    expect(
+      await screen.findByRole("form", { name: JOIN_FORM }),
+    ).toHaveAttribute("action", `v1/auth/invite/${CODE}`);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(gate.log).toStrictEqual([]);
+    expect(printed()).not.toContain(TOKEN);
+  });
+});

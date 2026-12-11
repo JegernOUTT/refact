@@ -83,7 +83,9 @@ function useLatest<T>(query: Query<T>): [Latest<T>, () => void] {
         setSettled({ attempt, query, outcome });
       }
     };
-    void query(controller.signal).then(
+    void new Promise<T>((resolve) => {
+      resolve(query(controller.signal));
+    }).then(
       (value) => settle({ ok: true, value }),
       () => settle({ ok: false }),
     );
