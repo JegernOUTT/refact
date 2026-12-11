@@ -2235,13 +2235,13 @@ async fn run_full_soak_workload(
     for sample_index in 0..options.warmup_samples {
         for optimized in full_soak_variant_order(sample_index) {
             let sample = run_full_soak_sample(workload, optimized).await?;
-            assert_full_soak_invariants(&sample.counters, &sample.subsystems)?;
+            assert_full_soak_sample(&sample, optimized, "warmup sample", sample_index)?;
         }
     }
     for sample_index in 0..options.measured_samples {
         for optimized in full_soak_variant_order(sample_index) {
             let sample = run_full_soak_sample(workload, optimized).await?;
-            assert_full_soak_invariants(&sample.counters, &sample.subsystems)?;
+            assert_full_soak_sample(&sample, optimized, "sample", sample_index)?;
             if optimized {
                 optimized_samples.push(sample);
             } else {
@@ -2255,6 +2255,23 @@ async fn run_full_soak_workload(
             aggregate_full_soak_variant("legacy", &legacy_samples)?,
             aggregate_full_soak_variant("optimized", &optimized_samples)?,
         ],
+    })
+}
+
+/// The sample's invariants, failing with the variant, the sample and the components of any terminal
+/// operation failure, so a broken soak says which run broke what.
+fn assert_full_soak_sample(
+    sample: &FullSoakSample,
+    optimized: bool,
+    phase: &str,
+    sample_index: usize,
+) -> Result<(), String> {
+    assert_full_soak_invariants(&sample.counters, &sample.subsystems).map_err(|error| {
+        let variant = if optimized { "optimized" } else { "legacy" };
+        format!(
+            "{variant} {phase} {sample_index}: {error}; terminal operation failure components {:?}",
+            sample.terminal_failure_components
+        )
     })
 }
 
@@ -2279,6 +2296,7 @@ struct FullSoakSample {
     sse_serialize_us: Vec<u64>,
     sse_emit_us: Vec<u64>,
     process: FullSoakProcessMetrics,
+    terminal_failure_components: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2630,6 +2648,7 @@ async fn measure_full_soak_sample(
             sse_emit_us
         },
         process: process_sampler.finish()?,
+        terminal_failure_components: terminal_operation_failure_components(&events),
     };
     Ok(sample)
 }
@@ -2766,16 +2785,43 @@ pub fn assert_full_soak_invariants(
             "full soak fixture did not start every required subsystem: {subsystems:?}"
         ));
     }
-    if counters.stream_deltas == 0
-        || counters.tool_calls == 0
-        || counters.trajectory_files == 0
-        || counters.sse_events == 0
-        || counters.exec_registry_entries == 0
-        || counters.errors != 0
-    {
-        return Err(
-            "full soak fixture did not preserve chat, tool, SSE, or restore invariants".to_string(),
-        );
+    let broken = [
+        ("stream_deltas == 0", counters.stream_deltas == 0),
+        ("tool_calls == 0", counters.tool_calls == 0),
+        ("trajectory_files == 0", counters.trajectory_files == 0),
+        ("sse_events == 0", counters.sse_events == 0),
+        (
+            "exec_registry_entries == 0",
+            counters.exec_registry_entries == 0,
+        ),
+        ("errors != 0", counters.errors != 0),
+    ]
+    .into_iter()
+    .filter_map(|(name, broken)| broken.then_some(name))
+    .collect::<Vec<_>>();
+    if !broken.is_empty() {
+        // `errors` is terminal operation failures + ordering errors + restore errors; see
+        // `measure_full_soak_sample`.
+        let terminal_failures = counters
+            .errors
+            .saturating_sub(counters.ordering_errors)
+            .saturating_sub(counters.restore_errors);
+        return Err(format!(
+            "full soak fixture did not preserve chat, tool, SSE, or restore invariants: {}; \
+             stream_deltas={} tool_calls={} trajectory_files={} sse_events={} \
+             exec_registry_entries={} errors={} (terminal operation failures {}, \
+             ordering_errors {}, restore_errors {}); counters {counters:?}",
+            broken.join(", "),
+            counters.stream_deltas,
+            counters.tool_calls,
+            counters.trajectory_files,
+            counters.sse_events,
+            counters.exec_registry_entries,
+            counters.errors,
+            terminal_failures,
+            counters.ordering_errors,
+            counters.restore_errors,
+        ));
     }
     Ok(())
 }
@@ -4096,6 +4142,10 @@ fn elapsed_for(events: &[PerfEvent], component: PerfComponent) -> u64 {
 }
 
 fn terminal_operation_failures(events: &[PerfEvent]) -> u64 {
+    terminal_operation_failure_components(events).len() as u64
+}
+
+fn terminal_operation_failure_components(events: &[PerfEvent]) -> Vec<&'static str> {
     events
         .iter()
         .filter(|event| event.outcome == "failure")
@@ -4109,7 +4159,8 @@ fn terminal_operation_failures(events: &[PerfEvent]) -> u64 {
                     | "tool.catalog_build"
             )
         })
-        .count() as u64
+        .map(|event| event.component)
+        .collect()
 }
 
 fn deterministic_payload(seed: u64, bytes: usize) -> Vec<u8> {
