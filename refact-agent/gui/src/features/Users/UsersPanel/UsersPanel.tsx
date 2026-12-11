@@ -210,22 +210,24 @@ function accountColumns(
       cell: (account) => {
         const lockReason = roleLockReason(account, selfId);
         return (
-          <Select
-            disabled={lockReason !== null}
-            value={account.role}
-            onValueChange={(next) => {
-              if (isUserRole(next)) props.onChangeRole(account.id, next);
-            }}
-          >
-            <Select.Trigger
-              aria-label={`Role for ${account.username}`}
-              title={lockReason ?? undefined}
-            />
-            <Select.Content>
-              <Select.Item value="admin">{ROLE_LABEL.admin}</Select.Item>
-              <Select.Item value="user">{ROLE_LABEL.user}</Select.Item>
-            </Select.Content>
-          </Select>
+          <span className={styles.role}>
+            <Select
+              disabled={lockReason !== null}
+              value={account.role}
+              onValueChange={(next) => {
+                if (isUserRole(next)) props.onChangeRole(account.id, next);
+              }}
+            >
+              <Select.Trigger aria-label={`Role for ${account.username}`} />
+              <Select.Content>
+                <Select.Item value="admin">{ROLE_LABEL.admin}</Select.Item>
+                <Select.Item value="user">{ROLE_LABEL.user}</Select.Item>
+              </Select.Content>
+            </Select>
+            {lockReason ? (
+              <span className={styles.muted}>{lockReason}</span>
+            ) : null}
+          </span>
         );
       },
     },
@@ -332,11 +334,13 @@ function InviteList({
           <li className={styles.invite} key={invite.id}>
             <Icon icon={Link} tone="muted" />
             <span className={styles.inviteCopy}>
-              <span className={styles.inviteTitle}>{title}</span>
+              <span className={styles.inviteTitle}>
+                {title} <span className={styles.inviteId}>{invite.id}</span>
+              </span>
               <span className={styles.muted}>{meta}</span>
             </span>
             <Button
-              aria-label={`Revoke ${title.toLowerCase()}: ${meta}`}
+              aria-label={`Revoke ${title.toLowerCase()} ${invite.id}`}
               onClick={() => onRevokeInvite(invite.id)}
               size="sm"
             >

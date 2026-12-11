@@ -153,6 +153,14 @@ function rowFor(username: string): HTMLElement {
   return row;
 }
 
+function roleCell(username: string): HTMLElement {
+  const cell = within(rowFor(username))
+    .getByRole("combobox", { name: `Role for ${username}` })
+    .closest("td");
+  if (!cell) throw new Error(`No role cell for ${username}`);
+  return cell;
+}
+
 function actionsButton(username: string) {
   return within(rowFor(username)).getByRole("button", {
     name: `More actions for ${username}`,
@@ -231,15 +239,25 @@ describe("UsersPanel", () => {
       day: "numeric",
     });
     expect(expires).toContain("17");
-    expect(
-      within(invites)
-        .getAllByRole("button")
-        .map((button) => button.getAttribute("aria-label")),
-    ).toEqual([
-      `Revoke user invite: 2 chats · Single use · Expires ${expires}`,
-      "Revoke admin invite: Everything · 3 of 10 used · Never expires",
-      "Revoke user invite: Access unknown · Uses unknown · Expiry unknown",
-    ]);
+    const inviteRows = within(invites).getAllByRole("listitem");
+    expect(inviteRows).toHaveLength(3);
+    [
+      ["User invite", "inv_7q2m", `2 chats · Single use · Expires ${expires}`],
+      ["Admin invite", "inv_9ftb", "Everything · 3 of 10 used · Never expires"],
+      [
+        "User invite",
+        "inv_k3mx",
+        "Access unknown · Uses unknown · Expiry unknown",
+      ],
+    ].forEach(([title, id, meta], index) => {
+      const row = within(inviteRows[index]);
+      expect(row.getByText(title)).toBeInTheDocument();
+      expect(row.getByText(id)).toBeInTheDocument();
+      expect(row.getByText(meta)).toBeInTheDocument();
+      expect(row.getByRole("button")).toHaveAccessibleName(
+        `Revoke ${title.toLowerCase()} ${id}`,
+      );
+    });
     expect(screen.queryByRole("button", { name: /copy/i })).toBeNull();
     expectNoCalls(handlers);
   });
@@ -286,6 +304,56 @@ describe("UsersPanel", () => {
     }
     expect(handlers.onChangeRole).not.toHaveBeenCalled();
     expect(handlers.onRequestDisable).not.toHaveBeenCalled();
+  });
+
+  it("tells otherwise identical invites apart by their management id", async () => {
+    const terms: Omit<InviteSummary, "id"> = {
+      role: "user",
+      access: { kind: "selected", chats: 2, tasks: 0 },
+      uses: { used: 0, limit: 1 },
+      expiresAt: EXPIRES,
+    };
+    const { handlers, user } = renderPanel({
+      state: {
+        ...ON_STATE,
+        invites: [
+          { ...terms, id: "inv_a7k2" },
+          { ...terms, id: "inv_p9w4" },
+        ],
+      },
+    });
+
+    const invites = screen.getByRole("region", { name: "Invite links" });
+    const rows = within(invites).getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    const [first, second] = rows;
+    const expires = new Date(EXPIRES).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+    });
+    for (const row of [first, second]) {
+      expect(within(row).getByText("User invite")).toBeInTheDocument();
+      expect(
+        within(row).getByText(`2 chats · Single use · Expires ${expires}`),
+      ).toBeInTheDocument();
+    }
+    expect(within(first).getByText("inv_a7k2")).toBeInTheDocument();
+    expect(within(first).queryByText("inv_p9w4")).toBeNull();
+    expect(within(second).getByText("inv_p9w4")).toBeInTheDocument();
+    expect(within(second).queryByText("inv_a7k2")).toBeNull();
+    expect(within(first).getByRole("button")).toHaveAccessibleName(
+      "Revoke user invite inv_a7k2",
+    );
+    expect(within(second).getByRole("button")).toHaveAccessibleName(
+      "Revoke user invite inv_p9w4",
+    );
+    expect(within(invites).queryByRole("link")).toBeNull();
+    expect(invites).not.toHaveTextContent(/https?:|#\//);
+
+    within(second).getByRole("button").focus();
+    await user.keyboard("{Enter}");
+    expect(handlers.onRevokeInvite).toHaveBeenCalledOnce();
+    expect(handlers.onRevokeInvite).toHaveBeenCalledWith("inv_p9w4");
   });
 
   it("requests a role change by id without flipping the role before the server answers", async () => {
@@ -338,7 +406,10 @@ describe("UsersPanel", () => {
       name: "Role for olga",
     });
     expect(ownRole).toBeDisabled();
-    expect(ownRole).toHaveAttribute("title", "You can’t change your own role");
+    expect(ownRole).not.toHaveAttribute("title");
+    expect(
+      within(roleCell("olga")).getByText("You can’t change your own role"),
+    ).toBeInTheDocument();
     await user.click(ownRole);
     expect(screen.queryByRole("option")).toBeNull();
 
@@ -353,6 +424,7 @@ describe("UsersPanel", () => {
         name: "Role for dmitry",
       }),
     ).toBeEnabled();
+    expect(roleCell("dmitry")).toHaveTextContent(/^User$/);
     await user.click(actionsButton("dmitry"));
     expect(
       screen.getAllByRole("menuitem").map((item) => item.textContent),
@@ -377,7 +449,10 @@ describe("UsersPanel", () => {
       name: "Role for svakhreev",
     });
     expect(ownerRole).toBeDisabled();
-    expect(ownerRole).toHaveAttribute("title", "The owner is always an admin");
+    expect(ownerRole).not.toHaveAttribute("title");
+    expect(
+      within(roleCell("svakhreev")).getByText("The owner is always an admin"),
+    ).toBeInTheDocument();
     await user.click(actionsButton("svakhreev"));
     expect(
       screen.getAllByRole("menuitem").map((item) => item.textContent),
@@ -391,6 +466,7 @@ describe("UsersPanel", () => {
     expect(
       within(rowFor("owner")).getByRole("combobox", { name: "Role for owner" }),
     ).toBeEnabled();
+    expect(roleCell("owner")).toHaveTextContent(/^User$/);
     await user.click(actionsButton("owner"));
     expect(
       screen.getByRole("menuitem", { name: "Remove owner…" }),
@@ -417,10 +493,12 @@ describe("UsersPanel", () => {
       name: "Role for maria.k",
     });
     expect(role).toBeDisabled();
-    expect(role).toHaveAttribute(
-      "title",
-      "Role changes aren’t available for this account",
-    );
+    expect(role).not.toHaveAttribute("title");
+    expect(
+      within(roleCell("maria.k")).getByText(
+        "Role changes aren’t available for this account",
+      ),
+    ).toBeInTheDocument();
     await user.click(role);
     expect(screen.queryByRole("option")).toBeNull();
     expect(within(row).getByText("3 chats, 1 task")).toBeInTheDocument();
