@@ -1945,7 +1945,7 @@ mod bound_child_scope_tests {
     async fn stateless_child_prompt_uses_parent_project_when_active_workspace_is_elsewhere() {
         let (_gcx, app, _, project_a) = super::super::tests::app_with_parent_session("bound-child-parent").await;
         let project_b = tempfile::tempdir().unwrap();
-        let b_root = project_b.path().canonicalize().unwrap();
+        let b_root = dunce::canonicalize(project_b.path()).unwrap();
         *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![project_b.path().to_path_buf()];
         let request = super::super::tests::subagent_spawn_request("bound-child-parent", "src/a.rs");
         let scope = parent_mode_scope(&app, "bound-child-parent").await.unwrap();
