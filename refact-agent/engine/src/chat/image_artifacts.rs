@@ -45,7 +45,7 @@ fn tempfile_windows_path(path: &std::path::Path) -> std::io::Result<std::path::P
             return Err(invalid());
         };
         let name = name.to_string_lossy();
-        let stem = name.split('.').next().unwrap_or_default().trim_end();
+        let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ');
         let stem = stem.to_ascii_uppercase();
         let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
             || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
@@ -63,6 +63,23 @@ fn tempfile_windows_path(path: &std::path::Path) -> std::io::Result<std::path::P
         .chain(absolute.as_os_str().encode_wide().skip(skip))
         .collect();
     Ok(std::ffi::OsString::from_wide(&wide).into())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn long_artifact_paths_distinguish_unicode_spaces_from_dos_device_names() {
+    let temp = crate::test_paths::tempdir();
+    let root = temp.path().join("x".repeat(160)).join("y".repeat(100));
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("CON\u{2003}.png");
+    std::fs::write(&file, b"image").unwrap();
+    assert_eq!(std::fs::read(tempfile_windows_path(&file).unwrap()).unwrap(), b"image");
+    for reserved in ["CON.png", "CON .png"] {
+        assert_eq!(
+            tempfile_windows_path(&root.join(reserved)).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
 }
 
 fn image_filename(mime: &str, bytes: &[u8]) -> Result<String, String> {
