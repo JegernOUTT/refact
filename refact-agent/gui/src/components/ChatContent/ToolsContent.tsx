@@ -73,6 +73,8 @@ import { LoadedToolResult } from "./ToolCard/useToolCallActivity";
 import { Button } from "../ui";
 import { Text } from "@radix-ui/themes";
 import { TranscriptItem } from "./TranscriptItem";
+import { AgentDialog } from "./AgentDialog";
+import { subagentAssignmentDialog } from "./AgentDialog/normalizeAgentDialog";
 
 const EXEC_TOOL_NAMES = new Set([
   "process_start",
@@ -154,7 +156,9 @@ type BackgroundAgentExtra = Partial<
   background_agent_id?: string;
   background_agent_kind?: BackgroundAgentSummary["kind"];
   background_agent_status?: BackgroundAgentSummary["status"];
+  background_agent_parent_chat_id?: string;
   parent_chat_id?: string;
+  preview?: boolean;
 };
 
 function isBackgroundAgentTool(
@@ -355,6 +359,27 @@ function decorateBackgroundAgentTool(
       onOpenAgentTrajectory={onOpenTrajectory}
     />
   );
+}
+
+function subagentAssignment(
+  toolCall: ToolCall,
+  result: ToolResult | undefined,
+  activeChatId: string | undefined,
+  preview: boolean,
+): React.ReactNode {
+  if (!result) return null;
+  const dialog = subagentAssignmentDialog({
+    preview: preview || readBooleanField(result, "preview") === true,
+    failed: result.tool_failed === true,
+    task: parseAgenticArgs(toolCall.function.arguments).args.task,
+    activeChatId,
+    agentId: getBackgroundAgentId(result),
+    kind: readStringField(result, "background_agent_kind"),
+    status: readStringField(result, "background_agent_status"),
+    parentChatId: readStringField(result, "background_agent_parent_chat_id"),
+    childChatId: readStringField(result, "child_chat_id"),
+  });
+  return dialog ? <AgentDialog variant="bubble" {...dialog} /> : null;
 }
 
 export type ToolContentProps = {
@@ -759,11 +784,27 @@ function processToolCalls(
           threadId,
           onOpenTrajectory,
         );
+    const assignment = subagentAssignment(
+      normalizedHead,
+      result,
+      threadId,
+      isPreview,
+    );
+    const item = assignment ? (
+      <React.Fragment
+        key={`subagent-assignment-${head.id ?? processed.length}`}
+      >
+        {assignment}
+        {decoratedElem}
+      </React.Fragment>
+    ) : (
+      decoratedElem
+    );
     return processToolCalls(
       tail,
       toolResults,
       features,
-      [...processed, decoratedElem],
+      [...processed, item],
       contextFilesByToolId,
       diffsByToolId,
       activeToolCallId,

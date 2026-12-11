@@ -1619,3 +1619,317 @@ describe("App family routing", () => {
     );
   });
 });
+
+describe("subagent launch assignment", () => {
+  const LAUNCH_CALL_ID = "call-subagent-launch";
+  const LAUNCH_BRIEF =
+    "Audit **ToolsContent** launch routing\n\nKeep the status card intact.";
+  const LAUNCH_RECEIPT = [
+    "✓ Accepted background subagent: Audit **ToolsContent** launch routing",
+    "- agent_id: bgagent-launch",
+    "- status: queued",
+    "- child_chat_id: subchat-launch",
+    "- model: local/receipt-model",
+    "",
+    "Open the child trajectory: [view](refact://chat/subchat-launch)",
+    "",
+    "The completion will be pushed back into this chat automatically.",
+  ].join("\n");
+
+  function acceptedLaunchExtra(parentChatId: string): Record<string, unknown> {
+    return {
+      background_agent_id: "bgagent-launch",
+      background_agent_kind: "subagent",
+      background_agent_status: "queued",
+      child_chat_id: "subchat-launch",
+      launch_revision: 3,
+      launch_digest: "launch-digest",
+      model: "local/receipt-model",
+      model_type: "default",
+      worktree_branch: null,
+      auto_merge: null,
+      background_agent_parent_chat_id: parentChatId,
+      tool_output: {
+        agent_id: "bgagent-launch",
+        child_chat_id: "subchat-launch",
+        status: "queued",
+        model: "local/receipt-model",
+      },
+    };
+  }
+
+  function withoutKey(
+    extra: Record<string, unknown>,
+    key: string,
+  ): Record<string, unknown> {
+    return Object.fromEntries(
+      Object.entries(extra).filter(([name]) => name !== key),
+    );
+  }
+
+  type LaunchFixture = {
+    toolName?: string;
+    args?: Record<string, unknown>;
+    extra?: (parentChatId: string) => Record<string, unknown>;
+    failed?: boolean;
+    missing?: boolean;
+    busy?: boolean;
+  };
+
+  function renderLaunch(fixture: LaunchFixture = {}) {
+    const chat = createDefaultChatState();
+    const parentChatId = chat.current_thread_id;
+    const runtime = chat.threads[parentChatId];
+    runtime.streaming = fixture.busy === true;
+    runtime.waiting_for_response = false;
+    const call = makeToolCall(
+      fixture.toolName ?? "subagent",
+      LAUNCH_CALL_ID,
+      fixture.args ?? { task: LAUNCH_BRIEF },
+    );
+    const receipt: ToolMessage = {
+      role: "tool",
+      tool_call_id: LAUNCH_CALL_ID,
+      content: LAUNCH_RECEIPT,
+      tool_failed: fixture.failed === true,
+      extra: (fixture.extra ?? acceptedLaunchExtra)(parentChatId),
+    };
+    runtime.thread.messages = fixture.missing
+      ? [{ role: "assistant", content: "", tool_calls: [call] }]
+      : [receipt];
+    const view = render(<ToolContent toolCalls={[call]} />, {
+      preloadedState: { chat },
+    });
+    return { ...view, parentChatId };
+  }
+
+  function follows(first: Node, second: Node): boolean {
+    return Boolean(
+      first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  }
+
+  it("shows the accepted brief as one outgoing assignment ahead of the unchanged status card", () => {
+    const { container, store, parentChatId } = renderLaunch({
+      args: {
+        task: LAUNCH_BRIEF,
+        route: { from: "args-parent", to: "args-child" },
+        from_alias: "ARGS_SENDER_ALIAS",
+        to_alias: "ARGS_RECIPIENT_ALIAS",
+        alias: "ARGS_ALIAS",
+        status: "completed",
+        child_chat_id: "args-child",
+      },
+    });
+    const bubble = screen.getByRole("article", {
+      name: `Assignment from chat ${parentChatId} to chat subchat-launch`,
+    });
+    expect(bubble).toHaveAttribute("data-direction", "outgoing");
+    const sender = within(bubble).getByText(parentChatId);
+    const arrow = within(bubble).getByLabelText("to");
+    const recipient = within(bubble).getByText("subchat-launch");
+    const label = within(bubble).getByText("Assignment");
+    const emphasis = within(bubble).getByText("ToolsContent");
+    expect(follows(sender, arrow)).toBe(true);
+    expect(follows(arrow, recipient)).toBe(true);
+    expect(follows(recipient, label)).toBe(true);
+    expect(follows(label, emphasis)).toBe(true);
+    expect(emphasis.tagName).toBe("STRONG");
+    expect(bubble).toHaveTextContent("Audit ToolsContent launch routing");
+    expect(bubble).toHaveTextContent("Keep the status card intact.");
+    for (const echoed of [
+      "Accepted background subagent",
+      "bgagent-launch",
+      "local/receipt-model",
+      "launch-digest",
+      "refact://chat",
+      "args-",
+      "ARGS_",
+      /queued/iu,
+      /completed/iu,
+    ]) {
+      expect(bubble).not.toHaveTextContent(echoed);
+    }
+    expect(within(bubble).queryAllByRole("button")).toHaveLength(0);
+    expect(within(bubble).queryAllByRole("link")).toHaveLength(0);
+    expect(container.querySelectorAll("[data-direction]")).toHaveLength(1);
+
+    const cards = screen.getAllByTestId("background-agent-inline");
+    expect(cards).toHaveLength(1);
+    const card = cards[0];
+    expect(follows(bubble, card)).toBe(true);
+    expect(bubble.contains(card)).toBe(false);
+    expect(
+      container.querySelectorAll('[data-transcript-item="true"]'),
+    ).toHaveLength(1);
+    expect(card).toHaveAttribute("data-agent-kind", "subagent");
+    expect(
+      within(card).getByTestId("transcript-status-pill"),
+    ).toHaveTextContent("Queued");
+    expect(within(card).getByTestId("transcript-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    fireEvent.click(within(card).getByTestId("transcript-toggle"));
+    expect(
+      screen.getAllByRole("button", { name: "Open trajectory" }),
+    ).toHaveLength(1);
+    fireEvent.click(
+      within(card).getByRole("button", { name: "Open trajectory" }),
+    );
+    expect(selectCurrentThreadId(store.getState())).toBe("subchat-launch");
+  });
+
+  it.each<[string, LaunchFixture, "card" | "preview" | "pending"]>([
+    [
+      "a successful preview carrying launch identity",
+      {
+        args: { action: "preview", task: LAUNCH_BRIEF },
+        extra: (parent) => ({
+          ...launchPreviewReceipt().extra,
+          ...acceptedLaunchExtra(parent),
+        }),
+      },
+      "preview",
+    ],
+    [
+      "a run receipt flagged as a preview",
+      {
+        extra: (parent) => ({ ...acceptedLaunchExtra(parent), preview: true }),
+      },
+      "card",
+    ],
+    ["a failed result with identity metadata", { failed: true }, "card"],
+    ["a missing output", { missing: true }, "pending"],
+    ["a pending output", { missing: true, busy: true }, "pending"],
+    [
+      "a receipt still waiting for approval",
+      {
+        extra: (parent) => ({
+          ...acceptedLaunchExtra(parent),
+          background_agent_status: "waiting_for_approval",
+        }),
+      },
+      "card",
+    ],
+    [
+      "a receipt without a launch status",
+      {
+        extra: (parent) =>
+          withoutKey(acceptedLaunchExtra(parent), "background_agent_status"),
+      },
+      "card",
+    ],
+    [
+      "a parent that is not the active chat",
+      { extra: () => acceptedLaunchExtra("other-parent-chat") },
+      "card",
+    ],
+    [
+      "a parent only in the legacy parent field",
+      {
+        extra: (parent) => ({
+          ...withoutKey(
+            acceptedLaunchExtra(parent),
+            "background_agent_parent_chat_id",
+          ),
+          parent_chat_id: parent,
+        }),
+      },
+      "card",
+    ],
+    [
+      "a missing child chat",
+      {
+        extra: (parent) =>
+          withoutKey(acceptedLaunchExtra(parent), "child_chat_id"),
+      },
+      "card",
+    ],
+    [
+      "a child chat only in the call arguments",
+      {
+        args: { task: LAUNCH_BRIEF, child_chat_id: "subchat-launch" },
+        extra: (parent) =>
+          withoutKey(acceptedLaunchExtra(parent), "child_chat_id"),
+      },
+      "card",
+    ],
+    [
+      "a blank child chat",
+      {
+        extra: (parent) => ({
+          ...acceptedLaunchExtra(parent),
+          child_chat_id: " \t",
+        }),
+      },
+      "card",
+    ],
+    [
+      "a non-string child chat",
+      {
+        extra: (parent) => ({
+          ...acceptedLaunchExtra(parent),
+          child_chat_id: 42,
+        }),
+      },
+      "card",
+    ],
+    [
+      "a child chat equal to the parent chat",
+      {
+        extra: (parent) => ({
+          ...acceptedLaunchExtra(parent),
+          child_chat_id: parent,
+        }),
+      },
+      "card",
+    ],
+    [
+      "a missing background agent id",
+      {
+        extra: (parent) =>
+          withoutKey(acceptedLaunchExtra(parent), "background_agent_id"),
+      },
+      "pending",
+    ],
+    [
+      "a receipt of another agent kind",
+      {
+        extra: (parent) => ({
+          ...acceptedLaunchExtra(parent),
+          background_agent_kind: "delegate",
+        }),
+      },
+      "card",
+    ],
+    [
+      "a legacy delegate without launch facts",
+      {
+        toolName: "delegate",
+        extra: () => ({
+          background_agent_id: "bgagent-launch",
+          background_agent_kind: "delegate",
+          child_chat_id: "subchat-launch",
+        }),
+      },
+      "card",
+    ],
+    ["an empty brief", { args: { task: " \n\t" } }, "card"],
+    ["a non-string brief", { args: { task: ["Audit"] } }, "card"],
+  ])("shows no assignment for %s", (_name, fixture, presentation) => {
+    const { container } = renderLaunch(fixture);
+    expect(screen.queryByRole("article", { name: /^Assignment/u })).toBeNull();
+    expect(container.querySelector("[data-direction]")).toBeNull();
+    expect(screen.queryByText("Assignment")).toBeNull();
+    expect(screen.queryAllByTestId("background-agent-inline")).toHaveLength(
+      presentation === "card" ? 1 : 0,
+    );
+    expect(screen.queryAllByTestId("launch-preview")).toHaveLength(
+      presentation === "preview" ? 1 : 0,
+    );
+    expect(
+      container.querySelectorAll('[data-transcript-item="true"]'),
+    ).toHaveLength(1);
+  });
+});
