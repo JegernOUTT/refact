@@ -1670,6 +1670,104 @@ pub async fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     }
     result
 }
+
+/// Replace the running metadata with the completed run in one publication.
+pub async fn write_terminal_run_json(run_dir: &Path, data: &[u8]) -> Result<(), String> {
+    let path = run_dir.join("run.json");
+    #[cfg(not(windows))]
+    return atomic_write(&path, data).await;
+
+    #[cfg(windows)]
+    {
+        let data = data.to_vec();
+        crate::chat::trajectory_archive::with_trajectory_mutation_lock(async move {
+            let backing = crate::chat::trajectories::lock_trajectory_backing(&path)
+                .await.map_err(|error| format!("publishing the staging file: {error}"))?;
+            tokio::task::spawn_blocking(move || {
+                let _backing = backing;
+                publish_terminal_run_windows(&path, &data)
+            })
+            .await.map_err(|error| format!("publishing the staging file: {error}"))?
+        }).await
+    }
+}
+
+#[cfg(windows)]
+fn publish_terminal_run_windows(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::{io::Write, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::{
+        Foundation::GENERIC_WRITE,
+        Storage::FileSystem::{DELETE, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_WRITE_THROUGH},
+    };
+
+    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .access_mode(GENERIC_WRITE | DELETE)
+        .attributes(FILE_ATTRIBUTE_NORMAL)
+        // NTFS flushes rename metadata when the rename handle uses write-through.
+        .custom_flags(FILE_FLAG_WRITE_THROUGH)
+        .open(&tmp)
+        .map_err(|error| format!("opening the staging file: {error}"))?;
+    let result = (|| {
+        file.write_all(data).map_err(|error| format!("writing the staging file: {error}"))?;
+        file.sync_all().map_err(|error| format!("syncing the staging file: {error}"))?;
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if !metadata.is_file() || super::run_output::is_reparse_point(&metadata) => {
+                return Err(format!("Destination is not a regular file: {}", path.display()));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Failed to inspect destination file: {error}")),
+        }
+        rename_terminal_run_windows(&file, path)
+            .map_err(|error| format!("publishing the staging file: {error}"))
+    })();
+    drop(file);
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn rename_terminal_run_windows(file: &std::fs::File, path: &Path) -> std::io::Result<()> {
+    use std::{io, mem, os::windows::{ffi::OsStrExt, io::AsRawHandle}};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_RENAME_INFO, FileRenameInfoEx, SetFileInformationByHandle,
+    };
+
+    // MoveFileExW rejects an open destination even if the reader shares delete. POSIX
+    // replacement allows that reader to finish on the old file, but honors delete denial.
+    const REPLACE_IF_EXISTS: u32 = 0x1;
+    const POSIX_SEMANTICS: u32 = 0x2;
+    let path = std::path::absolute(path)?;
+    let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let name_len = u32::try_from(name.len().saturating_mul(mem::size_of::<u16>()))
+        .map_err(io::Error::other)?;
+    name.push(0);
+    let offset = mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let size = mem::size_of::<FILE_RENAME_INFO>().max(offset + name.len() * mem::size_of::<u16>());
+    let buffer_size = u32::try_from(size).map_err(io::Error::other)?;
+    let mut buffer = vec![0usize; size.div_ceil(mem::size_of::<usize>())];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: the usize buffer is aligned for FILE_RENAME_INFO and long enough for
+    // the fixed fields and UTF-16 tail. The zero initialization leaves RootDirectory null.
+    let renamed = unsafe {
+        (*info).Anonymous.Flags = REPLACE_IF_EXISTS | POSIX_SEMANTICS;
+        (*info).FileNameLength = name_len;
+        name.as_ptr().copy_to_nonoverlapping(
+            buffer.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(), name.len(),
+        );
+        SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfoEx, info.cast(), buffer_size)
+    };
+    if renamed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 async fn remove_file(path: &Path) -> Result<(), String> {
     match fs::remove_file(path).await {
         Ok(()) => Ok(()),

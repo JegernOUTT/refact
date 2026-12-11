@@ -1435,8 +1435,8 @@ impl ExecutePython for ToolPython {
                 .await.map_err(|error| format!("stdout.txt: {error}"))?;
             crate::python_tool::workspace::atomic_write(&run_dir.join("result.json"), &data)
                 .await.map_err(|error| format!("result.json: {error}"))?;
-            crate::python_tool::workspace::atomic_write(
-                &run_dir.join("run.json"), &serde_json::to_vec_pretty(&run_meta).map_err(|error| error.to_string())?,
+            crate::python_tool::workspace::write_terminal_run_json(
+                &run_dir, &serde_json::to_vec_pretty(&run_meta).map_err(|error| error.to_string())?,
             ).await.map_err(|error| format!("run.json: {error}"))?;
             failed_run.disarm();
             let summary = serde_json::to_vec(&crate::python_tool::workspace::run_summary(&run_meta));

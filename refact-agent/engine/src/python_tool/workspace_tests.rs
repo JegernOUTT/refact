@@ -2,6 +2,77 @@ use super::workspace::*;
 use sha2::{Digest, Sha256};
 use tokio::fs;
 
+#[tokio::test]
+async fn terminal_run_metadata_replaces_while_a_reader_shares_delete() {
+    use std::io::Read;
+
+    let temp = crate::test_paths::tempdir();
+    let path = temp.path().join("run.json");
+    let old = br#"{"status":"running"}"#;
+    let new = br#"{"status":"completed"}"#;
+    atomic_write(&path, old).await.unwrap();
+    // std files share READ | WRITE | DELETE on Windows, as do the quota readers.
+    let mut reader = std::fs::File::open(&path).unwrap();
+
+    write_terminal_run_json(temp.path(), new).await.unwrap();
+
+    let mut still_old = Vec::new();
+    reader.read_to_end(&mut still_old).unwrap();
+    assert_eq!(still_old, old);
+    assert_eq!(std::fs::read(&path).unwrap(), new);
+    assert_no_run_staging_files(temp.path());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn terminal_run_metadata_respects_a_reader_that_denies_delete() {
+    use std::{io::Read, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let temp = crate::test_paths::tempdir();
+    let path = temp.path().join("run.json");
+    let old = br#"{"status":"running"}"#;
+    let new = br#"{"status":"completed"}"#;
+    atomic_write(&path, old).await.unwrap();
+    let mut reader = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&path)
+        .unwrap();
+
+    let error = write_terminal_run_json(temp.path(), new).await.unwrap_err();
+    assert!(error.starts_with("publishing the staging file:"), "{error}");
+    let mut still_old = Vec::new();
+    reader.read_to_end(&mut still_old).unwrap();
+    assert_eq!(still_old, old);
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    assert_no_run_staging_files(temp.path());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn terminal_run_metadata_refuses_a_nonregular_destination() {
+    let temp = crate::test_paths::tempdir();
+    let path = temp.path().join("run.json");
+    let retained = path.join("retained.txt");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(&retained, "keep me").unwrap();
+
+    let error = write_terminal_run_json(temp.path(), b"{}").await.unwrap_err();
+    assert!(error.starts_with("Destination is not a regular file:"), "{error}");
+    assert_eq!(std::fs::read_to_string(retained).unwrap(), "keep me");
+    assert_no_run_staging_files(temp.path());
+}
+
+fn assert_no_run_staging_files(dir: &std::path::Path) {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["run.json", "run.trajectory.lock"]);
+}
+
 fn age_run_dir(path: &std::path::Path) {
     filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(1, 0)).unwrap();
 }
