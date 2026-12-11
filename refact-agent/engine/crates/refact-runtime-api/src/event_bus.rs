@@ -7,6 +7,7 @@ pub mod payload;
 
 pub mod browser_payloads;
 pub mod exec_payloads;
+pub mod topic_access;
 pub mod voice_payloads;
 
 pub const VERSION: u8 = 1;
