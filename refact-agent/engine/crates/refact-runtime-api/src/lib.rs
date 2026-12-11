@@ -1,3 +1,4 @@
+pub mod caller;
 pub mod event_bus;
 
 use std::any::Any;
