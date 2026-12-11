@@ -2007,8 +2007,7 @@ impl BrowserRuntime {
         self.buffers.mask_passwords
     }
 
-    /// The raw session. Used only through [`cdp::CdpSession::send_before`], which sets its
-    /// per-command timeout before every call.
+    /// The raw session, used only through [`cdp::CdpSession::send_before`].
     fn cdp_session(&mut self) -> Result<Arc<cdp::CdpSession>, String> {
         if let Some(session) = &self.cdp_session {
             return Ok(session.clone());

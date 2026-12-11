@@ -186,13 +186,14 @@ impl CdpSession {
         self.call(method, params, session_id.as_deref())
     }
 
-    /// Like [`Self::send`], with the attach and the command both finished by `deadline`.
+    /// Like [`Self::send`], with the attach and the command both bounded by one absolute
+    /// `deadline`: nothing is written once it has passed, including when it passes between the
+    /// attach and the command.
     ///
-    /// The bound is the transport's own per-command timeout, set to the time remaining before
-    /// each call, not a nested [`CommandDeadlineGuard`]: the transport attributes a timeout
-    /// under a shorter nested guard to the caller, so a command that was dispatched and then
-    /// timed out would no longer count as a transport failure with an unknown effect. A command
-    /// whose deadline has already passed is not dispatched.
+    /// The deadline goes to the transport as an absolute cutoff rather than a nested
+    /// [`CommandDeadlineGuard`]: the transport attributes a timeout under a shorter nested
+    /// guard to the caller, so a command that was dispatched and then timed out would no
+    /// longer count as a transport failure with an unknown effect.
     ///
     /// [`CommandDeadlineGuard`]: headless_chrome::browser::transport::CommandDeadlineGuard
     pub fn send_before(
@@ -206,6 +207,8 @@ impl CdpSession {
             Some(target_id) => Some(self.attach(target_id, Some(deadline))?),
             None => None,
         };
+        #[cfg(test)]
+        tests::pause_after_attach();
         self.call_before(method, params, session_id.as_deref(), Some(deadline))
     }
 
@@ -216,18 +219,22 @@ impl CdpSession {
         session_id: Option<&str>,
         deadline: Option<Instant>,
     ) -> Result<Value, String> {
-        if let Some(deadline) = deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(format!(
-                    "{method} not sent: its deadline passed before dispatch"
-                ));
-            }
-            self.transport
-                .set_default_command_timeout(remaining)
-                .map_err(|error| bounded_cdp_text(&error.to_string()))?;
+        let Some(deadline) = deadline else {
+            return self.call(method, params, session_id);
+        };
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "{method} not sent: its deadline passed before dispatch"
+            ));
         }
-        self.call(method, params, session_id)
+        self.transport
+            .call_method_json_with_deadline(
+                method,
+                params.cloned().unwrap_or(Value::Null),
+                session_id,
+                deadline,
+            )
+            .map_err(|error| bounded_cdp_text(&error.to_string()))
     }
 
     fn attach(&self, target_id: &str, deadline: Option<Instant>) -> Result<String, String> {
@@ -406,30 +413,141 @@ mod tests {
         peer.join().unwrap();
     }
 
+    thread_local! {
+        static PAUSE_AFTER_ATTACH: std::cell::Cell<Duration> =
+            const { std::cell::Cell::new(Duration::ZERO) };
+    }
+
+    /// Lets a test stall [`CdpSession::send_before`] between its attach and its command.
+    pub(super) fn pause_after_attach() {
+        let pause = PAUSE_AFTER_ATTACH.with(std::cell::Cell::get);
+        if !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
+    }
+
+    /// A peer that answers an attach, never answers anything else, and reports every method it
+    /// receives until the client closes the socket.
+    fn silent_peer(
+        seen: std::sync::mpsc::Sender<String>,
+    ) -> impl FnOnce(WebSocket<TcpStream>) + Send + 'static {
+        move |mut ws| {
+            while let Ok(message) = ws.read() {
+                let Ok(text) = message.to_text() else {
+                    continue;
+                };
+                let Ok(frame) = serde_json::from_str::<Value>(text) else {
+                    continue;
+                };
+                let method = frame["method"].as_str().unwrap_or_default().to_string();
+                if method == "Target.attachToTarget" {
+                    let _ = ws.send(tungstenite::Message::text(
+                        json!({"id": frame["id"], "result": {"sessionId": "flat"}}).to_string(),
+                    ));
+                }
+                if method == "FutureDomain.sentinel" {
+                    let _ = ws.send(tungstenite::Message::text(
+                        json!({"id": frame["id"], "result": {}}).to_string(),
+                    ));
+                }
+                if method == "FutureDomain.slow" {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let _ = ws.send(tungstenite::Message::text(
+                        json!({"id": frame["id"], "result": {"slow": true}}).to_string(),
+                    ));
+                }
+                let _ = seen.send(method);
+            }
+        }
+    }
+
+    #[test]
+    fn a_bounded_send_writes_nothing_once_its_deadline_has_passed() {
+        let (seen, methods) = std::sync::mpsc::channel();
+        let (session, peer) = mock_session(silent_peer(seen));
+        let error = session
+            .send_before("FutureDomain.expired", None, None, Instant::now())
+            .unwrap_err();
+        assert!(error.contains("not sent"), "{error}");
+        session.send("FutureDomain.sentinel", None, None).unwrap();
+        drop(session);
+        peer.join().unwrap();
+        assert_eq!(
+            methods.try_iter().collect::<Vec<_>>(),
+            ["FutureDomain.sentinel"],
+            "the expired command was never written, before or after the sentinel"
+        );
+    }
+
+    #[test]
+    fn a_deadline_passing_between_attach_and_send_sends_nothing_more() {
+        let (seen, methods) = std::sync::mpsc::channel();
+        let (session, peer) = mock_session(silent_peer(seen));
+        PAUSE_AFTER_ATTACH.with(|pause| pause.set(Duration::from_millis(300)));
+        let error = session
+            .send_before(
+                "FutureDomain.main",
+                None,
+                Some("tab"),
+                Instant::now() + Duration::from_millis(150),
+            )
+            .unwrap_err();
+        PAUSE_AFTER_ATTACH.with(|pause| pause.set(Duration::ZERO));
+        assert!(error.contains("not sent"), "{error}");
+        session.send("FutureDomain.sentinel", None, None).unwrap();
+        drop(session);
+        peer.join().unwrap();
+        assert_eq!(
+            methods.try_iter().collect::<Vec<_>>(),
+            ["Target.attachToTarget", "FutureDomain.sentinel"],
+            "only the attach went out before the deadline"
+        );
+    }
+
+    #[test]
+    fn a_bounded_send_leaves_later_plain_sends_on_the_session_unbounded() {
+        let (seen, _methods) = std::sync::mpsc::channel();
+        let (session, peer) = mock_session(silent_peer(seen));
+        session
+            .send_before(
+                "FutureDomain.sentinel",
+                None,
+                None,
+                Instant::now() + Duration::from_millis(200),
+            )
+            .unwrap();
+        assert_eq!(
+            session.send("FutureDomain.slow", None, None).unwrap(),
+            json!({"slow": true}),
+            "a plain send keeps the session's own timeout"
+        );
+        drop(session);
+        peer.join().unwrap();
+    }
+
     #[test]
     fn a_bounded_send_that_times_out_after_dispatch_counts_as_a_transport_failure() {
         use headless_chrome::browser::transport::{
             CommandDeadlineGuard, transport_failures_on_this_thread,
         };
-        use std::sync::mpsc;
-        let (release, wait) = mpsc::channel::<()>();
-        let (session, peer) = mock_session(move |mut ws| {
-            for expected in ["FutureDomain.bounded", "FutureDomain.nested"] {
-                assert_eq!(read_frame(&mut ws)["method"], expected);
-            }
-            let _ = wait.recv_timeout(Duration::from_secs(3));
-        });
+        let (seen, methods) = std::sync::mpsc::channel();
+        let (session, peer) = mock_session(silent_peer(seen));
         // The controller's request deadline, much longer than the raw command's own bound.
-        let _request = CommandDeadlineGuard::new(Instant::now() + Duration::from_secs(300));
+        let request = CommandDeadlineGuard::new(Instant::now() + Duration::from_secs(300));
         let before = transport_failures_on_this_thread();
+        let started = Instant::now();
         let error = session
             .send_before(
                 "FutureDomain.bounded",
                 None,
                 None,
-                Instant::now() + Duration::from_millis(200),
+                started + Duration::from_millis(200),
             )
             .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the bound is kept"
+        );
         assert!(error.contains("effect_unknown=true"), "{error}");
         assert_eq!(
             transport_failures_on_this_thread(),
@@ -437,18 +555,46 @@ mod tests {
             "a dispatched command that timed out is a witnessed transport failure"
         );
         // The mechanism this replaces: a nested shorter guard makes the same timeout local.
-        // (100 ms stays below the per-command timeout the bounded send left on the session.)
-        let nested = CommandDeadlineGuard::new(Instant::now() + Duration::from_millis(100));
+        let nested = CommandDeadlineGuard::new(Instant::now() + Duration::from_millis(200));
         let error = session.send("FutureDomain.nested", None, None).unwrap_err();
         drop(nested);
+        drop(request);
         assert!(error.contains("effect_unknown=true"), "{error}");
         assert_eq!(transport_failures_on_this_thread(), before + 1);
-        // An expired deadline is refused before anything is written.
-        let error = session
-            .send_before("FutureDomain.never", None, None, Instant::now())
-            .unwrap_err();
-        assert!(error.contains("not sent"), "{error}");
-        release.send(()).unwrap();
+        drop(session);
+        peer.join().unwrap();
+        assert_eq!(
+            methods.try_iter().collect::<Vec<_>>(),
+            ["FutureDomain.bounded", "FutureDomain.nested"]
+        );
+    }
+
+    #[test]
+    fn a_shorter_request_deadline_bounds_a_raw_send_with_unchanged_attribution() {
+        use headless_chrome::browser::transport::{
+            CommandDeadlineGuard, transport_failures_on_this_thread,
+        };
+        let (seen, _methods) = std::sync::mpsc::channel();
+        let (session, peer) = mock_session(silent_peer(seen));
+        let count_timeout = |send: &dyn Fn(Instant) -> Result<Value, String>| {
+            let inherited = Instant::now() + Duration::from_millis(150);
+            let _request = CommandDeadlineGuard::new(inherited);
+            let before = transport_failures_on_this_thread();
+            let error = send(inherited).unwrap_err();
+            assert!(
+                Instant::now() < inherited + Duration::from_secs(1),
+                "the request bound is kept"
+            );
+            assert!(error.contains("effect_unknown=true"), "{error}");
+            transport_failures_on_this_thread() - before
+        };
+        // send_raw_cdp passes min(inherited, now + 30 s), here the inherited request deadline.
+        let bounded = count_timeout(&|deadline| {
+            session.send_before("FutureDomain.bounded", None, None, deadline)
+        });
+        let plain = count_timeout(&|_| session.send("FutureDomain.plain", None, None));
+        assert_eq!(bounded, plain, "the bound changes no attribution");
+        assert_eq!(bounded, 1);
         drop(session);
         peer.join().unwrap();
     }
