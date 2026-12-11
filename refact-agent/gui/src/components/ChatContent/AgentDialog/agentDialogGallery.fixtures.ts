@@ -16,14 +16,26 @@ export type AgentDialogGalleryFamily = "agent" | "task-board" | "chat-mail";
 
 export type AgentDialogGalleryShape = AgentDialogProps["variant"];
 
+export type AgentDialogGalleryControl =
+  | { kind: "open"; label: string; agent: string }
+  | { kind: "action"; label: string; primary: boolean };
+
 export type AgentDialogGalleryCase = {
   id: string;
   title: string;
   family: AgentDialogGalleryFamily;
   shape: AgentDialogGalleryShape;
   dialogs: readonly AgentDialogProps[];
+  missingControls: readonly AgentDialogGalleryControl[];
   unrendered: readonly string[];
 };
+
+export const agentDialogGalleryBubbleLimits: readonly string[] = [
+  "time in the header",
+  "via as code in the footer",
+  "status as plain footer text",
+  "recipient name without an avatar",
+];
 
 type BubbleSpec = {
   dir: "in" | "out";
@@ -36,10 +48,15 @@ type BubbleSpec = {
   text: string;
 };
 
-const QUESTION = "Should unauthenticated health checks count toward the limit?";
-const ANSWER = "No. Exempt `/health` and limit everything else.";
+const QUESTION =
+  "Should unauthenticated health checks (`/v1/ping`) count toward the limit?";
+const ANSWER = "No. `/v1/ping` bypasses the limiter; add a test for that.";
 const RESULT =
-  "Added 5 tests in `rate_limit.rs`: `allows_burst`, `rejects_when_empty`, `refills_over_time`, `returns_429_body` and `exempts_health`. All pass.";
+  "Added 8 tests in tests/rate_limit.rs: per-user buckets, IP fallback, `Retry-After`, two users behind one IP, and the `/v1/ping` bypass. All pass.";
+
+function openChat(agent: string): AgentDialogGalleryControl {
+  return { kind: "open", label: `Open ${agent} ›`, agent };
+}
 
 function agent(name: string): AgentDialogParty {
   return { id: `chat-${name}`, name, kind: "agent" };
@@ -100,6 +117,7 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: "Write unit tests for `RateLimiter`.\nExpected result: a short summary with the test names.",
       }),
     ],
+    missingControls: [openChat("otter-41")],
     unrendered: [],
   },
   {
@@ -119,7 +137,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: "Also cover the 429 response body.",
       }),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: ["muted tone on the Message badge"],
   },
   {
     id: "agent_message · to parent",
@@ -138,7 +157,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: "Tests compile; running them now.",
       }),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: ["muted tone on the Note badge"],
   },
   {
     id: "agent_message · expects_reply",
@@ -157,7 +177,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: QUESTION,
       }),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: ["warn tone on the Question badge"],
   },
   {
     id: "agent_message · reply_to",
@@ -176,7 +197,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: ANSWER,
       }),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: ["success tone on the Answer badge"],
   },
   {
     id: "background result",
@@ -195,7 +217,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: RESULT,
       }),
     ],
-    unrendered: [],
+    missingControls: [openChat("otter-41")],
+    unrendered: ["success tone on the Result badge"],
   },
   {
     id: "agent_result",
@@ -214,7 +237,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: "Bisected to 9e7006e: the daemon test races the port release.",
       }),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: ["success tone on the Result badge"],
   },
   {
     id: "agent_lifecycle · continue",
@@ -233,6 +257,7 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: "Also add a property test for the bucket refill.",
       }),
     ],
+    missingControls: [],
     unrendered: [],
   },
   {
@@ -262,7 +287,14 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: "Approved once: `cargo clean`.",
       }),
     ],
-    unrendered: ["Approve once action (primary)", "Reject action"],
+    missingControls: [
+      { kind: "action", label: "Approve once", primary: true },
+      { kind: "action", label: "Reject", primary: false },
+    ],
+    unrendered: [
+      "warn tone on the Approval badge",
+      "success tone on the Approved badge",
+    ],
   },
   {
     id: "agent_message · peer",
@@ -281,15 +313,20 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: "The 429 toast reads `Retry-After`; please keep it.",
       }),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: ["muted tone on the Peer badge"],
   },
   {
     id: "wait",
     title: "Waiting on a child",
     family: "agent",
     shape: "note",
-    dialogs: [note(Hourglass, "Waiting on otter-41 · 0:42", "wait")],
-    unrendered: [],
+    dialogs: [note(Hourglass, "Waiting for otter-41 · 0:42", "wait")],
+    missingControls: [],
+    unrendered: [
+      "thinking dots in place of the hourglass icon",
+      "alias chip for otter-41",
+    ],
   },
   {
     id: "agent_cancel",
@@ -303,7 +340,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         "agent_cancel",
       ),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: ["alias chip for quill-90", "alias chip for moss-16"],
   },
   {
     id: "agent_lifecycle · inspect / recover / close",
@@ -319,7 +357,13 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
       ),
       note(Lock, "quill-90 closed moss-16", "close"),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: [
+      "alias chip for fern-27",
+      "alias chip for otter-41",
+      "alias chip for quill-90",
+      "alias chip for moss-16",
+    ],
   },
   {
     id: "agent_peer_grant",
@@ -333,7 +377,12 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         "agent_peer_grant · mail",
       ),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: [
+      "alias chip for iris-22",
+      "alias chip for heron-14",
+      "alias chip for otter-41",
+    ],
   },
   {
     id: "team_seat",
@@ -347,7 +396,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         "team_seat · claim",
       ),
     ],
-    unrendered: ["bold seat and team names"],
+    missingControls: [],
+    unrendered: ["alias chip for otter-41", "bold seat and team names"],
   },
   {
     id: "team_role_grant",
@@ -361,7 +411,12 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         "team_role_grant",
       ),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: [
+      "alias chip for fern-27",
+      "alias chip for otter-41",
+      "alias chip for heron-14",
+    ],
   },
   {
     id: "agent_status",
@@ -377,7 +432,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         ),
       ]),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: ["warn tone on the Running badge"],
   },
   {
     id: "agent_list",
@@ -390,7 +446,11 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         agentRow("lark-55", "Draft the docs page", "Cancelled"),
       ]),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: [
+      "success tone on the Done badge",
+      "check icon on the Done badge",
+    ],
   },
   {
     id: "agents_overview",
@@ -411,6 +471,7 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         ),
       ]),
     ],
+    missingControls: [],
     unrendered: ["warn tone on the Question badge"],
   },
   {
@@ -433,6 +494,7 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         },
       ]),
     ],
+    missingControls: [],
     unrendered: ["send icon on each row"],
   },
   {
@@ -452,6 +514,7 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: "Card T-3: build the Users page with roles and invite links.",
       }),
     ],
+    missingControls: [],
     unrendered: [],
   },
   {
@@ -471,7 +534,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: "Should invite links expire by default?",
       }),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: ["warn tone on the Question badge"],
   },
   {
     id: "planner_reply",
@@ -490,7 +554,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: "Yes, after 7 days.",
       }),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: ["success tone on the Answer badge"],
   },
   {
     id: "agent_finish",
@@ -509,7 +574,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: "T-3 done: Users page with roles, invite links and chat access.",
       }),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: ["success tone on the Report badge"],
   },
   {
     id: "check_agents",
@@ -541,9 +607,15 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         },
       ]),
     ],
+    missingControls: [],
     unrendered: [
+      "success tone on the Done badge",
+      "check icon on the Done badge",
+      "warn tone on the Running badge",
       "warn tone on the Needs approval badge",
-      "avatars seeded by lark-55, vale-38 and rush-71 instead of the row labels",
+      "avatar seeded by lark-55",
+      "avatar seeded by vale-38",
+      "avatar seeded by rush-71",
     ],
   },
   {
@@ -565,6 +637,7 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         },
       ]),
     ],
+    missingControls: [],
     unrendered: ["msg icon on each row"],
   },
   {
@@ -581,7 +654,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         },
       ]),
     ],
-    unrendered: ["grid icon on the row"],
+    missingControls: [],
+    unrendered: ["grid icon on each row"],
   },
   {
     id: "chats.mail · note",
@@ -600,7 +674,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: "Heads-up: the 429 toast reads `Retry-After`.",
       }),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: ["muted tone on the Note badge"],
   },
   {
     id: "chats.mail · request",
@@ -619,6 +694,7 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: "Can the 429 response include `X-RateLimit-Remaining`?",
       }),
     ],
+    missingControls: [],
     unrendered: [],
   },
   {
@@ -638,6 +714,7 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: "Show the remaining quota in the toolbar.",
       }),
     ],
+    missingControls: [],
     unrendered: [],
   },
   {
@@ -657,7 +734,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         text: "Added `X-RateLimit-Remaining`.",
       }),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: ["success tone on the Reply badge"],
   },
   {
     id: "chats.withdraw",
@@ -665,7 +743,8 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
     family: "chat-mail",
     shape: "note",
     dialogs: [note(X, "iris-22 withdrew request r-12", "chats.withdraw")],
-    unrendered: [],
+    missingControls: [],
+    unrendered: ["alias chip for iris-22"],
   },
   {
     id: "chats.branch",
@@ -679,6 +758,7 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         "chats.branch",
       ),
     ],
-    unrendered: [],
+    missingControls: [],
+    unrendered: ["alias chip for fern-27", "alias chip for sage-60"],
   },
 ];
