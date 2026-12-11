@@ -12,6 +12,7 @@ use crate::username::Username;
 
 const CODE_BYTES: usize = 32;
 const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+const NANOS_PER_SECOND: u32 = 1_000_000_000;
 
 pub struct ResetCode(String);
 
@@ -58,7 +59,7 @@ impl AccountStore {
         &self,
         account: &AccountId,
         code_sha256: String,
-        expires_at: u64,
+        expires_at: Duration,
     ) -> Result<(), ResetLinkError> {
         self.update::<ResetLinkError>(|stored| {
             let loaded = load(stored)?;
@@ -70,7 +71,8 @@ impl AccountStore {
             document.password_resets.push(StoredReset {
                 account_id: account.as_str().to_owned(),
                 code_sha256,
-                expires_at,
+                expires_at: expires_at.as_secs(),
+                expires_at_nanos: expires_at.subsec_nanos(),
             });
             Ok(encode(document)?)
         })?;
@@ -99,8 +101,7 @@ impl Loaded {
             .password_resets
             .iter()
             .find(|reset| reset.code_sha256 == digest)?;
-        let expires = UNIX_EPOCH.checked_add(Duration::from_secs(reset.expires_at))?;
-        if now >= expires {
+        if now >= reset.deadline()? {
             return None;
         }
         self.state
@@ -108,6 +109,15 @@ impl Loaded {
             .iter()
             .find(|account| account.id.as_str() == reset.account_id)
             .map(|account| account.username.clone())
+    }
+}
+
+impl StoredReset {
+    pub(super) fn deadline(&self) -> Option<SystemTime> {
+        if self.expires_at_nanos >= NANOS_PER_SECOND {
+            return None;
+        }
+        UNIX_EPOCH.checked_add(Duration::new(self.expires_at, self.expires_at_nanos))
     }
 }
 
@@ -123,10 +133,9 @@ impl ResetCode {
     }
 }
 
-fn expiry(now: SystemTime) -> Result<u64, ResetLinkError> {
+fn expiry(now: SystemTime) -> Result<Duration, ResetLinkError> {
     now.checked_add(LIFETIME)
         .and_then(|expires| expires.duration_since(UNIX_EPOCH).ok())
-        .map(|expires| expires.as_secs())
         .ok_or(ResetLinkError::Clock)
 }
 

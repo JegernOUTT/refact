@@ -10,7 +10,6 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
-use std::time::{Duration, UNIX_EPOCH};
 
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -96,6 +95,7 @@ pub enum Inconsistency {
     InvalidResetDigest,
     InvalidResetExpiry,
     DuplicateResetDigest,
+    DuplicateResetAccount,
     UnknownResetAccount,
 }
 
@@ -143,6 +143,8 @@ struct StoredReset {
     account_id: String,
     code_sha256: String,
     expires_at: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    expires_at_nanos: u32,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -411,6 +413,7 @@ fn validate(document: &StoredDocument) -> Result<AccountState, Inconsistency> {
         }
     }
     let mut codes = HashSet::new();
+    let mut reset_accounts = HashSet::new();
     for reset in &document.password_resets {
         if AccountId::parse(&reset.account_id).is_none() {
             return Err(Inconsistency::InvalidAccountId);
@@ -418,10 +421,7 @@ fn validate(document: &StoredDocument) -> Result<AccountState, Inconsistency> {
         if !is_lowercase_hex(&reset.code_sha256, DIGEST_LENGTH) {
             return Err(Inconsistency::InvalidResetDigest);
         }
-        if UNIX_EPOCH
-            .checked_add(Duration::from_secs(reset.expires_at))
-            .is_none()
-        {
+        if reset.deadline().is_none() {
             return Err(Inconsistency::InvalidResetExpiry);
         }
         if !ids.contains(reset.account_id.as_str()) {
@@ -430,12 +430,19 @@ fn validate(document: &StoredDocument) -> Result<AccountState, Inconsistency> {
         if !codes.insert(reset.code_sha256.as_str()) {
             return Err(Inconsistency::DuplicateResetDigest);
         }
+        if !reset_accounts.insert(reset.account_id.as_str()) {
+            return Err(Inconsistency::DuplicateResetAccount);
+        }
     }
     Ok(AccountState {
         mode,
         owner,
         accounts,
     })
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 fn is_lowercase_hex(value: &str, length: usize) -> bool {
@@ -555,6 +562,7 @@ impl fmt::Display for Inconsistency {
             Inconsistency::InvalidResetDigest => "a password reset code digest is invalid",
             Inconsistency::InvalidResetExpiry => "a password reset expiry is invalid",
             Inconsistency::DuplicateResetDigest => "password reset code digests are not unique",
+            Inconsistency::DuplicateResetAccount => "an account has more than one password reset",
             Inconsistency::UnknownResetAccount => "a password reset account does not exist",
         })
     }

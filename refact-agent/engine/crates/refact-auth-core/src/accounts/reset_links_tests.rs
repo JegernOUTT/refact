@@ -11,7 +11,7 @@ use tempfile::TempDir;
 use crate::store_file::StoreFileError;
 use crate::{
     AccountId, AccountStore, AccountStoreError, Inconsistency, ResetCode, ResetLink,
-    ResetLinkError, StorageError,
+    ResetLinkError, SignInError, StorageError,
 };
 
 const FILE: &str = "multiuser.json";
@@ -74,6 +74,12 @@ fn edited(mut document: Value, edit: impl FnOnce(&mut Value)) -> Value {
     document
 }
 
+fn fractional_reset(account_id: &str, digest: &str, expires_at: u64, nanos: Value) -> Value {
+    edited(reset(account_id, digest, expires_at), |record| {
+        record["expires_at_nanos"] = nanos
+    })
+}
+
 fn with_resets(document: Value, resets: Value) -> Value {
     edited(document, |doc| doc["password_resets"] = resets)
 }
@@ -92,6 +98,18 @@ fn latest_seconds() -> u64 {
     while low < high {
         let middle = low + (high - low) / 2 + 1;
         match UNIX_EPOCH.checked_add(Duration::from_secs(middle)) {
+            Some(_) => low = middle,
+            None => high = middle - 1,
+        }
+    }
+    low
+}
+
+fn latest_fraction(seconds: u64) -> u32 {
+    let (mut low, mut high) = (0, 999_999_999);
+    while low < high {
+        let middle = low + (high - low) / 2 + 1;
+        match UNIX_EPOCH.checked_add(Duration::new(seconds, middle)) {
             Some(_) => low = middle,
             None => high = middle - 1,
         }
@@ -264,25 +282,83 @@ fn an_issued_link_names_its_account_after_reopening_until_it_expires() {
 }
 
 #[test]
-fn a_fractional_issuance_time_never_extends_the_lifetime_past_24_hours() {
-    let dir = written(&legacy().to_string());
-    let store = store_in(dir.path());
-    let now = at(ISSUED) + Duration::from_millis(750);
-    let code = issued(&store, ALICE_ID, now);
-    assert_eq!(
-        persisted(dir.path())["password_resets"][0]["expires_at"],
-        json!(ISSUED + DAY)
-    );
-    let deadline = at(ISSUED + DAY);
-    assert_eq!(
-        holder(&store, code.as_str(), deadline - Duration::from_nanos(1)).as_deref(),
-        Some("Alice")
-    );
-    assert_eq!(holder(&store, code.as_str(), deadline), None);
-    assert_eq!(
-        holder(&store, code.as_str(), now + Duration::from_secs(DAY)),
-        None
-    );
+fn a_fractional_issuance_time_keeps_exactly_24_hours_after_reopening() {
+    for fraction in [1, 750_000_123, 999_999_999] {
+        let dir = written(&legacy().to_string());
+        let now = at(ISSUED) + Duration::from_nanos(fraction);
+        let code = issued(&store_in(dir.path()), ALICE_ID, now);
+        let expected = with_resets(
+            legacy(),
+            json!([fractional_reset(
+                ALICE_ID,
+                &digest(code.as_str()),
+                ISSUED + DAY,
+                json!(fraction)
+            )]),
+        );
+        assert!(
+            persisted(dir.path()) == expected,
+            "fraction {fraction}: the store does not hold the exact deadline"
+        );
+
+        let reopened = store_in(dir.path());
+        let deadline = now + Duration::from_secs(DAY);
+        let checks = [
+            (at(ISSUED + DAY), Some("Alice")),
+            (deadline - Duration::from_nanos(1), Some("Alice")),
+            (deadline, None),
+            (deadline + Duration::from_nanos(1), None),
+            (at(ISSUED + DAY + 1), None),
+        ];
+        for (index, (when, expected)) in checks.into_iter().enumerate() {
+            assert_eq!(
+                holder(&reopened, code.as_str(), when).as_deref(),
+                expected,
+                "fraction {fraction}: check {index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn whole_second_deadlines_have_no_fraction_and_keep_their_stored_form() {
+    let records = [
+        ("legacy", reset(BOB_ID, KNOWN_DIGEST, ISSUED + DAY)),
+        (
+            "explicit zero",
+            fractional_reset(BOB_ID, KNOWN_DIGEST, ISSUED + DAY, json!(0)),
+        ),
+    ];
+    for (case, record) in records {
+        let stored = with_resets(legacy(), json!([record]));
+        let dir = written(&stored.to_string());
+        let store = store_in(dir.path());
+        let deadline = at(ISSUED + DAY);
+        assert_eq!(
+            holder(&store, KNOWN_CODE, deadline - Duration::from_nanos(1)).as_deref(),
+            Some("Bob"),
+            "{case}"
+        );
+        assert_eq!(holder(&store, KNOWN_CODE, deadline), None, "{case}");
+        assert!(
+            bytes(dir.path()) == stored.to_string().as_bytes(),
+            "{case}: inspection changed the stored bytes"
+        );
+
+        session_token(&store, "Alice", PASSWORD);
+        assert!(
+            persisted(dir.path())["password_resets"]
+                == json!([reset(BOB_ID, KNOWN_DIGEST, ISSUED + DAY)]),
+            "{case}: an unrelated write did not keep the whole-second record"
+        );
+        let reopened = store_in(dir.path());
+        assert_eq!(
+            holder(&reopened, KNOWN_CODE, deadline - Duration::from_nanos(1)).as_deref(),
+            Some("Bob"),
+            "{case}"
+        );
+        assert_eq!(holder(&reopened, KNOWN_CODE, deadline), None, "{case}");
+    }
 }
 
 #[test]
@@ -431,35 +507,40 @@ fn inspection_derives_the_sha256_of_the_exact_code_text() {
         "z".repeat(64),
         String::new(),
     ];
-    let mut records = vec![reset(BOB_ID, KNOWN_DIGEST, ISSUED + DAY)];
-    records.extend(
-        malformed
-            .iter()
-            .map(|code| reset(ALICE_ID, &digest(code), ISSUED + DAY)),
-    );
-    let stored = with_resets(legacy(), Value::Array(records));
-    let dir = written(&stored.to_string());
-    let store = store_in(dir.path());
     assert!(
         digest(KNOWN_CODE) == KNOWN_DIGEST,
         "the fixture digest is not the SHA-256 of the fixture code"
     );
-    assert_eq!(
-        holder(&store, KNOWN_CODE, at(ISSUED)).as_deref(),
-        Some("Bob")
-    );
-    assert_eq!(holder(&store, KNOWN_DIGEST, at(ISSUED)), None);
     for (index, code) in malformed.iter().enumerate() {
+        let stored = with_resets(
+            legacy(),
+            json!([
+                reset(BOB_ID, KNOWN_DIGEST, ISSUED + DAY),
+                reset(ALICE_ID, &digest(code), ISSUED + DAY)
+            ]),
+        );
+        let dir = written(&stored.to_string());
+        let store = store_in(dir.path());
+        assert_eq!(
+            holder(&store, KNOWN_CODE, at(ISSUED)).as_deref(),
+            Some("Bob"),
+            "fixture {index}"
+        );
+        assert_eq!(
+            holder(&store, KNOWN_DIGEST, at(ISSUED)),
+            None,
+            "fixture {index}"
+        );
         assert_eq!(
             holder(&store, code, at(ISSUED)),
             None,
             "a stored digest of malformed code {index} was accepted"
         );
+        assert!(
+            bytes(dir.path()) == stored.to_string().as_bytes(),
+            "fixture {index}: inspection changed the stored bytes"
+        );
     }
-    assert!(
-        bytes(dir.path()) == stored.to_string().as_bytes(),
-        "inspection changed the stored bytes"
-    );
 }
 
 #[test]
@@ -573,7 +654,11 @@ fn a_stale_precheck_is_rechecked_under_the_lock() {
         fs::write(dir.path().join(FILE), &content).unwrap();
         assert_eq!(
             store
-                .publish_reset(&id(BOB_ID), KNOWN_DIGEST.to_owned(), ISSUED + DAY)
+                .publish_reset(
+                    &id(BOB_ID),
+                    KNOWN_DIGEST.to_owned(),
+                    Duration::from_secs(ISSUED + DAY),
+                )
                 .err(),
             Some(expected),
             "{case}"
@@ -589,7 +674,11 @@ fn a_stale_precheck_is_rechecked_under_the_lock() {
     let store = store_in(dir.path());
     let token = session_token(&store, "Alice", PASSWORD);
     store
-        .publish_reset(&id(BOB_ID), KNOWN_DIGEST.to_owned(), ISSUED + DAY)
+        .publish_reset(
+            &id(BOB_ID),
+            KNOWN_DIGEST.to_owned(),
+            Duration::from_secs(ISSUED + DAY),
+        )
         .unwrap_or_else(|error| panic!("an unrelated change refused the issuance: {error:?}"));
     assert_eq!(session_holder(&store, &token).as_deref(), Some("Alice"));
     assert_eq!(
@@ -711,6 +800,55 @@ fn reset_records_are_validated_with_the_document_and_refusals_keep_bytes() {
             Inconsistency::InvalidResetExpiry,
         ),
         (
+            json!([fractional_reset(
+                ALICE_ID,
+                KNOWN_DIGEST,
+                ISSUED,
+                json!(1_000_000_000)
+            )]),
+            Inconsistency::InvalidResetExpiry,
+        ),
+        (
+            json!([fractional_reset(
+                ALICE_ID,
+                KNOWN_DIGEST,
+                ISSUED,
+                json!(u32::MAX)
+            )]),
+            Inconsistency::InvalidResetExpiry,
+        ),
+        (
+            json!([fractional_reset(ALICE_ID, KNOWN_DIGEST, beyond, json!(0))]),
+            Inconsistency::InvalidResetExpiry,
+        ),
+        (
+            json!([fractional_reset(
+                ALICE_ID,
+                KNOWN_DIGEST,
+                u64::MAX,
+                json!(999_999_999)
+            )]),
+            Inconsistency::InvalidResetExpiry,
+        ),
+        (
+            json!([fractional_reset(
+                ALICE_ID,
+                KNOWN_DIGEST,
+                u64::MAX,
+                json!(1_000_000_000)
+            )]),
+            Inconsistency::InvalidResetExpiry,
+        ),
+        (
+            json!([fractional_reset(
+                ALICE_ID,
+                KNOWN_DIGEST,
+                u64::MAX,
+                json!(u32::MAX)
+            )]),
+            Inconsistency::InvalidResetExpiry,
+        ),
+        (
             json!([
                 reset(ALICE_ID, KNOWN_DIGEST, ISSUED),
                 reset(ALICE_ID, KNOWN_DIGEST, ISSUED + 1)
@@ -744,6 +882,42 @@ fn reset_records_are_validated_with_the_document_and_refusals_keep_bytes() {
         resets(json!([{"account_id": ALICE_ID, "code_sha256": KNOWN_DIGEST, "expires_at": 1.5}])),
         resets(json!([{"account_id": ALICE_ID, "code_sha256": KNOWN_DIGEST, "expires_at": "1"}])),
         resets(json!([{"account_id": ALICE_ID, "code_sha256": 7, "expires_at": ISSUED}])),
+        resets(json!([fractional_reset(
+            ALICE_ID,
+            KNOWN_DIGEST,
+            ISSUED,
+            json!(-1)
+        )])),
+        resets(json!([fractional_reset(
+            ALICE_ID,
+            KNOWN_DIGEST,
+            ISSUED,
+            json!(0.5)
+        )])),
+        resets(json!([fractional_reset(
+            ALICE_ID,
+            KNOWN_DIGEST,
+            ISSUED,
+            json!(1e3)
+        )])),
+        resets(json!([fractional_reset(
+            ALICE_ID,
+            KNOWN_DIGEST,
+            ISSUED,
+            json!("1")
+        )])),
+        resets(json!([fractional_reset(
+            ALICE_ID,
+            KNOWN_DIGEST,
+            ISSUED,
+            Value::Null
+        )])),
+        resets(json!([fractional_reset(
+            ALICE_ID,
+            KNOWN_DIGEST,
+            ISSUED,
+            json!(u64::from(u32::MAX) + 1)
+        )])),
         resets(json!([{
             "account_id": ALICE_ID,
             "code_sha256": KNOWN_DIGEST,
@@ -759,6 +933,9 @@ fn reset_records_are_validated_with_the_document_and_refusals_keep_bytes() {
         spliced(&format!(
             r#""password_resets":[],"password_resets":[{{"account_id":"{ALICE_ID}","code_sha256":"{KNOWN_DIGEST}","expires_at":{ISSUED}}}]"#
         )),
+        spliced(&format!(
+            r#""password_resets":[{{"account_id":"{ALICE_ID}","code_sha256":"{KNOWN_DIGEST}","expires_at":{ISSUED},"expires_at_nanos":0,"expires_at_nanos":0}}]"#
+        )),
     ];
     for (index, content) in malformed.iter().enumerate() {
         assert_unusable(
@@ -768,15 +945,135 @@ fn reset_records_are_validated_with_the_document_and_refusals_keep_bytes() {
         );
     }
 
-    let latest = with_resets(
+    let latest = latest_seconds();
+    for record in [
+        reset(BOB_ID, KNOWN_DIGEST, latest),
+        fractional_reset(BOB_ID, KNOWN_DIGEST, latest, json!(latest_fraction(latest))),
+    ] {
+        let dir = written(&with_resets(legacy(), json!([record])).to_string());
+        assert_eq!(
+            holder(&store_in(dir.path()), KNOWN_CODE, at(ISSUED)).as_deref(),
+            Some("Bob")
+        );
+    }
+}
+
+#[test]
+fn each_account_holds_at_most_one_outstanding_reset() {
+    let other = digest(OTHER_CODE);
+    let expired = digest("an expired code");
+    let duplicated = [
+        json!([
+            reset(BOB_ID, KNOWN_DIGEST, ISSUED + DAY),
+            reset(BOB_ID, &other, ISSUED + DAY)
+        ]),
+        json!([
+            reset(BOB_ID, &other, ISSUED + DAY),
+            reset(BOB_ID, KNOWN_DIGEST, ISSUED + DAY)
+        ]),
+        json!([
+            reset(BOB_ID, &expired, 7),
+            reset(ALICE_ID, &other, ISSUED + DAY),
+            fractional_reset(BOB_ID, KNOWN_DIGEST, ISSUED + DAY, json!(1))
+        ]),
+        json!([
+            fractional_reset(ALICE_ID, KNOWN_DIGEST, ISSUED + DAY, json!(5)),
+            fractional_reset(ALICE_ID, &other, ISSUED + DAY, json!(5))
+        ]),
+    ];
+    for (index, records) in duplicated.into_iter().enumerate() {
+        assert_unusable(
+            &format!("duplicated account {index}"),
+            &with_resets(legacy(), records).to_string(),
+            AccountStoreError::Inconsistent(Inconsistency::DuplicateResetAccount),
+        );
+    }
+
+    let distinct = with_resets(
         legacy(),
-        json!([reset(BOB_ID, KNOWN_DIGEST, latest_seconds())]),
-    );
-    let dir = written(&latest.to_string());
+        json!([
+            reset(BOB_ID, KNOWN_DIGEST, ISSUED + DAY),
+            fractional_reset(ALICE_ID, &other, ISSUED + DAY, json!(5))
+        ]),
+    )
+    .to_string();
+    let dir = written(&distinct);
+    let store = store_in(dir.path());
     assert_eq!(
-        holder(&store_in(dir.path()), KNOWN_CODE, at(ISSUED)).as_deref(),
+        holder(&store, KNOWN_CODE, at(ISSUED)).as_deref(),
         Some("Bob")
     );
+    assert_eq!(
+        holder(&store, OTHER_CODE, at(ISSUED)).as_deref(),
+        Some("Alice")
+    );
+    assert!(
+        bytes(dir.path()) == distinct.as_bytes(),
+        "inspecting distinct accounts changed the stored bytes"
+    );
+}
+
+#[test]
+fn updates_refuse_invalid_or_ambiguous_deadlines_and_keep_the_stored_bytes() {
+    let cases = [
+        (
+            "a fraction of a whole second",
+            json!([fractional_reset(
+                BOB_ID,
+                KNOWN_DIGEST,
+                ISSUED + DAY,
+                json!(1_000_000_000)
+            )]),
+            Inconsistency::InvalidResetExpiry,
+        ),
+        (
+            "an unrepresentable deadline",
+            json!([fractional_reset(
+                BOB_ID,
+                KNOWN_DIGEST,
+                u64::MAX,
+                json!(999_999_999)
+            )]),
+            Inconsistency::InvalidResetExpiry,
+        ),
+        (
+            "two links for one account",
+            json!([
+                reset(BOB_ID, KNOWN_DIGEST, ISSUED + DAY),
+                reset(BOB_ID, &digest(OTHER_CODE), ISSUED + DAY)
+            ]),
+            Inconsistency::DuplicateResetAccount,
+        ),
+    ];
+    for (case, records, problem) in cases {
+        let content = with_resets(legacy(), records).to_string();
+        let dir = written(&content);
+        let store = store_in(dir.path());
+        let expected = AccountStoreError::Inconsistent(problem);
+        for account in [ALICE_ID, BOB_ID] {
+            assert_eq!(
+                store
+                    .publish_reset(
+                        &id(account),
+                        digest("a replacement code"),
+                        Duration::from_secs(ISSUED + DAY),
+                    )
+                    .err(),
+                Some(ResetLinkError::Store(expected)),
+                "{case}: {account}"
+            );
+        }
+        assert_eq!(
+            store.sign_in("Alice", PASSWORD).err(),
+            Some(SignInError::Store(expected)),
+            "{case}"
+        );
+        assert_eq!(published(&store), 0, "{case}");
+        assert!(
+            bytes(dir.path()) == content.as_bytes(),
+            "{case}: a refused update changed the stored bytes"
+        );
+    }
 }
 
 #[test]
@@ -848,7 +1145,8 @@ fn issuance_refuses_an_expiry_the_clock_cannot_represent_before_touching_the_sto
     let store = store_in(dir.path());
     let too_late = at(latest_seconds());
     let too_early = UNIX_EPOCH - Duration::from_secs(DAY + 1);
-    for now in [too_late, too_early] {
+    let just_too_early = UNIX_EPOCH - Duration::from_secs(DAY) - Duration::from_nanos(1);
+    for now in [too_late, too_early, just_too_early] {
         assert_eq!(issue_refused(&store, ALICE_ID, now), ResetLinkError::Clock);
     }
     assert_eq!(names(dir.path()), [FILE]);
@@ -943,6 +1241,10 @@ fn reset_errors_describe_the_failure_and_keep_store_distinctions() {
         (
             inconsistent(Inconsistency::DuplicateResetDigest),
             "account store is inconsistent: password reset code digests are not unique",
+        ),
+        (
+            inconsistent(Inconsistency::DuplicateResetAccount),
+            "account store is inconsistent: an account has more than one password reset",
         ),
         (
             inconsistent(Inconsistency::UnknownResetAccount),
