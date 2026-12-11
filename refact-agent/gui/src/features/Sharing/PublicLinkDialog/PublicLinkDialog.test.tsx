@@ -57,13 +57,31 @@ function serialize(value: unknown): string {
   }
 }
 
-function setup({
-  target = { kind: "chat", id: "chat-1" },
-  authority = "owner",
-}: {
-  target?: PublicLinkTarget;
-  authority?: PublicLinkAuthority | null;
-} = {}) {
+type DialogInputs = {
+  target: PublicLinkTarget;
+  authority: PublicLinkAuthority | null;
+};
+
+function unsupportedAuthority(label: string, value: unknown) {
+  return { label, authority: value as PublicLinkAuthority };
+}
+
+const UNSUPPORTED_AUTHORITIES = [
+  unsupportedAuthority("undefined", undefined),
+  unsupportedAuthority("an unknown role", "member"),
+  unsupportedAuthority("a differently cased role", "Owner"),
+  unsupportedAuthority("a padded role", " admin"),
+  unsupportedAuthority("an empty string", ""),
+  unsupportedAuthority("a boolean", true),
+  unsupportedAuthority("an object", { role: "owner" }),
+];
+
+function setup(overrides: Partial<DialogInputs> = {}) {
+  let inputs: DialogInputs = {
+    target: { kind: "chat", id: "chat-1" },
+    authority: "owner",
+    ...overrides,
+  };
   const createLink = vi.fn<(request: PublicLinkRequest) => Promise<PublicLink>>(
     () => Promise.resolve(LINK),
   );
@@ -74,25 +92,32 @@ function setup({
     Promise.resolve(),
   );
   const onOpenChange = vi.fn<(open: boolean) => void>();
-  const dialogFor = (nextTarget: PublicLinkTarget) => (
+  const currentDialog = () => (
     <PublicLinkDialog
-      authority={authority}
+      authority={inputs.authority}
       copyText={copyText}
       createLink={createLink}
       onOpenChange={onOpenChange}
       open
       revokeLink={revokeLink}
-      target={nextTarget}
+      target={inputs.target}
     />
   );
-  const view = render(dialogFor(target));
+  const view = render(currentDialog());
+  const update = (next: Partial<DialogInputs>) => {
+    inputs = { ...inputs, ...next };
+    view.rerender(currentDialog());
+  };
   return {
     ...view,
     createLink,
     revokeLink,
     copyText,
-    retarget: (nextTarget: PublicLinkTarget) => {
-      view.rerender(dialogFor(nextTarget));
+    retarget: (target: PublicLinkTarget) => {
+      update({ target });
+    },
+    setAuthority: (authority: PublicLinkAuthority | null) => {
+      update({ authority });
     },
   };
 }
@@ -107,6 +132,20 @@ function createButton() {
 
 function linkField() {
   return screen.queryByRole("textbox", { name: "Public link" });
+}
+
+function buttonLabels() {
+  return within(dialog())
+    .getAllByRole("button")
+    .map((button) => button.textContent);
+}
+
+function expectNoSharedLink() {
+  expect(linkField()).toBeNull();
+  expect(screen.queryByDisplayValue(LINK.url)).toBeNull();
+  expect(dialog()).not.toHaveTextContent(SECRET);
+  expect(screen.queryByRole("button", { name: "Copy link" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Revoke link" })).toBeNull();
 }
 
 afterEach(() => {
@@ -469,6 +508,204 @@ describe("PublicLinkDialog", () => {
     expect(within(dialog()).queryByRole("status")).toBeNull();
     expect(linkField()).toBeNull();
     expect(createButton()).toBeEnabled();
+  });
+
+  it.each(UNSUPPORTED_AUTHORITIES)(
+    "offers no link actions when authority is $label",
+    ({ authority }) => {
+      const { createLink, revokeLink, copyText } = setup({ authority });
+
+      expect(
+        within(dialog()).getByText(
+          "Only the owner or an admin can create or revoke public links.",
+        ),
+      ).toBeInTheDocument();
+      expect(buttonLabels()).toStrictEqual(["Done"]);
+      expect(screen.queryByRole("radiogroup")).toBeNull();
+      expect(
+        within(dialog()).queryByText("Anyone with the link, no sign-in"),
+      ).toBeNull();
+      expect(linkField()).toBeNull();
+      expect(createLink).not.toHaveBeenCalled();
+      expect(revokeLink).not.toHaveBeenCalled();
+      expect(copyText).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { label: "null", authority: null },
+    unsupportedAuthority("undefined", undefined),
+    unsupportedAuthority("an unknown role", "member"),
+  ])(
+    "drops a shown link when authority becomes $label and never shows it again",
+    async ({ authority }) => {
+      const { user, createLink, setAuthority } = setup();
+      await user.click(createButton());
+      await screen.findByRole("textbox", { name: "Public link" });
+
+      setAuthority(authority);
+
+      expectNoSharedLink();
+      expect(buttonLabels()).toStrictEqual(["Done"]);
+
+      setAuthority("owner");
+
+      expectNoSharedLink();
+      expect(screen.getByRole("radio", { name: "Snapshot" })).toBeChecked();
+      expect(createButton()).toBeEnabled();
+      expect(within(dialog()).queryByRole("status")).toBeNull();
+      expect(createLink).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["before", "after"] as const)(
+    "ignores a creation that resolves %s authority returns",
+    async (when) => {
+      const staleLink = deferred<PublicLink>();
+      const { user, createLink, setAuthority } = setup();
+      createLink
+        .mockReturnValueOnce(staleLink.promise)
+        .mockResolvedValueOnce(SECOND_LINK);
+      await user.click(createButton());
+      const resolveStale = () =>
+        act(async () => {
+          staleLink.resolve(LINK);
+          await staleLink.promise;
+        });
+
+      setAuthority(null);
+      if (when === "before") await resolveStale();
+      setAuthority("owner");
+      expect(createButton()).toBeEnabled();
+      if (when === "after") await resolveStale();
+
+      expectNoSharedLink();
+      expect(within(dialog()).queryByRole("alert")).toBeNull();
+      expect(createButton()).not.toHaveAttribute("aria-busy", "true");
+
+      await user.click(createButton());
+
+      expect(createLink.mock.calls).toStrictEqual([
+        [{ kind: "chat", id: "chat-1", mode: "snapshot" }],
+        [{ kind: "chat", id: "chat-1", mode: "snapshot" }],
+      ]);
+      expect(
+        await screen.findByRole("textbox", { name: "Public link" }),
+      ).toHaveValue(SECOND_LINK.url);
+    },
+  );
+
+  it.each([
+    { outcome: "resolves", when: "before" },
+    { outcome: "resolves", when: "after" },
+    { outcome: "rejects", when: "before" },
+    { outcome: "rejects", when: "after" },
+  ] as const)(
+    "reports nothing when a revoke $outcome $when authority returns",
+    async ({ outcome, when }) => {
+      const staleRevoke = deferred<undefined>();
+      const { user, createLink, revokeLink, setAuthority } = setup();
+      createLink.mockResolvedValueOnce(LINK).mockResolvedValueOnce(SECOND_LINK);
+      revokeLink.mockReturnValueOnce(staleRevoke.promise);
+      await user.click(createButton());
+      await screen.findByRole("textbox", { name: "Public link" });
+      await user.click(screen.getByRole("button", { name: "Revoke link" }));
+      const settleStale = () =>
+        act(async () => {
+          if (outcome === "resolves") staleRevoke.resolve(undefined);
+          else staleRevoke.reject(new Error("late"));
+          await staleRevoke.promise.catch(() => undefined);
+        });
+
+      setAuthority(null);
+      if (when === "before") await settleStale();
+      setAuthority("owner");
+
+      expectNoSharedLink();
+      expect(within(dialog()).queryByRole("status")).toBeNull();
+      expect(within(dialog()).queryByRole("alert")).toBeNull();
+      await user.click(createButton());
+      expect(
+        await screen.findByRole("textbox", { name: "Public link" }),
+      ).toHaveValue(SECOND_LINK.url);
+      if (when === "after") await settleStale();
+
+      expect(linkField()).toHaveValue(SECOND_LINK.url);
+      expect(screen.getByRole("button", { name: "Copy link" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Revoke link" })).toBeEnabled();
+      expect(within(dialog()).queryByRole("status")).toBeNull();
+      expect(within(dialog()).queryByRole("alert")).toBeNull();
+      expect(revokeLink.mock.calls).toStrictEqual([[LINK.id]]);
+    },
+  );
+
+  it("discards the link when authority switches between owner and admin", async () => {
+    const { user, createLink, setAuthority } = setup();
+    createLink.mockResolvedValueOnce(LINK).mockResolvedValueOnce(SECOND_LINK);
+    await user.click(createButton());
+    await screen.findByRole("textbox", { name: "Public link" });
+
+    setAuthority("admin");
+
+    expectNoSharedLink();
+    expect(createButton()).toBeEnabled();
+
+    await user.click(createButton());
+    expect(
+      await screen.findByRole("textbox", { name: "Public link" }),
+    ).toHaveValue(SECOND_LINK.url);
+
+    setAuthority("owner");
+
+    expect(linkField()).toBeNull();
+    expect(screen.queryByDisplayValue(SECOND_LINK.url)).toBeNull();
+    expect(createButton()).toBeEnabled();
+  });
+
+  it.each(["owner", "admin"] as const)(
+    "lets an explicit %s create, copy and revoke a link",
+    async (authority) => {
+      const { user, createLink, copyText, revokeLink } = setup({ authority });
+
+      await user.click(createButton());
+      expect(
+        await screen.findByRole("textbox", { name: "Public link" }),
+      ).toHaveValue(LINK.url);
+      await user.click(screen.getByRole("button", { name: "Copy link" }));
+      expect(await within(dialog()).findByRole("status")).toHaveTextContent(
+        "Link copied.",
+      );
+      await user.click(screen.getByRole("button", { name: "Revoke link" }));
+      expect(
+        await within(dialog()).findByText(REVOKED_TEXT),
+      ).toBeInTheDocument();
+
+      expect(linkField()).toBeNull();
+      expect(createLink.mock.calls).toStrictEqual([
+        [{ kind: "chat", id: "chat-1", mode: "snapshot" }],
+      ]);
+      expect(copyText.mock.calls).toStrictEqual([[LINK.url]]);
+      expect(revokeLink.mock.calls).toStrictEqual([[LINK.id]]);
+    },
+  );
+
+  it("keeps every target protected while authority is lost", async () => {
+    const { user, createLink, setAuthority, retarget } = setup();
+    await user.click(createButton());
+    await screen.findByRole("textbox", { name: "Public link" });
+
+    setAuthority(null);
+    retarget({ kind: "app", id: "app-1" });
+
+    expect(buttonLabels()).toStrictEqual(["Done"]);
+    expect(linkField()).toBeNull();
+
+    setAuthority("admin");
+    retarget({ kind: "chat", id: "chat-1" });
+
+    expectNoSharedLink();
+    expect(createButton()).toBeEnabled();
+    expect(createLink).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the link secret out of logs and browser storage", async () => {

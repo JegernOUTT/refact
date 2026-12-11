@@ -76,6 +76,10 @@ function isMode(value: string): value is PublicLinkMode {
   return value === "snapshot" || value === "live";
 }
 
+function isAuthority(value: unknown): value is PublicLinkAuthority {
+  return value === "owner" || value === "admin";
+}
+
 const PublicLinkSession: React.FC<SessionProps> = ({
   target,
   authority,
@@ -290,12 +294,15 @@ const PublicLinkSession: React.FC<SessionProps> = ({
 export const PublicLinkDialog: React.FC<PublicLinkDialogProps> = ({
   open,
   onOpenChange,
+  authority,
   ...session
 }) => {
+  const granted = isAuthority(authority) ? authority : null;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <PublicLinkSession
-        key={`${session.target.kind}:${session.target.id}`}
+        key={`${session.target.kind}:${session.target.id}:${granted ?? "none"}`}
+        authority={granted}
         {...session}
       />
     </Dialog>
