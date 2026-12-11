@@ -347,8 +347,8 @@ mod tests {
         use crate::yaml_configs::customization_registry::tests::commit_project_registry;
         let (gcx, app, parent, a) = crate::agents::test_fixtures::app_with_parent_session("bound-grant").await;
         let b = tempfile::tempdir().unwrap();
-        let a = a.path().canonicalize().unwrap();
-        let b_root = b.path().canonicalize().unwrap();
+        let a = dunce::canonicalize(a.path()).unwrap();
+        let b_root = dunce::canonicalize(b.path()).unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![a.clone(), b_root.clone()];
         for (root, tool) in [(&a, "cat"), (&b_root, "tree")] {
             let dir = root.join(".refact/modes");

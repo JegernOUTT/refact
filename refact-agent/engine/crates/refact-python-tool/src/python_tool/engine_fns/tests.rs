@@ -33,7 +33,7 @@ pub(super) async fn commit_agent_policy(app: &AppState, root: &std::path::Path) 
     use crate::yaml_configs::customization_registry::tests::commit_project_registry;
     use crate::yaml_configs::mode_scope::{chat_mode_scope, ModeScope};
 
-    let root = root.canonicalize().unwrap();
+    let root = dunce::canonicalize(root).unwrap();
     commit_project_registry(&app.gcx, &root).await;
     let scope = ModeScope::Project(root);
     let thread = session(app).await.lock().await.thread.clone();

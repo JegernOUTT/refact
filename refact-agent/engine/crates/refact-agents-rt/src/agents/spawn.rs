@@ -1950,7 +1950,7 @@ mod bound_child_scope_tests {
         let request = super::super::tests::subagent_spawn_request("bound-child-parent", "src/a.rs");
         let scope = parent_mode_scope(&app, "bound-child-parent").await.unwrap();
         let config = prepare_launch(&app, &request, "bound-child-stateless", project_a.path().canonicalize().unwrap()).await.unwrap().0.config;
-        assert_eq!(config.bound_scope, Some(crate::yaml_configs::mode_scope::ModeScope::Project(project_a.path().canonicalize().unwrap())));
+        assert_eq!(config.bound_scope, Some(crate::yaml_configs::mode_scope::ModeScope::Project(dunce::canonicalize(project_a.path()).unwrap())));
         assert_ne!(config.bound_scope.as_ref().and_then(crate::yaml_configs::mode_scope::ModeScope::root), Some(b_root.as_path()));
         assert_eq!(scope, config.bound_scope.clone().unwrap());
     }
