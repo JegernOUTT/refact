@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(all(test, feature = "perf-tests"))]
 mod first_send;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -1080,6 +1080,29 @@ pub fn run_full_soak_ci_fixture() -> Result<FullSoakWorkloadBenchmarkReport, Str
                 warmup_samples: 0,
                 measured_samples: 1,
             },
+        ))
+}
+
+/// The CI fixture's workload with every wait for a chat's saved trajectory refused with `refusal`,
+/// as a save failure or a save timeout would refuse it: its first sample fails before the end of
+/// its measurement, so tests can check what such a sample leaves running.
+pub fn run_full_soak_ci_fixture_refusing_saves(
+    refusal: &str,
+) -> Result<FullSoakWorkloadBenchmarkReport, String> {
+    benchmark_runtime_builder()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed to start full soak CI Tokio runtime: {error}"))?
+        .block_on(crate::chat::trajectories::FAIL_SAVED_SNAPSHOT_WAIT.scope(
+            refusal.to_string(),
+            run_full_soak_workload(
+                &FullSoakWorkload::ci_fixture(),
+                &BenchmarkOptions {
+                    mode: HarnessMode::FullSoak,
+                    warmup_samples: 0,
+                    measured_samples: 1,
+                },
+            ),
         ))
 }
 
@@ -2234,13 +2257,21 @@ async fn run_full_soak_workload(
     let mut optimized_samples = Vec::with_capacity(options.measured_samples);
     for sample_index in 0..options.warmup_samples {
         for optimized in full_soak_variant_order(sample_index) {
-            let sample = run_full_soak_sample(workload, optimized).await?;
+            let sample = run_full_soak_sample(workload, optimized)
+                .await
+                .map_err(|error| {
+                    full_soak_sample_error(optimized, "warmup sample", sample_index, error)
+                })?;
             assert_full_soak_sample(&sample, optimized, "warmup sample", sample_index)?;
         }
     }
     for sample_index in 0..options.measured_samples {
         for optimized in full_soak_variant_order(sample_index) {
-            let sample = run_full_soak_sample(workload, optimized).await?;
+            let sample = run_full_soak_sample(workload, optimized)
+                .await
+                .map_err(|error| {
+                    full_soak_sample_error(optimized, "sample", sample_index, error)
+                })?;
             assert_full_soak_sample(&sample, optimized, "sample", sample_index)?;
             if optimized {
                 optimized_samples.push(sample);
@@ -2258,6 +2289,17 @@ async fn run_full_soak_workload(
     })
 }
 
+/// A sample's error, prefixed with the variant and the sample it broke in.
+fn full_soak_sample_error(
+    optimized: bool,
+    phase: &str,
+    sample_index: usize,
+    error: String,
+) -> String {
+    let variant = if optimized { "optimized" } else { "legacy" };
+    format!("{variant} {phase} {sample_index}: {error}")
+}
+
 /// The sample's invariants, failing with the variant, the sample and the components of any terminal
 /// operation failure, so a broken soak says which run broke what.
 fn assert_full_soak_sample(
@@ -2267,10 +2309,14 @@ fn assert_full_soak_sample(
     sample_index: usize,
 ) -> Result<(), String> {
     assert_full_soak_invariants(&sample.counters, &sample.subsystems).map_err(|error| {
-        let variant = if optimized { "optimized" } else { "legacy" };
-        format!(
-            "{variant} {phase} {sample_index}: {error}; terminal operation failure components {:?}",
-            sample.terminal_failure_components
+        full_soak_sample_error(
+            optimized,
+            phase,
+            sample_index,
+            format!(
+                "{error}; terminal operation failure components {:?}",
+                sample.terminal_failure_components
+            ),
         )
     })
 }
@@ -2490,19 +2536,23 @@ async fn measure_full_soak_sample(
             sse_events,
         ));
     }
-    // `maybe_save_trajectory_background` only binds each chat's live writer; the writer commits on
-    // its own task, and a commit fsyncs the file and its directory, so under IO load it can land
-    // long after the tool step. Wait until each chat's writer has committed the snapshot the chat
-    // holds now before flushing the index, counting trajectory files and restoring the chats: the
-    // counters then measure what the soak persisted, not how fast the disk was. A writer that does
-    // not commit fails the sample with the reason.
+    // `maybe_save_trajectory_background` only binds each chat's live writer; the writer saves on
+    // its own task, and a save fsyncs the file and its directory, so under IO load it can land long
+    // after the tool step. Before counting trajectory files and restoring the chats, wait until each
+    // chat's writer reports the version the chat holds now as saved (`committed_deliveries`: it
+    // binds the writer and takes the chat's lock, then waits at most `TRAJECTORY_FLUSH_TIMEOUT` for
+    // the saved version). The file count and the restores read that saved file, so they no longer
+    // depend on how fast the disk was. This is a save barrier only: the index update and the
+    // trajectory event follow the save on the writer's status task, so `index_writes`,
+    // `index_bytes_written` and `trajectory_events` stay what the sample observed by then. A chat
+    // whose version is not saved fails the sample with the reason.
     for (session, ..) in &sessions {
         if let Err(error) =
             crate::chat::trajectories::committed_deliveries(&fixture.base.app, session, &[]).await
         {
             let chat_id = session.lock().await.chat_id.clone();
             return Err(format!(
-                "full soak trajectory for {chat_id} was not committed: {error}"
+                "full soak trajectory for {chat_id} was not saved at its current version: {error}"
             ));
         }
     }
@@ -4213,10 +4263,21 @@ struct ProcessResourceSnapshot {
     write_bytes: Option<u64>,
 }
 
+/// Full-soak process sampler threads that have not exited yet.
+static FULL_SOAK_PROCESS_SAMPLERS_RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// How many full-soak process sampler threads are still running. Every sample stops its sampler
+/// however it ends, so outside a sample this is 0.
+pub fn full_soak_process_samplers_running() -> usize {
+    FULL_SOAK_PROCESS_SAMPLERS_RUNNING.load(Ordering::SeqCst)
+}
+
+/// Samples the process every 5 ms on a thread of its own until `finish` or drop: a sample that
+/// returns early (an error, a `?`) drops its sampler, and the drop stops and joins the thread.
 struct FullSoakProcessSampler {
     stop: Arc<AtomicBool>,
     snapshots: Arc<StdMutex<Vec<ProcessResourceSnapshot>>>,
-    task: std::thread::JoinHandle<()>,
+    task: Option<std::thread::JoinHandle<()>>,
 }
 
 impl FullSoakProcessSampler {
@@ -4225,9 +4286,17 @@ impl FullSoakProcessSampler {
         let snapshots = Arc::new(StdMutex::new(vec![sample_process_resources()]));
         let task_stop = stop.clone();
         let task_snapshots = snapshots.clone();
+        FULL_SOAK_PROCESS_SAMPLERS_RUNNING.fetch_add(1, Ordering::SeqCst);
         let task = std::thread::Builder::new()
             .name("full-soak-process-sampler".to_string())
             .spawn(move || {
+                struct Running;
+                impl Drop for Running {
+                    fn drop(&mut self) {
+                        FULL_SOAK_PROCESS_SAMPLERS_RUNNING.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _running = Running;
                 while !task_stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(5));
                     if let Ok(mut snapshots) = task_snapshots.lock() {
@@ -4235,19 +4304,30 @@ impl FullSoakProcessSampler {
                     }
                 }
             })
-            .map_err(|error| format!("failed to start full soak process sampler: {error}"))?;
+            .map_err(|error| {
+                FULL_SOAK_PROCESS_SAMPLERS_RUNNING.fetch_sub(1, Ordering::SeqCst);
+                format!("failed to start full soak process sampler: {error}")
+            })?;
         Ok(Self {
             stop,
             snapshots,
-            task,
+            task: Some(task),
         })
     }
 
-    fn finish(self) -> Result<FullSoakProcessMetrics, String> {
+    /// Stops the thread and waits for it; whether it panicked.
+    fn stop_and_join(&mut self) -> Result<(), String> {
         self.stop.store(true, Ordering::Relaxed);
-        self.task
-            .join()
-            .map_err(|_| "full soak process sampler panicked".to_string())?;
+        match self.task.take() {
+            Some(task) => task
+                .join()
+                .map_err(|_| "full soak process sampler panicked".to_string()),
+            None => Ok(()),
+        }
+    }
+
+    fn finish(mut self) -> Result<FullSoakProcessMetrics, String> {
+        self.stop_and_join()?;
         let mut snapshots = self
             .snapshots
             .lock()
@@ -4255,6 +4335,13 @@ impl FullSoakProcessSampler {
             .clone();
         snapshots.push(sample_process_resources());
         Ok(process_metrics_from_snapshots(&snapshots))
+    }
+}
+
+impl Drop for FullSoakProcessSampler {
+    fn drop(&mut self) {
+        // The sample is already failing with its own error, which a panic here would replace.
+        let _ = self.stop_and_join();
     }
 }
 
