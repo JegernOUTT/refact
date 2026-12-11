@@ -894,6 +894,7 @@ mod tests {
         assert_eq!(retained.snapshot.roots[0].id, "b-0");
     }
 
+    #[serial_test::serial(runtime_settings)]
     #[test]
     fn frozen_inventory_retries_and_capsule_beginning_survive_new_generations() {
         let views = WorkViews::default();
