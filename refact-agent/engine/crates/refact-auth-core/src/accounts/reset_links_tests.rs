@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::Path;
+use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,14 +11,16 @@ use tempfile::TempDir;
 
 use crate::store_file::StoreFileError;
 use crate::{
-    AccountId, AccountStore, AccountStoreError, Inconsistency, ResetCode, ResetLink,
-    ResetLinkError, SignInError, StorageError,
+    verify_password, AccountId, AccountStore, AccountStoreError, Inconsistency, PasswordError,
+    ResetCode, ResetLink, ResetLinkError, SignInError, StorageError,
 };
 
 const FILE: &str = "multiuser.json";
 const LOCK: &str = "multiuser.json.lock";
 const PASSWORD: &str = "correct horse battery staple";
 const BOB_PASSWORD: &str = "bob's own passphrase";
+const NEW_PASSWORD: &str = "bob's brand new passphrase";
+const BOB_TOKEN: &str = "5e55105e55105e55105e55105e55105e55105e55105e55105e55105e55105e55";
 const ALICE_ID: &str = "0123456789abcdef0123456789abcdef";
 const BOB_ID: &str = "fedcba9876543210fedcba9876543210";
 const CAROL_ID: &str = "00000000000000000000000000000000";
@@ -200,6 +203,56 @@ fn session_holder(store: &AccountStore, token: &str) -> Option<String> {
         .map(|account| account.username().as_str().to_owned())
 }
 
+fn redeemed(store: &AccountStore, code: &str, password: &str, now: SystemTime) -> AccountId {
+    let before = published(store);
+    let account = store
+        .reset_password(code, password, now)
+        .unwrap_or_else(|error| panic!("redeeming a reset link failed: {error:?}"));
+    assert_eq!(
+        published(store),
+        before + 1,
+        "a redemption requests one publication"
+    );
+    account
+}
+
+fn redeem_refused(
+    store: &AccountStore,
+    code: &str,
+    password: &str,
+    now: SystemTime,
+) -> ResetLinkError {
+    let before = published(store);
+    let error = match store.reset_password(code, password, now) {
+        Ok(account) => panic!("a reset link was unexpectedly redeemed for {account:?}"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        published(store),
+        before,
+        "a refused redemption requested a publication"
+    );
+    error
+}
+
+fn signs_in(store: &AccountStore, username: &str, password: &str) -> bool {
+    match store.sign_in(username, password) {
+        Ok(_) => true,
+        Err(SignInError::Denied) => false,
+        Err(error) => panic!("signing in as {username:?} failed: {error:?}"),
+    }
+}
+
+fn session(account_id: &str, token: &str) -> Value {
+    json!({"account_id": account_id, "token_sha256": digest(token)})
+}
+
+fn bob_verifier(document: &Value) -> &str {
+    document["accounts"][1]["password_hash"]
+        .as_str()
+        .expect("the fixture keeps Bob second")
+}
+
 fn assert_unusable(case: &str, content: &str, expected: AccountStoreError) {
     let dir = written(content);
     let store = store_in(dir.path());
@@ -217,6 +270,15 @@ fn assert_unusable(case: &str, content: &str, expected: AccountStoreError) {
             ResetLinkError::Store(expected),
             "{case}: {account}"
         );
+    }
+    for code in [KNOWN_CODE, OTHER_CODE, ""] {
+        for password in [NEW_PASSWORD, ""] {
+            assert_eq!(
+                redeem_refused(&store, code, password, at(ISSUED)),
+                ResetLinkError::Store(expected),
+                "{case}: redeeming {code:?}"
+            );
+        }
     }
     assert_eq!(names(dir.path()), [FILE], "{case}");
     assert!(
@@ -790,6 +852,10 @@ fn unusable_stores_are_errors_rather_than_unavailable_links() {
         ResetLinkError::Store(error) => assert!(unreadable(error), "{error:?}"),
         other => panic!("expected a storage error, got {other:?}"),
     }
+    match redeem_refused(&store, KNOWN_CODE, NEW_PASSWORD, at(ISSUED)) {
+        ResetLinkError::Store(error) => assert!(unreadable(error), "{error:?}"),
+        other => panic!("expected a storage error, got {other:?}"),
+    }
     assert_eq!(names(dir.path()), [FILE]);
 }
 
@@ -1312,6 +1378,14 @@ fn reset_errors_describe_the_failure_and_keep_store_distinctions() {
             "the account does not exist",
         ),
         (
+            ResetLinkError::Unavailable.to_string(),
+            "the password reset link is unavailable",
+        ),
+        (
+            ResetLinkError::Password(PasswordError::TooShort).to_string(),
+            "password must be at least 8 characters long",
+        ),
+        (
             ResetLinkError::Clock.to_string(),
             "the reset link expiry cannot be represented",
         ),
@@ -1421,5 +1495,454 @@ fn concurrent_issuances_and_sign_ins_all_commit_with_one_link_per_account() {
     assert_eq!(stored["browser_sessions"].as_array().map(Vec::len), Some(4));
     for token in &tokens {
         assert_eq!(session_holder(&reopened, token).as_deref(), Some("Alice"));
+    }
+}
+
+#[test]
+fn a_redeemed_link_replaces_the_password_and_signs_out_only_that_account() {
+    let dir = written(&legacy().to_string());
+    let store = store_in(dir.path());
+    let bob_tokens = [
+        session_token(&store, "Bob", BOB_PASSWORD),
+        session_token(&store, "bob", BOB_PASSWORD),
+    ];
+    let alice_token = session_token(&store, "Alice", PASSWORD);
+    let alice_code = issued(&store, ALICE_ID, at(ISSUED));
+    let bob_code = issued(&store, BOB_ID, at(ISSUED));
+    let before = persisted(dir.path());
+
+    let account = redeemed(
+        &store,
+        bob_code.as_str(),
+        NEW_PASSWORD,
+        at(ISSUED + DAY / 2),
+    );
+    assert_eq!(account, id(BOB_ID));
+
+    let stored = persisted(dir.path());
+    assert_ne!(bob_verifier(&stored), bob_verifier(&before));
+    assert_eq!(
+        verify_password(NEW_PASSWORD, bob_verifier(&stored)),
+        Ok(true)
+    );
+    assert_eq!(
+        verify_password(BOB_PASSWORD, bob_verifier(&stored)),
+        Ok(false)
+    );
+    let expected = edited(before, |doc| {
+        doc["accounts"][1]["password_hash"] = json!(bob_verifier(&stored));
+        doc["password_resets"] =
+            json!([reset(ALICE_ID, &digest(alice_code.as_str()), ISSUED + DAY)]);
+        doc["browser_sessions"] = json!([session(ALICE_ID, &alice_token)]);
+    });
+    assert!(
+        stored == expected,
+        "the redemption changed more than Bob's verifier, link and sessions"
+    );
+
+    let reopened = store_in(dir.path());
+    for token in &bob_tokens {
+        assert_eq!(session_holder(&reopened, token), None);
+    }
+    assert_eq!(
+        session_holder(&reopened, &alice_token).as_deref(),
+        Some("Alice")
+    );
+    assert_eq!(holder(&reopened, bob_code.as_str(), at(ISSUED)), None);
+    assert_eq!(
+        holder(&reopened, alice_code.as_str(), at(ISSUED)).as_deref(),
+        Some("Alice")
+    );
+    assert!(!signs_in(&reopened, "Bob", BOB_PASSWORD));
+    assert!(!signs_in(&reopened, "Alice", NEW_PASSWORD));
+    assert!(signs_in(&reopened, "Bob", NEW_PASSWORD));
+    assert!(signs_in(&reopened, "Alice", PASSWORD));
+}
+
+#[test]
+fn a_link_is_redeemed_once_and_later_attempts_change_nothing() {
+    let dir = written(&legacy().to_string());
+    let store = store_in(dir.path());
+    let code = issued(&store, BOB_ID, at(ISSUED));
+    let token = session_token(&store, "Bob", BOB_PASSWORD);
+    redeemed(&store, code.as_str(), NEW_PASSWORD, at(ISSUED));
+
+    let stored = persisted(dir.path());
+    let expected = edited(legacy(), |doc| {
+        doc["accounts"][1]["password_hash"] = json!(bob_verifier(&stored))
+    });
+    assert!(
+        stored == expected,
+        "the redeemed store does not return to the accounts document"
+    );
+    let after = bytes(dir.path());
+    let reopened = store_in(dir.path());
+    for store in [&store, &reopened] {
+        for password in [NEW_PASSWORD, BOB_PASSWORD, "yet another passphrase", ""] {
+            assert_eq!(
+                redeem_refused(store, code.as_str(), password, at(ISSUED)),
+                ResetLinkError::Unavailable
+            );
+            assert!(
+                bytes(dir.path()) == after,
+                "a repeated redemption changed the store"
+            );
+        }
+    }
+    assert_eq!(session_holder(&reopened, &token), None);
+    assert!(signs_in(&reopened, "Bob", NEW_PASSWORD));
+}
+
+#[test]
+fn concurrent_redemptions_of_one_link_have_exactly_one_winner() {
+    const CONTENDERS: usize = 6;
+    let dir = written(&legacy().to_string());
+    let store = store_in(dir.path());
+    let code = issued(&store, BOB_ID, at(ISSUED));
+    let bob_token = session_token(&store, "Bob", BOB_PASSWORD);
+    let passwords: Vec<String> = (0..CONTENDERS)
+        .map(|index| format!("contender passphrase {index}"))
+        .collect();
+    let barrier = Barrier::new(CONTENDERS + 2);
+    let (outcomes, alice_tokens) = thread::scope(|scope| {
+        let contenders: Vec<_> = passwords
+            .iter()
+            .map(|password| {
+                let (store, barrier, code) = (&store, &barrier, &code);
+                scope.spawn(move || {
+                    barrier.wait();
+                    store.reset_password(code.as_str(), password, at(ISSUED))
+                })
+            })
+            .collect();
+        let signers: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    session_token(&store, "Alice", PASSWORD)
+                })
+            })
+            .collect();
+        let outcomes: Vec<Result<AccountId, ResetLinkError>> = contenders
+            .into_iter()
+            .map(|contender| contender.join().unwrap())
+            .collect();
+        let tokens: Vec<String> = signers
+            .into_iter()
+            .map(|signer| signer.join().unwrap())
+            .collect();
+        (outcomes, tokens)
+    });
+    let winners: Vec<usize> = (0..CONTENDERS)
+        .filter(|index| outcomes[*index].is_ok())
+        .collect();
+    assert_eq!(winners.len(), 1, "{outcomes:?}");
+    for (index, outcome) in outcomes.iter().enumerate() {
+        match outcome {
+            Ok(account) => assert_eq!(*account, id(BOB_ID)),
+            Err(error) => assert_eq!(*error, ResetLinkError::Unavailable, "contender {index}"),
+        }
+    }
+    assert_eq!(published(&store), 5);
+
+    let reopened = store_in(dir.path());
+    assert_eq!(session_holder(&reopened, &bob_token), None);
+    for token in &alice_tokens {
+        assert_eq!(session_holder(&reopened, token).as_deref(), Some("Alice"));
+    }
+    assert_eq!(holder(&reopened, code.as_str(), at(ISSUED)), None);
+    assert!(!signs_in(&reopened, "Bob", BOB_PASSWORD));
+    for (index, password) in passwords.iter().enumerate() {
+        assert_eq!(
+            signs_in(&reopened, "Bob", password),
+            index == winners[0],
+            "contender {index}"
+        );
+    }
+}
+
+#[test]
+fn redemption_ends_exactly_at_the_deadline() {
+    for fraction in [0, 750_000_100] {
+        let dir = written(&legacy().to_string());
+        let store = store_in(dir.path());
+        let now = instant(ISSUED, fraction);
+        let deadline = now + Duration::from_secs(DAY);
+        let code = issued(&store, BOB_ID, now);
+        let content = bytes(dir.path());
+        for late in [deadline, deadline + TICK, at(ISSUED + 30 * DAY)] {
+            assert_eq!(
+                redeem_refused(&store, code.as_str(), NEW_PASSWORD, late),
+                ResetLinkError::Unavailable,
+                "fraction {fraction}"
+            );
+            assert!(
+                bytes(dir.path()) == content,
+                "fraction {fraction}: an expired redemption changed the store"
+            );
+        }
+        redeemed(&store, code.as_str(), NEW_PASSWORD, deadline - TICK);
+        assert!(signs_in(&store_in(dir.path()), "Bob", NEW_PASSWORD));
+    }
+
+    let finer = fractional_reset(BOB_ID, KNOWN_DIGEST, ISSUED + DAY, json!(999_999_999));
+    let content = with_resets(legacy(), json!([finer])).to_string();
+    let dir = written(&content);
+    let store = store_in(dir.path());
+    assert_eq!(
+        redeem_refused(&store, KNOWN_CODE, NEW_PASSWORD, at(ISSUED + DAY + 1)),
+        ResetLinkError::Unavailable
+    );
+    assert!(bytes(dir.path()) == content.as_bytes());
+    assert_eq!(names(dir.path()), [FILE]);
+    redeemed(
+        &store,
+        KNOWN_CODE,
+        NEW_PASSWORD,
+        instant(ISSUED + DAY, 999_999_900),
+    );
+    assert!(persisted(dir.path()).get("password_resets").is_none());
+}
+
+#[test]
+fn a_replaced_link_is_unavailable_and_its_replacement_redeems() {
+    let dir = written(&legacy().to_string());
+    let store = store_in(dir.path());
+    let first = issued(&store, BOB_ID, at(ISSUED));
+    let second = issued(&store, BOB_ID, at(ISSUED + 60));
+    let content = bytes(dir.path());
+    assert_eq!(
+        redeem_refused(&store, first.as_str(), NEW_PASSWORD, at(ISSUED + 120)),
+        ResetLinkError::Unavailable
+    );
+    assert!(
+        bytes(dir.path()) == content,
+        "a replaced link changed the store"
+    );
+    assert_eq!(
+        redeemed(&store, second.as_str(), NEW_PASSWORD, at(ISSUED + 120)),
+        id(BOB_ID)
+    );
+    assert_eq!(
+        redeem_refused(
+            &store,
+            first.as_str(),
+            "the first link's password",
+            at(ISSUED + 120)
+        ),
+        ResetLinkError::Unavailable
+    );
+    assert!(signs_in(&store_in(dir.path()), "Bob", NEW_PASSWORD));
+}
+
+#[test]
+fn refused_redemptions_keep_the_stored_bytes_and_the_link() {
+    let seeded = |mode: &str| {
+        edited(document(mode), |doc| {
+            doc["browser_sessions"] = json!([session(BOB_ID, BOB_TOKEN)]);
+            doc["password_resets"] = json!([reset(BOB_ID, KNOWN_DIGEST, ISSUED + DAY)]);
+        })
+        .to_string()
+    };
+    let disabled = seeded("off");
+    let dir = written(&disabled);
+    let store = store_in(dir.path());
+    assert_eq!(
+        redeem_refused(&store, KNOWN_CODE, NEW_PASSWORD, at(ISSUED)),
+        ResetLinkError::Unavailable
+    );
+    assert!(bytes(dir.path()) == disabled.as_bytes());
+    assert_eq!(names(dir.path()), [FILE]);
+
+    let content = seeded("on");
+    let dir = written(&content);
+    let store = store_in(dir.path());
+    let unknown = [
+        OTHER_CODE.to_owned(),
+        String::new(),
+        KNOWN_DIGEST.to_owned(),
+        BOB_TOKEN.to_owned(),
+        KNOWN_CODE.to_uppercase(),
+        format!(" {KNOWN_CODE}"),
+        format!("{KNOWN_CODE}\n"),
+        KNOWN_CODE[..63].to_owned(),
+        format!("{KNOWN_CODE}0"),
+    ];
+    for code in &unknown {
+        assert_eq!(
+            redeem_refused(&store, code, NEW_PASSWORD, at(ISSUED)),
+            ResetLinkError::Unavailable,
+            "{code:?}"
+        );
+    }
+    let too_short = ["", "seven77", "пароль1", "ééééééé", "🔑🔑🔑🔑🔑🔑🔑"];
+    for password in too_short {
+        assert_eq!(
+            redeem_refused(&store, KNOWN_CODE, password, at(ISSUED)),
+            ResetLinkError::Password(PasswordError::TooShort),
+            "{password:?}"
+        );
+    }
+    assert!(
+        bytes(dir.path()) == content.as_bytes(),
+        "a refused redemption changed the store"
+    );
+    assert_eq!(names(dir.path()), [FILE]);
+    assert_eq!(
+        holder(&store, KNOWN_CODE, at(ISSUED)).as_deref(),
+        Some("Bob")
+    );
+    assert_eq!(session_holder(&store, BOB_TOKEN).as_deref(), Some("Bob"));
+
+    redeemed(&store, KNOWN_CODE, "пароль12", at(ISSUED));
+    assert_eq!(session_holder(&store, BOB_TOKEN), None);
+    assert!(signs_in(&store_in(dir.path()), "Bob", "пароль12"));
+}
+
+#[test]
+fn a_stale_redemption_precheck_is_rechecked_under_the_lock() {
+    let content = edited(legacy(), |doc| {
+        doc["browser_sessions"] = json!([session(BOB_ID, BOB_TOKEN)]);
+        doc["password_resets"] = json!([reset(BOB_ID, KNOWN_DIGEST, ISSUED + DAY)]);
+    });
+    let stale: [(&str, fn(&mut Value), ResetLinkError); 8] = [
+        (
+            "link consumed",
+            |doc| {
+                doc.as_object_mut().unwrap().remove("password_resets");
+            },
+            ResetLinkError::Unavailable,
+        ),
+        (
+            "link replaced",
+            |doc| doc["password_resets"][0]["code_sha256"] = json!(digest(OTHER_CODE)),
+            ResetLinkError::Unavailable,
+        ),
+        (
+            "link moved to another account",
+            |doc| doc["password_resets"][0]["account_id"] = json!(ALICE_ID),
+            ResetLinkError::Unavailable,
+        ),
+        (
+            "link expired",
+            |doc| doc["password_resets"][0]["expires_at"] = json!(ISSUED),
+            ResetLinkError::Unavailable,
+        ),
+        (
+            "mode turned off",
+            |doc| doc["mode"] = json!("off"),
+            ResetLinkError::Unavailable,
+        ),
+        (
+            "account removed",
+            |doc| {
+                doc["accounts"].as_array_mut().unwrap().remove(1);
+                let doc = doc.as_object_mut().unwrap();
+                doc.remove("password_resets");
+                doc.remove("browser_sessions");
+            },
+            ResetLinkError::Unavailable,
+        ),
+        (
+            "store corrupted",
+            |doc| *doc = json!("not an account store"),
+            ResetLinkError::Store(AccountStoreError::Malformed),
+        ),
+        (
+            "store made inconsistent",
+            |doc| doc["owner_account_id"] = json!(CAROL_ID),
+            ResetLinkError::Store(AccountStoreError::Inconsistent(Inconsistency::UnknownOwner)),
+        ),
+    ];
+    let new_verifier = verifier(NEW_PASSWORD, b"a fresh salt!!!!");
+    for (case, edit, expected) in stale {
+        let dir = written(&content.to_string());
+        let store = store_in(dir.path());
+        let changed = edited(content.clone(), edit).to_string();
+        fs::write(dir.path().join(FILE), &changed).unwrap();
+        assert_eq!(
+            store
+                .redeem(KNOWN_CODE, &id(BOB_ID), new_verifier.clone(), at(ISSUED))
+                .err(),
+            Some(expected),
+            "{case}"
+        );
+        assert_eq!(published(&store), 0, "{case}");
+        assert!(
+            bytes(dir.path()) == changed.as_bytes(),
+            "{case}: the stale redemption changed the store"
+        );
+    }
+
+    let dir = written(&content.to_string());
+    let store = store_in(dir.path());
+    let alice_token = session_token(&store, "Alice", PASSWORD);
+    store
+        .redeem(KNOWN_CODE, &id(BOB_ID), new_verifier.clone(), at(ISSUED))
+        .unwrap_or_else(|error| panic!("a concurrent sign-in blocked the redemption: {error:?}"));
+    let expected = edited(legacy(), |doc| {
+        doc["accounts"][1]["password_hash"] = json!(new_verifier);
+        doc["browser_sessions"] = json!([session(ALICE_ID, &alice_token)]);
+    });
+    assert!(
+        persisted(dir.path()) == expected,
+        "the redemption lost the concurrent sign-in or kept Bob's session"
+    );
+}
+
+#[test]
+fn redemption_persists_and_renders_no_raw_password_or_code() {
+    let short = "Zq9#xY!";
+    let dir = written(&legacy().to_string());
+    let store = store_in(dir.path());
+    let alice_code = issued(&store, ALICE_ID, at(ISSUED));
+    let code = issued(&store, BOB_ID, at(ISSUED));
+    let token = session_token(&store, "Bob", BOB_PASSWORD);
+    let old_verifier = bob_verifier(&persisted(dir.path())).to_owned();
+    let refused_password = redeem_refused(&store, alice_code.as_str(), short, at(ISSUED));
+    let account = redeemed(&store, code.as_str(), NEW_PASSWORD, at(ISSUED));
+    let refused_link = redeem_refused(&store, code.as_str(), NEW_PASSWORD, at(ISSUED));
+
+    let at_rest = String::from_utf8(bytes(dir.path())).unwrap();
+    let code_digest = digest(code.as_str());
+    let token_digest = digest(&token);
+    for secret in [
+        code.as_str(),
+        &code_digest,
+        NEW_PASSWORD,
+        BOB_PASSWORD,
+        short,
+        &token,
+        &token_digest,
+        &old_verifier,
+    ] {
+        assert!(
+            !at_rest.contains(secret),
+            "the store keeps a secret at rest"
+        );
+    }
+    let lock = fs::read(dir.path().join(LOCK)).unwrap();
+    assert!(lock.is_empty(), "the lock file holds data");
+
+    let rendered = [
+        format!("{account:?}"),
+        format!("{refused_password:?}"),
+        refused_password.to_string(),
+        format!("{refused_link:?}"),
+        refused_link.to_string(),
+    ];
+    for (index, text) in rendered.iter().enumerate() {
+        for secret in [
+            code.as_str(),
+            alice_code.as_str(),
+            NEW_PASSWORD,
+            short,
+            &token,
+        ] {
+            assert!(
+                !text.contains(secret),
+                "rendered value {index} reveals a secret"
+            );
+        }
     }
 }

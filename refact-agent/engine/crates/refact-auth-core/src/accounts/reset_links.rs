@@ -4,9 +4,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use super::{
-    encode, is_lowercase_hex, load, AccountId, AccountStore, AccountStoreError, Loaded,
-    MultiUserMode, StoredReset,
+    encode, is_lowercase_hex, load, AccountId, AccountStore, AccountStoreError, AccountSummary,
+    Loaded, MultiUserMode, StoredReset,
 };
+use crate::password::{hash_password, PasswordError};
 use crate::store_file::StoreFileError;
 use crate::username::Username;
 
@@ -27,6 +28,8 @@ pub enum ResetLink {
 pub enum ResetLinkError {
     Disabled,
     UnknownAccount,
+    Unavailable,
+    Password(PasswordError),
     Clock,
     Randomness,
     Store(AccountStoreError),
@@ -51,9 +54,52 @@ impl AccountStore {
         now: SystemTime,
     ) -> Result<ResetLink, AccountStoreError> {
         Ok(match load(self.file.read()?)?.reset_holder(code, now) {
-            Some(username) => ResetLink::Usable(username),
+            Some(account) => ResetLink::Usable(account.username.clone()),
             None => ResetLink::Unavailable,
         })
+    }
+
+    pub fn reset_password(
+        &self,
+        code: &str,
+        password: &str,
+        now: SystemTime,
+    ) -> Result<AccountId, ResetLinkError> {
+        let account = load(self.file.read()?)?
+            .reset_holder(code, now)
+            .map(|holder| holder.id.clone())
+            .ok_or(ResetLinkError::Unavailable)?;
+        let password_hash = hash_password(password).map_err(ResetLinkError::Password)?;
+        self.redeem(code, &account, password_hash, now)?;
+        Ok(account)
+    }
+
+    pub(super) fn redeem(
+        &self,
+        code: &str,
+        account: &AccountId,
+        password_hash: String,
+        now: SystemTime,
+    ) -> Result<(), ResetLinkError> {
+        self.update::<ResetLinkError>(|stored| {
+            let loaded = load(stored)?;
+            if loaded.reset_holder(code, now).map(|holder| &holder.id) != Some(account) {
+                return Err(ResetLinkError::Unavailable);
+            }
+            let mut document = loaded.document;
+            let record = document
+                .accounts
+                .iter_mut()
+                .find(|record| record.id == account.as_str())
+                .ok_or(ResetLinkError::Unavailable)?;
+            record.password_hash = password_hash;
+            document
+                .password_resets
+                .retain(|reset| reset.account_id != account.as_str());
+            document.remove_account_sessions(account);
+            Ok(encode(document)?)
+        })?;
+        Ok(())
     }
 
     pub(super) fn publish_reset(
@@ -92,7 +138,7 @@ impl Loaded {
         Ok(())
     }
 
-    fn reset_holder(&self, code: &str, now: SystemTime) -> Option<Username> {
+    fn reset_holder(&self, code: &str, now: SystemTime) -> Option<&AccountSummary> {
         if self.state.mode != MultiUserMode::On || !is_lowercase_hex(code, CODE_BYTES * 2) {
             return None;
         }
@@ -113,7 +159,6 @@ impl Loaded {
             .accounts
             .iter()
             .find(|account| account.id.as_str() == reset.account_id)
-            .map(|account| account.username.clone())
     }
 }
 
@@ -173,6 +218,8 @@ impl fmt::Display for ResetLinkError {
         match self {
             ResetLinkError::Disabled => f.write_str("multi-user accounts are not enabled"),
             ResetLinkError::UnknownAccount => f.write_str("the account does not exist"),
+            ResetLinkError::Unavailable => f.write_str("the password reset link is unavailable"),
+            ResetLinkError::Password(error) => fmt::Display::fmt(error, f),
             ResetLinkError::Clock => f.write_str("the reset link expiry cannot be represented"),
             ResetLinkError::Randomness => f.write_str("secure randomness is unavailable"),
             ResetLinkError::Store(error) => fmt::Display::fmt(error, f),
