@@ -1836,6 +1836,187 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn a_raw_emulation_write_on_a_legacy_device_tab_refuses_reattachment() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let cache = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let cmdline = crate::global_context::CommandLine::from_iter_safe([
+            "browser-legacy-raw-emulation-e2e",
+            "--http-port",
+            "0",
+            "--lsp-port",
+            "0",
+            "--no-scheduler",
+        ])
+        .unwrap();
+        let (gcx, _) = crate::global_context::create_global_context(
+            cache.path().to_path_buf(),
+            config.path().to_path_buf(),
+            cmdline,
+        )
+        .await
+        .unwrap();
+        let chat_id = format!("browser-legacy-raw-{}", uuid::Uuid::new_v4());
+        let key = get_session_hashmap_key("chrome", &chat_id);
+        let settings = SettingsChrome {
+            headless: "true".to_string(),
+            chromium_sandbox: "false".to_string(),
+            ..Default::default()
+        };
+        setup_chrome_session(gcx.clone(), &settings, &key, &chat_id)
+            .await
+            .unwrap();
+        let chrome_session = gcx
+            .integration_sessions
+            .lock()
+            .await
+            .get(&key)
+            .cloned()
+            .expect("setup registers the session");
+        session_open_tab(
+            &chrome_session,
+            gcx.clone(),
+            &"phone".to_string(),
+            &DeviceType::Mobile,
+            &settings,
+        )
+        .await
+        .unwrap();
+        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+        let (generation, runtime) = find_runtime_by_chat_id(app.clone(), &chat_id)
+            .await
+            .unwrap();
+        let (raw, reconnected) = {
+            let mut rt = runtime.lock().await;
+            // A structured request shares the runtime with the legacy tab it has selected.
+            let raw = browser_controller::execute_steps_with_runtime(
+                &mut rt,
+                &[crate::integrations::browser_models::BrowserStep::CdpSend {
+                    method: "Emulation.setDeviceMetricsOverride".into(),
+                    params: Some(json!({
+                        "width": 500, "height": 600, "deviceScaleFactor": 1, "mobile": false
+                    })),
+                    target: Default::default(),
+                }],
+                &ImagePolicy::default(),
+            );
+            rt.checkpoint_document_identity().unwrap();
+            rt.browser.disconnect_transport();
+            (
+                raw,
+                rt.reconnect_same_process()
+                    .map(|outcome| outcome.same_state_verified),
+            )
+        };
+        gcx.integration_sessions.lock().await.remove(&key);
+        remove_browser_runtime(app, &generation).await;
+        assert!(raw.ok, "{raw:?}");
+        let refused = reconnected.expect_err(
+            "a raw emulation write may have replaced the recorded device, so replay cannot restore it",
+        );
+        assert!(refused.starts_with("Reconnect refused"), "{refused}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn a_chat_reset_drops_the_replay_record_of_the_device_it_restored() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        use crate::integrations::browser_runtime::project_browser::open_project_tab;
+        use refact_browser::context_state::{ViewportState, apply_viewport};
+        use refact_browser::shell::activity::AgentActor;
+        let profile = tempfile::tempdir().unwrap();
+        let mut runtime = refact_browser::BrowserRuntime::launch(
+            profile.path().to_path_buf(),
+            refact_browser::BrowserLaunchOptions {
+                headless: true,
+                chromium_sandbox: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        runtime.reattach("project-browser:legacy-device-chat-reset");
+        let a = open_project_tab(&mut runtime, Some("chat-a")).unwrap();
+        let b = open_project_tab(&mut runtime, Some("chat-b")).unwrap();
+        let phone = ViewportState {
+            width: 390,
+            height: 844,
+            device_scale_factor: 3.0,
+            is_mobile: true,
+            has_touch: false,
+        };
+        // Both tabs carry a chrome-tool device: applied, recorded and kept for replay.
+        for tab in [&a, &b] {
+            apply_viewport(tab, &phone).unwrap();
+            let id = tab.get_target_id().to_string();
+            runtime
+                .legacy_tab_viewports
+                .insert(id.clone(), phone.clone());
+            runtime.tab_devices.insert(id, phone.clone());
+        }
+        let a_id = a.get_target_id().to_string();
+        let b_id = b.get_target_id().to_string();
+        let read = |tab: &HeadlessTab| -> Vec<f64> {
+            let rendered = tab
+                .evaluate(
+                    "JSON.stringify([screen.width, screen.height, innerWidth, innerHeight, devicePixelRatio])",
+                    false,
+                )
+                .unwrap()
+                .value
+                .unwrap();
+            serde_json::from_str(rendered.as_str().unwrap()).unwrap()
+        };
+        let as_phone = read(&b);
+        let runtime = Arc::new(AMutex::new(runtime));
+        let actor = AgentActor {
+            chat_id: "chat-a".into(),
+            root_chat_id: None,
+        };
+        let reset = browser_controller::execute_request_for_actor(
+            runtime.clone(),
+            serde_json::from_value(json!({
+                "target": {"type": "id", "id": a_id},
+                "page_context": "none",
+                "steps": [{"action": "reset"}]
+            }))
+            .unwrap(),
+            &ImagePolicy::default(),
+            Some(&actor),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(reset.ok, "{reset:?}");
+        let mut rt = runtime.lock().await;
+        let a_reset = read(&rt.find_tab(&a_id).unwrap());
+        assert_ne!(
+            a_reset, as_phone,
+            "chat A's reset restores its tab to the context"
+        );
+        assert!(!rt.tab_devices.contains_key(&a_id));
+        assert_eq!(
+            read(&rt.find_tab(&b_id).unwrap()),
+            as_phone,
+            "chat B's device stays"
+        );
+        rt.set_active_tab_target_id(b_id.clone());
+        rt.checkpoint_document_identity().unwrap();
+        rt.browser.disconnect_transport();
+        let outcome = rt
+            .reconnect_same_process()
+            .unwrap_or_else(|error| panic!("chat B's replayable device must reattach: {error}"));
+        assert!(outcome.same_state_verified, "{outcome:?}");
+        assert_eq!(
+            read(&rt.find_tab(&a_id).unwrap()),
+            a_reset,
+            "reconnect must not replay the device chat A's reset removed"
+        );
+        assert_eq!(read(&rt.find_tab(&b_id).unwrap()), as_phone);
+        assert_eq!(rt.tab_devices.get(&b_id), Some(&phone));
+    }
+
     async fn managed_app(
         pinned_root: &std::path::Path,
     ) -> (Arc<GlobalContext>, crate::app_state::AppState) {

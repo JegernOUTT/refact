@@ -2911,7 +2911,7 @@ fn execute_reset_step(runtime: &mut BrowserRuntime, idx: usize, tabs: &[Arc<Tab>
     })();
     match result {
         Ok(counts) => {
-            runtime.tab_devices.clear();
+            runtime.forget_tab_devices();
             runtime.cpu_throttled_tabs.clear();
             StepResult::success(idx, counts.summary()).with_data(counts.data())
         }
@@ -3410,7 +3410,7 @@ fn execute_chat_reset_step(
             }
             if runtime.tab_devices.contains_key(&id) {
                 restore_tab_to_context(runtime, tab)?;
-                runtime.tab_devices.remove(&id);
+                runtime.forget_tab_device(&id);
                 counts.devices += 1;
             }
         }
@@ -3574,6 +3574,7 @@ fn is_raw_emulation_write(method: &str) -> bool {
 
 fn fence_raw_emulation(runtime: &mut BrowserRuntime, method: &str, target_id: Option<&str>) {
     if is_raw_emulation_write(method) {
+        runtime.note_raw_emulation(target_id);
         if let Some(id) = target_id {
             runtime
                 .tab_gate(id)
