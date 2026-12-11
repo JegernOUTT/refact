@@ -1,0 +1,471 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parseWhoami, readWhoami, type WhoamiSession } from "./authApi";
+
+const OWNER_ID = "4d2dba1506d74865922aafc7407c4280";
+const ADMIN_ID = "a3b510ca6e63402d93b75b1570e006ed";
+const USER_ID = "b4773739a9af49749b92f7d0039a4f9a";
+const RESET_CODE = "Qm9vdHN0cmFwLXJlc2V0LWNvZGUtMDAx";
+
+const MODE_OFF: WhoamiSession = {
+  mode: "off",
+  caller: { kind: "owner", account: null },
+};
+const SIGNED_OUT: WhoamiSession = {
+  mode: "on",
+  caller: { kind: "unauthenticated" },
+};
+const OWNER: WhoamiSession = {
+  mode: "on",
+  caller: {
+    kind: "owner",
+    account: { id: OWNER_ID, username: "Grace.Hopper", role: "admin" },
+  },
+};
+const ADMIN: WhoamiSession = {
+  mode: "on",
+  caller: {
+    kind: "account",
+    account: { id: ADMIN_ID, username: "ops_team", role: "admin" },
+  },
+};
+const USER: WhoamiSession = {
+  mode: "on",
+  caller: {
+    kind: "account",
+    account: { id: USER_ID, username: "alice", role: "user" },
+  },
+};
+
+const ownerAccount = { id: OWNER_ID, username: "Grace.Hopper", role: "admin" };
+const userAccount = { id: USER_ID, username: "alice", role: "user" };
+
+const REQUEST = {
+  method: "GET",
+  mode: "same-origin",
+  credentials: "same-origin",
+  cache: "no-store",
+  redirect: "error",
+};
+
+const initialHref = window.location.href;
+const fetchMock = vi.fn<typeof fetch>();
+
+function textResponse(body: string, status = 200): Response {
+  return new Response(body, {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function jsonResponse(value: unknown, status = 200): Response {
+  return textResponse(JSON.stringify(value), status);
+}
+
+function abortError(): DOMException {
+  return new DOMException("The operation was aborted.", "AbortError");
+}
+
+function settleOnlyOnAbort() {
+  fetchMock.mockImplementationOnce(
+    (_input, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) return;
+        if (signal.aborted) {
+          reject(abortError());
+          return;
+        }
+        signal.addEventListener("abort", () => reject(abortError()), {
+          once: true,
+        });
+      }),
+  );
+}
+
+function signedIn(account: Record<string, unknown>): unknown {
+  return { mode: "on", caller: { kind: "account", account } };
+}
+
+function without(
+  record: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(record).filter(([name]) => name !== key),
+  );
+}
+
+beforeEach(() => {
+  fetchMock.mockReset();
+  vi.stubGlobal("fetch", fetchMock);
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  window.history.replaceState(null, "", initialHref);
+});
+
+describe("readWhoami", () => {
+  it.each([
+    ["/", "/v1/auth/whoami"],
+    ["/#/sign-in", "/v1/auth/whoami"],
+    ["/p/demo-project/", "/p/demo-project/v1/auth/whoami"],
+    [
+      `/p/demo-project/?chat=chat-1#/reset/${RESET_CODE}`,
+      "/p/demo-project/v1/auth/whoami",
+    ],
+  ])(
+    "sends one same-origin, uncached GET from %s to %s",
+    async (path, endpoint) => {
+      window.history.pushState(null, "", path);
+      fetchMock.mockResolvedValueOnce(jsonResponse(SIGNED_OUT));
+
+      await readWhoami();
+
+      expect(fetchMock.mock.calls).toStrictEqual([
+        [
+          `${window.location.origin}${endpoint}`,
+          { ...REQUEST, signal: undefined },
+        ],
+      ]);
+    },
+  );
+
+  it.each<[string, string, WhoamiSession]>([
+    [
+      "multi-user off",
+      '{"mode":"off","caller":{"kind":"owner","account":null}}',
+      MODE_OFF,
+    ],
+    [
+      "a signed-out browser",
+      '{"mode":"on","caller":{"kind":"unauthenticated"}}',
+      SIGNED_OUT,
+    ],
+    [
+      "the owner",
+      `{"mode":"on","caller":{"kind":"owner","account":{"id":"${OWNER_ID}","username":"Grace.Hopper","role":"admin"}}}`,
+      OWNER,
+    ],
+    [
+      "a signed-in admin",
+      `{"mode":"on","caller":{"kind":"account","account":{"id":"${ADMIN_ID}","username":"ops_team","role":"admin"}}}`,
+      ADMIN,
+    ],
+    [
+      "a signed-in user",
+      `{"mode":"on","caller":{"kind":"account","account":{"id":"${USER_ID}","username":"alice","role":"user"}}}`,
+      USER,
+    ],
+  ])("trusts the exact response for %s", async (_name, body, session) => {
+    fetchMock.mockResolvedValueOnce(textResponse(body));
+
+    await expect(readWhoami()).resolves.toStrictEqual({ ok: true, session });
+  });
+
+  it.each(["Al", "x".repeat(32), "r2.d2-unit_7"])(
+    "accepts the server username %s",
+    async (username) => {
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse(signedIn({ ...userAccount, username })),
+      );
+
+      await expect(readWhoami()).resolves.toStrictEqual({
+        ok: true,
+        session: {
+          mode: "on",
+          caller: {
+            kind: "account",
+            account: { id: USER_ID, username, role: "user" },
+          },
+        },
+      });
+    },
+  );
+
+  it.each<[string, unknown]>([
+    ["null", null],
+    ["an array", [MODE_OFF]],
+    ["a string", "owner"],
+    ["an empty object", {}],
+    ["a missing mode", { caller: OWNER.caller }],
+    ["an unknown mode", { mode: "enabled", caller: USER.caller }],
+    ["a capitalised mode", { mode: "OFF", caller: MODE_OFF.caller }],
+    ["a boolean mode", { mode: true, caller: SIGNED_OUT.caller }],
+    ["a missing caller", { mode: "off" }],
+    ["a null caller", { mode: "off", caller: null }],
+    ["a caller list", { mode: "off", caller: [MODE_OFF.caller] }],
+    [
+      "mode off without the null account",
+      { mode: "off", caller: { kind: "owner" } },
+    ],
+    [
+      "mode off with an account",
+      { mode: "off", caller: { kind: "owner", account: ownerAccount } },
+    ],
+    [
+      "mode off for a signed-in account",
+      { mode: "off", caller: { kind: "account", account: ownerAccount } },
+    ],
+    [
+      "mode off for a signed-out caller",
+      { mode: "off", caller: { kind: "unauthenticated" } },
+    ],
+    [
+      "mode off for a signed-out caller with a null account",
+      { mode: "off", caller: { kind: "unauthenticated", account: null } },
+    ],
+    [
+      "mode off for an account with a null account",
+      { mode: "off", caller: { kind: "account", account: null } },
+    ],
+    [
+      "mode off without a caller kind",
+      { mode: "off", caller: { account: null } },
+    ],
+    [
+      "an unknown caller kind",
+      { mode: "on", caller: { kind: "admin", account: ownerAccount } },
+    ],
+    [
+      "a missing caller kind",
+      { mode: "on", caller: { account: ownerAccount } },
+    ],
+    [
+      "a signed-out caller with an account",
+      { mode: "on", caller: { kind: "unauthenticated", account: userAccount } },
+    ],
+    [
+      "a signed-out caller with a null account",
+      { mode: "on", caller: { kind: "unauthenticated", account: null } },
+    ],
+    ["an owner without an account", { mode: "on", caller: { kind: "owner" } }],
+    [
+      "an owner with a null account",
+      { mode: "on", caller: { kind: "owner", account: null } },
+    ],
+    [
+      "an owner with the user role",
+      {
+        mode: "on",
+        caller: { kind: "owner", account: { ...ownerAccount, role: "user" } },
+      },
+    ],
+    [
+      "an account without an account",
+      { mode: "on", caller: { kind: "account" } },
+    ],
+    [
+      "an account with a null account",
+      { mode: "on", caller: { kind: "account", account: null } },
+    ],
+    ["the owner role", signedIn({ ...userAccount, role: "owner" })],
+    ["a capitalised role", signedIn({ ...userAccount, role: "Admin" })],
+    ["a role list", signedIn({ ...userAccount, role: ["admin"] })],
+    ["a missing role", signedIn(without(userAccount, "role"))],
+    ["an empty id", signedIn({ ...userAccount, id: "" })],
+    ["a placeholder id", signedIn({ ...userAccount, id: "…" })],
+    [
+      "an uppercase id",
+      signedIn({ ...userAccount, id: USER_ID.toUpperCase() }),
+    ],
+    ["a short id", signedIn({ ...userAccount, id: USER_ID.slice(1) })],
+    ["a long id", signedIn({ ...userAccount, id: `${USER_ID}0` })],
+    ["a numeric id", signedIn({ ...userAccount, id: 42 })],
+    ["a missing id", signedIn(without(userAccount, "id"))],
+    ["an empty username", signedIn({ ...userAccount, username: "" })],
+    ["a placeholder username", signedIn({ ...userAccount, username: "…" })],
+    ["a one-character username", signedIn({ ...userAccount, username: "a" })],
+    [
+      "a 33-character username",
+      signedIn({ ...userAccount, username: "a".repeat(33) }),
+    ],
+    [
+      "a username starting with punctuation",
+      signedIn({ ...userAccount, username: "_alice" }),
+    ],
+    [
+      "a username with a space",
+      signedIn({ ...userAccount, username: "al ice" }),
+    ],
+    [
+      "a username with a bidi override",
+      signedIn({ ...userAccount, username: "alice\u202Enimda" }),
+    ],
+    [
+      "a username with a newline",
+      signedIn({ ...userAccount, username: "alice\n" }),
+    ],
+    ["a non-ASCII username", signedIn({ ...userAccount, username: "ålice" })],
+    ["a numeric username", signedIn({ ...userAccount, username: 7 })],
+    ["a missing username", signedIn(without(userAccount, "username"))],
+  ])(
+    "rejects %s as malformed without trusting a caller",
+    async (_name, body) => {
+      fetchMock.mockResolvedValueOnce(jsonResponse(body));
+
+      await expect(readWhoami()).resolves.toStrictEqual({
+        ok: false,
+        reason: "malformed",
+      });
+      expect(fetchMock).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    ["an empty body", ""],
+    ["truncated JSON", '{"mode":"on","caller":{"kind":"owner"'],
+    ["an HTML page", "<!doctype html><title>Refact</title>"],
+    ["a JavaScript literal", "undefined"],
+  ])("reports %s as malformed", async (_name, body) => {
+    fetchMock.mockResolvedValueOnce(textResponse(body));
+
+    await expect(readWhoami()).resolves.toStrictEqual({
+      ok: false,
+      reason: "malformed",
+    });
+  });
+
+  it.each([
+    [203, "multi-user off", MODE_OFF],
+    [401, "multi-user off", MODE_OFF],
+    [403, "the owner", OWNER],
+    [404, "multi-user off", MODE_OFF],
+    [404, "the owner", OWNER],
+    [500, "the owner", OWNER],
+    [503, "multi-user off", MODE_OFF],
+  ])(
+    "treats HTTP %i as unavailable even when the body claims %s",
+    async (status, _claim, session) => {
+      fetchMock.mockResolvedValueOnce(jsonResponse(session, status));
+
+      await expect(readWhoami()).resolves.toStrictEqual({
+        ok: false,
+        reason: "unavailable",
+      });
+      expect(fetchMock).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("treats a refused request as unavailable without retrying", async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+
+    await expect(readWhoami()).resolves.toStrictEqual({
+      ok: false,
+      reason: "unavailable",
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("treats a body that fails mid-read as unavailable", async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(new TypeError("network error"));
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+
+    await expect(readWhoami()).resolves.toStrictEqual({
+      ok: false,
+      reason: "unavailable",
+    });
+  });
+
+  it("passes the caller's signal and reports an abort in flight as cancelled", async () => {
+    const controller = new AbortController();
+    settleOnlyOnAbort();
+
+    const result = readWhoami(controller.signal);
+    const [, init] = fetchMock.mock.calls[0];
+    expect(init?.signal).toBe(controller.signal);
+    controller.abort();
+
+    await expect(result).resolves.toStrictEqual({
+      ok: false,
+      reason: "cancelled",
+    });
+  });
+
+  it("reports an already aborted signal as cancelled", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    settleOnlyOnAbort();
+
+    await expect(readWhoami(controller.signal)).resolves.toStrictEqual({
+      ok: false,
+      reason: "cancelled",
+    });
+  });
+
+  it("never yields a session once the caller has aborted", async () => {
+    const controller = new AbortController();
+    fetchMock.mockImplementationOnce(() => {
+      controller.abort();
+      return Promise.resolve(jsonResponse(OWNER));
+    });
+
+    await expect(readWhoami(controller.signal)).resolves.toStrictEqual({
+      ok: false,
+      reason: "cancelled",
+    });
+  });
+
+  it("forwards only the public session fields", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        mode: "on",
+        caller: {
+          kind: "account",
+          account: {
+            ...userAccount,
+            password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA",
+            email: "alice@example.test",
+          },
+          token: "session-token",
+        },
+        server: "refact",
+      }),
+    );
+
+    await expect(readWhoami()).resolves.toStrictEqual({
+      ok: true,
+      session: USER,
+    });
+  });
+
+  it("asks the server every time and stores nothing in the browser", async () => {
+    localStorage.clear();
+    sessionStorage.clear();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(OWNER))
+      .mockResolvedValueOnce(jsonResponse(SIGNED_OUT));
+
+    await expect(readWhoami()).resolves.toStrictEqual({
+      ok: true,
+      session: OWNER,
+    });
+    await expect(readWhoami()).resolves.toStrictEqual({
+      ok: true,
+      session: SIGNED_OUT,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+  });
+});
+
+describe("parseWhoami", () => {
+  it("does not trust inherited fields", () => {
+    const off = { caller: { kind: "owner", account: null } };
+    Object.setPrototypeOf(off, { mode: "off" });
+    const account = { id: USER_ID, username: "alice" };
+    Object.setPrototypeOf(account, { role: "admin" });
+
+    expect(parseWhoami(off)).toBeNull();
+    expect(parseWhoami(signedIn(account))).toBeNull();
+  });
+});
