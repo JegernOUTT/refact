@@ -1,0 +1,167 @@
+use std::fmt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
+
+use super::{
+    encode, is_lowercase_hex, load, AccountId, AccountStore, AccountStoreError, Loaded,
+    MultiUserMode, StoredReset,
+};
+use crate::store_file::StoreFileError;
+use crate::username::Username;
+
+const CODE_BYTES: usize = 32;
+const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
+pub struct ResetCode(String);
+
+#[derive(Clone, Debug)]
+pub enum ResetLink {
+    Usable(Username),
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetLinkError {
+    Disabled,
+    UnknownAccount,
+    Clock,
+    Randomness,
+    Store(AccountStoreError),
+}
+
+impl AccountStore {
+    pub fn issue_reset_link(
+        &self,
+        account: &AccountId,
+        now: SystemTime,
+    ) -> Result<ResetCode, ResetLinkError> {
+        let expires_at = expiry(now)?;
+        load(self.file.read()?)?.reset_target(account)?;
+        let code = ResetCode::generate()?;
+        self.publish_reset(account, code_digest(code.as_str()), expires_at)?;
+        Ok(code)
+    }
+
+    pub fn inspect_reset_link(
+        &self,
+        code: &str,
+        now: SystemTime,
+    ) -> Result<ResetLink, AccountStoreError> {
+        Ok(match load(self.file.read()?)?.reset_holder(code, now) {
+            Some(username) => ResetLink::Usable(username),
+            None => ResetLink::Unavailable,
+        })
+    }
+
+    pub(super) fn publish_reset(
+        &self,
+        account: &AccountId,
+        code_sha256: String,
+        expires_at: u64,
+    ) -> Result<(), ResetLinkError> {
+        self.update::<ResetLinkError>(|stored| {
+            let loaded = load(stored)?;
+            loaded.reset_target(account)?;
+            let mut document = loaded.document;
+            document
+                .password_resets
+                .retain(|reset| reset.account_id != account.as_str());
+            document.password_resets.push(StoredReset {
+                account_id: account.as_str().to_owned(),
+                code_sha256,
+                expires_at,
+            });
+            Ok(encode(document)?)
+        })?;
+        Ok(())
+    }
+}
+
+impl Loaded {
+    fn reset_target(&self, account: &AccountId) -> Result<(), ResetLinkError> {
+        if self.state.mode != MultiUserMode::On {
+            return Err(ResetLinkError::Disabled);
+        }
+        if !self.state.accounts.iter().any(|known| known.id == *account) {
+            return Err(ResetLinkError::UnknownAccount);
+        }
+        Ok(())
+    }
+
+    fn reset_holder(&self, code: &str, now: SystemTime) -> Option<Username> {
+        if self.state.mode != MultiUserMode::On || !is_lowercase_hex(code, CODE_BYTES * 2) {
+            return None;
+        }
+        let digest = code_digest(code);
+        let reset = self
+            .document
+            .password_resets
+            .iter()
+            .find(|reset| reset.code_sha256 == digest)?;
+        let expires = UNIX_EPOCH.checked_add(Duration::from_secs(reset.expires_at))?;
+        if now >= expires {
+            return None;
+        }
+        self.state
+            .accounts
+            .iter()
+            .find(|account| account.id.as_str() == reset.account_id)
+            .map(|account| account.username.clone())
+    }
+}
+
+impl ResetCode {
+    fn generate() -> Result<ResetCode, ResetLinkError> {
+        let mut bytes = [0; CODE_BYTES];
+        getrandom::fill(&mut bytes).map_err(|_| ResetLinkError::Randomness)?;
+        Ok(ResetCode(hex::encode(bytes)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn expiry(now: SystemTime) -> Result<u64, ResetLinkError> {
+    now.checked_add(LIFETIME)
+        .and_then(|expires| expires.duration_since(UNIX_EPOCH).ok())
+        .map(|expires| expires.as_secs())
+        .ok_or(ResetLinkError::Clock)
+}
+
+fn code_digest(code: &str) -> String {
+    hex::encode(Sha256::digest(code.as_bytes()))
+}
+
+impl fmt::Debug for ResetCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ResetCode(..)")
+    }
+}
+
+impl From<AccountStoreError> for ResetLinkError {
+    fn from(error: AccountStoreError) -> ResetLinkError {
+        ResetLinkError::Store(error)
+    }
+}
+
+impl From<StoreFileError> for ResetLinkError {
+    fn from(error: StoreFileError) -> ResetLinkError {
+        ResetLinkError::Store(error.into())
+    }
+}
+
+impl fmt::Display for ResetLinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ResetLinkError::Disabled => f.write_str("multi-user accounts are not enabled"),
+            ResetLinkError::UnknownAccount => f.write_str("the account does not exist"),
+            ResetLinkError::Clock => f.write_str("the reset link expiry cannot be represented"),
+            ResetLinkError::Randomness => f.write_str("secure randomness is unavailable"),
+            ResetLinkError::Store(error) => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl std::error::Error for ResetLinkError {}

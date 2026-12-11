@@ -1,5 +1,8 @@
+mod reset_links;
 mod session;
 
+#[cfg(test)]
+mod reset_links_tests;
 #[cfg(test)]
 mod session_tests;
 
@@ -7,6 +10,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -17,6 +21,7 @@ use crate::password::{hash_password, parse_verifier, PasswordError};
 use crate::store_file::{StoreFile, StoreFileError};
 use crate::username::{Username, UsernameError};
 
+pub use reset_links::{ResetCode, ResetLink, ResetLinkError};
 pub use session::{NewSession, SessionToken, SignInError, SignOut};
 
 const VERSION: u64 = 1;
@@ -88,6 +93,10 @@ pub enum Inconsistency {
     InvalidSessionDigest,
     DuplicateSessionDigest,
     UnknownSessionAccount,
+    InvalidResetDigest,
+    InvalidResetExpiry,
+    DuplicateResetDigest,
+    UnknownResetAccount,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +117,8 @@ struct StoredDocument {
     accounts: Vec<StoredAccount>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     browser_sessions: Vec<StoredSession>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    password_resets: Vec<StoredReset>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -124,6 +135,14 @@ struct StoredAccount {
 struct StoredSession {
     account_id: String,
     token_sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredReset {
+    account_id: String,
+    code_sha256: String,
+    expires_at: u64,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -292,6 +311,7 @@ fn first_admin_document(admin: &NewAdmin, browser_sessions: Vec<StoredSession>) 
             password_hash: admin.password_hash.clone(),
         }],
         browser_sessions,
+        password_resets: Vec::new(),
     }
 }
 
@@ -316,6 +336,7 @@ fn load(document: Option<UnambiguousJson>) -> Result<Loaded, AccountStoreError> 
             owner_account_id: None,
             accounts: Vec::new(),
             browser_sessions: Vec::new(),
+            password_resets: Vec::new(),
         },
     };
     let state = validate(&document).map_err(AccountStoreError::Inconsistent)?;
@@ -387,6 +408,27 @@ fn validate(document: &StoredDocument) -> Result<AccountState, Inconsistency> {
         }
         if !digests.insert(session.token_sha256.as_str()) {
             return Err(Inconsistency::DuplicateSessionDigest);
+        }
+    }
+    let mut codes = HashSet::new();
+    for reset in &document.password_resets {
+        if AccountId::parse(&reset.account_id).is_none() {
+            return Err(Inconsistency::InvalidAccountId);
+        }
+        if !is_lowercase_hex(&reset.code_sha256, DIGEST_LENGTH) {
+            return Err(Inconsistency::InvalidResetDigest);
+        }
+        if UNIX_EPOCH
+            .checked_add(Duration::from_secs(reset.expires_at))
+            .is_none()
+        {
+            return Err(Inconsistency::InvalidResetExpiry);
+        }
+        if !ids.contains(reset.account_id.as_str()) {
+            return Err(Inconsistency::UnknownResetAccount);
+        }
+        if !codes.insert(reset.code_sha256.as_str()) {
+            return Err(Inconsistency::DuplicateResetDigest);
         }
     }
     Ok(AccountState {
@@ -510,6 +552,10 @@ impl fmt::Display for Inconsistency {
             Inconsistency::InvalidSessionDigest => "a session token digest is invalid",
             Inconsistency::DuplicateSessionDigest => "session token digests are not unique",
             Inconsistency::UnknownSessionAccount => "a session account does not exist",
+            Inconsistency::InvalidResetDigest => "a password reset code digest is invalid",
+            Inconsistency::InvalidResetExpiry => "a password reset expiry is invalid",
+            Inconsistency::DuplicateResetDigest => "password reset code digests are not unique",
+            Inconsistency::UnknownResetAccount => "a password reset account does not exist",
         })
     }
 }
