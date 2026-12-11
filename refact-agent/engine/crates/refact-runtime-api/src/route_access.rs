@@ -1,3 +1,6 @@
+//! Access metadata for provider-management route templates relative to `/v1`, not an authorization layer.
+//! A missing classification is not permission to access a route. Other route families are not listed here.
+
 use crate::event_bus::topic_access::AccessClass;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -47,6 +50,7 @@ pub const PROVIDER_MANAGEMENT_ROUTES: [(RouteMethod, &str); 29] = [
     (RouteMethod::Post, "/project-defaults"),
 ];
 
+/// Axum also serves HEAD for a GET registration. These pairs are not explicit registrations.
 pub const IMPLICIT_METHODS: [(RouteMethod, RouteMethod); 1] =
     [(RouteMethod::Head, RouteMethod::Get)];
 
@@ -154,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn declared_manifest_matches_registered_provider_routes() {
+    fn declared_manifest_matches_expected_provider_method_templates() {
         assert_eq!(PROVIDER_MANAGEMENT_ROUTES, EXPECTED);
         let distinct: HashSet<_> = PROVIDER_MANAGEMENT_ROUTES.iter().collect();
         assert_eq!(distinct.len(), 29);
