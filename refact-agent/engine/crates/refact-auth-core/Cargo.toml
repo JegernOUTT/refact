@@ -5,3 +5,7 @@ edition = "2021"
 
 [dependencies]
 argon2 = "0.6"
+fd-lock.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

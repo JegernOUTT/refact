@@ -5210,6 +5210,10 @@ name = "refact-auth-core"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "fd-lock",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
