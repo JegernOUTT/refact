@@ -733,6 +733,35 @@ fn format_agent_table(rows: &[BackgroundAgent]) -> String {
     result
 }
 
+#[derive(serde::Serialize)]
+struct AgentDialogRosterRow {
+    agent_id: String,
+    title: String,
+    status: String,
+}
+
+#[derive(serde::Serialize)]
+struct AgentDialogRoster {
+    rows: Vec<AgentDialogRosterRow>,
+}
+
+fn visible_cell(text: &str, max: usize) -> String {
+    markdown_cell(text, max).replace("\\|", "|")
+}
+
+fn agent_dialog_roster(rows: &[BackgroundAgent]) -> AgentDialogRoster {
+    AgentDialogRoster {
+        rows: rows
+            .iter()
+            .map(|row| AgentDialogRosterRow {
+                agent_id: visible_cell(&row.agent_id, 80),
+                title: visible_cell(&row.title, 80),
+                status: format_agent_status_chip(row),
+            })
+            .collect(),
+    }
+}
+
 fn format_agent_counts(rows: &[BackgroundAgent]) -> String {
     if rows.is_empty() {
         return "Total: 0.".to_string();
@@ -1330,11 +1359,17 @@ impl Tool for ToolAgentList {
         let filter = parse_agent_list_filter(args)?;
         let (app, parent_chat_id) = background_agent_context(&ccx).await;
         let records = app.agents.list_for_parent(&parent_chat_id, filter).await;
-        let mut content = format_agent_table(&records);
+        let content = format_agent_table(&records);
         if let Some(report) = app.agents.quarantine_report() {
-            content = format!("{report}\n\n{content}");
+            return Ok(tool_message(tool_call_id, format!("{report}\n\n{content}")));
         }
-        Ok(tool_message(tool_call_id, content))
+        let roster = serde_json::to_value(agent_dialog_roster(&records))
+            .map_err(|error| format!("Failed to encode agent roster: {error}"))?;
+        let mut result = tool_message(tool_call_id, content);
+        if let Some(ContextEnum::ChatMessage(message)) = result.1.first_mut() {
+            message.extra.insert("agent_dialog_roster".into(), roster);
+        }
+        Ok(result)
     }
 
     fn tool_depends_on(&self) -> Vec<String> {
@@ -1850,8 +1885,14 @@ mod tests {
 
     }
 
-    #[tokio::test]
-    async fn quarantine_is_visible_in_agent_list() {
+    async fn quarantined_context() -> (
+        TempDir,
+        TempDir,
+        Value,
+        std::path::PathBuf,
+        AppState,
+        Arc<AMutex<AtCommandsContext>>,
+    ) {
         let temp = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let root = temp.path().join(".refact").join("background_agents");
@@ -1865,11 +1906,11 @@ mod tests {
             config.path().to_path_buf(),
         )
         .await;
-        let report = gcx.agents.quarantine_report().unwrap().clone();
+        let report_path = gcx.agents.quarantine_report().unwrap().path.clone();
         let app = AppState::from_gcx(gcx).await;
         let ccx = Arc::new(AMutex::new(
             AtCommandsContext::new_from_app(
-                app,
+                app.clone(),
                 4096,
                 20,
                 false,
@@ -1882,6 +1923,295 @@ mod tests {
             )
             .await,
         ));
+        (temp, config, bad, report_path, app, ccx)
+    }
+
+    async fn run_agent_list(
+        ccx: Arc<AMutex<AtCommandsContext>>,
+        items: &[(&str, Value)],
+    ) -> (String, serde_json::Map<String, Value>) {
+        let (corrections, messages) = ToolAgentList {
+            config_path: String::new(),
+        }
+        .tool_execute(ccx, &"list".to_string(), &args(items))
+        .await
+        .unwrap();
+        assert!(!corrections);
+        let mut messages = messages.into_iter();
+        let Some(ContextEnum::ChatMessage(message)) = messages.next() else {
+            panic!("expected chat message");
+        };
+        assert!(messages.next().is_none());
+        let ChatContent::SimpleText(text) = message.content else {
+            panic!("expected text output");
+        };
+        (text, message.extra)
+    }
+
+    fn table_ids(text: &str) -> Vec<String> {
+        text.lines()
+            .skip_while(|line| !line.starts_with("|---"))
+            .skip(1)
+            .take_while(|line| line.starts_with("| "))
+            .map(|line| line[2..].split(" | ").next().unwrap().to_string())
+            .collect()
+    }
+
+    fn without_age(text: &str) -> String {
+        text.replace(" | now | ", " | 0m | ")
+    }
+
+    fn roster_row(record: &BackgroundAgent, title: &str, status: &str) -> Value {
+        json!({"agent_id": record.agent_id, "title": title, "status": status})
+    }
+
+    async fn next_update_tick() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    #[tokio::test]
+    async fn agent_list_roster_mirrors_the_returned_table_rows_and_statuses() {
+        let (_temp, app, ccx) = test_context(PARENT).await;
+        let queued = create_agent(&app, PARENT, BgAgentKind::Subagent, "Queued frog").await;
+        next_update_tick().await;
+        let running = create_agent(&app, PARENT, BgAgentKind::Delegate, "Running frog").await;
+        app.agents
+            .mark_running(&running.agent_id, "subchat-running".into())
+            .await
+            .unwrap();
+        next_update_tick().await;
+        let completed = create_agent(&app, PARENT, BgAgentKind::Subagent, "Completed frog").await;
+        app.agents
+            .mark_running(&completed.agent_id, "subchat-completed".into())
+            .await
+            .unwrap();
+        app.agents
+            .mark_completed(&completed.agent_id, completion("done"))
+            .await
+            .unwrap();
+        next_update_tick().await;
+        let failed = create_agent(&app, PARENT, BgAgentKind::Subagent, "Failed frog").await;
+        app.agents
+            .mark_running(&failed.agent_id, "subchat-failed".into())
+            .await
+            .unwrap();
+        app.agents
+            .mark_failed(&failed.agent_id, "boom".into())
+            .await
+            .unwrap();
+        next_update_tick().await;
+        let capped = create_agent(&app, PARENT, BgAgentKind::Subagent, "Capped frog").await;
+        app.agents
+            .mark_running(&capped.agent_id, "subchat-capped".into())
+            .await
+            .unwrap();
+        let stop = crate::agents::types::CapStop {
+            key: refact_work_core::CapKind::GoalTurns,
+            scope: refact_work_core::CapScope::Child,
+            limit: 3,
+            used: 3,
+            resumable: false,
+            run_generation: 1,
+        };
+        app.agents
+            .mark_failed(&capped.agent_id, stop.as_error().unwrap())
+            .await
+            .unwrap();
+        next_update_tick().await;
+        let hidden = create_agent(&app, OTHER_PARENT, BgAgentKind::Subagent, "Hidden frog").await;
+        app.agents
+            .mark_running(&hidden.agent_id, "subchat-hidden".into())
+            .await
+            .unwrap();
+
+        let (text, extra) = run_agent_list(ccx, &[]).await;
+
+        assert_eq!(extra.len(), 1);
+        assert_eq!(
+            extra["agent_dialog_roster"],
+            json!({"rows": [
+                roster_row(&capped, "Capped frog", "⏸ budget stopped (stored status: failed)"),
+                roster_row(&failed, "Failed frog", "❌ failed"),
+                roster_row(&completed, "Completed frog", "✅ completed"),
+                roster_row(&running, "Running frog", "🟢 running"),
+                roster_row(&queued, "Queued frog", "⏳ queued"),
+            ]})
+        );
+        assert_eq!(
+            table_ids(&text),
+            [&capped, &failed, &completed, &running, &queued]
+                .map(|record| record.agent_id.clone())
+                .to_vec()
+        );
+        assert!(text.contains(&format!(
+            "| {} | delegate | 🟢 running | Running frog | ",
+            running.agent_id
+        )));
+        assert!(!text.contains(&hidden.agent_id));
+        assert!(!text.contains("Hidden frog"));
+        assert!(!text.contains("agent_dialog_roster"));
+        let legacy = format_agent_table(
+            &app.agents
+                .list_for_parent(PARENT, parse_agent_list_filter(&HashMap::new()).unwrap())
+                .await,
+        );
+        assert_eq!(without_age(&text), without_age(&legacy));
+    }
+
+    #[tokio::test]
+    async fn agent_list_roster_follows_active_filters_and_limit() {
+        let (_temp, app, ccx) = test_context(PARENT).await;
+        let older = create_agent(&app, PARENT, BgAgentKind::Subagent, "Older runner").await;
+        app.agents
+            .mark_running(&older.agent_id, "subchat-older".into())
+            .await
+            .unwrap();
+        next_update_tick().await;
+        let newer = create_agent(&app, PARENT, BgAgentKind::Delegate, "Newer runner").await;
+        app.agents
+            .mark_running(&newer.agent_id, "subchat-newer".into())
+            .await
+            .unwrap();
+        next_update_tick().await;
+        let done = create_agent(&app, PARENT, BgAgentKind::Subagent, "Done runner").await;
+        app.agents
+            .mark_running(&done.agent_id, "subchat-done".into())
+            .await
+            .unwrap();
+        app.agents
+            .mark_completed(&done.agent_id, completion("done"))
+            .await
+            .unwrap();
+        let foreign =
+            create_agent(&app, OTHER_PARENT, BgAgentKind::Subagent, "Foreign runner").await;
+        app.agents
+            .mark_running(&foreign.agent_id, "subchat-foreign".into())
+            .await
+            .unwrap();
+
+        let (text, extra) = run_agent_list(ccx.clone(), &[("status", json!("running"))]).await;
+        assert_eq!(
+            extra["agent_dialog_roster"],
+            json!({"rows": [
+                roster_row(&newer, "Newer runner", "🟢 running"),
+                roster_row(&older, "Older runner", "🟢 running"),
+            ]})
+        );
+        assert_eq!(
+            table_ids(&text),
+            vec![newer.agent_id.clone(), older.agent_id.clone()]
+        );
+        assert!(text.contains("Total: 2 (running: 2)."));
+
+        let (text, extra) = run_agent_list(
+            ccx.clone(),
+            &[("status", json!("running")), ("limit", json!(1))],
+        )
+        .await;
+        assert_eq!(
+            extra["agent_dialog_roster"],
+            json!({"rows": [roster_row(&newer, "Newer runner", "🟢 running")]})
+        );
+        assert_eq!(table_ids(&text), vec![newer.agent_id.clone()]);
+        assert!(text.contains("Total: 1 (running: 1)."));
+
+        let (text, extra) = run_agent_list(ccx.clone(), &[("kind", json!("subagent"))]).await;
+        assert_eq!(
+            extra["agent_dialog_roster"],
+            json!({"rows": [
+                roster_row(&done, "Done runner", "✅ completed"),
+                roster_row(&older, "Older runner", "🟢 running"),
+            ]})
+        );
+        assert_eq!(
+            table_ids(&text),
+            vec![done.agent_id.clone(), older.agent_id.clone()]
+        );
+        assert!(!text.contains(&foreign.agent_id));
+
+        let (text, extra) = run_agent_list(ccx, &[("status", json!("failed"))]).await;
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra["agent_dialog_roster"], json!({"rows": []}));
+        assert!(table_ids(&text).is_empty());
+        assert!(text.contains("Total: 0."));
+    }
+
+    #[tokio::test]
+    async fn agent_list_roster_is_empty_when_only_another_parent_has_children() {
+        let (_temp, app, ccx) = test_context(PARENT).await;
+        let foreign = create_agent(&app, OTHER_PARENT, BgAgentKind::Subagent, "Foreign frog").await;
+
+        let (text, extra) = run_agent_list(ccx, &[]).await;
+
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra["agent_dialog_roster"], json!({"rows": []}));
+        assert_eq!(text, format_agent_table(&[]));
+        assert!(!text.contains(&foreign.agent_id));
+    }
+
+    #[tokio::test]
+    async fn agent_list_roster_carries_only_the_visible_title_text() {
+        let (_temp, app, ccx) = test_context(PARENT).await;
+        let long_title = format!("Pipe | title {}OMITTED-SUFFIX", "x".repeat(100));
+        let long = create_agent(&app, PARENT, BgAgentKind::Subagent, &long_title).await;
+        next_update_tick().await;
+        let split = create_agent(
+            &app,
+            PARENT,
+            BgAgentKind::Subagent,
+            "Split | pipes\nnext line",
+        )
+        .await;
+
+        let (text, extra) = run_agent_list(ccx, &[]).await;
+
+        let visible_long = format!("Pipe | title {}…", "x".repeat(65));
+        assert_eq!(
+            extra["agent_dialog_roster"],
+            json!({"rows": [
+                roster_row(&split, "Split | pipes next line", "⏳ queued"),
+                roster_row(&long, &visible_long, "⏳ queued"),
+            ]})
+        );
+        assert!(text.contains(&format!(
+            "| {} | subagent | ⏳ queued | Split \\| pipes next line | ",
+            split.agent_id
+        )));
+        assert!(text.contains(&format!(
+            "| {} | subagent | ⏳ queued | Pipe \\| title {}… | ",
+            long.agent_id,
+            "x".repeat(65)
+        )));
+        assert_eq!(
+            table_ids(&text),
+            vec![split.agent_id.clone(), long.agent_id.clone()]
+        );
+        assert!(!text.contains("OMITTED-SUFFIX"));
+        assert!(!extra["agent_dialog_roster"]
+            .to_string()
+            .contains("OMITTED-SUFFIX"));
+    }
+
+    #[tokio::test]
+    async fn quarantined_agent_list_keeps_its_warning_and_omits_the_roster() {
+        let (_temp, _config, _bad, report_path, app, ccx) = quarantined_context().await;
+        let child = create_agent(&app, PARENT, BgAgentKind::Subagent, "Visible frog").await;
+
+        let (text, extra) = run_agent_list(ccx, &[]).await;
+
+        assert!(text.starts_with("WARNING: Background agent data quarantined"));
+        assert!(text.contains(&report_path.display().to_string()));
+        assert!(text.contains(&format!(
+            "| {} | subagent | ⏳ queued | Visible frog | ",
+            child.agent_id
+        )));
+        assert!(text.contains("Total: 1 (queued: 1)."));
+        assert!(extra.is_empty());
+    }
+
+    #[tokio::test]
+    async fn quarantine_is_visible_in_agent_list() {
+        let (_temp, _config, bad, report_path, _app, ccx) = quarantined_context().await;
         let output = output_text(
             ToolAgentList {
                 config_path: String::new(),
@@ -1891,12 +2221,12 @@ mod tests {
             .unwrap(),
         );
         assert!(output.starts_with("WARNING: Background agent data quarantined"));
-        assert!(output.contains(&report.path.display().to_string()));
+        assert!(output.contains(&report_path.display().to_string()));
         assert!(output.contains("Record count: 1"));
         assert!(output.contains("Unsupported background agent schema version: 999"));
         assert!(output.contains("Total: 0"));
         let sidecar: Value =
-            serde_json::from_slice(&tokio::fs::read(&report.path).await.unwrap()).unwrap();
+            serde_json::from_slice(&tokio::fs::read(&report_path).await.unwrap()).unwrap();
         assert_eq!(sidecar[0]["record"], bad);
     }
 
