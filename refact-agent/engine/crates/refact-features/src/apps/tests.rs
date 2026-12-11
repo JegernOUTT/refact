@@ -437,6 +437,60 @@ async fn registered_worktree_uses_project_catalog_and_binding() {
             .unwrap()["app_id"],
         json!(id)
     );
+    // Check process custody before AppsViews starts reading the owner session.
+    // The adapter intentionally refuses to authorize while that session is busy.
+    let process = app
+        .gcx
+        .exec_registry
+        .register(
+            crate::exec::ExecProcessMeta::new(crate::exec::ExecMode::Background, "test".into())
+                .with_chat_id("worktree-chat")
+                .with_workspace(checkout.clone()),
+            1024,
+        )
+        .await;
+    let process_def = refact_apps_core::SourceDefinition {
+        source_id: "process".into(),
+        channel: "logs".into(),
+        driver: refact_apps_core::SourceDriver::Process {
+            process_id: process.meta.process_id.to_string(),
+            chat_id: Some("worktree-chat".into()),
+        },
+        permissions: vec![refact_apps_core::Permission::Process],
+    };
+    let app_id = id.to_string();
+    host.automation
+        .configure(
+            &app_id,
+            "process-revision".into(),
+            vec![process_def.clone()],
+        )
+        .await
+        .unwrap();
+    let sync_process = || {
+        host.process_sources.sync(
+            &app_id,
+            "process-revision",
+            std::slice::from_ref(&process_def),
+            "worktree-chat",
+        )
+    };
+    let registered = {
+        let mut owner = session.lock().await;
+        assert_eq!(
+            sync_process().await.unwrap_err(),
+            "process owner session busy"
+        );
+        owner.thread.worktree.take().unwrap()
+    };
+    // Same chat and project, but a different checkout is not process authority.
+    assert_eq!(
+        sync_process().await.unwrap_err(),
+        "process source owner or checkout mismatch"
+    );
+    session.lock().await.thread.worktree = Some(registered);
+    sync_process().await.unwrap();
+
     event_bus::apps_topics::start(&app.gcx);
     let (mut stream, view_id, _) =
         subscribe_view(&app, Some("worktree-chat"), id, Some(binding)).await;
@@ -515,60 +569,6 @@ async fn registered_worktree_uses_project_catalog_and_binding() {
         .unwrap()
         .iter()
         .any(|v| v["manifest"]["app_id"] == json!(id)));
-
-    // The process adapter pins the registered worktree, not the project root.
-    let process = app
-        .gcx
-        .exec_registry
-        .register(
-            crate::exec::ExecProcessMeta::new(crate::exec::ExecMode::Background, "test".into())
-                .with_chat_id("worktree-chat")
-                .with_workspace(checkout.clone()),
-            1024,
-        )
-        .await;
-    let process_def = refact_apps_core::SourceDefinition {
-        source_id: "process".into(),
-        channel: "logs".into(),
-        driver: refact_apps_core::SourceDriver::Process {
-            process_id: process.meta.process_id.to_string(),
-            chat_id: Some("worktree-chat".into()),
-        },
-        permissions: vec![refact_apps_core::Permission::Process],
-    };
-    host.automation
-        .configure(
-            &id.to_string(),
-            "process-revision".into(),
-            vec![process_def.clone()],
-        )
-        .await
-        .unwrap();
-    host.process_sources
-        .sync(
-            &id.to_string(),
-            "process-revision",
-            &[process_def.clone()],
-            "worktree-chat",
-        )
-        .await
-        .unwrap();
-    {
-        let mut owner = session.lock().await;
-        owner.thread.worktree = None;
-    }
-    // Same project but different checkout: old process cannot be reauthorized.
-    assert!(host
-        .process_sources
-        .sync(
-            &id.to_string(),
-            "process-revision",
-            &[process_def],
-            "worktree-chat"
-        )
-        .await
-        .is_err());
-    session.lock().await.thread.worktree = Some(registry.records[0].meta.clone());
 
     // A host-approved source and feed survive lookup through another checkout.
     let def = refact_apps_core::SourceDefinition {
