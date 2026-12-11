@@ -1329,9 +1329,12 @@ impl BrowserRuntime {
         params: Option<&serde_json::Value>,
         target_id: Option<&str>,
     ) -> Result<serde_json::Value, String> {
-        let deadline =
-            headless_chrome::browser::transport::CommandDeadlineGuard::current_deadline()
-                .unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
+        // One deadline from gate admission through the session connection and the send: the
+        // transport refuses to dispatch once it has passed.
+        let deadline = raw_cdp::command_deadline(
+            headless_chrome::browser::transport::CommandDeadlineGuard::current_deadline(),
+        );
+        let _deadline = headless_chrome::browser::transport::CommandDeadlineGuard::new(deadline);
         let _in_flight = raw_cdp::shared(deadline)?;
         raw_cdp::note(method);
         #[cfg(any(test, feature = "test-support"))]
@@ -4305,6 +4308,9 @@ mod tests {
         owner.browser.disconnect_transport();
         let hold = raw_cdp::test_support::hold_next_raw_send();
         std::thread::scope(|scope| {
+            // Declared inside the scope: a failing assertion releases the hold before the
+            // scope joins the held thread.
+            let release = raw_cdp::test_support::ReleaseOnDrop(hold.clone());
             let target = phone_id.clone();
             let second = &mut second;
             let raw = scope.spawn(move || {
@@ -4320,12 +4326,12 @@ mod tests {
             );
             let owner = &mut owner;
             let reconnect = scope.spawn(move || owner.reconnect_same_process());
-            std::thread::sleep(Duration::from_millis(300));
             assert!(
-                !reconnect.is_finished(),
-                "device replay must wait for the raw write in flight"
+                raw_cdp::test_support::until_waiting(0, 1, Duration::from_secs(10)),
+                "device replay waits at the gate for the raw write in flight"
             );
-            hold.release();
+            assert!(!reconnect.is_finished());
+            drop(release);
             raw.join().unwrap().unwrap();
             let refused = reconnect
                 .join()
@@ -4351,6 +4357,9 @@ mod tests {
         owner.browser.disconnect_transport();
         let hold = raw_cdp::test_support::hold_next_reconnect();
         std::thread::scope(|scope| {
+            // Declared inside the scope: a failing assertion releases the hold before the
+            // scope joins the held thread.
+            let release = raw_cdp::test_support::ReleaseOnDrop(hold.clone());
             let owner = &mut owner;
             let replayed = phone_id.clone();
             let reconnect = scope.spawn(move || {
@@ -4375,13 +4384,13 @@ mod tests {
                     Some(&target),
                 )
             });
-            std::thread::sleep(Duration::from_millis(300));
             assert!(
-                !raw.is_finished(),
-                "a raw write must wait for device replay"
+                raw_cdp::test_support::until_waiting(1, 0, Duration::from_secs(10)),
+                "the raw write waits at the gate for device replay"
             );
+            assert!(!raw.is_finished());
             assert!(!raw_cdp::poisoned(), "it has not been dispatched yet");
-            hold.release();
+            drop(release);
             let (outcome, after, devices) = reconnect
                 .join()
                 .unwrap()

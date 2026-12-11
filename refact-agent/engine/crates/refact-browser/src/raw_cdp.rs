@@ -16,7 +16,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Protocol getters and capability queries: they read state and cannot change any tab's
 /// emulation. Every other raw method, including target-message forwarding, poisons.
@@ -50,15 +50,27 @@ pub fn poisoned() -> bool {
     POISONED.load(Ordering::SeqCst)
 }
 
-#[derive(Default)]
+/// A raw command never runs longer than this, even inside a longer batch deadline: the
+/// transport's own per-command limit.
+pub const RAW_COMMAND_BUDGET: Duration = Duration::from_secs(30);
+
+/// The one deadline of a raw command, from gate admission through connection and send:
+/// the inherited request deadline, capped at [`RAW_COMMAND_BUDGET`] from now.
+pub fn command_deadline(inherited: Option<Instant>) -> Instant {
+    let own = Instant::now() + RAW_COMMAND_BUDGET;
+    inherited.map_or(own, |inherited| inherited.min(own))
+}
+
 struct GateState {
     shared: usize,
+    shared_waiting: usize,
     exclusive: bool,
     exclusive_waiting: usize,
 }
 
 static GATE: Mutex<GateState> = Mutex::new(GateState {
     shared: 0,
+    shared_waiting: 0,
     exclusive: false,
     exclusive_waiting: 0,
 });
@@ -68,23 +80,26 @@ fn gate() -> MutexGuard<'static, GateState> {
     GATE.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// Waits on the gate condition until `deadline`; `Err` on timeout.
+/// Waits on the gate condition until `deadline`. `Err` once the deadline has passed, even
+/// when the gate is free by the time this waiter runs again.
 fn wait_until(
     mut state: MutexGuard<'static, GateState>,
     deadline: Instant,
     blocked: impl Fn(&GateState) -> bool,
 ) -> Result<MutexGuard<'static, GateState>, MutexGuard<'static, GateState>> {
-    while blocked(&state) {
+    loop {
         let now = Instant::now();
         if now >= deadline {
             return Err(state);
+        }
+        if !blocked(&state) {
+            return Ok(state);
         }
         state = GATE_CHANGED
             .wait_timeout(state, deadline - now)
             .unwrap_or_else(|error| error.into_inner())
             .0;
     }
-    Ok(state)
 }
 
 pub struct SharedGuard(());
@@ -107,13 +122,25 @@ impl Drop for ExclusiveGuard {
 
 /// Held by a raw command from [`note`] until it completes. A waiting reconnect goes first.
 pub fn shared(deadline: Instant) -> Result<SharedGuard, String> {
-    let mut state = wait_until(gate(), deadline, |state| {
+    let mut state = gate();
+    state.shared_waiting += 1;
+    GATE_CHANGED.notify_all();
+    let admitted = wait_until(state, deadline, |state| {
         state.exclusive || state.exclusive_waiting > 0
-    })
-    .map_err(|_| {
-        "Raw CDP command not sent: a browser reconnect held the raw CDP gate past the deadline"
-            .to_string()
-    })?;
+    });
+    let (mut state, admitted) = match admitted {
+        Ok(state) => (state, true),
+        Err(state) => (state, false),
+    };
+    state.shared_waiting -= 1;
+    if !admitted {
+        drop(state);
+        GATE_CHANGED.notify_all();
+        return Err(
+            "Raw CDP command not sent: a browser reconnect held the raw CDP gate past the deadline"
+                .to_string(),
+        );
+    }
     state.shared += 1;
     Ok(SharedGuard(()))
 }
@@ -122,6 +149,7 @@ pub fn shared(deadline: Instant) -> Result<SharedGuard, String> {
 pub fn exclusive(deadline: Instant) -> Result<ExclusiveGuard, String> {
     let mut state = gate();
     state.exclusive_waiting += 1;
+    GATE_CHANGED.notify_all();
     match wait_until(state, deadline, |state| state.exclusive || state.shared > 0) {
         Ok(mut state) => {
             state.exclusive_waiting -= 1;
@@ -173,41 +201,87 @@ pub mod test_support {
         }
     }
 
-    /// A one-shot stop point: the code under test reaches it and waits for [`Hold::release`].
+    /// A stop point the code under test reaches once and leaves on [`Hold::release`], or by
+    /// itself after [`HOLD_LIMIT`] so a failing test can never hang its scoped threads.
     #[derive(Default)]
     pub struct Hold {
         state: Mutex<(bool, bool)>,
         changed: Condvar,
     }
 
+    pub const HOLD_LIMIT: Duration = Duration::from_secs(30);
+
     impl Hold {
         fn pass(&self) {
-            let mut state = self.state.lock().unwrap();
+            let deadline = Instant::now() + HOLD_LIMIT;
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state.0 = true;
             self.changed.notify_all();
             while !state.1 {
-                state = self.changed.wait(state).unwrap();
+                let now = Instant::now();
+                if now >= deadline {
+                    return;
+                }
+                state = self
+                    .changed
+                    .wait_timeout(state, deadline - now)
+                    .unwrap_or_else(|error| error.into_inner())
+                    .0;
             }
         }
 
         /// Whether the stop point was reached within `timeout`.
         pub fn reached(&self, timeout: Duration) -> bool {
             let deadline = Instant::now() + timeout;
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             while !state.0 {
                 let now = Instant::now();
                 if now >= deadline {
                     return false;
                 }
-                state = self.changed.wait_timeout(state, deadline - now).unwrap().0;
+                state = self
+                    .changed
+                    .wait_timeout(state, deadline - now)
+                    .unwrap_or_else(|error| error.into_inner())
+                    .0;
             }
             true
         }
 
         pub fn release(&self) {
-            self.state.lock().unwrap().1 = true;
+            self.state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .1 = true;
             self.changed.notify_all();
         }
+    }
+
+    /// Releases its hold when dropped, also while a failing assertion unwinds.
+    pub struct ReleaseOnDrop(pub Arc<Hold>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    /// Waits until at least `shared` raw commands and `exclusive` reconnects are blocked at
+    /// the gate, proving contention rather than inferring it from elapsed time.
+    pub fn until_waiting(shared: usize, exclusive: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = super::gate();
+        while state.shared_waiting < shared || state.exclusive_waiting < exclusive {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            state = super::GATE_CHANGED
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
+        }
+        true
     }
 
     static RAW_SEND: Mutex<Option<Arc<Hold>>> = Mutex::new(None);
@@ -292,5 +366,23 @@ mod tests {
         );
         drop(replay);
         assert!(shared(later()).is_ok());
+    }
+
+    #[test]
+    fn an_expired_deadline_is_refused_even_when_the_gate_is_free() {
+        let _scope = test_support::poison_scope();
+        assert!(shared(Instant::now()).is_err());
+        assert!(exclusive(Instant::now()).is_err());
+        assert!(shared(Instant::now() + Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
+    fn a_raw_command_deadline_never_exceeds_its_budget() {
+        let far = Instant::now() + Duration::from_secs(300);
+        let capped = command_deadline(Some(far));
+        assert!(capped <= Instant::now() + RAW_COMMAND_BUDGET);
+        assert!(command_deadline(None) <= Instant::now() + RAW_COMMAND_BUDGET);
+        let near = Instant::now() + Duration::from_secs(1);
+        assert_eq!(command_deadline(Some(near)), near);
     }
 }
