@@ -12508,7 +12508,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(coordination_metrics, runtime_settings)]
     async fn sse_transient_failure_recovers_only_before_visible_output() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         for visible in [true, false] {
             let provider = "recovery-visible-fixture";
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -12547,10 +12547,7 @@ mod tests {
             let server = async {
                 for attempt in 0..if visible { 1 } else { 2 } {
                     let (mut socket, _) = listener.accept().await.unwrap();
-                    let mut head = Vec::new();
-                    while !head.ends_with(b"\r\n\r\n") {
-                        head.push(socket.read_u8().await.unwrap());
-                    }
+                    crate::chat::generation_retry_fixture::read_provider_request(&mut socket).await;
                     let mut events = String::from("data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":17,\"output_tokens\":1}}}\n\n");
                     if visible || attempt == 1 {
                         events.push_str("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"visible\"}}\n\n");

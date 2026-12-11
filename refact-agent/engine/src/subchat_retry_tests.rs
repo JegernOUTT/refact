@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use indexmap::IndexMap;
 use refact_privacy::PolicyLoad;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use crate::app_state::AppState;
 use crate::call_validation::{ChatMessage, ReasoningEffort};
@@ -20,16 +20,7 @@ async fn serve_status(
     let task = tokio::spawn(async move {
         for _ in 0..max_requests {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let count = socket.read(&mut chunk).await.unwrap();
-                assert_ne!(count, 0, "connection closed before request headers arrived");
-                request.extend_from_slice(&chunk[..count]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
+            crate::chat::generation_retry_fixture::read_provider_request(&mut socket).await;
             server_hits.fetch_add(1, Ordering::SeqCst);
             let (label, body) = match status {
                 401 => ("Unauthorized", r#"{"error":{"message":"invalid api key"}}"#),

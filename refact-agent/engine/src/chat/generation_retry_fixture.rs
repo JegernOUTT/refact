@@ -17,6 +17,14 @@ use crate::chat::types::ChatSession;
 use crate::llm::WireFormat;
 
 pub async fn read_provider_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+    read_provider_request_parts(socket).await.1
+}
+
+/// Drain the complete request before replying and closing. Closing with an
+/// unread POST body can reset the connection before the client reads the reply.
+pub(crate) async fn read_provider_request_parts(
+    socket: &mut tokio::net::TcpStream,
+) -> (Vec<u8>, Vec<u8>) {
     let mut request = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -37,7 +45,9 @@ pub async fn read_provider_request(socket: &mut tokio::net::TcpStream) -> Vec<u8
                 })
                 .expect("fixture expects a fixed-length provider request");
             if request.len() >= header_end + 4 + length {
-                return request[header_end + 4..header_end + 4 + length].to_vec();
+                let mut body = request.split_off(header_end + 4);
+                body.truncate(length);
+                return (request, body);
             }
         }
     }
