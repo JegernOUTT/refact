@@ -1298,6 +1298,31 @@ async fn resolve_shell_workdir(
     }
 }
 
+#[cfg(all(windows, any(test, feature = "test-support")))]
+pub async fn configure_ci_powershell_cache(cache_dir: &std::path::Path, config_dir: &std::path::Path) {
+    if std::env::var_os("REFACT_TEST_WINDOWS_POWERSHELL_CACHE").as_deref()
+        != Some(std::ffi::OsStr::new("true"))
+    {
+        return;
+    }
+
+    // The Windows library-test job verifies this fixed runner-image cache before opting in.
+    // Its cold module scan takes longer than the tests' command deadline. Give these tests a
+    // private copy through explicit shell configuration, not ambient environment passthrough.
+    let cache_path = cache_dir.join("powershell-module-analysis-cache");
+    tokio::fs::copy(r"C:\PSModuleAnalysisCachePath\ModuleAnalysisCache", &cache_path)
+        .await
+        .expect("copy the verified Windows CI PowerShell cache");
+    let variables = serde_yaml::to_string(&HashMap::from([(
+        "PSModuleAnalysisCachePath",
+        cache_path.to_str().expect("UTF-8 Windows CI cache path"),
+    )]))
+    .unwrap();
+    tokio::fs::write(config_dir.join("variables.yaml"), variables)
+        .await
+        .expect("configure the isolated shell test to use the Windows CI PowerShell cache");
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1492,7 +1517,7 @@ mod tests {
             for nested in [true, false] {
                 let (gcx, ccx) = ccx_with_gcx_and_abort(None).await;
                 #[cfg(windows)]
-                configure_ci_powershell_cache(&gcx).await;
+                configure_ci_powershell_cache(&gcx.cache_dir, &gcx.config_dir).await;
                 let mut registry_completions = gcx.exec_registry.subscribe_completion();
                 let app = ccx.lock().await.app.clone();
                 if nested {
@@ -1603,31 +1628,6 @@ mod tests {
     }
 
     #[cfg(windows)]
-    async fn configure_ci_powershell_cache(gcx: &GlobalContext) {
-        if std::env::var_os("REFACT_TEST_WINDOWS_POWERSHELL_CACHE").as_deref()
-            != Some(std::ffi::OsStr::new("true"))
-        {
-            return;
-        }
-
-        // The Windows library-test job verifies this fixed runner-image cache before opting in.
-        // Its cold module scan takes longer than the tests' command deadline. Give these tests a
-        // private copy through explicit shell configuration, not ambient environment passthrough.
-        let cache_path = gcx.cache_dir.join("powershell-module-analysis-cache");
-        tokio::fs::copy(r"C:\PSModuleAnalysisCachePath\ModuleAnalysisCache", &cache_path)
-            .await
-            .expect("copy the verified Windows CI PowerShell cache");
-        let variables = serde_yaml::to_string(&HashMap::from([(
-            "PSModuleAnalysisCachePath",
-            cache_path.to_str().expect("UTF-8 Windows CI cache path"),
-        )]))
-        .unwrap();
-        tokio::fs::write(gcx.config_dir.join("variables.yaml"), variables)
-            .await
-            .expect("configure the isolated shell test to use the Windows CI PowerShell cache");
-    }
-
-    #[cfg(windows)]
     async fn windows_shell_discovery_and_formatting_phase_probe(
         assignment: &str,
         assigned_phase: &'static str,
@@ -1674,7 +1674,7 @@ mod tests {
             mark("completed"),
         );
         let (gcx, ccx) = ccx_with_workspace(&root).await;
-        configure_ci_powershell_cache(&gcx).await;
+        configure_ci_powershell_cache(&gcx.cache_dir, &gcx.config_dir).await;
         let registry = ccx.lock().await.app.runtime.exec_registry.clone();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let result = tokio::time::timeout_at(deadline - Duration::from_secs(10), async {
