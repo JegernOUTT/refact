@@ -13,6 +13,7 @@ import type { JoinInvite, JoinRole } from "../JoinForm";
 import { ResetPasswordForm } from "../ResetPasswordForm";
 import { SignInForm } from "../SignInForm";
 import styles from "./AuthGate.module.css";
+import { provideSessionPermissions } from "./authPermissions";
 
 export type InviteLinkStatus =
   | { status: "unavailable"; inviter?: string }
@@ -237,7 +238,8 @@ function SessionGate({ children, loadInvite, loadReset }: AuthGateProps) {
     );
   }
   const { session } = whoami.value;
-  if (session.mode === "off") return <>{children}</>;
+  if (session.mode === "off")
+    return provideSessionPermissions(session, children);
 
   const route = parseAuthRoute(hash);
   if (route.type === "invite") {
@@ -253,7 +255,7 @@ function SessionGate({ children, loadInvite, loadReset }: AuthGateProps) {
     return <ResetPasswordForm />;
   }
   if (session.caller.kind === "unauthenticated") return <SignInForm />;
-  return <>{children}</>;
+  return provideSessionPermissions(session, children);
 }
 
 export const AuthGate: React.FC<AuthGateProps> = ({

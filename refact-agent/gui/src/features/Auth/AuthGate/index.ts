@@ -5,3 +5,5 @@ export type {
   LinkStatusLoader,
   ResetLinkStatus,
 } from "./AuthGate";
+export { useSessionPermissions } from "./authPermissions";
+export type { SessionPermission, SessionPermissions } from "./authPermissions";
