@@ -3,8 +3,9 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::password::{hash_password, PasswordError};
@@ -44,7 +45,7 @@ pub struct AccountState {
 }
 
 pub struct AccountStore {
-    file: StoreFile<Value>,
+    file: StoreFile<UnambiguousJson>,
 }
 
 pub(crate) struct NewAdmin {
@@ -77,6 +78,12 @@ pub enum Inconsistency {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StorageError(pub(crate) StoreFileError);
+
+#[derive(Clone, Serialize)]
+#[serde(transparent)]
+struct UnambiguousJson(Value);
+
+struct UnambiguousJsonVisitor;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -224,7 +231,7 @@ impl StoredRole {
     }
 }
 
-fn first_admin_document(admin: &NewAdmin) -> Result<Value, AccountStoreError> {
+fn first_admin_document(admin: &NewAdmin) -> Result<UnambiguousJson, AccountStoreError> {
     let document = StoredDocument {
         version: VERSION,
         mode: StoredMode::On,
@@ -236,11 +243,13 @@ fn first_admin_document(admin: &NewAdmin) -> Result<Value, AccountStoreError> {
             password_hash: admin.password_hash.clone(),
         }],
     };
-    serde_json::to_value(document).map_err(|_| StoreFileError::Encoding.into())
+    serde_json::to_value(document)
+        .map(UnambiguousJson)
+        .map_err(|_| StoreFileError::Encoding.into())
 }
 
-fn decode(document: Option<Value>) -> Result<AccountState, AccountStoreError> {
-    let Some(document) = document else {
+fn decode(document: Option<UnambiguousJson>) -> Result<AccountState, AccountStoreError> {
+    let Some(UnambiguousJson(document)) = document else {
         return Ok(AccountState {
             mode: MultiUserMode::Off,
             owner: None,
@@ -300,6 +309,64 @@ fn validate(document: StoredDocument) -> Result<AccountState, Inconsistency> {
         owner,
         accounts,
     })
+}
+
+impl<'de> Deserialize<'de> for UnambiguousJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<UnambiguousJson, D::Error> {
+        deserializer
+            .deserialize_any(UnambiguousJsonVisitor)
+            .map(UnambiguousJson)
+    }
+}
+
+impl<'de> Visitor<'de> for UnambiguousJsonVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("JSON without repeated object keys")
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(UnambiguousJson(value)) = items.next_element()? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
+        let mut object = Map::new();
+        while let Some((key, UnambiguousJson(value))) = entries.next_entry()? {
+            if object.insert(key, value).is_some() {
+                return Err(de::Error::custom("repeated object key"));
+            }
+        }
+        Ok(Value::Object(object))
+    }
 }
 
 impl From<StoreFileError> for AccountStoreError {

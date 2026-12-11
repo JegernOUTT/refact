@@ -107,6 +107,19 @@ fn removed(mut document: Value, field: &str) -> String {
     document.to_string()
 }
 
+fn raw(template: &str) -> String {
+    template
+        .replace("OWNER", OWNER_ID)
+        .replace("OTHER", OTHER_ID)
+        .replace("VERIFIER", VERIFIER)
+}
+
+fn raw_enabled(records: &str) -> String {
+    raw(&format!(
+        r#"{{"version":1,"mode":"on","owner_account_id":"OWNER","accounts":[{records}]}}"#
+    ))
+}
+
 fn assert_summary(summary: &AccountSummary, id: &str, username: &str, role: AccountRole) {
     assert_eq!(summary.id().as_str(), id);
     assert_eq!(summary.username().as_str(), username);
@@ -534,6 +547,117 @@ fn inconsistent_documents_are_errors_and_stay_unchanged() {
             AccountStoreError::Inconsistent(problem),
         );
     }
+}
+
+#[test]
+fn unambiguous_raw_documents_load_and_initialize() {
+    let escaped_disabled =
+        raw(r#"{"accounts":[],"owner_account_id":null,"m\u006fde":"off","v\u0065rsion":1}"#);
+    let cases = [
+        (
+            raw(r#"{"version":1,"mode":"off","owner_account_id":null,"accounts":[]}"#),
+            MultiUserMode::Off,
+            None,
+            Vec::new(),
+        ),
+        (
+            escaped_disabled.clone(),
+            MultiUserMode::Off,
+            None,
+            Vec::new(),
+        ),
+        (
+            raw_enabled(concat!(
+                r#"{"id":"OWNER","username":"Alice","role":"admin","password_hash":"VERIFIER"},"#,
+                r#"{"id":"OTHER","usern\u0061me":"Bob","r\u006fle":"user","password_hash":"VERIFIER"}"#
+            )),
+            MultiUserMode::On,
+            Some(OWNER_ID),
+            vec![
+                (OWNER_ID, "Alice", AccountRole::Admin),
+                (OTHER_ID, "Bob", AccountRole::User),
+            ],
+        ),
+    ];
+    for (content, mode, owner, accounts) in cases {
+        let dir = written(&content);
+        let state = loaded(&store_in(dir.path()));
+        assert_eq!(state.mode(), mode, "{content}");
+        assert_eq!(state.owner().map(AccountId::as_str), owner, "{content}");
+        assert_eq!(state.accounts().len(), accounts.len(), "{content}");
+        for (summary, (id, username, role)) in state.accounts().iter().zip(accounts) {
+            assert_summary(summary, id, username, role);
+        }
+        assert_eq!(fs::read_to_string(dir.path().join(FILE)).unwrap(), content);
+        assert_eq!(names(dir.path()), [FILE]);
+    }
+
+    let dir = written(&escaped_disabled);
+    let store = store_in(dir.path());
+    let admin = bootstrap(&store, "Alice", PASSWORD);
+    let state = loaded(&store);
+    assert_eq!(state.mode(), MultiUserMode::On);
+    assert_eq!(state.owner(), Some(admin.id()));
+    assert_eq!(state.accounts().len(), 1);
+    assert_summary(
+        &state.accounts()[0],
+        admin.id().as_str(),
+        "Alice",
+        AccountRole::Admin,
+    );
+}
+
+#[test]
+fn repeated_document_fields_are_malformed_and_stay_unchanged() {
+    let cases = [
+        raw(r#"{"version":1,"mode":"on","mode":"off","owner_account_id":null,"accounts":[]}"#),
+        raw(r#"{"version":1,"mode":"off","mode":"off","owner_account_id":null,"accounts":[]}"#),
+        raw(
+            r#"{"version":1,"mode":"off","m\u006fde":"off","owner_account_id":null,"accounts":[]}"#,
+        ),
+        raw(r#"{"version":1,"version":1,"mode":"off","owner_account_id":null,"accounts":[]}"#),
+        raw(r#"{"version":2,"mode":"off","owner_account_id":null,"accounts":[],"version":1}"#),
+        raw(concat!(
+            r#"{"version":1,"mode":"off","owner_account_id":"OWNER","#,
+            r#""owner_account_id":null,"accounts":[]}"#
+        )),
+        raw(concat!(
+            r#"{"version":1,"mode":"off","owner_account_id":null,"accounts":"#,
+            r#"[{"id":"OWNER","username":"Alice","role":"admin","password_hash":"VERIFIER"}],"#,
+            r#""accounts":[]}"#
+        )),
+        raw(r#"{"version":2,"sessions":[],"sessions":[]}"#),
+    ];
+    for content in &cases {
+        assert_refused_without_change(content, AccountStoreError::Malformed);
+    }
+}
+
+#[test]
+fn repeated_account_fields_are_malformed_and_stay_unchanged() {
+    let cases = [
+        r#"{"id":"OWNER","username":"Alice","role":"user","role":"admin","password_hash":"VERIFIER"}"#,
+        r#"{"id":"OWNER","username":"Alice","role":"admin","role":"admin","password_hash":"VERIFIER"}"#,
+        r#"{"id":"OTHER","id":"OWNER","username":"Alice","role":"admin","password_hash":"VERIFIER"}"#,
+        r#"{"id":"OWNER","username":"Mallory","usern\u0061me":"Alice","role":"admin","password_hash":"VERIFIER"}"#,
+        r#"{"id":"OWNER","username":"Alice","role":"admin","password_hash":"forged","password_hash":"VERIFIER"}"#,
+        r#"{"id":"OWNER","username":"Alice","role":"admin","password_hash":"VERIFIER","p\u0061ssword_hash":"VERIFIER"}"#,
+        concat!(
+            r#"{"id":"OWNER","username":"Alice","role":"admin","password_hash":"VERIFIER"},"#,
+            r#"{"id":"OTHER","username":"Bob","role":"user","role":"user","password_hash":"VERIFIER"}"#
+        ),
+    ];
+    for records in cases {
+        assert_refused_without_change(&raw_enabled(records), AccountStoreError::Malformed);
+    }
+}
+
+#[test]
+fn unambiguous_unknown_versions_stay_unsupported() {
+    assert_refused_without_change(
+        r#"{"version":2,"mode":null,"sessions":[{"ttl":0.5,"skew":-1,"pinned":false,"token":"x"}]}"#,
+        AccountStoreError::UnsupportedVersion,
+    );
 }
 
 #[test]
