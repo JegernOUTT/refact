@@ -13,6 +13,7 @@ use crate::username::Username;
 const CODE_BYTES: usize = 32;
 const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 const NANOS_PER_SECOND: u32 = 1_000_000_000;
+const LATEST_DEADLINE: Duration = Duration::new(253_402_300_799, NANOS_PER_SECOND - 1);
 
 pub struct ResetCode(String);
 
@@ -101,7 +102,11 @@ impl Loaded {
             .password_resets
             .iter()
             .find(|reset| reset.code_sha256 == digest)?;
-        if now >= reset.deadline()? {
+        let deadline = reset.deadline()?;
+        if now
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|elapsed| elapsed >= deadline)
+        {
             return None;
         }
         self.state
@@ -113,11 +118,12 @@ impl Loaded {
 }
 
 impl StoredReset {
-    pub(super) fn deadline(&self) -> Option<SystemTime> {
+    pub(super) fn deadline(&self) -> Option<Duration> {
         if self.expires_at_nanos >= NANOS_PER_SECOND {
             return None;
         }
-        UNIX_EPOCH.checked_add(Duration::new(self.expires_at, self.expires_at_nanos))
+        Some(Duration::new(self.expires_at, self.expires_at_nanos))
+            .filter(|deadline| *deadline <= LATEST_DEADLINE)
     }
 }
 
@@ -136,6 +142,7 @@ impl ResetCode {
 fn expiry(now: SystemTime) -> Result<Duration, ResetLinkError> {
     now.checked_add(LIFETIME)
         .and_then(|expires| expires.duration_since(UNIX_EPOCH).ok())
+        .filter(|expires| *expires <= LATEST_DEADLINE)
         .ok_or(ResetLinkError::Clock)
 }
 

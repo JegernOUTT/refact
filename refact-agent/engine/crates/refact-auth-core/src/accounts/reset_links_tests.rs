@@ -26,6 +26,8 @@ const KNOWN_DIGEST: &str = "2a8abfa8cb9906290437854193ca6bca41d4d4e26d1d454bd66a
 const OTHER_CODE: &str = "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0";
 const ISSUED: u64 = 1_765_000_000;
 const DAY: u64 = 24 * 60 * 60;
+const LATEST: u64 = 253_402_300_799;
+const TICK: Duration = Duration::from_nanos(100);
 
 fn verifier(password: &str, salt: &[u8]) -> String {
     let params = Params::new(
@@ -93,28 +95,15 @@ fn at(seconds: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(seconds)
 }
 
-fn latest_seconds() -> u64 {
-    let (mut low, mut high) = (0, u64::MAX);
-    while low < high {
-        let middle = low + (high - low) / 2 + 1;
-        match UNIX_EPOCH.checked_add(Duration::from_secs(middle)) {
-            Some(_) => low = middle,
-            None => high = middle - 1,
-        }
-    }
-    low
-}
-
-fn latest_fraction(seconds: u64) -> u32 {
-    let (mut low, mut high) = (0, 999_999_999);
-    while low < high {
-        let middle = low + (high - low) / 2 + 1;
-        match UNIX_EPOCH.checked_add(Duration::new(seconds, middle)) {
-            Some(_) => low = middle,
-            None => high = middle - 1,
-        }
-    }
-    low
+fn instant(seconds: u64, nanos: u32) -> SystemTime {
+    let since_epoch = Duration::new(seconds, nanos);
+    let instant = UNIX_EPOCH + since_epoch;
+    assert_eq!(
+        instant.duration_since(UNIX_EPOCH).ok(),
+        Some(since_epoch),
+        "{since_epoch:?} after the epoch is not a realizable clock reading"
+    );
+    instant
 }
 
 fn store_in(dir: &Path) -> AccountStore {
@@ -274,7 +263,7 @@ fn an_issued_link_names_its_account_after_reopening_until_it_expires() {
             now - ISSUED
         );
     }
-    let just_before = at(ISSUED + DAY) - Duration::from_nanos(1);
+    let just_before = at(ISSUED + DAY) - TICK;
     assert_eq!(
         holder(&reopened, code.as_str(), just_before).as_deref(),
         Some("Bob")
@@ -283,9 +272,9 @@ fn an_issued_link_names_its_account_after_reopening_until_it_expires() {
 
 #[test]
 fn a_fractional_issuance_time_keeps_exactly_24_hours_after_reopening() {
-    for fraction in [1, 750_000_123, 999_999_999] {
+    for fraction in [100, 750_000_100, 999_999_900] {
         let dir = written(&legacy().to_string());
-        let now = at(ISSUED) + Duration::from_nanos(fraction);
+        let now = instant(ISSUED, fraction);
         let code = issued(&store_in(dir.path()), ALICE_ID, now);
         let expected = with_resets(
             legacy(),
@@ -305,9 +294,9 @@ fn a_fractional_issuance_time_keeps_exactly_24_hours_after_reopening() {
         let deadline = now + Duration::from_secs(DAY);
         let checks = [
             (at(ISSUED + DAY), Some("Alice")),
-            (deadline - Duration::from_nanos(1), Some("Alice")),
+            (deadline - TICK, Some("Alice")),
             (deadline, None),
-            (deadline + Duration::from_nanos(1), None),
+            (deadline + TICK, None),
             (at(ISSUED + DAY + 1), None),
         ];
         for (index, (when, expected)) in checks.into_iter().enumerate() {
@@ -315,6 +304,60 @@ fn a_fractional_issuance_time_keeps_exactly_24_hours_after_reopening() {
                 holder(&reopened, code.as_str(), when).as_deref(),
                 expected,
                 "fraction {fraction}: check {index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stored_fractions_finer_than_the_clock_keep_their_exact_boundary() {
+    let deadline = ISSUED + DAY;
+    let cases = [
+        (1, instant(deadline, 0), instant(deadline, 100)),
+        (
+            750_000_123,
+            instant(deadline, 750_000_100),
+            instant(deadline, 750_000_200),
+        ),
+        (
+            999_999_999,
+            instant(deadline, 999_999_900),
+            instant(deadline + 1, 0),
+        ),
+    ];
+    for (fraction, last_open, first_closed) in cases {
+        let record = fractional_reset(ALICE_ID, KNOWN_DIGEST, deadline, json!(fraction));
+        let stored = with_resets(legacy(), json!([record.clone()])).to_string();
+        let dir = written(&stored);
+        let store = store_in(dir.path());
+        let checks = [
+            (at(deadline), Some("Alice")),
+            (last_open, Some("Alice")),
+            (first_closed, None),
+        ];
+        for (index, (when, expected)) in checks.into_iter().enumerate() {
+            assert_eq!(
+                holder(&store, KNOWN_CODE, when).as_deref(),
+                expected,
+                "fraction {fraction}: check {index}"
+            );
+        }
+        assert!(
+            bytes(dir.path()) == stored.as_bytes(),
+            "fraction {fraction}: inspection changed the stored bytes"
+        );
+
+        session_token(&store, "Bob", BOB_PASSWORD);
+        assert!(
+            persisted(dir.path())["password_resets"] == json!([record]),
+            "fraction {fraction}: an unrelated write changed the stored deadline"
+        );
+        let reopened = store_in(dir.path());
+        for (index, (when, expected)) in checks.into_iter().enumerate() {
+            assert_eq!(
+                holder(&reopened, KNOWN_CODE, when).as_deref(),
+                expected,
+                "fraction {fraction}: check {index} after reopening"
             );
         }
     }
@@ -335,7 +378,7 @@ fn whole_second_deadlines_have_no_fraction_and_keep_their_stored_form() {
         let store = store_in(dir.path());
         let deadline = at(ISSUED + DAY);
         assert_eq!(
-            holder(&store, KNOWN_CODE, deadline - Duration::from_nanos(1)).as_deref(),
+            holder(&store, KNOWN_CODE, deadline - TICK).as_deref(),
             Some("Bob"),
             "{case}"
         );
@@ -353,7 +396,7 @@ fn whole_second_deadlines_have_no_fraction_and_keep_their_stored_form() {
         );
         let reopened = store_in(dir.path());
         assert_eq!(
-            holder(&reopened, KNOWN_CODE, deadline - Duration::from_nanos(1)).as_deref(),
+            holder(&reopened, KNOWN_CODE, deadline - TICK).as_deref(),
             Some("Bob"),
             "{case}"
         );
@@ -753,7 +796,7 @@ fn unusable_stores_are_errors_rather_than_unavailable_links() {
 #[test]
 fn reset_records_are_validated_with_the_document_and_refusals_keep_bytes() {
     let resets = |records: Value| with_resets(legacy(), records).to_string();
-    let beyond = latest_seconds() + 1;
+    let beyond = LATEST + 1;
     let inconsistent = [
         (
             json!([reset(&ALICE_ID.to_uppercase(), KNOWN_DIGEST, ISSUED)]),
@@ -793,6 +836,10 @@ fn reset_records_are_validated_with_the_document_and_refusals_keep_bytes() {
         ),
         (
             json!([reset(ALICE_ID, KNOWN_DIGEST, beyond)]),
+            Inconsistency::InvalidResetExpiry,
+        ),
+        (
+            json!([reset(ALICE_ID, KNOWN_DIGEST, i64::MAX as u64)]),
             Inconsistency::InvalidResetExpiry,
         ),
         (
@@ -945,15 +992,40 @@ fn reset_records_are_validated_with_the_document_and_refusals_keep_bytes() {
         );
     }
 
-    let latest = latest_seconds();
-    for record in [
-        reset(BOB_ID, KNOWN_DIGEST, latest),
-        fractional_reset(BOB_ID, KNOWN_DIGEST, latest, json!(latest_fraction(latest))),
-    ] {
+    let bounds = [
+        (
+            reset(BOB_ID, KNOWN_DIGEST, 0),
+            UNIX_EPOCH - TICK,
+            UNIX_EPOCH,
+        ),
+        (
+            fractional_reset(BOB_ID, KNOWN_DIGEST, 0, json!(1)),
+            UNIX_EPOCH,
+            UNIX_EPOCH + TICK,
+        ),
+        (
+            reset(BOB_ID, KNOWN_DIGEST, LATEST),
+            instant(LATEST - 1, 999_999_900),
+            instant(LATEST, 0),
+        ),
+        (
+            fractional_reset(BOB_ID, KNOWN_DIGEST, LATEST, json!(999_999_999)),
+            instant(LATEST, 999_999_900),
+            instant(LATEST + 1, 0),
+        ),
+    ];
+    for (index, (record, last_open, first_closed)) in bounds.into_iter().enumerate() {
         let dir = written(&with_resets(legacy(), json!([record])).to_string());
+        let store = store_in(dir.path());
         assert_eq!(
-            holder(&store_in(dir.path()), KNOWN_CODE, at(ISSUED)).as_deref(),
-            Some("Bob")
+            holder(&store, KNOWN_CODE, last_open).as_deref(),
+            Some("Bob"),
+            "bound {index}"
+        );
+        assert_eq!(
+            holder(&store, KNOWN_CODE, first_closed),
+            None,
+            "bound {index}"
         );
     }
 }
@@ -1034,6 +1106,11 @@ fn updates_refuse_invalid_or_ambiguous_deadlines_and_keep_the_stored_bytes() {
                 u64::MAX,
                 json!(999_999_999)
             )]),
+            Inconsistency::InvalidResetExpiry,
+        ),
+        (
+            "a deadline after the supported range",
+            json!([reset(BOB_ID, KNOWN_DIGEST, LATEST + 1)]),
             Inconsistency::InvalidResetExpiry,
         ),
         (
@@ -1143,10 +1220,11 @@ fn issuance_refuses_an_expiry_the_clock_cannot_represent_before_touching_the_sto
     let content = legacy().to_string();
     let dir = written(&content);
     let store = store_in(dir.path());
-    let too_late = at(latest_seconds());
+    let just_too_late = instant(LATEST + 1 - DAY, 0);
+    let too_late = instant(LATEST, 0);
     let too_early = UNIX_EPOCH - Duration::from_secs(DAY + 1);
-    let just_too_early = UNIX_EPOCH - Duration::from_secs(DAY) - Duration::from_nanos(1);
-    for now in [too_late, too_early, just_too_early] {
+    let just_too_early = UNIX_EPOCH - Duration::from_secs(DAY) - TICK;
+    for now in [just_too_late, too_late, too_early, just_too_early] {
         assert_eq!(issue_refused(&store, ALICE_ID, now), ResetLinkError::Clock);
     }
     assert_eq!(names(dir.path()), [FILE]);
@@ -1160,6 +1238,21 @@ fn issuance_refuses_an_expiry_the_clock_cannot_represent_before_touching_the_sto
         json!(0)
     );
     assert_eq!(holder(&store, earliest.as_str(), UNIX_EPOCH), None);
+
+    let latest = issued(&store, BOB_ID, instant(LATEST - DAY, 999_999_900));
+    assert!(
+        persisted(dir.path())["password_resets"][1]
+            == fractional_reset(BOB_ID, &digest(latest.as_str()), LATEST, json!(999_999_900)),
+        "the latest issuance does not hold the end of the supported range"
+    );
+    assert_eq!(
+        holder(&store, latest.as_str(), instant(LATEST, 999_999_800)).as_deref(),
+        Some("Bob")
+    );
+    assert_eq!(
+        holder(&store, latest.as_str(), instant(LATEST, 999_999_900)),
+        None
+    );
 }
 
 #[test]
