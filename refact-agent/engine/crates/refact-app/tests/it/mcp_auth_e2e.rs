@@ -64,7 +64,8 @@ impl Engine {
     }
 
     async fn start_with_callback(callback: Option<&str>) -> Self {
-        Self::start_with_dirs(tempfile::tempdir().unwrap(), false, callback).await
+        // Canonical: the extension writer refuses symlinked ancestors (macOS /var -> /private/var).
+        Self::start_with_dirs(refact_lsp::test_paths::tempdir(), false, callback).await
     }
 
     async fn restart(self) -> Self {
