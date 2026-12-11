@@ -1254,50 +1254,122 @@ mod tests {
         reap_workers(&owner.gcx, true).await;
     }
 
-    /// Explicit opt-in: this test launches only its own two local Chrome children.
+    async fn named_page_fixture() -> (
+        std::net::SocketAddr,
+        tokio_util::task::AbortOnDropHandle<()>,
+    ) {
+        // Chrome may open speculative connections as well as actual requests. Parse full
+        // HTTP requests and serve sockets concurrently so an idle connection cannot hold
+        // up another browser or receive an unsolicited response.
+        use axum::{response::Html, routing::get, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = axum::Server::from_tcp(listener.into_std().unwrap())
+            .unwrap()
+            .serve(
+                Router::new()
+                    .route(
+                        "/",
+                        get(|| async { Html("<title>Named browser fixture</title>") }),
+                    )
+                    .into_make_service(),
+            );
+        let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            server.await.expect("serve the named browser fixture");
+        }));
+        (address, task)
+    }
+
+    #[tokio::test]
+    async fn named_page_fixture_serves_valid_request_while_another_is_incomplete() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (address, _server) = named_page_fixture().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut incomplete = tokio::net::TcpStream::connect(address).await.unwrap();
+            incomplete
+                .write_all(b"GET / HTTP/1.1\r\nHost: ")
+                .await
+                .unwrap();
+
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response:?}");
+            assert_eq!(
+                incomplete.try_read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "the partial request must still be pending",
+            );
+
+            // Finish the first request with invalid framing: it must not be mistaken for
+            // a valid request or have received a response while the headers were partial.
+            incomplete
+                .write_all(b"localhost\r\ninvalid-header\r\n\r\n")
+                .await
+                .unwrap();
+            response.clear();
+            incomplete.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 400 "), "{response:?}");
+        })
+        .await
+        .expect("valid requests must not be blocked by an incomplete connection");
+    }
+
+    /// Explicit opt-in: this test launches only its own local Chrome children.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "launches two owned Chrome processes; run explicitly"]
     async fn live_named_children_are_isolated_and_generation_fenced() {
-        use std::io::{Read, Write};
-        let (_gcx, owner, cache) = owner().await;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done = stop.clone();
-        let server = std::thread::spawn(move || {
-            while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Ok((mut s, _)) = listener.accept() {
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
-                    let mut b = [0; 4096];
-                    let _ = s.read(&mut b);
-                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n<html>ok</html>");
-                } else {
-                    std::thread::sleep(Duration::from_millis(5));
+        use futures::FutureExt;
+        use std::panic::{resume_unwind, AssertUnwindSafe};
+
+        let (gcx, owner, cache) = owner().await;
+        let (address, _server) = named_page_fixture().await;
+        let mut children = Vec::new();
+        let result = AssertUnwindSafe(exercise_live_named_children(&owner, address, &mut children))
+            .catch_unwind()
+            .await;
+        if let Err(panic) = result {
+            // The private app owns only this fixture's sessions. Run the ordinary
+            // process/profile shutdown, but do not let teardown hide the test panic.
+            let app = crate::app_state::AppState::from_gcx(gcx).await;
+            let shutdown =
+                tokio::time::timeout(Duration::from_secs(15), shutdown_named_sessions(&app)).await;
+            match shutdown {
+                Ok(Ok(())) => {
+                    if let Err(error) = cache.close() {
+                        eprintln!("live named fixture cache cleanup failed: {error}");
+                    }
+                }
+                failure => {
+                    eprintln!("live named fixture shutdown failed: {failure:?}");
+                    // If normal shutdown did not finish, fall back to exact process
+                    // handles only. Preserve profiles rather than deleting them blindly.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    for child in children {
+                        if let result @ (Err(_) | Ok(false)) = child.terminate_before(deadline) {
+                            eprintln!("live named fixture child {}: {result:?}", child.id());
+                        }
+                    }
+                    eprintln!("live named fixture cache retained at {:?}", cache.keep());
                 }
             }
-        });
-        struct LiveCleanup {
-            children: Vec<headless_chrome::browser::OwnedProcess>,
-            stop: Arc<std::sync::atomic::AtomicBool>,
-            server: Option<std::thread::JoinHandle<()>>,
+            resume_unwind(panic);
         }
-        impl Drop for LiveCleanup {
-            fn drop(&mut self) {
-                for child in &self.children {
-                    let _ = child.terminate_before(Instant::now() + Duration::from_secs(5));
-                }
-                self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                if let Some(server) = self.server.take() {
-                    let _ = server.join();
-                }
-            }
-        }
-        let mut cleanup_guard = LiveCleanup {
-            children: Vec::new(),
-            stop,
-            server: Some(server),
-        };
+        tokio::time::timeout(Duration::from_secs(5), reap_workers(&owner.gcx, true))
+            .await
+            .expect("reap finished named fixture workers");
+        cache.close().expect("live named fixture cleanup: cache");
+    }
+
+    async fn exercise_live_named_children(
+        owner: &NamedSessionOwner,
+        address: std::net::SocketAddr,
+        children: &mut Vec<headless_chrome::browser::OwnedProcess>,
+    ) {
         let deadline = Instant::now() + Duration::from_secs(90);
         let options = BrowserLaunchOptions {
             headless: true,
@@ -1307,10 +1379,8 @@ mod tests {
         let a = create_named_session(owner.clone(), "a", options.clone(), deadline)
             .await
             .unwrap();
-        let ra = resolve_named_session(&owner, "a", &a.session_id).unwrap();
-        cleanup_guard
-            .children
-            .push(ra.runtime.lock().await.browser.owned_process().unwrap());
+        let ra = resolve_named_session(owner, "a", &a.session_id).unwrap();
+        children.push(ra.runtime.lock().await.browser.owned_process().unwrap());
         eprintln!(
             "named live generation=a-original profile={:?} original_root_pid={:?}",
             ra.ownership.profile_dir().file_name(),
@@ -1319,10 +1389,8 @@ mod tests {
         let b = create_named_session(owner.clone(), "b", options.clone(), deadline)
             .await
             .unwrap();
-        let rb = resolve_named_session(&owner, "b", &b.session_id).unwrap();
-        cleanup_guard
-            .children
-            .push(rb.runtime.lock().await.browser.owned_process().unwrap());
+        let rb = resolve_named_session(owner, "b", &b.session_id).unwrap();
+        children.push(rb.runtime.lock().await.browser.owned_process().unwrap());
         eprintln!(
             "named live generation=b profile={:?} original_root_pid={:?}",
             rb.ownership.profile_dir().file_name(),
@@ -1340,7 +1408,7 @@ mod tests {
         assert!(close_named_session(&stranger, "a", &a.session_id, deadline)
             .await
             .is_err());
-        assert!(resolve_named_session(&owner, "a", &b.session_id).is_err());
+        assert!(resolve_named_session(owner, "a", &b.session_id).is_err());
         tokio::task::block_in_place(|| {
             let _guard = headless_chrome::browser::transport::CommandDeadlineGuard::new(deadline);
             let ta = ra.runtime.blocking_lock().browser.new_tab().unwrap();
@@ -1354,21 +1422,26 @@ mod tests {
                 .unwrap()
                 .wait_until_navigated()
                 .unwrap();
-            ta.evaluate(
-                "document.cookie='named=alpha';localStorage.setItem('named','alpha');true",
-                false,
-            )
-            .unwrap();
+            let seeded = ta
+                .evaluate(
+                    concat!(
+                        "document.cookie='named=alpha';localStorage.setItem('named','alpha');",
+                        "document.title === 'Named browser fixture' && document.cookie === 'named=alpha' && localStorage.getItem('named') === 'alpha'",
+                    ),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(seeded.value, Some(serde_json::json!(true)));
             let isolated = tb
                 .evaluate(
-                    "document.cookie === '' && localStorage.getItem('named') === null",
+                    "document.title === 'Named browser fixture' && document.cookie === '' && localStorage.getItem('named') === null",
                     false,
                 )
                 .unwrap();
             assert_eq!(isolated.value, Some(serde_json::json!(true)));
         });
         let old_pid = ra.ownership.process_id().unwrap();
-        let closed = close_named_session(&owner, "a", &a.session_id, deadline)
+        let closed = close_named_session(owner, "a", &a.session_id, deadline)
             .await
             .unwrap();
         eprintln!(
@@ -1378,12 +1451,12 @@ mod tests {
         assert!(closed.process_exited);
         assert_eq!(closed.profile_disposition, "removed");
         assert!(!pid_is_alive(old_pid));
-        assert!(resolve_named_session(&owner, "a", &a.session_id).is_err());
+        assert!(resolve_named_session(owner, "a", &a.session_id).is_err());
         let recreated = create_named_session(owner.clone(), "a", options, deadline)
             .await
             .unwrap();
-        let recreated_runtime = resolve_named_session(&owner, "a", &recreated.session_id).unwrap();
-        cleanup_guard.children.push(
+        let recreated_runtime = resolve_named_session(owner, "a", &recreated.session_id).unwrap();
+        children.push(
             recreated_runtime
                 .runtime
                 .lock()
@@ -1398,10 +1471,10 @@ mod tests {
             recreated_runtime.ownership.process_id()
         );
         assert_ne!(a.session_id, recreated.session_id);
-        assert!(close_named_session(&owner, "a", &a.session_id, deadline)
+        assert!(close_named_session(owner, "a", &a.session_id, deadline)
             .await
             .is_err());
-        let closed = close_named_session(&owner, "a", &recreated.session_id, deadline)
+        let closed = close_named_session(owner, "a", &recreated.session_id, deadline)
             .await
             .unwrap();
         eprintln!(
@@ -1410,7 +1483,7 @@ mod tests {
         );
         assert!(closed.process_exited);
         assert_eq!(closed.profile_disposition, "removed");
-        let closed = close_named_session(&owner, "b", &b.session_id, deadline)
+        let closed = close_named_session(owner, "b", &b.session_id, deadline)
             .await
             .unwrap();
         eprintln!(
@@ -1419,11 +1492,5 @@ mod tests {
         );
         assert!(closed.process_exited);
         assert_eq!(closed.profile_disposition, "removed");
-        drop(ra);
-        drop(rb);
-        drop(recreated_runtime);
-        drop(cleanup_guard);
-        reap_workers(&owner.gcx, true).await;
-        cache.close().expect("live named fixture cleanup: cache");
     }
 }
