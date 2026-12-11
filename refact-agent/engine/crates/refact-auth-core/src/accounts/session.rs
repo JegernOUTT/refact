@@ -3,8 +3,8 @@ use std::fmt;
 use sha2::{Digest, Sha256};
 
 use super::{
-    encode, load, AccountStore, AccountStoreError, AccountSummary, Inconsistency, Loaded,
-    MultiUserMode, StoredAccount, StoredSession,
+    encode, load, AccountId, AccountStore, AccountStoreError, AccountSummary, Inconsistency,
+    Loaded, MultiUserMode, StoredAccount, StoredDocument, StoredSession,
 };
 use crate::password::verify_password;
 use crate::store_file::StoreFileError;
@@ -27,11 +27,22 @@ pub enum SignInError {
     Store(AccountStoreError),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignOut {
+    Revoked,
+    AlreadyInvalid,
+}
+
 pub(crate) struct VerifiedSignIn(Credential);
 
 struct Credential {
     summary: AccountSummary,
     record: StoredAccount,
+}
+
+enum Revocation {
+    Unchanged,
+    Store(AccountStoreError),
 }
 
 impl AccountStore {
@@ -45,6 +56,21 @@ impl AccountStore {
         token: &str,
     ) -> Result<Option<AccountSummary>, AccountStoreError> {
         Ok(load(self.file.read()?)?.session_account(&token_digest(token)))
+    }
+
+    pub fn sign_out(&self, token: &str) -> Result<SignOut, AccountStoreError> {
+        let digest = token_digest(token);
+        let removed = self.revoke(|document| {
+            document.remove_sessions(|session| session.token_sha256 == digest)
+        })?;
+        Ok(match removed {
+            0 => SignOut::AlreadyInvalid,
+            _ => SignOut::Revoked,
+        })
+    }
+
+    pub fn revoke_account_sessions(&self, account: &AccountId) -> Result<usize, AccountStoreError> {
+        self.revoke(|document| document.remove_account_sessions(account))
     }
 
     pub(crate) fn verify_sign_in(
@@ -87,6 +113,40 @@ impl AccountStore {
             token,
             account: credential.summary,
         })
+    }
+
+    pub(super) fn revoke(
+        &self,
+        mut remove: impl FnMut(&mut StoredDocument) -> usize,
+    ) -> Result<usize, AccountStoreError> {
+        if remove(&mut load(self.file.read()?)?.document) == 0 {
+            return Ok(0);
+        }
+        let mut removed = 0;
+        let committed = self.file.update(|stored| {
+            let mut document = load(stored)?.document;
+            removed = remove(&mut document);
+            if removed == 0 {
+                return Err(Revocation::Unchanged);
+            }
+            Ok(encode(document)?)
+        });
+        match committed {
+            Ok(_) | Err(Revocation::Unchanged) => Ok(removed),
+            Err(Revocation::Store(error)) => Err(error),
+        }
+    }
+}
+
+impl StoredDocument {
+    pub(super) fn remove_account_sessions(&mut self, account: &AccountId) -> usize {
+        self.remove_sessions(|session| session.account_id == account.as_str())
+    }
+
+    fn remove_sessions(&mut self, revoked: impl Fn(&StoredSession) -> bool) -> usize {
+        let before = self.browser_sessions.len();
+        self.browser_sessions.retain(|session| !revoked(session));
+        before - self.browser_sessions.len()
     }
 }
 
@@ -170,6 +230,18 @@ impl From<AccountStoreError> for SignInError {
 impl From<StoreFileError> for SignInError {
     fn from(error: StoreFileError) -> SignInError {
         SignInError::Store(error.into())
+    }
+}
+
+impl From<AccountStoreError> for Revocation {
+    fn from(error: AccountStoreError) -> Revocation {
+        Revocation::Store(error)
+    }
+}
+
+impl From<StoreFileError> for Revocation {
+    fn from(error: StoreFileError) -> Revocation {
+        Revocation::Store(error.into())
     }
 }
 

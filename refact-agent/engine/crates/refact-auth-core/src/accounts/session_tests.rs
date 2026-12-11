@@ -10,10 +10,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+use super::{encode, load};
 use crate::store_file::StoreFileError;
 use crate::{
-    AccountRole, AccountStore, AccountStoreError, AccountSummary, Inconsistency, MultiUserMode,
-    NewSession, SignInError, StorageError,
+    AccountId, AccountRole, AccountStore, AccountStoreError, AccountSummary, Inconsistency,
+    MultiUserMode, NewSession, SignInError, SignOut, StorageError,
 };
 
 const FILE: &str = "multiuser.json";
@@ -25,6 +26,10 @@ const BOB_ID: &str = "fedcba9876543210fedcba9876543210";
 const CAROL_ID: &str = "00000000000000000000000000000000";
 const KNOWN_TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 const KNOWN_DIGEST: &str = "2a8abfa8cb9906290437854193ca6bca41d4d4e26d1d454bd66a35158095e737";
+const ALICE_LAPTOP: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+const ALICE_PHONE: &str = "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2";
+const BOB_LAPTOP: &str = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
+const FIXTURE_TOKENS: [&str; 3] = [ALICE_LAPTOP, ALICE_PHONE, BOB_LAPTOP];
 
 fn verifier(password: &str, salt: &[u8]) -> String {
     let params = Params::new(
@@ -146,6 +151,55 @@ fn assert_summary(summary: &AccountSummary, id: &str, username: &str, role: Acco
     assert_eq!(summary.id().as_str(), id);
     assert_eq!(summary.username().as_str(), username);
     assert_eq!(summary.role(), role);
+}
+
+fn id(value: &str) -> AccountId {
+    AccountId::parse(value).expect("fixture account ids are valid")
+}
+
+fn sessions_of(document: Value, sessions: &[(&str, &str)]) -> Value {
+    let records = sessions
+        .iter()
+        .map(|(account_id, token)| record(account_id, &digest(token)))
+        .collect();
+    with_sessions(document, Value::Array(records))
+}
+
+fn three_sessions(document: Value) -> Value {
+    sessions_of(
+        document,
+        &[
+            (ALICE_ID, ALICE_LAPTOP),
+            (ALICE_ID, ALICE_PHONE),
+            (BOB_ID, BOB_LAPTOP),
+        ],
+    )
+}
+
+fn lock_is_held(dir: &Path) -> bool {
+    let file = match fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.join(LOCK))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(error) => panic!("the store lock cannot be opened: {error:?}"),
+    };
+    let mut lock = fd_lock::RwLock::new(file);
+    match lock.try_write().map(drop).map_err(|error| error.kind()) {
+        Ok(()) => false,
+        Err(io::ErrorKind::WouldBlock) => true,
+        Err(kind) => panic!("the store lock cannot be probed: {kind:?}"),
+    }
+}
+
+fn assert_holders(dir: &Path, expected: [Option<&str>; 3]) {
+    let reopened = store_in(dir);
+    for (index, (token, expected)) in FIXTURE_TOKENS.into_iter().zip(expected).enumerate() {
+        let holder = resolved(&reopened, token).map(|account| account.id().as_str().to_owned());
+        assert_eq!(holder.as_deref(), expected, "fixture session {index}");
+    }
 }
 
 fn assert_refused_without_change(case: &str, content: &str, expected: AccountStoreError) {
@@ -819,4 +873,406 @@ fn sign_in_errors_describe_the_failure_and_keep_store_distinctions() {
             SignInError::Store(AccountStoreError::Storage(StorageError(error)))
         );
     }
+}
+
+#[test]
+fn signing_out_one_token_leaves_its_sibling_and_other_accounts_signed_in() {
+    let dir = written(&three_sessions(legacy()).to_string());
+    assert_eq!(
+        store_in(dir.path()).sign_out(ALICE_LAPTOP),
+        Ok(SignOut::Revoked)
+    );
+
+    assert_holders(dir.path(), [None, Some(ALICE_ID), Some(BOB_ID)]);
+    assert!(
+        persisted(dir.path())
+            == sessions_of(legacy(), &[(ALICE_ID, ALICE_PHONE), (BOB_ID, BOB_LAPTOP)]),
+        "signing out changed more than the revoked record"
+    );
+    let raw = fs::read_to_string(dir.path().join(FILE)).unwrap();
+    assert!(
+        !raw.contains(&digest(ALICE_LAPTOP)),
+        "the revoked digest is still stored"
+    );
+    for token in FIXTURE_TOKENS {
+        assert!(!raw.contains(token), "a bearer token was persisted");
+    }
+}
+
+#[test]
+fn revoking_an_account_signs_out_its_remaining_sessions_only() {
+    let dir = written(&three_sessions(legacy()).to_string());
+    let store = store_in(dir.path());
+    assert_eq!(store.sign_out(ALICE_LAPTOP), Ok(SignOut::Revoked));
+    assert_eq!(store.revoke_account_sessions(&id(ALICE_ID)), Ok(1));
+
+    assert_holders(dir.path(), [None, None, Some(BOB_ID)]);
+    assert!(
+        persisted(dir.path()) == sessions_of(legacy(), &[(BOB_ID, BOB_LAPTOP)]),
+        "revoking Alice changed more than her sessions"
+    );
+
+    assert_eq!(store.revoke_account_sessions(&id(BOB_ID)), Ok(1));
+    assert_holders(dir.path(), [None, None, None]);
+    assert!(
+        persisted(dir.path()) == legacy(),
+        "revoking every session did not leave the original accounts document"
+    );
+
+    let login = signed_in(&store, "Alice", PASSWORD);
+    let account = resolved(&store_in(dir.path()), login.token().as_str())
+        .expect("a login after the revocation resolves");
+    assert_summary(&account, ALICE_ID, "Alice", AccountRole::Admin);
+    assert_holders(dir.path(), [None, None, None]);
+}
+
+#[test]
+fn repeated_and_unknown_revocations_leave_the_store_untouched() {
+    let absent = TempDir::new().unwrap();
+    let store = store_in(absent.path());
+    assert_eq!(store.sign_out(ALICE_LAPTOP), Ok(SignOut::AlreadyInvalid));
+    assert_eq!(store.revoke_account_sessions(&id(ALICE_ID)), Ok(0));
+    assert!(names(absent.path()).is_empty());
+
+    let content = three_sessions(legacy()).to_string();
+    let dir = written(&content);
+    let store = store_in(dir.path());
+    let stored_digest = digest(ALICE_LAPTOP);
+    let uppercase = ALICE_LAPTOP.to_uppercase();
+    let unknown = [
+        KNOWN_TOKEN,
+        stored_digest.as_str(),
+        uppercase.as_str(),
+        &ALICE_LAPTOP[1..],
+        "",
+        ALICE_ID,
+    ];
+    for (index, token) in unknown.into_iter().enumerate() {
+        assert_eq!(
+            store.sign_out(token),
+            Ok(SignOut::AlreadyInvalid),
+            "unknown token {index}"
+        );
+    }
+    assert_eq!(store.revoke_account_sessions(&id(CAROL_ID)), Ok(0));
+    assert!(
+        unchanged(dir.path(), &content),
+        "an unknown revocation changed the store"
+    );
+    assert_eq!(names(dir.path()), [FILE]);
+    assert_holders(dir.path(), [Some(ALICE_ID), Some(ALICE_ID), Some(BOB_ID)]);
+
+    assert_eq!(store.sign_out(ALICE_LAPTOP), Ok(SignOut::Revoked));
+    assert_eq!(store.revoke_account_sessions(&id(BOB_ID)), Ok(1));
+    let revoked = fs::read_to_string(dir.path().join(FILE)).unwrap();
+    for token in [ALICE_LAPTOP, BOB_LAPTOP] {
+        assert_eq!(store.sign_out(token), Ok(SignOut::AlreadyInvalid));
+    }
+    assert_eq!(store.revoke_account_sessions(&id(BOB_ID)), Ok(0));
+    assert!(
+        unchanged(dir.path(), &revoked),
+        "a repeated revocation changed the store"
+    );
+    assert_holders(dir.path(), [None, Some(ALICE_ID), None]);
+}
+
+#[test]
+fn sessions_revoked_while_the_store_is_off_stay_revoked_once_it_is_on() {
+    let dir = written(&three_sessions(document("off")).to_string());
+    let store = store_in(dir.path());
+    assert_eq!(store.sign_out(ALICE_LAPTOP), Ok(SignOut::Revoked));
+    assert_eq!(store.revoke_account_sessions(&id(BOB_ID)), Ok(1));
+    assert!(
+        persisted(dir.path()) == sessions_of(document("off"), &[(ALICE_ID, ALICE_PHONE)]),
+        "revoking in a disabled store changed more than the revoked records"
+    );
+    assert_holders(dir.path(), [None, None, None]);
+
+    rewrite(
+        dir.path(),
+        &edited(persisted(dir.path()), |doc| doc["mode"] = json!("on")),
+    );
+    assert_holders(dir.path(), [None, Some(ALICE_ID), None]);
+}
+
+#[test]
+fn unusable_stores_are_errors_rather_than_already_invalid_tokens() {
+    let cases = [
+        (
+            "truncated",
+            "{\"version\":1".to_owned(),
+            AccountStoreError::Malformed,
+        ),
+        (
+            "legacy sessions key",
+            edited(three_sessions(legacy()), |doc| doc["sessions"] = json!([])).to_string(),
+            AccountStoreError::Malformed,
+        ),
+        (
+            "unsupported version",
+            edited(three_sessions(legacy()), |doc| doc["version"] = json!(2)).to_string(),
+            AccountStoreError::UnsupportedVersion,
+        ),
+        (
+            "duplicate digest",
+            sessions_of(
+                legacy(),
+                &[(ALICE_ID, ALICE_LAPTOP), (BOB_ID, ALICE_LAPTOP)],
+            )
+            .to_string(),
+            AccountStoreError::Inconsistent(Inconsistency::DuplicateSessionDigest),
+        ),
+        (
+            "session of a removed account",
+            sessions_of(
+                legacy(),
+                &[(ALICE_ID, ALICE_LAPTOP), (CAROL_ID, BOB_LAPTOP)],
+            )
+            .to_string(),
+            AccountStoreError::Inconsistent(Inconsistency::UnknownSessionAccount),
+        ),
+    ];
+    for (case, content, expected) in cases {
+        let dir = written(&content);
+        let store = store_in(dir.path());
+        for token in [ALICE_LAPTOP, KNOWN_TOKEN] {
+            assert_eq!(store.sign_out(token), Err(expected), "{case}");
+        }
+        for account in [ALICE_ID, CAROL_ID] {
+            assert_eq!(
+                store.revoke_account_sessions(&id(account)),
+                Err(expected),
+                "{case}"
+            );
+        }
+        let rendered = format!("{expected:?} {expected}");
+        for secret in [ALICE_LAPTOP, &digest(ALICE_LAPTOP), "token_sha256"] {
+            assert!(
+                !rendered.contains(secret),
+                "{case}: the error reveals a secret"
+            );
+        }
+        assert!(
+            unchanged(dir.path(), &content),
+            "{case}: the unusable store was changed"
+        );
+        assert_eq!(names(dir.path()), [FILE], "{case}");
+    }
+
+    let dir = TempDir::new().unwrap();
+    fs::create_dir(dir.path().join(FILE)).unwrap();
+    let store = store_in(dir.path());
+    let unreadable = |error: Option<AccountStoreError>| {
+        matches!(
+            error,
+            Some(AccountStoreError::Storage(StorageError(
+                StoreFileError::Unreadable(_)
+            )))
+        )
+    };
+    assert!(unreadable(store.sign_out(ALICE_LAPTOP).err()));
+    assert!(unreadable(
+        store.revoke_account_sessions(&id(ALICE_ID)).err()
+    ));
+    assert!(dir.path().join(FILE).is_dir());
+}
+
+#[test]
+fn a_revocation_commits_against_the_store_found_under_the_lock() {
+    let alice = id(ALICE_ID);
+
+    let dir = written(&three_sessions(legacy()).to_string());
+    let mut checks = 0;
+    let mut late_login = None;
+    let revoked = store_in(dir.path()).revoke(|document| {
+        checks += 1;
+        assert_eq!(lock_is_held(dir.path()), checks == 2, "check {checks}");
+        if checks == 1 {
+            late_login = Some(signed_in(&store_in(dir.path()), "Bob", BOB_PASSWORD));
+        }
+        document.remove_account_sessions(&alice)
+    });
+    assert_eq!(revoked, Ok(2));
+    assert_eq!(checks, 2);
+    let late_login = late_login.expect("the concurrent login ran");
+    let late = late_login.token().as_str();
+    assert!(
+        persisted(dir.path()) == sessions_of(legacy(), &[(BOB_ID, BOB_LAPTOP), (BOB_ID, late)]),
+        "the revocation lost a login committed before it took the lock"
+    );
+    assert_holders(dir.path(), [None, None, Some(BOB_ID)]);
+    let account = resolved(&store_in(dir.path()), late).expect("the concurrent login resolves");
+    assert_summary(&account, BOB_ID, "Bob", AccountRole::User);
+
+    let dir = written(&three_sessions(legacy()).to_string());
+    let committed = sessions_of(legacy(), &[(BOB_ID, BOB_LAPTOP)]).to_string();
+    let mut checks = 0;
+    let revoked = store_in(dir.path()).revoke(|document| {
+        checks += 1;
+        assert_eq!(lock_is_held(dir.path()), checks == 2, "check {checks}");
+        if checks == 1 {
+            fs::write(dir.path().join(FILE), &committed).unwrap();
+        }
+        document.remove_account_sessions(&alice)
+    });
+    assert_eq!(revoked, Ok(0));
+    assert_eq!(checks, 2);
+    assert!(
+        unchanged(dir.path(), &committed),
+        "a revocation with nothing left to remove published again"
+    );
+    assert_holders(dir.path(), [None, None, Some(BOB_ID)]);
+}
+
+#[test]
+fn store_failures_under_the_lock_are_reported_instead_of_a_revocation() {
+    let alice = id(ALICE_ID);
+    let truncated = "{\"version\":1";
+
+    let dir = written(&three_sessions(legacy()).to_string());
+    let mut checks = 0;
+    let revoked = store_in(dir.path()).revoke(|document| {
+        checks += 1;
+        assert!(!lock_is_held(dir.path()), "check {checks}");
+        if checks == 1 {
+            fs::write(dir.path().join(FILE), truncated).unwrap();
+        }
+        document.remove_account_sessions(&alice)
+    });
+    assert_eq!(revoked, Err(AccountStoreError::Malformed));
+    assert_eq!(checks, 1);
+    assert!(
+        unchanged(dir.path(), truncated),
+        "the corrupted store was overwritten"
+    );
+
+    let dir = written(&three_sessions(legacy()).to_string());
+    let mut checks = 0;
+    let revoked = store_in(dir.path()).revoke(|document| {
+        checks += 1;
+        assert_eq!(lock_is_held(dir.path()), checks == 2, "check {checks}");
+        if checks == 2 {
+            fs::remove_file(dir.path().join(FILE)).unwrap();
+            fs::create_dir(dir.path().join(FILE)).unwrap();
+        }
+        document.remove_account_sessions(&alice)
+    });
+    assert!(
+        matches!(
+            revoked,
+            Err(AccountStoreError::Storage(StorageError(
+                StoreFileError::Publishing(_)
+            )))
+        ),
+        "{revoked:?}"
+    );
+    assert_eq!(checks, 2);
+    assert!(dir.path().join(FILE).is_dir());
+    assert_eq!(names(dir.path()), [FILE, LOCK]);
+}
+
+#[test]
+fn concurrent_sign_ins_and_revocations_all_take_effect() {
+    const WORKERS: usize = 4;
+    let dir = written(&three_sessions(legacy()).to_string());
+    let barrier = Arc::new(Barrier::new(WORKERS));
+    let workers: Vec<_> = (0..WORKERS)
+        .map(|worker| {
+            let store = store_in(dir.path());
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                match worker {
+                    0 => {
+                        assert_eq!(store.sign_out(ALICE_LAPTOP), Ok(SignOut::Revoked));
+                        None
+                    }
+                    1 => {
+                        assert_eq!(store.revoke_account_sessions(&id(BOB_ID)), Ok(1));
+                        None
+                    }
+                    _ => Some(signed_in(&store, "Alice", PASSWORD)),
+                }
+            })
+        })
+        .collect();
+    let logins: Vec<NewSession> = workers
+        .into_iter()
+        .filter_map(|worker| worker.join().unwrap())
+        .collect();
+    assert_eq!(logins.len(), WORKERS - 2);
+
+    assert_holders(dir.path(), [None, Some(ALICE_ID), None]);
+    let reopened = store_in(dir.path());
+    for login in &logins {
+        let account =
+            resolved(&reopened, login.token().as_str()).expect("every concurrent login resolves");
+        assert_eq!(account.id().as_str(), ALICE_ID);
+    }
+    let mut expected = vec![digest(ALICE_PHONE)];
+    expected.extend(logins.iter().map(|login| digest(login.token().as_str())));
+    expected.sort();
+    let records = persisted(dir.path())["browser_sessions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        records
+            .iter()
+            .all(|record| record["account_id"] == ALICE_ID),
+        "a revoked account kept a session"
+    );
+    let mut stored: Vec<String> = records
+        .iter()
+        .map(|record| record["token_sha256"].as_str().unwrap().to_owned())
+        .collect();
+    stored.sort();
+    assert!(
+        stored == expected,
+        "a concurrent sign-in or revocation was lost"
+    );
+}
+
+#[test]
+fn account_removal_can_drop_the_accounts_sessions_in_its_own_transaction() {
+    let content = three_sessions(legacy()).to_string();
+    let dir = written(&content);
+    let store = store_in(dir.path());
+    let bob = id(BOB_ID);
+    let remove_bob = |drop_sessions: bool| {
+        store.file.update(|stored| {
+            let mut document = load(stored)?.document;
+            document.accounts.retain(|account| account.id != BOB_ID);
+            if drop_sessions {
+                assert_eq!(document.remove_account_sessions(&bob), 1);
+            }
+            encode(document)
+        })
+    };
+    assert_eq!(
+        remove_bob(false).err(),
+        Some(AccountStoreError::Inconsistent(
+            Inconsistency::UnknownSessionAccount
+        ))
+    );
+    assert!(
+        unchanged(dir.path(), &content),
+        "a refused account removal changed the store"
+    );
+
+    remove_bob(true).expect("the account and its sessions are removed together");
+    assert_holders(dir.path(), [Some(ALICE_ID), Some(ALICE_ID), None]);
+    let expected = edited(
+        sessions_of(
+            legacy(),
+            &[(ALICE_ID, ALICE_LAPTOP), (ALICE_ID, ALICE_PHONE)],
+        ),
+        |doc| {
+            doc["accounts"].as_array_mut().unwrap().remove(1);
+        },
+    );
+    assert!(
+        persisted(dir.path()) == expected,
+        "removing the account changed more than the account and its sessions"
+    );
 }

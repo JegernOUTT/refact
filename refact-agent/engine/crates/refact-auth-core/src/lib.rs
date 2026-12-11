@@ -14,7 +14,7 @@ mod username_tests;
 
 pub use accounts::{
     AccountId, AccountRole, AccountState, AccountStore, AccountStoreError, AccountSummary,
-    Inconsistency, MultiUserMode, NewSession, SessionToken, SignInError, StorageError,
+    Inconsistency, MultiUserMode, NewSession, SessionToken, SignInError, SignOut, StorageError,
 };
 pub use password::{hash_password, verify_password, PasswordError};
 pub use username::{Username, UsernameError};

@@ -17,7 +17,7 @@ use crate::password::{hash_password, parse_verifier, PasswordError};
 use crate::store_file::{StoreFile, StoreFileError};
 use crate::username::{Username, UsernameError};
 
-pub use session::{NewSession, SessionToken, SignInError};
+pub use session::{NewSession, SessionToken, SignInError, SignOut};
 
 const VERSION: u64 = 1;
 const ID_LENGTH: usize = 32;
