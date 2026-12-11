@@ -2349,7 +2349,8 @@ async fn read_only_scripts_follow_chdir_and_refuse_writes_of_imported_code() {
         c.project.join("module-wrote.txt"),
     ]
     .iter()
-    .map(|p| refused(p).1)
+    // HostFs reports the requested path; virtual cwd conversion drops an NT verbatim prefix.
+    .map(|p| refused(&host_path(&virtual_path(p, NATIVE_PLATFORM), NATIVE_PLATFORM)).1)
     .collect();
     assert_eq!(value, serde_json::json!(expected));
     assert_eq!(
