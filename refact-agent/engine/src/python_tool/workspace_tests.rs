@@ -64,6 +64,37 @@ async fn terminal_run_metadata_refuses_a_nonregular_destination() {
     assert_no_run_staging_files(temp.path());
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn terminal_run_metadata_cancellation_after_staging_does_not_publish() {
+    let temp = crate::test_paths::tempdir();
+    let workspace = workspace(temp.path(), "cancelled");
+    let run = workspace.run_dir("cancelled");
+    std::fs::create_dir_all(&run).unwrap();
+    let path = run.join("run.json");
+    write_running_run_json(&run, "cancelled", 42, false, &serde_json::Value::Null)
+        .await.unwrap();
+    let staged = arm_pause(&run, "terminal_run_staged");
+    let worker = tokio::spawn(async move {
+        let mut abandoned = FailedRunGuard::new(run.clone(), "cancelled".into(), 42, false);
+        write_terminal_run_json(&run, br#"{"status":"completed"}"#).await.unwrap();
+        abandoned.disarm();
+    });
+    staged.reached().await;
+    let dir = path.parent().unwrap();
+    assert!(std::fs::read_dir(dir).unwrap().any(|entry| {
+        entry.unwrap().file_name().to_string_lossy().starts_with("run.tmp.")
+    }));
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    staged.release();
+
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["status"], "failed");
+    assert_eq!(saved["error"]["type"], "RunAbandoned");
+    assert_no_run_staging_files(dir);
+}
+
 fn assert_no_run_staging_files(dir: &std::path::Path) {
     let mut files: Vec<_> = std::fs::read_dir(dir)
         .unwrap()

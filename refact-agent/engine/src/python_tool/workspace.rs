@@ -1679,56 +1679,70 @@ pub async fn write_terminal_run_json(run_dir: &Path, data: &[u8]) -> Result<(), 
 
     #[cfg(windows)]
     {
+        let staging_path = path.clone();
         let data = data.to_vec();
+        let staging = tokio::task::spawn_blocking(move || stage_terminal_run_windows(&staging_path, &data))
+            .await.map_err(|error| format!("staging the terminal run: {error}"))??;
+        #[cfg(test)]
+        pause_point(run_dir, "terminal_run_staged").await;
+
         crate::chat::trajectory_archive::with_trajectory_mutation_lock(async move {
-            let backing = crate::chat::trajectories::lock_trajectory_backing(&path)
+            let _backing = crate::chat::trajectories::lock_trajectory_backing(&path)
                 .await.map_err(|error| format!("publishing the staging file: {error}"))?;
-            tokio::task::spawn_blocking(move || {
-                let _backing = backing;
-                publish_terminal_run_windows(&path, &data)
-            })
-            .await.map_err(|error| format!("publishing the staging file: {error}"))?
+            // No await or detached worker from this point through the rename and the
+            // caller disarming FailedRunGuard. This write-through rename can block on
+            // filesystem I/O, but bulk writes and content flush happen before the locks.
+            publish_terminal_run_windows(&staging.file, &path)
         }).await
     }
 }
 
 #[cfg(windows)]
-fn publish_terminal_run_windows(path: &Path, data: &[u8]) -> Result<(), String> {
+struct TerminalRunStaging {
+    // Close the handle before removing the staging name, including on cancellation.
+    file: std::fs::File,
+    _path: tempfile::TempPath,
+}
+
+#[cfg(windows)]
+fn stage_terminal_run_windows(path: &Path, data: &[u8]) -> Result<TerminalRunStaging, String> {
     use std::{io::Write, os::windows::fs::OpenOptionsExt};
     use windows_sys::Win32::{
         Foundation::GENERIC_WRITE,
         Storage::FileSystem::{DELETE, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_WRITE_THROUGH},
     };
 
-    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .access_mode(GENERIC_WRITE | DELETE)
-        .attributes(FILE_ATTRIBUTE_NORMAL)
-        // NTFS flushes rename metadata when the rename handle uses write-through.
-        .custom_flags(FILE_FLAG_WRITE_THROUGH)
-        .open(&tmp)
+    let dir = path.parent().ok_or("Missing run directory")?;
+    let (file, tmp) = tempfile::Builder::new().prefix("run.tmp.").make_in(dir, |tmp| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(GENERIC_WRITE | DELETE)
+            .attributes(FILE_ATTRIBUTE_NORMAL)
+            // NTFS flushes rename metadata when the rename handle uses write-through.
+            .custom_flags(FILE_FLAG_WRITE_THROUGH)
+            .open(tmp)
+    })
+        .map(tempfile::NamedTempFile::into_parts)
         .map_err(|error| format!("opening the staging file: {error}"))?;
-    let result = (|| {
-        file.write_all(data).map_err(|error| format!("writing the staging file: {error}"))?;
-        file.sync_all().map_err(|error| format!("syncing the staging file: {error}"))?;
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata) if !metadata.is_file() || super::run_output::is_reparse_point(&metadata) => {
-                return Err(format!("Destination is not a regular file: {}", path.display()));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("Failed to inspect destination file: {error}")),
+    let mut staging = TerminalRunStaging { file, _path: tmp };
+    staging.file.write_all(data).map_err(|error| format!("writing the staging file: {error}"))?;
+    staging.file.sync_all().map_err(|error| format!("syncing the staging file: {error}"))?;
+    Ok(staging)
+}
+
+#[cfg(windows)]
+fn publish_terminal_run_windows(file: &std::fs::File, path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() || super::run_output::is_reparse_point(&metadata) => {
+            return Err(format!("Destination is not a regular file: {}", path.display()));
         }
-        rename_terminal_run_windows(&file, path)
-            .map_err(|error| format!("publishing the staging file: {error}"))
-    })();
-    drop(file);
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Failed to inspect destination file: {error}")),
     }
-    result
+    rename_terminal_run_windows(file, path)
+        .map_err(|error| format!("publishing the staging file: {error}"))
 }
 
 #[cfg(windows)]
