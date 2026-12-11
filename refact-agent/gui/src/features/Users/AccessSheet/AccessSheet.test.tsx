@@ -52,6 +52,9 @@ const PRICING = "Task: Pricing page";
 const SCRATCH = "Chat: Scratchpad fox-88";
 const ALL_ROWS = [BILLING, REFUNDS, ONBOARDING, PRICING, SCRATCH];
 
+const SAVE_FAILED = "Couldn’t save access. Try again.";
+const LEAK_MARKER = "leak-marker-5c19e2";
+
 function deferred() {
   let resolve: () => void = () => undefined;
   let reject: (reason: unknown) => void = () => undefined;
@@ -99,6 +102,11 @@ function expectRows(visible: string[]) {
       expect(screen.queryByRole("checkbox", { name })).toBeNull();
     }
   }
+}
+
+function expectNothingLeaked() {
+  expect(document.body.innerHTML).not.toContain(LEAK_MARKER);
+  expect(screen.queryByDisplayValue(LEAK_MARKER, { exact: false })).toBeNull();
 }
 
 describe("AccessSheet", () => {
@@ -422,55 +430,67 @@ describe("AccessSheet", () => {
     expect(onSave).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the draft and shows the error when the save fails", async () => {
-    const { user, onSave, onClose } = setup({
-      grant: { mode: "selected", keys: ["chat:root-billing"] },
-    });
-    onSave.mockRejectedValueOnce(new Error("Network down"));
-    const request: AccessSaveRequest = {
-      projectId: "proj-a",
-      accountId: "acct-maria",
-      grant: {
-        mode: "selected",
-        keys: ["chat:root-billing", "task:task-refunds"],
-      },
-    };
+  const SAVE_FAILURES: [string, unknown][] = [
+    [
+      "an error that names a secret",
+      new Error(`Grant refused, ref ${LEAK_MARKER}`),
+    ],
+    [
+      "an error whose stack names a secret",
+      Object.assign(new Error("Bad gateway"), {
+        stack: `Error: ${LEAK_MARKER}`,
+      }),
+    ],
+    ["a thrown string that names a secret", `denied, ref ${LEAK_MARKER}`],
+    [
+      "a status body that names a secret",
+      { status: 500, data: { detail: LEAK_MARKER } },
+    ],
+  ];
 
-    await user.click(screen.getByRole("checkbox", { name: REFUNDS }));
-    await user.click(saveButton());
+  it.each(SAVE_FAILURES)(
+    "shows a fixed alert when the save rejects with %s, keeps the draft and retries the same request",
+    async (_label, failure) => {
+      const { user, onSave, onClose } = setup({
+        grant: { mode: "selected", keys: ["chat:root-billing"] },
+      });
+      onSave.mockRejectedValueOnce(failure);
+      const request: AccessSaveRequest = {
+        projectId: "proj-a",
+        accountId: "acct-maria",
+        grant: {
+          mode: "selected",
+          keys: ["chat:root-billing", "task:task-refunds"],
+        },
+      };
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Couldn’t save access. Network down",
-    );
-    expect(onClose).not.toHaveBeenCalled();
-    expect(
-      screen.getByRole("radio", { name: "Selected chats and tasks" }),
-    ).toBeChecked();
-    expect(screen.getByRole("checkbox", { name: BILLING })).toBeChecked();
-    expect(screen.getByRole("checkbox", { name: REFUNDS })).toBeChecked();
-    expect(screen.getByRole("checkbox", { name: REFUNDS })).toBeEnabled();
-    expect(saveButton()).toBeEnabled();
+      await user.click(screen.getByRole("checkbox", { name: REFUNDS }));
+      await user.click(saveButton());
 
-    await user.click(saveButton());
+      expect((await screen.findByRole("alert")).textContent).toBe(SAVE_FAILED);
+      expectNothingLeaked();
+      expect(onSave).toHaveBeenCalledTimes(1);
+      expect(onClose).not.toHaveBeenCalled();
+      expect(
+        screen.getByRole("dialog", { name: "maria.k" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("radio", { name: "Selected chats and tasks" }),
+      ).toBeChecked();
+      expect(screen.getByRole("checkbox", { name: BILLING })).toBeChecked();
+      expect(screen.getByRole("checkbox", { name: REFUNDS })).toBeChecked();
+      expect(screen.getByRole("checkbox", { name: REFUNDS })).toBeEnabled();
+      expect(saveButton()).toBeEnabled();
 
-    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-    expect(onSave).toHaveBeenCalledTimes(2);
-    expect(onSave).toHaveBeenNthCalledWith(1, request);
-    expect(onSave).toHaveBeenNthCalledWith(2, request);
-    expect(screen.queryByRole("alert")).toBeNull();
-  });
+      await user.click(saveButton());
 
-  it("asks to try again when the save rejects without an error message", async () => {
-    const { user, onSave, onClose } = setup();
-    onSave.mockRejectedValueOnce({ status: 500 });
-
-    await user.click(saveButton());
-
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Couldn’t save access. Try again.",
-    );
-    expect(onClose).not.toHaveBeenCalled();
-  });
+      await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+      expect(onSave.mock.calls).toStrictEqual([[request], [request]]);
+      expect(screen.queryByRole("alert")).toBeNull();
+      expectNothingLeaked();
+      expect(onClose).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("resets the draft when the target account changes so grants never carry over", async () => {
     const { user, onSave, rerender } = setup({

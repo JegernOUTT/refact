@@ -73,7 +73,7 @@ function AccessSheetSession({
   const [keys, setKeys] = useState(() => initialKeys(grant));
   const [query, setQuery] = useState("");
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
   const savingRef = useRef(false);
   const mountedRef = useRef(false);
 
@@ -112,14 +112,14 @@ function AccessSheetSession({
     }
     savingRef.current = true;
     setSaving(true);
-    setError(null);
+    setFailed(false);
     try {
       await onSave(saveRequest(projectId, account.id, mode, keys));
-    } catch (failure) {
+    } catch {
       savingRef.current = false;
       if (mountedRef.current) {
         setSaving(false);
-        setError(failureText(failure));
+        setFailed(true);
       }
       return;
     }
@@ -210,7 +210,7 @@ function AccessSheetSession({
         </div>
         {editable ? (
           <footer className={styles.footer}>
-            {error === null ? null : (
+            {failed ? (
               <p className={styles.error} role="alert">
                 <Icon
                   className={styles.hintIcon}
@@ -218,9 +218,9 @@ function AccessSheetSession({
                   size="sm"
                   tone="danger"
                 />
-                <span>Couldn’t save access. {error}</span>
+                <span>Couldn’t save access. Try again.</span>
               </p>
-            )}
+            ) : null}
             <div className={styles.actions}>
               <Button disabled={saving} onClick={requestClose} variant="soft">
                 Cancel
@@ -483,11 +483,4 @@ function accountSummary(account: AccessAccount): string {
     parts.push(`last active ${account.lastActive}`);
   }
   return parts.join(" · ");
-}
-
-function failureText(failure: unknown): string {
-  if (failure instanceof Error && failure.message.trim() !== "") {
-    return failure.message;
-  }
-  return "Try again.";
 }
