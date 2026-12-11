@@ -1,4 +1,5 @@
 pub mod auth_tokens;
+pub mod browser_session_cookie;
 pub mod clock;
 pub mod lock;
 pub mod log_files;
