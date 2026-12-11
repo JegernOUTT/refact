@@ -51,7 +51,7 @@ async fn skill_invocation_child_wire_receives_rendered_skill_base_arguments_and_
     let addr = listener.local_addr().unwrap();
     let (app, session) =
         super::super::generation_retry_tests::generation_fixture_with_tools(addr, true).await;
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
     let project = dunce::canonicalize(root.path()).unwrap();
     *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.clone()];
     crate::yaml_configs::customization_registry::tests::commit_project_registry(&app.gcx, &project)

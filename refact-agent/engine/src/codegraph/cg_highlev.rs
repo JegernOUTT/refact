@@ -568,7 +568,7 @@ mod tests {
     use crate::client_state::refresh::tests::next_axum_sse_frame;
 
     async fn indexing_fixture() -> (Arc<GlobalContext>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
         let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             dir.path().join("cache"),
             dir.path().join("config"),

@@ -10890,7 +10890,7 @@ async fn real_dir_tree_exists(path: &Path) -> Result<bool, String> {
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn artifacts_readonly_directory_check_preserves_ancestry_policy_without_creation() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
     let missing = temp.path().join("missing/child");
     assert!(!real_dir_tree_exists(&missing).await.unwrap());
     assert!(!temp.path().join("missing").exists());
