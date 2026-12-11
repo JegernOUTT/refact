@@ -10,6 +10,61 @@ use crate::python_tool::{
     workspace::{artifact_path_checked, PythonWorkspace},
 };
 
+#[cfg(windows)]
+fn tempfile_windows_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Prefix};
+
+    // tempfile passes the spelling directly to Win32. As with Rust's native fs calls,
+    // use the extended namespace for long paths, without following filesystem links.
+    if path.as_os_str().encode_wide().count() < 248 {
+        return Ok(path.to_owned());
+    }
+    let invalid = || {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid image artifact path")
+    };
+    if !path.is_absolute() {
+        return Err(invalid());
+    }
+    let absolute = std::path::absolute(path)?;
+    let mut components = absolute.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Err(invalid());
+    };
+    let (prefix, skip) = match prefix.kind() {
+        Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(_, _) => return Ok(absolute),
+        Prefix::Disk(_) => (r"\\?\", 0),
+        Prefix::UNC(_, _) => (r"\\?\UNC\", 2),
+        _ => return Err(invalid()),
+    };
+    for component in components {
+        if component == Component::RootDir {
+            continue;
+        }
+        let Component::Normal(name) = component else {
+            return Err(invalid());
+        };
+        let name = name.to_string_lossy();
+        let stem = name.split('.').next().unwrap_or_default().trim_end();
+        let stem = stem.to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
+                .is_some_and(|suffix| matches!(suffix.as_bytes(), [b'0'..=b'9']) || matches!(suffix, "¹" | "²" | "³"));
+        if name.ends_with([' ', '.'])
+            || name.contains([':', '<', '>', '"', '/', '\\', '|', '?', '*'])
+            || name.chars().any(|c| c <= '\u{1f}')
+            || reserved
+        {
+            return Err(invalid());
+        }
+    }
+    let wide: Vec<_> = prefix
+        .encode_utf16()
+        .chain(absolute.as_os_str().encode_wide().skip(skip))
+        .collect();
+    Ok(std::ffi::OsString::from_wide(&wide).into())
+}
+
 fn image_filename(mime: &str, bytes: &[u8]) -> Result<String, String> {
     let format = image::guess_format(bytes).map_err(|_| "Unsupported image artifact format")?;
     let extension = match (mime, format) {
@@ -54,7 +109,13 @@ pub(super) async fn save(
     }
     let bytes = bytes.to_vec();
     let published = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        let mut staged = tempfile::NamedTempFile::new_in(workspace.dir())?;
+        let staging_dir = workspace.dir();
+        #[cfg(windows)]
+        let (staging_dir, path) = (
+            tempfile_windows_path(staging_dir)?,
+            tempfile_windows_path(&path)?,
+        );
+        let mut staged = tempfile::NamedTempFile::new_in(staging_dir)?;
         staged.write_all(&bytes)?;
         staged.as_file().sync_all()?;
         match staged.persist_noclobber(&path) {

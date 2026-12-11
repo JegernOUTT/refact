@@ -1727,8 +1727,8 @@ mod tests {
         let b = temp.path().join("b");
         std::fs::create_dir(&a).unwrap();
         std::fs::create_dir(&b).unwrap();
-        let a = std::fs::canonicalize(a).unwrap();
-        let b = std::fs::canonicalize(b).unwrap();
+        let a = dunce::canonicalize(a).unwrap();
+        let b = dunce::canonicalize(b).unwrap();
         let old_file = a.join("old.rs");
         let cap = entry_cost(&a) + entry_cost(&old_file);
         std::fs::write(&old_file, "fn old() {}\n").unwrap();

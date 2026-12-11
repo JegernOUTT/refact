@@ -6266,7 +6266,7 @@ mod tests {
         let alias = std::path::PathBuf::from(alias);
         assert_ne!(alias.as_os_str(), std::path::Path::new(&root).as_os_str());
         assert_eq!(
-            alias.canonicalize().unwrap(),
+            dunce::canonicalize(&alias).unwrap(),
             std::path::PathBuf::from(&root)
         );
         session.work_project_root = Some(alias);

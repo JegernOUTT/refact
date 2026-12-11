@@ -50,7 +50,10 @@ async fn atomic_write_file_with_sync(
 const OBSOLETE_INSTANT_PROMPT_RECEIPTS_KEY: &str = "instant_prompt_receipts";
 
 async fn sync_trajectory_file(path: &Path) -> Result<(), String> {
-    fs::File::open(path)
+    // Windows FlushFileBuffers needs write access even though sync doesn't change the bytes.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
         .await
         .map_err(|error| error.to_string())?
         .sync_all()
@@ -129,10 +132,26 @@ pub(crate) async fn wait_trajectory_backing(
 async fn atomic_write_file_coordinated(tmp_path: &Path, dest_path: &Path) -> Result<(), String> {
     let tmp_path = tmp_path.to_owned();
     let dest_path = dest_path.to_owned();
-    tokio::task::spawn_blocking(move || super::persistence::replace_file(&tmp_path, &dest_path))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+    tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        match std::fs::symlink_metadata(&dest_path) {
+            Ok(metadata)
+                if !metadata.is_file()
+                    || crate::python_tool::run_output::is_reparse_point(&metadata) =>
+            {
+                return Err(format!(
+                    "Destination is not a regular file: {}",
+                    dest_path.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Failed to inspect destination file: {error}")),
+        }
+        super::persistence::replace_file(&tmp_path, &dest_path).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn unique_trajectory_tmp_path(file_path: &Path) -> PathBuf {
@@ -13385,7 +13404,7 @@ mod tests {
     #[tokio::test]
     async fn remove_keep_work_retains_the_goal_and_leaves_child_and_workspace_intact() {
         let temp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let root = normalized_test_path(temp.path());
         let (gcx, app) = make_app_with_workspace(&root).await;
         let id = "keep-work-parent";
         let path = root

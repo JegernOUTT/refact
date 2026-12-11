@@ -4288,7 +4288,10 @@ mod tests {
             .has_hooks());
 
         // The chat's pinned project keeps its trusted hooks after leaving the workspace.
+        #[cfg(unix)]
         let denial = "echo 'denied by the pinned project' >&2; exit 2";
+        #[cfg(windows)]
+        let denial = "1>&2 echo denied by the pinned project & exit /b 2";
         write_prompt_config(&removed.join(".refact"), &[denial]);
         let view = capture(&removed, None).await.unwrap();
         assert_eq!(view.project_dir(), removed.to_str().unwrap());

@@ -382,6 +382,10 @@ mod tests {
     {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = AppState::from_gcx(gcx).await;
+        // Exercise a destination above Windows MAX_PATH regardless of the runner's temp root.
+        #[cfg(windows)]
+        let id = "image-dispatch-".to_owned() + &"x".repeat(100);
+        #[cfg(not(windows))]
         let id = uuid::Uuid::new_v4().to_string();
         let message = json!({"role":"user","content":[{"type":"image_url","image_url":{"url":format!("data:image/png;base64,{PNG}")}}]});
         let mut http = HttpParts {
@@ -419,10 +423,26 @@ mod tests {
             .await
             .unwrap()
             .artifacts_dir();
+        let path = root.join(name);
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            assert!(path.as_os_str().encode_wide().count() > 260);
+        }
+        let bytes = STANDARD.decode(PNG).unwrap();
         assert_eq!(
-            tokio::fs::read(root.join(name)).await.unwrap(),
-            STANDARD.decode(PNG).unwrap()
+            tokio::fs::read(&path).await.unwrap(),
+            bytes,
         );
+        let different_bytes = vec![0; bytes.len()];
+        tokio::fs::write(&path, &different_bytes).await.unwrap();
+        assert_eq!(
+            super::super::image_artifacts::save(&app, &id, "image/png", &bytes)
+                .await
+                .unwrap_err(),
+            "Image artifact was modified; use a copy to edit model images"
+        );
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), different_bytes);
         assert_eq!(
             tokio::fs::read_dir(root)
                 .await

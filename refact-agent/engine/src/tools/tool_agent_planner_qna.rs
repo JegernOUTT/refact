@@ -2135,7 +2135,8 @@ mod tests {
                 .contains("different answer"));
             let mut session = ChatSession::new("agent-chat-T-1".into());
             session.thread.model = "provider/model".into();
-            session.work_project_root = Some(temp.path().canonicalize().unwrap());
+            session.work_project_root =
+                Some(crate::files_correction::get_project_dirs(gcx.clone()).await.remove(0));
             session.thread.task_meta = Some(ThreadTaskMeta {
                 task_id: "task-1".into(),
                 role: "agents".into(),
@@ -2564,7 +2565,8 @@ mod tests {
         let ccx = task_ccx(gcx.clone(), "planner", None).await;
         let mut agent = ChatSession::new("agent-chat-T-1".into());
         agent.thread.model = "provider/model".into();
-        agent.work_project_root = Some(temp.path().canonicalize().unwrap());
+        agent.work_project_root =
+            Some(crate::files_correction::get_project_dirs(gcx.clone()).await.remove(0));
         agent.thread.task_meta = Some(ThreadTaskMeta {
             task_id: "task-1".into(),
             role: "agents".into(),
