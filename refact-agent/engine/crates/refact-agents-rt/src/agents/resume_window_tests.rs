@@ -2104,6 +2104,7 @@ async fn a_delivery_only_the_saved_chat_lists_is_not_cancelled_and_its_reopen_dr
     let chat = completed.child_chat_id.clone().unwrap();
     // A quiet delivery waits in the chat's own queue behind a turn's draft; the
     // agent holds no copy of it.
+    crate::chat::trajectories::bind_saved_live_writer_for_test(&app, &session).await;
     let queued = quiet("Saved-queue delivery.");
     session.lock().await.draft_message =
         Some(ChatMessage::new("assistant".into(), "Drafting.".into()));
@@ -2118,13 +2119,13 @@ async fn a_delivery_only_the_saved_chat_lists_is_not_cancelled_and_its_reopen_dr
     );
     assert!(!app.agents.holds_delivery(&completed.agent_id, &queued.id).await);
     // The chat is saved with it queued, then unloaded: the saved queue is its only copy.
-    let snapshot = {
-        let live = session.lock().await;
-        crate::chat::trajectories::trajectory_snapshot_from_session(&live)
-    };
-    crate::chat::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot)
+    crate::chat::trajectories::committed_deliveries(&app, &session, &[])
         .await
-        .unwrap();
+        .expect("the live writer must commit the queued delivery before unload");
+    let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), &chat)
+        .await
+        .expect("the child's saved chat must exist");
+    assert!(saved.pending_deliveries.iter().any(|entry| entry.id == queued.id));
     app.chat.sessions.write().await.remove(&chat);
     drop(session);
 
