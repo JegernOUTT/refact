@@ -1,0 +1,638 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { render, screen, within } from "../../../utils/test-utils";
+import { UsersPanel } from "./UsersPanel";
+import type { UsersPanelProps } from "./UsersPanel";
+import type {
+  AccountCapabilities,
+  AccountSummary,
+  InviteSummary,
+  UsersPanelState,
+  UsersViewer,
+} from "./types";
+
+HTMLElement.prototype.hasPointerCapture = () => false;
+HTMLElement.prototype.releasePointerCapture = () => undefined;
+
+const NOW = Date.UTC(2026, 11, 11, 12, 0, 0);
+const HOUR = 3_600_000;
+const EXPIRES = Date.UTC(2026, 11, 17, 12, 0, 0);
+
+const ALLOWED: AccountCapabilities = {
+  changeRole: true,
+  resetPassword: true,
+  remove: true,
+  manageAccess: true,
+};
+
+const DENIED: AccountCapabilities = {
+  changeRole: false,
+  resetPassword: false,
+  remove: false,
+  manageAccess: false,
+};
+
+const OWNER: AccountSummary = {
+  id: "6b1f0c9a2d8e4f7a9c3b5d1e0f2a4c6e",
+  username: "svakhreev",
+  role: "admin",
+  owner: true,
+  access: { kind: "everything" },
+  lastActiveAt: NOW - 30_000,
+  capabilities: ALLOWED,
+};
+
+const OLGA: AccountSummary = {
+  id: "0d4c8e2f6a1b3c5d7e9f0a2b4c6d8e1f",
+  username: "olga",
+  role: "admin",
+  owner: false,
+  access: { kind: "everything" },
+  lastActiveAt: NOW - 2 * HOUR,
+  capabilities: ALLOWED,
+};
+
+const MARIA: AccountSummary = {
+  id: "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b",
+  username: "maria.k",
+  role: "user",
+  owner: false,
+  access: { kind: "selected", chats: 3, tasks: 1 },
+  lastActiveAt: NOW - 26 * HOUR,
+  capabilities: ALLOWED,
+};
+
+const DMITRY: AccountSummary = {
+  id: "3a5c7e9b1d2f4a6c8e0b2d4f6a8c0e2a",
+  username: "dmitry",
+  role: "user",
+  owner: false,
+  access: { kind: "selected", chats: 0, tasks: 0 },
+  lastActiveAt: null,
+  capabilities: ALLOWED,
+};
+
+const ACCOUNTS = [OWNER, OLGA, MARIA, DMITRY];
+
+const INVITES: InviteSummary[] = [
+  {
+    id: "inv_7q2m",
+    role: "user",
+    access: { kind: "selected", chats: 2, tasks: 0 },
+    uses: { used: 0, limit: 1 },
+    expiresAt: EXPIRES,
+  },
+  {
+    id: "inv_9ftb",
+    role: "admin",
+    access: { kind: "everything" },
+    uses: { used: 3, limit: 10 },
+    expiresAt: "never",
+  },
+  {
+    id: "inv_k3mx",
+    role: "user",
+    access: null,
+    uses: null,
+    expiresAt: null,
+  },
+];
+
+const ON_STATE: UsersPanelState = {
+  status: "on",
+  accounts: ACCOUNTS,
+  invites: INVITES,
+};
+
+const OWNER_VIEWER: UsersViewer = { kind: "owner", accountId: OWNER.id };
+const ADMIN_VIEWER: UsersViewer = {
+  kind: "account",
+  accountId: OLGA.id,
+  role: "admin",
+};
+const USER_VIEWER: UsersViewer = {
+  kind: "account",
+  accountId: MARIA.id,
+  role: "user",
+};
+
+function renderPanel(overrides: Partial<UsersPanelProps> = {}) {
+  const handlers = {
+    onRetry: vi.fn(),
+    onInvite: vi.fn(),
+    onRequestEnable: vi.fn(),
+    onRequestDisable: vi.fn(),
+    onChangeRole: vi.fn(),
+    onResetPassword: vi.fn(),
+    onRemove: vi.fn(),
+    onManageAccess: vi.fn(),
+    onRevokeInvite: vi.fn(),
+  };
+  const props: UsersPanelProps = {
+    viewer: ADMIN_VIEWER,
+    state: ON_STATE,
+    modeRequest: { status: "idle" },
+    ...handlers,
+    ...overrides,
+  };
+  const view = render(<UsersPanel {...props} />);
+  return { ...view, handlers, props };
+}
+
+function expectNoCalls(handlers: Record<string, ReturnType<typeof vi.fn>>) {
+  for (const handler of Object.values(handlers)) {
+    expect(handler).not.toHaveBeenCalled();
+  }
+}
+
+function rowFor(username: string): HTMLElement {
+  const row = within(screen.getByRole("table"))
+    .getByText(username)
+    .closest("tr");
+  if (!row) throw new Error(`No table row for ${username}`);
+  return row;
+}
+
+function actionsButton(username: string) {
+  return within(rowFor(username)).getByRole("button", {
+    name: `More actions for ${username}`,
+  });
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(NOW);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe("UsersPanel", () => {
+  it("renders people, roles, access, activity and invites from controlled data", () => {
+    const { handlers } = renderPanel();
+
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Users" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Invite people" }),
+    ).toBeInTheDocument();
+    const modeSwitch = screen.getByRole("switch", { name: "Multi-user mode" });
+    expect(modeSwitch).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText("On")).toBeInTheDocument();
+
+    const people = screen.getByRole("region", { name: "People" });
+    expect(within(people).getByRole("heading", { level: 2 })).toHaveTextContent(
+      /^People\s*4$/,
+    );
+    const table = within(people).getByRole("table");
+    expect(
+      within(table)
+        .getAllByRole("columnheader")
+        .map((header) => header.textContent),
+    ).toEqual(["Person", "Role", "Can open", "Last active", "Actions"]);
+    expect(
+      within(table)
+        .getAllByRole("row")
+        .slice(1)
+        .map((row) => within(row).getByRole("combobox").textContent),
+    ).toEqual(["Admin", "Admin", "User", "User"]);
+
+    const owner = rowFor("svakhreev");
+    expect(within(owner).getByText("Owner")).toBeInTheDocument();
+    expect(within(owner).getByText("Everything")).toBeInTheDocument();
+    expect(within(owner).getByText("just now")).toBeInTheDocument();
+
+    const self = rowFor("olga");
+    expect(within(self).getByText("You")).toBeInTheDocument();
+    expect(within(table).getAllByText("You")).toHaveLength(1);
+    expect(within(self).getByText("2h ago")).toBeInTheDocument();
+
+    expect(
+      within(rowFor("maria.k")).getByRole("button", {
+        name: "Manage access for maria.k: 3 chats, 1 task",
+      }),
+    ).toBeInTheDocument();
+    expect(within(rowFor("maria.k")).getByText("1d ago")).toBeInTheDocument();
+    expect(
+      within(rowFor("dmitry")).getByRole("button", {
+        name: "Manage access for dmitry: Nothing yet",
+      }),
+    ).toBeInTheDocument();
+    expect(within(rowFor("dmitry")).getByText("Unknown")).toBeInTheDocument();
+
+    const invites = screen.getByRole("region", { name: "Invite links" });
+    expect(
+      within(invites).getByRole("heading", { level: 2 }),
+    ).toHaveTextContent(/^Invite links\s*3$/);
+    const expires = new Date(EXPIRES).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+    });
+    expect(expires).toContain("17");
+    expect(
+      within(invites)
+        .getAllByRole("button")
+        .map((button) => button.getAttribute("aria-label")),
+    ).toEqual([
+      `Revoke user invite: 2 chats · Single use · Expires ${expires}`,
+      "Revoke admin invite: Everything · 3 of 10 used · Never expires",
+      "Revoke user invite: Access unknown · Uses unknown · Expiry unknown",
+    ]);
+    expect(screen.queryByRole("button", { name: /copy/i })).toBeNull();
+    expectNoCalls(handlers);
+  });
+
+  it("hands row and invite actions the stable id, never the display name", async () => {
+    const { handlers, user } = renderPanel();
+
+    await user.click(
+      within(rowFor("maria.k")).getByRole("button", {
+        name: "Manage access for maria.k: 3 chats, 1 task",
+      }),
+    );
+    expect(handlers.onManageAccess).toHaveBeenCalledOnce();
+    expect(handlers.onManageAccess).toHaveBeenCalledWith(MARIA.id);
+
+    await user.click(actionsButton("dmitry"));
+    await user.click(
+      screen.getByRole("menuitem", { name: "Create password reset link…" }),
+    );
+    expect(handlers.onResetPassword).toHaveBeenCalledOnce();
+    expect(handlers.onResetPassword).toHaveBeenCalledWith(DMITRY.id);
+
+    await user.click(actionsButton("dmitry"));
+    await user.click(screen.getByRole("menuitem", { name: "Remove dmitry…" }));
+    expect(handlers.onRemove).toHaveBeenCalledOnce();
+    expect(handlers.onRemove).toHaveBeenCalledWith(DMITRY.id);
+
+    await user.click(
+      screen.getByRole("button", { name: /^Revoke admin invite/ }),
+    );
+    expect(handlers.onRevokeInvite).toHaveBeenCalledOnce();
+    expect(handlers.onRevokeInvite).toHaveBeenCalledWith("inv_9ftb");
+
+    await user.click(screen.getByRole("button", { name: "Invite people" }));
+    expect(handlers.onInvite).toHaveBeenCalledOnce();
+
+    for (const handler of [
+      handlers.onManageAccess,
+      handlers.onResetPassword,
+      handlers.onRemove,
+    ]) {
+      expect(handler).not.toHaveBeenCalledWith("maria.k");
+      expect(handler).not.toHaveBeenCalledWith("dmitry");
+    }
+    expect(handlers.onChangeRole).not.toHaveBeenCalled();
+    expect(handlers.onRequestDisable).not.toHaveBeenCalled();
+  });
+
+  it("requests a role change by id without flipping the role before the server answers", async () => {
+    const { handlers, props, rerender, user } = renderPanel();
+
+    await user.click(
+      within(rowFor("maria.k")).getByRole("combobox", {
+        name: "Role for maria.k",
+      }),
+    );
+    await user.click(screen.getByRole("option", { name: "Admin" }));
+
+    expect(handlers.onChangeRole).toHaveBeenCalledOnce();
+    expect(handlers.onChangeRole).toHaveBeenCalledWith(MARIA.id, "admin");
+    expect(
+      within(rowFor("maria.k")).getByRole("combobox", {
+        name: "Role for maria.k",
+      }),
+    ).toHaveTextContent("User");
+    expect(
+      within(rowFor("maria.k")).getByRole("button", {
+        name: /^Manage access for maria\.k/,
+      }),
+    ).toBeInTheDocument();
+
+    rerender(
+      <UsersPanel
+        {...props}
+        state={{
+          ...ON_STATE,
+          accounts: [OWNER, OLGA, { ...MARIA, role: "admin" }, DMITRY],
+        }}
+      />,
+    );
+
+    const promoted = rowFor("maria.k");
+    expect(
+      within(promoted).getByRole("combobox", { name: "Role for maria.k" }),
+    ).toHaveTextContent("Admin");
+    expect(within(promoted).getByText("Everything")).toBeInTheDocument();
+    expect(
+      within(promoted).queryByRole("button", { name: /^Manage access/ }),
+    ).toBeNull();
+  });
+
+  it("keeps the viewer's own role and removal locked while other rows stay actionable", async () => {
+    const { handlers, user } = renderPanel();
+
+    const ownRole = within(rowFor("olga")).getByRole("combobox", {
+      name: "Role for olga",
+    });
+    expect(ownRole).toBeDisabled();
+    expect(ownRole).toHaveAttribute("title", "You can’t change your own role");
+    await user.click(ownRole);
+    expect(screen.queryByRole("option")).toBeNull();
+
+    await user.click(actionsButton("olga"));
+    expect(
+      screen.getAllByRole("menuitem").map((item) => item.textContent),
+    ).toEqual(["Create password reset link…"]);
+    await user.keyboard("{Escape}");
+
+    expect(
+      within(rowFor("dmitry")).getByRole("combobox", {
+        name: "Role for dmitry",
+      }),
+    ).toBeEnabled();
+    await user.click(actionsButton("dmitry"));
+    expect(
+      screen.getAllByRole("menuitem").map((item) => item.textContent),
+    ).toEqual(["Create password reset link…", "Remove dmitry…"]);
+    await user.keyboard("{Escape}");
+
+    expect(handlers.onChangeRole).not.toHaveBeenCalled();
+    expect(handlers.onRemove).not.toHaveBeenCalled();
+  });
+
+  it("protects the owner account by its flag, not by its name", async () => {
+    const impostor: AccountSummary = {
+      ...DMITRY,
+      id: "7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c",
+      username: "owner",
+    };
+    const { handlers, user } = renderPanel({
+      state: { ...ON_STATE, accounts: [OWNER, OLGA, impostor] },
+    });
+
+    const ownerRole = within(rowFor("svakhreev")).getByRole("combobox", {
+      name: "Role for svakhreev",
+    });
+    expect(ownerRole).toBeDisabled();
+    expect(ownerRole).toHaveAttribute("title", "The owner is always an admin");
+    await user.click(actionsButton("svakhreev"));
+    expect(
+      screen.getAllByRole("menuitem").map((item) => item.textContent),
+    ).toEqual(["Create password reset link…"]);
+    await user.click(
+      screen.getByRole("menuitem", { name: "Create password reset link…" }),
+    );
+    expect(handlers.onResetPassword).toHaveBeenCalledWith(OWNER.id);
+
+    expect(within(rowFor("owner")).queryByText("Owner")).toBeNull();
+    expect(
+      within(rowFor("owner")).getByRole("combobox", { name: "Role for owner" }),
+    ).toBeEnabled();
+    await user.click(actionsButton("owner"));
+    expect(
+      screen.getByRole("menuitem", { name: "Remove owner…" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(handlers.onRemove).not.toHaveBeenCalled();
+  });
+
+  it("offers only the actions the backend allows for each account", async () => {
+    const locked: AccountSummary = { ...MARIA, capabilities: DENIED };
+    const ownerWithoutReset: AccountSummary = {
+      ...OWNER,
+      capabilities: { ...ALLOWED, resetPassword: false },
+    };
+    const { handlers, user } = renderPanel({
+      state: {
+        ...ON_STATE,
+        accounts: [ownerWithoutReset, OLGA, locked],
+      },
+    });
+
+    const row = rowFor("maria.k");
+    const role = within(row).getByRole("combobox", {
+      name: "Role for maria.k",
+    });
+    expect(role).toBeDisabled();
+    expect(role).toHaveAttribute(
+      "title",
+      "Role changes aren’t available for this account",
+    );
+    await user.click(role);
+    expect(screen.queryByRole("option")).toBeNull();
+    expect(within(row).getByText("3 chats, 1 task")).toBeInTheDocument();
+    expect(within(row).queryByRole("button")).toBeNull();
+    expect(
+      within(rowFor("svakhreev")).queryByRole("button", {
+        name: "More actions for svakhreev",
+      }),
+    ).toBeNull();
+    expectNoCalls(handlers);
+  });
+
+  it("lets both the owner and an admin request disabling without switching optimistically", async () => {
+    for (const viewer of [OWNER_VIEWER, ADMIN_VIEWER]) {
+      const { handlers, unmount, user } = renderPanel({ viewer });
+      const modeSwitch = screen.getByRole("switch", {
+        name: "Multi-user mode",
+      });
+      await user.click(modeSwitch);
+      expect(handlers.onRequestDisable).toHaveBeenCalledOnce();
+      expect(handlers.onRequestEnable).not.toHaveBeenCalled();
+      expect(modeSwitch).toHaveAttribute("aria-checked", "true");
+      unmount();
+    }
+  });
+
+  it("shows a refused mode request and keeps the server's mode", () => {
+    renderPanel({
+      modeRequest: {
+        status: "failed",
+        message:
+          "The daemon listens on the network and no other credential protects it.",
+      },
+    });
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "The daemon listens on the network and no other credential protects it.",
+    );
+    const modeSwitch = screen.getByRole("switch", { name: "Multi-user mode" });
+    expect(modeSwitch).toHaveAttribute("aria-checked", "true");
+    expect(modeSwitch).toBeEnabled();
+  });
+
+  it("blocks repeated mode requests while one is pending", async () => {
+    const { handlers, user } = renderPanel({
+      viewer: OWNER_VIEWER,
+      modeRequest: { status: "pending" },
+    });
+
+    const modeSwitch = screen.getByRole("switch", { name: "Multi-user mode" });
+    expect(modeSwitch).toBeDisabled();
+    await user.click(modeSwitch);
+    expect(handlers.onRequestDisable).not.toHaveBeenCalled();
+  });
+
+  it("renders the true off state with an enable request for the owner only", async () => {
+    const owner = renderPanel({
+      viewer: OWNER_VIEWER,
+      state: { status: "off" },
+    });
+
+    expect(
+      screen.getByText(
+        "Let teammates use this Refact from their own browsers.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Off")).toBeInTheDocument();
+    expect(
+      screen.getAllByRole("listitem").map((item) => item.textContent),
+    ).toEqual([
+      "Everyone signs in with a username and password. Browsers can save and autofill them, and sessions don’t expire.",
+      "You become the first admin. Admins invite people and choose which chats and tasks each person can open.",
+      "Chats can be shared. Messages show who wrote them, and the model sees the author’s name.",
+    ]);
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Invite people" })).toBeNull();
+    expectNoCalls(owner.handlers);
+
+    const modeSwitch = screen.getByRole("switch", { name: "Multi-user mode" });
+    expect(modeSwitch).toHaveAttribute("aria-checked", "false");
+    await owner.user.click(modeSwitch);
+    await owner.user.click(
+      screen.getByRole("button", { name: "Turn on multi-user mode…" }),
+    );
+    expect(owner.handlers.onRequestEnable).toHaveBeenCalledTimes(2);
+    expect(owner.handlers.onRequestDisable).not.toHaveBeenCalled();
+    expect(modeSwitch).toHaveAttribute("aria-checked", "false");
+    owner.unmount();
+
+    const admin = renderPanel({ state: { status: "off" } });
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(screen.queryAllByRole("button")).toHaveLength(0);
+    expect(
+      screen.getByText("Only the owner can turn on multi-user mode."),
+    ).toBeInTheDocument();
+    expectNoCalls(admin.handlers);
+  });
+
+  it("disables the owner's enable request while it is pending", async () => {
+    const { handlers, user } = renderPanel({
+      viewer: OWNER_VIEWER,
+      state: { status: "off" },
+      modeRequest: { status: "pending" },
+    });
+
+    const enable = screen.getByRole("button", {
+      name: "Turn on multi-user mode…",
+    });
+    expect(enable).toBeDisabled();
+    await user.click(enable);
+    expect(handlers.onRequestEnable).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, UsersViewer, UsersPanelState]>([
+    ["a signed-in user", USER_VIEWER, ON_STATE],
+    ["an unauthenticated visitor", { kind: "unauthenticated" }, ON_STATE],
+    [
+      "a signed-in user while loading fails",
+      USER_VIEWER,
+      {
+        status: "error",
+        message: "accounts.json: owner 6b1f0c9a is not an admin",
+      },
+    ],
+    ["a signed-in user while the mode is off", USER_VIEWER, { status: "off" }],
+  ])("shows %s nothing but an unauthorized notice", (_, viewer, state) => {
+    const { container, handlers } = renderPanel({ viewer, state });
+
+    expect(
+      screen.getByRole("heading", { name: "Only admins can manage users" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryAllByRole("button")).toHaveLength(0);
+    const exposed = [
+      container.textContent ?? "",
+      ...Array.from(container.querySelectorAll("[aria-label],[title]")).map(
+        (element) =>
+          `${element.getAttribute("aria-label") ?? ""} ${
+            element.getAttribute("title") ?? ""
+          }`,
+      ),
+    ].join("\n");
+    for (const secret of [
+      ...ACCOUNTS.map((account) => account.username),
+      ...ACCOUNTS.map((account) => account.id),
+      ...INVITES.map((invite) => invite.id),
+      "Invite links",
+      "6b1f0c9a",
+    ]) {
+      expect(exposed).not.toContain(secret);
+    }
+    expectNoCalls(handlers);
+  });
+
+  it("keeps loading, error and empty states distinct", async () => {
+    const loading = renderPanel({ state: { status: "loading" } });
+    expect(
+      screen.getByRole("status", { name: "Loading users" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(screen.queryByText("No accounts yet")).toBeNull();
+    expectNoCalls(loading.handlers);
+    loading.unmount();
+
+    const failed = renderPanel({
+      state: { status: "error", message: "Account store is unreadable." },
+    });
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Couldn’t load users");
+    expect(alert).toHaveTextContent("Account store is unreadable.");
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    await failed.user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(failed.handlers.onRetry).toHaveBeenCalledOnce();
+    failed.unmount();
+
+    const empty = renderPanel({
+      state: { status: "on", accounts: [], invites: [] },
+    });
+    expect(
+      screen.getByRole("heading", { name: "No accounts yet" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("No active invite links.")).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("region", { name: "People" })).getByRole(
+        "heading",
+        { level: 2 },
+      ),
+    ).toHaveTextContent(/^People\s*0$/);
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Invite people" }),
+    ).toBeInTheDocument();
+    expectNoCalls(empty.handlers);
+  });
+
+  it("says invite links are unavailable instead of claiming there are none", () => {
+    renderPanel({ state: { ...ON_STATE, invites: null } });
+
+    const invites = screen.getByRole("region", { name: "Invite links" });
+    expect(
+      within(invites).getByText("Invite links aren’t available right now."),
+    ).toBeInTheDocument();
+    expect(within(invites).queryByText("No active invite links.")).toBeNull();
+    expect(
+      within(invites).getByRole("heading", { level: 2 }),
+    ).toHaveTextContent(/^Invite links$/);
+    expect(within(invites).queryByRole("button")).toBeNull();
+  });
+});
