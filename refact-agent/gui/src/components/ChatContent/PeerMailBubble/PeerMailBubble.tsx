@@ -1,4 +1,5 @@
 import React from "react";
+import { X } from "lucide-react";
 import {
   eventContentText,
   type EventMessage,
@@ -15,6 +16,18 @@ export const PeerMailBubble: React.FC<PeerMailBubbleProps> = ({
   event,
   mail,
 }) => {
+  if (mail.kind === "withdrawn" && mail.requestId !== null) {
+    return (
+      <AgentDialog
+        variant="note"
+        icon={X}
+        text={`${mail.fromAlias ?? mail.fromChat} withdrew request ${
+          mail.requestId
+        }`}
+        via="chats.withdraw"
+      />
+    );
+  }
   const kind = peerMailKindLabel(mail.kind);
   const meta: AgentDialogMeta[] = [
     { label: "Sender chat", value: mail.fromChat },

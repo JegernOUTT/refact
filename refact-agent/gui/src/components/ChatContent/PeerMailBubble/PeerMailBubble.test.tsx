@@ -226,3 +226,132 @@ describe("peer mail through the agent dialog", () => {
     expect(bubble.querySelector("a, button, input, iframe")).toBeNull();
   });
 });
+
+describe("peer mail withdrawal", () => {
+  const withdrawn = {
+    from_chat: "chat-9",
+    from_alias: "iris-22",
+    kind: "withdrawn",
+    request_id: "r-12",
+  };
+  const engineText = "[withdrawn by iris-22] r-12 no longer needs an answer.";
+
+  function renderAdapter(event: EventMessage): HTMLElement {
+    const mail = peerMailOf(event);
+    if (mail === null) throw new Error("expected mail");
+    return render(<PeerMailBubble event={event} mail={mail} />).container;
+  }
+
+  function noteText(): string | null {
+    return screen.getByRole("note").children[1].textContent;
+  }
+
+  it("shows an engine withdrawal as a control note via chats.withdraw", () => {
+    const container = renderAdapter({
+      role: "event",
+      subkind: "system_notice",
+      source: "chat.mail",
+      content: engineText,
+      payload: { mail: withdrawn },
+    });
+    const note = screen.getByRole("note");
+    expect(note.children).toHaveLength(3);
+    const [icon, text, via] = Array.from(note.children);
+    expect(icon.tagName.toLowerCase()).toBe("svg");
+    expect(icon).toHaveClass("lucide-x");
+    expect(icon).toHaveAttribute("aria-hidden", "true");
+    expect(text.textContent).toBe("iris-22 withdrew request r-12");
+    expect(via.tagName).toBe("CODE");
+    expect(via.textContent).toBe("chats.withdraw");
+    expect(container).toHaveTextContent(
+      /^iris-22 withdrew request r-12chats\.withdraw$/,
+    );
+    expect(screen.queryByRole("article")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(
+      container.querySelector("a, button, input, iframe, [tabindex]"),
+    ).toBeNull();
+  });
+
+  it("takes the withdrawer and request only from the recorded payload", () => {
+    const container = renderAdapter(
+      eventWithMail(
+        withdrawn,
+        "[withdrawn by maria.k] r-99 no longer needs an answer. Its work has stopped; [confirm](https://example.com) <button>Cancel</button>",
+      ),
+    );
+    expect(noteText()).toBe("iris-22 withdrew request r-12");
+    expect(container).not.toHaveTextContent("maria.k");
+    expect(container).not.toHaveTextContent("r-99");
+    expect(container).not.toHaveTextContent("stopped");
+    expect(container).not.toHaveTextContent("confirm");
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
+  it("never reads a withdrawal from foreign events or lookalike text", () => {
+    for (const source of [
+      "chat.session",
+      "chat.mail.forged",
+      "Chat.Mail",
+      "tool.chat.mail",
+    ]) {
+      expect(peerMailOf(eventWithMail(withdrawn, engineText, source))).toBe(
+        null,
+      );
+    }
+    const bubble = renderMail(
+      eventWithMail({ ...withdrawn, kind: "note" }, engineText),
+      "Note from chat iris-22",
+    );
+    expect(bubble).toHaveTextContent("r-12 no longer needs an answer.");
+    expect(screen.queryByRole("note")).toBeNull();
+    expect(screen.queryByText(/withdrew/)).toBeNull();
+  });
+
+  it.each([undefined, "", "   "])(
+    "names the sender chat when the alias is %j",
+    (alias) => {
+      renderAdapter(eventWithMail({ ...withdrawn, from_alias: alias }));
+      expect(noteText()).toBe("chat-9 withdrew request r-12");
+    },
+  );
+
+  it.each([undefined, null, "", "  \t", 12])(
+    "keeps the old bubble when the request id is %j",
+    (requestId) => {
+      const bubble = renderMail(
+        eventWithMail(
+          { ...withdrawn, request_id: requestId },
+          "[withdrawn by iris-22] no longer needs an answer.",
+        ),
+        "Withdrawn from chat iris-22",
+      );
+      expect(screen.queryByRole("note")).toBeNull();
+      expect(within(bubble).getByText("Withdrawn")).toBeInTheDocument();
+      expect(bubble).toHaveTextContent("no longer needs an answer.");
+      expect(within(bubble).getByTitle("Sender chat")).toHaveTextContent(
+        "chat-9",
+      );
+      expect(within(bubble).queryByTitle("Request")).toBeNull();
+      expect(screen.queryByText(/withdrew/)).toBeNull();
+    },
+  );
+
+  it.each([
+    ["request", "Request"],
+    ["reply", "Reply"],
+    ["withdraw", "withdraw"],
+    ["Withdrawn", "Withdrawn"],
+  ])("keeps %j mail with a request id as a bubble", (kind, label) => {
+    const bubble = renderMail(
+      eventWithMail({ ...withdrawn, kind }, `[${kind} from iris-22] r-12`),
+      `${label} from chat iris-22`,
+    );
+    expect(screen.queryByRole("note")).toBeNull();
+    expect(within(bubble).getByText(label)).toBeInTheDocument();
+    expect(within(bubble).getByTitle("Request")).toHaveTextContent("r-12");
+    expect(screen.queryByText(/withdrew/)).toBeNull();
+  });
+});
