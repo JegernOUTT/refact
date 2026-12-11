@@ -2344,13 +2344,15 @@ async fn read_only_scripts_follow_chdir_and_refuse_writes_of_imported_code() {
         }
     };
     let expected: Vec<String> = [
-        c.artifacts.join("..").join("escape.txt"),
-        c.project.join("io.txt"),
-        c.project.join("module-wrote.txt"),
+        (&c.artifacts, "../escape.txt"),
+        (&c.project, "io.txt"),
+        (&c.project, "module-wrote.txt"),
     ]
     .iter()
-    // HostFs reports the requested path; virtual cwd conversion drops an NT verbatim prefix.
-    .map(|p| refused(&host_path(&virtual_path(p, NATIVE_PLATFORM), NATIVE_PLATFORM)).1)
+    .map(|(cwd, requested)| {
+        let request = format!("{}/{requested}", virtual_path(cwd, NATIVE_PLATFORM));
+        refused(&host_path(&request, NATIVE_PLATFORM)).1
+    })
     .collect();
     assert_eq!(value, serde_json::json!(expected));
     assert_eq!(
