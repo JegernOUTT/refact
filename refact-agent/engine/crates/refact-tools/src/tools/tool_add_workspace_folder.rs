@@ -151,7 +151,7 @@ mod tests {
             .workspace_folders
             .lock()
             .unwrap()
-            .contains(&folder.canonicalize().unwrap()));
+            .contains(&dunce::canonicalize(&folder).unwrap()));
         assert_ne!(
             gcx.client_state.workspace_generation(),
             before,

@@ -254,13 +254,16 @@ async fn causal_updates_on_recording_and_redacts_guarded_path() {
             assert_eq!(op["events"][0]["event_id"], root);
             assert_eq!(op["events"][1]["event_id"], secret);
             assert_eq!(op["replay"]["reproduces_model_output"], false);
-            assert!(op.to_string().contains(&path));
+            assert_eq!(op["events"][1]["paths"], json!([&path]));
             break;
         }
     }
+    // Look for the escaped text anywhere in the response, including within another string.
+    let quoted_path = json!(&path).to_string();
+    let escaped_path = &quoted_path[1..quoted_path.len() - 1];
     loop {
         let model = model.snapshot(&reader).await;
-        assert!(!model.to_string().contains(&path));
+        assert!(!model.to_string().contains(escaped_path));
         if model["total"] == 1 {
             assert_eq!(model["complete"], false);
             assert_eq!(model["replay"]["finding_count"], 0);
