@@ -385,11 +385,29 @@ jobs:
           export GITHUB_SHA="$REFACT_SOURCE_SHA"
           cargo test --workspace --profile ci-test --lib --target ${{ matrix.target }} --no-run
 
+      - name: Verify the Windows image PowerShell cache fixture
+        if: startsWith(matrix.os, 'windows')
+        id: windows-powershell-cache
+        shell: pwsh
+        run: |
+          # Windows PowerShell 5.1's cold module scan on this image exceeds the shell tests' own deadlines.
+          $expected = 'C:\PSModuleAnalysisCachePath\ModuleAnalysisCache'
+          $configured = [Environment]::GetEnvironmentVariable('PSModuleAnalysisCachePath', 'Machine')
+          if ($configured -ine $expected) { throw 'Windows image has no expected PowerShell module cache' }
+          $file = Get-Item -LiteralPath $expected -Force
+          if ($file.PSIsContainer -or $file.Length -le 0 -or $file.Length -gt 32MB -or
+              ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+              ($file.Directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Windows image PowerShell module cache is not an ordinary nonempty bounded file'
+          }
+          'ready=true' >> $env:GITHUB_OUTPUT
+
       - name: Run workspace library tests (Windows)
         if: startsWith(matrix.os, 'windows')
         timeout-minutes: 90
         env:
           RUST_MIN_STACK: "67108864"
+          REFACT_TEST_WINDOWS_POWERSHELL_CACHE: ${{ steps.windows-powershell-cache.outputs.ready }}
           REFACT_GUI_DIR: ${{ github.workspace }}\refact-agent\gui
           CMAKE_POLICY_DEFAULT_CMP0091: NEW
           CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
