@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { cleanup, render, screen, within } from "../../../utils/test-utils";
 import type { EventMessage } from "../../../services/refact/types";
+import { Avatar } from "../../ui";
 import avatarStyles from "../../ui/Avatar/Avatar.module.css";
 import { PeerMailBubble } from "./PeerMailBubble";
 import { peerMailBody, peerMailOf } from "./peerMail";
@@ -246,6 +247,33 @@ describe("peer mail withdrawal", () => {
     return screen.getByRole("note").children[1].textContent;
   }
 
+  function agentArt(name: string): string {
+    const { container, unmount } = render(
+      <Avatar name={name} kind="agent" decorative />,
+    );
+    const art = container.querySelector("svg")?.outerHTML;
+    unmount();
+    if (art === undefined) throw new Error("expected avatar art");
+    return art;
+  }
+
+  function senderChip(note: HTMLElement): HTMLElement {
+    const [icon, text] = Array.from(note.children);
+    expect(icon).toHaveClass("lucide-x");
+    expect(avatarsIn(icon as HTMLElement)).toEqual([]);
+    const avatars = avatarsIn(note);
+    expect(avatars).toHaveLength(1);
+    const chip = avatars[0].parentElement;
+    if (chip === null) throw new Error("expected a chip");
+    expect(chip.parentElement).toBe(text);
+    expect(text.firstElementChild).toBe(chip);
+    expect(chip.children).toHaveLength(2);
+    expect(chip.children[0]).toBe(avatars[0]);
+    expect(avatars[0]).toHaveAttribute("aria-hidden", "true");
+    expect(avatars[0]).not.toHaveAttribute("role");
+    return chip;
+  }
+
   it("shows an engine withdrawal as a control note via chats.withdraw", () => {
     const container = renderAdapter({
       role: "event",
@@ -261,6 +289,11 @@ describe("peer mail withdrawal", () => {
     expect(icon).toHaveClass("lucide-x");
     expect(icon).toHaveAttribute("aria-hidden", "true");
     expect(text.textContent).toBe("iris-22 withdrew request r-12");
+    const chip = senderChip(note);
+    expect(chip.textContent).toBe("iris-22");
+    expect(chip.children[1].textContent).toBe("iris-22");
+    expect(chip.querySelector("svg")?.outerHTML).toBe(agentArt("iris-22"));
+    expect(agentArt("iris-22")).not.toBe(agentArt("chat-9"));
     expect(via.tagName).toBe("CODE");
     expect(via.textContent).toBe("chats.withdraw");
     expect(container).toHaveTextContent(
@@ -282,6 +315,7 @@ describe("peer mail withdrawal", () => {
       ),
     );
     expect(noteText()).toBe("iris-22 withdrew request r-12");
+    expect(senderChip(screen.getByRole("note")).textContent).toBe("iris-22");
     expect(container).not.toHaveTextContent("maria.k");
     expect(container).not.toHaveTextContent("r-99");
     expect(container).not.toHaveTextContent("stopped");
@@ -315,6 +349,10 @@ describe("peer mail withdrawal", () => {
     (alias) => {
       renderAdapter(eventWithMail({ ...withdrawn, from_alias: alias }));
       expect(noteText()).toBe("chat-9 withdrew request r-12");
+      const note = screen.getByRole("note");
+      expect(avatarsIn(note)).toEqual([]);
+      expect(note.children[1].children).toHaveLength(0);
+      expect(() => senderChip(note)).toThrow();
     },
   );
 

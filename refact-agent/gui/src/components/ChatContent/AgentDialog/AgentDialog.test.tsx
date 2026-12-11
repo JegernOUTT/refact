@@ -237,6 +237,154 @@ describe("AgentDialog note", () => {
   });
 });
 
+function expectAliasChips(note: HTMLElement, aliases: readonly string[]) {
+  const [icon, text] = Array.from(note.children);
+  expect(icon.tagName.toLowerCase()).toBe("svg");
+  expect(avatarsIn(icon as HTMLElement)).toEqual([]);
+  const avatars = avatarsIn(note);
+  expect(avatars).toHaveLength(aliases.length);
+  avatars.forEach((avatar, index) => {
+    const alias = aliases[index];
+    const chip = avatar.parentElement;
+    if (chip === null) throw new Error("expected a chip around the avatar");
+    expect(chip.parentElement).toBe(text);
+    expect(chip.children).toHaveLength(2);
+    expect(chip.children[0]).toBe(avatar);
+    expect(chip.children[1].textContent).toBe(alias);
+    expect(chip.textContent).toBe(alias);
+    expect(chip.closest("[aria-hidden]")).toBeNull();
+    expect(avatar).toHaveAttribute("aria-hidden", "true");
+    expect(avatar).not.toHaveAttribute("role");
+    expect(avatar).not.toHaveAttribute("aria-label");
+    expect(artIn(chip)).toEqual([agentArt(alias)]);
+  });
+}
+
+describe("AgentDialog note segments", () => {
+  it("draws recorded aliases as decorative seeded chips inside the text", () => {
+    const note = renderNote({
+      icon: Send,
+      text: [
+        { kind: "agent", id: "chat-1", alias: "fern-27" },
+        { kind: "text", text: " asked " },
+        { kind: "agent", id: "chat-2", alias: "otter-41" },
+        { kind: "text", text: " to review the plan" },
+      ],
+    });
+    expect(note.children).toHaveLength(3);
+    expect(note.children[0]).toHaveClass("lucide-send");
+    expect(note.children[1].textContent).toBe(
+      "fern-27 asked otter-41 to review the plan",
+    );
+    expect(note.textContent).toBe(
+      "fern-27 asked otter-41 to review the planagent_message",
+    );
+    expectAliasChips(note, ["fern-27", "otter-41"]);
+    expect(agentArt("fern-27")).not.toBe(agentArt("otter-41"));
+    expect(agentArt("fern-27")).not.toBe(agentArt("chat-1"));
+    expect(screen.queryByRole("img")).toBeNull();
+    expect(
+      note.querySelector("a, button, input, iframe, [tabindex], [href]"),
+    ).toBeNull();
+  });
+
+  it.each([null, "", "  \t"])(
+    "names the plain id without a chip when the alias is %j",
+    (alias) => {
+      const note = renderNote({
+        text: [
+          { kind: "agent", id: "chat-9", alias },
+          { kind: "text", text: " withdrew request r-12" },
+        ],
+      });
+      expect(note.children[1].textContent).toBe("chat-9 withdrew request r-12");
+      expect(note.children[1].children).toHaveLength(0);
+      expect(avatarsIn(note)).toEqual([]);
+    },
+  );
+
+  it("infers no alias chips from plain note text", () => {
+    const note = renderNote({ text: "fern-27 asked otter-41 to review" });
+    expect(note.children[1].textContent).toBe(
+      "fern-27 asked otter-41 to review",
+    );
+    expect(note.children[1].children).toHaveLength(0);
+    expect(avatarsIn(note)).toEqual([]);
+  });
+
+  it("keeps text segments and aliases inert", () => {
+    const markup =
+      '<button>Approve</button> [report](refact://artifact/chat-1/report.html) **now** <img src="x">';
+    const alias = '<a href="https://example.com">fern-27</a>';
+    const note = renderNote({
+      text: [
+        { kind: "text", text: markup },
+        { kind: "agent", id: "chat-1", alias },
+      ],
+    });
+    expect(note.children[1].textContent).toBe(`${markup}${alias}`);
+    expectAliasChips(note, [alias]);
+    expect(
+      note.querySelector("a, button, img, strong, input, iframe, [href]"),
+    ).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
+  it("rejects a misplaced icon or avatar standing in for the alias chip", () => {
+    const text = [
+      { kind: "agent" as const, id: "chat-9", alias: "iris-22" },
+      { kind: "text" as const, text: " withdrew request r-12" },
+    ];
+    expectAliasChips(renderNote({ text }), ["iris-22"]);
+    const misplaced = [
+      <div role="note" key="leading">
+        <Avatar name="iris-22" kind="agent" size="xs" decorative />
+        <span>iris-22 withdrew request r-12</span>
+      </div>,
+      <div role="note" key="trailing">
+        <Send aria-hidden="true" />
+        <span>iris-22 withdrew request r-12</span>
+        <Avatar name="iris-22" kind="agent" size="xs" decorative />
+      </div>,
+      <div role="note" key="detached">
+        <Send aria-hidden="true" />
+        <span>
+          <Avatar name="iris-22" kind="agent" size="xs" decorative />
+          iris-22 withdrew request r-12
+        </span>
+      </div>,
+      <div role="note" key="icon">
+        <Send aria-hidden="true" />
+        <span>
+          <span>
+            <Send aria-hidden="true" />
+            <span>iris-22</span>
+          </span>
+          {" withdrew request r-12"}
+        </span>
+      </div>,
+      <div role="note" key="other-seed">
+        <Send aria-hidden="true" />
+        <span>
+          <span>
+            <Avatar name="chat-9" kind="agent" size="xs" decorative />
+            <span>iris-22</span>
+          </span>
+          {" withdrew request r-12"}
+        </span>
+      </div>,
+    ];
+    for (const ui of misplaced) {
+      const { container, unmount } = render(ui);
+      const note = container.querySelector<HTMLElement>("[role=note]");
+      if (note === null) throw new Error("expected a note");
+      expect(() => expectAliasChips(note, ["iris-22"])).toThrow();
+      unmount();
+    }
+  });
+});
+
 describe("AgentDialog card", () => {
   it("shows the heading and tool name above an accessible list of rows", () => {
     const list = renderCard();

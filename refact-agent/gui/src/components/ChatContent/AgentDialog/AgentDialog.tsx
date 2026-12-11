@@ -1,6 +1,6 @@
 import React, { useId } from "react";
 import { Bot, Check, type LucideIcon } from "lucide-react";
-import { Container } from "@radix-ui/themes";
+import { Container, Flex, Text } from "@radix-ui/themes";
 import { Avatar, Badge, Icon, ListRow } from "../../ui";
 import { MessageWrapper } from "../MessageFooter";
 import {
@@ -9,10 +9,14 @@ import {
 } from "./AgentDialogBubble";
 import styles from "./AgentDialog.module.css";
 
+export type AgentDialogNoteSegment =
+  | { kind: "text"; text: string }
+  | { kind: "agent"; id: string; alias: string | null };
+
 export type AgentDialogNoteProps = {
   variant: "note";
   icon: LucideIcon;
-  text: string;
+  text: string | readonly AgentDialogNoteSegment[];
   via?: string | null;
 };
 
@@ -52,10 +56,32 @@ const Via: React.FC<{ via: string | null | undefined }> = ({ via }) => {
   return label === null ? null : <code className={styles.via}>{label}</code>;
 };
 
+const NoteSegment: React.FC<{ segment: AgentDialogNoteSegment }> = ({
+  segment,
+}) => {
+  if (segment.kind === "text") return <>{segment.text}</>;
+  const alias = nonBlank(segment.alias);
+  if (alias === null) return <>{segment.id}</>;
+  return (
+    <Flex as="span" display="inline-flex" align="center" gap="1">
+      <Avatar name={alias} kind="agent" size="xs" decorative />
+      <Text as="span" weight="bold">
+        {alias}
+      </Text>
+    </Flex>
+  );
+};
+
 const Note: React.FC<AgentDialogNoteProps> = ({ icon, text, via }) => (
   <div role="note" className={styles.note}>
     <Icon icon={icon} size="sm" tone="muted" />
-    <span className={styles.text}>{text}</span>
+    <span className={styles.text}>
+      {typeof text === "string"
+        ? text
+        : text.map((segment, index) => (
+            <NoteSegment key={index} segment={segment} />
+          ))}
+    </span>
     <Via via={via} />
   </div>
 );

@@ -21,9 +21,10 @@ export const PeerMailBubble: React.FC<PeerMailBubbleProps> = ({
       <AgentDialog
         variant="note"
         icon={X}
-        text={`${mail.fromAlias ?? mail.fromChat} withdrew request ${
-          mail.requestId
-        }`}
+        text={[
+          { kind: "agent", id: mail.fromChat, alias: mail.fromAlias },
+          { kind: "text", text: ` withdrew request ${mail.requestId}` },
+        ]}
         via="chats.withdraw"
       />
     );
