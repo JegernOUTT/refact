@@ -67,6 +67,7 @@ function setup(overrides: Partial<AccessSheetProps> = {}) {
   const onClose = vi.fn<() => void>();
   const props: AccessSheetProps = {
     open: true,
+    projectId: "proj-a",
     account: maria,
     choices,
     grant: { mode: "selected", keys: [] },
@@ -197,6 +198,7 @@ describe("AccessSheet", () => {
 
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(onSave).toHaveBeenCalledWith({
+      projectId: "proj-a",
       accountId: "acct-maria",
       grant: {
         mode: "selected",
@@ -220,11 +222,11 @@ describe("AccessSheet", () => {
     await user.clear(searchBox());
     await user.type(searchBox(), "refund");
     await user.click(
-      screen.getByRole("button", { name: "Select all in Payments" }),
+      screen.getByRole("button", { name: "Select shown results in Payments" }),
     );
     expect(screen.getByRole("checkbox", { name: REFUNDS })).toBeChecked();
     expect(
-      screen.getByRole("button", { name: "Clear all in Payments" }),
+      screen.getByRole("button", { name: "Clear shown results in Payments" }),
     ).toBeInTheDocument();
 
     await user.clear(searchBox());
@@ -250,11 +252,64 @@ describe("AccessSheet", () => {
     await user.click(saveButton());
 
     expect(onSave).toHaveBeenCalledWith({
+      projectId: "proj-a",
       accountId: "acct-maria",
       grant: {
         mode: "selected",
         keys: ["task:task-pricing", "task:task-refunds"],
       },
+    });
+  });
+
+  it("labels a filtered group's bulk action as shown results and changes only those rows", async () => {
+    const { user, onSave } = setup({
+      grant: {
+        mode: "selected",
+        keys: ["chat:root-billing", "task:task-refunds"],
+      },
+    });
+
+    expect(
+      screen.getByRole("button", { name: "Clear all in Payments" }),
+    ).toHaveTextContent(/^Clear$/);
+
+    await user.type(searchBox(), "refund");
+    expectRows([REFUNDS]);
+    expect(screen.queryByRole("button", { name: /all/i })).toBeNull();
+    const clearShown = screen.getByRole("button", {
+      name: "Clear shown results in Payments",
+    });
+    expect(clearShown).toHaveTextContent(/^Clear shown results$/);
+
+    await user.click(clearShown);
+
+    expect(screen.getByRole("checkbox", { name: REFUNDS })).not.toBeChecked();
+    expect(screen.getByText("1 selected")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Select shown results in Payments" }),
+    ).toHaveTextContent(/^Select shown results$/);
+
+    await user.clear(searchBox());
+    await user.type(searchBox(), "scratch");
+    expectRows([SCRATCH]);
+    expect(
+      screen.getByRole("button", { name: "Select all in No topic" }),
+    ).toHaveTextContent(/^Select all$/);
+
+    await user.clear(searchBox());
+    expect(screen.getByRole("checkbox", { name: BILLING })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: REFUNDS })).not.toBeChecked();
+    expect(
+      screen.getByRole("button", { name: "Select all in Payments" }),
+    ).toHaveTextContent(/^Select all$/);
+
+    await user.click(saveButton());
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave).toHaveBeenCalledWith({
+      projectId: "proj-a",
+      accountId: "acct-maria",
+      grant: { mode: "selected", keys: ["chat:root-billing"] },
     });
   });
 
@@ -270,6 +325,7 @@ describe("AccessSheet", () => {
 
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(onSave).toHaveBeenCalledWith({
+      projectId: "proj-a",
       accountId: "acct-maria",
       grant: { mode: "selected", keys: [] },
     });
@@ -296,6 +352,7 @@ describe("AccessSheet", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(onSave).toHaveBeenCalledWith({
+      projectId: "proj-a",
       accountId: "acct-maria",
       grant: { mode: "everything" },
     });
@@ -371,6 +428,7 @@ describe("AccessSheet", () => {
     });
     onSave.mockRejectedValueOnce(new Error("Network down"));
     const request: AccessSaveRequest = {
+      projectId: "proj-a",
       accountId: "acct-maria",
       grant: {
         mode: "selected",
@@ -448,6 +506,7 @@ describe("AccessSheet", () => {
 
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(onSave).toHaveBeenCalledWith({
+      projectId: "proj-a",
       accountId: "acct-sam",
       grant: { mode: "selected", keys: ["chat:root-scratch"] },
     });
@@ -486,6 +545,128 @@ describe("AccessSheet", () => {
       expect(screen.getByRole("checkbox", { name: BILLING })).not.toBeChecked();
     },
   );
+
+  it.each(["resolves", "rejects"] as const)(
+    "starts a fresh draft when the same account moves to another project while a save %s late",
+    async (outcome) => {
+      const pending = deferred();
+      const { user, onSave, onClose, rerender } = setup({
+        grant: { mode: "selected", keys: ["chat:root-billing"] },
+      });
+      onSave.mockImplementationOnce(() => pending.promise);
+      const onSaveOther = vi.fn<SaveCallback>(() => Promise.resolve());
+
+      await user.click(screen.getByRole("checkbox", { name: REFUNDS }));
+      await user.type(searchBox(), "re");
+      await user.click(saveButton());
+      expect(onSave).toHaveBeenCalledWith({
+        projectId: "proj-a",
+        accountId: "acct-maria",
+        grant: {
+          mode: "selected",
+          keys: ["chat:root-billing", "task:task-refunds"],
+        },
+      });
+      expect(saveButton()).toBeDisabled();
+
+      rerender({
+        projectId: "proj-b",
+        grant: { mode: "selected", keys: ["chat:root-scratch"] },
+        onSave: onSaveOther,
+      });
+
+      expect(
+        screen.getByRole("dialog", { name: "maria.k" }),
+      ).toBeInTheDocument();
+      expect(searchBox()).toHaveValue("");
+      expect(searchBox()).toBeEnabled();
+      expectRows(ALL_ROWS);
+      expect(screen.getByRole("checkbox", { name: BILLING })).not.toBeChecked();
+      expect(screen.getByRole("checkbox", { name: REFUNDS })).not.toBeChecked();
+      expect(screen.getByRole("checkbox", { name: SCRATCH })).toBeChecked();
+      expect(screen.getByText("1 selected")).toBeInTheDocument();
+      expect(saveButton()).toBeEnabled();
+
+      if (outcome === "resolves") {
+        pending.resolve();
+      } else {
+        pending.reject(new Error("Late failure"));
+      }
+      await pending.promise.catch(() => undefined);
+      await user.click(screen.getByRole("checkbox", { name: PRICING }));
+
+      expect(onClose).not.toHaveBeenCalled();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(saveButton()).toBeEnabled();
+      expect(screen.getByRole("checkbox", { name: REFUNDS })).not.toBeChecked();
+      expect(screen.getByText("2 selected")).toBeInTheDocument();
+
+      await user.click(saveButton());
+
+      await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+      expect(onSave).toHaveBeenCalledTimes(1);
+      expect(onSaveOther).toHaveBeenCalledTimes(1);
+      expect(onSaveOther).toHaveBeenCalledWith({
+        projectId: "proj-b",
+        accountId: "acct-maria",
+        grant: {
+          mode: "selected",
+          keys: ["chat:root-scratch", "task:task-pricing"],
+        },
+      });
+    },
+  );
+
+  it("keeps the draft when the same project and account re-render with fresh props", async () => {
+    const { user, onSave, rerender } = setup({
+      grant: { mode: "selected", keys: ["chat:root-billing"] },
+    });
+    const onSaveLatest = vi.fn<SaveCallback>(() => Promise.resolve());
+
+    await user.click(screen.getByRole("checkbox", { name: REFUNDS }));
+    await user.type(searchBox(), "re");
+
+    rerender({
+      projectId: "proj-a",
+      account: { ...maria },
+      choices: choices.map((choice) => ({ ...choice })),
+      grant: { mode: "selected", keys: ["chat:root-billing"] },
+      onSave: onSaveLatest,
+    });
+
+    expect(searchBox()).toHaveValue("re");
+    expectRows([BILLING, REFUNDS]);
+    expect(screen.getByRole("checkbox", { name: REFUNDS })).toBeChecked();
+    expect(screen.getByText("2 selected")).toBeInTheDocument();
+
+    await user.click(saveButton());
+
+    expect(onSave).not.toHaveBeenCalled();
+    expect(onSaveLatest).toHaveBeenCalledTimes(1);
+    expect(onSaveLatest).toHaveBeenCalledWith({
+      projectId: "proj-a",
+      accountId: "acct-maria",
+      grant: {
+        mode: "selected",
+        keys: ["chat:root-billing", "task:task-refunds"],
+      },
+    });
+  });
+
+  it("never shares a draft between project and account ids that only split differently", async () => {
+    const { user, rerender } = setup({
+      projectId: "proj:x",
+      account: { ...sam, id: "y" },
+    });
+
+    await user.click(screen.getByRole("checkbox", { name: REFUNDS }));
+    expect(screen.getByText("1 selected")).toBeInTheDocument();
+
+    rerender({ projectId: "proj", account: { ...sam, id: "x:y" } });
+
+    expect(screen.getByRole("checkbox", { name: REFUNDS })).not.toBeChecked();
+    expect(screen.getByText("0 selected")).toBeInTheDocument();
+  });
 
   it("shows an admin as non-editable instead of offering grants", async () => {
     const { user, onSave, onClose } = setup({ account: ada });

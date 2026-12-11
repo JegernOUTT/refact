@@ -28,6 +28,7 @@ import {
 import type {
   AccessAccount,
   AccessChoice,
+  AccessChoiceGroup,
   AccessGrant,
   AccessKey,
   AccessMode,
@@ -37,6 +38,7 @@ import styles from "./AccessSheet.module.css";
 
 export interface AccessSheetProps {
   open: boolean;
+  projectId: string;
   account: AccessAccount;
   choices: readonly AccessChoice[];
   grant: AccessGrant;
@@ -47,7 +49,11 @@ export interface AccessSheetProps {
 export function AccessSheet(props: AccessSheetProps) {
   return (
     <AccessSheetSession
-      key={props.open ? `open:${props.account.id}` : "closed"}
+      key={
+        props.open
+          ? JSON.stringify([props.projectId, props.account.id])
+          : "closed"
+      }
       {...props}
     />
   );
@@ -55,6 +61,7 @@ export function AccessSheet(props: AccessSheetProps) {
 
 function AccessSheetSession({
   open,
+  projectId,
   account,
   choices,
   grant,
@@ -107,7 +114,7 @@ function AccessSheetSession({
     setSaving(true);
     setError(null);
     try {
-      await onSave(saveRequest(account.id, mode, keys));
+      await onSave(saveRequest(projectId, account.id, mode, keys));
     } catch (failure) {
       savingRef.current = false;
       if (mountedRef.current) {
@@ -332,6 +339,7 @@ function AccessPicker({
               .map((choice) => choice.key);
             const allOn =
               grantable.length > 0 && grantable.every((key) => keys.has(key));
+            const bulk = bulkLabels(group, allOn);
 
             return (
               <div
@@ -349,16 +357,12 @@ function AccessPicker({
                   </span>
                   {grantable.length > 0 ? (
                     <Button
-                      aria-label={
-                        allOn
-                          ? `Clear all in ${group.topic}`
-                          : `Select all in ${group.topic}`
-                      }
+                      aria-label={bulk.label}
                       onClick={() => onCheckedChange(grantable, !allOn)}
                       size="sm"
                       variant="plain"
                     >
-                      {allOn ? "Clear" : "Select all"}
+                      {bulk.text}
                     </Button>
                   ) : null}
                 </div>
@@ -451,6 +455,23 @@ function Hint({ icon, children }: HintProps) {
       <span>{children}</span>
     </p>
   );
+}
+
+function bulkLabels(
+  group: AccessChoiceGroup,
+  allOn: boolean,
+): { text: string; label: string } {
+  const verb = allOn ? "Clear" : "Select";
+  if (group.filtered) {
+    return {
+      text: `${verb} shown results`,
+      label: `${verb} shown results in ${group.topic}`,
+    };
+  }
+  return {
+    text: allOn ? "Clear" : "Select all",
+    label: `${verb} all in ${group.topic}`,
+  };
 }
 
 function accountSummary(account: AccessAccount): string {

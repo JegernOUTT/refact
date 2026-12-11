@@ -23,6 +23,7 @@ export interface AccessChoice {
 }
 
 export interface AccessSaveRequest {
+  projectId: string;
   accountId: string;
   grant: AccessGrant;
 }
@@ -30,6 +31,7 @@ export interface AccessSaveRequest {
 export interface AccessChoiceGroup {
   topic: string;
   choices: AccessChoice[];
+  filtered: boolean;
 }
 
 const NO_TOPIC = "No topic";
@@ -65,11 +67,13 @@ export function groupChoices(
   query: string,
 ): AccessChoiceGroup[] {
   const groups = new Map<string, AccessChoice[]>();
+  const filtered = new Set<string>();
   for (const choice of choices) {
+    const topic = topicLabel(choice.topic);
     if (!choiceMatches(choice, query)) {
+      filtered.add(topic);
       continue;
     }
-    const topic = topicLabel(choice.topic);
     const group = groups.get(topic);
     if (group) {
       group.push(choice);
@@ -77,7 +81,11 @@ export function groupChoices(
       groups.set(topic, [choice]);
     }
   }
-  return Array.from(groups, ([topic, list]) => ({ topic, choices: list }));
+  return Array.from(groups, ([topic, list]) => ({
+    topic,
+    choices: list,
+    filtered: filtered.has(topic),
+  }));
 }
 
 export function initialKeys(grant: AccessGrant): ReadonlySet<AccessKey> {
@@ -85,11 +93,13 @@ export function initialKeys(grant: AccessGrant): ReadonlySet<AccessKey> {
 }
 
 export function saveRequest(
+  projectId: string,
   accountId: string,
   mode: AccessMode,
   keys: ReadonlySet<AccessKey>,
 ): AccessSaveRequest {
   return {
+    projectId,
     accountId,
     grant:
       mode === "everything"
