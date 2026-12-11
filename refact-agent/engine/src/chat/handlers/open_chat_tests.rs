@@ -2,7 +2,7 @@ use super::*;
 use crate::event_bus_core::admission::Admission;
 use refact_runtime_api::event_bus::{ControlRequest, Topic};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::Path};
 // Shared with the tests whose bodies `open_chat_buddy_fixture` keeps for refact-buddy.
 use super::open_chat_buddy_fixture::{app_with_workspace, create_at, open, seed_model};
 
@@ -1753,7 +1753,13 @@ async fn g_first_send_uses_shipped_policy_while_cold_modes_fail() {
     held.close();
     let diagnostic = app.gcx.client_state_refresh.modes_refresh_error(Some(&root)).unwrap();
     assert!(app.gcx.client_state_refresh.fresh_chat_modes().unwrap().is_err());
-    assert!(diagnostic.contains(&modes_dir.display().to_string()), "{diagnostic}");
+    assert_eq!(
+        diagnostic
+            .strip_suffix(": config directory exceeds entry limit")
+            .map(Path::new),
+        Some(modes_dir.as_path()),
+        "{diagnostic}"
+    );
     app.gcx.tool_jobs.shutdown().await;
 }
 

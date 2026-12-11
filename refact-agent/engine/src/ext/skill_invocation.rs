@@ -1,5 +1,8 @@
 //! One-shot skill execution. Pins restore instructions, not invocation authority.
-use std::sync::{atomic::AtomicBool, Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::{atomic::AtomicBool, Arc},
+};
 
 use refact_chat_api::ThreadParams;
 use tokio_util::sync::CancellationToken;
@@ -9,6 +12,7 @@ use crate::app_state::AppState;
 use crate::call_validation::{ChatMessage, ReasoningEffort, SubchatParameters};
 use crate::caps::{resolve_chat_model, ChatModelRecord, CodeAssistantCaps};
 use crate::subchat::{self, ExplicitSubchatSpec, ToolsPolicy};
+use crate::worktrees::scope::ExecutionScope;
 
 pub(crate) fn invocation_model(
     caps: Arc<CodeAssistantCaps>,
@@ -83,6 +87,24 @@ impl PreparedFork {
     }
 }
 
+async fn fork_project_dir(base: &Path, scope: Option<&ExecutionScope>) -> Result<PathBuf, String> {
+    let base = tokio::fs::canonicalize(base)
+        .await
+        .map_err(|error| format!("fork project directory unavailable: {error}"))?;
+    if let Some(scope) = scope {
+        scope.ensure_active_root()?;
+        // Compare the two canonical paths before simplifying either spelling:
+        // a long Windows child may need a verbatim prefix its root does not.
+        let checkout = tokio::fs::canonicalize(scope.effective_root())
+            .await
+            .map_err(|error| format!("parent checkout directory unavailable: {error}"))?;
+        if dunce::simplified(&checkout) != scope.effective_root() || !base.starts_with(&checkout) {
+            return Err("fork project directory is outside the parent checkout".into());
+        }
+    }
+    Ok(dunce::simplified(&base).to_path_buf())
+}
+
 pub(crate) async fn prepare_fork(
     app: &AppState,
     thread: &ThreadParams,
@@ -97,19 +119,10 @@ pub(crate) async fn prepare_fork(
         .base_dir
         .as_ref()
         .ok_or("fork requires an open project directory")?;
-    let base = tokio::fs::canonicalize(base)
-        .await
-        .map_err(|error| format!("fork project directory unavailable: {error}"))?;
-    let scope = crate::worktrees::scope::ExecutionScope::from_thread(thread);
-    let enforced = if let Some(scope) = scope.as_ref().filter(|scope| scope.is_enforced()) {
-        scope.ensure_active_root().map_err(|e| e.to_string())?;
-        if !base.starts_with(scope.effective_root()) {
-            return Err("fork project directory is outside the parent checkout".into());
-        }
-        true
-    } else {
-        false
-    };
+    let scope = ExecutionScope::from_thread(thread);
+    let enforced_scope = scope.as_ref().filter(|scope| scope.is_enforced());
+    let base = fork_project_dir(base, enforced_scope).await?;
+    let enforced = enforced_scope.is_some();
     let registry = crate::yaml_configs::customization_registry::get_project_registry_for_root(
         app.gcx.clone(),
         Some(base.clone()),
@@ -256,6 +269,44 @@ pub(crate) async fn prepare_fork(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn skill_invocation_fork_directory_stays_in_the_enforced_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("checkout");
+        let foreign = temp.path().join("checkout-foreign");
+        let child = checkout.join("nested");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(&foreign).unwrap();
+        let worktree = serde_json::from_value(serde_json::json!({
+            "id": "checkout", "kind": "chat", "root": checkout,
+            "source_workspace_root": checkout, "repo_root": checkout, "enforce": true,
+        }))
+        .unwrap();
+        let scope = ExecutionScope::from_worktree(&worktree);
+        let canonical = std::fs::canonicalize(&checkout).unwrap();
+        assert_eq!(
+            fork_project_dir(&canonical, Some(&scope)).await.unwrap(),
+            scope.effective_root()
+        );
+        assert_eq!(
+            fork_project_dir(&child, Some(&scope)).await.unwrap(),
+            scope.effective_root().join("nested")
+        );
+        assert_eq!(
+            fork_project_dir(&foreign, Some(&scope)).await.unwrap_err(),
+            "fork project directory is outside the parent checkout"
+        );
+        #[cfg(unix)]
+        {
+            let escaped = checkout.join("escaped");
+            std::os::unix::fs::symlink(&foreign, &escaped).unwrap();
+            assert_eq!(
+                fork_project_dir(&escaped, Some(&scope)).await.unwrap_err(),
+                "fork project directory is outside the parent checkout"
+            );
+        }
+    }
 
     #[test]
     fn skill_invocation_settings_stay_inside_the_parent_provider_and_validate_effort() {

@@ -108,11 +108,15 @@ pub fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf, String> {
         return Err("archive root must be canonical".into());
     }
     let mut path = root.to_path_buf();
-    for part in relative.components() {
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
         path.push(part);
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err("archive path contains symlink".into())
+            }
+            Ok(meta) if !meta.is_dir() && parts.peek().is_some() => {
+                return Err(format!("{} is not a directory", path.display()));
             }
             Ok(_) => (),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -450,6 +454,23 @@ mod tests {
             assert!(verify(&root, &identity).unwrap());
         })
         .await;
+    }
+
+    #[test]
+    fn checked_paths_reject_file_parents_but_accept_file_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let file = root.join("file");
+        std::fs::write(&file, "not a directory").unwrap();
+        assert_eq!(checked_path(&root, Path::new("file")).unwrap(), file);
+        assert_eq!(
+            checked_path(&root, Path::new("file/child")).unwrap_err(),
+            format!("{} is not a directory", file.display())
+        );
+        assert_eq!(
+            checked_path(&root, Path::new("missing/child")).unwrap(),
+            root.join("missing/child")
+        );
     }
 
     #[test]

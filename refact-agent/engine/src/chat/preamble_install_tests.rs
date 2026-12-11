@@ -986,13 +986,12 @@ async fn register_worktree(
     )
     .unwrap();
     let current = service.load_registry().await.unwrap();
-    let hash = refact_worktrees::service::project_hash_for_path(source);
-    let root = app.gcx.cache_dir.join("worktrees").join(&hash).join(name);
+    let root = service.worktree_path_for_id(name).unwrap();
     std::fs::create_dir_all(&root).unwrap();
     let meta = refact_chat_api::WorktreeMeta {
         id: name.into(),
         kind: "chat".into(),
-        root: root.canonicalize().unwrap(),
+        root: dunce::canonicalize(&root).unwrap(),
         source_workspace_root: source.to_path_buf(),
         repo_root: source.to_path_buf(),
         branch: Some(format!("refact/chat/{name}")),

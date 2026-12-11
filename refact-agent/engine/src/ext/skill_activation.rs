@@ -1059,7 +1059,8 @@ fn scoped_paths(
     let Some(project) = project else {
         return vec![];
     };
-    let Ok(project) = project.canonicalize() else {
+    // ExecutionScope resolves canonical paths in dunce's native spelling too.
+    let Ok(project) = dunce::canonicalize(project) else {
         return vec![];
     };
     text.split_whitespace()
@@ -1087,7 +1088,7 @@ fn scoped_paths(
                 }
                 resolved.path
             } else {
-                project.join(path).canonicalize().ok()?
+                dunce::canonicalize(project.join(path)).ok()?
             };
             if !candidate.is_file() {
                 return None;
@@ -1518,9 +1519,12 @@ mod tests {
 
     #[test]
     fn skill_activation_preamble_preserves_legacy_and_custom_histories() {
-        let prompt = builtin::workflow_instructions("review").unwrap().prompt;
+        let yaml = crate::yaml_configs::project_configs_bootstrap::embedded_default("modes", "review.yaml").unwrap();
+        let shipped: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        let prompt = shipped["prompt"].as_str().unwrap();
         let workflow = StartupWorkflow::for_prompt("REVIEW", prompt).unwrap();
-        assert!(StartupWorkflow::for_prompt("review", "custom review prompt").is_none());
+        let edited = format!("{prompt}\nCustom review instruction.");
+        assert!(StartupWorkflow::for_prompt("review", &edited).is_none());
         assert!(StartupWorkflow::for_prompt("plan", prompt).is_none());
         let mut history = vec![
             ChatMessage::new("system".into(), prompt.into()),

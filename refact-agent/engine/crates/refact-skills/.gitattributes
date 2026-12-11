@@ -1,0 +1,2 @@
+# These embedded references must match the LF text decoded from shipped YAML.
+builtin/workflows/*/references/*.md text eol=lf

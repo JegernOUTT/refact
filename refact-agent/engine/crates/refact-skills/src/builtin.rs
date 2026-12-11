@@ -286,3 +286,17 @@ inventory! {
         "task_planner" => ("refact-workflow-task-planner", true, "plan-template.md"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_references_preserve_yaml_line_endings() {
+        for (id, references) in WORKFLOW_REFERENCES {
+            for body in std::iter::once(references.prompt).chain(references.plan_template) {
+                assert!(!body.contains('\r'), "{id}: workflow references must use LF");
+            }
+        }
+    }
+}
