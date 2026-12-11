@@ -6,6 +6,8 @@ process with null stdin and separate stdout/stderr pipes. The variants are
 controls, not proposed changes to normal shell startup. A failing scrubbed
 baseline or qualified control exits nonzero; successful variants cannot mask
 it. Never log the inherited environment or raw child output.
+Pass --isolate to bisect add-backs of known Windows names (no full environment
+inheritance) and verify that one name explains all three workloads.
 """
 
 import os
@@ -27,6 +29,13 @@ DEFAULTS = dict(
     LC_ALL="C.UTF-8", COLORTERM="", PAGER="cat", GIT_PAGER="cat",
     GH_PAGER="cat", REFACT_EXEC="1",
 )
+# Only conventional Windows/PowerShell locations, platform and session metadata.
+# Do not enumerate or copy arbitrary additional runner environment variables.
+OS_CANDIDATES = """ALLUSERSPROFILE COMMONPROGRAMFILES COMMONPROGRAMFILES(X86)
+COMMONPROGRAMW6432 COMPUTERNAME HOMEDRIVE HOMEPATH LOGONSERVER
+PROCESSOR_ARCHITECTURE PROCESSOR_ARCHITEW6432 PROCESSOR_IDENTIFIER
+PROCESSOR_LEVEL PROCESSOR_REVISION PROGRAMW6432 PSMODULEPATH PUBLIC
+SESSIONNAME USERDOMAIN USERDOMAIN_ROAMINGPROFILE USERNAME""".split()
 TIMEOUT_SECONDS = 10
 REAP_SECONDS = 2
 PREFIX = b"refact-probe:"
@@ -93,7 +102,7 @@ def run_child(argv, cwd, env):
     return "exited", child.returncode, stdout, stderr
 
 
-def run_case(exe, cwd, case, variant, env, flags=(), cache_path=None):
+def run_case(exe, cwd, case, variant, env, flags=(), cache_path=None, expect_timeout=False):
     name, script, expected_phases, expected_output = case
     try:
         state, code, stdout, stderr = run_child([exe, *flags, "-Command", script], cwd, env)
@@ -104,17 +113,59 @@ def run_case(exe, cwd, case, variant, env, flags=(), cache_path=None):
     phases = tuple(KNOWN_PHASES[line] for line in lines if line in KNOWN_PHASES)
     versions = [match[1].decode("ascii") for line in lines if (match := VERSION.fullmatch(line))]
     output_ok = expected_output in lines
-    passed = (
-        state == "exited" and code == 0 and phases == expected_phases
-        and len(versions) == 1 and versions[0].startswith("5.1.") and output_ok
-    )
+    is_windows_powershell = len(versions) == 1 and versions[0].startswith("5.1.")
+    if expect_timeout:
+        stuck_before = "after-sleep" if name == "nested-workload" else "assigned"
+        passed = (
+            state == "timed-out" and phases == expected_phases[:expected_phases.index(stuck_before)]
+            and is_windows_powershell and not output_ok
+        )
+    else:
+        passed = state == "exited" and code == 0 and phases == expected_phases and is_windows_powershell and output_ok
     cache = "" if cache_path is None else f" cache-created={cache_path.is_file()}"
     print(
         f"{name}/{variant}: pass={passed} state={state} code={code} "
         f"ps={','.join(versions) or '-'} phases={','.join(phases) or '-'} "
-        f"output-ok={output_ok} bytes={len(stdout)}/{len(stderr)}{cache}", flush=True,
+        f"output-ok={output_ok} bytes={len(stdout)}/{len(stderr)} "
+        f"expected={'timed-out' if expect_timeout else 'exited'}{cache}", flush=True,
     )
     return passed
+
+
+def isolate(exe, temp, cases, scrubbed):
+    candidates = [name for name in OS_CANDIDATES if name in os.environ]
+    print(f"present-standard-names={','.join(candidates) or '-'}", flush=True)
+
+    def env_with(names):
+        return {**scrubbed, **{name: os.environ[name] for name in names}}
+
+    echo, cwd = cases[0]
+    if not run_case(exe, cwd, echo, "scrubbed", scrubbed, expect_timeout=True):
+        raise SystemExit("Cannot isolate: scrubbed baseline no longer stops at the known phase.")
+    if not run_case(exe, temp, QUALIFIED, "scrubbed", scrubbed):
+        raise SystemExit("Cannot isolate: qualified control failed.")
+    if not run_case(exe, cwd, echo, "all-standard-names", env_with(candidates)):
+        raise SystemExit("Cannot isolate: the fixed set of standard Windows names did not restore echo.")
+
+    remaining = candidates
+    while len(remaining) > 1:
+        middle = len(remaining) // 2
+        for group in (remaining[:middle], remaining[middle:]):
+            if run_case(exe, cwd, echo, "+".join(group), env_with(group)):
+                remaining = group
+                break
+        else:
+            raise SystemExit("Cannot isolate one variable: neither half of the last working group restores echo.")
+    candidate = remaining[0]
+    print(f"candidate-name={candidate}", flush=True)
+    only = env_with([candidate])
+    without = env_with(name for name in candidates if name != candidate)
+    added = [run_case(exe, cwd, case, f"only-{candidate}", only) for case, cwd in cases]
+    subtracted = [
+        run_case(exe, cwd, case, f"standard-minus-{candidate}", without, expect_timeout=True)
+        for case, cwd in cases
+    ]
+    return 0 if all(added) and all(subtracted) else 1
 
 
 def main():
@@ -123,15 +174,19 @@ def main():
     exe = shutil.which("powershell.exe")
     if exe is None:
         raise SystemExit("powershell.exe not found on the runner PATH.")
-    inherited = {**os.environ, **DEFAULTS}
+    if sys.argv[1:] not in ([], ["--isolate"]):
+        raise SystemExit("Usage: python windows_powershell_probe.py [--isolate]")
     scrubbed = {name.upper(): os.environ[name] for name in ALLOWLIST if name in os.environ}
     scrubbed.update(DEFAULTS)
-    parent_module_path = os.environ.get("PSMODULEPATH")
-    print(f"parent-module-path-present={parent_module_path is not None}", flush=True)
     with tempfile.TemporaryDirectory(prefix="refact-shell-phase-'") as tmp:
         temp = Path(tmp)
         # The assignment probes select a temporary workspace; the nested tool uses the default cwd.
         cases = [(case, Path.cwd() if case[0] == "nested-workload" else temp) for case in CASES]
+        if sys.argv[1:] == ["--isolate"]:
+            return isolate(exe, temp, cases, scrubbed)
+        inherited = {**os.environ, **DEFAULTS}
+        parent_module_path = os.environ.get("PSMODULEPATH")
+        print(f"parent-module-path-present={parent_module_path is not None}", flush=True)
         # Before any control imports Utility, measure every cold unqualified baseline.
         baseline = [run_case(exe, cwd, case, "scrubbed", scrubbed) for case, cwd in cases]
         qualified = run_case(exe, temp, QUALIFIED, "scrubbed", scrubbed)

@@ -24,4 +24,4 @@ jobs:
       - name: Compare Windows PowerShell launch environments
         shell: bash
         working-directory: refact-agent/engine
-        run: python crates/refact-exec/tests/windows_powershell_probe.py
+        run: python crates/refact-exec/tests/windows_powershell_probe.py --isolate
