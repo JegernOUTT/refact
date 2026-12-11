@@ -2,10 +2,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::Duration;
 
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
 use serde_json::{json, Value};
@@ -294,10 +292,25 @@ fn bootstrapped(store: &AccountStore, username: &str, password: &str) -> NewSess
 }
 
 fn bootstrap_refused(store: &AccountStore, username: &str, password: &str) -> SignInError {
-    match store.bootstrap_first_admin_session(username, password) {
+    let before = publications(store).len();
+    let error = match store.bootstrap_first_admin_session(username, password) {
         Ok(session) => panic!("unexpectedly bootstrapped {:?}", session.account()),
         Err(error) => error,
-    }
+    };
+    assert_eq!(
+        publications(store).len(),
+        before,
+        "a refused bootstrap requested a publication"
+    );
+    error
+}
+
+fn publications(store: &AccountStore) -> Vec<Value> {
+    store
+        .publications
+        .lock()
+        .expect("the publication record is intact")
+        .clone()
 }
 
 fn assert_owner_with_sessions(dir: &Path, owner: &AccountSummary, password: &str, tokens: &[&str]) {
@@ -307,8 +320,14 @@ fn assert_owner_with_sessions(dir: &Path, owner: &AccountSummary, password: &str
         .as_str()
         .expect("the owner has a stored verifier")
         .to_owned();
-    assert!(verifier.starts_with("$argon2id$v=19$"), "{verifier}");
-    assert_eq!(verify_password(password, &verifier), Ok(true));
+    assert!(
+        verifier.starts_with("$argon2id$v=19$"),
+        "the owner verifier is not argon2id"
+    );
+    assert!(
+        verify_password(password, &verifier) == Ok(true),
+        "the owner verifier does not verify the password"
+    );
     let mut expected = json!({
         "version": 1,
         "mode": "on",
@@ -321,7 +340,11 @@ fn assert_owner_with_sessions(dir: &Path, owner: &AccountSummary, password: &str
             .map(|token| record(id, &digest(token)))
             .collect();
     }
-    assert_eq!(document, expected);
+    assert!(
+        document == expected,
+        "the persisted store is not exactly the owner with {} session(s)",
+        tokens.len()
+    );
     let bytes = fs::read_to_string(dir.join(FILE)).unwrap();
     assert!(!bytes.contains(password), "the password was persisted");
     for token in tokens {
@@ -333,12 +356,17 @@ fn race_first_admin(with_sessions: &[bool]) {
     let password = |attempt: usize| format!("password number {attempt}");
     let dir = TempDir::new().unwrap();
     let barrier = Arc::new(Barrier::new(with_sessions.len()));
+    let stores: Vec<Arc<AccountStore>> = with_sessions
+        .iter()
+        .map(|_| Arc::new(store_in(dir.path())))
+        .collect();
     let attempts: Vec<_> = with_sessions
         .iter()
         .copied()
+        .zip(&stores)
         .enumerate()
-        .map(|(attempt, with_session)| {
-            let store = store_in(dir.path());
+        .map(|(attempt, (with_session, store))| {
+            let store = Arc::clone(store);
             let barrier = Arc::clone(&barrier);
             let password = password(attempt);
             thread::spawn(move || -> Result<Initialized, SignInError> {
@@ -375,6 +403,17 @@ fn race_first_admin(with_sessions: &[bool]) {
             );
         }
     }
+    let requests: Vec<usize> = stores
+        .iter()
+        .map(|store| publications(store).len())
+        .collect();
+    let expected: Vec<usize> = (0..stores.len())
+        .map(|attempt| usize::from(attempt == winner))
+        .collect();
+    assert_eq!(
+        requests, expected,
+        "{with_sessions:?}: publication requests per initializer"
+    );
     let (owner, token) = results[winner].as_ref().unwrap();
     assert_eq!(owner.username().as_str(), format!("admin_{winner}"));
     assert_eq!(token.is_some(), with_sessions[winner]);
@@ -1736,8 +1775,10 @@ fn each_snapshot_follows_the_store_while_earlier_ones_keep_their_image() {
 #[test]
 fn a_session_bootstrap_publishes_the_owner_and_its_browser_session_together() {
     let empty = json!({"version": 1, "mode": "off", "owner_account_id": null, "accounts": []});
-    for initial in [None, Some(empty.to_string())] {
-        let case = format!("initial store {initial:?}");
+    for (case, initial) in [
+        ("absent store", None),
+        ("empty disabled store", Some(empty.to_string())),
+    ] {
         let dir = TempDir::new().unwrap();
         if let Some(content) = &initial {
             fs::write(dir.path().join(FILE), content).unwrap();
@@ -1771,24 +1812,39 @@ fn a_session_bootstrap_publishes_the_owner_and_its_browser_session_together() {
             "{case}"
         );
         let stored_digest = digest(token);
-        let uppercase = token.to_uppercase();
-        for unrelated in [
-            KNOWN_TOKEN,
-            ALICE_LAPTOP,
-            stored_digest.as_str(),
-            uppercase.as_str(),
-            &token[..63],
-            "",
-            owner.id().as_str(),
+        let other_digit = if token.starts_with('0') { "1" } else { "0" };
+        let altered = format!("{other_digit}{}", &token[1..]);
+        let uppercase_first = format!("A{}", &token[1..]);
+        for (label, unrelated) in [
+            ("the known fixture token", KNOWN_TOKEN),
+            ("a fixture session token", ALICE_LAPTOP),
+            ("the stored digest", stored_digest.as_str()),
+            ("the token with its first digit changed", altered.as_str()),
+            (
+                "the token with an uppercase first digit",
+                uppercase_first.as_str(),
+            ),
+            ("the token without its last digit", &token[..63]),
+            ("an empty token", ""),
+            ("the owner account id", owner.id().as_str()),
         ] {
+            assert!(unrelated != token, "{case}: {label} is the issued token");
             assert!(
                 resolved(&reopened, unrelated).is_none(),
-                "{case}: {unrelated:?} resolved"
+                "{case}: {label} resolved"
             );
         }
         let rendered = format!("{login:?}");
-        for secret in [token, PASSWORD, stored_digest.as_str(), "argon2"] {
-            assert!(!rendered.contains(secret), "{case}: {rendered}");
+        for (label, secret) in [
+            ("the token", token),
+            ("the password", PASSWORD),
+            ("the stored digest", stored_digest.as_str()),
+            ("a verifier", "argon2"),
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "{case}: the session debug output reveals {label}"
+            );
         }
     }
 }
@@ -1799,7 +1855,10 @@ fn a_bootstrap_session_coexists_with_later_sign_ins() {
     let first = bootstrapped(&store_in(dir.path()), "Alice", PASSWORD);
     let later = signed_in(&store_in(dir.path()), "alice", PASSWORD);
     let tokens = [first.token().as_str(), later.token().as_str()];
-    assert_ne!(tokens[0], tokens[1]);
+    assert!(
+        tokens[0] != tokens[1],
+        "the bootstrap and sign-in tokens are equal"
+    );
     assert_owner_with_sessions(dir.path(), first.account(), PASSWORD, &tokens);
     let reopened = store_in(dir.path());
     for token in tokens {
@@ -1811,11 +1870,18 @@ fn a_bootstrap_session_coexists_with_later_sign_ins() {
 #[test]
 fn a_credential_only_bootstrap_still_publishes_no_session() {
     let dir = TempDir::new().unwrap();
-    let admin = store_in(dir.path())
+    let store = store_in(dir.path());
+    let admin = store
         .bootstrap_first_admin("Alice.Admin", PASSWORD)
         .expect("the first admin is created");
     assert_owner_with_sessions(dir.path(), &admin, PASSWORD, &[]);
     assert!(persisted(dir.path()).get("browser_sessions").is_none());
+    let published = publications(&store);
+    assert_eq!(published.len(), 1, "publication requests");
+    assert!(
+        published[0] == persisted(dir.path()),
+        "storage holds a different document than the one published"
+    );
     let (state, caller) = snapshot(&store_in(dir.path()), Some(KNOWN_TOKEN));
     assert_eq!(state.owner(), Some(admin.id()));
     assert!(caller.is_none());
@@ -1824,60 +1890,94 @@ fn a_credential_only_bootstrap_still_publishes_no_session() {
 
 #[test]
 fn invalid_session_bootstrap_inputs_are_refused_before_anything_is_written() {
-    let dir = TempDir::new().unwrap();
-    let store = store_in(dir.path());
     let cases = [
         (
+            "one-character username",
             "a",
             PASSWORD,
             AccountStoreError::Username(UsernameError::InvalidLength),
         ),
         (
+            "username starting with a hyphen",
             "-alice",
             PASSWORD,
             AccountStoreError::Username(UsernameError::InvalidFirstCharacter),
         ),
         (
+            "username with a space",
             "alice smith",
             PASSWORD,
             AccountStoreError::Username(UsernameError::InvalidCharacter),
         ),
         (
+            "reserved username",
             "Owner",
             PASSWORD,
             AccountStoreError::Username(UsernameError::Reserved),
         ),
         (
+            "chat alias username",
             "chat-42",
             PASSWORD,
             AccountStoreError::Username(UsernameError::LooksLikeChatAlias),
         ),
         (
+            "empty password",
             "Alice",
             "",
             AccountStoreError::Password(PasswordError::TooShort),
         ),
         (
+            "seven-character password",
             "Alice",
             "seven c",
             AccountStoreError::Password(PasswordError::TooShort),
         ),
     ];
-    for (username, password, expected) in cases {
-        let error = bootstrap_refused(&store, username, password);
-        assert_eq!(
-            error,
-            SignInError::Store(expected),
-            "{username:?} {password:?}"
-        );
-        assert!(names(dir.path()).is_empty(), "{username:?} {password:?}");
-        if !password.is_empty() {
-            for rendered in [format!("{error:?}"), error.to_string()] {
-                assert!(!rendered.contains(password), "{rendered}");
+    let empty = json!({"version": 1, "mode": "off", "owner_account_id": null, "accounts": []});
+    for (store_case, initial) in [
+        ("absent store", None),
+        ("empty disabled store", Some(empty.to_string())),
+        (
+            "enabled store with sessions",
+            Some(three_sessions(legacy()).to_string()),
+        ),
+        (
+            "disabled store with an owner",
+            Some(document("off").to_string()),
+        ),
+    ] {
+        let dir = match &initial {
+            Some(content) => written(content),
+            None => TempDir::new().unwrap(),
+        };
+        let store = store_in(dir.path());
+        for (case, username, password, expected) in cases {
+            let error = bootstrap_refused(&store, username, password);
+            assert_eq!(error, SignInError::Store(expected), "{store_case}: {case}");
+            match &initial {
+                Some(content) => {
+                    assert!(
+                        unchanged(dir.path(), content),
+                        "{store_case}: {case}: the store was changed"
+                    );
+                    assert_eq!(names(dir.path()), [FILE], "{store_case}: {case}");
+                }
+                None => assert!(names(dir.path()).is_empty(), "{store_case}: {case}"),
+            }
+            if !password.is_empty() {
+                for rendered in [format!("{error:?}"), error.to_string()] {
+                    assert!(
+                        !rendered.contains(password),
+                        "{store_case}: {case}: the error reveals the password"
+                    );
+                }
             }
         }
+        if initial.is_none() {
+            assert_eq!(store.state().unwrap().owner(), None, "{store_case}");
+        }
     }
-    assert_eq!(store.state().unwrap().owner(), None);
 }
 
 #[test]
@@ -2016,19 +2116,20 @@ fn unusable_stores_refuse_a_session_bootstrap_without_being_replaced() {
         "{unreadable:?}"
     );
     assert_eq!(
-        store.bootstrap_first_admin_session("Alice", PASSWORD).err(),
+        Some(bootstrap_refused(&store, "Alice", PASSWORD)),
         unreadable.map(SignInError::Store)
     );
     assert!(dir.path().join(FILE).is_dir());
 
     let missing = dir.path().join("missing");
     assert_eq!(
-        AccountStore::new(missing.join(FILE))
-            .unwrap()
-            .bootstrap_first_admin_session("Alice", PASSWORD)
-            .err(),
-        Some(SignInError::Store(AccountStoreError::Storage(
-            StorageError(StoreFileError::Locking(io::ErrorKind::NotFound))
+        bootstrap_refused(
+            &AccountStore::new(missing.join(FILE)).unwrap(),
+            "Alice",
+            PASSWORD
+        ),
+        SignInError::Store(AccountStoreError::Storage(StorageError(
+            StoreFileError::Locking(io::ErrorKind::NotFound)
         )))
     );
     assert!(!missing.exists());
@@ -2045,68 +2146,50 @@ fn concurrent_bootstraps_with_and_without_sessions_have_one_winner() {
 }
 
 #[test]
-fn locked_readers_see_the_owner_and_its_session_appear_in_one_publication() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().to_path_buf();
-    let done = Arc::new(AtomicBool::new(false));
-    let started = Arc::new(Barrier::new(2));
-    let observer = {
-        let done = Arc::clone(&done);
-        let started = Arc::clone(&started);
-        thread::spawn(move || {
-            let lock = fd_lock::RwLock::new(
-                fs::File::options()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(path.join(LOCK))
-                    .expect("the store lock opens"),
-            );
-            let observe = || {
-                let _shared = lock.read().expect("the store lock is shared");
-                match fs::read(path.join(FILE)) {
-                    Ok(bytes) => Some(bytes),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                    Err(error) => panic!("the store cannot be observed: {error:?}"),
-                }
-            };
-            let mut images = vec![observe()];
-            started.wait();
-            loop {
-                let finished = done.load(Ordering::SeqCst);
-                let image = observe();
-                if !images.contains(&image) {
-                    images.push(image);
-                }
-                if finished {
-                    return images;
-                }
-                thread::sleep(Duration::from_micros(200));
-            }
-        })
-    };
-    started.wait();
-    let login = bootstrapped(&store_in(dir.path()), "Alice", PASSWORD);
-    done.store(true, Ordering::SeqCst);
-    let images = observer.join().expect("the observer panicked");
-    let published = fs::read(dir.path().join(FILE)).unwrap();
-    let rendered: Vec<String> = images
-        .iter()
-        .map(|image| match image {
-            Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-            None => "absent".to_owned(),
-        })
-        .collect();
-    assert_eq!(
-        images,
-        [None, Some(published)],
-        "observed images: {rendered:#?}"
-    );
-    assert_owner_with_sessions(
-        dir.path(),
-        login.account(),
-        PASSWORD,
-        &[login.token().as_str()],
-    );
+fn a_session_bootstrap_hands_storage_one_document_with_the_owner_and_its_session() {
+    let empty = json!({"version": 1, "mode": "off", "owner_account_id": null, "accounts": []});
+    for (case, initial) in [
+        ("absent store", None),
+        ("empty disabled store", Some(empty.to_string())),
+    ] {
+        let dir = TempDir::new().unwrap();
+        if let Some(content) = &initial {
+            fs::write(dir.path().join(FILE), content).unwrap();
+        }
+        let store = store_in(dir.path());
+        let login = bootstrapped(&store, "Alice", PASSWORD);
+        let id = login.account().id().as_str();
+        let published = publications(&store);
+        assert_eq!(published.len(), 1, "{case}: publication requests");
+        let document = &published[0];
+        assert!(
+            document["mode"] == "on",
+            "{case}: the published store is not enabled"
+        );
+        assert!(
+            document["owner_account_id"] == id,
+            "{case}: the published owner is not the new admin"
+        );
+        let accounts = document["accounts"]
+            .as_array()
+            .expect("the published accounts are a list");
+        assert!(
+            accounts.len() == 1 && accounts[0]["id"] == id && accounts[0]["role"] == "admin",
+            "{case}: the published accounts are not exactly the new admin"
+        );
+        assert!(
+            document["browser_sessions"] == json!([record(id, &digest(login.token().as_str()))]),
+            "{case}: the published sessions are not exactly the new session"
+        );
+        assert!(
+            *document == persisted(dir.path()),
+            "{case}: storage holds a different document than the one published"
+        );
+        assert_owner_with_sessions(
+            dir.path(),
+            login.account(),
+            PASSWORD,
+            &[login.token().as_str()],
+        );
+    }
 }

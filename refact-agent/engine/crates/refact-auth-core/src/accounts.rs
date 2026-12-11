@@ -54,6 +54,8 @@ pub struct AccountState {
 
 pub struct AccountStore {
     file: StoreFile<UnambiguousJson>,
+    #[cfg(test)]
+    publications: std::sync::Mutex<Vec<Value>>,
 }
 
 pub(crate) struct NewAdmin {
@@ -189,6 +191,8 @@ impl AccountStore {
     pub fn new(path: PathBuf) -> Result<AccountStore, AccountStoreError> {
         Ok(AccountStore {
             file: StoreFile::new(path)?,
+            #[cfg(test)]
+            publications: std::sync::Mutex::default(),
         })
     }
 
@@ -217,13 +221,29 @@ impl AccountStore {
         admin: &NewAdmin,
         browser_sessions: Vec<StoredSession>,
     ) -> Result<(), AccountStoreError> {
-        self.file.update(|current| {
+        self.update(|current| {
             if decode(current)?.owner.is_some() {
                 return Err(AccountStoreError::AlreadyInitialized);
             }
             encode(first_admin_document(admin, browser_sessions))
         })?;
         Ok(())
+    }
+
+    fn update<E: From<StoreFileError>>(
+        &self,
+        apply: impl FnOnce(Option<UnambiguousJson>) -> Result<UnambiguousJson, E>,
+    ) -> Result<UnambiguousJson, E> {
+        #[cfg(test)]
+        let apply = |current| -> Result<UnambiguousJson, E> {
+            let document = apply(current)?;
+            self.publications
+                .lock()
+                .expect("the publication record is intact")
+                .push(document.0.clone());
+            Ok(document)
+        };
+        self.file.update(apply)
     }
 }
 

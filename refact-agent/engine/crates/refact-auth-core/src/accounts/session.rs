@@ -109,7 +109,7 @@ impl AccountStore {
     pub(crate) fn open_session(&self, verified: VerifiedSignIn) -> Result<NewSession, SignInError> {
         let VerifiedSignIn(credential) = verified;
         let (token, session) = SessionToken::mint(&credential.summary.id)?;
-        self.file.update(|stored| {
+        self.update(|stored| {
             let loaded = load(stored)?;
             let unchanged = loaded
                 .credential(&credential.record.username)
@@ -159,7 +159,7 @@ impl AccountStore {
             return Ok(0);
         }
         let mut removed = 0;
-        let committed = self.file.update(|stored| {
+        let committed = self.update(|stored| {
             let mut document = load(stored)?.document;
             removed = remove(&mut document);
             if removed == 0 {
