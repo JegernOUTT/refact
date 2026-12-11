@@ -2226,6 +2226,30 @@ fn reject_dangling_symlinks(path: &Path) -> io::Result<()> {
     let mut component_path = PathBuf::new();
     for component in path.components() {
         component_path.push(component.as_os_str());
+        #[cfg(windows)]
+        if let std::path::Component::Prefix(prefix) = component {
+            use std::path::{Component, Prefix};
+
+            let has_root_component = matches!(path.components().nth(1), Some(Component::RootDir));
+            match prefix.kind() {
+                // Don't stat a bare drive prefix. The next component is the drive root.
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) if has_root_component => continue,
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share)
+                    if !server.is_empty() && !share.is_empty() =>
+                {
+                    if has_root_component {
+                        continue;
+                    }
+                    // A verbatim share without a separate RootDir is already a root.
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("writes require a rooted drive or share: {}", path.display()),
+                    ));
+                }
+            }
+        }
         match fs::symlink_metadata(&component_path) {
             Ok(metadata) if metadata.is_symlink() => {
                 if let Err(e) = fs::canonicalize(&component_path) {
@@ -2254,6 +2278,26 @@ fn reject_dangling_symlinks(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn write_walk_accepts_rooted_drives_but_not_drive_relative_or_device_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(temp.path()).unwrap();
+    let ordinary = host_path(&virtual_path(&dir, Platform::Windows), Platform::Windows);
+    fs::write(dir.join("existing.txt"), "original").unwrap();
+    for root in [&dir, &ordinary] {
+        reject_dangling_symlinks(&root.join("existing.txt")).unwrap();
+        reject_dangling_symlinks(&root.join("new-dir/new.txt")).unwrap();
+    }
+    for invalid in [r"C:relative\new.txt", r"\\?\C:", r"\\.\NUL", r"\\?\UNC\server"] {
+        assert_eq!(
+            reject_dangling_symlinks(Path::new(invalid)).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+            "{invalid}"
+        );
+    }
 }
 
 /// The directory entry an operation changes: its resolved parent plus its own name.

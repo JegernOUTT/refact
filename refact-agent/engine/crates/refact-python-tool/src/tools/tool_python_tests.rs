@@ -576,21 +576,31 @@ async fn run(ccx: Arc<AMutex<AtCommandsContext>>, code: &str, restart: bool) -> 
         let ctx = ccx.lock().await;
         (ctx.app.clone(), ctx.chat_id.clone())
     };
-    let mut events = app.python_tool.registry.workspace_changes().0.subscribe();
     let message = run_live(ccx, code, restart).await;
     if message.extra["python"]["state"]["pending"] == true {
         assert_eq!(app.python_tool.registry.wait_for_state_publication(&chat).await, "saved");
     }
     if let Some(dir) = message.extra["python"]["run_dir"].as_str() {
-        let summary = std::path::Path::new(dir).join(crate::python_tool::workspace::RUN_SUMMARY_FILE);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !summary.exists() {
-                match events.recv().await {
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
-                    Err(error) => panic!("{error}"),
-                }
-            }
-        }).await.expect("run sidecars were not published");
+        // Foreground output publication is awaited before run_live returns. Later workspace
+        // notifications cannot make a failed write succeed; show which files made it to disk.
+        let dir = std::path::Path::new(dir);
+        let summary = crate::python_tool::workspace::RUN_SUMMARY_FILE;
+        if let Err(error) = std::fs::read(dir.join(summary)) {
+            let sidecars = ["stdout.txt", "result.json", "run.json"].map(|name| {
+                let metadata = std::fs::metadata(dir.join(name))
+                    .map(|metadata| metadata.is_file())
+                    .map_err(|error| (error.kind(), error.raw_os_error()));
+                (name, metadata)
+            });
+            let run_still_marked_running = std::fs::read(dir.join("run.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .map(|metadata| metadata["status"] == "running");
+            panic!(
+                "run sidecars were not published: {summary}: {error:?}; \
+                 files: {sidecars:?}; run.json still marked running: {run_still_marked_running:?}"
+            );
+        }
     }
     message
 }
@@ -1144,17 +1154,12 @@ async fn an_approval_for_the_chats_new_scope_is_not_taken_in_a_detached_runs_old
         refact_worktrees::service::WorktreeService::new(app.gcx.cache_dir.clone(), source.clone())
             .unwrap();
     let current = service.load_registry().await.unwrap();
-    let root = app
-        .gcx
-        .cache_dir
-        .join("worktrees")
-        .join(refact_worktrees::service::project_hash_for_path(&source))
-        .join("wt-python");
+    let root = service.worktree_path_for_id("wt-python").unwrap();
     std::fs::create_dir_all(&root).unwrap();
     let worktree = crate::worktrees::types::WorktreeMeta {
         id: "wt-python".into(),
         kind: "chat".into(),
-        root: root.canonicalize().unwrap(),
+        root: dunce::canonicalize(&root).unwrap(),
         source_workspace_root: source.clone(),
         repo_root: source.clone(),
         branch: Some("refact/chat/wt-python".into()),
