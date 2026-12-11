@@ -1,0 +1,360 @@
+use std::collections::HashSet;
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::password::{hash_password, PasswordError};
+use crate::store_file::{StoreFile, StoreFileError};
+use crate::username::{Username, UsernameError};
+
+const VERSION: u64 = 1;
+const ID_LENGTH: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MultiUserMode {
+    Off,
+    On,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountRole {
+    Admin,
+    User,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountId(String);
+
+#[derive(Clone, Debug)]
+pub struct AccountSummary {
+    id: AccountId,
+    username: Username,
+    role: AccountRole,
+}
+
+#[derive(Clone, Debug)]
+pub struct AccountState {
+    mode: MultiUserMode,
+    owner: Option<AccountId>,
+    accounts: Vec<AccountSummary>,
+}
+
+pub struct AccountStore {
+    file: StoreFile<Value>,
+}
+
+pub(crate) struct NewAdmin {
+    summary: AccountSummary,
+    password_hash: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountStoreError {
+    Username(UsernameError),
+    Password(PasswordError),
+    AlreadyInitialized,
+    UnsupportedVersion,
+    Malformed,
+    Inconsistent(Inconsistency),
+    Storage(StorageError),
+    Unsynced(io::ErrorKind),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inconsistency {
+    InvalidAccountId,
+    InvalidUsername,
+    DuplicateAccountId,
+    DuplicateUsername,
+    MissingOwner,
+    UnknownOwner,
+    OwnerNotAdmin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageError(pub(crate) StoreFileError);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredDocument {
+    version: u64,
+    mode: StoredMode,
+    owner_account_id: Option<String>,
+    accounts: Vec<StoredAccount>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredAccount {
+    id: String,
+    username: String,
+    role: StoredRole,
+    password_hash: String,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum StoredMode {
+    Off,
+    On,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum StoredRole {
+    Admin,
+    User,
+}
+
+impl AccountId {
+    fn generate() -> AccountId {
+        AccountId(Uuid::new_v4().simple().to_string())
+    }
+
+    fn parse(value: &str) -> Option<AccountId> {
+        let valid = value.len() == ID_LENGTH
+            && value
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        valid.then(|| AccountId(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AccountSummary {
+    pub fn id(&self) -> &AccountId {
+        &self.id
+    }
+
+    pub fn username(&self) -> &Username {
+        &self.username
+    }
+
+    pub fn role(&self) -> AccountRole {
+        self.role
+    }
+}
+
+impl AccountState {
+    pub fn mode(&self) -> MultiUserMode {
+        self.mode
+    }
+
+    pub fn owner(&self) -> Option<&AccountId> {
+        self.owner.as_ref()
+    }
+
+    pub fn accounts(&self) -> &[AccountSummary] {
+        &self.accounts
+    }
+}
+
+impl AccountStore {
+    pub fn new(path: PathBuf) -> Result<AccountStore, AccountStoreError> {
+        Ok(AccountStore {
+            file: StoreFile::new(path)?,
+        })
+    }
+
+    pub fn state(&self) -> Result<AccountState, AccountStoreError> {
+        decode(self.file.read()?)
+    }
+
+    pub fn bootstrap_first_admin(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<AccountSummary, AccountStoreError> {
+        self.create_first_admin(NewAdmin::prepare(username, password)?)
+    }
+
+    pub(crate) fn create_first_admin(
+        &self,
+        admin: NewAdmin,
+    ) -> Result<AccountSummary, AccountStoreError> {
+        self.file.update(|current| {
+            if decode(current)?.owner.is_some() {
+                return Err(AccountStoreError::AlreadyInitialized);
+            }
+            let document = first_admin_document(&admin)?;
+            decode(Some(document.clone()))?;
+            Ok(document)
+        })?;
+        Ok(admin.summary)
+    }
+}
+
+impl NewAdmin {
+    pub(crate) fn prepare(username: &str, password: &str) -> Result<NewAdmin, AccountStoreError> {
+        let username = Username::parse(username).map_err(AccountStoreError::Username)?;
+        let password_hash = hash_password(password).map_err(AccountStoreError::Password)?;
+        Ok(NewAdmin {
+            summary: AccountSummary {
+                id: AccountId::generate(),
+                username,
+                role: AccountRole::Admin,
+            },
+            password_hash,
+        })
+    }
+}
+
+impl StoredMode {
+    fn mode(self) -> MultiUserMode {
+        match self {
+            StoredMode::Off => MultiUserMode::Off,
+            StoredMode::On => MultiUserMode::On,
+        }
+    }
+}
+
+impl StoredRole {
+    fn role(self) -> AccountRole {
+        match self {
+            StoredRole::Admin => AccountRole::Admin,
+            StoredRole::User => AccountRole::User,
+        }
+    }
+}
+
+fn first_admin_document(admin: &NewAdmin) -> Result<Value, AccountStoreError> {
+    let document = StoredDocument {
+        version: VERSION,
+        mode: StoredMode::On,
+        owner_account_id: Some(admin.summary.id.0.clone()),
+        accounts: vec![StoredAccount {
+            id: admin.summary.id.0.clone(),
+            username: admin.summary.username.as_str().to_owned(),
+            role: StoredRole::Admin,
+            password_hash: admin.password_hash.clone(),
+        }],
+    };
+    serde_json::to_value(document).map_err(|_| StoreFileError::Encoding.into())
+}
+
+fn decode(document: Option<Value>) -> Result<AccountState, AccountStoreError> {
+    let Some(document) = document else {
+        return Ok(AccountState {
+            mode: MultiUserMode::Off,
+            owner: None,
+            accounts: Vec::new(),
+        });
+    };
+    match document.get("version").and_then(Value::as_u64) {
+        Some(VERSION) => {}
+        Some(_) => return Err(AccountStoreError::UnsupportedVersion),
+        None => return Err(AccountStoreError::Malformed),
+    }
+    let document: StoredDocument =
+        serde_json::from_value(document).map_err(|_| AccountStoreError::Malformed)?;
+    validate(document).map_err(AccountStoreError::Inconsistent)
+}
+
+fn validate(document: StoredDocument) -> Result<AccountState, Inconsistency> {
+    let mut ids = HashSet::new();
+    let mut keys = HashSet::new();
+    let mut accounts = Vec::with_capacity(document.accounts.len());
+    for account in document.accounts {
+        let id = AccountId::parse(&account.id).ok_or(Inconsistency::InvalidAccountId)?;
+        let username =
+            Username::parse(&account.username).map_err(|_| Inconsistency::InvalidUsername)?;
+        if !ids.insert(account.id) {
+            return Err(Inconsistency::DuplicateAccountId);
+        }
+        if !keys.insert(username.key().to_owned()) {
+            return Err(Inconsistency::DuplicateUsername);
+        }
+        accounts.push(AccountSummary {
+            id,
+            username,
+            role: account.role.role(),
+        });
+    }
+    let mode = document.mode.mode();
+    let owner = match document.owner_account_id {
+        Some(owner) => {
+            let owner = AccountId::parse(&owner).ok_or(Inconsistency::InvalidAccountId)?;
+            let account = accounts
+                .iter()
+                .find(|account| account.id == owner)
+                .ok_or(Inconsistency::UnknownOwner)?;
+            if account.role != AccountRole::Admin {
+                return Err(Inconsistency::OwnerNotAdmin);
+            }
+            Some(owner)
+        }
+        None if mode == MultiUserMode::On || !accounts.is_empty() => {
+            return Err(Inconsistency::MissingOwner);
+        }
+        None => None,
+    };
+    Ok(AccountState {
+        mode,
+        owner,
+        accounts,
+    })
+}
+
+impl From<StoreFileError> for AccountStoreError {
+    fn from(error: StoreFileError) -> AccountStoreError {
+        match error {
+            StoreFileError::Corrupt => AccountStoreError::Malformed,
+            StoreFileError::Unsynced(kind) => AccountStoreError::Unsynced(kind),
+            error => AccountStoreError::Storage(StorageError(error)),
+        }
+    }
+}
+
+impl fmt::Display for AccountStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AccountStoreError::Username(error) => fmt::Display::fmt(error, f),
+            AccountStoreError::Password(error) => fmt::Display::fmt(error, f),
+            AccountStoreError::AlreadyInitialized => {
+                f.write_str("multi-user accounts are already initialized")
+            }
+            AccountStoreError::UnsupportedVersion => {
+                f.write_str("account store version is not supported")
+            }
+            AccountStoreError::Malformed => f.write_str("account store file is malformed"),
+            AccountStoreError::Inconsistent(problem) => {
+                write!(f, "account store is inconsistent: {problem}")
+            }
+            AccountStoreError::Storage(error) => fmt::Display::fmt(error, f),
+            AccountStoreError::Unsynced(kind) => {
+                fmt::Display::fmt(&StoreFileError::Unsynced(*kind), f)
+            }
+        }
+    }
+}
+
+impl std::error::Error for AccountStoreError {}
+
+impl fmt::Display for Inconsistency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Inconsistency::InvalidAccountId => "an account id is invalid",
+            Inconsistency::InvalidUsername => "an account username is invalid",
+            Inconsistency::DuplicateAccountId => "account ids are not unique",
+            Inconsistency::DuplicateUsername => "account usernames are not unique",
+            Inconsistency::MissingOwner => "the owner account is missing",
+            Inconsistency::UnknownOwner => "the owner account does not exist",
+            Inconsistency::OwnerNotAdmin => "the owner account is not an admin",
+        })
+    }
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for StorageError {}
