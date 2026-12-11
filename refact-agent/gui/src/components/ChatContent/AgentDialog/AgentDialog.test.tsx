@@ -5,6 +5,7 @@ import { render, screen, within } from "../../../utils/test-utils";
 import { Avatar } from "../../ui";
 import avatarStyles from "../../ui/Avatar/Avatar.module.css";
 import badgeStyles from "../../ui/Badge/Badge.module.css";
+import iconStyles from "../../ui/Icon/Icon.module.css";
 import {
   AgentDialog,
   type AgentDialogCardProps,
@@ -112,6 +113,29 @@ function artIn(element: HTMLElement): string[] {
     if (art === null) throw new Error("expected avatar art");
     return art.outerHTML;
   });
+}
+
+function tonesOf(badge: Element): string[] {
+  return [
+    badgeStyles.default,
+    badgeStyles.accent,
+    badgeStyles.success,
+    badgeStyles.warning,
+    badgeStyles.danger,
+    badgeStyles.muted,
+  ].filter((tone) => badge.classList.contains(tone));
+}
+
+function statusBadgesIn(list: HTMLElement): HTMLElement[] {
+  return within(list)
+    .getAllByRole("listitem")
+    .map((item) => {
+      const badges = item.querySelectorAll<HTMLElement>(
+        `.${badgeStyles.badge}`,
+      );
+      expect(badges).toHaveLength(1);
+      return badges[0];
+    });
 }
 
 function follows(first: Node, second: Node): boolean {
@@ -282,6 +306,113 @@ describe("AgentDialog card", () => {
     for (const item of items) {
       expect(avatarsIn(item)).toHaveLength(0);
       expect(item.querySelector(`.${badgeStyles.badge}`)).toBeNull();
+    }
+  });
+
+  it("keeps row statuses muted unless a tone is given and infers none from row text", () => {
+    const list = renderCard({
+      rows: [
+        ...agents,
+        {
+          id: "chat-3",
+          name: "Done",
+          secondary: "approved · succeeded",
+          status: "Done",
+        },
+        {
+          id: "chat-4",
+          name: "rush-71",
+          secondary: "Needs approval",
+          status: "Needs approval",
+          statusTone: null,
+          statusCheck: false,
+        },
+      ],
+    });
+    const badges = statusBadgesIn(list);
+    expect(badges.map((badge) => badge.textContent)).toEqual([
+      "running",
+      "needs_input",
+      "Done",
+      "Needs approval",
+    ]);
+    for (const badge of badges) {
+      expect(tonesOf(badge)).toEqual([badgeStyles.muted]);
+      expect(badge.querySelector("svg")).toBeNull();
+    }
+  });
+
+  it("shows a row status in its given tone with a decorative check only when asked", () => {
+    const list = renderCard({
+      rows: [
+        {
+          id: "T-3",
+          name: "T-3",
+          status: "Done",
+          statusTone: "success",
+          statusCheck: true,
+        },
+        { id: "T-4", name: "T-4", status: "Running", statusTone: "warning" },
+        {
+          id: "T-5",
+          name: "T-5",
+          status: "Needs approval",
+          statusTone: "warning",
+          statusCheck: false,
+        },
+        { id: "T-6", name: "T-6", status: "Cancelled", statusTone: "muted" },
+      ],
+    });
+    const [done, running, approval, cancelled] = statusBadgesIn(list);
+    expect(tonesOf(done)).toEqual([badgeStyles.success]);
+    expect(tonesOf(running)).toEqual([badgeStyles.warning]);
+    expect(tonesOf(approval)).toEqual([badgeStyles.warning]);
+    expect(tonesOf(cancelled)).toEqual([badgeStyles.muted]);
+    const checks = Array.from(list.querySelectorAll("svg"));
+    expect(checks).toHaveLength(1);
+    expect(done.firstChild).toBe(checks[0]);
+    expect(checks[0]).toHaveClass("lucide-check", iconStyles["tone-success"]);
+    expect(checks[0]).toHaveAttribute("aria-hidden", "true");
+    expect(done.textContent).toBe("Done");
+    expect(
+      within(list)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual(["T-3Done", "T-4Running", "T-5Needs approval", "T-6Cancelled"]);
+    expect(screen.queryByRole("img")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
+  it("draws no status badge or check when the status is absent", () => {
+    const list = renderCard({
+      rows: [
+        { id: "T-7", name: "T-7", statusTone: "success", statusCheck: true },
+        {
+          id: "T-8",
+          name: "T-8",
+          status: null,
+          statusTone: "warning",
+          statusCheck: true,
+        },
+        {
+          id: "T-9",
+          name: "T-9",
+          status: "  ",
+          statusTone: "success",
+          statusCheck: true,
+        },
+      ],
+    });
+    const items = within(list).getAllByRole("listitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "T-7",
+      "T-8",
+      "T-9",
+    ]);
+    for (const item of items) {
+      expect(item.querySelector(`.${badgeStyles.badge}`)).toBeNull();
+      expect(item.querySelector("svg")).toBeNull();
     }
   });
 

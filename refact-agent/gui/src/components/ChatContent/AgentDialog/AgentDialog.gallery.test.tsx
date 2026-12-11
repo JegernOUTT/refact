@@ -4,8 +4,13 @@ import { render, within } from "../../../utils/test-utils";
 import { Avatar } from "../../ui";
 import avatarStyles from "../../ui/Avatar/Avatar.module.css";
 import badgeStyles from "../../ui/Badge/Badge.module.css";
+import iconStyles from "../../ui/Icon/Icon.module.css";
 import listRowStyles from "../../ui/ListRow/ListRow.module.css";
-import { AgentDialog, type AgentDialogProps } from "./AgentDialog";
+import {
+  AgentDialog,
+  type AgentDialogCardRow,
+  type AgentDialogProps,
+} from "./AgentDialog";
 import dialogStyles from "./AgentDialog.module.css";
 import bubbleStyles from "./AgentDialogBubble.module.css";
 import {
@@ -414,7 +419,6 @@ const gallery: CaseExpectation[] = [
         },
       ]),
     ],
-    unrendered: ["warn tone on the Running badge"],
   },
   {
     id: "agent_list",
@@ -435,10 +439,6 @@ const gallery: CaseExpectation[] = [
           avatar: "lark-55",
         },
       ]),
-    ],
-    unrendered: [
-      "success tone on the Done badge",
-      "check icon on the Done badge",
     ],
   },
   {
@@ -461,7 +461,6 @@ const gallery: CaseExpectation[] = [
         },
       ]),
     ],
-    unrendered: ["warn tone on the Question badge"],
   },
   {
     id: "agent_mailbox",
@@ -582,10 +581,6 @@ const gallery: CaseExpectation[] = [
       ]),
     ],
     unrendered: [
-      "success tone on the Done badge",
-      "check icon on the Done badge",
-      "warn tone on the Running badge",
-      "warn tone on the Needs approval badge",
       "avatar seeded by lark-55",
       "avatar seeded by vale-38",
       "avatar seeded by rush-71",
@@ -770,6 +765,22 @@ const toneClass: Record<Tone, string> = {
   success: badgeStyles.success,
 };
 
+const iconToneClass: Record<Tone, string> = {
+  accent: iconStyles["tone-accent"],
+  muted: iconStyles["tone-muted"],
+  warn: iconStyles["tone-warning"],
+  success: iconStyles["tone-success"],
+};
+
+const badgeTones = [
+  badgeStyles.default,
+  badgeStyles.accent,
+  badgeStyles.success,
+  badgeStyles.warning,
+  badgeStyles.danger,
+  badgeStyles.muted,
+];
+
 function galleryCase(id: string): AgentDialogGalleryCase {
   const found = agentDialogGalleryCases.find((entry) => entry.id === id);
   if (found === undefined) throw new Error(`missing gallery case ${id}`);
@@ -929,6 +940,24 @@ function expectNote(
   });
 }
 
+function expectRowStatus(
+  badge: Element,
+  expected: NonNullable<RowExpectation["status"]>,
+) {
+  expect(badge).toBeVisible();
+  expect(badgeTones.filter((tone) => badge.classList.contains(tone))).toEqual([
+    toneClass[expected.tone],
+  ]);
+  const icons = Array.from(badge.querySelectorAll("svg"));
+  expect(icons).toHaveLength(expected.check === true ? 1 : 0);
+  if (expected.check === true) {
+    expect(icons[0]).toHaveClass("lucide-check", iconToneClass[expected.tone]);
+    expect(icons[0]).toHaveAttribute("aria-hidden", "true");
+    expect(badge.firstChild).toBe(icons[0]);
+  }
+  expect(badge.textContent).toBe(expected.text);
+}
+
 function expectRow(
   item: HTMLElement,
   expected: RowExpectation,
@@ -945,15 +974,7 @@ function expectRow(
     expected.status === undefined ? [] : [expected.status.text],
   );
   if (expected.status !== undefined) {
-    expectTone(badges[0], expected.status.text, expected.status.tone, limits);
-    if (
-      expected.status.check === true &&
-      badges[0].querySelector("svg.lucide-check") === null
-    ) {
-      expect(limits).toContain(
-        `check icon on the ${expected.status.text} badge`,
-      );
-    }
+    expectRowStatus(badges[0], expected.status);
   }
   const avatars = item.querySelectorAll(`.${avatarStyles.avatar}`);
   expect(avatars).toHaveLength(expected.avatar === undefined ? 0 : 1);
@@ -1365,6 +1386,108 @@ describe("AgentDialog gallery checks", () => {
         },
       ]),
     ).toThrow();
+  });
+
+  it.each<[string, number, Partial<AgentDialogCardRow>]>([
+    ["Done in the warning tone", 0, { statusTone: "warning" }],
+    ["Done in the default muted tone", 0, { statusTone: null }],
+    ["Done without its check", 0, { statusCheck: false }],
+    ["Running in the muted tone", 1, { statusTone: "muted" }],
+    ["Running with a check", 1, { statusCheck: true }],
+    ["Needs approval in the default muted tone", 2, { statusTone: undefined }],
+    ["Needs approval in the success tone", 2, { statusTone: "success" }],
+  ])("rejects a check_agents row showing %s", (_case, index, change) => {
+    const dialog = cardOf("check_agents");
+    expect(
+      checks("check_agents", [
+        {
+          ...dialog,
+          rows: dialog.rows.map((row, at) =>
+            at === index ? { ...row, ...change } : row,
+          ),
+        },
+      ]),
+    ).toThrow();
+  });
+
+  it.each([
+    ["agent_status", 0, badgeStyles.warning],
+    ["agent_list", 1, badgeStyles.muted],
+    ["agents_overview", 0, badgeStyles.warning],
+    ["agents_overview", 1, badgeStyles.muted],
+  ])("rejects an accent badge substituted on %s row %i", (id, index, tone) => {
+    const container = renderDialogs(id, galleryCase(id).dialogs);
+    const badge = within(container)
+      .getAllByRole("listitem")
+      [index].querySelector(`.${badgeStyles.badge}`);
+    expect(badge).toHaveClass(tone);
+    badge?.classList.replace(tone, badgeStyles.accent);
+    expect(() =>
+      expectCase(container, galleryCase(id), expectationFor(id)),
+    ).toThrow();
+  });
+
+  it("rejects an accent tone added beside the approved row tone", () => {
+    const container = renderDialogs(
+      "agent_status",
+      galleryCase("agent_status").dialogs,
+    );
+    const badge = within(container)
+      .getByRole("listitem")
+      .querySelector(`.${badgeStyles.badge}`);
+    expect(badge).toHaveClass(badgeStyles.warning);
+    badge?.classList.add(badgeStyles.accent);
+    expect(() =>
+      expectCase(
+        container,
+        galleryCase("agent_status"),
+        expectationFor("agent_status"),
+      ),
+    ).toThrow();
+  });
+
+  it("rejects a wrong row tone even when the mismatch is recorded", () => {
+    const dialog = cardOf("agent_status");
+    const limits = ["warn tone on the Running badge"];
+    expect(
+      checks(
+        "agent_status",
+        [
+          {
+            ...dialog,
+            rows: dialog.rows.map((row) => ({ ...row, statusTone: "muted" })),
+          },
+        ],
+        { unrendered: limits },
+        { unrendered: limits },
+      ),
+    ).toThrow();
+  });
+
+  it("rejects a Done check that is not decorative or not in the Done tone", () => {
+    for (const change of [
+      (icon: Element) => icon.removeAttribute("aria-hidden"),
+      (icon: Element) =>
+        icon.classList.replace(
+          iconStyles["tone-success"],
+          iconStyles["tone-muted"],
+        ),
+    ]) {
+      const container = renderDialogs(
+        "agent_list",
+        galleryCase("agent_list").dialogs,
+      );
+      const icon = container.querySelector("svg.lucide-check");
+      expect(icon).not.toBeNull();
+      if (icon !== null) change(icon);
+      expect(() =>
+        expectCase(
+          container,
+          galleryCase("agent_list"),
+          expectationFor("agent_list"),
+        ),
+      ).toThrow();
+    }
   });
 
   it("rejects a card whose visible heading is hidden while the list keeps its name", () => {

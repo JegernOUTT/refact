@@ -1,5 +1,5 @@
 import React, { useId } from "react";
-import { Bot, type LucideIcon } from "lucide-react";
+import { Bot, Check, type LucideIcon } from "lucide-react";
 import { Container } from "@radix-ui/themes";
 import { Avatar, Badge, Icon, ListRow } from "../../ui";
 import { MessageWrapper } from "../MessageFooter";
@@ -16,11 +16,15 @@ export type AgentDialogNoteProps = {
   via?: string | null;
 };
 
+export type AgentDialogStatusTone = "muted" | "warning" | "success";
+
 export type AgentDialogCardRow = {
   id: string;
   name: string | null;
   secondary?: string | null;
   status?: string | null;
+  statusTone?: AgentDialogStatusTone | null;
+  statusCheck?: boolean;
   avatar?: boolean;
 };
 
@@ -59,6 +63,7 @@ const CardRow: React.FC<{ row: AgentDialogCardRow }> = ({ row }) => {
   const name = nonBlank(row.name) ?? row.id;
   const secondary = nonBlank(row.secondary);
   const status = nonBlank(row.status);
+  const tone = row.statusTone ?? "muted";
   return (
     <li className={styles.item}>
       <ListRow
@@ -71,7 +76,10 @@ const CardRow: React.FC<{ row: AgentDialogCardRow }> = ({ row }) => {
         subtitle={secondary ?? undefined}
         trailing={
           status === null ? undefined : (
-            <Badge tone="muted" size="xs">
+            <Badge tone={tone} size="xs">
+              {row.statusCheck === true ? (
+                <Icon icon={Check} size="sm" tone={tone} />
+              ) : null}
               {status}
             </Badge>
           )

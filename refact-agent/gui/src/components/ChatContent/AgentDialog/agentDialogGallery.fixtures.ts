@@ -9,7 +9,11 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import type { AgentDialogCardRow, AgentDialogProps } from "./AgentDialog";
+import type {
+  AgentDialogCardRow,
+  AgentDialogProps,
+  AgentDialogStatusTone,
+} from "./AgentDialog";
 import type { AgentDialogParty } from "./AgentDialogBubble";
 
 export type AgentDialogGalleryFamily = "agent" | "task-board" | "chat-mail";
@@ -91,12 +95,27 @@ function card(
   return { variant: "card", heading, via, rows };
 }
 
+type RowStatus = Pick<
+  AgentDialogCardRow,
+  "status" | "statusTone" | "statusCheck"
+>;
+
+function statusBadge(state: "running" | "done"): RowStatus {
+  return state === "running"
+    ? { status: "Running", statusTone: "warning" }
+    : { status: "Done", statusTone: "success", statusCheck: true };
+}
+
+function badge(status: string, statusTone: AgentDialogStatusTone): RowStatus {
+  return { status, statusTone };
+}
+
 function agentRow(
   name: string,
   secondary: string,
-  status: string,
+  status: RowStatus,
 ): AgentDialogCardRow {
-  return { id: `chat-${name}`, name, secondary, status, avatar: true };
+  return { id: `chat-${name}`, name, secondary, ...status, avatar: true };
 }
 
 export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
@@ -428,12 +447,12 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         agentRow(
           "otter-41",
           "Running cargo test rate_limit · 2 min",
-          "Running",
+          statusBadge("running"),
         ),
       ]),
     ],
     missingControls: [],
-    unrendered: ["warn tone on the Running badge"],
+    unrendered: [],
   },
   {
     id: "agent_list",
@@ -442,15 +461,16 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
     shape: "card",
     dialogs: [
       card("Subagents of fern-27", "agent_list", [
-        agentRow("otter-41", "Write tests for RateLimiter", "Done"),
-        agentRow("lark-55", "Draft the docs page", "Cancelled"),
+        agentRow(
+          "otter-41",
+          "Write tests for RateLimiter",
+          statusBadge("done"),
+        ),
+        agentRow("lark-55", "Draft the docs page", badge("Cancelled", "muted")),
       ]),
     ],
     missingControls: [],
-    unrendered: [
-      "success tone on the Done badge",
-      "check icon on the Done badge",
-    ],
+    unrendered: [],
   },
   {
     id: "agents_overview",
@@ -462,17 +482,17 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
         agentRow(
           "otter-41",
           "1 open question: “Should unauthenticated health checks…”",
-          "Question",
+          badge("Question", "warning"),
         ),
         agentRow(
           "heron-14",
           "Peer of iris-22 · may mail otter-41 for 1 h",
-          "Peer",
+          badge("Peer", "muted"),
         ),
       ]),
     ],
     missingControls: [],
-    unrendered: ["warn tone on the Question badge"],
+    unrendered: [],
   },
   {
     id: "agent_mailbox",
@@ -588,31 +608,27 @@ export const agentDialogGalleryCases: readonly AgentDialogGalleryCase[] = [
           id: "T-3",
           name: "T-3 · lark-55",
           secondary: "Users page",
-          status: "Done",
+          ...statusBadge("done"),
           avatar: true,
         },
         {
           id: "T-4",
           name: "T-4 · vale-38",
           secondary: "Share button in chats",
-          status: "Running",
+          ...statusBadge("running"),
           avatar: true,
         },
         {
           id: "T-5",
           name: "T-5 · rush-71",
           secondary: "Password storage",
-          status: "Needs approval",
+          ...badge("Needs approval", "warning"),
           avatar: true,
         },
       ]),
     ],
     missingControls: [],
     unrendered: [
-      "success tone on the Done badge",
-      "check icon on the Done badge",
-      "warn tone on the Running badge",
-      "warn tone on the Needs approval badge",
       "avatar seeded by lark-55",
       "avatar seeded by vale-38",
       "avatar seeded by rush-71",
