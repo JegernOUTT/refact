@@ -50,7 +50,8 @@ async def test_abort_command(chat):
 
 
 async def test_draft_send_dispatches_during_unrelated_model_discovery(tmp_path):
-    refresh_entered, refresh_release = asyncio.Event(), asyncio.Event()
+    refresh_entered = asyncio.get_running_loop().create_future()
+    refresh_release = asyncio.Event()
     dispatched = asyncio.Queue()
     prompt = "Send during unrelated model discovery"
     fresh_prompt = "First Send during unrelated model discovery"
@@ -65,7 +66,8 @@ async def test_draft_send_dispatches_during_unrelated_model_discovery(tmp_path):
 
     class HeldDiscovery(StubProvider):
         async def models(self, request):
-            refresh_entered.set()
+            if not refresh_entered.done():
+                refresh_entered.set_result(request.transport)
             await refresh_release.wait()
             return await super().models(request)
 
@@ -74,6 +76,7 @@ async def test_draft_send_dispatches_during_unrelated_model_discovery(tmp_path):
     provider = RecordingProvider(workspace / "release", workspace / "counter", tool_call=False)
     discovery = HeldDiscovery(workspace / "release", workspace / "counter", tool_call=False)
     engine = None
+    passed = False
     try:
         await provider.start()
         await discovery.start()
@@ -97,16 +100,19 @@ async def test_draft_send_dispatches_during_unrelated_model_discovery(tmp_path):
                 "base_provider: vllm\nenabled: true\nenabled_models: [foreground-smoke]\n"
                 f"endpoint: http://127.0.0.1:{discovery.port}\n"
             )
-            # The discovery request cannot start before the config is published.
-            # Its five-second fallback must not explain a successful dispatch.
+            # File watching and discovery startup are fixture setup, not part of
+            # the dispatch window. Require the same request to still be held at
+            # both handoffs so a discovery timeout cannot explain dispatch.
+            pending.replace(pending.with_suffix(""))
+            discovery_transport = await asyncio.wait_for(refresh_entered, timeout=4)
+            assert discovery_transport is not None and not discovery_transport.is_closing()
             async with asyncio.timeout(4):
-                pending.replace(pending.with_suffix(""))
-                await refresh_entered.wait()
                 status, receipt = await post_chat_command(
                     client, origin, chat_id, send_command(prompt, draft_settings_token=token),
                 )
                 assert status == 202 and receipt["status"] == "queued", (status, receipt)
                 wire = await dispatched.get()
+                assert not discovery_transport.is_closing(), "discovery closed before draft dispatch"
                 async with client.post(origin + "/v1/chats", json={
                     "client_request_id": uuid.uuid4().hex,
                     "title": "Fresh chat during model discovery",
@@ -122,6 +128,7 @@ async def test_draft_send_dispatches_during_unrelated_model_discovery(tmp_path):
                 )
                 assert status == 202 and receipt["status"] == "queued", (status, receipt)
                 fresh_wire = await dispatched.get()
+                assert not discovery_transport.is_closing(), "discovery closed before fresh chat dispatch"
             assert wire["model"].split("/")[-1] == "foreground-smoke", wire
             assert wire.get("max_tokens", wire.get("max_completion_tokens")) == 1024, wire
             assert any(row["role"] == "user" and prompt in str(row["content"])
@@ -132,11 +139,20 @@ async def test_draft_send_dispatches_during_unrelated_model_discovery(tmp_path):
             assert users.count(fresh_prompt) == 1, fresh_wire
             assert all(prompt not in content for content in users if content != fresh_prompt), fresh_wire
             assert not discovery.calls
+            passed = True
     finally:
         refresh_release.set()
         try:
             if engine is not None:
                 engine.stop()
+                log_path = getattr(engine, "log_path", None)
+                if not passed and log_path is not None and log_path.is_file():
+                    logs = Path(__file__).resolve().parents[3] / ".refact/verification/owned-chat-sessions"
+                    logs.mkdir(parents=True, exist_ok=True)
+                    # This engine uses only disposable config and loopback providers.
+                    with log_path.open("rb") as log:
+                        log.seek(max(0, log_path.stat().st_size - 64 * 1024))
+                        (logs / "draft-discovery.engine.log").write_bytes(log.read(64 * 1024))
         finally:
             await discovery.stop()
             await provider.stop()
