@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use headless_chrome::browser::transport::Transport;
@@ -180,13 +180,57 @@ impl CdpSession {
         target_id: Option<&str>,
     ) -> Result<Value, String> {
         let session_id = match target_id {
-            Some(target_id) => Some(self.attach(target_id)?),
+            Some(target_id) => Some(self.attach(target_id, None)?),
             None => None,
         };
         self.call(method, params, session_id.as_deref())
     }
 
-    fn attach(&self, target_id: &str) -> Result<String, String> {
+    /// Like [`Self::send`], with the attach and the command both finished by `deadline`.
+    ///
+    /// The bound is the transport's own per-command timeout, set to the time remaining before
+    /// each call, not a nested [`CommandDeadlineGuard`]: the transport attributes a timeout
+    /// under a shorter nested guard to the caller, so a command that was dispatched and then
+    /// timed out would no longer count as a transport failure with an unknown effect. A command
+    /// whose deadline has already passed is not dispatched.
+    ///
+    /// [`CommandDeadlineGuard`]: headless_chrome::browser::transport::CommandDeadlineGuard
+    pub fn send_before(
+        &self,
+        method: &str,
+        params: Option<&Value>,
+        target_id: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Value, String> {
+        let session_id = match target_id {
+            Some(target_id) => Some(self.attach(target_id, Some(deadline))?),
+            None => None,
+        };
+        self.call_before(method, params, session_id.as_deref(), Some(deadline))
+    }
+
+    fn call_before(
+        &self,
+        method: &str,
+        params: Option<&Value>,
+        session_id: Option<&str>,
+        deadline: Option<Instant>,
+    ) -> Result<Value, String> {
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "{method} not sent: its deadline passed before dispatch"
+                ));
+            }
+            self.transport
+                .set_default_command_timeout(remaining)
+                .map_err(|error| bounded_cdp_text(&error.to_string()))?;
+        }
+        self.call(method, params, session_id)
+    }
+
+    fn attach(&self, target_id: &str, deadline: Option<Instant>) -> Result<String, String> {
         if let Some(session_id) = self
             .attached_sessions
             .lock()
@@ -195,10 +239,11 @@ impl CdpSession {
         {
             return Ok(session_id.clone());
         }
-        let attached = self.call(
+        let attached = self.call_before(
             "Target.attachToTarget",
             Some(&json!({"targetId": target_id, "flatten": true})),
             None,
+            deadline,
         )?;
         let session_id = attached
             .get("sessionId")
@@ -357,6 +402,53 @@ mod tests {
             session.send("FutureDomain.next", None, None).unwrap(),
             Value::Null
         );
+        drop(session);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_bounded_send_that_times_out_after_dispatch_counts_as_a_transport_failure() {
+        use headless_chrome::browser::transport::{
+            CommandDeadlineGuard, transport_failures_on_this_thread,
+        };
+        use std::sync::mpsc;
+        let (release, wait) = mpsc::channel::<()>();
+        let (session, peer) = mock_session(move |mut ws| {
+            for expected in ["FutureDomain.bounded", "FutureDomain.nested"] {
+                assert_eq!(read_frame(&mut ws)["method"], expected);
+            }
+            let _ = wait.recv_timeout(Duration::from_secs(3));
+        });
+        // The controller's request deadline, much longer than the raw command's own bound.
+        let _request = CommandDeadlineGuard::new(Instant::now() + Duration::from_secs(300));
+        let before = transport_failures_on_this_thread();
+        let error = session
+            .send_before(
+                "FutureDomain.bounded",
+                None,
+                None,
+                Instant::now() + Duration::from_millis(200),
+            )
+            .unwrap_err();
+        assert!(error.contains("effect_unknown=true"), "{error}");
+        assert_eq!(
+            transport_failures_on_this_thread(),
+            before + 1,
+            "a dispatched command that timed out is a witnessed transport failure"
+        );
+        // The mechanism this replaces: a nested shorter guard makes the same timeout local.
+        // (100 ms stays below the per-command timeout the bounded send left on the session.)
+        let nested = CommandDeadlineGuard::new(Instant::now() + Duration::from_millis(100));
+        let error = session.send("FutureDomain.nested", None, None).unwrap_err();
+        drop(nested);
+        assert!(error.contains("effect_unknown=true"), "{error}");
+        assert_eq!(transport_failures_on_this_thread(), before + 1);
+        // An expired deadline is refused before anything is written.
+        let error = session
+            .send_before("FutureDomain.never", None, None, Instant::now())
+            .unwrap_err();
+        assert!(error.contains("not sent"), "{error}");
+        release.send(()).unwrap();
         drop(session);
         peer.join().unwrap();
     }

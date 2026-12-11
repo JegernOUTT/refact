@@ -1329,17 +1329,22 @@ impl BrowserRuntime {
         params: Option<&serde_json::Value>,
         target_id: Option<&str>,
     ) -> Result<serde_json::Value, String> {
-        // One deadline from gate admission through the session connection and the send: the
-        // transport refuses to dispatch once it has passed.
+        // One deadline bounds gate admission, the session connection, the attach and the send.
         let deadline = raw_cdp::command_deadline(
             headless_chrome::browser::transport::CommandDeadlineGuard::current_deadline(),
         );
-        let _deadline = headless_chrome::browser::transport::CommandDeadlineGuard::new(deadline);
         let _in_flight = raw_cdp::shared(deadline)?;
         raw_cdp::note(method);
         #[cfg(any(test, feature = "test-support"))]
         raw_cdp::test_support::at_raw_send();
-        self.cdp_session()?.send(method, params, target_id)
+        let session = {
+            // Opening the session dispatches nothing, so a guard may bound it.
+            let _connect = headless_chrome::browser::transport::CommandDeadlineGuard::new(deadline);
+            self.cdp_session()?
+        };
+        // Not under a nested guard: a dispatched command that then times out must stay a
+        // witnessed transport failure with an unknown effect, as without the bound.
+        session.send_before(method, params, target_id, deadline)
     }
 
     /// Records a chrome-tool device, kept in sync with its replay record.
@@ -2002,6 +2007,8 @@ impl BrowserRuntime {
         self.buffers.mask_passwords
     }
 
+    /// The raw session. Used only through [`cdp::CdpSession::send_before`], which sets its
+    /// per-command timeout before every call.
     fn cdp_session(&mut self) -> Result<Arc<cdp::CdpSession>, String> {
         if let Some(session) = &self.cdp_session {
             return Ok(session.clone());

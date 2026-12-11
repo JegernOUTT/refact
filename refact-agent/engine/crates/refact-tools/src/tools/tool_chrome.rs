@@ -2251,6 +2251,41 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn a_raw_command_that_times_out_after_dispatch_stops_the_batch_with_unknown_effect() {
+        let _scope = refact_browser::raw_cdp::test_support::poison_scope();
+        let session = LegacyDeviceSession::open("browser-raw-cdp-timeout", &[]).await;
+        let request = serde_json::from_value(json!({
+            "continue_on_error": true,
+            "page_context": "none",
+            "steps": [
+                // Delivered, then never answered within the raw command's 30 s bound.
+                {"action": "cdp_send", "method": "Runtime.evaluate",
+                 "params": {"expression": "new Promise(() => {})", "awaitPromise": true}},
+                {"action": "eval", "expression": "1 + 1"}
+            ]
+        }))
+        .unwrap();
+        let report = browser_controller::execute_request_for_actor(
+            session.runtime.clone(),
+            request,
+            &ImagePolicy::default(),
+            None,
+            false,
+        )
+        .await;
+        session.close().await;
+        let report = report.unwrap();
+        let recovery = report.recovery.clone().expect("the timeout is reported");
+        assert!(recovery.effect_unknown, "{report:?}");
+        assert!(!recovery.retry_safe, "{report:?}");
+        assert!(
+            report.steps[1].skipped,
+            "a dispatched command with an unknown effect stops the batch: {report:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
     async fn a_chat_reset_drops_the_replay_record_of_the_device_it_restored() {
         let _scope = refact_browser::raw_cdp::test_support::poison_scope();
         assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));

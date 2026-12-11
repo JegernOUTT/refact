@@ -63,16 +63,19 @@ pub fn command_deadline(inherited: Option<Instant>) -> Instant {
 
 struct GateState {
     shared: usize,
-    shared_waiting: usize,
     exclusive: bool,
     exclusive_waiting: usize,
+    /// Raw commands blocked at the gate; only tests observe it.
+    #[cfg(any(test, feature = "test-support"))]
+    shared_waiting: usize,
 }
 
 static GATE: Mutex<GateState> = Mutex::new(GateState {
     shared: 0,
-    shared_waiting: 0,
     exclusive: false,
     exclusive_waiting: 0,
+    #[cfg(any(test, feature = "test-support"))]
+    shared_waiting: 0,
 });
 static GATE_CHANGED: Condvar = Condvar::new();
 
@@ -122,35 +125,52 @@ impl Drop for ExclusiveGuard {
 
 /// Held by a raw command from [`note`] until it completes. A waiting reconnect goes first.
 pub fn shared(deadline: Instant) -> Result<SharedGuard, String> {
-    let mut state = gate();
-    state.shared_waiting += 1;
-    GATE_CHANGED.notify_all();
-    let admitted = wait_until(state, deadline, |state| {
-        state.exclusive || state.exclusive_waiting > 0
-    });
-    let (mut state, admitted) = match admitted {
-        Ok(state) => (state, true),
-        Err(state) => (state, false),
-    };
-    state.shared_waiting -= 1;
-    if !admitted {
-        drop(state);
+    let state = gate();
+    #[cfg(any(test, feature = "test-support"))]
+    let state = {
+        let mut state = state;
+        state.shared_waiting += 1;
         GATE_CHANGED.notify_all();
-        return Err(
-            "Raw CDP command not sent: a browser reconnect held the raw CDP gate past the deadline"
-                .to_string(),
-        );
+        state
+    };
+    let blocked = |state: &GateState| state.exclusive || state.exclusive_waiting > 0;
+    let admitted = wait_until(state, deadline, blocked);
+    #[cfg(any(test, feature = "test-support"))]
+    let admitted = admitted
+        .map(|mut state| {
+            state.shared_waiting -= 1;
+            state
+        })
+        .map_err(|mut state| {
+            state.shared_waiting -= 1;
+            state
+        });
+    match admitted {
+        Ok(mut state) => {
+            state.shared += 1;
+            Ok(SharedGuard(()))
+        }
+        Err(state) => {
+            let reason = if blocked(&state) {
+                "a browser reconnect held the raw CDP gate until its deadline"
+            } else {
+                "its deadline passed before it was admitted"
+            };
+            drop(state);
+            GATE_CHANGED.notify_all();
+            Err(format!("Raw CDP command not sent: {reason}"))
+        }
     }
-    state.shared += 1;
-    Ok(SharedGuard(()))
 }
 
 /// Held by reconnect from its device eligibility check through replay and verification.
 pub fn exclusive(deadline: Instant) -> Result<ExclusiveGuard, String> {
     let mut state = gate();
     state.exclusive_waiting += 1;
+    #[cfg(any(test, feature = "test-support"))]
     GATE_CHANGED.notify_all();
-    match wait_until(state, deadline, |state| state.exclusive || state.shared > 0) {
+    let blocked = |state: &GateState| state.exclusive || state.shared > 0;
+    match wait_until(state, deadline, blocked) {
         Ok(mut state) => {
             state.exclusive_waiting -= 1;
             state.exclusive = true;
@@ -158,9 +178,14 @@ pub fn exclusive(deadline: Instant) -> Result<ExclusiveGuard, String> {
         }
         Err(mut state) => {
             state.exclusive_waiting -= 1;
+            let reason = if blocked(&state) {
+                "raw CDP commands stayed in flight until the reconnect deadline"
+            } else {
+                "the reconnect deadline passed before the raw CDP gate was taken"
+            };
             drop(state);
             GATE_CHANGED.notify_all();
-            Err("raw CDP commands stayed in flight past the reconnect deadline".to_string())
+            Err(reason.to_string())
         }
     }
 }
