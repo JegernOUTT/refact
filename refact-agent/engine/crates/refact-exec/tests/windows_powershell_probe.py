@@ -8,6 +8,7 @@ baseline or qualified control exits nonzero; successful variants cannot mask
 it. Never log the inherited environment or raw child output.
 Pass --isolate to bisect add-backs of known Windows names (no full environment
 inheritance) and verify that one name explains all three workloads.
+Pass --cache to check the runner image's module-analysis cache setting.
 """
 
 import os
@@ -17,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 # Mirror refact-exec/src/env.rs and types.rs for a build-free runner diagnostic.
@@ -38,6 +40,8 @@ PROCESSOR_LEVEL PROCESSOR_REVISION PROGRAMW6432 PSMODULEPATH PUBLIC
 SESSIONNAME USERDOMAIN USERDOMAIN_ROAMINGPROFILE USERNAME""".split()
 TIMEOUT_SECONDS = 10
 REAP_SECONDS = 2
+COLD_MEASUREMENT_SECONDS = 45  # Observation only; does not replace the 10 s acceptance controls.
+CACHE_NAME = "PSMODULEANALYSISCACHEPATH"
 PREFIX = b"refact-probe:"
 
 
@@ -87,13 +91,13 @@ KNOWN_PHASES = {PREFIX + phase.encode(): phase for _, _, phases, _ in CASES for 
 VERSION = re.compile(rb"refact-probe:ps=([0-9]{1,5}(?:\.[0-9]{1,5}){1,3})")
 
 
-def run_child(argv, cwd, env):
+def run_child(argv, cwd, env, timeout=None):
     child = subprocess.Popen(
         argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     try:
-        stdout, stderr = child.communicate(timeout=TIMEOUT_SECONDS)
+        stdout, stderr = child.communicate(timeout=TIMEOUT_SECONDS if timeout is None else timeout)
     except subprocess.TimeoutExpired:
         child.kill()
         child.wait(timeout=REAP_SECONDS)
@@ -102,10 +106,11 @@ def run_child(argv, cwd, env):
     return "exited", child.returncode, stdout, stderr
 
 
-def run_case(exe, cwd, case, variant, env, flags=(), cache_path=None, expect_timeout=False):
+def run_case(exe, cwd, case, variant, env, flags=(), cache_path=None, expect_timeout=False, timeout=None):
     name, script, expected_phases, expected_output = case
+    start = time.monotonic()
     try:
-        state, code, stdout, stderr = run_child([exe, *flags, "-Command", script], cwd, env)
+        state, code, stdout, stderr = run_child([exe, *flags, "-Command", script], cwd, env, timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         # An infrastructure failure could leave a child alive. Do not run further cases.
         raise SystemExit(f"{name}/{variant}: launcher or reap failure ({type(exc).__name__})") from None
@@ -123,11 +128,12 @@ def run_case(exe, cwd, case, variant, env, flags=(), cache_path=None, expect_tim
     else:
         passed = state == "exited" and code == 0 and phases == expected_phases and is_windows_powershell and output_ok
     cache = "" if cache_path is None else f" cache-created={cache_path.is_file()}"
+    elapsed = round((time.monotonic() - start) * 1000)
     print(
         f"{name}/{variant}: pass={passed} state={state} code={code} "
         f"ps={','.join(versions) or '-'} phases={','.join(phases) or '-'} "
         f"output-ok={output_ok} bytes={len(stdout)}/{len(stderr)} "
-        f"expected={'timed-out' if expect_timeout else 'exited'}{cache}", flush=True,
+        f"expected={'timed-out' if expect_timeout else 'exited'} elapsed-ms={elapsed}{cache}", flush=True,
     )
     return passed
 
@@ -168,14 +174,59 @@ def isolate(exe, temp, cases, scrubbed):
     return 0 if all(added) and all(subtracted) else 1
 
 
+def probe_cache(exe, temp, cases, scrubbed):
+    configured = os.environ.get(CACHE_NAME)
+    if not configured:
+        raise SystemExit("The runner did not configure a PowerShell module analysis cache path.")
+    source = Path(configured)
+    print(f"configured-cache-exists={source.is_file()}", flush=True)
+    if not source.is_file():
+        raise SystemExit("The configured cache file is missing.")
+    copied = temp / "copied-cache"
+    # Never print the path or contents or modify the source from Python. The shell
+    # uses its normal cache behavior in the original-path control.
+    try:
+        with source.open("rb") as stream:
+            data = stream.read(32 * 1024 * 1024 + 1)
+        if len(data) > 32 * 1024 * 1024:
+            raise SystemExit("The configured cache exceeds the diagnostic copy bound.")
+        copied.write_bytes(data)
+    except OSError:
+        raise SystemExit("Failed to copy the configured cache for a local control.") from None
+    print(f"copied-cache-bytes={len(data)}", flush=True)
+    inherited_minus = {**os.environ, **DEFAULTS}
+    inherited_minus.pop(CACHE_NAME)
+    added = [
+        run_case(exe, cwd, case, "scrubbed-plus-configured-cache", {**scrubbed, CACHE_NAME: configured})
+        for case, cwd in cases
+    ]
+    removed = [
+        run_case(exe, cwd, case, "inherited-minus-configured-cache", inherited_minus, expect_timeout=True)
+        for case, cwd in cases
+    ]
+    copied_result = [
+        run_case(exe, cwd, case, "scrubbed-plus-copied-cache", {**scrubbed, CACHE_NAME: str(copied)})
+        for case, cwd in cases
+    ]
+    echo, cwd = cases[0]
+    fresh = temp / "generated-cache"
+    run_case(
+        exe, cwd, echo, "scrubbed-fresh-cache-measurement", {**scrubbed, CACHE_NAME: str(fresh)},
+        cache_path=fresh, timeout=COLD_MEASUREMENT_SECONDS,
+    )
+    if fresh.is_file():
+        run_case(exe, cwd, echo, "scrubbed-plus-generated-cache", {**scrubbed, CACHE_NAME: str(fresh)})
+    return 0 if all(added) and all(removed) and all(copied_result) else 1
+
+
 def main():
     if sys.platform != "win32":
         raise SystemExit("Run this diagnostic on native Windows PowerShell 5.1.")
     exe = shutil.which("powershell.exe")
     if exe is None:
         raise SystemExit("powershell.exe not found on the runner PATH.")
-    if sys.argv[1:] not in ([], ["--isolate"]):
-        raise SystemExit("Usage: python windows_powershell_probe.py [--isolate]")
+    if sys.argv[1:] not in ([], ["--isolate"], ["--cache"]):
+        raise SystemExit("Usage: python windows_powershell_probe.py [--isolate | --cache]")
     scrubbed = {name.upper(): os.environ[name] for name in ALLOWLIST if name in os.environ}
     scrubbed.update(DEFAULTS)
     with tempfile.TemporaryDirectory(prefix="refact-shell-phase-'") as tmp:
@@ -184,6 +235,8 @@ def main():
         cases = [(case, Path.cwd() if case[0] == "nested-workload" else temp) for case in CASES]
         if sys.argv[1:] == ["--isolate"]:
             return isolate(exe, temp, cases, scrubbed)
+        if sys.argv[1:] == ["--cache"]:
+            return probe_cache(exe, temp, cases, scrubbed)
         inherited = {**os.environ, **DEFAULTS}
         parent_module_path = os.environ.get("PSMODULEPATH")
         print(f"parent-module-path-present={parent_module_path is not None}", flush=True)
