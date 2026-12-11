@@ -19,6 +19,8 @@ const TITLE = "Create your admin account";
 const PASSWORD = "correct horse battery";
 const FAILURE =
   "Could not turn on multi-user mode. Check the username and password, then try again.";
+const RETARGETED =
+  "Nothing was sent because this page changed. Close this and try again.";
 const OWNER: UsersViewer = { kind: "owner", accountId: null };
 const initialHref = window.location.href;
 let submissions: Submission[] = [];
@@ -469,4 +471,176 @@ describe("FirstAdminDialog", () => {
       expect(submissions).toHaveLength(0);
     },
   );
+
+  it("keys the draft to the caller's setup identity and not to the suggestion", async () => {
+    const props = dialogProps({
+      setupIdentity: "engine-a",
+      suggestedUsername: "ada",
+    });
+    const { user, rerender } = render(<FirstAdminDialog {...props} />);
+    await fillDraft(user);
+    const password = getInput("Password");
+
+    rerender(<FirstAdminDialog {...props} suggestedUsername="bob" />);
+
+    expect(getInput("Password")).toBe(password);
+    expect(getInput("Username").value).toBe("grace");
+    expect(password.value).toBe(PASSWORD);
+    expect(password).toHaveAttribute("type", "text");
+
+    rerender(
+      <FirstAdminDialog
+        {...props}
+        setupIdentity="engine-b"
+        suggestedUsername="bob"
+      />,
+    );
+
+    expect(getInput("Password")).not.toBe(password);
+    expectFreshForm("bob");
+    expect(submissions).toHaveLength(0);
+  });
+
+  it.each([
+    ["/p/alpha/", "/p/beta/"],
+    ["/p/alpha/", "/"],
+    ["/", "/p/alpha/"],
+    ["/p/alpha/", "/p/alpha/nested/"],
+    ["/p/alpha/", "/p/alpha/users"],
+    ["/", "/settings/"],
+    ["/", "/index.html"],
+  ])(
+    "blocks the native post from %s after the page moved to %s without a rerender",
+    async (from, to) => {
+      window.history.pushState(null, "", from);
+      const props = dialogProps({ suggestedUsername: "ada" });
+      const { user } = render(<FirstAdminDialog {...props} />);
+      await fillDraft(user);
+      const submit = getSubmit();
+
+      window.history.replaceState(null, "", to);
+      await user.click(submit);
+
+      expect(submissions).toHaveLength(1);
+      expect(submissions[0].submitter).toBe(submit);
+      expect(submissions[0].preventedByForm).toBe(true);
+      expect(window.location.pathname).toBe(to);
+      expect(screen.queryByDisplayValue(PASSWORD)).not.toBeInTheDocument();
+      expect(screen.getByRole("alert").textContent).toBe(RETARGETED);
+      expectNoForm(RETARGETED);
+      expect(props.onOpenChange).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    "/p/other-project/v1/auth/enable",
+    "https://elsewhere.example/v1/auth/enable",
+  ])(
+    "blocks the native post when the form action was changed to %s",
+    async (action) => {
+      const props = dialogProps({ suggestedUsername: "ada" });
+      const { user } = render(<FirstAdminDialog {...props} />);
+      await fillDraft(user);
+
+      getForm().setAttribute("action", action);
+      await user.click(getSubmit());
+
+      expect(submissions).toHaveLength(1);
+      expect(submissions[0].preventedByForm).toBe(true);
+      expect(screen.queryByDisplayValue(PASSWORD)).not.toBeInTheDocument();
+      expectNoForm(RETARGETED);
+    },
+  );
+
+  it("blocks the native post at another mount even when the action still resolves to the captured endpoint", async () => {
+    window.history.pushState(null, "", "/p/alpha/");
+    const props = dialogProps({ suggestedUsername: "ada" });
+    const { user } = render(<FirstAdminDialog {...props} />);
+    await fillDraft(user);
+
+    getForm().setAttribute("action", "/p/alpha/v1/auth/enable");
+    window.history.replaceState(null, "", "/p/beta/");
+    await user.click(getSubmit());
+
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0].action).toBe(
+      `${window.location.origin}/p/alpha/v1/auth/enable`,
+    );
+    expect(submissions[0].preventedByForm).toBe(true);
+    expect(screen.queryByDisplayValue(PASSWORD)).not.toBeInTheDocument();
+    expectNoForm(RETARGETED);
+  });
+
+  it("keeps a same-mount submit native after only the query or hash changed", async () => {
+    window.history.pushState(null, "", "/p/demo-project/");
+    const props = dialogProps({ suggestedUsername: "ada" });
+    const { user } = render(<FirstAdminDialog {...props} />);
+    const submit = getSubmit();
+    await user.type(getInput("Password"), PASSWORD);
+
+    window.history.replaceState(
+      null,
+      "",
+      "/p/demo-project/?page=users#/settings",
+    );
+    await user.click(submit);
+
+    expect(submissions).toHaveLength(1);
+    const [submission] = submissions;
+    expect(submission.submitter).toBe(submit);
+    expect(submission.preventedByForm).toBe(false);
+    expect(submission.action).toBe(
+      `${window.location.origin}/p/demo-project/v1/auth/enable`,
+    );
+    expect(submission.entries).toEqual([
+      ["username", "ada"],
+      ["password", PASSWORD],
+    ]);
+    expect(getInput("Password").value).toBe(PASSWORD);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("keeps the blocked notice until the dialog closes, then starts fresh at the live mount", async () => {
+    window.history.pushState(null, "", "/p/alpha/");
+    const { user, rerender } = render(
+      <ControlledDialog
+        enablement="available"
+        suggestedUsername="ada"
+        viewer={OWNER}
+      />,
+    );
+    await fillDraft(user);
+
+    window.history.replaceState(null, "", "/p/beta/");
+    await user.click(getSubmit());
+    rerender(
+      <ControlledDialog
+        enablement="available"
+        suggestedUsername="bob"
+        viewer={OWNER}
+      />,
+    );
+
+    expectNoForm(RETARGETED);
+
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Set up multi-user mode" }),
+    );
+
+    expectFreshForm("bob");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    const submit = getSubmit();
+    await user.type(getInput("Password"), PASSWORD);
+    await user.click(submit);
+
+    expect(submissions).toHaveLength(2);
+    expect(submissions[0].preventedByForm).toBe(true);
+    expect(submissions[1].submitter).toBe(submit);
+    expect(submissions[1].preventedByForm).toBe(false);
+    expect(submissions[1].action).toBe(
+      `${window.location.origin}/p/beta/v1/auth/enable`,
+    );
+  });
 });

@@ -13,9 +13,12 @@ export interface FirstAdminDialogProps {
   onOpenChange: (open: boolean) => void;
   viewer: UsersViewer;
   enablement: FirstAdminEnablement;
+  setupIdentity?: string;
   suggestedUsername?: string;
   failed?: boolean;
 }
+
+const ENABLE_ACTION = "v1/auth/enable";
 
 function setupMount(pathname: string): string | null {
   return pathname === "/" || /^\/p\/[A-Za-z0-9_-]+\/$/.test(pathname)
@@ -23,14 +26,25 @@ function setupMount(pathname: string): string | null {
     : null;
 }
 
+function targetsMount(form: HTMLFormElement, mount: string): boolean {
+  return (
+    setupMount(window.location.pathname) === mount &&
+    form.action === `${window.location.origin}${mount}${ENABLE_ACTION}`
+  );
+}
+
 function EnableForm({
   formId,
+  mount,
   suggestedUsername,
   failed,
+  onRetarget,
 }: {
   formId: string;
+  mount: string;
   suggestedUsername?: string;
   failed: boolean;
+  onRetarget: () => void;
 }) {
   const usernameId = useId();
   const usernameHelpId = useId();
@@ -41,11 +55,17 @@ function EnableForm({
 
   return (
     <form
-      action="v1/auth/enable"
+      action={ENABLE_ACTION}
       className={styles.form}
       id={formId}
       method="post"
       noValidate
+      onSubmit={(event) => {
+        if (!targetsMount(event.currentTarget, mount)) {
+          event.preventDefault();
+          onRetarget();
+        }
+      }}
     >
       <div className={styles.field}>
         <label className={styles.label} htmlFor={usernameId}>
@@ -112,15 +132,24 @@ export const FirstAdminDialog: React.FC<FirstAdminDialogProps> = ({
   onOpenChange,
   viewer,
   enablement,
+  setupIdentity,
   suggestedUsername,
   failed = false,
 }) => {
   const formId = useId();
+  const [retargeted, setRetargeted] = useState(false);
+  if (retargeted && !open) {
+    setRetargeted(false);
+  }
   const mount = setupMount(window.location.pathname);
-  const context =
+  const target =
     viewer.kind === "owner" && enablement === "available" && mount !== null
-      ? JSON.stringify([mount, viewer.accountId])
+      ? {
+          mount,
+          key: JSON.stringify([setupIdentity ?? null, mount, viewer.accountId]),
+        }
       : null;
+  const form = retargeted ? null : target;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -130,7 +159,12 @@ export const FirstAdminDialog: React.FC<FirstAdminDialogProps> = ({
           Multi-user mode needs an admin. This browser signs in right away and
           stays signed in.
         </Dialog.Description>
-        {context === null ? (
+        {retargeted ? (
+          <p className={styles.notice} role="alert">
+            Nothing was sent because this page changed. Close this and try
+            again.
+          </p>
+        ) : form === null ? (
           <p className={styles.notice}>
             {viewer.kind === "owner"
               ? "Multi-user mode can’t be turned on here right now."
@@ -140,17 +174,17 @@ export const FirstAdminDialog: React.FC<FirstAdminDialogProps> = ({
           <EnableForm
             failed={failed}
             formId={formId}
-            key={context}
+            key={form.key}
+            mount={form.mount}
+            onRetarget={() => setRetargeted(true)}
             suggestedUsername={suggestedUsername}
           />
         )}
         <Dialog.Footer>
           <Dialog.Close asChild>
-            <Button variant="soft">
-              {context === null ? "Close" : "Cancel"}
-            </Button>
+            <Button variant="soft">{form === null ? "Close" : "Cancel"}</Button>
           </Dialog.Close>
-          {context === null ? null : (
+          {form === null ? null : (
             <Button form={formId} type="submit" variant="primary">
               Turn on and sign in
             </Button>
