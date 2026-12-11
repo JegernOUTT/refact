@@ -470,10 +470,7 @@ function ShareStep({ project, viewer, onResult }: StepProps) {
       </Button>
       <PublicLinkDialog
         authority={viewer.authority}
-        copyText={() => {
-          onResult("Preview only: nothing was copied to your clipboard.");
-          return Promise.resolve();
-        }}
+        copyText={null}
         createLink={createLink}
         onOpenChange={setOpen}
         open={open}

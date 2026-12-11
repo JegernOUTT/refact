@@ -37,7 +37,7 @@ export interface PublicLinkDialogProps {
   authority: PublicLinkAuthority | null;
   createLink: (request: PublicLinkRequest) => Promise<PublicLink>;
   revokeLink: (linkId: string) => Promise<void>;
-  copyText: (text: string) => Promise<void>;
+  copyText: ((text: string) => Promise<void>) | null;
 }
 
 type SessionProps = Omit<PublicLinkDialogProps, "open" | "onOpenChange">;
@@ -119,7 +119,7 @@ const PublicLinkSession: React.FC<SessionProps> = ({
   };
 
   const copy = async (url: string) => {
-    if (authority === null || pending !== null) return;
+    if (authority === null || pending !== null || copyText === null) return;
     setPending("copy");
     setNotice(null);
     try {
@@ -242,15 +242,22 @@ const PublicLinkSession: React.FC<SessionProps> = ({
                   value={link.url}
                 />
               </Field>
+              {copyText === null ? (
+                <p className={styles.text}>
+                  Copying is off here, so nothing goes to your clipboard.
+                </p>
+              ) : null}
               <div className={styles.actions}>
-                <Button
-                  disabled={pending !== null}
-                  leftIcon={Copy}
-                  onClick={() => void copy(link.url)}
-                  variant="soft"
-                >
-                  Copy link
-                </Button>
+                {copyText === null ? null : (
+                  <Button
+                    disabled={pending !== null}
+                    leftIcon={Copy}
+                    onClick={() => void copy(link.url)}
+                    variant="soft"
+                  >
+                    Copy link
+                  </Button>
+                )}
                 <Button
                   disabled={pending !== null}
                   leftIcon={Link2Off}

@@ -31,6 +31,7 @@ const CHAT_LIVE_CONFIRMATION =
   "I understand later edits and new replies will be visible";
 const REVOKED_TEXT =
   "Link revoked. Copies people already saved can't be taken back.";
+const COPY_OFF = "Copying is off here, so nothing goes to your clipboard.";
 
 type Deferred<T> = {
   promise: Promise<T>;
@@ -60,6 +61,7 @@ function serialize(value: unknown): string {
 type DialogInputs = {
   target: PublicLinkTarget;
   authority: PublicLinkAuthority | null;
+  canCopy: boolean;
 };
 
 function unsupportedAuthority(label: string, value: unknown) {
@@ -80,6 +82,7 @@ function setup(overrides: Partial<DialogInputs> = {}) {
   let inputs: DialogInputs = {
     target: { kind: "chat", id: "chat-1" },
     authority: "owner",
+    canCopy: true,
     ...overrides,
   };
   const createLink = vi.fn<(request: PublicLinkRequest) => Promise<PublicLink>>(
@@ -95,7 +98,7 @@ function setup(overrides: Partial<DialogInputs> = {}) {
   const currentDialog = () => (
     <PublicLinkDialog
       authority={inputs.authority}
-      copyText={copyText}
+      copyText={inputs.canCopy ? copyText : null}
       createLink={createLink}
       onOpenChange={onOpenChange}
       open
@@ -337,6 +340,52 @@ describe("PublicLinkDialog", () => {
     expect(within(dialog()).queryByRole("status")).toBeNull();
     expect(copyText).toHaveBeenCalledTimes(2);
     expect(linkField()).toHaveValue(LINK.url);
+  });
+
+  it("reports a copy only after copying succeeds", async () => {
+    const pendingCopy = deferred<undefined>();
+    const { user, copyText } = setup();
+    copyText.mockReturnValueOnce(pendingCopy.promise);
+    await user.click(createButton());
+    await screen.findByRole("textbox", { name: "Public link" });
+
+    await user.click(screen.getByRole("button", { name: "Copy link" }));
+
+    expect(copyText.mock.calls).toStrictEqual([[LINK.url]]);
+    expect(screen.getByRole("button", { name: "Copy link" })).toBeDisabled();
+    expect(within(dialog()).queryByRole("status")).toBeNull();
+    expect(dialog()).not.toHaveTextContent(/copied/i);
+
+    await act(async () => {
+      pendingCopy.resolve(undefined);
+      await pendingCopy.promise;
+    });
+
+    expect(within(dialog()).getByRole("status")).toHaveTextContent(
+      "Link copied.",
+    );
+    expect(within(dialog()).queryByRole("alert")).toBeNull();
+    expect(within(dialog()).queryByText(COPY_OFF)).toBeNull();
+  });
+
+  it("offers no copy action and says nothing is copied when copying is off", async () => {
+    const { user, revokeLink } = setup({ canCopy: false });
+
+    await user.click(createButton());
+
+    expect(
+      await screen.findByRole("textbox", { name: "Public link" }),
+    ).toHaveValue(LINK.url);
+    expect(buttonLabels()).toStrictEqual(["Revoke link", "Done"]);
+    expect(within(dialog()).getByText(COPY_OFF)).toBeInTheDocument();
+    expect(dialog()).not.toHaveTextContent(/copied/i);
+    expect(within(dialog()).queryByRole("status")).toBeNull();
+    expect(within(dialog()).queryByRole("alert")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Revoke link" }));
+
+    expect(await within(dialog()).findByText(REVOKED_TEXT)).toBeInTheDocument();
+    expect(revokeLink.mock.calls).toStrictEqual([[LINK.id]]);
   });
 
   it("shows no link or copy action when creating fails", async () => {

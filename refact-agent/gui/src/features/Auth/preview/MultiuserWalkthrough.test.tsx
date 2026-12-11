@@ -15,6 +15,7 @@ const NOT_PUBLIC =
 const AUDIENCE = "Anyone with the link, no sign-in";
 const NOT_MEMBER =
   "Not a member invite: whoever has the link can open it, and you can't limit it to named people.";
+const COPY_OFF = "Copying is off here, so nothing goes to your clipboard.";
 
 const initialHref = window.location.href;
 let submits: boolean[] = [];
@@ -674,7 +675,7 @@ describe("MultiuserWalkthrough", () => {
       within(dialog)
         .getAllByRole("button")
         .map((button) => button.textContent),
-    ).toEqual(["Copy link", "Revoke link", "Done"]);
+    ).toEqual(["Revoke link", "Done"]);
 
     await user.click(within(dialog).getByRole("button", { name: "Done" }));
     await waitFor(() => {
@@ -685,8 +686,11 @@ describe("MultiuserWalkthrough", () => {
     );
   });
 
-  it("only simulates copying and revoking the sample link", async () => {
-    const writeText = vi.spyOn(window.navigator.clipboard, "writeText");
+  it("leaves the clipboard alone and only simulates revoking the sample link", async () => {
+    const clipboardWrites = [
+      vi.spyOn(window.navigator.clipboard, "write"),
+      vi.spyOn(window.navigator.clipboard, "writeText"),
+    ];
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     const { user } = render(<MultiuserWalkthrough />);
     await user.click(step("Public link"));
@@ -695,24 +699,24 @@ describe("MultiuserWalkthrough", () => {
       within(shareDialog()).getByRole("button", { name: "Create link" }),
     );
 
-    await user.click(
-      within(shareDialog()).getByRole("button", { name: "Copy link" }),
-    );
-    expect(within(shareDialog()).getByRole("status")).toHaveTextContent(
-      "Link copied.",
-    );
+    expectSampleLink("chat", 1);
+    expect(within(shareDialog()).getByText(COPY_OFF)).toBeInTheDocument();
+    expect(
+      within(shareDialog()).queryByRole("button", { name: "Copy link" }),
+    ).toBeNull();
+    expect(shareDialog()).not.toHaveTextContent(/copied/i);
+    expect(within(shareDialog()).queryByRole("status")).toBeNull();
+    expect(within(shareDialog()).queryByRole("alert")).toBeNull();
     await user.click(
       within(shareDialog()).getByRole("button", { name: "Done" }),
     );
     await waitFor(() => {
       expect(screen.queryByRole("dialog")).toBeNull();
     });
-    expect(result()).toHaveTextContent(
-      "Preview only: nothing was copied to your clipboard.",
-    );
 
     await user.click(screen.getByRole("button", { name: "Share publicly…" }));
     expectSampleLink("chat", 1);
+    expect(within(shareDialog()).getByText(COPY_OFF)).toBeInTheDocument();
     await user.click(
       within(shareDialog()).getByRole("button", { name: "Revoke link" }),
     );
@@ -727,7 +731,7 @@ describe("MultiuserWalkthrough", () => {
     });
     expect(result()).toHaveTextContent("Preview only: nothing was revoked.");
 
-    expect(writeText).not.toHaveBeenCalled();
+    for (const spy of clipboardWrites) expect(spy).not.toHaveBeenCalled();
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(storedText()).not.toContain(".invalid");
   });
