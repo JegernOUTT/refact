@@ -402,6 +402,26 @@ pub(super) async fn wait_custody_lifecycle(
     lock_custody_lifecycle(path).await
 }
 
+/// Match the saved receiver's verified workspace against the prior authority. Only normalize
+/// equivalent Windows spellings; resolving the authorized path could follow a retargeted root.
+async fn authorized_saved_receiver_root(
+    app: &AppState,
+    path: &Path,
+    authorized_root: &Path,
+) -> Result<PathBuf, String> {
+    let root = crate::coordination::scope::restored_source_root(app, path)
+        .await
+        .filter(|root| root == dunce::simplified(authorized_root))
+        .ok_or("The saved receiver is outside the authorized project")?;
+    let canonical = tokio::fs::canonicalize(&root)
+        .await
+        .map_err(|_| "The authorized project is unavailable")?;
+    if dunce::simplified(&canonical) != root {
+        return Err("The authorized project changed".into());
+    }
+    Ok(canonical)
+}
+
 async fn adopt_for_saved_receiver_inner(
     app: &AppState,
     receiver: &Arc<tokio::sync::Mutex<ChatSession>>,
@@ -425,10 +445,7 @@ async fn adopt_for_saved_receiver_inner(
             session.thread.model.clone(),
         )
     };
-    let root = crate::coordination::scope::restored_source_root(app, &path)
-        .await
-        .filter(|root| root == authorized_root)
-        .ok_or("The saved receiver is outside the authorized project")?;
+    let root = authorized_saved_receiver_root(app, &path, authorized_root).await?;
     if crate::supervision::authority::chat_is_supervised(&chat_id)?
         || app
             .agents
@@ -441,9 +458,6 @@ async fn adopt_for_saved_receiver_inner(
         );
     }
     let destination = GoalDestination::receiver(&app.gcx, &requested_model).await?;
-    let root = tokio::fs::canonicalize(root)
-        .await
-        .map_err(|_| "The authorized project is unavailable")?;
     let (store, access) = open_store(&root).await?;
     let _attachment = super::worktree_lifecycle::try_transition_lock(receiver)?;
     let custody_guard = Arc::new(wait_custody_lifecycle(&path).await?);
@@ -819,13 +833,7 @@ pub(crate) async fn prepare_saved_receiver_run(
             .clone();
         (path, session.thread.model.clone(), custody)
     };
-    let root = crate::coordination::scope::restored_source_root(app, &path)
-        .await
-        .filter(|root| root == authorized_root)
-        .ok_or("The saved receiver is outside the authorized project")?;
-    let root = tokio::fs::canonicalize(root)
-        .await
-        .map_err(|_| "The authorized project is unavailable")?;
+    let root = authorized_saved_receiver_root(app, &path, authorized_root).await?;
     let destination = GoalDestination::receiver(&app.gcx, &model).await?;
     let _custody_guard = wait_custody_lifecycle(&path).await?;
     let adopted = recover_controller(&root, chat_id, &destination)
@@ -1117,13 +1125,7 @@ async fn resume_saved_receiver_goal_to_end(
             .clone();
         (session.chat_id.clone(), path, session.thread.model.clone())
     };
-    let root = crate::coordination::scope::restored_source_root(app, &path)
-        .await
-        .filter(|root| root == authorized_root)
-        .ok_or("The saved receiver is outside the authorized project")?;
-    let root = tokio::fs::canonicalize(root)
-        .await
-        .map_err(|_| "The authorized project is unavailable")?;
+    let root = authorized_saved_receiver_root(app, &path, authorized_root).await?;
     let destination = GoalDestination::receiver(&app.gcx, &model).await?;
     let adopted = recover_controller(&root, &chat_id, &destination)
         .await?
@@ -1447,13 +1449,7 @@ async fn access_saved_receiver_goal(
             .clone();
         (path, session.thread.model.clone(), custody)
     };
-    let root = crate::coordination::scope::restored_source_root(app, &path)
-        .await
-        .filter(|root| root == authorized_root)
-        .ok_or("The saved receiver is outside the authorized project")?;
-    let root = tokio::fs::canonicalize(root)
-        .await
-        .map_err(|_| "The authorized project is unavailable")?;
+    let root = authorized_saved_receiver_root(app, &path, authorized_root).await?;
     let store_path = store_path(&root)?;
     let destination = GoalDestination::receiver(&app.gcx, &requested_model).await?;
     let guard = Arc::new(lock_custody_lifecycle(&path).await?);
@@ -1597,6 +1593,60 @@ mod adoption_tests {
         .await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.to_path_buf()];
         gcx
+    }
+
+    #[tokio::test]
+    async fn saved_receiver_matches_both_canonical_spellings_but_not_a_different_root() {
+        let workspace = tempfile::tempdir().unwrap();
+        let canonical = tokio::fs::canonicalize(workspace.path()).await.unwrap();
+        let simplified = dunce::simplified(&canonical);
+        let app = AppState::from_gcx(privacy_context(simplified).await).await;
+        let directory = simplified.join(".refact/trajectories");
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let receiver = directory.join("receiver.json");
+        tokio::fs::write(&receiver, b"{}").await.unwrap();
+
+        for authority in [canonical.as_path(), simplified] {
+            assert_eq!(
+                authorized_saved_receiver_root(&app, &receiver, authority)
+                    .await
+                    .unwrap(),
+                canonical,
+            );
+        }
+        // A different or unresolved spelling is not prior authority even if resolving it
+        // against today's filesystem would lead to the receiver's current project.
+        let unresolved = simplified.join(".refact").join("..");
+        for authority in [directory.as_path(), unresolved.as_path()] {
+            assert_eq!(
+                authorized_saved_receiver_root(&app, &receiver, authority)
+                    .await
+                    .unwrap_err(),
+                "The saved receiver is outside the authorized project",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_simplified_root_opens_the_existing_canonical_project_key() {
+        let workspace = tempfile::tempdir().unwrap();
+        let canonical = tokio::fs::canonicalize(workspace.path()).await.unwrap();
+        let simplified = dunce::simplified(&canonical);
+        let path = store_path(&canonical).unwrap();
+        let project = ProjectKey::new(crate::coordination::roots::project_identity(&canonical));
+        let store = CoordinationStore::open(&path, &Default::default()).await.unwrap();
+        let access = store.authorize(project.clone());
+        let key = WorkKey::goal("existing:base");
+        let original = store
+            .retain_unassigned_goal_work(&access, &key, "existing", serde_json::json!({}))
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+
+        let (store, access) = open_store(simplified).await.unwrap();
+        assert_eq!(access.project(), &project);
+        assert_eq!(store.get_goal_work(&access, &key).await.unwrap(), Some(original));
+        store.close().await.unwrap();
     }
 
     fn retained_goal(status: GoalStatus) -> RetainedGoal {
@@ -2073,11 +2123,19 @@ pub(crate) fn store_path(root: &Path) -> Result<PathBuf, String> {
 pub async fn open_store(root: &Path) -> Result<(CoordinationStore, ProjectAccess), String> {
     let settings = crate::runtime_settings::coordination_for_project(root).await?;
     let path = store_path(root)?;
+    // Retention and read-only discovery have always hashed the canonical root (the
+    // verbatim spelling on Windows). Preserve that key even for a simplified caller.
+    let canonical = tokio::fs::canonicalize(root)
+        .await
+        .map_err(|error| error.to_string())?;
+    if dunce::simplified(&canonical) != dunce::simplified(root) {
+        return Err("The goal project root changed".into());
+    }
     let store = CoordinationStore::open(&path, &settings)
         .await
         .map_err(|error| error.to_string())?;
     let access = store.authorize(ProjectKey::new(
-        crate::coordination::roots::project_identity(root),
+        crate::coordination::roots::project_identity(&canonical),
     ));
     Ok((store, access))
 }
