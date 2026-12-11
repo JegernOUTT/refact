@@ -10,6 +10,7 @@ type Submission = {
 };
 
 const CODE = "v1.Rk9vYmFy_reset-Code~42";
+const OTHER_CODE = "v1.T3RoZXI_reset-Code~43";
 const UNAVAILABLE_MESSAGE =
   "This link is incomplete, expired or already used. Ask an admin for a new reset link.";
 const NOTE =
@@ -236,6 +237,63 @@ describe("ResetPasswordForm", () => {
     expect(submission.submitter).toBe(submit);
     expect(submission.preventedByForm).toBe(false);
     expect(submission.entries).toEqual([["password", "12345678"]]);
+  });
+
+  it("clears and masks the draft when the reset link changes directly", async () => {
+    const draft = "draft for the first link";
+    window.history.pushState(null, "", `/p/demo-project/#/reset/${CODE}`);
+    const { user, rerender } = render(<ResetPasswordForm code={CODE} />);
+    await user.type(getPassword(), draft);
+    await user.click(screen.getByRole("button", { name: "Show password" }));
+    expect(getPassword()).toHaveAttribute("type", "text");
+    expect(getPassword().value).toBe(draft);
+
+    window.history.pushState(null, "", `/p/demo-project/#/reset/${OTHER_CODE}`);
+    rerender(<ResetPasswordForm code={OTHER_CODE} />);
+
+    const form = getForm();
+    const password = getPassword();
+    expect(password.value).toBe("");
+    expect(password).toHaveAttribute("type", "password");
+    expect(
+      screen.getByRole("button", { name: "Show password" }),
+    ).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByDisplayValue(draft)).not.toBeInTheDocument();
+    expect(form).toHaveAttribute("action", `v1/auth/reset/${OTHER_CODE}`);
+    expect(form.action).toBe(
+      `${window.location.origin}/p/demo-project/v1/auth/reset/${OTHER_CODE}`,
+    );
+    expect(attributesContaining(CODE)).toEqual([]);
+
+    await user.click(screen.getByRole("button", { name: "Save new password" }));
+    expect(submissions).toHaveLength(0);
+
+    await user.type(password, "a fresh passphrase");
+    await user.click(screen.getByRole("button", { name: "Save new password" }));
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0].entries).toEqual([
+      ["password", "a fresh passphrase"],
+    ]);
+  });
+
+  it("keeps the draft and reveal state when the same link rerenders", async () => {
+    const { user, rerender } = render(<ResetPasswordForm code={CODE} />);
+    await user.type(getPassword(), "draft for this link");
+    await user.click(screen.getByRole("button", { name: "Show password" }));
+
+    rerender(<ResetPasswordForm code={CODE} />);
+    rerender(<ResetPasswordForm account="ada.lovelace" code={CODE} />);
+    rerender(
+      <ResetPasswordForm account="ada.lovelace" code={CODE} status="error" />,
+    );
+
+    const password = getPassword();
+    expect(password.value).toBe("draft for this link");
+    expect(password).toHaveAttribute("type", "text");
+    expect(
+      screen.getByRole("button", { name: "Show password" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(getForm()).toHaveAttribute("action", `v1/auth/reset/${CODE}`);
   });
 
   it("names the account only in the form and only when it is supplied", () => {

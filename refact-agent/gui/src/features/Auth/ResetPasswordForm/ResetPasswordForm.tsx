@@ -181,6 +181,7 @@ export const ResetPasswordForm: React.FC<ResetPasswordFormProps> = ({
   if (status === "pending") return <PendingView />;
   return (
     <NewPasswordView
+      key={action}
       account={account}
       action={action}
       failed={status === "error"}
