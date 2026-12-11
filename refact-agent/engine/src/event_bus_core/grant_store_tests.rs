@@ -1,0 +1,324 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier};
+
+use refact_runtime_api::caller::AccountId;
+use refact_runtime_api::resource_access::{Grant, ResourceKey};
+use serde_json::json;
+
+use super::grant_store::{GrantStore, GrantStoreError};
+
+const BOB: &str = "acct-bob";
+const CAROL: &str = "acct-carol";
+
+fn account(id: &str) -> AccountId {
+    AccountId::new(id).unwrap()
+}
+
+fn selected(keys: &[&str]) -> Grant {
+    Grant::Selected {
+        keys: keys
+            .iter()
+            .map(|key| key.parse::<ResourceKey>().unwrap())
+            .collect(),
+    }
+}
+
+fn no_keys() -> Grant {
+    Grant::Selected {
+        keys: BTreeSet::new(),
+    }
+}
+
+fn store(root: &Path) -> GrantStore {
+    GrantStore::new(root).unwrap()
+}
+
+fn access_file(root: &Path) -> PathBuf {
+    root.join(".refact").join("access.json")
+}
+
+fn on_disk(root: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(access_file(root)).unwrap()).unwrap()
+}
+
+fn folder_entries(root: &Path) -> BTreeSet<String> {
+    fs::read_dir(root.join(".refact"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+#[cfg(unix)]
+fn identity(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).unwrap().ino()
+}
+
+#[test]
+fn relative_project_root_is_rejected() {
+    assert!(matches!(
+        GrantStore::new(Path::new("relative/project")),
+        Err(GrantStoreError::InvalidRoot)
+    ));
+}
+
+#[test]
+fn missing_store_reads_as_empty_without_creating_files() {
+    let root = tempfile::tempdir().unwrap();
+    let grants = store(root.path());
+
+    assert_eq!(grants.grant(&account(BOB)), Ok(None));
+    assert!(!root.path().join(".refact").exists());
+
+    grants.replace(&account(BOB), None).unwrap();
+    assert!(!access_file(root.path()).exists());
+    assert_eq!(grants.grant(&account(BOB)), Ok(None));
+}
+
+#[test]
+fn grants_round_trip_through_a_fresh_store() {
+    let root = tempfile::tempdir().unwrap();
+    let cases = [
+        (Grant::Everything {}, json!({"mode": "everything"})),
+        (no_keys(), json!({"mode": "selected", "keys": []})),
+        (
+            selected(&["task:t-1", "chat:c-2", "chat:c-1"]),
+            json!({"mode": "selected", "keys": ["chat:c-1", "chat:c-2", "task:t-1"]}),
+        ),
+    ];
+    store(root.path())
+        .replace(&account(CAROL), Some(Grant::Everything {}))
+        .unwrap();
+    for (grant, stored) in cases {
+        store(root.path())
+            .replace(&account(BOB), Some(grant.clone()))
+            .unwrap();
+        assert_eq!(store(root.path()).grant(&account(BOB)), Ok(Some(grant)));
+        assert_eq!(
+            on_disk(root.path()),
+            json!({
+                "version": 1,
+                "grants": {BOB: stored, CAROL: {"mode": "everything"}},
+            })
+        );
+    }
+
+    store(root.path())
+        .replace(&account(BOB), Some(no_keys()))
+        .unwrap();
+    assert_eq!(store(root.path()).grant(&account(BOB)), Ok(Some(no_keys())));
+
+    store(root.path()).replace(&account(BOB), None).unwrap();
+    assert_eq!(store(root.path()).grant(&account(BOB)), Ok(None));
+    assert_eq!(
+        store(root.path()).grant(&account(CAROL)),
+        Ok(Some(Grant::Everything {}))
+    );
+    assert_eq!(
+        on_disk(root.path()),
+        json!({"version": 1, "grants": {CAROL: {"mode": "everything"}}})
+    );
+}
+
+#[test]
+fn replacing_one_grant_leaves_other_accounts_and_chat_data_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join(".refact");
+    fs::create_dir_all(folder.join("trajectories")).unwrap();
+    let aliases = folder.join("chat-aliases.json");
+    let trajectory = folder.join("trajectories").join("chat-1.json");
+    fs::write(&aliases, b"{\"aliases\":{\"fern-27\":\"chat-1\"}}").unwrap();
+    fs::write(&trajectory, b"{\"id\":\"chat-1\",\"messages\":[]}").unwrap();
+    let grants = store(root.path());
+    grants
+        .replace(&account(CAROL), Some(selected(&["chat:chat-1"])))
+        .unwrap();
+    grants
+        .replace(&account(BOB), Some(Grant::Everything {}))
+        .unwrap();
+
+    #[cfg(unix)]
+    let lock_identity = identity(&folder.join("access.json.lock"));
+    grants
+        .replace(&account(BOB), Some(selected(&["task:t-9"])))
+        .unwrap();
+
+    assert_eq!(
+        grants.grant(&account(BOB)),
+        Ok(Some(selected(&["task:t-9"])))
+    );
+    assert_eq!(
+        grants.grant(&account(CAROL)),
+        Ok(Some(selected(&["chat:chat-1"])))
+    );
+    assert_eq!(
+        fs::read(&aliases).unwrap(),
+        b"{\"aliases\":{\"fern-27\":\"chat-1\"}}"
+    );
+    assert_eq!(
+        fs::read(&trajectory).unwrap(),
+        b"{\"id\":\"chat-1\",\"messages\":[]}"
+    );
+    assert_eq!(
+        folder_entries(root.path()),
+        BTreeSet::from(
+            [
+                "access.json",
+                "access.json.lock",
+                "chat-aliases.json",
+                "trajectories"
+            ]
+            .map(String::from)
+        )
+    );
+
+    #[cfg(unix)]
+    {
+        assert_eq!(identity(&folder.join("access.json.lock")), lock_identity);
+        let published = identity(&access_file(root.path()));
+        grants
+            .replace(&account(BOB), Some(selected(&["task:t-9"])))
+            .unwrap();
+        assert_eq!(identity(&access_file(root.path())), published);
+    }
+}
+
+#[test]
+fn concurrent_disjoint_updates_from_separate_stores_all_survive() {
+    const WRITERS: usize = 8;
+    const ROUNDS: usize = 12;
+    let root = tempfile::tempdir().unwrap();
+    let start = Arc::new(Barrier::new(WRITERS));
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let root = root.path().to_path_buf();
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                let grants = store(&root);
+                let id = account(&format!("acct-{writer}"));
+                start.wait();
+                for round in 0..ROUNDS {
+                    let key = format!("chat:w{writer}-r{round}");
+                    grants
+                        .replace(&id, Some(selected(&[key.as_str()])))
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+
+    let grants = store(root.path());
+    for writer in 0..WRITERS {
+        let key = format!("chat:w{writer}-r{}", ROUNDS - 1);
+        assert_eq!(
+            grants.grant(&account(&format!("acct-{writer}"))),
+            Ok(Some(selected(&[key.as_str()])))
+        );
+    }
+    assert_eq!(
+        on_disk(root.path())["grants"].as_object().unwrap().len(),
+        WRITERS
+    );
+    assert_eq!(
+        folder_entries(root.path()),
+        BTreeSet::from(["access.json", "access.json.lock"].map(String::from))
+    );
+}
+
+#[test]
+fn corrupt_store_is_an_error_and_refuses_writes() {
+    let corrupt: [&[u8]; 16] = [
+        b"",
+        b"{",
+        b"null",
+        b"[]",
+        b"{}",
+        br#"{"grants":{}}"#,
+        br#"{"version":1}"#,
+        br#"{"version":2,"grants":{}}"#,
+        br#"{"version":"1","grants":{}}"#,
+        br#"{"version":1,"version":1,"grants":{}}"#,
+        br#"{"version":1,"grants":{},"owner":"acct-bob"}"#,
+        br#"{"version":1,"grants":{"":{"mode":"everything"}}}"#,
+        br#"{"version":1,"grants":{"acct-bob":{"mode":"everything"},"acct-bob":{"mode":"selected","keys":[]}}}"#,
+        br#"{"version":1,"grants":{"acct-bob":{"mode":"all"}}}"#,
+        br#"{"version":1,"grants":{"acct-bob":{"mode":"selected","keys":["file:x"]}}}"#,
+        br#"{"version":1,"grants":{"acct-bob":{"mode":"selected"}}}"#,
+    ];
+    let root = tempfile::tempdir().unwrap();
+    let grants = store(root.path());
+    fs::create_dir_all(root.path().join(".refact")).unwrap();
+    let valid = br#"{"version":1,"grants":{"acct-bob":{"mode":"selected","keys":[]}}}"#;
+    fs::write(access_file(root.path()), valid).unwrap();
+    assert_eq!(grants.grant(&account(BOB)), Ok(Some(no_keys())));
+
+    for bytes in corrupt {
+        fs::write(access_file(root.path()), bytes).unwrap();
+        let case = String::from_utf8_lossy(bytes);
+        assert_eq!(
+            grants.grant(&account(BOB)),
+            Err(GrantStoreError::Corrupt),
+            "{case}"
+        );
+        assert_eq!(
+            grants.replace(&account(CAROL), Some(Grant::Everything {})),
+            Err(GrantStoreError::Corrupt),
+            "{case}"
+        );
+        assert_eq!(
+            grants.replace(&account(BOB), None),
+            Err(GrantStoreError::Corrupt),
+            "{case}"
+        );
+        assert_eq!(fs::read(access_file(root.path())).unwrap(), bytes, "{case}");
+        assert_eq!(
+            folder_entries(root.path()),
+            BTreeSet::from(["access.json", "access.json.lock"].map(String::from)),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn each_project_root_keeps_its_own_grants() {
+    let first = tempfile::tempdir().unwrap();
+    let nested = first.path().join("nested-project");
+    let second = tempfile::tempdir().unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    let roots = [first.path(), nested.as_path(), second.path()];
+    let given = [
+        Grant::Everything {},
+        no_keys(),
+        selected(&["chat:c-1", "task:t-1"]),
+    ];
+    for (root, grant) in roots.iter().zip(&given) {
+        store(root)
+            .replace(&account(BOB), Some(grant.clone()))
+            .unwrap();
+    }
+    for (root, grant) in roots.iter().zip(&given) {
+        assert_eq!(store(root).grant(&account(BOB)), Ok(Some(grant.clone())));
+    }
+
+    store(&nested).replace(&account(BOB), None).unwrap();
+    fs::write(access_file(second.path()), b"{").unwrap();
+
+    assert_eq!(store(&nested).grant(&account(BOB)), Ok(None));
+    assert_eq!(
+        store(second.path()).grant(&account(BOB)),
+        Err(GrantStoreError::Corrupt)
+    );
+    assert_eq!(
+        store(first.path()).grant(&account(BOB)),
+        Ok(Some(Grant::Everything {}))
+    );
+    assert_eq!(
+        on_disk(first.path()),
+        json!({"version": 1, "grants": {BOB: {"mode": "everything"}}})
+    );
+}

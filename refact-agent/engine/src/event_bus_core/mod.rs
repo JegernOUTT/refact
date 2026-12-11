@@ -9,6 +9,9 @@ use crate::chat::types::ChatSession;
 use crate::global_context::{CommandLine, GlobalContext};
 
 pub mod admission;
+pub mod grant_store;
+#[cfg(test)]
+mod grant_store_tests;
 pub mod hub;
 pub mod keyed;
 pub mod metadata;
