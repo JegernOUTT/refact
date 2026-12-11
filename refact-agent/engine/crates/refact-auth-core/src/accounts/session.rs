@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     encode, load, AccountId, AccountState, AccountStore, AccountStoreError, AccountSummary,
-    Inconsistency, Loaded, MultiUserMode, StoredAccount, StoredDocument, StoredSession,
+    Inconsistency, Loaded, MultiUserMode, NewAdmin, StoredAccount, StoredDocument, StoredSession,
     UnambiguousJson,
 };
 use crate::password::verify_password;
@@ -50,6 +50,14 @@ impl AccountStore {
     pub fn sign_in(&self, username: &str, password: &str) -> Result<NewSession, SignInError> {
         let verified = self.verify_sign_in(username, password)?;
         self.open_session(verified)
+    }
+
+    pub fn bootstrap_first_admin_session(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<NewSession, SignInError> {
+        self.create_first_admin_session(NewAdmin::prepare(username, password)?)
     }
 
     pub fn state_with_session(
@@ -100,11 +108,7 @@ impl AccountStore {
 
     pub(crate) fn open_session(&self, verified: VerifiedSignIn) -> Result<NewSession, SignInError> {
         let VerifiedSignIn(credential) = verified;
-        let token = SessionToken::generate()?;
-        let session = StoredSession {
-            account_id: credential.record.id.clone(),
-            token_sha256: token_digest(token.as_str()),
-        };
+        let (token, session) = SessionToken::mint(&credential.summary.id)?;
         self.file.update(|stored| {
             let loaded = load(stored)?;
             let unchanged = loaded
@@ -120,6 +124,18 @@ impl AccountStore {
         Ok(NewSession {
             token,
             account: credential.summary,
+        })
+    }
+
+    pub(crate) fn create_first_admin_session(
+        &self,
+        admin: NewAdmin,
+    ) -> Result<NewSession, SignInError> {
+        let (token, session) = SessionToken::mint(&admin.summary.id)?;
+        self.publish_first_admin(&admin, vec![session])?;
+        Ok(NewSession {
+            token,
+            account: admin.summary,
         })
     }
 
@@ -210,6 +226,15 @@ impl Loaded {
 }
 
 impl SessionToken {
+    fn mint(account: &AccountId) -> Result<(SessionToken, StoredSession), SignInError> {
+        let token = SessionToken::generate()?;
+        let session = StoredSession {
+            account_id: account.as_str().to_owned(),
+            token_sha256: token_digest(token.as_str()),
+        };
+        Ok((token, session))
+    }
+
     fn generate() -> Result<SessionToken, SignInError> {
         let mut bytes = [0; TOKEN_BYTES];
         getrandom::fill(&mut bytes).map_err(|_| SignInError::Randomness)?;

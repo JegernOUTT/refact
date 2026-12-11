@@ -208,15 +208,22 @@ impl AccountStore {
         &self,
         admin: NewAdmin,
     ) -> Result<AccountSummary, AccountStoreError> {
+        self.publish_first_admin(&admin, Vec::new())?;
+        Ok(admin.summary)
+    }
+
+    fn publish_first_admin(
+        &self,
+        admin: &NewAdmin,
+        browser_sessions: Vec<StoredSession>,
+    ) -> Result<(), AccountStoreError> {
         self.file.update(|current| {
             if decode(current)?.owner.is_some() {
                 return Err(AccountStoreError::AlreadyInitialized);
             }
-            let document = first_admin_document(&admin)?;
-            decode(Some(document.clone()))?;
-            Ok(document)
+            encode(first_admin_document(admin, browser_sessions))
         })?;
-        Ok(admin.summary)
+        Ok(())
     }
 }
 
@@ -253,8 +260,8 @@ impl StoredRole {
     }
 }
 
-fn first_admin_document(admin: &NewAdmin) -> Result<UnambiguousJson, AccountStoreError> {
-    let document = StoredDocument {
+fn first_admin_document(admin: &NewAdmin, browser_sessions: Vec<StoredSession>) -> StoredDocument {
+    StoredDocument {
         version: VERSION,
         mode: StoredMode::On,
         owner_account_id: Some(admin.summary.id.0.clone()),
@@ -264,11 +271,8 @@ fn first_admin_document(admin: &NewAdmin) -> Result<UnambiguousJson, AccountStor
             role: StoredRole::Admin,
             password_hash: admin.password_hash.clone(),
         }],
-        browser_sessions: Vec::new(),
-    };
-    serde_json::to_value(document)
-        .map(UnambiguousJson)
-        .map_err(|_| StoreFileError::Encoding.into())
+        browser_sessions,
+    }
 }
 
 fn encode(document: StoredDocument) -> Result<UnambiguousJson, AccountStoreError> {
