@@ -229,7 +229,7 @@ mod tests {
     const OPERATOR: &str = "insight-tests";
 
     async fn fixture(observation: bool) -> (Arc<GlobalContext>, Router, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_paths::tempdir();
         let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             dir.path().join("cache"),
             dir.path().join("config"),
