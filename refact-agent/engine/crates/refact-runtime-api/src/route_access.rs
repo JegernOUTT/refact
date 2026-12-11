@@ -1,6 +1,8 @@
 //! Access metadata for provider-management route templates relative to `/v1`, not an authorization layer.
 //! A missing classification is not permission to access a route. Other route families are not listed here.
 
+pub mod role_policy;
+
 use crate::event_bus::topic_access::AccessClass;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
