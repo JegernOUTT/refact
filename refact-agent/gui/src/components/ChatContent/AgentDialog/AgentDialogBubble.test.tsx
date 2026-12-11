@@ -1,0 +1,172 @@
+import { describe, expect, it } from "vitest";
+import { render, screen, within } from "../../../utils/test-utils";
+import { Avatar, type AvatarKind } from "../../ui";
+import avatarStyles from "../../ui/Avatar/Avatar.module.css";
+import {
+  AgentDialogBubble,
+  type AgentDialogBubbleProps,
+} from "./AgentDialogBubble";
+import styles from "./AgentDialogBubble.module.css";
+
+const base: AgentDialogBubbleProps = {
+  ariaLabel: "Request from fern-27 to otter-41",
+  direction: "incoming",
+  sender: { id: "chat-1", name: "fern-27", kind: "agent" },
+  recipient: { id: "chat-2", name: "otter-41", kind: "agent" },
+  label: "Request",
+  body: "please **review** the plan",
+  status: "replied",
+  meta: [
+    { label: "Request", value: "req-1" },
+    { label: "Work", value: "goal:chat-1:base" },
+  ],
+};
+
+function renderBubble(props: Partial<AgentDialogBubbleProps> = {}) {
+  const merged = { ...base, ...props };
+  render(<AgentDialogBubble {...merged} />);
+  return screen.getByRole("article", { name: merged.ariaLabel });
+}
+
+function avatarsIn(bubble: HTMLElement): HTMLElement[] {
+  return Array.from(
+    bubble.querySelectorAll<HTMLElement>(`.${avatarStyles.avatar}`),
+  );
+}
+
+function avatarMarkup(name: string, kind: AvatarKind): string {
+  const { container, unmount } = render(
+    <Avatar name={name} kind={kind} decorative />,
+  );
+  const markup = container.querySelector(`.${avatarStyles.avatar}`)?.outerHTML;
+  unmount();
+  if (markup === undefined) throw new Error("expected an avatar");
+  return markup;
+}
+
+function follows(first: Node, second: Node): boolean {
+  return Boolean(
+    first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+}
+
+describe("AgentDialogBubble", () => {
+  it("shows sender, recipient, label, message, status and meta in mockup order", () => {
+    const bubble = renderBubble();
+    expect(bubble).toHaveAttribute("data-direction", "incoming");
+
+    const sender = within(bubble).getByText("fern-27");
+    const arrow = within(bubble).getByLabelText("to");
+    const recipient = within(bubble).getByText("otter-41");
+    const label = within(bubble).getByText("Request");
+    const message = within(bubble).getByText("review");
+    const status = within(bubble).getByText("replied");
+    const request = within(bubble).getByTitle("Request");
+    expect(follows(sender, arrow)).toBe(true);
+    expect(follows(arrow, recipient)).toBe(true);
+    expect(follows(recipient, label)).toBe(true);
+    expect(follows(label, message)).toBe(true);
+    expect(follows(message, status)).toBe(true);
+    expect(follows(status, request)).toBe(true);
+
+    expect(message.tagName).toBe("STRONG");
+    expect(request).toHaveTextContent("req-1");
+    expect(within(bubble).getByTitle("Work")).toHaveTextContent(
+      "goal:chat-1:base",
+    );
+    expect(within(bubble).queryByText("chat-1")).toBeNull();
+    expect(within(bubble).queryByText("chat-2")).toBeNull();
+  });
+
+  it("draws decorative avatars seeded by the visible names", () => {
+    const bubble = renderBubble();
+    const avatars = avatarsIn(bubble);
+    expect(avatars).toHaveLength(2);
+    expect(avatars[0].outerHTML).toBe(avatarMarkup("fern-27", "agent"));
+    expect(avatars[1].outerHTML).toBe(avatarMarkup("otter-41", "agent"));
+    expect(avatarMarkup("chat-1", "agent")).not.toBe(
+      avatarMarkup("fern-27", "agent"),
+    );
+    for (const avatar of avatars) {
+      expect(avatar).toHaveAttribute("aria-hidden", "true");
+    }
+    expect(
+      within(bubble).getByText("fern-27").closest("[aria-hidden]"),
+    ).toBeNull();
+    expect(screen.queryByRole("img")).toBeNull();
+  });
+
+  it("marks outgoing messages and keeps each party's explicit avatar kind", () => {
+    const bubble = renderBubble({
+      ariaLabel: "Note from fern-27 to maria.k",
+      direction: "outgoing",
+      sender: { id: "user-7", name: "fern-27", kind: "person" },
+      recipient: { id: "chat-9", name: "maria.k", kind: "agent" },
+      label: "Note",
+    });
+    expect(bubble).toHaveAttribute("data-direction", "outgoing");
+    const [sender, recipient] = avatarsIn(bubble);
+    expect(sender).toHaveClass(avatarStyles.person);
+    expect(sender).not.toHaveClass(avatarStyles.agent);
+    expect(recipient).toHaveClass(avatarStyles.agent);
+    expect(recipient).not.toHaveClass(avatarStyles.person);
+    expect(within(bubble).getByText("fern-27")).toBeInTheDocument();
+    expect(within(bubble).getByText("maria.k")).toBeInTheDocument();
+  });
+
+  it("renders no recipient when none is supplied", () => {
+    const bubble = renderBubble({
+      ariaLabel: "Request from fern-27",
+      recipient: undefined,
+    });
+    expect(within(bubble).queryByLabelText("to")).toBeNull();
+    expect(avatarsIn(bubble)).toHaveLength(1);
+    expect(within(bubble).queryByText("otter-41")).toBeNull();
+    expect(within(bubble).queryByText("chat-2")).toBeNull();
+    expect(within(bubble).getByText("fern-27")).toBeInTheDocument();
+  });
+
+  it("falls back to the full id when a party has no small name", () => {
+    const bubble = renderBubble({
+      ariaLabel: "Request from chat-1 to chat-2",
+      sender: { id: "chat-1", name: null, kind: "agent" },
+      recipient: { id: "chat-2", name: null, kind: "agent" },
+    });
+    expect(within(bubble).getByText("chat-1")).toBeInTheDocument();
+    expect(within(bubble).getByText("chat-2")).toBeInTheDocument();
+    expect(within(bubble).queryByText("fern-27")).toBeNull();
+    expect(avatarsIn(bubble)[0].outerHTML).toBe(
+      avatarMarkup("chat-1", "agent"),
+    );
+  });
+
+  it("shows a status without metadata and omits the row when both are absent", () => {
+    const withStatus = renderBubble({ meta: [] });
+    expect(within(withStatus).getByText("replied")).toBeInTheDocument();
+    expect(withStatus.querySelector("[title]")).toBeNull();
+
+    const bare = renderBubble({
+      ariaLabel: "Note from fern-27",
+      status: null,
+      meta: [],
+    });
+    expect(bare.querySelector(`.${styles.meta}`)).toBeNull();
+    expect(within(bare).queryByText("replied")).toBeNull();
+  });
+
+  it("renders the message without links, buttons or artifact controls", () => {
+    renderBubble({
+      body: [
+        "🧩SETTINGS:editor:/etc/hosts",
+        "",
+        "See [report](refact://artifact/chat-1/report.html) <button>Approve</button> **now**",
+      ].join("\n"),
+    });
+    const bubble = screen.getByRole("article", { name: base.ariaLabel });
+    expect(within(bubble).getByText("now").tagName).toBe("STRONG");
+    expect(within(bubble).getByText("report")).toBeInTheDocument();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(bubble.querySelector("a, button, input, iframe")).toBeNull();
+  });
+});
