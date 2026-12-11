@@ -1,6 +1,13 @@
 use monty_types::*;
 use refact_python_kernel::{hostfs::*, kernel::OsBackend, protocol::*};
 use std::{collections::BTreeMap, path::PathBuf};
+
+const NATIVE_PLATFORM: Platform = if cfg!(windows) {
+    Platform::Windows
+} else {
+    Platform::Unix
+};
+
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
@@ -629,20 +636,34 @@ fn artifacts_allow_prefix_uses_resolved_paths() {
 #[test]
 fn protected_import_candidate_is_permission_error() {
     let t = Temp::new();
+    let config = t.0.join("config");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(config.join("secret.py"), "value = 'protected source'").unwrap();
+    std::fs::write(t.0.join("ordinary.py"), "value = 'ordinary source'").unwrap();
     let mut f = HostFs::new(HostFsConfig {
         project_root: t.0.clone(),
         deny_read: PathDenyRules {
-            prefixes: vec![t.0.join("config")],
+            prefixes: vec![config.clone()],
             ..Default::default()
         },
         ..Default::default()
     });
     let result = f.handle_result(OsFunctionCall::Import(ImportArgs {
         module: "secret".into(),
-        search_path: vec![t.0.join("config").to_string_lossy().into_owned()],
+        search_path: vec![virtual_path(&config, NATIVE_PLATFORM)],
     }));
     assert!(
-        matches!(result, ExtFunctionResult::Error(error) if error.exc_type().to_string() == "PermissionError")
+        matches!(&result, ExtFunctionResult::Error(error) if error.exc_type().to_string() == "PermissionError"),
+        "{result:?}"
+    );
+    assert!(f.take_events().is_empty());
+    let result = f.handle_result(OsFunctionCall::Import(ImportArgs {
+        module: "ordinary".into(),
+        search_path: vec![virtual_path(&t.0, NATIVE_PLATFORM)],
+    }));
+    assert!(
+        matches!(&result, ExtFunctionResult::ModuleFile(file) if file.source.as_str() == "value = 'ordinary source'"),
+        "{result:?}"
     );
 }
 
@@ -2296,7 +2317,7 @@ async fn read_only_scripts_follow_chdir_and_refuse_writes_of_imported_code() {
         .into_iter()
         .map(|(name, p)| GlobalBinding {
             name: name.into(),
-            kind: GlobalKind::Json(serde_json::json!(text_of(p))),
+            kind: GlobalKind::Json(serde_json::json!(virtual_path(p, NATIVE_PLATFORM))),
         })
         .collect();
     client
@@ -2323,7 +2344,7 @@ async fn read_only_scripts_follow_chdir_and_refuse_writes_of_imported_code() {
         }
     };
     let expected: Vec<String> = [
-        c.artifacts.join("../escape.txt"),
+        c.artifacts.join("..").join("escape.txt"),
         c.project.join("io.txt"),
         c.project.join("module-wrote.txt"),
     ]
@@ -2599,7 +2620,7 @@ fn read_refuses_directories_missing_files_non_utf8_text_and_denied_paths() {
                 "PermissionError",
                 format!(
                     "read(): reading {} is not allowed (engine configuration)",
-                    t.0.join("config/secret.yaml").display()
+                    t.0.join("config").join("secret.yaml").display()
                 ),
             ),
         ),
@@ -2950,12 +2971,11 @@ fn grep_directory_asks_once_and_guards_every_listed_file() {
         t.0.join("src/none.rs"),
         t.0.join("src/a.rs"),
     ];
-    let mut protected = 1;
+    let protected = if cfg!(unix) { "2 protected files" } else { "1 protected file" };
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(t.0.join("config/secret.rs"), t.0.join("src/link.rs")).unwrap();
         listed.push(t.0.join("src/link.rs"));
-        protected += 1;
     }
     let mut f = HostFs::new(HostFsConfig {
         project_root: t.0.clone(),
@@ -2984,7 +3004,7 @@ fn grep_directory_asks_once_and_guards_every_listed_file() {
     .unwrap();
     assert_eq!(
         text,
-        json!(format!("src/a.rs:1: fn needle() {{}}\nsrc/b.txt:1: needle\nsrc/deep/c.rs:2: needle here\nskipped: {protected} protected files, 1 privacy-blocked file"))
+        json!(format!("src/a.rs:1: fn needle() {{}}\nsrc/b.txt:1: needle\nsrc/deep/c.rs:2: needle here\nskipped: {protected}, 1 privacy-blocked file"))
     );
     assert_eq!(
         requests,
@@ -3995,7 +4015,7 @@ fn replace_refuses_protected_paths_and_the_artifacts_root() {
             "PermissionError",
             format!(
                 "replace(): engine configuration or state: {}; use the file-edit tools to change it",
-                t.0.join("state/state.json").display()
+                t.0.join("state").join("state.json").display()
             )
         )
     );
