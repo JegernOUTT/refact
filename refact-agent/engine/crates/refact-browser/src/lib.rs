@@ -1509,7 +1509,8 @@ impl BrowserRuntime {
                 self.apply_fetch_policy(&tab)?;
                 self.replay_launch_emulation(&tab)?;
                 if let Some(device) = replayed_devices.remove(tab.get_target_id()) {
-                    self.tab_devices.insert(tab.get_target_id().to_string(), device);
+                    self.tab_devices
+                        .insert(tab.get_target_id().to_string(), device);
                 }
             }
             if verified
@@ -4033,24 +4034,48 @@ mod tests {
         ));
         let mut state = ContextState::default();
         state.viewport = Some(ViewportState::default());
-        assert!(!reconnect_context_is_default(&state, &HashMap::new(), &HashMap::new()));
+        assert!(!reconnect_context_is_default(
+            &state,
+            &HashMap::new(),
+            &HashMap::new()
+        ));
         state = ContextState::default();
         state.offline = true;
-        assert!(!reconnect_context_is_default(&state, &HashMap::new(), &HashMap::new()));
+        assert!(!reconnect_context_is_default(
+            &state,
+            &HashMap::new(),
+            &HashMap::new()
+        ));
         state = ContextState::default();
         state.media.color_scheme = Some("dark".into());
-        assert!(!reconnect_context_is_default(&state, &HashMap::new(), &HashMap::new()));
+        assert!(!reconnect_context_is_default(
+            &state,
+            &HashMap::new(),
+            &HashMap::new()
+        ));
         state = ContextState::default();
         state.http_credentials = Some(("a".into(), "b".into()));
-        assert!(!reconnect_context_is_default(&state, &HashMap::new(), &HashMap::new()));
+        assert!(!reconnect_context_is_default(
+            &state,
+            &HashMap::new(),
+            &HashMap::new()
+        ));
     }
 
     #[test]
     fn reconnect_context_policy_refuses_per_tab_device_emulation() {
         let state = ContextState::default();
-        assert!(reconnect_context_is_default(&state, &HashMap::new(), &HashMap::new()));
+        assert!(reconnect_context_is_default(
+            &state,
+            &HashMap::new(),
+            &HashMap::new()
+        ));
         let devices = HashMap::from([("device-tab".into(), ViewportState::default())]);
-        assert!(!reconnect_context_is_default(&state, &devices, &HashMap::new()));
+        assert!(!reconnect_context_is_default(
+            &state,
+            &devices,
+            &HashMap::new()
+        ));
     }
 
     #[test]
@@ -4078,7 +4103,11 @@ mod tests {
         assert!(!reconnect_context_is_default(&state, &devices, &other_tab));
         let mut project_device = devices.clone();
         project_device.insert("project-tab".to_string(), phone);
-        assert!(!reconnect_context_is_default(&state, &project_device, &recorded));
+        assert!(!reconnect_context_is_default(
+            &state,
+            &project_device,
+            &recorded
+        ));
         let mut context = ContextState::default();
         context.offline = true;
         assert!(!reconnect_context_is_default(&context, &devices, &recorded));
