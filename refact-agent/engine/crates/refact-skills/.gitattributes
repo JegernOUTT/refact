@@ -1,2 +1,6 @@
 # These embedded references must match the LF text decoded from shipped YAML.
 builtin/workflows/*/references/*.md text eol=lf
+
+# The golden receipt hashes the original fixture; the portable pack asserts exact asset contents.
+tests/fixtures/installed_skill/SKILL.md text eol=lf
+tests/fixtures/agent/pdf-processing/assets/template.txt text eol=lf
