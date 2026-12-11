@@ -1890,7 +1890,8 @@ mod tests {
     }
 
     async fn task_fixture() -> (tempfile::TempDir, AppState, String, String) {
-        let temp = tempfile::tempdir().unwrap();
+        // Canonical, so paths built from `temp.path()` match the task storage production uses.
+        let temp = crate::test_paths::tempdir();
         let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             temp.path().join("cache"),
             temp.path().join("config"),

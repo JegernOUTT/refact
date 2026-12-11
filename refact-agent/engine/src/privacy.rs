@@ -1411,7 +1411,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn foreign_checkout_alias_tracks_source_symlink_under_a_symlinked_cache() {
-        let temp = tempfile::tempdir().unwrap();
+        // Only `linked-cache` is a symlink here; the rest is spelled canonically, like the
+        // workspace roots production stores.
+        let temp = crate::test_paths::tempdir();
         let physical = temp.path().join("cache");
         let lexical = temp.path().join("linked-cache");
         std::fs::create_dir(&physical).unwrap();

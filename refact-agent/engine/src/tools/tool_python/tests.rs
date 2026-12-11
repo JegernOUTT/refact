@@ -33,7 +33,7 @@ pub async fn fixture() -> (tempfile::TempDir, AppState, Arc<AMutex<AtCommandsCon
 pub async fn fixture_with_secrets_file(
     secrets_file: Option<&str>,
 ) -> (tempfile::TempDir, AppState, Arc<AMutex<AtCommandsContext>>) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_paths::tempdir();
     let cache = dir.path().join("cache");
     fixture_in(dir, cache, secrets_file).await
 }

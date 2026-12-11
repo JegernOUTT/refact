@@ -3342,7 +3342,14 @@ impl PromptHookChild {
             }
             if unsafe { libc::kill(-pid, libc::SIGKILL) } < 0 {
                 let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
+                let errno = error.raw_os_error();
+                // macOS answers EPERM for a group left with only its exited leader; that counts
+                // as gone only if a listing after the refusal shows no live member.
+                if errno != Some(libc::ESRCH)
+                    && !refact_exec::process_group::eperm_left_no_live_member(errno, || {
+                        refact_exec::process_group::list_members(pid)
+                    })
+                {
                     return Err(error);
                 }
             }

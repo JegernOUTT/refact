@@ -86,6 +86,17 @@ impl RuntimeChild {
                 Ok(()) => Ok(()),
                 #[cfg(unix)]
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+                // The child leads its own process group (`ProcessGroup::leader`).
+                #[cfg(unix)]
+                Err(error)
+                    if child.id().is_some_and(|pid| {
+                        crate::process_group::eperm_left_no_live_member(error.raw_os_error(), || {
+                            crate::process_group::list_members(pid as libc::pid_t)
+                        })
+                    }) =>
+                {
+                    Ok(())
+                }
                 Err(error) => Err(format!("failed to kill process: {error}")),
             },
             RuntimeChild::Pty(process) => start_kill_pty(process),
@@ -169,7 +180,12 @@ fn signal_pty_process_group(process_id: u32, signal: libc::c_int) -> Result<(), 
         return Ok(());
     }
     let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ESRCH) {
+    let errno = error.raw_os_error();
+    if errno == Some(libc::ESRCH)
+        || crate::process_group::eperm_left_no_live_member(errno, || {
+            crate::process_group::list_members(process_id as libc::pid_t)
+        })
+    {
         Ok(())
     } else {
         Err(format!(
@@ -1267,7 +1283,7 @@ impl ExecRegistry {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[cfg(unix)]
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1276,6 +1292,42 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::types::ExecEnvPolicy;
+
+    /// Spawns a process-group leader and waits, without reaping it, until it has exited.
+    #[cfg(unix)]
+    pub(crate) fn exited_unreaped_group_leader() -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("true").process_group(0).spawn().unwrap();
+        let exited = || {
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            // SAFETY: waitid only writes `info`; WNOWAIT leaves the child unreaped.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id() as libc::id_t,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            rc == 0 && unsafe { info.assume_init().si_pid() } != 0
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !exited() {
+            assert!(Instant::now() < deadline, "group leader did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child
+    }
+
+    /// The group holds only its exited, unreaped leader: macOS refuses the signal with EPERM,
+    /// which the listing turns into success; Linux signals the zombie.
+    #[cfg(unix)]
+    #[test]
+    fn pty_group_signal_to_an_exited_unreaped_leader_succeeds() {
+        let mut leader = exited_unreaped_group_leader();
+        assert_eq!(signal_pty_process_group(leader.id(), libc::SIGKILL), Ok(()));
+        leader.wait().unwrap();
+    }
     use crate::types::{ExecProcessFilter, ExecStatusKind};
 
     fn powershell_experiment_encode(script: &str) -> String {

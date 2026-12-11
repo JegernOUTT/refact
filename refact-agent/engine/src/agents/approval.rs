@@ -788,7 +788,7 @@ pub mod tests {
     pub async fn fixture_with_hooks(enabled: bool) -> Fixture {
         use crate::agents::types::{CreateAgentRequest, BgAgentKind};
         use refact_work_core::{AdmissionRequest, WorkKey, WorkScope, ProjectKey, CheckoutKey};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_paths::tempdir();
         let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             dir.path().join("cache"),
             dir.path().join("config"),
