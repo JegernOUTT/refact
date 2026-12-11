@@ -186,13 +186,10 @@ impl CdpSession {
         self.call(method, params, session_id.as_deref())
     }
 
-    /// Like [`Self::send`], with the attach and the command both bounded by one absolute
-    /// `deadline`. Admission, queueing and the transport's final check before the socket write
-    /// all use that original deadline, so nothing is queued or handed to the socket once it
-    /// has passed, including when it passes between the attach and the command. What it does
-    /// not cut off: a write that passed the final check can still begin within the scheduling
-    /// window after it, a reply already received is accepted, and a full send queue is retried
-    /// with 1 ms parks, so refusing an expired command can take up to that long.
+    /// Like [`Self::send`], with one absolute `deadline` for both attach and command.
+    /// Admission, queueing and the check after frame preparation use that same cutoff.
+    /// Checking the clock and writing are not atomic. A buffered reply can still be accepted,
+    /// and expiry is not a bound on when this call returns.
     ///
     /// The deadline goes to the transport as an absolute cutoff rather than a nested
     /// [`CommandDeadlineGuard`]: the transport attributes a timeout under a shorter nested

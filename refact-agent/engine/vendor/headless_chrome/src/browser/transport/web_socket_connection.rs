@@ -88,6 +88,16 @@ struct Outgoing {
     state: Arc<AtomicU8>,
 }
 
+fn prepare_write(
+    deadline: Instant,
+    frame: impl FnOnce() -> tungstenite::Message,
+    now: impl FnOnce() -> Instant,
+) -> Option<(tungstenite::Message, Instant)> {
+    let frame = frame();
+    let now = now();
+    (now < deadline).then_some((frame, now))
+}
+
 pub struct WebSocketConnection {
     outgoing: mpsc::SyncSender<Outgoing>,
     wake: Arc<mio::Waker>,
@@ -230,11 +240,11 @@ impl WebSocketConnection {
                         {
                             continue;
                         }
-                        // Build the frame first, so only the write itself follows the final
-                        // deadline check.
-                        let frame = tungstenite::Message::text(request.text.clone());
-                        let now = Instant::now();
-                        if request.deadline <= now {
+                        let Some((frame, now)) = prepare_write(
+                            request.deadline,
+                            || tungstenite::Message::text(request.text.clone()),
+                            Instant::now,
+                        ) else {
                             request.state.store(CANCELLED, Ordering::Release);
                             let _ = request.done.send(Err(super::CommandTimeout {
                                 method: "websocket send",
@@ -242,7 +252,7 @@ impl WebSocketConnection {
                             }
                             .into()));
                             continue;
-                        }
+                        };
                         let limit = request.deadline.min(now + Duration::from_millis(100));
                         let result = readiness_io(&readiness, || connection.send(frame));
                         match result {
@@ -621,6 +631,23 @@ mod queue_tests {
         ));
         connection.shutdown();
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_deadline_reached_during_frame_preparation_refuses_the_write() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(1);
+        let clock = std::cell::Cell::new(start);
+        let write = prepare_write(
+            deadline,
+            || {
+                let frame = tungstenite::Message::text("not sent");
+                clock.set(deadline);
+                frame
+            },
+            || clock.get(),
+        );
+        assert!(write.is_none(), "prepared frame admitted at the cutoff");
     }
 
     #[test]

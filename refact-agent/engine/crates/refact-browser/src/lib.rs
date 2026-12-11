@@ -1319,13 +1319,9 @@ fn document_identity(tab: &headless_chrome::Tab) -> Result<DocumentIdentity, Str
 }
 
 impl BrowserRuntime {
-    /// The only way to send an agent's raw CDP command. Unless it is a read-only query, it
-    /// poisons chrome-tool device reattachment for the rest of the process, and it holds the
-    /// shared raw CDP gate from that point until the command's outcome is settled (sent and
-    /// answered, refused before sending, or timed out), so no reconnect replays devices while
-    /// it may still be in flight (see [`raw_cdp`]). One deadline, the inherited request
-    /// deadline capped at 30 s, bounds admission, queueing and the final pre-write check; the
-    /// settled outcome, and so the gate, can extend marginally past it.
+    /// Holds the shared replay gate through the local raw send. A timeout after dispatch
+    /// leaves the browser-side effect unknown; non-allowlisted commands therefore disqualify
+    /// device replay until restart. The 30 s cap applies to the deadline, not gate release.
     pub fn send_raw_cdp(
         &mut self,
         method: &str,
