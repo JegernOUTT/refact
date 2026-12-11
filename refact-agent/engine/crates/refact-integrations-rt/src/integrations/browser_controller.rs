@@ -3573,8 +3573,9 @@ fn is_raw_emulation_write(method: &str) -> bool {
 }
 
 fn fence_raw_emulation(runtime: &mut BrowserRuntime, method: &str, target_id: Option<&str>) {
+    // Any raw command except a read-only query may change emulation, whatever its domain.
+    runtime.note_raw_cdp(method, target_id);
     if is_raw_emulation_write(method) {
-        runtime.note_raw_emulation(target_id);
         if let Some(id) = target_id {
             runtime
                 .tab_gate(id)
