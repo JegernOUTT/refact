@@ -10134,13 +10134,13 @@ fn js_timeout_before(deadline: Instant) -> Duration {
 
 /// Chrome reports the script timeout it enforced as a bare -32603 when the call awaits a
 /// promise and as -32000 "Execution was terminated" otherwise, so either only counts once the
-/// timeout has elapsed.
+/// whole-millisecond timeout sent to Chrome has elapsed.
 fn ended_by_js_timeout(
     error: &(dyn std::error::Error + Send + Sync + 'static),
     elapsed: Duration,
     limit: Duration,
 ) -> bool {
-    elapsed >= limit
+    elapsed.as_millis() >= limit.as_millis()
         && error
             .downcast_ref::<headless_chrome::types::RemoteError>()
             .is_some_and(|remote| {
@@ -16928,6 +16928,12 @@ mod tests {
             Duration::from_millis(5),
             limit
         ));
+        let fractional = Duration::from_micros(600_900);
+        let before = limit - Duration::from_nanos(1);
+        for error in [&terminated, &internal] {
+            assert!(!ended_by_js_timeout(error, before, fractional));
+            assert!(ended_by_js_timeout(error, limit, fractional));
+        }
         let other = headless_chrome::types::RemoteError {
             code: -32000,
             message: "Execution context was destroyed.".to_string(),
@@ -17368,7 +17374,8 @@ mod tests {
                 generate_preview: false,
                 silent: false,
             };
-            let call = staged_evaluate("__slot", 4, &staged, &literals, Duration::from_millis(750));
+            let timeout = Duration::from_micros(750_900);
+            let call = staged_evaluate("__slot", 4, &staged, &literals, timeout);
             assert_eq!(call.user_gesture, Some(false));
             assert_eq!(call.await_promise, Some(await_promise));
             assert_eq!(call.return_by_value, Some(true));
