@@ -458,11 +458,10 @@ impl PreambleCache {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn workspace_pin_accepts_unchanged_folders_under_contention() {
+    async fn pin_after_contention(replacement: Option<PathBuf>) -> bool {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let revision = Revision::read(&gcx);
-        let held = gcx.documents_state.workspace_folders.lock().unwrap();
+        let mut held = gcx.documents_state.workspace_folders.lock().unwrap();
         let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
         let (pinned_tx, pinned_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn({
@@ -476,10 +475,25 @@ mod tests {
         // The waiter signals only once it has observed WouldBlock. Release the
         // holder before asserting, even if the waiter panics or never signals.
         let waiting = waiting_rx.recv_timeout(Duration::from_secs(5));
+        if let Some(root) = replacement {
+            *held = vec![root];
+        }
         drop(held);
         assert_eq!(waiting, Ok(()), "pin never observed folder contention");
-        assert_eq!(pinned_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        let pinned = pinned_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         worker.join().unwrap();
+        pinned
+    }
+
+    #[tokio::test]
+    async fn workspace_pin_accepts_unchanged_folders_under_contention() {
+        assert!(pin_after_contention(None).await);
+    }
+
+    #[tokio::test]
+    async fn workspace_pin_rejects_folders_changed_while_waiting() {
+        let other = tempfile::tempdir().unwrap();
+        assert!(!pin_after_contention(Some(other.path().to_owned())).await);
     }
 
     #[tokio::test]
