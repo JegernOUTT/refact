@@ -1,27 +1,61 @@
 ---
 name: refact-python-code-mode
-description: Use Python Code Mode to combine authorized tool calls, filter outputs, and produce bounded artifacts.
+description: Compose Python calls, aggregate data, handle truncation and recover background runs.
 user-invocable: false
 ---
 
 # Python Code Mode
 
-- Use `tools()` for the current bindings; `help("name")` gives argument and output details. Await ordinary bindings with keyword arguments. Helpers have their own signatures. Native-only calls (for example `wait`, `worktree_merge` and `get_goal`) use their direct definitions, not Python. A tool missing from one surface is not necessarily unavailable on the other.
-- Check each result's `ok`, `error`, `truncated` and optional `data`. `text` or `files` may contain evidence when `data` is absent. An invalid argument or policy denial may raise instead of returning an envelope. Narrow large reads, and only parallelize independent bounded calls.
-- Monty is not CPython: no subprocess, direct network or third-party imports. Use authorized tools for external actions. The last expression is returned, and `show` displays concise tables/charts to the user. Write generated files under `ARTIFACTS_DIR`; use approved editors for source changes. File reads and derived artifacts carry privacy restrictions.
-- Run state is per chat and may persist; restart clears variables, not files. A detached run delivers its result back to chat; use its native `tool_job` receipt for inspection rather than submitting another run or polling repeatedly. Stop doesn't undo effects. Tool hooks, permissions and approval rules still apply inside scripts.
+Use Python when the useful answer is smaller than the raw output: a shortlist of callers, a join across tool results, a checked report. Decide what constitutes success **before** collecting data. For example, “show three likely callers” needs a bounded sample; “find every caller” requires complete coverage and a way to detect omissions.
+
+## Pick the right surface
+
+`available_tools()` shows the current inventory; `tools()` lists Python bindings only. Names depend on this run, mode and project. Use `help("name")` for the actual signature, output schema and limits. Python does not require skill activation.
 
 ```python
 help("read") if "read" in tools() else help()
 ```
 
+- Await ordinary bindings with keyword arguments, e.g. `await glob(pattern="**/Cargo.toml", max_results=10)`. Special helpers have their own signatures: `read`, `grep` and `replace` are synchronous; `git`, `run` and `engine` are async where offered. Don't `await` a string or treat a pending call as its result.
+- Call native-only controls like `wait`, `worktree_merge` and `get_goal` directly when offered. A Python binding missing from this run isn't proof that the native control exists or is absent. Neither surface grants authority to bypass a refusal.
+- Monty has a restricted standard library, no direct network, subprocesses or third-party packages. Use authorized bindings for external effects. Paths refer to scoped files in the current checkout. Prefer approved editors for project changes; direct project writes are policy-gated. Generated deliverables go under `ARTIFACTS_DIR`. Reads and derived files carry privacy restrictions.
+
+## Worked example — inventory then inspect
+
+With `glob` and `read` available, sample Rust manifests without returning the full tree. This deliberately reports a capped list rather than claiming a complete workspace count.
+
+```python
+found = await glob(pattern="**/Cargo.toml", max_results=12)
+if not found["ok"]:
+    print(found["error"])
+elif found["truncated"] or found["data"] is None:
+    print("Inspect or narrow the result", found["text"][:600])
+else:
+    listing = found["data"]
+    print("Paths returned:", len(listing["paths"]), "more:", listing["truncated"])
+    for path in listing["paths"][:3]:
+        print(path, read(path, 1, 8))
+```
+
+A tool's own cap (`listing["truncated"]`) and a cut result envelope (`found["truncated"]`) are separate. Narrow to a package to investigate further. The first eight lines are a lead, not proof of package membership. Keep path/line evidence and inspect the relevant declarations before drawing a conclusion.
+
+For independent, bounded reads use `import asyncio` and `await asyncio.gather(...)` with async calls. Inspect **each** returned envelope. Keep dependent steps sequential: read a file, inspect the exact old text, edit once, then read it back. Serialize writes to the same target and any calls dependent on approval or a revision.
+
+## Diagnose at the right layer
+
+| Signal | Next step |
+| --- | --- |
+| `TypeError` or invalid arguments | Compare the live signature with the call, including positional vs keyword arguments. |
+| `PermissionError` or pending approval | Stop at that boundary. Don't replay through another tool. |
+| `r["ok"]` is false | Report the nested `error` even if Python itself completed. |
+| `ok` but little evidence | Check optional `data`, `text`, `files` and truncation. For command tools check the actual exit status and whether the intended test ran. |
+
+The last expression is returned. Use `show` for a small user-facing table or chart; verify saved files before linking. Don't print whole result envelopes by default.
+
 @include references/results.md
 
-## Construct a bounded run
+## Recover without duplicating effects
 
-- Inspect `tools()` and `help("name")` in the current chat. The binding set is scoped by mode, provider, project, and run; a remembered binding or model-generated tool name is not authority. Read the current native tool list for controls not bound in Python. Do not assume activating this skill is a prerequisite for calling Python.
-- Await ordinary tools with keyword arguments. `read`, `grep`, and `replace` are synchronous helpers; `git`, `run`, and `engine` are async where offered. Parallelize independent reads with `asyncio.gather`; serialize dependent calls, writes to the same location, and steps whose approval or revision must be inspected first.
-- Read structured fields and `truncated`; distinguish policy/denial errors, invalid arguments, nested tool failures and a command's actual exit status. A Python run can finish while a nested tool failed. Do not turn errors into empty data or use a different surface to evade a denial. Return compact evidence rather than dumping full output.
-- The Monty sandbox has a restricted stdlib and no direct network, subprocesses or third-party packages. Use authorized bindings for such effects. Paths operate on real scoped files and the current checkout. Direct writes outside `ARTIFACTS_DIR` require the effective write policy; project edits should normally use the appropriate editing tool. Read and verify material outputs before linking them as artifacts.
-- Variables may survive between calls; restart resets the interpreter, not files or external effects. Only one Python run is active per chat. An accepted background receipt is not the result; await native delivery rather than launching another run or replaying it. After interruption, inspect whether nested effects already happened before retrying.
-- Ordinary exceptions can preserve variables set before the failure; resource exhaustion may reset or restore a previous session. Neither restores files nor undoes nested tool effects. Inspect the run receipt for state persistence/reset and use the bound run directories for detailed records. For a stuck worker, the native Python `action="hard_restart"` request is separate from code and may require approval; it keeps artifacts.
+Only one Python run is active per chat. A detached run's receipt isn't its result. Wait for automatic delivery rather than polling or starting another run; use the native `tool_job` receipt for inspection when needed. Stop or cancellation doesn't undo writes or external actions.
+
+Variables can survive between calls and even ordinary exceptions. Resource exhaustion may reset the session or restore earlier state. Check the run receipt and bound run directories for what persisted. Re-read actual files and inspect nested effects before resuming. Restart clears interpreter variables, not files; for a stuck worker request Python `action="hard_restart"` separately without code or other run options. It may require approval and keeps artifacts.

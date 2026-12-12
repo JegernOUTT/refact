@@ -1,20 +1,57 @@
 ---
 name: refact-goals
-description: Use for an owned outcome, a nested execution plan, progress reporting and explicit verification.
+description: Track a verifiable outcome, plan work, report progress and submit completion.
 user-invocable: false
 ---
 
 # Goals, plans and verification
 
-- Check native `get_goal` for ownership, status and criteria. Install a new outcome with native `set_goal` only when there is no owned goal; give concrete criteria, a bounded verification plan, and any needed tasks. Planning-only goals start paused pending user approval. A copied goal is not authority to pursue it.
-- Use native `update_goal` for progress, plans and evidence, not another goal install. Distinguish self-reported handoff, acceptance, landing and on-target verification; include the target revision and checks actually run. Before resuming interrupted work, inspect and reconcile external effects. Honor the user’s pause, stop, and budget decisions; do not widen the approved scope.
-- Submit completion only with evidence, or use `validate_goal` to obtain gaps. Progress ≠ completion; handed off ≠ verified. Report a failed check, verifier outage, or pending approval as such. `pause`/`resume` are scoped off-ramps; indefinite/manual/safety holds require user action. Standalone plan tools are retired; use the plan nested in the goal.
-- Goal calls are native-only. Inspect the direct tool descriptions for current fields; don't put `get_goal()` inside a Python script. A deterministic, read-only native request is `get_goal` with `{}`; a no-goal result means there is no current goal to update.
+Use a goal for a multi-step outcome or a completed Agent investigation, review or change. A short answer or status update doesn't need a new goal. Goal calls are **native**, not Python. The JSON below gives arguments for individual calls, not a script to replay.
 
-## Own an outcome, not a transcript
+## Recover custody first
 
-- Check `get_goal` before `set_goal`. A goal defines measurable acceptance and ongoing custody; a plan describes method; task items are progress records. Put commands on criteria only when recognized, read-only and scoped to the worktree. An attached criterion that failed or did not run blocks verification; a prose `verify_hint` never runs.
-- Use `update_goal` for stage, evidence, next decision and blocker; explain who needs to act instead of repeatedly resubmitting an unchanged completion. Respect paused, inactive and terminal states and inspect any configured turn/token/time limits. If resuming an interrupted attempt, inspect external effects first, then record reconciliation with the attempt number.
-- Record `handed_off` with deliverables and open gaps when work must stop; it pauses pursuit without asserting verification. `accepted`, `landed`, and `verified_on_target` answer different questions; self-reported facts do not replace observed worktree landings or checks.
-- In `update_goal(completion=...)`, include a one-sentence `summary`, a standalone Markdown `report` with the actual result, evidence/commands and limits, and `files_changed` when applicable. Submission requests verification; only a passing verifier completes the goal. `validate_goal` can expose gaps but does not submit the user's report. A planner's goal requires user approval to start, and task/worker goal ownership is governed by the board rather than the presence of copied text.
-- Criteria are set at install time; `update_goal` does not replace them. Use append delivery for completion. `get_goal` exposes budgets, wait reasons, verifier gaps, and adopted work without a working copy; do not substitute a new goal for an adopted one. Agents can clear their active timed snooze, not manual or safety pauses: those require the user.
+Call `get_goal` with `{}`. Read owner, status, revision, plan, tasks, checkpoint, wait reason, budget and latest verification. Use `{"include_history":true}` if the bounded view doesn't explain a decision. A copied parent goal gives context, not ownership; board roles govern task goals. An adopted goal may have no working copy. Resolve its checkout before editing; don't install a replacement.
+
+- **No owned goal:** when authorized, use `set_goal` once. Plan-mode and task-planning goals start paused pending user approval. A plan is not permission to start.
+- **Active goal:** continue with `update_goal`. Respect approved scope and remaining turns, tokens and time. Don't restart to reset a limit.
+- **Stopped, paused, inactive or terminal:** inspect why before acting. Honor user stops. Where available, `pause` can suspend pursuit; `resume` only clears an active timed snooze. Manual, indefinite and safety holds need the user.
+
+## Write the contract before the method
+
+For a parser fix, `set_goal` might take:
+
+```json
+{
+  "content":"Accept a missing timeout in saved jobs without accepting invalid values.",
+  "criteria":[
+    {"id":"C1","text":"Omitted timeout uses the documented default; zero and negatives are rejected.","verify_command":"cargo test --lib timeout"},
+    {"id":"C2","text":"Existing explicit positive values survive loading.","verify_hint":"Trace a saved job through the public loader and cite its regression case."}
+  ],
+  "plan":{"content":"Reproduce via loader, add boundary cases, fix parser, rerun loader and library suites."},
+  "tasks":[{"id":"T1","content":"Reproduce missing and invalid values","status":"pending"}]
+}
+```
+
+Use stable criterion IDs. `update_goal` doesn't replace criteria. Attach only recognized, read-only commands scoped to the worktree; no shell operators except a leading `cd <dir> &&`. Confirm the filter actually runs the intended cases. A failed or unrun attached command blocks verification. `verify_hint` is prose, never executed. If the contract needs to change, surface it rather than editing the plan to redefine success.
+
+## Advance without claiming completion
+
+Keep method in the nested `plan` (`content` for the plan, `note` for an update), not standalone plan tools. Sending `tasks` replaces the **whole list**; preserve unchanged items. `[]` clears it. Use `progress` for a current position and an observed result:
+
+```json
+{"progress":{"position":{"stage":{"label":"Boundary cases","link":{"kind":"criterion","id":"C1"}},"activity":"Checking the public loader"},"result":"Reproduced missing timeout failure. Zero remains rejected."}}
+```
+
+For a blocker, name what must change in `position.blocker` with `description` and `state`; put the decision and owner in `position.next_decision`. After interruption, inspect process, file, branch and external effects before retrying. Record the actual attempt via `update_goal`, e.g. `{"fact":{"kind":"reconciled","attempt":2,"summary":"Target unchanged; source commit exists. No second commit needed."}}`.
+
+Record facts separately. These are self-reports, not engine observations:
+
+- `handed_off`: include `deliverables` and `open_gaps` when work must stop. This pauses pursuit without forcing another verification turn.
+- `accepted`: state `basis` (`evidence`, `judgment` or an authorized `exception`). This doesn't apply the change.
+- `landed`: identify `candidate` and `target`. For `verified_on_target` give `target` and `result` (`passed`, `failed`, `not_run`); cite the revision and checks in `summary`.
+
+## Submit and read the verdict
+
+When evidence covers the contract, send `update_goal` with `completion` using default append delivery. Include a one-sentence `summary`, standalone Markdown `report` mapping criteria to evidence, commands, outcomes, deliverables and limits, plus `files_changed` when applicable. Progress and a final chat reply don't submit that report.
+
+Submission requests verification. `validate_goal` can expose gaps **or complete a passing goal**; it isn't a dry run or a report substitute. Read the latest verdict. Address the exact failed criterion with new evidence, or report the blocked check, exhausted budget or verifier outage. Never loop on an unchanged submission.

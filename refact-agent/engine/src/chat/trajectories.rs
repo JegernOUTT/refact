@@ -7558,6 +7558,7 @@ fn apply_external_delete_to_session(
     session.temporary_skills.clear();
     session.active_skill_instances.clear();
     session.skill_model_index.clear();
+    session.tool_guide_mode = crate::ext::skills_context::SkillsAutoTrigger::Off;
     session.skill_load_diagnostics = Default::default();
     session.mcp_skill_index_servers.clear();
     session.reset_settings_incarnation();
@@ -7616,6 +7617,7 @@ fn apply_loaded_external_update_to_session(
     session.temporary_skills.clear();
     session.active_skill_instances.clear();
     session.skill_model_index.clear();
+    session.tool_guide_mode = crate::ext::skills_context::SkillsAutoTrigger::Off;
     session.skill_load_diagnostics = Default::default();
     session.mcp_skill_index_servers.clear();
     session.runtime.code_mode = None;
@@ -21398,6 +21400,7 @@ mod tests {
             active_command: ActiveCommandContext::default(),
             skills_available_count: 0,
             skill_model_index: String::new(),
+            tool_guide_mode: crate::ext::skills_context::SkillsAutoTrigger::Off,
             skill_load_diagnostics: Default::default(),
             mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),
@@ -21605,6 +21608,7 @@ mod tests {
             active_command: ActiveCommandContext::default(),
             skills_available_count: 0,
             skill_model_index: String::new(),
+            tool_guide_mode: crate::ext::skills_context::SkillsAutoTrigger::Off,
             skill_load_diagnostics: Default::default(),
             mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),

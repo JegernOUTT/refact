@@ -506,6 +506,7 @@ pub struct ChatSession {
     pub active_skill_instances: Vec<crate::ext::skill_activation::Activation>,
     pub skills_available_count: usize,
     pub skill_model_index: String,
+    pub(crate) tool_guide_mode: crate::ext::skills_context::SkillsAutoTrigger,
     pub skill_load_diagnostics: crate::ext::skill_load_diagnostics::LiveDiagnostics,
     pub(crate) mcp_skill_index_servers: Vec<String>,
     pub skills_included: Vec<String>,

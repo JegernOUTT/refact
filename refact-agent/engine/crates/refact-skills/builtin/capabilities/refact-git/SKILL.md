@@ -1,26 +1,51 @@
 ---
 name: refact-git
-description: Use for reading Git status, diffs and history, and checking the scope of a proposed delivery.
+description: Read Git status, staged and unstaged diffs, revision ranges and file history.
 user-invocable: false
 ---
 
 # Git inspection and delivery
 
-- Use the Python `git` helper for read-only status, diffs, log, commit/file inspection and branches without spawning a command. Start with status in the active checkout. Compare unstaged, staged and revision diffs separately; inspect untracked files separately because they aren't in the diff. Use literal repo-relative paths for scoped history or diffs.
-- Read `data`, `withheld_count`, `truncated` and per-file truncation; shallow history, excluded paths and missing patches limit conclusions. Don't equate a short result with a clean full tree. The helper doesn't fetch, mutate, or refresh the index.
-- Before any authorized Git write, confirm target branch/worktree, intended files and unrelated edits. Run verification in the source checkout. Use the board workflow for card landings and native worktree lifecycle for ordinary chat checkouts. Commit, local landing and remote push are distinct; do not push or rewrite history without authority. File privacy rules and command approvals are separate.
-- Discover supported read operations with `help("git")`; shell Git is subject to shell approval, and `git_risk`/`code_why` are review signals, not a source of repository state.
+Start by identifying **which two states** you want to compare. HEAD names a commit; the index holds staged content; the working tree holds files on disk. A path can have three different versions. Untracked files are separate, and unsaved editor changes need not appear in Git.
+
+The Python `git` helper reads the repository containing `PROJECT_ROOT`, limited to the chat's workspace folders. It does not invoke shell Git, fetch, mutate, or refresh the index. Check `tools()` and `help("git")` for availability and current limits.
 
 ```python
 if "git" in tools():
     r = await git("status")
-    print(r["data"]["branch"] if r["ok"] else r["error"])
+    if r["ok"]:
+        s = r["data"]
+        print(s["root"], s["branch"], s["head_oid"], s["repo_state"])
+        for f in s["changes"][:20]:
+            print(f["path"], "staged", f["staged"], "unstaged", f["unstaged"])
+        print("untracked", s["untracked"][:10], "conflicts", s["conflicted"][:10])
+        print("withheld", s["withheld_count"], "truncated", s["truncated"] or r["truncated"])
+    else:
+        print(r["error"])
 ```
 
-## Establish an intent-specific comparison
+Inspect `head_detached` and `unborn` before assuming a branch or parent commit exists. Resolve unexpected roots, conflicts or in-progress operations before changing anything. The sample limits displayed rows; inspect the rest before claiming a full inventory.
 
-- Read `git("status")` first: name the checkout and head, distinguish staged, unstaged, untracked, conflicted, and withheld results, and keep unrelated changes separate. Use `git("diff", staged=True)` for the index and `git("diff", rev=...)` for an intended revision comparison; inspect the actual base/meaning of that comparison rather than calling every diff “the PR”.
-- Use `git("log", n=..., path=...)` for bounded file history and `git("show", rev, path)` for a precise committed preimage. Prefer literal checkout-relative paths and commit IDs when evidence must remain reproducible. Respect output/scope filtering; a limited result is not a clean tree or absent history.
-- The Python Git helper is read-only. Use the registered lifecycle for Refact worktree landing and authorized shell Git only when changes, staging or conflict resolution are required. Before any mutation, inspect the target, specify the intended files, and avoid reset, deletion, force-push or publishing merely to get a clean state.
-- Local branch and CI status are distinct. CI status/log inspection is read-only evidence of a particular run, ref and job, not authority to dispatch or publish. Report actual check runs, and never present a local commit or merge as a push or a green remote check.
-- `git("diff")` compares index to working tree; `staged=True` compares HEAD to index. `rev="A..B"` compares the two trees; `rev="A...B"` compares their merge base to B. `git("show", rev)` shows the first-parent patch; supply a path to read the historical file and inspect `exists`, `binary`, and truncation. `withheld_count` covers file admission, not redaction of commit messages or ref names.
+## Choose the comparison
+
+| Question | Python call | From → to |
+|---|---|---|
+| What is not staged? | `await git("diff")` | index → working tree |
+| What would the index commit? | `await git("diff", staged=True)` | HEAD → index |
+| What is the net tracked change? | `await git("diff", rev="HEAD")` | HEAD → working tree |
+| How do these tips differ? | `await git("diff", rev="A..B")` | tree A → tree B |
+| What did B change since divergence? | `await git("diff", rev="A...B")` | merge base of A and B → B |
+
+**Why check both layers?** If a timeout was staged from 30 to 60 and then edited back to 30, the net HEAD comparison can be empty while the index still proposes 60. Inspect both patches before staging; adding the entire path could discard the intended split. Read untracked files separately. Helper diffs also omit submodules.
+
+For a branch review, resolve local refs with `await git("branches")` and record commit IDs. A three-dot diff excludes uncommitted work and changes unique to A. Remote-tracking refs and ahead/behind are local observations, not a live remote check. Do not use `git_risk` or `code_why` as repository state.
+
+## Trace a change through history
+
+- `await git("log", n=10, path="src/options.rs")` bounds file history. In **log**, `rev="A..B"` selects commits reachable from B but not A, not a tree diff. Check `shallow`, `scan_truncated` and each commit's `files_truncated`; follow `old_path` across renames when available.
+- `await git("show", rev)` shows a commit's first-parent patch. `await git("show", rev, path)` reads a committed file; inspect `exists`, `binary`, `link` and `truncated` before relying on `text`. Use literal repo-relative paths, not globs or `rev:path`. A missing revision can reflect shallow or absent local history.
+- Check `data.files`, `patch_truncated`, `truncated` and `withheld_count`. Narrow a large diff with `path=`. A missing patch can be binary, oversized or a symlink. Withheld paths are not clean paths; commit messages, authors and ref names are not redacted by this count. Respect privacy refusals.
+
+## Verify delivery
+
+Before an authorized write, recheck the target checkout and branch, preserve unrelated hunks and verify the exact candidate in the source checkout. Use authorized shell Git for necessary staging or conflict resolution, the board workflow for card landings, and registered worktree tools for ordinary chat landings. Do not reset, delete, rewrite history or publish just to clean up. Report a local commit, a local merge, a push and CI as separate facts. Tie remote check evidence to the actual run, ref and job; inspection does not authorize dispatch.

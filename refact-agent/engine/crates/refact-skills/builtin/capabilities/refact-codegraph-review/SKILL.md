@@ -1,25 +1,42 @@
 ---
 name: refact-codegraph-review
-description: Use for change impact, code health or evidence-backed review findings; verify graph results against source.
+description: Assess change impact, code health and graph findings against source evidence.
 user-invocable: false
 ---
 
 # CodeGraph analysis and durable review
 
-- Check readiness before interpreting cross-file edges. Start with `codegraph_overview`, narrow to changed files with `pr_blast` and `code_health`, and verify the relevant callers and tests. Use `security_scan` for defensive findings to fix, `dead_code` and `code_duplication` for candidates, `code_map` for orientation, and `git_risk`/`code_why` for history signals.
-- Inspect `summary`, `index_state`, `partial` and `warning` when present. A building index, dynamic entry point or incomplete history can hide edges; a score is a prioritization hint, not a verdict. Pin findings to a source path, lines and revision and distinguish observed behavior from inference.
-- For a durable review, use native `review_open` when available and authorized. Read its review context, cite revisions with `review_source`, and store evidence or findings via the review tools. Drafts, imported comments and outbox records are not proof of publication. Don't publish, mutate code, or initiate execution just because you can inspect a review; use the relevant authority and approvals.
-- Get current signatures via `tools()`/`help()` and `help("engine.index")` if bound. Read-only starting point:
+Use the graph to decide **where to read next**. It describes indexed relationships, not which branch executed or what a patch changed. Pin the base and candidate, read the diff, and name the contract at risk before asking for impact. Make sure the indexed paths correspond to that checkout. A ready index is not proof that it represents a particular commit or unsaved buffer.
+
+## Check coverage before following edges
+
+Inspect `tools()` and `help()` for bound tools; `help("engine.index")` may also be available. Start read-only:
 
 ```python
 if "codegraph_overview" in tools():
     r = await codegraph_overview()
-    print(r["data"].get("index_state") if r["ok"] and r["data"] else r["error"])
+    if r["ok"] and r["data"]:
+        d = r["data"]
+        print(d["summary"], d["index_state"], d["partial"], d.get("warning"))
+        print("truncated:", r["truncated"])
+    else:
+        print(r["error"], r["text"][:300])
 ```
 
-## Use graph results as leads, not proof
+Look for `index_state.cross_file_ready`, queued work and cross-file edges. Check `partial`, `warning` and truncation on each subsequent result too. A building graph can have many nodes but few resolved callers. If coverage is partial, stale or unavailable, inspect the actual diff and search directly for identifiers, imports, registrations and serialized names. State what was not covered.
 
-- Start with `codegraph_overview` for index state and coverage, then choose `pr_blast` for changed-file neighborhoods, `code_health` for file-level structure, `code_map` for architecture, or `git_risk` for history-backed hotspots. Check each result for partial/stale state and truncation. Heuristic risk scores are prioritization, not findings or attribution.
-- Use `dead_code` and `code_duplication` to generate candidates. Check exports and external callers, generated code, test/feature gates, dynamic registration, and why similar code changes independently before proposing a removal or deduplication. No graph callers is insufficient evidence on its own.
-- Pin the review diff and compare returned paths/line ranges with source in the actual checkout. Open the changed hunk, immediate callers, cases that should remain rejected, and appropriate tests before reporting. If graph support is incomplete, use direct Git and text/symbol search and mark unverified coverage.
-- For adversarial review, Canvas evidence, and the full write-up, activate `builtin:capability:refact-review`. A source-backed graph lead and an executed reproduction are different evidence.
+## Trace a change outward
+
+1. Supply **paths**, not a revision or diff text. For example, `await pr_blast(changed_files=["src/options.rs"], max_depth=1)` starts at symbols in that file and walks reverse dependencies. Deleted paths are accepted, but if their nodes disappeared, inspect the old source and uses at the base. Include both sides of a rename in the investigation.
+2. Read `directly_impacted` first. Check each `path`, `symbol`, `distance` and `via` against source. Seeds are **whole files**, not changed lines; a caller may depend on a different symbol. Other changed files are seeds too, so inspect calls between them separately. A structural dependency need not imply a runtime call.
+3. Widen `max_depth` to 2 or 3 when a wrapper passes the value on. `transitively_impacted` is a list of leads, not complete call stacks. Each list exposes at most 30 impacts; `impacted_file_count` counts distinct files, not symbols. Split a large change by subsystem rather than treating short lists as exhaustive.
+
+**Worked example:** a parser now maps a missing timeout to zero. A graph hit points to a worker constructor. Read whether it passes zero to a timer, treats it as disabled, or substitutes a default first. Compare the old parser and worker, then inspect tests for omitted, explicit zero and invalid input. If the worker normalizes both cases identically, discard that regression claim. If it now starts an immediate timer, cite both branches and identify the smallest reproducing check.
+
+## Choose secondary evidence by question
+
+- Use `code_map` for architecture and `code_health(file_path=...)` for complexity, nesting and file-level findings. Only interpret optional `coverage_file` data when the report corresponds to the candidate. A grade or changed score alone is not a defect.
+- For `dead_code`, check public exports, generated bindings, feature gates, tests and dynamic entry points. For `code_duplication`, check whether the copies must evolve together. Neither result justifies automatic deletion or extraction.
+- `git_risk`, `code_why` and suggested reviewers are history signals, not ownership or blame. History can be shallow. Keep any `security_scan` findings tied to verified defensive fixes rather than reporting a score as a finding.
+
+For adversarial review and Canvas evidence, activate `builtin:capability:refact-review`. When authorized, use native `review_open`, read its context, cite revisions with `review_source` and store findings through the review tools. Separate source inference from executed reproduction. A draft, imported comment or outbox entry does not establish publication; inspection alone does not authorize execution, edits or posting.

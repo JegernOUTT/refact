@@ -5047,6 +5047,7 @@ async fn run_llm_generation_with_progress(
         skill_update,
         skill_history,
         optional_skill_catalog,
+        tool_guide,
         availability_notice,
         mode_notice,
     ) = {
@@ -5075,6 +5076,7 @@ async fn run_llm_generation_with_progress(
         let mut update = None;
         let mut skill_history = None;
         let mut optional = None;
+        let mut tool_guide = None;
         let mut availability_notice = None;
         let mode_notice = if let Some(mode) = codex_mode {
             let now = chrono::Utc::now();
@@ -5111,7 +5113,20 @@ async fn run_llm_generation_with_progress(
                 &messages, &session.active_skill_instances, index, &session.mcp_skill_index_servers, facts.clone(),
             );
             availability_notice = view.availability.next_notice(&messages);
-            if update.is_some() || availability_notice.is_some() || mode_notice.is_some() {
+            if index.is_some()
+                && !session
+                    .sent_history_confirmation
+                    .as_ref()
+                    .is_some_and(|c| c.approved)
+            {
+                tool_guide =
+                    super::tool_guides::for_results(&messages, &session, &view.availability.names);
+            }
+            if update.is_some()
+                || tool_guide.is_some()
+                || availability_notice.is_some()
+                || mode_notice.is_some()
+            {
                 skill_history = Some(skill_history_digest(&messages)?);
             }
             if let Some(message) = &update {
@@ -5140,6 +5155,7 @@ async fn run_llm_generation_with_progress(
             update,
             skill_history,
             optional,
+            tool_guide,
             availability_notice,
             mode_notice,
         )
@@ -5300,6 +5316,10 @@ async fn run_llm_generation_with_progress(
         code_mode_mcp_lazy: !reconciling && mcp_lazy_active,
         code_mode_execution_tools: (!reconciling && code_mode_active).then(|| catalog.index.tools.clone()),
         optional_skill_catalog,
+        tool_guide: match tool_guide {
+            Some(guide) => Some(guide.render().await?),
+            None => None,
+        },
         codex_mode,
         codex_notice: mode_notice,
         ..Default::default()
@@ -5429,6 +5449,16 @@ async fn run_llm_generation_with_progress(
         session.last_prompt_messages = prepared.limited_messages.clone();
         session.tool_catalog = Some(catalog);
         append_prepared_context(&mut session, &prepared.rag_results);
+        if let Some(guide) = options.tool_guide {
+            if prepared
+                .llm_request
+                .messages
+                .iter()
+                .any(|m| m.message_id == guide.message_id)
+            {
+                session.append_admitted_input(guide);
+            }
+        }
         if let Some(notice) = options.codex_notice {
             session.append_admitted_input(notice);
         }
@@ -7873,6 +7903,20 @@ mod tests {
         let signature = resolved.prompt.lines().next().unwrap();
         assert!(!signature.is_empty());
         assert_eq!(request.matches(signature).count(), 1);
+        for example in [
+            "```svg",
+            "```html",
+            "WORKSPACE_DIR",
+            "ARTIFACTS_DIR",
+            "show(rows,",
+            "mcp_search(query=",
+            "engine.chat.tools",
+        ] {
+            assert!(
+                request.contains(example),
+                "missing Agent guidance: {example}"
+            );
+        }
         assert!(!request.contains("FAKE WORKFLOW"));
         let expect_catalog = supports_tools && automatic_catalog;
         assert_eq!(request.contains("builtin:capability:refact-python-code-mode"), expect_catalog);

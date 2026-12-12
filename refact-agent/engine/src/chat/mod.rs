@@ -147,6 +147,7 @@ pub mod transition_reservation;
 mod tests;
 mod tool_call_recovery;
 mod tool_call_recovery_oss;
+mod tool_guides;
 pub mod tool_job_delivery;
 
 /// Named gates that hold a production path at one point, so a test can force an

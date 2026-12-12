@@ -51,7 +51,11 @@ from the provider when Code Mode is active, but callable in Python if authorized
 | [refact-git](refact-git/SKILL.md) | — |
 | [refact-agents](refact-agents/SKILL.md) | `subagent`, `agents_overview`, `agent_list`, `agent_status`, `agent_result`, `agent_cancel`, `agent_lifecycle`, `agent_message`, `agent_peer_grant`, `agent_mailbox`, `agent_approval`, `progress_report`, `work_overview`, `work_inspect`, `metrics`, `causal_trace`, `disagreement_file`, `disagreement_list`, `disagreement_adjudicate`, `claim_record`, `claim_list`, `team_seat`, `team_role_grant` |
 | [refact-knowledge-history](refact-knowledge-history/SKILL.md) | `knowledge`, `create_knowledge`, `get_trajectory_context`, `search_trajectories`, `set_trajectory_label`, `doc_list`, `doc_get`, `doc_create`, `doc_update`, `doc_append`, `doc_delete`, `doc_pin`, `doc_history`, `task_mem_save`, `task_mem_get`, `task_mem_search`, `task_mem_pin`, `task_mem_archive`, `task_mem_unarchive`, `task_mem_inbox`, `task_mem_triage_done`, `organization_list`, `organization_candidates`, `organization_apply`, `organization_status` |
-| [refact-integrations-models](refact-integrations-models/SKILL.md) | `manage_mcp` |
+| [refact-integrations-models](refact-integrations-models/SKILL.md) | Configured integrations and model slots |
+| [refact-mcp](refact-mcp/SKILL.md) | `manage_mcp`, `mcp_tool_search`, `mcp_call`, direct MCP integrations |
+| [refact-context-recovery](refact-context-recovery/SKILL.md) | Active context, history, recovery and reconciliation |
+| [refact-presentation](refact-presentation/SKILL.md) | Chat preview fences, Python displays, `ask_questions` |
+| [refact-scheduling](refact-scheduling/SKILL.md) | `schedule`, timing, delivery, automation approvals |
 | [refact-goals](refact-goals/SKILL.md) | `set_goal`, `update_goal`, `get_goal`, `validate_goal` |
 | [refact-skill-authoring](refact-skill-authoring/SKILL.md) | `activate_skill` |
 | [refact-buddy](refact-buddy/SKILL.md) | `ask_questions`, `buddy_say`, `buddy_render_controls`, `buddy_get_logs`, `buddy_get_internal_context`, `buddy_create_issue`, `buddy_open_view`, `buddy_open_setup_flow`, `buddy_create_draft`, `buddy_launch_investigation`, `buddy_log_activity`, `buddy_speak`, `buddy_runtime_event`, `buddy_memory_search`, `buddy_memory_create`, `buddy_memory_archive`, `buddy_memory_retag`, `buddy_memory_merge`, `buddy_user_pref_list`, `buddy_user_pref_upsert`, `buddy_user_pref_remove`, `refact_engine_clone`, `refact_engine_search`, `refact_engine_cat`, `buddy_open_issue` |

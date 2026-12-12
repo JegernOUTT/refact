@@ -19,7 +19,17 @@
         "refact-worktrees",
         "refact-python-code-mode",
         "refact-artifacts",
-        "refact-skill-authoring"
+        "refact-skill-authoring",
+        "refact-presentation",
+        "refact-mcp",
+        "refact-context-recovery",
+        "refact-scheduling",
+        "refact-engine-operations",
+        "refact-integrations-models",
+        "refact-knowledge-history",
+        "refact-shell-processes",
+        "refact-browser-visual-qa",
+        "refact-web-search"
       ],
       "workflow_coverage": [
         "scoped execution",

@@ -1,27 +1,41 @@
 ---
 name: refact-agents
-description: Use for bounded parallel delegation, owned-child coordination, and evidence-based handoffs.
+description: Delegate independent work, coordinate children and verify their actual results.
 user-invocable: false
 ---
 
 # Background agents and coordination
 
-- Use `subagent` for an ordinary background child; use board `spawn_agent` for task cards. Give a bounded task, file targets, an explicit tool ceiling, and a checkable deliverable. For research, grant only approved read tools; prompt wording is not an authority boundary. Use isolated worktrees for independent edits when appropriate and confirm whether they auto-merge.
-- Track the full returned agent ID (not the chat ID or a short label). Inspect with `agents_overview`/`agent_status`, steer with `agent_message`, and use native `wait` on `agents` when a result is needed. Use `agent_result` for terminal output and then independently verify the artifact; structural deliverable status is not verification. Children use `progress_report` if bound and `agent_message` to their parent.
-- Use `work_overview`/`work_inspect` to find scoped work and `claim_list`/`disagreement_list` to review recorded positions. Discovery does not grant mail, edit or approval authority. Keep reports tied to concrete revisions and evidence. Review permissions before approving a child action; cooperative hold, cancel and lifecycle recovery are distinct and may leave effects behind.
-- Check `tools()`/`help("subagent")` or the direct schema for `wait`. Before authorized recovery, inspect the saved run generation and reconcile partial output rather than restarting blindly.
+## Choose the right owner
+
+Use `subagent` for a question or change that a separate, stateful child can finish independently. A single lookup is usually faster here. Task cards belong to `spawn_agent` and the planner, not this channel. For ordinary same-project chat peers, use attributed chat mail: a note does not start a turn; requests and assignments can, with their own receipts and replies. A cross-root peer needs a directional, expiring grant for agent mail. A receipt is neither consent nor proof of action.
+
+Use `work_overview` / `work_inspect` to find possible overlap and `claim_list` / `disagreement_list` to locate recorded positions. Visibility grants no control. Compare the revisions behind two claims before asking another agent to resolve a disagreement.
+
+## Make the brief executable
+
+By default a child gets the task and allowed preamble, not the parent conversation. Supply the decision to make, revision, paths, constraints, non-goals and expected evidence. For more context use `launch_spec` with explicit entries or an intentional completed-history fork. Resolve skipped entries in preview before dispatch. Copying a goal doesn't transfer ownership.
+
+Example: check whether a parser change needs a migration. Substitute a real pinned revision and paths. Inspect `tools()` and `help("subagent")` first; use only permitted bindings.
 
 ```python
-if "agents_overview" in tools():
-    r = await agents_overview()
-    print(r["ok"], r["error"], r["truncated"])
+brief = dict(
+    task="On inherited HEAD a18c4de, trace saved jobs through src/load.rs into src/parse.rs. Does an omitted timeout still load? Read only; flag revision drift.",
+    expected_result="Call path with file:line, old/new behavior, counterexample or guard, checks not run.",
+    tools=["cat", "search_pattern"], worktree="inherit",
+)
+r = await subagent(action="preview", **brief)
+print(r["ok"], r["error"], r["truncated"], r["text"])
 ```
 
-## Choose the owner and wait for evidence
+Preview starts nothing. Inspect the resolved model, authority, checkout and context; only then dispatch once with `await subagent(action="run", **brief)`. Set concrete `model_name` when provider/model matters; it wins over `model_type`. A profile supplies defaults that can only be narrowed. Omitted tools inherit; “read only” in prose doesn't restrict anything. An allowlist is not OS confinement: Python and child coordination remain. Exclude execution, mutation, review and further delegation unless needed and authorized.
 
-- Use `subagent` for a separate stateful child of the current chat, not for a single mechanical read. `action="preview"` resolves launch settings without dispatch. For a real launch specify the task and expected result, a concrete model when provider/model matters, and an explicit tool allowlist. Unset settings inherit; a profile supplies defaults and can only be narrowed. `target_files` is a collision hint unless a strict scope guard enforces it, and a tool allowlist is not OS confinement. Child coordination tools are added separately.
-- Select `worktree="inherit"` for a read-only audit of the exact candidate or an isolated checkout for independent edits. Isolated children can auto-merge by default; set `auto_merge=false` when the parent must review before integration. Specify safe checkout custody and do not assign overlapping editable files without a coordination plan.
-- The launch receipt can be queued. Track the returned **agent ID**, not the child chat ID, with `agent_status`/`agent_list`, `agent_message`, native `wait`, and `agent_result`. Terminal result delivery is distinct from passing checks. Wait interruption is not cancellation. After cancellation or restart, inspect actual process/worktree effects and any retained result before starting replacement work.
-- Use attributed ordinary chat mail for same-project chat peers: notes do not start a turn; requests or assignments can, and have their own reply/receipt lifecycle. Parent-to-child messaging does not imply peer-root authority; a peer root needs an expiring directional grant. Planner/card communication stays on the task board. Never treat a coordination receipt as user consent or as proof an action happened.
-- Request one checkable handoff: scope/revision, conclusions and source locations, executed checks versus unrun checks, changed paths, and any keep/land decision. Verify material claims and relay child artifact links unchanged.
-- A child starts with its task and allowed preamble, not the parent’s conversation history. Use `launch_spec` for bounded explicit context or an intentional completed-history fork; preview complex launches and resolve skipped entries before dispatch. A copied parent goal is context, not ownership. Inspect `agent_lifecycle` before continuing or recovering a terminal child; its generation/change sequence prevents stale actions.
+- **Shared snapshot:** `inherit` sees the parent's live checkout. Freeze edits while reviewing, include any local diff in the brief, and recheck for drift before using the result.
+- **Independent edits:** declare disjoint `target_files` and the checks and integration owner. Targets are collision hints unless a strict scope guard enforces them. With `worktree="isolated"`, automatic squash merging defaults on; set `auto_merge=False` for parent review before landing. Confirm the actual starting revision; don't assume uncommitted inputs followed the child.
+
+## Track one attempt through handoff
+
+1. Save the full returned **agent ID**, not `child_chat_id` or a short label. Queued is not running. Recover the roster with `agents_overview` / `agent_list`; inspect `agent_status(agent_id=...)`. Review the exact action and permissions before approving a request.
+2. Steer with `agent_message(to=agent_id, text=...)`. Children can use `progress_report(status_line=...)` and ask `agent_message(to="parent", text=..., expects_reply=True)`. Give a concrete unblock decision, not a second assignment to the same paths.
+3. Use native `wait` with `{"target":{"kind":"agents","agent_ids":["<full agent ID>"]}}`. An interrupted wait doesn't cancel work. Read `agent_result(agent_id=...)` on termination. Verify the actual files, revision and check outcomes; a structurally complete report can be wrong. Record keep/land decisions and preserve child artifact links unchanged.
+4. Hold, cancellation and recovery are distinct. Before retrying inspect process, checkout and external effects. For a direct child use `agent_lifecycle(agent_id=..., action="inspect")`; `continue` asks a completed child another question, `recover` restarts stopped/closed work. Both require the observed `change_seq` as `expected_change_seq`. If stale, inspect again. Reconciliation acknowledges unknown outcomes, never replays them. A queued continuation can still show the previous generation's result.

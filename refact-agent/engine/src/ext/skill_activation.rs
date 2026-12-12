@@ -992,6 +992,7 @@ pub async fn refresh_chat_skills_for_generation(
     live.skill_load_diagnostics.catalog = diagnostics::NoticeFacts { offered, omitted, ..Default::default() };
     live.skills_available_count = status.available_count;
     live.skill_model_index = index;
+    live.tool_guide_mode = mode.clone();
     live.mcp_skill_index_servers = mcp_index_servers.into_iter().collect();
     let pins: Vec<_> = active.iter().map(|skill| skill.pin.clone()).collect();
     live.skills_included = pins.iter().map(|pin| pin.id.clone()).collect();

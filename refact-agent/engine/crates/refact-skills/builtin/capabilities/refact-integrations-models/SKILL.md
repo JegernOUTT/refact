@@ -1,27 +1,39 @@
 ---
 name: refact-integrations-models
-description: Use to discover allowed integrations and inspect effective provider, model and runtime configuration.
+description: Explain model routing, unavailable providers and configured integration access.
 user-invocable: false
 ---
 
 # MCP, integrations, models and settings
 
-- Check `tools()` and `help()` for configured integration bindings and their arguments. In lazy Python MCP mode, use `mcp_search` for a narrow task and `mcp_call` only with the returned tool name and current schema. In native mode, use offered MCP tools or `mcp_tool_search`/`mcp_call` if provided. A search result is discovery, not permission to run the action.
-- Use `manage_mcp` if available for MCP diagnostics, or inspect `help("engine.integrations")`, `help("engine.models")`, `help("engine.providers")` and `help("engine.settings")` when `engine` is bound. Check effective scope, access, current value and errors before proposing a change. Model defaults may move work to another provider; provider and privacy restrictions still apply with an alternate model or transport.
-- Use the smallest approved configuration change and re-read after it. Engine configuration changes ask for human approval; direct integration actions may have their own confirmation. Masked values aren't recoverable credentials. Set secrets in the approved Settings interface, not in prompts, scripts or logs. Don't disclose private files to test a server.
+A configured server can be disconnected. A connected server can expose tools this model or role cannot use. A listed tool still needs permission for the specific action. Diagnose the first missing link rather than changing providers or reconnecting by default.
 
-Read configuration metadata without contacting tools on the servers:
+## Discover and dispatch on the offered surface
+
+Check `available_tools()` for native vs Python tools and `help()` for current Python signatures. For directly offered bindings use their own schemas. In lazy mode search **before** dispatch: Python `mcp_search`, or native `mcp_tool_search`. Search is a case-insensitive regex over names and descriptions, not a natural-language ranking. For “look up ticket 42”, start with the operation, not private ticket text:
 
 ```python
-if "engine" in tools():
-    r = await engine("integrations.list", kind="mcp", limit=10)
-    print(r["ok"], r["error"], r["truncated"])
+if "mcp_search" in tools():
+    r = await mcp_search(query="get_issue|read_ticket")
+    if r["ok"] and not r["truncated"]:
+        print(r["text"])
+    else:
+        print(r["ok"], r["error"], r["truncated"])
 ```
 
-## Discover before dispatch or configuration
+- Read the returned text. A successful search can say **no matches**. Broaden to `issue|ticket` or narrow a truncated result by server. An invalid regex is a query error, not a connection failure. Check any unavailable-server hints.
+- Use the exact returned tool name and current input schema, not a display title, short server name or remembered prefix. For example, **only if** the schema requires just an integer `number` and the read is authorized, Python dispatch is `await mcp_call(tool_name=discovered_name, args={"number": 42})`. Native `mcp_call` likewise takes `tool_name` and an `args` object. Search again after inventory, scope or model changes.
+- Discovery does not contact the tool to perform the task. Distinguish a policy block, declined consent, invalid arguments, server error and successful invocation. Check the returned content for the requested record or effect. Don't resend a write after an ambiguous timeout without reconciling its outcome.
 
-- Check the actual model/provider, project scope and offered catalog before choosing an integration. When MCP lazy mode is on, use the search function on that surface before calling a discovered tool, use the exact returned canonical tool name and schema, and search again after a change to the relevant scope or inventory. Do not infer the name from its display title. Discovery is not approval or evidence that a server call happened.
-- Discover provider/model defaults through the enabled settings and model inspection surface. A slot is a default selection, not necessarily the concrete model in use; distinguish provider access, model availability, tool support, and a role-specific execution ceiling. Do not change providers or send project data elsewhere to get around a provider restriction.
-- Before editing integration or provider configuration, inspect the effective scope and intended entry. Keep credentials in the supported configuration flow and out of chat, scripts, tool arguments that do not need them, and artifacts. A configured credential, connected server, listed tool, and successful test request are independent facts.
-- Report failures distinctly: search returned no visible tool, server could not connect, the tool was disallowed, consent was denied, or an authorized invocation actually failed. Use `builtin:capability:refact-skill-authoring` for MCP skill text; remote skill activation is user-led and is not MCP tool dispatch.
-- Where `engine` is bound, `integrations.list` shows configuration; `integrations.mcp_get` and `manage_mcp` expose status, auth, and bounded logs. `models.list`/`models.get` inspect named capabilities, `models.defaults` separates configured/effective/resolved defaults, and `providers.get` masks credentials. `providers.status` can contact the provider. A changed default does not prove an active chat switched models.
+## “I configured it, but it isn't here”
+
+1. If `engine` is bound, inspect `help("engine.integrations")`. `await engine("integrations.list", kind="mcp", limit=10)` reads config metadata. Check `ok`, `error` and `truncated`, then `data` for `errors`, `total`, list truncation, scope and confirmation rules. Servers disallowed for this model may be omitted. Check project vs global and laptop vs isolated availability before concluding it's absent.
+2. If offered, `await manage_mcp(action="list")` shows short names, status, tool count, auth and privacy destination. For a server listed as `tracker`, use `await manage_mcp(action="status", name="tracker")` and, if needed, `await manage_mcp(action="logs", name="tracker", lines=10)`. Don't pass the transport prefix. Status lists at most 100 tool names; logs are redacted, not safe to forward wholesale.
+3. `await engine("integrations.mcp_get", server="tracker", scope="project")` disambiguates same-name servers and shows transport, status and schemas. For expired sign-in check `integrations.mcp_oauth_status` with the same identifiers; direct the user to Settings. If connected but absent from search, compare enabled tools, chat mode, provider access and child restrictions. Server schemas alone don't establish chat access.
+4. `manage_mcp` reconnect reruns existing configuration and can proceed without a prompt. Use only with explicit authority. For approved edits target the exact entry and scope; `save` merges supplied keys and `***` preserves existing secrets. Enter secrets in Settings, never in chat or scripts. Re-read status and rediscover tools on the next turn. Don't send private files as a connectivity test.
+
+## “I changed the default, but this chat still uses X”
+
+- Compare `chat.get` (`model`, `mode`) to `models.defaults`: `global` and `project` are inputs, `effective` includes overrides, `resolved` names models by slot. `chat`, `chat_light` and `chat_buddy` can differ. Changing a slot does not switch this chat; an approved `chat.set_model` is queued until after this turn.
+- Use `models.list` and `models.get` with `model` set to the concrete ID. `in_caps=false` with registry features describes a known model that didn't resolve here. Check `features.supports_tools` separately from mode and role limits. `providers.list` and `providers.get` (argument `provider`) show enabled state and masked configuration, not working access. `providers.status` can contact the provider and refresh tokens.
+- Engine configuration changes require approval. A provider change can redirect future data; never route around privacy or provider restrictions. See `builtin:capability:refact-engine-operations` for settings and `builtin:capability:refact-skill-authoring` for user-invoked MCP skills, distinct from tool dispatch.

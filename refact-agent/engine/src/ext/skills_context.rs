@@ -90,7 +90,7 @@ pub(crate) async fn expand_skill_includes(
 pub(crate) fn model_index_text(indices: &[crate::ext::skills::SkillIndex]) -> (String, Vec<String>) {
     let mut offered = Vec::new();
     let mut text =
-        "## Available skills\nUse activate_skill(name) when a listed skill is relevant.\n"
+        "## Available skills\nBefore specialized work, choose the closest guide and call native `activate_skill` with its exact name. These are headers, not loaded instructions. Skip guides already supplied; add others only as the task changes.\n"
             .to_string();
     for skill in indices
         .iter()

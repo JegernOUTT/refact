@@ -1,26 +1,53 @@
 ---
 name: refact-shell-processes
-description: Use for authorized local checks, managed background processes, or explicitly requested scheduled work.
+description: Run checks, manage service lifecycles and recover logs or process exit status.
 user-invocable: false
 ---
 
 # Shell, processes and scheduling
 
-- Prefer a bounded foreground `shell` (or Python `run` when bound) for builds/tests. Give the intended workdir and timeout; use exit status plus relevant output, not the mere presence of a receipt. Commands use the current shell policy; Python `run` is not an approval bypass. Shell is not a file privacy sandbox.
-- Use `process_start` for long-lived work, `process_list`/`process_read` for status and output, and native `wait` on a `process` target for terminal evidence. Keep the process ID and advance the read cursor so output isn't repeated. Use a PTY only for truly interactive programs; `process_write_stdin` targets such a process. Interrupting a wait does not stop it; `process_kill` is a separate authorized action.
-- Use `schedule` to list or manage future work only when requested. Check scope, timezone, recurrence, delivery, and whether the job is session-only or durable. `pause`/`resume` for a schedule don't stop an already-running execution. A user-approved run now is not permission for recurring runs or external delivery.
-- Use `tools()`/`help("process_list")` and inspect native schemas for `wait`/`tool_job`. A worktree-specific process or job receipt is scoped; don't read or clean up unrelated runs.
+Choose by lifetime. Use foreground execution when you need the result before continuing. Use a managed process for work that genuinely overlaps another task or must stay alive. A schedule defines future work; it is not a way to wait for today's command.
+
+Confirm the checkout, working directory, exact command and expected side effects. Check `tools()` and `help()` for current bindings. Python `run` uses the shell's approval rules. Do not switch directories, command spelling, permissions or sandbox mode to evade a refusal. Shell is not a file privacy sandbox.
+
+## Run one check to completion
+
+For a focused Rust check in this repository, when authorized:
+
+```python
+if "run" in tools():
+    check = await run("cargo test -p refact-skills --lib",
+                      cwd="refact-agent/engine", timeout=300, tail=30)
+    print(check["status"], check["exit_code"], check["error"])
+    print(check["problems"][:3], check["tail"])
+    print("truncated:", check["truncated"], "log:", check["log"])
+```
+
+`run` returns a flat result, not a nested tool `data` object. Its `ok` requires exit code zero. Confirm the intended suite actually ran: zero tests, a skipped target or the wrong package is not verification. `problems` is a heuristic, not the full diagnostic. If a retained `log` exists, inspect the first failure with `grep` or `read`; a truncated log may still omit earlier output. `withheld` means output was restricted, not empty. A timeout, kill or failure is not a pass.
+
+Direct `shell` takes `command`, a concise `description`, optional `workdir` and a foreground `timeout` in **seconds**. Set a deadline for checks that might prompt or hang. Prefer an output limit over piping to a command that masks the exit status. Inspect `status`, `exit_code`, `stdout` and `stderr` even if the tool call succeeded. If it returns `detached`, follow that **same process ID**. Do not start a second copy.
+
+## Follow a managed process
+
+1. Use `process_start` with `command`, `description` and the intended `workdir`. Omit `mode` for background work; `mode="service"` needs a nonblank `service_name`. Set `tty=False` for separate pipe streams. A PTY combines streams and supports interactive input via `process_write_stdin`. Send input only to an identified process you own.
+2. Save `process_id` and initial `next_seq`. A startup port could belong to another server; a keyword can precede a crash. Check the expected response and the process's continued status. Startup readiness is not successful termination.
+3. For output, use `await process_read(process_id=pid, since_seq=cursor)` with the saved ID and cursor. Use `0` for the first read if you still need initial output. Check `data.chunks`, `status`, `exit_code` and truncation. Advance to `data.next_seq`, not a line count. If the buffer rolled over, `from_disk=True` can read a bounded persisted tail when available, only with combined or all streams. Consider a bounded subscription for long runs.
+4. For completion use native `wait` with `target={"kind":"process","process_id":"…"}`. Its `timeout_ms` bounds observation, not execution. An interrupted wait also leaves the target alone. A `tool_job` receipt uses a job ID, not a process ID; request its result, not just status.
+
+Lost the receipt? Check the chat's processes, including completed ones, and match the command before acting:
 
 ```python
 if "process_list" in tools():
-    r = await process_list(scope="chat", status="running")
-    print(r["ok"], r["error"], r["truncated"])
+    r = await process_list(scope="chat", status="all")
+    if r["ok"] and r["data"]:
+        for p in r["data"]["processes"][:10]:
+            print(p["process_id"], p["description"], p["status"], p["exit_code"])
+    else:
+        print(r["error"])
 ```
 
-## Run, observe, and stop the right process
+Use `process_kill` only for a specific authorized target. After stopping or timing out, verify terminal state and inspect side effects already produced. Do not clean up unrelated processes across the project.
 
-- Prefer a scoped foreground verification command or `await run(...)` when available. Check actual exit status, timeout/termination state, relevant output, and any observed checks; a command receipt is not proof. Do not change permissions, sandbox mode, checkout, or command spelling merely to evade approval.
-- Use `process_start` for genuinely independent background work or a needed service. Keep the exact returned process ID and output cursor; choose PTY only when interactive input is needed or appropriate, and use pipes if separate streams matter. Startup keyword or port readiness is different from successful termination. Use `process_read` or a bounded subscription, and native `wait` if appropriate; avoid repeatedly dumping the same output. Check retained/truncated output and find the actual terminal exit code.
-- Send input or stop only an identified process you own and intend to affect. Wait interruption does not stop the process. After stop or timeout, confirm terminal state and account for files or service state already changed. Do not kill project-wide processes to clean up one check.
-- Use scheduling only for requested future or repeated work. Inspect the schedule, ID, timing, owner and scope before changing or cancelling it; a job definition is not a completed run. Keep approvals and review evidence tied to the command that actually ran.
-- A direct foreground shell call can detach and return the same process ID: do not rerun it. A process-targeted wait timeout leaves the process running; an execution timeout is different. Startup port or log probes are preliminary, not proof of process identity or health. Check terminal `exit_code` even when the tool does not flag failure. Prefer `command_argv` for scheduled commands; do not assume a shell will interpret pipes or redirection.
+## Future runs
+
+Use `schedule` only for requested future work. List existing jobs and check owner, ID, session or durable scope, timezone, recurrence and delivery. Prefer `command_argv`; do not assume shell pipes or redirection. Changing or cancelling future triggers does not establish that an active execution stopped. Approval for one local run does not cover recurring work or external delivery.

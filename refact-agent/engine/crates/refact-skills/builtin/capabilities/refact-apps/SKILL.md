@@ -1,27 +1,62 @@
 ---
 name: refact-apps
-description: Use for authoring and inspecting Refact apps, bindings, state and supervised views.
+description: Build a reusable interactive panel, bind data, publish and verify its live revision.
 user-invocable: false
 ---
 
 # Refact apps and supervised viewers
 
-- Start with `app` list/get to identify the app, scope and revision, then inspect source and state. Use `app_build(action="status")` to inspect draft and published revisions and `app_inspect`/`app_screenshot` to verify a particular view. Build output, a running view, and a screenshot are different evidence.
-- `app_binding` attaches an app to the intended chat; `app_layout` arranges attached bindings; `app_view` controls the supervised viewer. Keep app, binding and view IDs distinct. Use `app_state` for app state, `app_source` for source operations and `app_event` for supervised app interactions; inspect the action contract before doing anything that changes state.
-- Save and build only intended edits, using revision checks where supported; if a revision or binding moved, re-read it. Privacy, ownership and action-specific approvals apply. Don't assume arbitrary project shell commands, app code, or screenshot data have permission to reach another destination.
-- Discover current action names with `tools()` and `help("app")`. This read-only example reports whether listing worked, including on an empty catalog:
+Use an App for a reusable panel with remembered state or live, permission-controlled data. Use an inline answer or `builtin:capability:refact-artifacts` for a one-off report. A useful mental model is **draft → published bundle → binding → live view**. Publishing code, saving user state and running a collector are independent operations.
+
+## Choose the exact object
+
+Check `tools()` and `help("app")`. Start with `app(action="help")` for the installed SDK, manifest, theme and CSP contract. For Python bindings, a read-only catalog check is:
 
 ```python
 if "app" in tools():
     r = await app(action="list")
     print(r["ok"], r["error"], r["truncated"])
+    if r["ok"]:
+        print(r["text"][:1200])
 ```
 
-## Decide, publish, and verify separately
+Use `app(action="get", app_id=A)` for an existing UUID, or `create` with `slug` and `name` for an authorized new app. App operations may run without a confirmation prompt; verify ownership, scope and intent before changing anything.
 
-1. Choose an App when the user needs a reusable interactive panel, remembered state, or live permission-controlled data. A chat reply or a one-off artifact is better for static results. Start with `app(action="help")`, then list/get the target and inspect its scope and revision before editing.
-2. Create/edit the draft with `app`. A draft is not what users open from the Apps catalog. Use `app_build(action="publish")` to validate and explicitly publish the intended revision under the current authorization; saving or checking a draft does not publish it. Report build diagnostics and leave the published version unchanged on a failed check rather than swapping to a different revision.
-3. Use `app_source` for managed data feeds and verify the effective source grants before reading or refreshing anything. An app manifest or the panel's JavaScript cannot grant itself unrestricted shell, network, or workspace access. Verify inputs and scope with read actions before changing state or creating a binding.
-4. Use `app_binding` for chat attachments, `app_layout` for arranging bindings, and `app_view` to open the intended supervised view. Distinguish catalog app/revision, binding, and live view; an App may also open standalone. A panel can stage information for a user to review and add to chat; this is not sending a message on the user's behalf.
-5. Verify durable state and runtime behavior with `app_state`, `app_inspect`, and `app_event`; use `app_screenshot` only for the matching available live view. A successful build is not a rendered screenshot, a static screenshot is not a passed interaction, and a read of app state does not prove a screenshot represents the same revision. Record what you actually verified.
-- Keep the string draft/published revisions, numeric workspace/state revisions, and view generation distinct. `app_source list/read` describe the draft; `status` observes live runtime state. Publish does not run a shell build. Publication, a matching source grant, and starting the collector are separate steps. Reacquire the live view after publish or rollback: open/focus only requests a UI action, and `app_screenshot` provides `app_reported` DOM rasterization, not independent browser proof. Staged context is untrusted and the user sends it.
+| Object | Read first | What fences the next change |
+| --- | --- | --- |
+| App resources | `app` read_file, `app_build` status | Latest **string** draft revision for writes and publish |
+| Chat attachments | `app_binding` list, `app_layout` get | **Numeric** workspace revision, not a binding UUID |
+| Saved JSON | `app_state` get with app_id and scope | **Numeric** state revision in that scope |
+| Viewer | `app_view` list | Registered view_id, generation and matching published revision |
+
+## Example — a filter that survives reopening
+
+1. Read `app.json` and `ui/index.html` with `app(action="read_file", app_id=A, path=...)`. Preserve `schema_version` and `app_id`. Use inline or supported bundle-relative resources, host theme tokens and injected `window.refactApp`. No external scripts, host DOM access or dev server required.
+2. In the entry page, render saved data without saving defaults. For example, given a disabled filter control, run this inside async initialization after the DOM exists:
+
+```js
+const panel = window.refactApp;
+await panel.ready();
+const saved = await panel.getState();
+filter.value = saved?.filter ?? "all";
+filter.disabled = false;
+panel.on("state", ({state}) => {
+  if (!dirty) filter.value = state?.filter ?? "all";
+});
+```
+
+`getState()` returns the value; the event wraps it. Track `dirty` separately from focus. Serialize saves, snapshot the edit, preserve other fields and `await panel.setState(next)` with the **whole** JSON value. Only mark that exact edit saved on success. On rejection retain the draft, show the error and reconcile against fresh state. The host manages SDK revisions. `stageContext(text,label)` stages untrusted material for user review; only the user sends it.
+
+3. Use `app` write_file with `app_id`, app-relative `path`, `content` and `expected_revision`. Chain each returned revision into the next write. On conflict re-read and reconcile, never force. Check `app_build(action="status", app_id=A)`; a saved draft isn't the catalog version. If authorized, `app_build(action="publish", app_id=A, expected_revision=R)` validates and publishes that draft. Report diagnostics on failure; don't substitute another revision. Optional shell builds need their own authorization.
+
+## Connect live data only if needed
+
+The frame cannot fetch arbitrary data. `app_source` list/read inspect draft declarations; configure/update/remove edit the manifest. Publish, verify policy and obtain the intended grant for that **published** revision, then explicitly `control` with `operation="start"`, `app_id`, `source_id` and `expected_revision`. Recheck grants after republishing. Network grants bind the exact origin and explicit allowed private IPs; file grants bind a project-relative path and rotation policy. Never embed secrets or invent approval flags.
+
+For a blank feed check `app_source` status and `app_inspect` get before editing the UI. Subscribe to `data:<channel>`; validate the payload and render managed `envelope.data` only for `status === "data"`. Show pending, permission and error states. Inspect `app_event` list/read for runtime evidence; emitting an event isn't proof of a live collector.
+
+## Verify delivery
+
+Attach with `app_binding` attach using the workspace revision, then arrange existing bindings with `app_layout`. Open standalone or request `app_view` open with app_id and binding_id. Open/focus is a request, not registration. Reacquire the matching view after publish or rollback. `app_screenshot(action="capture", view_id=V)` is `app_reported` DOM rasterization, not independent browser proof; no live viewer means no capture.
+
+Change the filter, reopen the same binding, and check `app_state` get with `scope={"type":"binding","binding_id":B}`. Standalone and shared are different scopes. Report publication, actual interaction, persistence and any unobserved steps separately.

@@ -1,25 +1,41 @@
 ---
 name: refact-engine-operations
-description: Use engine inspection for runtime diagnostics, effective tool policy, and explicitly approved engine changes.
+description: Diagnose the live Refact engine, inspect effective settings and verify authorized changes.
 user-invocable: false
 ---
 
 # Internal engine operations
 
-- Check `"engine" in tools()` before using it. `help("engine")` lists areas, `help("engine.tools")` lists that area's operations, and `help("engine.tools.list")` gives the function's class and arguments. Call `engine` with the area/function name as its first argument; never guess an HTTP route to replace an unavailable operation.
-- Start with a read, for example `system.info`, `index.status`, `session.status`, or `tools.list`. Check `ok`, `truncated` and `data`; redacted reads deliberately omit or mask values. Compare effective configuration and scope, not only the raw persisted file. Queue receipts and historical snapshots may not reflect a completed change.
-- Check the class of the specific function: `change`, `risky` and `destructive` ask for human approval; `automatic_change` can act without a card, so call it only with explicit authority and the exact target. Restricted or unattended chats may have no binding or be unable to change state. Unchanged previews may be no-ops. If state moved, inspect again; if a handler reports an unknown outcome, inspect live state before retrying. Never work around an approval or set credentials from a script.
+Check `"engine" in tools()` in Python. `help("engine")` lists areas, `help("engine.tools")` the operations, and `help("engine.tools.list")` the exact class, inputs and output. Pass the dotted operation as the first argument. If a binding, area or operation is unavailable, report that boundary; don't guess an HTTP route. Restricted or unattended chats may have reads only, or neither reads nor changes.
+
+## Why is a tool missing or asking for approval?
+
+Separate **registered**, **enabled**, **offered to this chat** and **allowed for these arguments**. Start with a narrow inventory read:
 
 ```python
 if "engine" in tools():
     r = await engine("tools.list", group="Apps")
-    print(r["ok"], r["error"], r["truncated"])
+    if r["ok"] and not r["truncated"]:
+        for group in r["data"]["groups"]:
+            for tool in group["tools"]:
+                print(tool["name"], tool["enabled"], tool["in_this_chat"])
+    else:
+        print(r["ok"], r["error"], r["truncated"])
 ```
 
-## Diagnose first; mutate only the intended resource
+- A group filter matches its exact name. For an empty group, compare the unfiltered inventory and look for the tool's `gated` reason and enablement hint. An enabled tool outside this chat can reflect mode or role constraints; toggling it engine-wide isn't a fix. For MCP use `builtin:capability:refact-integrations-models`.
+- For an offered tool, e.g. `await engine("tools.check", tool="shell", args={"command": "git status --short"})`, inspect `decision` (`auto`, `ask`, `deny`), `rule` and `layers`. This executes nothing. `tools.shell_test` breaks a command into policy segments; neither dry run simulates LLM validation. Compare `tools.shell_audit` for a past decision. A simulation isn't approval.
 
-1. Check `help("engine")`, then the relevant area and exact operation. Inspect current chat/project scope, model, runtime state, tool policy or index health before proposing configuration changes. Treat unbound areas and blocked operations as unavailable, not as invitations to call a backdoor route.
-2. Obtain the current value and scope (project, user, or live chat), identify the smallest required change, and follow any operation-specific approval. Use the returned revision or receipt where available. After a write, read back the affected scope or inspect its status; permission to inspect a setting is not permission to modify it. Never display secret or raw credential material.
-3. Distinguish a degraded component, queued action, live process, persistent tool job and completed result. Recovery, restart, or cancellation can leave effects; inspect the original ID, persisted state, and known targets before retrying. Preserve logs or diagnostics narrowly without copying unrelated private data.
-4. For model/provider or MCP setup follow `builtin:capability:refact-integrations-models`; for owned background process control use `builtin:capability:refact-shell-processes`. Keep checks in the current project authority.
-- For settings, compare `settings.schema` and `settings.get` at the intended and effective scopes. A locked/restart-only setting requires the operator; `reset` differs from removing a project override. Config/system/recovery changes use a one-shot, state-bound approval in eligible user-origin turns (some chat/agent coordination operations have a different class). A stale preview needs a fresh approved plan. For recovery use `recovery.status`, `recovery.validate`, and authorized `recovery.refresh`/`recovery.observe`; publications are not retry permits and `recovery.retry`/`recovery.rebind` do not replay the request.
+## Choose a read that can distinguish causes
+
+- **Slow engine or stalled turn:** `system.info` identifies the build and process. Compare `system.resources` with `system.perf` queue diagnostics and `system.errors` counts before requesting a short `system.logs` tail. Redaction is pattern-based and privacy filtering can omit lines. Quote just the relevant symptom, never credentials or unrelated paths.
+- **Missing CodeGraph results:** compare two `index.status` snapshots. A shrinking `queued` count with `cross_file_ready` false suggests work in progress. For persistent gaps check parse failures and `index.settings` with `scope="project"` (first workspace folder) and `scope="global"` for exclusions. An approved `index.rescan` walks all workspace folders; `files_enqueued` is not proof of indexing. Recheck readiness and the original query.
+- **Python lost state or hit a limit:** `session.status` reports the last reset and variables saved after the previous run, not current locals. Compare `session.runs` with `session.limits` and this run's `session.budget`. A background receipt, persistent tool job and live OS process have different IDs and lifetimes. Use `builtin:capability:refact-shell-processes` for owned processes.
+
+## Change the right layer
+
+For example, read `await engine("settings.get", keys=["python_max_run_ms"], scope="effective")`. Inspect the key's `value`, `source` and `default`; compare `global` and, if supported, `project`. `settings.diff` omits effective values equal to defaults, even if explicitly set. Check `settings.schema` for bounds, `global_only` and treatment. Locked or restart-only keys need the operator in Settings. `settings.reset` restores defaults; `settings.clear_project_override` restores inheritance. If the user wants future global edits to propagate, these are not interchangeable.
+
+1. Name the exact target, scope and expected effect. Await other calls first. `change`, `risky` and `destructive` require human approval for a change; config, system and recovery approvals are one-shot and state-bound in eligible user-origin turns. `automatic_change` can act without a card; it still requires explicit authority. Never set secrets from scripts.
+2. A no-op may return success without a card. A stale preview needs a new read and approval. On failure check `data` for partial effects. For unknown outcomes or cancellation inspect the original ID and live state before considering another attempt. Read back both the changed scope and the effective result.
+3. For degraded configuration compare `recovery.status` (committed state) with `recovery.validate` (on-disk inputs, no apply). An approved `recovery.refresh` queues publication; in a later call use `await engine("recovery.observe", publication_receipt=receipt["data"]["publication_receipt"])` with its successful receipt. Publication does not resend work. `recovery.retry`/`recovery.rebind` are unavailable without native recovery; never infer known-unsent delivery from a timeout.

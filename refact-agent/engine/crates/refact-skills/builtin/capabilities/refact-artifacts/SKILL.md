@@ -1,27 +1,48 @@
 ---
 name: refact-artifacts
-description: Create, verify, and link downloadable or previewable chat artifacts without modifying the project.
+description: Create, verify and link downloadable files or self-contained previews in chat.
 user-invocable: false
 ---
 
 # Chat artifacts
 
-Use inline Markdown for a short answer, inline Mermaid or SVG for a small diagram, and an artifact for a file the user needs to open, keep, or download. Use `builtin:capability:refact-apps` instead for reusable interactive project panels with saved state or managed data. Source, tests, configuration, and repository docs remain in the project.
+Choose the delivery surface by what the user will do next:
 
-- Use the current chat’s `ARTIFACTS_DIR`, either an absolute path passed to a permitted file tool or a `Path(ARTIFACTS_DIR)` child in Python. Create missing parents in Python. Keep related files in one subfolder and use short descriptive filenames; never use an absolute path or `file://` link in the answer. A read-only or unavailable artifact surface is not permission to write via another surface; use inline output instead.
-- Link all user-facing outputs as `[Title](refact://artifact/<chat-id>/<relative-path>)`. Put the link on its own line for a preview card or embed it in a sentence for a compact chip. Preserve links from subagents or tools as returned: the producing chat owns the file, and rewriting the chat ID does not copy it.
-- Write self-contained HTML with inline CSS/JS and embedded images; the preview blocks network requests and does not load sibling assets. Keep temporary build pieces out of the deliverable. Verify the actual file exists, is nonempty, and parses or renders where practical; merely printing a path is not verification. Do not include secrets or unnecessary private data in a deliverable.
-- Update a previously delivered file in place unless the user asks to keep both versions. Keep files the user has seen; clean up only your own intermediates. Chat artifacts do not belong to the Git worktree, and deleting the owning chat removes them.
-- Where the optional engine chat functions are bound, `chats.artifacts` and `chats.read_artifact` can inspect permitted same-project files. `chats.import_artifact` is a copy into the current chat, with scoped policy; use the returned link only after the copy succeeds. Prefer preserving the original link when no copy is needed.
+- **Read it here** → inline Markdown, Mermaid or a small SVG. Avoid a download for a short answer.
+- **Open, keep or reuse a file** → a chat artifact. Pick Markdown for a report, CSV/TSV for sortable data, JSON for interchange, PNG/SVG for a figure or self-contained HTML for a richer one-off view.
+- **Keep using a panel with saved state or managed data** → `builtin:capability:refact-apps`. Source, tests, configuration and repository docs belong in the project, not an artifact copy.
 
-## Save and link a small report
+## Write once, inspect the actual output
+
+Use the current chat's `ARTIFACTS_DIR` via a permitted file tool with the absolute path, or `Path(ARTIFACTS_DIR)` in Python. Keep filenames short and stable, e.g. `reports/checks.json`. Use a subfolder only when several outputs belong together. Exclude secrets, unnecessary private data and intermediate files. If writes are unavailable or denied, give an inline result and explain the limit; don't switch surfaces to bypass it.
+
+For a machine-readable check summary, start from verified observations. Here the rows are **sample data** illustrating how to preserve a check that wasn't run. Inspect any existing destination before replacing it.
 
 ```python
-out = Path(ARTIFACTS_DIR) / "reports" / "summary.md"
+import json
+from pathlib import Path
+rows = [{"check":"layout", "status":"passed"},
+        {"check":"contrast", "status":"not_run", "reason":"no live page"}]
+out = Path(ARTIFACTS_DIR) / "reports" / "checks.json"
 out.parent.mkdir(parents=True, exist_ok=True)
-out.write_text("# Summary\n\nSee the chat for the verification evidence.\n", encoding="utf-8")
-assert out.is_file() and out.stat().st_size > 0
-print(f"refact://artifact/{CHAT_ID}/reports/summary.md")
+assert not out.exists(), "Inspect existing output first"
+out.write_text(json.dumps(rows), encoding="utf-8")
+saved = json.loads(out.read_text(encoding="utf-8"))
+assert saved == rows and len(saved) == 2
+print(f"[Check results](refact://artifact/{CHAT_ID}/reports/checks.json)")
 ```
 
-Use the printed URL in a Markdown link. Prefer simple names for interoperability; preview limits and supported extensions differ from file-open capability. `PARENT_ARTIFACTS_DIR` may be available for immediate-parent reads, not writes. Restarting Python keeps artifacts; moving files or deleting the owning chat can break already shared links.
+Use the resulting Markdown in the reply. A path, successful write or plausible thumbnail alone doesn't prove correctness. For tables verify headers, row counts, units, quoting and totals. For images check dimensions and inspect the rendered labels and crop when possible. For HTML check the main interaction and narrow layout if a renderer is available. Say which checks actually ran.
+
+## Design for the preview
+
+HTML runs in a sandboxed frame. Inline CSS and scripts; use inline SVG or embedded data images and system fonts. Network fetches, forms, CDN imports and sibling assets won't supply missing content. A chart depending on `./checks.json` can be blank even if both files exist. Embed the minimal data in the HTML itself, safely escape untrusted values and use `textContent` rather than injecting markup. Provide a useful initial view before interaction.
+
+A missing preview and a missing file are different problems. Check the owner, exact relative path, extension and byte size first. Current card preview budgets are 1 MiB for HTML, 2 MiB for text including SVG, and 10 MiB for supported raster images. Table cards show only a sample. Larger or unsupported files can still be useful downloads; don't silently drop rows to fit the card. Offer a small summary alongside the full export if useful.
+
+## Link and maintain the deliverable
+
+- Link **every** user-facing file as `[Title](refact://artifact/<chat-id>/<relative-path>)`. A standalone link shows a preview card; a link inside a sentence is a compact chip. Never use host paths or `file://` in the answer.
+- Preserve links returned by tools and subagents. Changing the chat ID does not copy bytes. Where `engine` is bound, `await engine("chats.artifacts", chat_id=owner)` lists permitted same-project files. `await engine("chats.read_artifact", link=url)` reads up to 1 MiB and reports a digest. `PARENT_ARTIFACTS_DIR`, if provided, is for immediate-parent reads only.
+- Only if a separate copy is needed, use `await engine("chats.import_artifact", link=url, to="reports/checks.json")` under the applicable policy. Inspect success, digest and returned link before sharing the copy.
+- Update a delivered file in place unless versions were requested. Keep files the user has seen; clean up only your intermediates. Restarting Python keeps files, but moving them breaks links and deleting the owning chat removes its artifacts.

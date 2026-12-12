@@ -284,6 +284,7 @@ pub struct ChatPrepareOptions {
     pub code_mode_engine_restricted: bool,
     pub code_mode_execution_tools: Option<Vec<ToolDesc>>,
     pub optional_skill_catalog: Option<OptionalSkillCatalog>,
+    pub tool_guide: Option<ChatMessage>,
     pub codex_mode: Option<refact_llm::codex::CodexMode>,
     pub codex_notice: Option<ChatMessage>,
 }
@@ -318,6 +319,7 @@ impl Default for ChatPrepareOptions {
             code_mode_engine_restricted: false,
             code_mode_execution_tools: None,
             optional_skill_catalog: None,
+            tool_guide: None,
             codex_mode: None,
             codex_notice: None,
         }
@@ -423,6 +425,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             code_mode_engine_restricted: false,
             code_mode_execution_tools: None,
             optional_skill_catalog: None,
+            tool_guide: None,
             codex_mode: None,
             codex_notice: None,
         };
@@ -733,13 +736,39 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             messages, &openai_tools, t.tokenizer.clone(), model_record.base.image_token_mode,
         ),
     )?;
-    let remaining = effective_n_ctx.saturating_sub(input_tokens);
+    let mut remaining = effective_n_ctx.saturating_sub(input_tokens);
     if remaining == 0 {
         return Err(PrepareError::ContextTooLarge {
             input_tokens,
             context_window: effective_n_ctx,
             replay_safe: !ran_at_commands && !ran_tools,
         });
+    }
+    // A tool guide uses only spare input room, never the reply budget or catalog space.
+    if let Some(guide) = options
+        .tool_guide
+        .as_ref()
+        .filter(|_| supports_tools && skill_window_omissions.is_none())
+    {
+        let cost = super::context_rebuild::estimate_request_input_tokens(
+            std::slice::from_ref(guide),
+            &[],
+            t.tokenizer.clone(),
+            model_record.base.image_token_mode,
+        )?;
+        if cost <= remaining.saturating_sub(sampling_parameters.max_new_tokens.max(1)) {
+            let before_clock = limited_adapted_msgs.last().is_some_and(|last| {
+                options
+                    .codex_notice
+                    .as_ref()
+                    .is_some_and(|clock| last.message_id == clock.message_id)
+            });
+            limited_adapted_msgs.insert(
+                limited_adapted_msgs.len() - usize::from(before_clock),
+                guide.clone(),
+            );
+            remaining -= cost;
+        }
     }
     sampling_parameters.max_new_tokens = sampling_parameters.max_new_tokens.min(remaining);
 
@@ -1207,9 +1236,11 @@ mod tests {
         let small_window = super::super::context_rebuild::estimate_request_input_tokens(
             &original, &tools, None, Default::default(),
         ).unwrap() + 1_024;
+        let guide = ChatMessage::new("cd_instruction".into(), "guide-probe".into());
         let options = ChatPrepareOptions {
             prepend_system_prompt: false, allow_at_commands: false, allow_tool_prerun: false,
             append_only_history: true,
+            tool_guide: Some(guide),
             optional_skill_catalog: Some(OptionalSkillCatalog {
                 message_id: notice.message_id.clone(), without_catalog: None, offered: vec![entry.clone()],
             }),
@@ -1223,7 +1254,19 @@ mod tests {
             let thread = ThreadParams { model: id.into(), ..Default::default() };
             let mut messages = original.clone();
             messages.push(notice.clone());
-            for (window, dropped) in [(small_window, true), (32_000, false)] {
+            let reserved_window = super::super::context_rebuild::estimate_request_input_tokens(
+                &messages,
+                &tools,
+                None,
+                Default::default(),
+            )
+            .unwrap()
+                + make_sampling_params().max_new_tokens;
+            for (window, dropped, show_guide) in [
+                (small_window, true, false),
+                (reserved_window, false, false),
+                (32_000, false, true),
+            ] {
                 let meta = ChatMeta { chat_id: "skill-window".into(), context_tokens_cap: Some(window), ..Default::default() };
                 let ccx = AtCommandsContext::new_from_app(app.clone(), window, 1, false,
                     messages.clone(), meta.chat_id.clone(), None, id.into(), None, None).await;
@@ -1235,6 +1278,17 @@ mod tests {
                 assert_eq!(prepared.skill_window_omissions, dropped.then(|| vec![entry.clone()]));
                 let body = get_adapter(wire).build_http(&prepared.llm_request, &settings).unwrap().body.to_string();
                 assert_eq!(body.contains(&entry), !dropped);
+                assert_eq!(
+                    body.contains("guide-probe"),
+                    show_guide,
+                    "{wire:?} window={window}"
+                );
+                if window == reserved_window {
+                    assert_eq!(
+                        prepared.llm_request.params.max_tokens,
+                        make_sampling_params().max_new_tokens
+                    );
+                }
                 assert!(body.contains("preserve this turn"));
                 assert!(!body.contains("skill_notice_facts"));
             }
