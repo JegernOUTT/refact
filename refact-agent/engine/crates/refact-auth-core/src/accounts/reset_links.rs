@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     encode, is_lowercase_hex, load, AccountId, AccountStore, AccountStoreError, AccountSummary,
-    Loaded, MultiUserMode, StoredReset,
+    Loaded, MultiUserMode, StoredDocument, StoredReset,
 };
 use crate::password::{hash_password, PasswordError};
 use crate::store_file::StoreFileError;
@@ -44,7 +44,7 @@ impl AccountStore {
         let expires_at = expiry(now)?;
         load(self.file.read()?)?.reset_target(account)?;
         let code = ResetCode::generate()?;
-        self.publish_reset(account, code_digest(code.as_str()), expires_at)?;
+        self.publish_reset(account, code.digest(), expires_at)?;
         Ok(code)
     }
 
@@ -112,15 +112,7 @@ impl AccountStore {
             let loaded = load(stored)?;
             loaded.reset_target(account)?;
             let mut document = loaded.document;
-            document
-                .password_resets
-                .retain(|reset| reset.account_id != account.as_str());
-            document.password_resets.push(StoredReset {
-                account_id: account.as_str().to_owned(),
-                code_sha256,
-                expires_at: expires_at.as_secs(),
-                expires_at_nanos: expires_at.subsec_nanos(),
-            });
+            document.replace_reset(account, code_sha256, expires_at);
             Ok(encode(document)?)
         })?;
         Ok(())
@@ -162,6 +154,24 @@ impl Loaded {
     }
 }
 
+impl StoredDocument {
+    pub(super) fn replace_reset(
+        &mut self,
+        account: &AccountId,
+        code_sha256: String,
+        expires_at: Duration,
+    ) {
+        self.password_resets
+            .retain(|reset| reset.account_id != account.as_str());
+        self.password_resets.push(StoredReset {
+            account_id: account.as_str().to_owned(),
+            code_sha256,
+            expires_at: expires_at.as_secs(),
+            expires_at_nanos: expires_at.subsec_nanos(),
+        });
+    }
+}
+
 impl StoredReset {
     pub(super) fn deadline(&self) -> Option<Duration> {
         if self.expires_at_nanos >= NANOS_PER_SECOND {
@@ -173,7 +183,11 @@ impl StoredReset {
 }
 
 impl ResetCode {
-    fn generate() -> Result<ResetCode, ResetLinkError> {
+    pub(super) fn digest(&self) -> String {
+        code_digest(self.as_str())
+    }
+
+    pub(super) fn generate() -> Result<ResetCode, ResetLinkError> {
         let mut bytes = [0; CODE_BYTES];
         getrandom::fill(&mut bytes).map_err(|_| ResetLinkError::Randomness)?;
         Ok(ResetCode(hex::encode(bytes)))
@@ -184,7 +198,7 @@ impl ResetCode {
     }
 }
 
-fn expiry(now: SystemTime) -> Result<Duration, ResetLinkError> {
+pub(super) fn expiry(now: SystemTime) -> Result<Duration, ResetLinkError> {
     now.checked_add(LIFETIME)
         .and_then(|expires| expires.duration_since(UNIX_EPOCH).ok())
         .filter(|expires| *expires <= LATEST_DEADLINE)

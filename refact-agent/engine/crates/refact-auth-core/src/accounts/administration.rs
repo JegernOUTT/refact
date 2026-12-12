@@ -1,8 +1,8 @@
 use std::fmt;
 
 use super::{
-    encode, load, AccountId, AccountRole, AccountStore, AccountStoreError, Loaded, MultiUserMode,
-    StoredMode, StoredRole,
+    encode, load, AccountId, AccountRole, AccountStore, AccountStoreError, InviteError, Loaded,
+    MultiUserMode, ResetLinkError, StoredMode, StoredRole,
 };
 use crate::store_file::StoreFileError;
 
@@ -21,6 +21,9 @@ pub enum AdministrationError {
     SelfTarget,
     UnknownAccount,
     Provisional,
+    ProjectMismatch,
+    Invite(InviteError),
+    Reset(ResetLinkError),
     Store(AccountStoreError),
 }
 
@@ -31,10 +34,7 @@ impl AccountStore {
         target: &AccountId,
         role: AccountRole,
     ) -> Result<(), AdministrationError> {
-        self.manage_account(actor, target, |loaded, index| {
-            if loaded.is_provisional(target.as_str()) {
-                return Err(AdministrationError::Provisional);
-            }
+        self.manage_active_account(actor, target, |loaded, index| {
             loaded.document.accounts[index].role = match role {
                 AccountRole::Admin => StoredRole::Admin,
                 AccountRole::User => StoredRole::User,
@@ -87,20 +87,29 @@ impl AccountStore {
         Ok(())
     }
 
+    pub(super) fn manage_active_account(
+        &self,
+        actor: AdministrationActor<'_>,
+        target: &AccountId,
+        change: impl FnOnce(&mut Loaded, usize) -> Result<(), AdministrationError>,
+    ) -> Result<(), AdministrationError> {
+        self.manage_account(actor, target, |loaded, index| {
+            if loaded.is_provisional(target.as_str()) {
+                return Err(AdministrationError::Provisional);
+            }
+            change(loaded, index)
+        })
+    }
+
     pub(super) fn manage_account(
         &self,
         actor: AdministrationActor<'_>,
         target: &AccountId,
         change: impl FnOnce(&mut Loaded, usize) -> Result<(), AdministrationError>,
     ) -> Result<(), AdministrationError> {
-        self.update::<AdministrationError>(|stored| {
-            let mut loaded = load(stored)?;
-            loaded.require_administrator(actor)?;
-            if loaded.state.owner() == Some(target) {
-                return Err(AdministrationError::OwnerProtected);
-            }
-            if actor == AdministrationActor::VerifiedAccount(target) {
-                return Err(AdministrationError::SelfTarget);
+        self.administer(actor, |loaded| {
+            if let Some(reason) = loaded.target_protection(actor, target) {
+                return Err(reason);
             }
             let index = loaded
                 .document
@@ -108,7 +117,19 @@ impl AccountStore {
                 .iter()
                 .position(|account| account.id == target.as_str())
                 .ok_or(AdministrationError::UnknownAccount)?;
-            change(&mut loaded, index)?;
+            change(loaded, index)
+        })
+    }
+
+    pub(super) fn administer(
+        &self,
+        actor: AdministrationActor<'_>,
+        change: impl FnOnce(&mut Loaded) -> Result<(), AdministrationError>,
+    ) -> Result<(), AdministrationError> {
+        self.update::<AdministrationError>(|stored| {
+            let mut loaded = load(stored)?;
+            loaded.require_administrator(actor)?;
+            change(&mut loaded)?;
             Ok(encode(loaded.document)?)
         })?;
         Ok(())
@@ -116,7 +137,21 @@ impl AccountStore {
 }
 
 impl Loaded {
-    fn require_administrator(
+    pub(super) fn target_protection(
+        &self,
+        actor: AdministrationActor<'_>,
+        target: &AccountId,
+    ) -> Option<AdministrationError> {
+        if self.state.owner() == Some(target) {
+            Some(AdministrationError::OwnerProtected)
+        } else if actor == AdministrationActor::VerifiedAccount(target) {
+            Some(AdministrationError::SelfTarget)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn require_administrator(
         &self,
         actor: AdministrationActor<'_>,
     ) -> Result<(), AdministrationError> {
@@ -134,6 +169,12 @@ impl Loaded {
             }
         }
         Ok(())
+    }
+}
+
+impl From<InviteError> for AdministrationError {
+    fn from(error: InviteError) -> Self {
+        Self::Invite(error)
     }
 }
 
@@ -156,9 +197,12 @@ impl fmt::Display for AdministrationError {
             Self::Disabled => f.write_str("multi-user accounts are not enabled"),
             Self::Denied => f.write_str("this operation is not permitted"),
             Self::OwnerProtected => f.write_str("the owner account is protected"),
-            Self::SelfTarget => f.write_str("you cannot change your own role or remove yourself"),
+            Self::SelfTarget => f.write_str("you cannot administer your own account"),
             Self::UnknownAccount => f.write_str("the account does not exist"),
             Self::Provisional => f.write_str("the account is awaiting its access grant"),
+            Self::ProjectMismatch => f.write_str("the project does not match the current mount"),
+            Self::Invite(error) => fmt::Display::fmt(error, f),
+            Self::Reset(error) => fmt::Display::fmt(error, f),
             Self::Store(error) => fmt::Display::fmt(error, f),
         }
     }

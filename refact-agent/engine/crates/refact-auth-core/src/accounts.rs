@@ -2,6 +2,7 @@ mod administration;
 mod invites;
 mod reset_links;
 mod session;
+mod users;
 
 #[cfg(test)]
 mod administration_tests;
@@ -11,6 +12,8 @@ mod invites_tests;
 mod reset_links_tests;
 #[cfg(test)]
 mod session_tests;
+#[cfg(test)]
+mod users_tests;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -34,6 +37,10 @@ pub use invites::{
 };
 pub use reset_links::{ResetCode, ResetLink, ResetLinkError};
 pub use session::{NewSession, SessionToken, SignInError, SignOut};
+pub use users::{
+    AccountCapabilities, InviteAccessSummary, IssuedResetLink, UserAccount, UserInvite,
+    UsersService,
+};
 
 const VERSION: u64 = 1;
 const ID_LENGTH: usize = 32;
@@ -228,6 +235,13 @@ impl AccountState {
 
     pub fn owner(&self) -> Option<&AccountId> {
         self.owner.as_ref()
+    }
+
+    pub fn account_id(&self, id: &str) -> Option<&AccountId> {
+        self.accounts
+            .iter()
+            .map(AccountSummary::id)
+            .find(|known| known.as_str() == id)
     }
 
     pub fn accounts(&self) -> &[AccountSummary] {

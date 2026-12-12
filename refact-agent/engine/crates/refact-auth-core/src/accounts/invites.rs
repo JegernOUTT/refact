@@ -8,8 +8,9 @@ use uuid::Uuid;
 
 use super::{
     encode, is_lowercase_hex, is_zero, load, AccountId, AccountRole, AccountStore,
-    AccountStoreError, AccountSummary, Inconsistency, Loaded, MultiUserMode, NewSession,
-    SignInError, StoredAccount, StoredDocument, StoredRole, DIGEST_LENGTH, ID_LENGTH,
+    AccountStoreError, AccountSummary, Inconsistency, InviteAccessSummary, Loaded, MultiUserMode,
+    NewSession, SignInError, StoredAccount, StoredDocument, StoredRole, UserInvite, DIGEST_LENGTH,
+    ID_LENGTH,
 };
 use crate::password::{hash_password, PasswordError};
 use crate::store_file::StoreFileError;
@@ -132,19 +133,34 @@ impl AccountStore {
         expiry: InviteExpiry,
         now: SystemTime,
     ) -> Result<IssuedInvite, InviteError> {
+        self.issue_invite_checked(project, role, uses, expiry, now, Loaded::invite_target)
+    }
+
+    pub(super) fn issue_invite_checked<E>(
+        &self,
+        project: &ProjectId,
+        role: InviteRole,
+        uses: u32,
+        expiry: InviteExpiry,
+        now: SystemTime,
+        authorize: impl Fn(&Loaded) -> Result<(), E>,
+    ) -> Result<IssuedInvite, E>
+    where
+        E: From<InviteError> + From<AccountStoreError> + From<StoreFileError>,
+    {
         if !USE_CHOICES.contains(&uses) {
-            return Err(InviteError::InvalidUses);
+            return Err(InviteError::InvalidUses.into());
         }
         let (role, access) = match role {
             InviteRole::Admin => (StoredRole::Admin, None),
             InviteRole::User(access) if is_access(&access) => (StoredRole::User, Some(access)),
-            InviteRole::User(_) => return Err(InviteError::InvalidAccess),
+            InviteRole::User(_) => return Err(InviteError::InvalidAccess.into()),
         };
         let deadline = expiry
             .lifetime()
             .map(|lifetime| deadline(now, lifetime))
             .transpose()?;
-        load(self.file.read()?)?.invite_target()?;
+        authorize(&load(self.file.read()?)?)?;
         let id = InviteId::generate();
         let code = InviteCode::generate()?;
         let invite = StoredInvite {
@@ -157,9 +173,9 @@ impl AccountStore {
             expires_at: deadline.map(|deadline| deadline.as_secs()),
             expires_at_nanos: deadline.map_or(0, |deadline| deadline.subsec_nanos()),
         };
-        self.update::<InviteError>(|stored| {
+        self.update::<E>(|stored| {
             let loaded = load(stored)?;
-            loaded.invite_target()?;
+            authorize(&loaded)?;
             let mut document = loaded.document;
             document.invites.push(invite);
             Ok(encode(document)?)
@@ -189,25 +205,14 @@ impl AccountStore {
         project: &ProjectId,
         now: SystemTime,
     ) -> Result<Vec<InviteSummary>, AccountStoreError> {
-        let loaded = load(self.file.read()?)?;
-        if loaded.state.mode != MultiUserMode::On {
-            return Ok(Vec::new());
-        }
-        Ok(loaded
-            .document
-            .invites
-            .iter()
-            .filter(|invite| invite.is_available(project, now))
+        Ok(load(self.file.read()?)?
+            .active_invites(project, now)
             .map(StoredInvite::summary)
             .collect())
     }
 
     pub fn revoke_invite(&self, id: &str) -> Result<bool, AccountStoreError> {
-        let removed = self.revoke(|document| {
-            let before = document.invites.len();
-            document.invites.retain(|invite| invite.id != id);
-            before - document.invites.len()
-        })?;
+        let removed = self.revoke(|document| document.remove_invite(id, None))?;
         Ok(removed > 0)
     }
 
@@ -305,6 +310,16 @@ impl AccountStore {
 }
 
 impl Loaded {
+    pub(super) fn active_invites<'a>(
+        &'a self,
+        project: &'a ProjectId,
+        now: SystemTime,
+    ) -> impl Iterator<Item = &'a StoredInvite> {
+        self.document.invites.iter().filter(move |invite| {
+            self.state.mode == MultiUserMode::On && invite.is_available(project, now)
+        })
+    }
+
     fn invite_target(&self) -> Result<(), InviteError> {
         match self.state.mode {
             MultiUserMode::On => Ok(()),
@@ -345,6 +360,14 @@ impl Loaded {
 }
 
 impl StoredDocument {
+    pub(super) fn remove_invite(&mut self, id: &str, project: Option<&ProjectId>) -> usize {
+        let before = self.invites.len();
+        self.invites.retain(|invite| {
+            invite.id != id || project.is_some_and(|project| project.0 != invite.project)
+        });
+        before - self.invites.len()
+    }
+
     fn consume_invite(&mut self, id: &str) {
         for invite in &mut self.invites {
             if invite.id == id {
@@ -386,6 +409,25 @@ impl StoredInvite {
             (StoredRole::Admin, None) => true,
             (StoredRole::User, Some(access)) => is_access(access),
             _ => false,
+        }
+    }
+
+    pub(super) fn user_invite(&self) -> UserInvite {
+        let access = match &self.access {
+            None | Some(InviteAccess::Everything {}) => InviteAccessSummary::Everything,
+            Some(InviteAccess::Selected {
+                keys,
+            }) => {
+                let chats = keys.iter().filter(|key| key.starts_with("chat:")).count();
+                InviteAccessSummary::Selected {
+                    chats,
+                    tasks: keys.len() - chats,
+                }
+            }
+        };
+        UserInvite {
+            invite: self.summary(),
+            access,
         }
     }
 
