@@ -132,6 +132,9 @@ url.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 refact-lsp = { path = "../..", default-features = false, features = ["test-support"] }
 refact-buddy = { path = "../refact-buddy", default-features = false, features = ["test-support"] }
