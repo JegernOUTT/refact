@@ -658,6 +658,7 @@ async fn runner_lease_blocks_native_regenerate_even_when_runtime_idle() {
         .unwrap();
     let history = serde_json::to_value(&session.lock().await.messages).unwrap();
     let request = CommandRequest {
+        author: None,
         native_approval_guard: None,
         supervision_guard: None,
         client_request_id: "leased-regenerate".into(),

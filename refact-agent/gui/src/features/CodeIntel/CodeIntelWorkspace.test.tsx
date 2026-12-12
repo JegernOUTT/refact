@@ -2,6 +2,9 @@ import { configureStore } from "@reduxjs/toolkit";
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 
+import { provideSessionPermissions } from "../Auth/AuthGate/authPermissions";
+import type { Config } from "../Config/configSlice";
+import type { WhoamiSession } from "../../services/refact/authApi";
 import { push, pagesSlice, selectCurrentPage } from "../Pages/pagesSlice";
 import { useAppSelector } from "../../hooks";
 import type {
@@ -25,6 +28,16 @@ import type {
 } from "../../services/refact/codeIntel";
 import { render, screen, waitFor, within } from "../../utils/test-utils";
 import { CodeIntelWorkspace } from "./CodeIntelWorkspace";
+
+const admin = { id: "a1", username: "admin", role: "admin" } as const;
+const adminSession: WhoamiSession = {
+  mode: "on",
+  caller: { kind: "account", account: admin },
+};
+const memberSession: WhoamiSession = {
+  mode: "on",
+  caller: { kind: "account", account: { ...admin, role: "user" } },
+};
 
 const mockQueryResults = vi.hoisted(() => ({
   overview: {
@@ -75,6 +88,8 @@ const mockQueryResults = vi.hoisted(() => ({
   duplicationArgs: [] as CodeIntelListQuery[],
 }));
 
+const overviewQuery = vi.fn(() => mockQueryResults.overview);
+
 const mutationMocks = vi.hoisted(() => ({
   prBlastTrigger: vi.fn(),
   securityScanTrigger: vi.fn(),
@@ -105,7 +120,7 @@ vi.mock("../../services/refact/codeIntel", async () => {
 
   return {
     ...actual,
-    useGetCodeIntelOverviewQuery: () => mockQueryResults.overview,
+    useGetCodeIntelOverviewQuery: () => overviewQuery(),
     useGetCodeIntelGraphQuery: (args: CodeIntelGraphQuery) => {
       mockQueryResults.graphArgs.push(args);
       return mockQueryResults.graph;
@@ -522,6 +537,7 @@ function resetMocks() {
   mockQueryResults.duplicationArgs = [];
   cytoscapeMock.elements = [];
   cytoscapeMock.instances = [];
+  overviewQuery.mockClear();
   mutationMocks.prBlastTrigger.mockReset();
   mutationMocks.securityScanTrigger.mockReset();
   mutationMocks.prBlastTrigger.mockImplementation(
@@ -556,6 +572,127 @@ function renderWorkspace() {
 describe("CodeIntelWorkspace", () => {
   beforeEach(() => {
     resetMocks();
+  });
+
+  it("lets members navigate projections and go back without Tools or POSTs", async ({
+    onTestFinished,
+  }) => {
+    const requests = vi.spyOn(globalThis, "fetch");
+    onTestFinished(() => {
+      requests.mockRestore();
+    });
+    const back = vi.fn();
+    const { user } = render(
+      provideSessionPermissions(
+        memberSession,
+        <CodeIntelWorkspace host="web" backFromCodeIntel={back} />,
+      ),
+    );
+    expect(screen.getByText("Centrality leaders")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("tab", { name: "Tools" }),
+    ).not.toBeInTheDocument();
+    for (const [name, heading] of [
+      ["Graph", "Code graph"],
+      ["Communities", "Community summary"],
+      ["Dead Code", "Dead code summary"],
+      ["Health", "Health aggregate"],
+      ["Risk", "Git risk summary"],
+      ["Duplication", "Duplication summary"],
+      ["Security", "Security scan coming soon"],
+    ]) {
+      await user.click(screen.getByRole("tab", { name }));
+      expect(screen.getByText(heading)).toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Run" }),
+      ).not.toBeInTheDocument();
+    }
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    expect(back).toHaveBeenCalledOnce();
+    expect(mutationMocks.prBlastTrigger).not.toHaveBeenCalled();
+    expect(mutationMocks.securityScanTrigger).not.toHaveBeenCalled();
+    expect(requests).not.toHaveBeenCalled();
+  });
+
+  it("keeps Back but does not query or render tabs without read access", async () => {
+    const back = vi.fn();
+    const { user } = render(
+      provideSessionPermissions(
+        { mode: "on", caller: { kind: "unauthenticated" } },
+        <CodeIntelWorkspace host="web" backFromCodeIntel={back} />,
+      ),
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /access to Code Intelligence/,
+    );
+    expect(screen.queryByRole("tab")).not.toBeInTheDocument();
+    expect(overviewQuery).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    expect(back).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["owner", { mode: "on", caller: { kind: "owner", account: admin } }, "web"],
+    ["admin", adminSession, "web"],
+    [
+      "mode off",
+      { mode: "off", caller: { kind: "owner", account: null } },
+      "web",
+    ],
+    ["IDE", memberSession, "jetbrains"],
+  ] as const)(
+    "keeps both tool panels available for %s",
+    async (_, session, host: Config["host"]) => {
+      const { user } = render(
+        provideSessionPermissions(
+          session,
+          <CodeIntelWorkspace host={host} backFromCodeIntel={vi.fn()} />,
+        ),
+      );
+      await user.click(screen.getByRole("tab", { name: "Tools" }));
+      expect(
+        screen.getByRole("region", { name: "PR Blast Radius" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("region", { name: "Security Scan" }),
+      ).toBeInTheDocument();
+    },
+  );
+
+  it("retires selected Tools and results on demotion, including after access returns", async () => {
+    const workspace = (
+      <CodeIntelWorkspace host="web" backFromCodeIntel={vi.fn()} />
+    );
+    const { user, rerender } = render(
+      provideSessionPermissions(adminSession, workspace),
+    );
+    await user.click(screen.getByRole("tab", { name: "Tools" }));
+    const panel = within(
+      screen.getByRole("region", { name: "PR Blast Radius" }),
+    );
+    await user.type(panel.getByLabelText(/Changed files/), "src/main.rs");
+    await user.click(panel.getByRole("button", { name: "Run" }));
+    expect(await panel.findByText("Suggested reviewers")).toBeInTheDocument();
+    rerender(provideSessionPermissions(memberSession, workspace));
+    expect(
+      screen.queryByRole("tab", { name: "Tools" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Run" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Suggested reviewers")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("tab", { name: "Overview", selected: true }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Centrality leaders")).toBeInTheDocument();
+    rerender(provideSessionPermissions(adminSession, workspace));
+    expect(
+      screen.getByRole("tab", { name: "Overview", selected: true }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Tools" }));
+    expect(screen.getByText("No blast run yet")).toBeInTheDocument();
+    expect(mutationMocks.prBlastTrigger).toHaveBeenCalledOnce();
+    expect(mutationMocks.securityScanTrigger).not.toHaveBeenCalled();
   });
 
   it("registers code intelligence page entries in the pages reducer", () => {

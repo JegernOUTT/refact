@@ -4,6 +4,7 @@ import { useStore } from "react-redux";
 import type { RootState } from "../app/store";
 import { selectBackendStatus, setBackendStatus } from "../features/Connection";
 import { selectConfig } from "../features/Config/configSlice";
+import { useAccountNavigation } from "../features/Users/AccountNavigation";
 import { hasUsableEngineEndpoint } from "../services/refact/apiUrl";
 import {
   useBusConnection,
@@ -20,8 +21,9 @@ export const useGetPing = () => {
   const store = useStore<RootState>();
   const config = useAppSelector(selectConfig);
   const enabled = hasUsableEngineEndpoint(config);
+  const { isMember } = useAccountNavigation(config.host);
   const query = useBusProjection<WorkerHealth>(
-    enabled ? workerHealth : undefined,
+    enabled && !isMember ? workerHealth : undefined,
   );
   const connection = useBusConnection();
   const status =
@@ -31,7 +33,9 @@ export const useGetPing = () => {
     query.data?.state === "offline" ||
     query.data?.state === "draining"
       ? "offline"
-      : connection.status === "connected" && query.data?.state === "ready"
+      : enabled &&
+          connection.status === "connected" &&
+          (isMember || query.data?.state === "ready")
         ? "online"
         : "unknown";
   const error = !enabled

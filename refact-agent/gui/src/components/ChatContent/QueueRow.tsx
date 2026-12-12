@@ -15,6 +15,7 @@ import { Button, Icon, IconButton, SegmentedControl, Select } from "../ui";
 import { describeQueuedItem, queueModeOptions } from "./queuePresentation";
 import { revealProcessOutput } from "./revealProcessOutput";
 import styles from "./QueuePanel.module.css";
+import { ChatAuthor } from "./ChatAuthor";
 
 export type QueueRowProps = {
   queuedItem: QueuedItem;
@@ -173,13 +174,22 @@ export const QueueRow: React.FC<QueueRowProps> = ({
           }
         >
           <span className={styles.position}>{position}</span>
-          <Icon
-            className={styles.toneIcon}
-            icon={presentation.icon}
-            size="sm"
-            tone={presentation.tone}
-          />
-          <span className={styles.title}>{presentation.title}</span>
+          {presentation.author ? (
+            <ChatAuthor
+              author={presentation.author}
+              className={styles.queueAuthor}
+            />
+          ) : (
+            <Icon
+              className={styles.toneIcon}
+              icon={presentation.icon}
+              size="sm"
+              tone={presentation.tone}
+            />
+          )}
+          {(!presentation.author || !presentation.isUserMessage) && (
+            <span className={styles.title}>{presentation.title}</span>
+          )}
           {presentation.source && (
             <span className={styles.source}>{presentation.source}</span>
           )}

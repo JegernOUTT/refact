@@ -135,6 +135,7 @@
   justify-content: flex-end;
 }
 
+.paneControls:has([data-pane-sharing]),
 .pane:hover > .paneControls,
 .pane:focus-within > .paneControls {
   opacity: var(--rf-motion-opacity-visible);

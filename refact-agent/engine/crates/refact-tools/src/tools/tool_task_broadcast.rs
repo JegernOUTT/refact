@@ -50,6 +50,7 @@ impl BroadcastPriority {
 }
 
 struct BroadcastResult {
+    route: Option<refact_core::chat_types::AgentRoute>,
     card_id: String,
     title: String,
     status: BroadcastStatus,
@@ -64,13 +65,17 @@ impl BroadcastResult {
             BroadcastStatus::Skipped(reason) => ("skipped", false, Some(reason.clone())),
             BroadcastStatus::Failed(reason) => ("failed", false, Some(reason.clone())),
         };
-        json!({
+        let receipt = json!({
             "card_id": self.card_id,
             "title": self.title,
             "outcome": outcome,
             "reached": reached,
             "reason": reason,
-        })
+        });
+        match &self.route {
+            Some(route) => route.receipt(receipt),
+            None => receipt,
+        }
     }
 }
 
@@ -187,12 +192,14 @@ async fn broadcast_to_target(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     target: CardTarget,
+    route: Option<refact_core::chat_types::AgentRoute>,
     message: &str,
     broadcast_message: &str,
     push: PushMode,
     chat_facade: Arc<dyn refact_runtime_api::ChatSessionFacade>,
 ) -> (BroadcastResult, bool) {
     let result = |status| BroadcastResult {
+        route: route.clone(),
         card_id: target.card_id.clone(),
         title: target.title.clone(),
         status,
@@ -225,6 +232,13 @@ async fn broadcast_to_target(
         }
     }
 
+    let mut delivery = planner_delivery::single_message_delivery(
+        broadcast_message.to_string(),
+        push,
+        "tools.task_broadcast",
+        true,
+    );
+    delivery.route = route.clone();
     let report = planner_delivery::deliver_to_card(
         gcx.clone(),
         chat_facade,
@@ -232,12 +246,7 @@ async fn broadcast_to_target(
         &target,
         CardGuard::doing(),
         planner_delivery::with_dedupe_id(
-            planner_delivery::single_message_delivery(
-                broadcast_message.to_string(),
-                push,
-                "tools.task_broadcast",
-                true,
-            ),
+            delivery,
             crate::coordination::broadcast::broadcast_delivery_id(
                 task_id,
                 &target.card_id,
@@ -359,12 +368,13 @@ impl Tool for ToolTaskBroadcast {
         let push = planner_delivery::parse_push_mode(args)?;
         let broadcast_message = priority.format_message(&message);
 
-        let (gcx, chat_facade, broadcast_limits) = {
+        let (gcx, chat_facade, broadcast_limits, planner) = {
             let ccx_lock = ccx.lock().await;
             (
                 ccx_lock.app.gcx.clone(),
                 ccx_lock.app.chat.facade.clone(),
                 ccx_lock.app.broadcast_limits.clone(),
+                ccx_lock.chat_id.clone(),
             )
         };
         broadcast_limits.admit(
@@ -392,14 +402,34 @@ impl Tool for ToolTaskBroadcast {
                     card_id: target.card_id,
                     title: target.title,
                     status: BroadcastStatus::SkippedExcluded,
+                    route: None,
                 });
                 continue;
             }
 
+            let assignee = board
+                .get_card(&target.card_id)
+                .and_then(|card| card.assignee.as_deref());
+            let route = match crate::chat::alias::task_route(
+                gcx.clone(),
+                &task_id,
+                "task_broadcast",
+                (&planner, None),
+                (&target.chat_id, assignee),
+            )
+            .await
+            {
+                Ok(route) => Some(route),
+                Err(error) => {
+                    tracing::warn!(%error, "broadcast route unavailable");
+                    None
+                }
+            };
             let (result, delivered) = broadcast_to_target(
                 gcx.clone(),
                 &task_id,
                 target,
+                route,
                 &message,
                 &broadcast_message,
                 push,
@@ -605,6 +635,7 @@ mod tests {
             is_name_generated: false,
             last_agents_summary_at: None,
             planner_session_state: None,
+            created_by: None,
         }
     }
 
@@ -758,6 +789,15 @@ mod tests {
         assert_eq!(cards[1]["outcome"], "excluded");
         assert_eq!(cards[1]["reached"], false);
         assert_eq!(cards[2]["title"], "check_agents");
+        assert!(cards[1].get("route").is_none());
+        for (card, (id, delivery)) in [0, 2].into_iter().zip(mock.deliveries()) {
+            let route = &cards[card]["route"];
+            assert_eq!(route["kind"], "task_broadcast");
+            assert_eq!(route["from"]["chat_id"], "planner-chat");
+            assert_eq!(route["to"]["chat_id"], id);
+            assert_eq!(route["to"], cards[card]["to"]);
+            assert_eq!(&delivery.stamp_messages()[0].extra["route"], route);
+        }
         let output = output_text(result);
 
         let deliveries = mock.deliveries();
@@ -827,6 +867,7 @@ mod tests {
             gcx.clone(),
             "task-1",
             target,
+            None,
             "Use API Y",
             &BroadcastPriority::Steer.format_message("Use API Y"),
             PushMode::Append,
@@ -872,6 +913,7 @@ mod tests {
             gcx.clone(),
             "task-1",
             target,
+            None,
             "Use API Y",
             &BroadcastPriority::Steer.format_message("Use API Y"),
             PushMode::Append,

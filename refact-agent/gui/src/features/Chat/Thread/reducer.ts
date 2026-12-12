@@ -1,4 +1,9 @@
 import {
+  accountChanged,
+  chatAccessDenied,
+  taskAccessDenied,
+} from "../../../services/refact/eventBus/account";
+import {
   eventBusSlice,
   requestBusTopicReset,
   stopEventBus,
@@ -1934,14 +1939,42 @@ export const chatReducer = createReducer(initialState, (builder) => {
     }
   });
 
+  builder.addCase(accountChanged, (state) => {
+    state.current_thread_id = "";
+    state.open_thread_ids = [];
+    state.threads = {};
+    state.metadata = createThreadMetadata({});
+    state.sse_refresh_requested = null;
+  });
+  builder.addCase(chatAccessDenied, (state, { payload: { id } }) => {
+    if (!getRuntime(state, id)) return;
+    const locked = createThreadRuntime(state.tool_use);
+    locked.thread.id = id;
+    locked.thread.title = "Private chat";
+    state.threads[id] = locked;
+    refreshThreadMetadata(state, id);
+  });
+  builder.addCase(taskAccessDenied, (state, { payload: { id } }) => {
+    for (const runtime of Object.values(state.threads)) {
+      if (runtime?.thread.task_meta?.task_id !== id) continue;
+      const locked = createThreadRuntime(state.tool_use);
+      locked.thread.id = runtime.thread.id;
+      locked.thread.title = "Private chat";
+      state.threads[runtime.thread.id] = locked;
+    }
+    refreshThreadMetadata(state);
+  });
   builder.addCase(stopEventBus, (state) => {
     for (const rt of Object.values(state.threads))
       if (rt) clearApprovalAuthority(rt);
   });
   builder.addCase(eventBusSlice.actions.statusChanged, (state, { payload }) => {
     if (payload.status === "connected") return;
-    for (const rt of Object.values(state.threads))
-      if (rt) clearApprovalAuthority(rt);
+    for (const rt of Object.values(state.threads)) {
+      if (!rt) continue;
+      clearApprovalAuthority(rt);
+      if (payload.requireFreshChat) rt.sse_status_authoritative = false;
+    }
   });
   builder.addCase(requestBusTopicReset, (state, { payload }) => {
     if (payload.topic !== "chat.thread" || !payload.chat_id) return;

@@ -203,6 +203,7 @@ impl EngineChatSessionFacade {
         }
         let custom_request_id = client_request_id.is_some();
         let request = refact_chat_api::CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard,
             client_request_id: client_request_id

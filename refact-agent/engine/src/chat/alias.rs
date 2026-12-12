@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use refact_core::chat_types::{AgentEndpoint, AgentRoute};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -145,6 +146,150 @@ pub async fn aliases_for(
                 .map(|alias| (chat_id.clone(), alias.clone()))
         })
         .collect())
+}
+
+pub async fn route(
+    root: &Path,
+    kind: &str,
+    from: (&str, Option<&str>),
+    to: (&str, Option<&str>),
+) -> Result<AgentRoute, String> {
+    let aliases = aliases_for(root, &[from.0.to_owned(), to.0.to_owned()]).await?;
+    let endpoint = |(chat_id, agent_id): (&str, Option<&str>)| -> Result<AgentEndpoint, String> {
+        let alias = aliases.get(chat_id).ok_or("chat alias unavailable")?;
+        if !looks_like_alias(alias) {
+            return Err("invalid chat alias".into());
+        }
+        Ok(AgentEndpoint {
+            chat_id: chat_id.into(),
+            alias: alias.clone(),
+            agent_id: agent_id.map(str::to_owned),
+        })
+    };
+    Ok(AgentRoute {
+        kind: kind.into(),
+        from: endpoint(from)?,
+        to: endpoint(to)?,
+        question_id: None,
+        status: None,
+    })
+}
+
+pub async fn task_route(
+    gcx: std::sync::Arc<crate::global_context::GlobalContext>,
+    task_id: &str,
+    kind: &str,
+    from: (&str, Option<&str>),
+    to: (&str, Option<&str>),
+) -> Result<AgentRoute, String> {
+    let dir = crate::tasks::storage::find_task_dir(gcx.clone(), task_id).await?;
+    let root = match crate::coordination::board_index::project_root(&dir) {
+        Some(root) => root.to_owned(),
+        None => crate::coordination::roots::resolve_source_workspace_root(gcx, None).await?,
+    };
+    route(&root, kind, from, to).await
+}
+
+// The registry only sets child_chat_id once the runner starts. A queued child
+// already has an immutable chat id in its accepted launch.
+async fn background_chat_id(
+    app: &crate::app_state::AppState,
+    agent_id: &str,
+    root: &Path,
+) -> Result<String, String> {
+    let record = app.agents.get_any(agent_id).await?;
+    if let Some(id) = record.child_chat_id {
+        return Ok(id);
+    }
+    #[derive(Deserialize)]
+    struct Launch {
+        config: Child,
+    }
+    #[derive(Deserialize)]
+    struct Child {
+        chat_id: String,
+    }
+    let limits = crate::runtime_settings::coordination_for_project(root).await?;
+    let launch = app
+        .agents
+        .accepted_launch(
+            &record.parent_chat_id,
+            agent_id,
+            limits.launch_context_bytes,
+        )
+        .await?;
+    Ok(launch.decode::<Launch>()?.config.chat_id)
+}
+
+pub async fn background_route(
+    app: &crate::app_state::AppState,
+    kind: &str,
+    from: (Option<&str>, Option<&str>),
+    to: (Option<&str>, Option<&str>),
+) -> Option<AgentRoute> {
+    let result = async {
+        let mut root = from
+            .1
+            .or(to.1)
+            .and_then(|id| app.agent_executions.saved_scope(id));
+        if root.is_none() {
+            for chat in [from.0, to.0].into_iter().flatten() {
+                if let Some(session) = app.chat.sessions.committed_session(chat) {
+                    root = session.lock().await.work_project_root.clone();
+                    if root.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        let root = match root {
+            Some(root) => root,
+            None => {
+                let dirs = crate::files_correction::get_project_dirs(app.gcx.clone()).await;
+                let [root] = dirs.as_slice() else {
+                    return Err("agent project unavailable".to_owned());
+                };
+                root.clone()
+            }
+        };
+        let endpoint = |(chat, agent): (Option<&str>, Option<&str>)| {
+            let chat = chat.map(str::to_owned);
+            let agent = agent.map(str::to_owned);
+            let root = &root;
+            async move {
+                let chat = match chat {
+                    Some(chat) => chat,
+                    None => {
+                        background_chat_id(app, agent.as_deref().ok_or("agent id missing")?, root)
+                            .await?
+                    }
+                };
+                let agent = match agent {
+                    Some(agent) => Some(agent),
+                    None => app.agents.find_agent_id_by_child_chat_id(&chat).await,
+                };
+                Ok::<_, String>((chat, agent))
+            }
+        };
+        let from = endpoint(from).await?;
+        let to = endpoint(to).await?;
+        route(
+            &root,
+            kind,
+            (&from.0, from.1.as_deref()),
+            (&to.0, to.1.as_deref()),
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(route) => Some(route),
+        Err(error) => {
+            // Legacy records can predate both accepted launches and scoped chat ids.
+            tracing::warn!(%kind, %error, "agent route unavailable; preserving the original delivery");
+            None
+        }
+    }
 }
 
 /// The alias of one chat of the project at `root`, assigned on first use.

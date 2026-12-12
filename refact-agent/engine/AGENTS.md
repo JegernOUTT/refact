@@ -98,7 +98,7 @@ Daemon clients automatically replace a running daemon when its version is older.
 
 Only project runtimes start shell services. `refact-browser/src/shell/events.rs` owns the bounded event history and snapshots on `RuntimeOwnership`; callbacks publish with their captured connection epoch and never take the browser runtime mutex. `shell/mod.rs` pumps the existing browser-level CDP transport; `v1_browser_project/adoption.rs` owns single-flight tab setup, and `shell/journal.rs` holds only human action kinds and timestamps. Tab gates still serialize input and agent dispatch. Prompt responses bypass the gate: armed agent responses take priority; a viewer handles eligible prompts outside an agent batch, with the shell's prompt-specific fallback and timeout otherwise.
 
-`v1_browser_project/shell/guard.rs` (in `crates/refact-integrations-rt`) guards project-browser routes; on the worker event bus (`/v1/event-bus`, `/control`, `/ack`) the same check only decides whether a caller may use browser topics (`browser.frame`, `browser.status`, `browser.selection`), while other topics stay open to any peer and origin (the supervised broker principal is exempt). `shell/events.rs` in that router serves the shell SSE stream at `events/subscribe`. Browser status and frames are event-bus topics (`browser.status`, `browser.frame`); a `browser.frame` interest may carry `credits` (1..=4), and the hub serving the client then holds at most that many unacknowledged frame records until `POST <bus>/ack`, so slow links get the newest frame instead of a backlog. Frame payloads carry `owner_viewer_id`/`owner_epoch` for pane ownership; viewers announce themselves through `resize`/`input` and leave with `viewer/release`. Feature routing lives next to it: favicon; dialogs/auth; chooser/uploads; downloads; find/context menu/clipboard; and history. Matching modules in `refact-browser/src/shell/` own CDP hooks, activity and key support. `integrations/browser_shell/history.rs` owns the project history store; core tab, navigation, zoom and input routes remain in `v1_browser_project.rs`.
+`v1_browser_project/shell/guard.rs` (in `crates/refact-integrations-rt`) guards project-browser routes; on the worker event bus (`/v1/event-bus`, `/control`, `/ack`) the same check only decides whether a caller may use browser topics (`browser.frame`, `browser.status`, `browser.selection`), while multi-user mode independently checks the caller and the scope of each topic. `shell/events.rs` in that router serves the shell SSE stream at `events/subscribe`. Browser status and frames are event-bus topics (`browser.status`, `browser.frame`); a `browser.frame` interest may carry `credits` (1..=4), and the hub serving the client then holds at most that many unacknowledged frame records until `POST <bus>/ack`, so slow links get the newest frame instead of a backlog. Frame payloads carry `owner_viewer_id`/`owner_epoch` for pane ownership; viewers announce themselves through `resize`/`input` and leave with `viewer/release`. Feature routing lives next to it: favicon; dialogs/auth; chooser/uploads; downloads; find/context menu/clipboard; and history. Matching modules in `refact-browser/src/shell/` own CDP hooks, activity and key support. `integrations/browser_shell/history.rs` owns the project history store; core tab, navigation, zoom and input routes remain in `v1_browser_project.rs`.
 
 ## Chat System
 
@@ -116,13 +116,30 @@ Only project runtimes start shell services. `refact-browser/src/shell/events.rs`
 | `TASK_PLANNER` | Kanban board management |
 | `TASK_AGENT` | Execute task cards |
 
-### SSE Events
+### Event bus and multi-user access
 
-Subscribe: `GET /p/{project_id}/v1/chats/subscribe?chat_id={id}` (project-scoped proxy path used by daemon frontends via `daemon::chat_client::ProxyChatClient`; the worker itself serves `/v1/chats/subscribe`). Events have monotonic `seq: u64`.
+`GET /v1/event-bus` opens an SSE stream. After `_bus.hello`, send desired interests to
+`POST /v1/event-bus/control` with that connection ID; `POST /v1/event-bus/ack` returns
+credits for topics such as browser frames. The daemon serves the project bus at
+`/p/{project_id}/v1/event-bus`. A cursor is `(epoch, seq)` for one `TopicKey`. Recover
+from a gap with a reset and snapshot for that key, not a global sequence increment.
+`chat.thread` carries the chat snapshot and events; `history.list` is a separate projection.
 
-Key types: `Snapshot`, `StreamStarted`, `StreamDelta`, `StreamFinished`, `MessageAdded`, `MessageUpdated`, `MessageRemoved`, `MessagesTruncated`, `ThreadUpdated`, `QueueUpdated`, `RuntimeUpdated`, `PauseRequired`.
+`http::multiuser` resolves `RequestIdentity` once per request, including requests to
+routes contributed by higher crates. Use the verified identity for creation, attribution
+and access. Do not trust client-supplied author, owner, delivery or project fields. Carry
+trusted attribution across asynchronous queues; task-local request state ends at the
+handler. Keep provider signatures and unstamped history byte-stable.
 
-Multiplexed subscribe (`/v1/chats/subscribe-many?chat_ids=[...]`) carries per-chat envelopes with `chat_id`. With `per_chat_close=1|true`, when one chat's stream ends or cannot be prepared, only that chat gets a terminal `data: {"chat_id","type":"subscription_closed","reason":"ended"|"unavailable","retryable":bool,"message"}` frame (no `seq`; `ended` is always retryable; `unavailable` is retryable only for 408, 429, 502, 503 and 504, so a session open refused with 503 (`Closed`/`Busy`) is retryable while other 4xx and a `Failed` open (500) are not; `message` is short and sanitized). Siblings keep streaming, and the response reaches EOF once every chat has closed. Without `per_chat_close` the legacy behaviour applies: an ended or unpreparable chat aborts the whole response with a body error. The frame is produced only by the multiplex wrapper, never broadcast by sessions; the single-chat `/v1/chats/subscribe` is unchanged.
+- `refact-auth-core` owns the locked account store beside daemon configuration. Read
+  mode and session together. Tests use temporary roots, not a developer's running server.
+- Register method/template pairs in `refact-runtime-api::route_access` and topics in
+  `event_bus::topic_access`. Enforce chat roots and tasks via `http::resource_guard` for
+  path, query, body and source IDs. Per-member lists must filter before paging and must
+  not reuse unfiltered deltas. Check identity and access again before delivery.
+- Keep project grants (`.refact/access.json`) separate from trajectories. A public share
+  is not a grant. Only the dedicated viewer route returns its bounded projection; never
+  log link codes or session material. See [operator procedures](../../docs/multiuser.md).
 
 Background process completion is represented by a hidden `event(process_completed)` message delivered through `MessageAdded`. If a future dedicated `ProcessCompleted` envelope is reintroduced, keep it additive to `MessageAdded` and document it in both engine and GUI AGENTS before clients depend on it.
 
@@ -982,7 +999,7 @@ session and durable stores, so a single hook call may perform the inline action 
 
 Base: `http://127.0.0.1:{port}/v1/`. Middleware: permissive CORS, 15MB body limit.
 
-Key endpoints: `/ping`, `/caps`, `/graceful-shutdown`, `/p/{project_id}/v1/chats/{id}/commands`, `/p/{project_id}/v1/chats/subscribe` (project-scoped chat protocol; `daemon::chat_client::ProxyChatClient` is the in-tree client), `/chat` (legacy), `/code-lens`, `/tools`, `/tools-check-if-confirmation-needed`, `/ast-file-symbols`, `/codegraph-search`, `/event-bus` (topic streams, CodeGraph indexing status among them), `/indexing/refresh`, `/code-intel/*`, `/git-commit`, `/integrations`, `/integration-get`, `/integration-save`, `/knowledge/update-memory`, `/knowledge/delete-memory`, `/knowledge-graph`, `/voice/transcribe`, `/voice/stream/{id}`, `/voice/stream/{id}/chunk`.
+Key endpoints: `/ping`, `/caps`, `/graceful-shutdown`, `/p/{project_id}/v1/chats/{id}/commands`, `/p/{project_id}/v1/event-bus` (project-scoped subscriptions), `/chat` (legacy), `/code-lens`, `/tools`, `/tools-check-if-confirmation-needed`, `/ast-file-symbols`, `/codegraph-search`, `/event-bus` (topic streams, CodeGraph indexing status among them), `/indexing/refresh`, `/code-intel/*`, `/git-commit`, `/integrations`, `/integration-get`, `/integration-save`, `/knowledge/update-memory`, `/knowledge/delete-memory`, `/knowledge-graph`, `/voice/transcribe`, `/voice/stream/{id}`, `/voice/stream/{id}/chunk`.
 
 ## CodeGraph and indexing
 

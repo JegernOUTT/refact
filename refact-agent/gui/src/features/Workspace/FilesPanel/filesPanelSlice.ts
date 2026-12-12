@@ -1,5 +1,9 @@
 import { createSlice, type PayloadAction } from "@reduxjs/toolkit";
 
+import {
+  accountChanged,
+  chatAccessDenied,
+} from "../../../services/refact/eventBus/account";
 import type { DiffChunk } from "../../../services/refact";
 import {
   getProjectStorageNamespace,
@@ -127,6 +131,13 @@ export const filesPanelSlice = createSlice({
   name: "filesPanel",
   reducerPath: "filesPanel",
   initialState,
+  extraReducers: (builder) => {
+    builder.addCase(accountChanged, () => initialState);
+    builder.addCase(chatAccessDenied, (state, { payload: { id } }) => {
+      Reflect.deleteProperty(state.liveUpdatesByChat, id);
+      if (state.player.chatId === id) state.player = initialPlayerState;
+    });
+  },
   reducers: {
     toggleDirectory: (state, action: PayloadAction<string>) => {
       const index = state.expandedDirectories.indexOf(action.payload);

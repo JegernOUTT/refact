@@ -14,6 +14,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use uuid::Uuid;
 
+use super::admission::Audience;
+
 const MAX_CONNECTIONS: usize = 256;
 const MAX_KEYS: usize = 4096;
 const GLOBAL_REPLAY_BYTES: usize = 32 * 1024 * 1024;
@@ -169,6 +171,7 @@ struct TopicState {
     cursor: Cursor,
     snapshot: Option<Payload>,
     snapshot_seq: Seq,
+    audience: Option<Arc<Audience>>,
     replay: VecDeque<Replay>,
     replay_bytes: usize,
     awaiting_remote_cut: bool,
@@ -179,6 +182,7 @@ impl TopicState {
     fn new(cursor: Cursor, snapshot: Option<Payload>) -> Self {
         Self {
             snapshot_seq: cursor.seq,
+            audience: None,
             cursor,
             snapshot,
             replay: VecDeque::new(),
@@ -339,6 +343,7 @@ struct Client {
     limits: Limits,
     revision: u64,
     request: Option<ControlRequest>,
+    request_invalidated: bool,
     control: VecDeque<ControlRecord>,
     errors: BTreeMap<TopicKey, ErrorCode>,
     subscriptions: VecDeque<Subscription>,
@@ -374,7 +379,9 @@ impl Client {
             }
             false
         });
-        before != self.subscriptions.len()
+        let dropped = before != self.subscriptions.len();
+        self.request_invalidated |= dropped;
+        dropped
     }
 
     fn report(
@@ -590,6 +597,7 @@ impl Hub {
                 limits,
                 revision: 0,
                 request: None,
+                request_invalidated: false,
                 control: VecDeque::from([hello]),
                 errors: BTreeMap::new(),
                 subscriptions: VecDeque::new(),
@@ -681,6 +689,30 @@ impl Hub {
         Ok(())
     }
 
+    pub fn owns_connection(&self, principal: &Principal, connection_id: &str) -> bool {
+        self.state
+            .lock()
+            .clients
+            .get(connection_id)
+            .is_some_and(|client| {
+                client.principal.same_actor(principal) && client.closing.is_none()
+            })
+    }
+
+    pub fn subscribed(&self, connection_id: &str, key: &TopicKey) -> bool {
+        self.state
+            .lock()
+            .clients
+            .get(connection_id)
+            .is_some_and(|client| {
+                client.closing.is_none()
+                    && client
+                        .subscriptions
+                        .iter()
+                        .any(|sub| &sub.lane.1 == key && !sub.waiting_snapshot)
+            })
+    }
+
     pub fn current_keys(&self, connection_id: &str) -> BTreeSet<TopicKey> {
         self.state
             .lock()
@@ -742,7 +774,6 @@ impl Hub {
         wake(&self.interests);
     }
 
-
     pub fn revoke_key(&self, key: &TopicKey) {
         let mut state = self.write();
         let mut released = Vec::new();
@@ -763,7 +794,40 @@ impl Hub {
         wake(&self.interests);
     }
 
-    fn deny(&self, connection_id: &str, key: &TopicKey) {
+    pub fn revoke_connection(&self, connection_id: &str) {
+        self.close_connection(connection_id, ErrorCode::Revoked);
+    }
+
+    /// Let the client reconnect from its last delivered cursor after an unstable authorization cut.
+    pub fn restart_connection(&self, connection_id: &str) {
+        self.close_connection(connection_id, ErrorCode::Unavailable);
+    }
+
+    fn close_connection(&self, connection_id: &str, code: ErrorCode) {
+        let mut state = self.write();
+        let mut released = Vec::new();
+        let State {
+            clients,
+            watched,
+            ..
+        } = &mut *state;
+        if let Some(client) = clients
+            .get_mut(connection_id)
+            .filter(|c| c.closing.is_none())
+        {
+            client.shut(code, watched, &mut released);
+        }
+        state.forget_unwatched(released);
+        drop(state);
+        wake(&self.changes);
+        wake(&self.interests);
+    }
+
+    pub fn revoke_connection_key(&self, connection_id: &str, key: &TopicKey) {
+        self.deny(connection_id, key, ErrorCode::Revoked);
+    }
+
+    fn deny(&self, connection_id: &str, key: &TopicKey, code: ErrorCode) {
         let mut state = self.write();
         let mut released = Vec::new();
         let State {
@@ -776,11 +840,12 @@ impl Hub {
             .filter(|client| client.closing.is_none())
         {
             if client.drop_key(key, watched, &mut released) {
-                client.report(key, ErrorCode::Unauthorized, watched, &mut released);
+                client.report(key, code, watched, &mut released);
             }
         }
         state.forget_unwatched(released);
         drop(state);
+        wake(&self.changes);
         wake(&self.interests);
     }
 
@@ -934,14 +999,17 @@ impl Hub {
         snapshot: &impl Serialize,
         delta: Option<&impl Serialize>,
     ) -> Result<(), PublishError> {
+        if delta.is_some() && scoped_list(&key) {
+            return Err(PublishError::Gap);
+        }
         let snapshot = Arc::new(Blob::encode(snapshot)?);
         let delta = delta.map(Blob::encode).transpose()?.map(Arc::new);
         if snapshot.len() > MAX_SNAPSHOT_BYTES {
             return Err(PublishError::Capacity);
         }
-        let (changed, broke) = self
-            .write()
-            .publish(Lane(partition, key), snapshot, delta)?;
+        let (changed, broke) =
+            self.write()
+                .publish(Lane(partition, key), snapshot, delta, false)?;
         if broke {
             wake(&self.interests);
         }
@@ -949,6 +1017,87 @@ impl Hub {
             wake(&self.changes);
         }
         Ok(())
+    }
+
+    /// Read only a complete local producer cut, never a replay tail or a partial checkpoint.
+    pub fn list_source<T: serde::de::DeserializeOwned>(&self, key: &TopicKey) -> Option<T> {
+        if key.topic.access_class() != topic_access::AccessClass::OwnList || scoped_list(key) {
+            return None;
+        }
+        let data = {
+            let state = self.state.lock();
+            let topic = state.topics.get(&Lane(Partition::Project, key.clone()))?;
+            if topic.snapshot_seq != topic.cursor.seq {
+                return None;
+            }
+            topic.snapshot.clone()?
+        };
+        serde_json::from_slice(data.bytes()).ok()
+    }
+
+    pub fn list_audience(&self, key: &TopicKey, cursor: &Cursor) -> Option<Arc<Audience>> {
+        self.state
+            .lock()
+            .topics
+            .get(&Lane(Partition::Project, key.clone()))
+            .filter(|topic| &topic.cursor == cursor)
+            .and_then(|topic| topic.audience.clone())
+    }
+
+    pub fn complete_list_snapshot(
+        &self,
+        key: TopicKey,
+        demand: u64,
+        audience: Arc<Audience>,
+        snapshot: Option<&Value>,
+    ) -> bool {
+        let encoded = snapshot.map(Blob::encode).transpose();
+        let lane = Lane(Partition::Project, key);
+        let mut state = self.write();
+        if !scoped_list(&lane.1)
+            || !audience.allows(&lane.1)
+            || state
+                .watched
+                .get(&lane)
+                .is_none_or(|watch| watch.demand != demand)
+        {
+            return false;
+        }
+        let previous = state
+            .topics
+            .get(&lane)
+            .and_then(|topic| topic.audience.as_deref());
+        let audience_changed =
+            previous.is_none_or(|old| !old.same_access(&audience) || !old.same_sources(&audience));
+        let result = match encoded {
+            Ok(Some(data)) => state.publish(lane.clone(), Arc::new(data), None, audience_changed),
+            _ => Err(PublishError::Gap),
+        };
+        let changed = match result {
+            Ok((changed, _)) => changed,
+            Err(_)
+                if !audience_changed
+                    && state
+                        .topics
+                        .get(&lane)
+                        .is_some_and(|s| s.snapshot.is_none()) =>
+            {
+                state.release_waiting_snapshot(&lane)
+            }
+            Err(_) => {
+                state.mark_gap(lane.clone(), GapReason::SourceLag);
+                state.release_waiting_snapshot(&lane);
+                true
+            }
+        };
+        if let Some(topic) = state.topics.get_mut(&lane) {
+            topic.audience = Some(audience);
+        }
+        drop(state);
+        if changed {
+            wake(&self.changes);
+        }
+        result.is_ok()
     }
 
     pub fn complete_log_snapshot(
@@ -970,7 +1119,7 @@ impl Hub {
             return LogSnapshot::Stale;
         }
         let result = match snapshot {
-            Ok(Some(snapshot)) => state.publish(lane.clone(), Arc::new(snapshot), None),
+            Ok(Some(snapshot)) => state.publish(lane.clone(), Arc::new(snapshot), None, false),
             Ok(None) => Err(PublishError::Gap),
             Err(error) => Err(error),
         };
@@ -1019,6 +1168,9 @@ impl Hub {
         key: TopicKey,
         delta: &impl Serialize,
     ) -> Result<(), PublishError> {
+        if scoped_list(&key) {
+            return Err(PublishError::Gap);
+        }
         let blob = Arc::new(Blob::encode(delta)?);
         if !blob.fits_record() {
             return Err(PublishError::Gap);
@@ -1131,11 +1283,7 @@ impl Hub {
         wake(&self.changes);
     }
 
-    pub fn ingest(
-        &self,
-        partition: Partition,
-        record: DataEnvelope,
-    ) -> Result<(), PublishError> {
+    pub fn ingest(&self, partition: Partition, record: DataEnvelope) -> Result<(), PublishError> {
         if !wire_id(&record.epoch, 128) {
             return Err(PublishError::InvalidRemoteRecord);
         }
@@ -1164,6 +1312,9 @@ impl Hub {
                 }
             }
             DataType::Delta => {
+                if scoped_list(&lane.1) {
+                    return Err(PublishError::InvalidRemoteRecord);
+                }
                 let blob = Arc::new(Blob::encode(&record.payload)?);
                 if !blob.fits_record() {
                     return Err(PublishError::InvalidRemoteRecord);
@@ -1328,8 +1479,13 @@ fn would_evict_anchor(old: &TopicState, seq: u64, incoming: usize) -> bool {
     since + incoming > MAX_REPLAY_BYTES
 }
 
+pub fn scoped_list(key: &TopicKey) -> bool {
+    key.topic.access_class() == topic_access::AccessClass::OwnList
+        && super::keyed::resource_id(key).is_some()
+}
+
 fn latest_only(key: &TopicKey) -> bool {
-    key.topic == Topic::BrowserFrame
+    key.topic == Topic::BrowserFrame || scoped_list(key)
 }
 
 pub fn wire_id(s: &str, max: usize) -> bool {
@@ -1386,13 +1542,13 @@ impl State {
             }
         }
         if let Some(prior) = &client.request {
-            if prior == &request {
+            if prior == &request && !client.request_invalidated {
                 return Ok(SubscriptionAck {
                     request_id: request.request_id,
                     subscription_revision: client.revision,
                 });
             }
-            if prior.request_id >= request.request_id {
+            if prior != &request && prior.request_id >= request.request_id {
                 return Err(ErrorCode::StaleRequest);
             }
         }
@@ -1512,6 +1668,7 @@ impl State {
             subscription_revision: client.revision,
         };
         client.request = Some(request);
+        client.request_invalidated = false;
         client
             .control
             .push_back(ControlRecord::SubscriptionAck(ack));
@@ -1537,7 +1694,7 @@ impl State {
             if self.watched.contains_key(&lane) {
                 continue;
             }
-            if is_log(&lane.1) {
+            if is_log(&lane.1) || scoped_list(&lane.1) {
                 self.remove(&lane);
                 self.remove_remote(&lane);
             } else if self
@@ -1622,8 +1779,10 @@ impl State {
         lane: Lane,
         snapshot: Payload,
         delta: Option<Payload>,
+        force: bool,
     ) -> Result<(bool, bool), PublishError> {
-        if delta.is_none()
+        if !force
+            && delta.is_none()
             && self
                 .topics
                 .get(&lane)
@@ -1708,6 +1867,7 @@ impl State {
         self.snapshot_bytes += snapshot.len();
         self.replay_bytes += entry.retire_snapshot();
         entry.snapshot = Some(snapshot);
+        entry.audience = None;
         entry.snapshot_seq = cursor.seq;
         entry.cursor = cursor;
         entry.awaiting_remote_cut = false;
@@ -2154,8 +2314,22 @@ enum Item {
 }
 
 impl Connection {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
         self.hub.shutdown_receiver()
+    }
+
+    pub async fn next_line_with_cursor(&mut self) -> Option<(String, Option<(TopicKey, Cursor)>)> {
+        match self.next_item().await? {
+            Item::Record(record) => Some((serde_json::to_string(&record).ok()?, None)),
+            Item::Frame(frame) => {
+                let meta = (frame.key.clone(), frame.cursor.clone());
+                Some((frame.into_line()?, Some(meta)))
+            }
+        }
     }
 
     pub async fn next_line(&mut self) -> Option<String> {
@@ -2194,7 +2368,7 @@ impl Connection {
                     {
                         return Some(Item::Frame(frame));
                     }
-                    self.hub.deny(&self.id, &frame.key);
+                    self.hub.deny(&self.id, &frame.key, ErrorCode::Unauthorized);
                 }
                 Pop::End => return None,
                 Pop::Heartbeat => {
@@ -2766,6 +2940,103 @@ mod tests {
             panic!("control record required");
         };
         record
+    }
+
+    #[tokio::test]
+    async fn revocation_is_per_connection_and_an_identical_control_must_reauthorize() {
+        let hub = Arc::new(Hub::new());
+        let shared = chat("project", Topic::ChatThread, "shared");
+        let alice = principal("first-session");
+        let bob = principal("another-session");
+        let (mut first, id) = open(&hub, &alice).await;
+        let (mut other, other_id) = open(&hub, &bob).await;
+        assert_eq!(first.id(), id);
+        let initial = req(&id, 7, vec![(shared.clone(), None)]);
+        hub.commit(&alice, initial.clone(), |_| Ok(Partition::Project))
+            .unwrap();
+        hub.commit(
+            &bob,
+            req(&other_id, 1, vec![(shared.clone(), None)]),
+            |_| Ok(Partition::Project),
+        )
+        .unwrap();
+        ack(&mut first, 1).await;
+        ack(&mut other, 1).await;
+        hub.replace(Partition::Project, shared.clone(), &json!("unread"))
+            .unwrap();
+        hub.revoke_connection_key(&id, &shared);
+        let ControlRecord::TopicError(error) = control(&mut first).await else {
+            panic!("key refusal")
+        };
+        assert_eq!(
+            (error.scope, error.code, error.request_id),
+            (shared.scope.clone(), ErrorCode::Revoked, None)
+        );
+        assert_eq!(next(&mut other).await.payload, json!("unread"));
+        assert_eq!(
+            hub.commit(&alice, initial.clone(), |_| Err(ErrorCode::Unauthorized)),
+            Err(ErrorCode::Unauthorized)
+        );
+        assert_eq!(
+            hub.commit(&alice, req(&id, 6, vec![]), |_| Ok(Partition::Project)),
+            Err(ErrorCode::StaleRequest)
+        );
+        assert!(hub.current_keys(&id).is_empty());
+        assert!(hub.current_keys(&other_id).contains(&shared));
+        hub.revoke_connection(&other_id);
+        assert_eq!(
+            control(&mut other).await,
+            ControlRecord::Closing(Closing {
+                code: ErrorCode::Revoked
+            })
+        );
+        assert!(other.next().await.is_none());
+        assert_index(&hub);
+    }
+
+    #[tokio::test]
+    async fn scoped_lists_never_resume_through_a_superseded_snapshot_or_delta() {
+        let hub = Arc::new(Hub::new());
+        let viewer = principal("viewer");
+        let (mut conn, id) = open(&hub, &viewer).await;
+        let key = TopicKey {
+            topic: Topic::TasksList,
+            scope: Scope::Project {
+                project_id: "project".into(),
+                chat_id: None,
+                resource_id: Some("viewer".into()),
+                variant: None,
+            },
+        };
+        let partition = Partition::Project;
+        hub.commit(&viewer, req(&id, 1, vec![(key.clone(), None)]), |_| {
+            Ok(partition.clone())
+        })
+        .unwrap();
+        ack(&mut conn, 1).await;
+        hub.replace(partition.clone(), key.clone(), &json!([]))
+            .unwrap();
+        let mut remote = next(&mut conn).await;
+        remote.data_type = DataType::Delta;
+        remote.seq = Seq(1);
+        assert!(matches!(
+            hub.ingest(partition.clone(), remote),
+            Err(PublishError::InvalidRemoteRecord)
+        ));
+        assert!(hub
+            .publish_delta(partition.clone(), key.clone(), &json!("secret"))
+            .is_err());
+        hub.replace(partition.clone(), key.clone(), &json!(["removed"]))
+            .unwrap();
+        hub.replace(partition.clone(), key.clone(), &json!(["visible"]))
+            .unwrap();
+        let frame = next(&mut conn).await;
+        assert_eq!(
+            (frame.data_type, frame.seq, frame.payload),
+            (DataType::Snapshot, Seq(2), json!(["visible"]))
+        );
+        drop(conn);
+        assert!(hub.cursor(&partition, &key).is_none());
     }
 
     #[tokio::test]

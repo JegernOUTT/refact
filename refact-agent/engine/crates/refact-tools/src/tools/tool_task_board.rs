@@ -1646,6 +1646,7 @@ mod tests {
                 is_name_generated: false,
                 last_agents_summary_at: None,
                 planner_session_state: None,
+                created_by: None,
             },
         )
         .await

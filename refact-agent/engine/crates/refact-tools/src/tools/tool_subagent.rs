@@ -1474,6 +1474,12 @@ pub(crate) fn build_background_start_tool_result(
         lines.join("\n"),
         tool_call_id,
         Map::from_iter([
+            (
+                "delivery_receipt".into(),
+                handle.route.receipt(json!({
+                    "kind":"subagent", "outcome":"queued", "accepted":true
+                })),
+            ),
             ("background_agent_id".to_string(), json!(handle.agent_id)),
             ("background_agent_kind".to_string(), json!("subagent")),
             ("background_agent_status".to_string(), json!("queued")),
@@ -3186,6 +3192,17 @@ mod tests {
             use sha2::Digest;
             hex::encode(sha2::Sha256::digest(accepted_bytes.as_bytes()))
         });
+        let route = &receipt.extra["delivery_receipt"]["route"];
+        assert_eq!(route["kind"], "subagent_brief");
+        assert_eq!(route["from"]["chat_id"], "fork-parent");
+        assert_eq!(route["to"]["agent_id"], agent);
+        assert_eq!(route["to"]["chat_id"], child);
+        assert_eq!(receipt.extra["delivery_receipt"]["to"], route["to"]);
+        assert!(accepted["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.get("route") == Some(route)));
         assert_eq!(accepted["config"]["chat_id"], child);
         assert_eq!(accepted["config"]["model"], "test/default");
         assert_eq!(accepted["config"]["autonomous_no_confirm"], false);
@@ -3255,6 +3272,7 @@ mod tests {
                     && message.extra["event"]["source"] == crate::agents::push::NOTICE_SPAWN
             })
             .expect("the child has its own startup notice");
+        assert_eq!(&startup.extra["route"], route);
         assert!(startup
             .content
             .content_text_only()

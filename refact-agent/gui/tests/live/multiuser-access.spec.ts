@@ -1,0 +1,273 @@
+import { expect, type Page } from "@playwright/test";
+import {
+  admin,
+  button,
+  chooseMenu,
+  credentials,
+  join,
+  member,
+  reply,
+  send,
+  share,
+  startChat,
+  test,
+  whoami,
+  workspace,
+} from "./multiuser";
+
+const first = "Review the meeting notes.";
+const second = "Add the Tuesday discussion.";
+
+async function savedUserMessage(owner: Page, chatId: string) {
+  const { origin } = new URL(owner.url());
+  const url = `${origin}/v1/trajectories/${chatId}`;
+  let messageId: string | undefined;
+  await expect
+    .poll(async () => {
+      const response = await owner.request.get(url, { maxRedirects: 0 });
+      if (response.status() === 404) return false;
+      if (!response.ok()) throw new Error(`trajectory: ${response.status()}`);
+      const body = (await response.json()) as {
+        messages: { role: string; message_id: string }[];
+      };
+      messageId = body.messages.find((message) => message.role === "user")
+        ?.message_id;
+      return !!messageId;
+    })
+    .toBe(true);
+  if (!messageId) throw new Error("Expected a saved message id");
+  return `/v1/chats/${chatId}/messages/${encodeURIComponent(messageId)}`;
+}
+
+async function readStatus(guest: Page, path: string) {
+  return guest.evaluate(
+    async (url) =>
+      (await fetch(url, { redirect: "error", cache: "no-store" })).status,
+    path,
+  );
+}
+
+function watchReloads(page: Page) {
+  const navigations: string[] = [];
+  page.on("request", (req) => {
+    if (req.isNavigationRequest() && req.frame() === page.mainFrame())
+      navigations.push(req.method());
+  });
+  return () =>
+    expect(navigations, "access changes should not reload the client").toEqual(
+      [],
+    );
+}
+
+test("a new member creates and reopens their first chat without access to an admin's private chat", async ({
+  owner,
+  remote,
+  origin,
+}) => {
+  const guest = await remote();
+  const management: string[] = [];
+  guest.on("request", (req) => {
+    const { pathname } = new URL(req.url());
+    if (/^\/v1\/(users|shares|access)(?:\/|$)/.test(pathname))
+      management.push(pathname);
+  });
+  await join(owner, guest);
+  const privateId = await startChat(owner, admin, first);
+  const ownId = await startChat(guest, member, second);
+  await expect(button(guest, "Share chat")).toHaveCount(0);
+  await expect(button(guest, "Public link to this chat")).toHaveCount(0);
+  await guest.goto(`${origin}/#/dashboard`);
+  const row = guest.getByTestId(`stream-row-${ownId}`);
+  await expect(row).toBeVisible();
+  await expect(guest.getByTestId(`stream-row-${privateId}`)).toHaveCount(0);
+  await row.getByRole("link").click();
+  await expect(
+    guest.getByRole("tabpanel").getByText(second, { exact: true }),
+  ).toBeVisible();
+  await guest.reload();
+  await expect(
+    guest.getByRole("tabpanel").getByText(second, { exact: true }),
+  ).toBeVisible();
+  expect(management).toEqual([]);
+});
+
+test("granting a private chat enables a named live conversation; revocation closes it and denies REST reads", async ({
+  owner,
+  remote,
+  engine,
+  request,
+}) => {
+  const { origin, callsUrl } = engine;
+  if (!callsUrl || !/^http:\/\/127\.0\.0\.1:\d+\/test\/calls$/.test(callsUrl))
+    throw new Error("Missing loopback provider");
+  const guest = await remote();
+  await join(owner, guest);
+  const id = await startChat(owner, admin, first);
+  const message = await savedUserMessage(owner, id);
+  expect(await readStatus(guest, message)).toBe(403);
+  const locked = "This chat is not shared with you";
+  const denied = await guest.context().newPage();
+  await denied.goto(`${origin}/#/chat/${id}`);
+  await expect(denied.getByText(locked)).toBeVisible();
+  await expect(denied.getByText(first, { exact: true })).toHaveCount(0);
+  await denied.close();
+
+  await guest.goto(`${origin}/#/dashboard`);
+  const noReloads = watchReloads(guest);
+  const row = guest.getByTestId(`stream-row-${id}`);
+  await expect(row).toHaveCount(0);
+  await share(owner, guest, "chat", id, true);
+  await expect(row).toBeVisible();
+  expect(await readStatus(guest, message)).toBe(200);
+  await row.getByRole("link").click();
+  const panel = guest.getByRole("tabpanel");
+  await expect(panel.getByText(first, { exact: true })).toBeVisible();
+  await expect(
+    panel.locator('bdi[title="alice"] + time[datetime]'),
+  ).toBeVisible();
+  await send(guest, member, second);
+  const hostPanel = owner.getByRole("tabpanel");
+  await expect(hostPanel.getByText(second, { exact: true })).toBeVisible();
+  await expect(
+    hostPanel.locator('bdi[title="bob"] + time[datetime]'),
+  ).toBeVisible();
+  await expect(hostPanel.getByText(reply, { exact: true })).toHaveCount(2);
+  const calls = await request.get(callsUrl, { maxRedirects: 0 });
+  expect(calls.status()).toBe(200);
+  const completions = (await calls.json()) as {
+    messages: { role: string; content: unknown }[];
+  }[];
+  const together = completions.some(({ messages }) => {
+    const prompts = JSON.stringify(
+      messages.filter((message) => message.role === "user"),
+    );
+    return (
+      prompts.includes(`[alice] ${first}`) &&
+      prompts.includes(`[bob] ${second}`)
+    );
+  });
+  expect(
+    together,
+    "the local provider should see both server-stamped names",
+  ).toBe(true);
+  await send(owner, admin, "Confirmed for Tuesday.");
+  await expect(
+    panel.getByText("Confirmed for Tuesday.", { exact: true }),
+  ).toBeVisible();
+  await expect(panel.getByText(reply, { exact: true })).toHaveCount(3);
+  await share(owner, guest, "chat", id, false);
+  await expect(guest.getByText(locked)).toBeVisible();
+  await expect(guest.getByTestId("chat-form-textarea")).toHaveCount(0);
+  await expect(guest.getByText(second, { exact: true })).toHaveCount(0);
+  expect(await readStatus(guest, message)).toBe(403);
+  noReloads();
+  await owner.goto(`${origin}/#/dashboard`);
+  await expect(
+    owner
+      .getByTestId(`stream-row-${id}`)
+      .getByRole("img", { name: "Authors: alice, bob" }),
+  ).toBeVisible();
+});
+
+test("a named task grant adds the board to the member's list and revocation locks the open board", async ({
+  owner,
+  remote,
+  origin,
+}) => {
+  const guest = await remote();
+  await join(owner, guest);
+  await guest.goto(`${origin}/#/dashboard`);
+  await button(owner, "More new actions").click();
+  const [created] = await Promise.all([
+    owner.waitForResponse(
+      (res) =>
+        res.request().method() === "POST" && res.url() === `${origin}/v1/tasks`,
+    ),
+    owner.getByRole("menuitem", { name: "New Task", exact: true }).click(),
+  ]);
+  expect(created.ok()).toBeTruthy();
+  const { id } = (await created.json()) as { id: string };
+  await expect(button(owner, "Create card")).toBeVisible();
+  await owner.keyboard.press("Escape");
+  const row = guest.getByTestId(`stream-row-${id}`);
+  await expect(row).toHaveCount(0);
+  const noReloads = watchReloads(guest);
+  await share(owner, guest, "task", id, true);
+  await row.getByRole("link").click();
+  await expect(button(guest, "Create card")).toBeVisible();
+  await expect(button(guest, "Share task")).toHaveCount(0);
+  await share(owner, guest, "task", id, false);
+  await expect(
+    guest.getByText("This task is not shared with you"),
+  ).toBeVisible();
+  await expect(button(guest, "Create card")).toHaveCount(0);
+  noReloads();
+});
+
+test("replacing the account in a second tab closes the old view and isolates an unsent draft", async ({
+  owner,
+  remote,
+  origin,
+}) => {
+  const firstTab = await remote();
+  await firstTab.goto(origin);
+  await credentials(firstTab, admin, "Sign in");
+  await workspace(firstTab, admin);
+  const id = await startChat(owner, admin, first);
+  const chat = `${origin}/#/chat/${id}`;
+  await firstTab.goto(chat);
+  const input = firstTab.getByTestId("chat-form-textarea");
+  await expect(
+    firstTab.getByRole("tabpanel").getByText(first, { exact: true }),
+  ).toBeVisible();
+  const draft = "Alice's unsubmitted meeting notes.";
+  await input.fill(draft);
+  await expect
+    .poll(() =>
+      firstTab.evaluate(
+        (text) =>
+          Object.values(localStorage).some(
+            (item: unknown) => typeof item === "string" && item.includes(text),
+          ),
+        draft,
+      ),
+    )
+    .toBe(true);
+  const secondTab = await firstTab.context().newPage();
+  await join(owner, secondTab);
+  await firstTab.bringToFront();
+  await expect(
+    firstTab.getByText("This chat is not shared with you"),
+  ).toBeVisible();
+  await expect(firstTab.getByText(first, { exact: true })).toHaveCount(0);
+  await expect(input).toHaveCount(0);
+  await owner.goto(chat);
+  await share(owner, secondTab, "chat", id, true);
+  await secondTab.goto(chat);
+  await expect(
+    secondTab.getByRole("tabpanel").getByText(first, { exact: true }),
+  ).toBeVisible();
+  await expect(secondTab.getByTestId("chat-form-textarea")).toHaveValue("");
+  await chooseMenu(secondTab, "Sign out");
+  await credentials(secondTab, admin, "Sign in");
+  await workspace(secondTab, admin);
+  await secondTab.goto(chat);
+  await expect(secondTab.getByTestId("chat-form-textarea")).toHaveValue(draft);
+});
+
+test("sign out everywhere closes the member's open workspace", async ({
+  owner,
+  remote,
+}) => {
+  const guest = await remote();
+  await join(owner, guest);
+  await startChat(guest, member, first);
+  await chooseMenu(owner, "Users");
+  await button(owner, `More actions for ${member.username}`).click();
+  await owner.getByRole("menuitem", { name: "Sign out everywhere" }).click();
+  await expect(
+    guest.getByRole("heading", { name: "Sign in to Refact" }),
+  ).toBeVisible();
+  await expect(guest.getByText(first, { exact: true })).toHaveCount(0);
+  expect((await whoami(guest)).caller).toEqual({ kind: "unauthenticated" });
+});

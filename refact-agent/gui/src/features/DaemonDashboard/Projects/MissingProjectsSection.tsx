@@ -1,3 +1,4 @@
+import { useDashboardAccess } from "../useDashboardAccess";
 import { useState } from "react";
 import { ChevronDown, ChevronRight, Trash2 } from "lucide-react";
 
@@ -15,6 +16,7 @@ type MissingProjectsSectionProps = {
 export function MissingProjectsSection({
   workers,
 }: MissingProjectsSectionProps) {
+  const { manageHostRuntime } = useDashboardAccess();
   const [expanded, setExpanded] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [forgettingId, setForgettingId] = useState<string | null>(null);
@@ -67,15 +69,17 @@ export function MissingProjectsSection({
           )}
           Missing projects ({workers.length})
         </button>
-        <Button
-          disabled={busy}
-          leftIcon={Trash2}
-          onClick={() => setConfirmOpen(true)}
-          size="sm"
-          variant="ghost"
-        >
-          Forget all missing
-        </Button>
+        {manageHostRuntime && (
+          <Button
+            disabled={busy}
+            leftIcon={Trash2}
+            onClick={() => setConfirmOpen(true)}
+            size="sm"
+            variant="ghost"
+          >
+            Forget all missing
+          </Button>
+        )}
       </div>
 
       {error && !confirmOpen ? <FieldError>{error}</FieldError> : null}
@@ -88,23 +92,25 @@ export function MissingProjectsSection({
               <span className={styles.missingPath} title={worker.root}>
                 {worker.root}
               </span>
-              <Button
-                aria-label={`Forget ${worker.slug}`}
-                disabled={busy}
-                loading={forgettingId === worker.project_id}
-                onClick={() => void forgetOne(worker.project_id)}
-                size="sm"
-                variant="ghost"
-              >
-                Forget
-              </Button>
+              {manageHostRuntime && (
+                <Button
+                  aria-label={`Forget ${worker.slug}`}
+                  disabled={busy}
+                  loading={forgettingId === worker.project_id}
+                  onClick={() => void forgetOne(worker.project_id)}
+                  size="sm"
+                  variant="ghost"
+                >
+                  Forget
+                </Button>
+              )}
             </li>
           ))}
         </ul>
       ) : null}
 
       <Dialog
-        open={confirmOpen}
+        open={manageHostRuntime && confirmOpen}
         onOpenChange={(open) => {
           if (!busy) setConfirmOpen(open);
         }}

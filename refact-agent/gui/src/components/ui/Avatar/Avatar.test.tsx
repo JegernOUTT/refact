@@ -259,6 +259,7 @@ function agentArt(name: string) {
   expect(glyph).toHaveAttribute("fill", "currentColor");
   const cells = Array.from(glyph.children);
   for (const cell of cells) {
+    expect(cell.tagName.toLowerCase()).toBe("rect");
     expect(attributes(cell, ["width", "height"])).toEqual({
       width: "9.6",
       height: "9.6",

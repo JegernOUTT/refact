@@ -30,25 +30,26 @@ export function messageRow(input: AgenticRowInput): AgenticRow {
   const board = boardReceipt("agent_message", extra);
   const receipt = receiptState("agent_message", args, content, board);
   const outcome = board?.kind === "agent_message" ? board.outcome : null;
-  const delivered =
-    outcome === "delivered" ||
-    outcome === "consumed" ||
-    (content !== null && content.startsWith("Message delivered"));
   const notQueued =
-    outcome === "duplicate" ||
-    outcome === "expired" ||
-    outcome === "superseded" ||
-    outcome === "failed" ||
-    (content !== null && content.startsWith("Message NOT queued"));
-  const delivery = notQueued
-    ? "Not sent"
-    : receipt.label === "Question recorded"
-      ? "Question sent"
-      : receipt.label === "Answer recorded"
-        ? "Answer recorded"
-        : delivered
-          ? "Delivered"
-          : "Sent";
+    outcome === null
+      ? content?.startsWith("Message NOT queued") === true
+      : outcome !== "queued" &&
+        outcome !== "delivered" &&
+        outcome !== "consumed" &&
+        outcome !== "followup_saved";
+  let delivery: string | null = null;
+  if (!board && input.transport === "succeeded" && content !== null) {
+    if (notQueued) delivery = "Not sent";
+    else if (receipt.label === "Question recorded") delivery = "Question sent";
+    else if (
+      receipt.label === "Message queued" ||
+      receipt.label === "Note accepted"
+    )
+      delivery = "Sent";
+    else if (to && body && content === `Message delivered to ${to}.`)
+      delivery = "Delivered";
+    else delivery = receipt.label;
+  }
   return {
     ...emptyRow("Message"),
     separator: "arrow",
@@ -58,7 +59,7 @@ export function messageRow(input: AgenticRowInput): AgenticRow {
     error: notQueued ? content : null,
     facts: facts([
       { label: "To", value: to ? agentLabel(to, lookup) : null },
-      { label: "Delivery", value: content === null ? null : delivery },
+      { label: "Delivery", value: delivery },
       { label: "Question", value: receipt.question },
       { label: "Reply to", value: str(args, "reply_to") },
       {

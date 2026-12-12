@@ -18,7 +18,9 @@ import {
 } from "../../features/Chat/Thread";
 import { popBackTo, push } from "../../features/Pages/pagesSlice";
 import { v4 as uuidv4 } from "uuid";
-import { selectApiKey } from "../../features/Config/configSlice";
+import { selectApiKey, selectHost } from "../../features/Config/configSlice";
+import { useAccountNavigation } from "../../features/Users/AccountNavigation";
+import { useAppSelector } from "../../hooks/useAppSelector";
 import { setError } from "../../features/Errors/errorsSlice";
 import { sameSettingsConnection } from "../../features/Chat/Thread/versionedSettings";
 import { createFreshChat } from "../../services/refact/chatCommands";
@@ -70,6 +72,8 @@ export type ToolbarProps = {
 const useAppStore = useStore.withTypes<AppStore>();
 
 export const Toolbar = ({ activeTab }: ToolbarProps) => {
+  const host = useAppSelector(selectHost);
+  const { manageProjectSettings } = useAccountNavigation(host);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const tabsRef = useRef<HTMLDivElement>(null);
   const stripWidths = useRef(new Map<HTMLElement, number>());
@@ -83,6 +87,7 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
     scheduleFit.current?.();
   }, []);
   useLayoutEffect(() => {
+    if (!manageProjectSettings) return;
     let frame = 0;
     const measure = () => {
       frame = 0;
@@ -124,7 +129,7 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
       observer.disconnect();
       cancelAnimationFrame(frame);
     };
-  }, []);
+  }, [manageProjectSettings]);
   const dispatch = useAppDispatch();
   const store = useAppStore();
   const { openSettings } = useEventsBusForIDE();
@@ -137,6 +142,8 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
         openSettings();
       } else if (to === "general settings") {
         dispatch(push({ name: "general settings" }));
+      } else if (to === "users") {
+        dispatch(push({ name: "users" }));
       } else if (to === "stats") {
         dispatch(push({ name: "stats dashboard" }));
       } else if (to === "performance") {
@@ -257,15 +264,25 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
         <WorkspaceToolbarTabs onFitChange={onFitChange} />
       </div>
 
-      <div
-        className={classNames(styles.toolbarDivider, styles.connectionDivider)}
-      />
+      {manageProjectSettings && (
+        <>
+          <div
+            className={classNames(
+              styles.toolbarDivider,
+              styles.connectionDivider,
+            )}
+          />
 
-      <div
-        className={classNames(styles.toolbarSection, styles.connectionSection)}
-      >
-        <EngineStatusChip compact={compactEngine} />
-      </div>
+          <div
+            className={classNames(
+              styles.toolbarSection,
+              styles.connectionSection,
+            )}
+          >
+            <EngineStatusChip compact={compactEngine} />
+          </div>
+        </>
+      )}
 
       <div className={styles.toolbarDivider} />
 

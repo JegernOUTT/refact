@@ -13,6 +13,19 @@ import { KnowledgeTool } from "./ToolCard/KnowledgeTool";
 import { WebTool } from "./ToolCard/WebTool";
 
 export const PYTHON_NATIVE_RESULT_TOOLS: ReadonlySet<string> = new Set([
+  "subagent",
+  "agent_message",
+  "agent_list",
+  "agents_overview",
+  "agent_status",
+  "agent_result",
+  "agent_approval",
+  "agent_lifecycle",
+  "agent_mailbox",
+  "agent_peer_grant",
+  "agent_cancel",
+  "team_seat",
+  "team_role_grant",
   "spawn_agent",
   "spawn_ab",
   "spawn_agents_batch",
@@ -87,12 +100,14 @@ export function renderDedicatedToolCard({
   index,
   contextFiles,
   suppliedResult,
+  dialogInPreview,
   threadId,
 }: {
   toolCall: ToolCall;
   index: number;
   contextFiles?: ChatContextFile[];
   suppliedResult?: ToolMessage;
+  dialogInPreview?: boolean;
   threadId?: string;
 }) {
   const headName = toolCall.function.name;
@@ -208,6 +223,7 @@ export function renderDedicatedToolCard({
     return (
       <AgentStatusView
         key={`agent-status-tool-${toolCall.id ?? index}`}
+        dialogInPreview={dialogInPreview}
         toolCall={toolCall}
         suppliedResult={suppliedResult}
       />
@@ -251,6 +267,7 @@ export function renderDedicatedToolCard({
         key={`agentic-tool-${headName}-${toolCall.id ?? index}`}
         toolCall={toolCall}
         suppliedResult={suppliedResult}
+        dialogInPreview={dialogInPreview}
         threadId={threadId}
       />
     );

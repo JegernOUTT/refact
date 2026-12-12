@@ -322,10 +322,31 @@ async fn mail_lands_as_mail_and_requests_close_through_replies() {
     assert_eq!(note_run.extra["python"]["calls"][0]["approval"], "not_needed");
     let note = result(&note_run);
     assert_eq!(note["ok"], true, "{note}");
+    let receipt = &note_run.extra["delivery_receipt"];
+    assert_eq!(&note["data"]["delivery_receipt"], receipt);
+    assert_eq!(receipt["text"], "fyi");
+    assert_eq!(receipt["mail_kind"], "note");
+    assert_eq!(
+        receipt["call_id"],
+        note_run.extra["python"]["calls"][0]["call_id"]
+    );
+    assert_eq!(receipt["route"]["kind"], "chat_mail");
+    assert_eq!(receipt["route"]["from"]["chat_id"], "python-test");
+    assert_eq!(receipt["route"]["to"]["chat_id"], "zone-mail");
+    assert_eq!(receipt["route"]["to"], receipt["to"]);
     {
         let s = peer.lock().await;
         let landed = mail_events(&s);
         assert_eq!(landed.len(), 1);
+        let stamped = s
+            .messages
+            .iter()
+            .cloned()
+            .chain(s.pending_deliveries.iter().flat_map(|d| d.stamp_messages()))
+            .find(|m| m.extra.get("route").is_some())
+            .unwrap();
+        assert_eq!(stamped.extra["route"], receipt["route"]);
+        assert_eq!(stamped.extra["delivery"]["id"], receipt["delivery_id"]);
         assert_eq!(
             landed[0].role, "event",
             "mail never reads as a user message"
@@ -381,6 +402,11 @@ async fn mail_lands_as_mail_and_requests_close_through_replies() {
     let reply = run_in(&app, "zone-mail", &format!("await engine('chats.reply', request_id='{id}', text='looks good')")).await;
     assert_eq!(reply.extra["python"]["calls"][0]["approval"], "not_needed");
     assert_eq!(result(&reply)["data"]["status"], "replied");
+    let response = &reply.extra["delivery_receipt"];
+    assert_eq!(response["route"]["question_id"], id);
+    assert_eq!(response["route"]["from"], receipt["to"]);
+    assert_eq!(response["to"], receipt["route"]["from"]);
+    assert_eq!(response["text"], "looks good");
     let done = result(
         &run(&app, &format!("await engine('chats.wait', any_of=[{{'reply': '{id}'}}], all_of=[{{'at_ms': 0}}], timeout_secs=5)")).await,
     );
@@ -396,6 +422,31 @@ async fn mail_lands_as_mail_and_requests_close_through_replies() {
     assert_eq!(row["status"], "replied");
     assert_eq!(row["direction"], "outgoing");
     assert_eq!(row["reply"], "looks good");
+}
+
+#[tokio::test]
+async fn mail_receipts_are_correlated_to_real_calls_not_python_output() {
+    let (dir, app, _) = fixture().await;
+    install(&app).await;
+    let _peer = admitted_peer(&app, &dir, "zone-many").await;
+    let fake = "{'delivery_receipt': {'to': {'chat_id': 'fake'}}}";
+    let forged = run(&app, fake).await;
+    assert_eq!(result(&forged)["delivery_receipt"]["to"]["chat_id"], "fake");
+    assert!(!forged.extra.contains_key("delivery_receipt"));
+    let multiple = run(&app, &format!(
+        "await engine('chats.mail', chat_id='zone-many', text='first')\nawait engine('chats.mail', chat_id='zone-many', text='second')\n{fake}"
+    )).await;
+    assert!(!multiple.extra.contains_key("delivery_receipt"));
+    let receipts = multiple.extra["delivery_receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 2);
+    for (index, text) in ["first", "second"].into_iter().enumerate() {
+        let call = &multiple.extra["python"]["calls"][index];
+        assert_eq!(receipts[index]["call_id"], call["call_id"]);
+        assert_eq!(receipts[index]["seq"], call["seq"]);
+        assert_eq!(receipts[index]["text"], text);
+        assert_eq!(receipts[index]["to"]["chat_id"], "zone-many");
+    }
+    assert_ne!(receipts[0]["delivery_id"], receipts[1]["delivery_id"]);
 }
 
 #[tokio::test]

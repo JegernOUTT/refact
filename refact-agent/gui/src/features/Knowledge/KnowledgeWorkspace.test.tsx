@@ -1,21 +1,34 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { http, HttpResponse } from "msw";
 import { server } from "../../utils/mockServer";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
 import { setUpStore } from "../../app/store";
+import { provideSessionPermissions } from "../Auth/AuthGate/authPermissions";
+import type { Config } from "../Config/configSlice";
+import type { WhoamiSession } from "../../services/refact/authApi";
 import { KnowledgeWorkspace } from "./KnowledgeWorkspace";
-import type { KnowledgeGraphResponse } from "../../services/refact/types";
+import type { MemoryGraph } from "../../services/refact/knowledgeGraphApi";
 
-const mockGraphData: KnowledgeGraphResponse = {
+const admin = { id: "a1", username: "admin", role: "admin" } as const;
+const adminSession: WhoamiSession = {
+  mode: "on",
+  caller: { kind: "account", account: admin },
+};
+const memberSession: WhoamiSession = {
+  mode: "on",
+  caller: { kind: "account", account: { ...admin, role: "user" } },
+};
+
+const mockGraphData: MemoryGraph = {
   nodes: [
     {
       id: "doc1",
       node_type: "doc_code",
       label: "Code Memory 1",
       title: "Code Memory 1",
-
+      content: "Graph preview only",
       tags: ["rust", "backend"],
       created: "2024-01-10T10:00:00Z",
       file_path: "/path/to/memory1.md",
@@ -64,48 +77,29 @@ const mockGraphData: KnowledgeGraphResponse = {
   },
 };
 
-let mockGraphResponse: KnowledgeGraphResponse | null = mockGraphData;
+let mockGraphResponse: MemoryGraph | null = mockGraphData;
 let mockIsLoading = false;
 let mockError: { message: string } | null = null;
 HTMLElement.prototype.hasPointerCapture = () => false;
 HTMLElement.prototype.setPointerCapture = () => undefined;
 HTMLElement.prototype.releasePointerCapture = () => undefined;
 
+const graphQuery = vi.fn(() => ({
+  data: mockGraphResponse,
+  isLoading: mockIsLoading,
+  error: mockError,
+}));
+
 vi.mock("../../services/refact/knowledgeGraphApi", async (importOriginal) => ({
   ...(await importOriginal<
     typeof import("../../services/refact/knowledgeGraphApi")
   >()),
-  useGetKnowledgeGraphQuery: () => ({
-    data: mockGraphResponse,
-    isLoading: mockIsLoading,
-    error: mockError,
-  }),
-  useUpdateMemoryMutation: () => [vi.fn(), { isLoading: false }],
-  useDeleteMemoryMutation: () => [vi.fn()],
-  useRelinkMemoriesMutation: () => [
-    vi.fn(() => ({
-      unwrap: () =>
-        Promise.resolve({ docs_scanned: 0, docs_updated: 0, links_added: 0 }),
-    })),
-    { isLoading: false },
-  ],
+  useGetKnowledgeGraphQuery: () => graphQuery(),
 }));
-
-interface MockMemory {
-  memid: string;
-  title: string;
-}
 
 interface MockNode {
   id: string;
   label: string;
-}
-
-interface MockMemoryListProps {
-  memories: MockMemory[];
-  selectedId: string | null;
-  onSelectId: (id: string) => void;
-  linkedIds: Set<string>;
 }
 
 interface MockEdge {
@@ -121,31 +115,6 @@ interface MockGraphViewProps {
   isLoading: boolean;
   isActive: boolean;
 }
-
-interface MockDetailsEditorProps {
-  memory: { title: string; content: string } | null;
-  onMemoryDeleted: () => void;
-}
-
-vi.mock("./MemoryListView", () => ({
-  MemoryListView: ({
-    memories,
-    selectedId,
-    onSelectId,
-    linkedIds,
-  }: MockMemoryListProps) => (
-    <div data-testid="memory-list">
-      <div>Memories: {memories.length}</div>
-      <div>Selected: {selectedId ?? "none"}</div>
-      <div>Linked: {linkedIds.size}</div>
-      {memories.map((memory) => (
-        <button key={memory.memid} onClick={() => onSelectId(memory.memid)}>
-          {memory.title}
-        </button>
-      ))}
-    </div>
-  ),
-}));
 
 vi.mock("./KnowledgeGraphView", () => ({
   KnowledgeGraphView: ({
@@ -169,52 +138,14 @@ vi.mock("./KnowledgeGraphView", () => ({
   ),
 }));
 
-vi.mock("./MemoryDetailsEditor", () => ({
-  MemoryDetailsEditor: ({
-    memory,
-    onMemoryDeleted,
-  }: MockDetailsEditorProps) => (
-    <div data-testid="details-editor">
-      <div>Memory: {memory ? memory.title : "none"}</div>
-      <div>Body: {memory?.content}</div>
-      <button onClick={onMemoryDeleted}>Delete</button>
-    </div>
-  ),
-}));
-
-interface MockTagFilterProps {
-  allTags: string[];
-  selectedTags: Set<string>;
-  onToggleTag: (tag: string) => void;
-  onClearTags: () => void;
+function memoryListButtons() {
+  return screen.queryAllByRole("button", { name: /Kind:/ });
 }
 
-vi.mock("./MemoryTagFilter", () => ({
-  MemoryTagFilter: ({
-    allTags,
-    selectedTags,
-    onToggleTag,
-    onClearTags,
-  }: MockTagFilterProps) => (
-    <div data-testid="tag-filter">
-      {allTags.map((tag) => (
-        <button
-          key={tag}
-          aria-pressed={selectedTags.has(tag)}
-          onClick={() => onToggleTag(tag)}
-        >
-          {tag}
-        </button>
-      ))}
-      {selectedTags.size > 0 ? (
-        <button onClick={onClearTags}>Clear</button>
-      ) : null}
-    </div>
-  ),
-}));
-
-function memoryListButtons() {
-  return within(screen.getByTestId("memory-list")).getAllByRole("button");
+async function filterByRust(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole("button", { name: "Filter by tag" }));
+  await user.click(await screen.findByRole("button", { name: "rust" }));
+  await user.keyboard("{Escape}");
 }
 
 const readMemory = vi.fn(async ({ request }: { request: Request }) => {
@@ -222,21 +153,230 @@ const readMemory = vi.fn(async ({ request }: { request: Request }) => {
   return HttpResponse.json({ content: `Document body for ${file_path}` });
 });
 
-function renderWorkspace() {
-  return render(
-    <Provider store={setUpStore()}>
-      <KnowledgeWorkspace />
-    </Provider>,
+function renderWorkspace(
+  session?: WhoamiSession,
+  host: Config["host"] = "web",
+) {
+  const store = setUpStore({
+    config: { host, lspPort: 8001, themeProps: { appearance: "dark" } },
+  });
+  const workspace = (current?: WhoamiSession) => (
+    <Provider store={store}>
+      {current ? (
+        provideSessionPermissions(current, <KnowledgeWorkspace />)
+      ) : (
+        <KnowledgeWorkspace />
+      )}
+    </Provider>
   );
+  const view = render(workspace(session));
+  return (current: WhoamiSession) => view.rerender(workspace(current));
 }
 
 describe("KnowledgeWorkspace", () => {
   beforeEach(() => {
+    graphQuery.mockClear();
     readMemory.mockClear();
     server.use(http.post("*/v1/knowledge/read-memory", readMemory));
     mockGraphResponse = mockGraphData;
     mockIsLoading = false;
     mockError = null;
+  });
+
+  it("lets members filter and select memories in both tabs using only current graph details", async ({
+    onTestFinished,
+  }) => {
+    const user = userEvent.setup();
+    const requests = vi.spyOn(globalThis, "fetch");
+    onTestFinished(() => {
+      requests.mockRestore();
+    });
+    const rerender = renderWorkspace(memberSession);
+    expect(
+      screen.getByRole("combobox", { name: "Sort memories" }),
+    ).toBeEnabled();
+    await filterByRust(user);
+    expect(memoryListButtons()).toHaveLength(1);
+    const card = screen.getByRole("button", { name: /Code Memory 1/ });
+    await user.click(card);
+    expect(card).toHaveAttribute("aria-pressed", "true");
+    const details = within(
+      screen.getByRole("dialog", { name: "Code Memory 1" }),
+    );
+    expect(details.getByText("Graph preview only")).toBeInTheDocument();
+    expect(details.getByText("Tags: rust, backend")).toBeInTheDocument();
+    expect(details.getByText("Kind: code")).toBeInTheDocument();
+    expect(details.getByText("File: /path/to/memory1.md")).toBeInTheDocument();
+    expect(details.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(details.getAllByRole("button")).toHaveLength(1);
+    mockGraphResponse = {
+      ...mockGraphData,
+      nodes: mockGraphData.nodes.map((node) =>
+        node.id === "doc1" ? { ...node, content: undefined } : node,
+      ),
+    };
+    rerender(memberSession);
+    expect(details.queryByText("Graph preview only")).not.toBeInTheDocument();
+    expect(
+      details.getByText(/Full content is unavailable/),
+    ).toBeInTheDocument();
+    expect(
+      details.queryByRole("button", { name: "Retry" }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      details.getByRole("button", { name: "Close memory details" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Clear" }));
+    await user.click(screen.getByRole("tab", { name: "Graph" }));
+    expect(screen.getByText("3 linked memories")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Rebuild links" }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Decision Memory 2" }));
+    const fromGraph = within(
+      screen.getByRole("dialog", { name: "Decision Memory 2" }),
+    );
+    expect(fromGraph.getByText("Tags: architecture")).toBeInTheDocument();
+    expect(
+      fromGraph.getByText(/Full content is unavailable/),
+    ).toBeInTheDocument();
+    expect(fromGraph.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(fromGraph.getAllByRole("button")).toHaveLength(1);
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("tab", { name: "Memories" }));
+    expect(
+      screen.getByRole("button", { name: /Decision Memory 2/, pressed: true }),
+    ).toBeInTheDocument();
+    expect(readMemory).not.toHaveBeenCalled();
+    expect(requests).not.toHaveBeenCalled();
+  });
+
+  it("shows projected Superseded memories without offering restores or posting full reads", async ({
+    onTestFinished,
+  }) => {
+    const user = userEvent.setup();
+    const requests = vi.spyOn(globalThis, "fetch");
+    onTestFinished(() => {
+      requests.mockRestore();
+    });
+    mockGraphResponse = {
+      ...mockGraphData,
+      superseded: [
+        {
+          id: "old",
+          node_type: "doc_deprecated",
+          label: "Earlier policy",
+          file_path: "/old.md",
+          content: "Projected earlier rule",
+          has_source: true,
+        },
+      ],
+    };
+    renderWorkspace(memberSession);
+    expect(screen.queryByText("Earlier policy")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Superseded" }));
+    expect(screen.queryByText(/restore it/i)).not.toBeInTheDocument();
+    await user.click(screen.getByText("Evidence"));
+    const sheet = within(
+      screen.getByRole("dialog", { name: "Earlier policy" }),
+    );
+    expect(sheet.getByText("Projected earlier rule")).toBeVisible();
+    expect(sheet.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(sheet.getAllByRole("button")).toHaveLength(1);
+    expect(
+      sheet.getByRole("button", { name: "Close memory details" }),
+    ).toBeEnabled();
+    expect(readMemory).not.toHaveBeenCalled();
+    expect(requests).not.toHaveBeenCalled();
+  });
+
+  it("does not subscribe or show memories for an unauthenticated session", () => {
+    renderWorkspace({ mode: "on", caller: { kind: "unauthenticated" } });
+    expect(screen.getByRole("alert")).toHaveTextContent(/access to Knowledge/);
+    expect(screen.queryByRole("tab")).not.toBeInTheDocument();
+    expect(graphQuery).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["owner", { mode: "on", caller: { kind: "owner", account: admin } }, "web"],
+    ["admin", adminSession, "web"],
+    [
+      "mode off",
+      { mode: "off", caller: { kind: "owner", account: null } },
+      "web",
+    ],
+    ["IDE", memberSession, "vscode"],
+  ] as const)(
+    "keeps full reads, editing and relinking for %s",
+    async (_, session, host) => {
+      const user = userEvent.setup();
+      renderWorkspace(session, host);
+      await user.click(screen.getByRole("button", { name: /Code Memory 1/ }));
+      const body = await screen.findByDisplayValue(
+        "Document body for /path/to/memory1.md",
+      );
+      expect(readMemory).toHaveBeenCalledOnce();
+      await user.type(body, "!");
+      expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled();
+      await user.click(
+        screen.getByRole("button", { name: "Close memory details" }),
+      );
+      await user.click(screen.getByRole("tab", { name: "Graph" }));
+      expect(
+        screen.getByRole("button", { name: "Rebuild links" }),
+      ).toBeEnabled();
+    },
+  );
+
+  it("retires the editor and confirmation on demotion instead of projecting a private draft", async () => {
+    const user = userEvent.setup();
+    const rerender = renderWorkspace(adminSession);
+    await user.click(screen.getByRole("button", { name: /Code Memory 1/ }));
+    const body = await screen.findByDisplayValue(
+      "Document body for /path/to/memory1.md",
+    );
+    await user.type(body, "private draft");
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    expect(screen.getByRole("button", { name: "Archive" })).toBeEnabled();
+    rerender(memberSession);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue(/private draft/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Code Memory 1/ }));
+    expect(screen.getByText("Graph preview only")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/private draft|Document body/),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(readMemory).toHaveBeenCalledOnce();
+    rerender(adminSession);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("aborts a pending full read on demotion", async ({ onTestFinished }) => {
+    const user = userEvent.setup();
+    let release: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    onTestFinished(() => release());
+    const read = vi.fn(async ({ request }: { request: Request }) => {
+      await pending;
+      return HttpResponse.json({ content: `Late body for ${request.url}` });
+    });
+    server.use(http.post("*/v1/knowledge/read-memory", read));
+    const rerender = renderWorkspace(adminSession);
+    await user.click(screen.getByRole("button", { name: /Decision Memory 2/ }));
+    await waitFor(() => expect(read).toHaveBeenCalledOnce());
+    expect(screen.getByText("Loading memory content...")).toBeInTheDocument();
+    const signal = read.mock.calls[0][0].request.signal;
+    expect(signal.aborted).toBe(false);
+    rerender(memberSession);
+    expect(signal.aborted).toBe(true);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Decision Memory 2/ }));
+    expect(screen.getByText(/Full content is unavailable/)).toBeInTheDocument();
+    expect(read).toHaveBeenCalledOnce();
   });
 
   it("renders memories in the Memories tab and graph in the Graph tab", async () => {
@@ -245,21 +385,23 @@ describe("KnowledgeWorkspace", () => {
 
     expect(screen.getByRole("tab", { name: "Memories" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Graph" })).toBeInTheDocument();
-    expect(screen.getByTestId("memory-list")).toBeInTheDocument();
-    expect(screen.queryByTestId("details-editor")).not.toBeInTheDocument();
+    expect(memoryListButtons()).toHaveLength(3);
+    expect(
+      screen.queryByPlaceholderText("Memory content..."),
+    ).not.toBeInTheDocument();
     expect(screen.queryByTestId("graph-view")).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: "Graph" }));
 
     expect(screen.getByTestId("graph-view")).toBeInTheDocument();
     expect(screen.getByText("Active: yes")).toBeInTheDocument();
-    expect(screen.queryByTestId("memory-list")).not.toBeInTheDocument();
+    expect(memoryListButtons()).toHaveLength(0);
   });
 
   it("filters out deprecated and trajectory nodes", () => {
     renderWorkspace();
 
-    expect(screen.getByText("Memories: 3")).toBeInTheDocument();
+    expect(memoryListButtons()).toHaveLength(3);
     expect(screen.queryByText("Deprecated Memory")).not.toBeInTheDocument();
     expect(screen.queryByText("Trajectory Memory")).not.toBeInTheDocument();
   });
@@ -267,7 +409,7 @@ describe("KnowledgeWorkspace", () => {
   it("computes linked IDs correctly", () => {
     renderWorkspace();
 
-    expect(screen.getByText("Linked: 3")).toBeInTheDocument();
+    expect(screen.getAllByLabelText("Linked in graph")).toHaveLength(3);
   });
 
   it("shows only linked nodes in graph", async () => {
@@ -286,14 +428,15 @@ describe("KnowledgeWorkspace", () => {
     renderWorkspace();
 
     expect(readMemory).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: /Code Memory 1/i }));
+    const card = screen.getByRole("button", { name: /Code Memory 1/i });
+    await user.click(card);
 
-    expect(screen.getByText("Selected: doc1")).toBeInTheDocument();
+    expect(card).toHaveAttribute("aria-pressed", "true");
     expect(
-      await screen.findByText("Memory: Code Memory 1"),
+      await screen.findByDisplayValue("Code Memory 1"),
     ).toBeInTheDocument();
     expect(
-      screen.getByText("Body: Document body for /path/to/memory1.md"),
+      screen.getByDisplayValue("Document body for /path/to/memory1.md"),
     ).toBeInTheDocument();
     expect(readMemory).toHaveBeenCalledTimes(1);
   });
@@ -311,11 +454,13 @@ describe("KnowledgeWorkspace", () => {
     expect(
       await screen.findByText("Failed to load memory content"),
     ).toBeInTheDocument();
-    expect(screen.queryByTestId("details-editor")).not.toBeInTheDocument();
+    expect(
+      screen.queryByPlaceholderText("Memory content..."),
+    ).not.toBeInTheDocument();
     server.use(http.post("*/v1/knowledge/read-memory", readMemory));
     await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(
-      await screen.findByText("Body: Document body for /path/to/memory1.md"),
+      await screen.findByDisplayValue("Document body for /path/to/memory1.md"),
     ).toBeInTheDocument();
   });
 
@@ -325,19 +470,21 @@ describe("KnowledgeWorkspace", () => {
 
     await user.click(screen.getByRole("button", { name: /Code Memory 1/i }));
     expect(
-      await screen.findByText("Memory: Code Memory 1"),
+      await screen.findByDisplayValue("Code Memory 1"),
     ).toBeInTheDocument();
 
     await user.click(
       screen.getByRole("button", { name: "Close memory details" }),
     );
-    expect(screen.queryByTestId("details-editor")).not.toBeInTheDocument();
+    expect(
+      screen.queryByPlaceholderText("Memory content..."),
+    ).not.toBeInTheDocument();
 
     await user.click(
       screen.getByRole("button", { name: /Decision Memory 2/i }),
     );
     expect(
-      await screen.findByText("Memory: Decision Memory 2"),
+      await screen.findByDisplayValue("Decision Memory 2"),
     ).toBeInTheDocument();
   });
 
@@ -347,13 +494,24 @@ describe("KnowledgeWorkspace", () => {
 
     await user.click(screen.getByRole("button", { name: /Code Memory 1/i }));
     expect(
-      await screen.findByText("Memory: Code Memory 1"),
+      await screen.findByDisplayValue("Code Memory 1"),
     ).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /Delete/i }));
+    const remove = vi.fn(() => HttpResponse.json({ success: true }));
+    server.use(http.post("*/v1/knowledge/delete-memory", remove));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await user.click(
+      screen.getByRole("button", { name: "Permanently Delete" }),
+    );
+    await waitFor(() => expect(remove).toHaveBeenCalledOnce());
 
-    expect(screen.queryByTestId("details-editor")).not.toBeInTheDocument();
-    expect(screen.getByText("Selected: none")).toBeInTheDocument();
+    expect(
+      screen.queryByPlaceholderText("Memory content..."),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { pressed: true }),
+    ).not.toBeInTheDocument();
+    expect(memoryListButtons()).toHaveLength(3);
   });
 
   it("sorts memories by tag count", async () => {
@@ -363,11 +521,11 @@ describe("KnowledgeWorkspace", () => {
     await user.click(screen.getByRole("combobox", { name: "Sort memories" }));
     await user.click(screen.getByRole("option", { name: "Tag count" }));
 
-    expect(memoryListButtons().map((button) => button.textContent)).toEqual([
-      "Code Memory 1",
-      "Decision Memory 2",
-      "Preference Memory 3",
-    ]);
+    expect(
+      memoryListButtons().map(
+        (button) => within(button).getByText(/Memory/).textContent,
+      ),
+    ).toEqual(["Code Memory 1", "Decision Memory 2", "Preference Memory 3"]);
   });
 
   it("sorts memories by title", async () => {
@@ -403,19 +561,20 @@ describe("KnowledgeWorkspace", () => {
     await user.click(screen.getByRole("combobox", { name: "Sort memories" }));
     await user.click(screen.getByRole("option", { name: "Title" }));
 
-    expect(memoryListButtons().map((button) => button.textContent)).toEqual([
-      "Alpha Memory",
-      "Zebra Memory",
-    ]);
+    expect(
+      memoryListButtons().map(
+        (button) => within(button).getByText(/Memory/).textContent,
+      ),
+    ).toEqual(["Alpha Memory", "Zebra Memory"]);
   });
 
   it("filters memories and graph by selected tags", async () => {
     const user = userEvent.setup();
     renderWorkspace();
 
-    await user.click(screen.getByRole("button", { name: "rust" }));
+    await filterByRust(user);
 
-    expect(screen.getByText("Memories: 1")).toBeInTheDocument();
+    expect(memoryListButtons()).toHaveLength(1);
     expect(
       screen.getByRole("button", { name: /Code Memory 1/i }),
     ).toBeInTheDocument();
@@ -433,12 +592,12 @@ describe("KnowledgeWorkspace", () => {
     const user = userEvent.setup();
     renderWorkspace();
 
-    await user.click(screen.getByRole("button", { name: "rust" }));
-    expect(screen.getByText("Memories: 1")).toBeInTheDocument();
+    await filterByRust(user);
+    expect(memoryListButtons()).toHaveLength(1);
 
     await user.click(screen.getByRole("button", { name: "Clear" }));
 
-    expect(screen.getByText("Memories: 3")).toBeInTheDocument();
+    expect(memoryListButtons()).toHaveLength(3);
   });
 
   it("shows error state when graph fails to load", () => {
@@ -468,7 +627,8 @@ describe("KnowledgeWorkspace", () => {
     };
     renderWorkspace();
 
-    expect(screen.getByText("Memories: 0")).toBeInTheDocument();
+    expect(memoryListButtons()).toHaveLength(0);
+    expect(screen.getByText("No memories to display")).toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: "Graph" }));
 
@@ -527,7 +687,7 @@ describe("KnowledgeWorkspace", () => {
 
     renderWorkspace();
 
-    expect(screen.getByText("Memories: 2")).toBeInTheDocument();
+    expect(memoryListButtons()).toHaveLength(2);
     expect(screen.getAllByText("Plain Doc Memory").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Code Memory").length).toBeGreaterThan(0);
   });
@@ -537,7 +697,7 @@ describe("KnowledgeWorkspace", () => {
     renderWorkspace();
 
     expect(screen.getByText("Loading memories...")).toBeInTheDocument();
-    expect(screen.queryByTestId("memory-list")).not.toBeInTheDocument();
+    expect(memoryListButtons()).toHaveLength(0);
   });
 
   it("excludes isolated (unlinked) memories from the graph", async () => {
@@ -589,7 +749,7 @@ describe("KnowledgeWorkspace", () => {
     };
     renderWorkspace();
 
-    expect(screen.getByText("Memories: 3")).toBeInTheDocument();
+    expect(memoryListButtons()).toHaveLength(3);
 
     await user.click(screen.getByRole("tab", { name: "Graph" }));
 
@@ -599,6 +759,11 @@ describe("KnowledgeWorkspace", () => {
   });
 
   it("rebuilds memory links from the graph tab", async () => {
+    server.use(
+      http.post("*/v1/knowledge/relink-memories", () =>
+        HttpResponse.json({ docs_scanned: 0, docs_updated: 0, links_added: 0 }),
+      ),
+    );
     const user = userEvent.setup();
     renderWorkspace();
 

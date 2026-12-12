@@ -53,7 +53,33 @@ pub const PROVIDER_MANAGEMENT_ROUTES: [(RouteMethod, &str); 29] = [
     (RouteMethod::Post, "/project-defaults"),
 ];
 
-pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 435] = [
+pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 461] = [
+    (Post, "/access/check", Host),
+    (Get, "/access/items/:key", AdminOnly),
+    (Put, "/access/items/:key/users/:id", AdminOnly),
+    (Get, "/access/users", AdminOnly),
+    (Put, "/access/users/:id", AdminOnly),
+    (Post, "/auth/disable", AdminOnly),
+    (Post, "/auth/enable", Host),
+    (Get, "/auth/invite/:code", Open),
+    (Post, "/auth/invite/:code", Open),
+    (Post, "/auth/login", Open),
+    (Post, "/auth/logout", Open),
+    (Get, "/auth/reset/:code", Open),
+    (Post, "/auth/reset/:code", Open),
+    (Get, "/auth/whoami", Open),
+    (Get, "/shared/:code", Open),
+    (Get, "/shares", AdminOnly),
+    (Post, "/shares", AdminOnly),
+    (Delete, "/shares/:id", AdminOnly),
+    (Get, "/users", AdminOnly),
+    (Patch, "/users/:id", AdminOnly),
+    (Delete, "/users/:id", AdminOnly),
+    (Post, "/users/:id/reset-link", AdminOnly),
+    (Post, "/users/:id/sign-out-everywhere", AdminOnly),
+    (Get, "/users/invites", AdminOnly),
+    (Post, "/users/invites", AdminOnly),
+    (Delete, "/users/invites/:id", AdminOnly),
     (Get, "/apps/:app_id/document", AdminOnly),
     (Post, "/apps/commands", AdminOnly),
     (Get, "/artifacts/resolve", Chat),
@@ -241,7 +267,7 @@ pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 435] = [
     (Get, "/bug-report/errors", AdminOnly),
     (Get, "/bug-report/logs", AdminOnly),
     (Post, "/catalog/caps/refresh", AdminOnly),
-    (Post, "/chats", AdminOnly),
+    (Post, "/chats", Chat),
     (Post, "/chats/:chat_id/app-workspace", Chat),
     (Post, "/chats/:chat_id/commands", Chat),
     (Get, "/chats/:chat_id/history", Chat),
@@ -522,7 +548,7 @@ pub const ROUTE_CLASSES: [(RouteMethod, &str, AccessClass); 435] = [
     (Post, "/task/:task_id/memories/:filename/pin", Task),
     (Get, "/task/:task_id/memories/facets", Task),
     (Post, "/task/:task_id/memories/triage-done", Task),
-    (Post, "/tasks", AdminOnly),
+    (Post, "/tasks", Task),
     (Delete, "/tasks/:task_id", Task),
     (Post, "/tasks/:task_id/board", Task),
     (Get, "/tasks/:task_id/board/owner-recovery", AdminOnly),
@@ -842,14 +868,20 @@ mod tests {
             ANONYMOUS_UI_ROUTES,
             [(Get, "/"), (Get, "/index.html"), (Get, "/dist/chat/*path")]
         );
-        for template in [
-            "/auth/whoami",
-            "/auth/login",
-            "/auth/logout",
-            "/auth/callback",
-            "/build_info",
-            "/favicon.ico",
+        for (registered, template) in [
+            (Get, "/auth/whoami"),
+            (Post, "/auth/login"),
+            (Post, "/auth/logout"),
         ] {
+            for method in METHODS {
+                let allowed = method == registered || (method == Head && registered == Get);
+                assert_eq!(
+                    route_access_class(method, template),
+                    allowed.then_some(Open)
+                );
+            }
+        }
+        for template in ["/auth/callback", "/build_info", "/favicon.ico"] {
             assert_unclassified_for_every_method(template);
         }
     }
@@ -917,7 +949,8 @@ mod tests {
             (Post, "/git/push", AdminOnly),
             (Post, "/chats/:chat_id/commands", Chat),
             (Get, "/chats/:chat_id/tool-jobs/:job_id/result", Chat),
-            (Post, "/chats", AdminOnly),
+            (Post, "/chats", Chat),
+            (Post, "/tasks", Task),
             (Post, "/trajectory-compress", AdminOnly),
             (Get, "/trajectories/:id", AdminOnly),
             (Get, "/trajectories/all", AdminOnly),
@@ -937,7 +970,7 @@ mod tests {
             (Trace, "/exec/spawn"),
             (Put, "/chats/:chat_id/commands"),
             (Get, "/chats"),
-            (Get, "/auth/whoami"),
+            (Post, "/auth/whoami"),
             (Get, "/"),
             (Get, "/build_info"),
             (Get, "/v1/files/read"),

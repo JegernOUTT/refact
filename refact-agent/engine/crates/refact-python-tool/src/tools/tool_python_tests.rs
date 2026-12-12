@@ -1349,6 +1349,7 @@ async fn an_approval_for_the_chats_new_scope_is_not_taken_in_a_detached_runs_old
             let requests = session.lock().await.runtime.python_approvals.clone();
             for request in requests {
                 let command = CommandRequest {
+                    author: None,
                     native_approval_guard: None,
                     supervision_guard: None,
                     client_request_id: uuid::Uuid::new_v4().to_string(),

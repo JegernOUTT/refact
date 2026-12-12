@@ -330,7 +330,7 @@ describe("CreateInviteDialog", () => {
     expect(createInvite.mock.calls).toStrictEqual([[DEFAULT_REQUEST]]);
   });
 
-  it("gives a user everything in the project without sending picked keys", async () => {
+  it("describes the creator requirement for Everything and sends no picked keys", async () => {
     const { user, createInvite } = setup();
 
     await user.click(checkbox(BILLING));
@@ -338,7 +338,7 @@ describe("CreateInviteDialog", () => {
 
     expect(
       screen.getByText(
-        "Every chat and task in this project, including ones created later.",
+        "All current and future chats and tasks with a recorded creator. Use Selected to share older items without a creator.",
       ),
     ).toBeInTheDocument();
     expect(screen.queryByRole("checkbox")).toBeNull();

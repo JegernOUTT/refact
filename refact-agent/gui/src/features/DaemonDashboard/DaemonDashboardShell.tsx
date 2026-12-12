@@ -1,3 +1,4 @@
+import { useDashboardAccess } from "./useDashboardAccess";
 import { useState } from "react";
 import { Menu } from "lucide-react";
 import { humanizeIdentifier } from "../../utils/displayNames";
@@ -60,6 +61,7 @@ function DashboardPageContent() {
 }
 
 export function DaemonDashboardShell() {
+  const { account, manageHostRuntime, canOpen } = useDashboardAccess();
   const [navOpen, setNavOpen] = useState(false);
   const navigation = useAppSelector(selectDashboardNavigation);
   const pageName =
@@ -135,7 +137,15 @@ export function DaemonDashboardShell() {
             <span>{pageName}</span>
           </div>
           <div className={styles.status} aria-live="polite">
-            <QuickTour />
+            {manageHostRuntime && <QuickTour />}
+            {account && (
+              <form method="post" action="v1/auth/logout">
+                {account.username}{" "}
+                <Button type="submit" variant="soft" size="sm">
+                  Sign out
+                </Button>
+              </form>
+            )}
             <Badge tone={live ? "success" : "danger"} variant="soft">
               {live ? "Live" : "Unreachable"}
             </Badge>
@@ -151,7 +161,13 @@ export function DaemonDashboardShell() {
         </header>
         {!projectsBlocked && connectionError}
         <main className={styles.content}>
-          {projectsBlocked ? connectionError : <DashboardPageContent />}
+          {!canOpen(navigation.page) ? (
+            <ErrorState title="This page is unavailable" />
+          ) : projectsBlocked ? (
+            connectionError
+          ) : (
+            <DashboardPageContent />
+          )}
         </main>
       </div>
     </div>

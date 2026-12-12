@@ -29,6 +29,7 @@ import type {
   CodeIntelResponse,
   CodeIntelScoreEntry,
 } from "../../services/refact/types";
+import { useAccountNavigation } from "../Users/AccountNavigation";
 import type { Config } from "../Config/configSlice";
 import { StatCard } from "../StatsDashboard/components/StatCard";
 import { StatSection } from "../StatsDashboard/components/StatSection";
@@ -353,82 +354,98 @@ export const CodeIntelWorkspace: React.FC<CodeIntelWorkspaceProps> = ({
   host,
   backFromCodeIntel,
 }) => {
+  const { readCodeIntelligence, editCodeIntelligence: canEdit } =
+    useAccountNavigation(host);
+
+  return (
+    <PageWrapper host={host}>
+      <div className={styles.root}>
+        <header className={styles.header}>
+          <Button
+            leftIcon={ArrowLeft}
+            onClick={backFromCodeIntel}
+            size="sm"
+            variant="ghost"
+          >
+            Back
+          </Button>
+          <div className={styles.headerCopy}>
+            <h2 className={styles.title}>Code Intelligence</h2>
+            <p className={styles.subtitle}>
+              Explore CodeGraph structure, health, risk, and security signals.
+            </p>
+          </div>
+          <div className={styles.headerSpacer} />
+        </header>
+
+        {readCodeIntelligence ? (
+          <CodeIntelTabs key={canEdit ? "edit" : "read"} canEdit={canEdit} />
+        ) : (
+          <ErrorState title="You don’t have access to Code Intelligence" />
+        )}
+      </div>
+    </PageWrapper>
+  );
+};
+
+function CodeIntelTabs({ canEdit }: { canEdit: boolean }) {
   const [activeTab, setActiveTab] = useState<CodeIntelTab>("overview");
 
   return (
     <CodeIntelReadinessProvider>
-      <PageWrapper host={host}>
-        <div className={styles.root}>
-          <header className={styles.header}>
-            <Button
-              leftIcon={ArrowLeft}
-              onClick={backFromCodeIntel}
-              size="sm"
-              variant="ghost"
-            >
-              Back
-            </Button>
-            <div className={styles.headerCopy}>
-              <h2 className={styles.title}>Code Intelligence</h2>
-              <p className={styles.subtitle}>
-                Explore CodeGraph structure, health, risk, and security signals.
-              </p>
-            </div>
-            <div className={styles.headerSpacer} />
-          </header>
+      <IndexReadinessBanner />
 
-          <IndexReadinessBanner />
+      <Tabs
+        value={activeTab}
+        onValueChange={(value) => setActiveTab(value as CodeIntelTab)}
+        className={styles.tabsRoot}
+      >
+        <Tabs.List
+          activeIndex={TAB_ORDER.indexOf(activeTab)}
+          itemCount={canEdit ? TAB_ORDER.length : TAB_ORDER.length - 1}
+          className={styles.tabsList}
+        >
+          <Tabs.Trigger value="overview">Overview</Tabs.Trigger>
+          <Tabs.Trigger value="graph">Graph</Tabs.Trigger>
+          <Tabs.Trigger value="communities">Communities</Tabs.Trigger>
+          <Tabs.Trigger value="dead-code">Dead Code</Tabs.Trigger>
+          <Tabs.Trigger value="health">Health</Tabs.Trigger>
+          <Tabs.Trigger value="risk">Risk</Tabs.Trigger>
+          <Tabs.Trigger value="duplication">Duplication</Tabs.Trigger>
+          <Tabs.Trigger value="security">Security</Tabs.Trigger>
+          {canEdit && <Tabs.Trigger value="tools">Tools</Tabs.Trigger>}
+        </Tabs.List>
 
-          <Tabs
-            value={activeTab}
-            onValueChange={(value) => setActiveTab(value as CodeIntelTab)}
-            className={styles.tabsRoot}
-          >
-            <Tabs.List
-              activeIndex={TAB_ORDER.indexOf(activeTab)}
-              className={styles.tabsList}
-            >
-              <Tabs.Trigger value="overview">Overview</Tabs.Trigger>
-              <Tabs.Trigger value="graph">Graph</Tabs.Trigger>
-              <Tabs.Trigger value="communities">Communities</Tabs.Trigger>
-              <Tabs.Trigger value="dead-code">Dead Code</Tabs.Trigger>
-              <Tabs.Trigger value="health">Health</Tabs.Trigger>
-              <Tabs.Trigger value="risk">Risk</Tabs.Trigger>
-              <Tabs.Trigger value="duplication">Duplication</Tabs.Trigger>
-              <Tabs.Trigger value="security">Security</Tabs.Trigger>
-              <Tabs.Trigger value="tools">Tools</Tabs.Trigger>
-            </Tabs.List>
-
-            <Tabs.Content value="overview" className={styles.tabContent}>
-              <OverviewLiveTab />
-            </Tabs.Content>
-            <Tabs.Content value="graph" className={styles.tabContent}>
-              <CodeGraphView />
-            </Tabs.Content>
-            <Tabs.Content value="communities" className={styles.tabContent}>
-              <CommunitiesTab />
-            </Tabs.Content>
-            <Tabs.Content value="dead-code" className={styles.tabContent}>
-              <DeadCodeTab />
-            </Tabs.Content>
-            <Tabs.Content value="health" className={styles.tabContent}>
-              <HealthTab />
-            </Tabs.Content>
-            <Tabs.Content value="risk" className={styles.tabContent}>
-              <RiskTab />
-            </Tabs.Content>
-            <Tabs.Content value="duplication" className={styles.tabContent}>
-              <DuplicationTab />
-            </Tabs.Content>
-            <Tabs.Content value="security" className={styles.tabContent}>
-              <SecurityTabPlaceholder />
-            </Tabs.Content>
-            <Tabs.Content value="tools" className={styles.tabContent}>
-              <ToolsTab />
-            </Tabs.Content>
-          </Tabs>
-        </div>
-      </PageWrapper>
+        <Tabs.Content value="overview" className={styles.tabContent}>
+          <OverviewLiveTab />
+        </Tabs.Content>
+        <Tabs.Content value="graph" className={styles.tabContent}>
+          <CodeGraphView />
+        </Tabs.Content>
+        <Tabs.Content value="communities" className={styles.tabContent}>
+          <CommunitiesTab />
+        </Tabs.Content>
+        <Tabs.Content value="dead-code" className={styles.tabContent}>
+          <DeadCodeTab />
+        </Tabs.Content>
+        <Tabs.Content value="health" className={styles.tabContent}>
+          <HealthTab />
+        </Tabs.Content>
+        <Tabs.Content value="risk" className={styles.tabContent}>
+          <RiskTab />
+        </Tabs.Content>
+        <Tabs.Content value="duplication" className={styles.tabContent}>
+          <DuplicationTab />
+        </Tabs.Content>
+        <Tabs.Content value="security" className={styles.tabContent}>
+          <SecurityTabPlaceholder />
+        </Tabs.Content>
+        {canEdit && (
+          <Tabs.Content value="tools" className={styles.tabContent}>
+            <ToolsTab />
+          </Tabs.Content>
+        )}
+      </Tabs>
     </CodeIntelReadinessProvider>
   );
-};
+}

@@ -165,6 +165,8 @@ pub(crate) type SharedScopeBinding = Arc<parking_lot::RwLock<PublishedScopeBindi
 pub(crate) struct PublishedScopeBinding {
     pub(crate) scope: ScopeBinding,
     pub(crate) tools: Option<Arc<ToolRecoveryBinding>>,
+    pub(crate) access: Option<crate::chat::SessionAccessBinding>,
+    pub(crate) access_revision: std::sync::Weak<std::sync::atomic::AtomicU64>,
 }
 
 /// Minimal execution authority published with the owner, not provider requests or history.

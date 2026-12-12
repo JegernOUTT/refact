@@ -38,6 +38,8 @@ export interface PublicLinkDialogProps {
   createLink: (request: PublicLinkRequest) => Promise<PublicLink>;
   revokeLink: (linkId: string) => Promise<void>;
   copyText: ((text: string) => Promise<void>) | null;
+  existingLinks?: React.ReactNode;
+  returnFocusTo?: HTMLElement;
 }
 
 type SessionProps = Omit<PublicLinkDialogProps, "open" | "onOpenChange">;
@@ -86,6 +88,8 @@ const PublicLinkSession: React.FC<SessionProps> = ({
   createLink,
   revokeLink,
   copyText,
+  existingLinks,
+  returnFocusTo,
 }) => {
   const { kind, id } = target;
   const urlId = useId();
@@ -157,7 +161,15 @@ const PublicLinkSession: React.FC<SessionProps> = ({
   };
 
   return (
-    <Dialog.Content maxWidth="calc(var(--rf-space-6) * 18)">
+    <Dialog.Content
+      maxWidth="calc(var(--rf-space-6) * 18)"
+      onCloseAutoFocus={(event) => {
+        if (returnFocusTo?.isConnected) {
+          event.preventDefault();
+          returnFocusTo.focus();
+        }
+      }}
+    >
       <Dialog.Title>Public link</Dialog.Title>
       <Dialog.Description>{DESCRIPTIONS[kind]}</Dialog.Description>
       {authority === null ? (
@@ -217,6 +229,13 @@ const PublicLinkSession: React.FC<SessionProps> = ({
                   ) : null}
                 </>
               )}
+              {existingLinks && (kind === "app" || mode === "snapshot") && (
+                <p className={styles.text}>
+                  {kind === "app" ? "Only static content is supported. " : null}
+                  This copy stays available even if the original is deleted,
+                  until you revoke the link.
+                </p>
+              )}
               <Button
                 className={styles.create}
                 disabled={!canCreate}
@@ -226,12 +245,19 @@ const PublicLinkSession: React.FC<SessionProps> = ({
               >
                 Create link
               </Button>
+              {existingLinks}
             </div>
           ) : (
             <div className={styles.section}>
               {kind !== "app" && link.mode !== null ? (
                 <p className={styles.text}>{MODE_TEXT[kind][link.mode]}</p>
               ) : null}
+              {existingLinks && (
+                <p className={styles.text}>
+                  Link {link.id.slice(0, 8)} · Copy the URL now. Only the link
+                  ID is shown later.
+                </p>
+              )}
               <Field htmlFor={urlId} label="Public link">
                 <input
                   className={styles.url}

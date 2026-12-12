@@ -177,6 +177,10 @@
   padding-bottom: var(--rf-space-2);
 }
 
+.sendingAs {
+  align-self: flex-start;
+}
+
 .inputHeader:empty,
 .inputHeader > *:empty {
   display: none;

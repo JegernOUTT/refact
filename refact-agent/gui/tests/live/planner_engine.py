@@ -10,19 +10,31 @@ import tempfile
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'engine' / 'tests'))
-from owned_engine import Engine, MODEL, StubProvider, verified_copy, web, write_fixture
+from owned_engine import Engine, MODEL, StubProvider, owns_listener, verified_copy, web, write_fixture
 
 
 async def main():
     with tempfile.TemporaryDirectory(prefix='live-browser-') as temporary:
         root = Path(temporary)
         workspace, config, cache = (root / name for name in ('workspace', 'config', 'cache'))
-        binary = verified_copy(Path(os.environ['REFACT_TEST_BINARY']), os.environ['REFACT_TEST_BINARY_SHA256'], root / 'refact-lsp')
+        daemon = '--daemon' in sys.argv
+        key = 'REFACT_TEST_DAEMON' if daemon else 'REFACT_TEST_BINARY'
+        binary = verified_copy(Path(os.environ[key]), os.environ[key + '_SHA256'],
+                               root / ('refact' if daemon else 'refact-lsp'))
+        worker = None
         provider = None
         engine = None
+        multiuser = '--multiuser' in sys.argv
+        dialog = '--dialog' in sys.argv
         try:
-            if '--chat-settings' in sys.argv:
-                provider = StubProvider(root / 'release', root / 'count', tool_call=False)
+            if '--chat-settings' in sys.argv or multiuser or dialog:
+                if dialog:
+                    from dialog_provider import DialogProvider
+                    provider = DialogProvider(root / 'release', root / 'count')
+                    models = ('dialog-child',)
+                else:
+                    provider = StubProvider(root / 'release', root / 'count', tool_call=False)
+                    models = () if multiuser else ('settings-first', 'settings-second')
 
                 async def calls(_request):
                     return web.json_response(provider.calls)
@@ -30,24 +42,40 @@ async def main():
                 provider.app.router.add_get('/test/calls', calls)
                 await provider.start()
                 write_fixture(workspace, config, cache, provider.port,
-                              extra_models=('settings-first', 'settings-second'), max_output_tokens=4096)
+                              extra_models=models, max_output_tokens=4096,
+                              model_context=131072 if dialog else 32768)
                 (workspace / '.refact/model_defaults.yaml').write_text(f'chat:\n  model: {MODEL}\n')
             else:
                 write_fixture(workspace, config, cache, 9)
             subprocess.run(['git', 'init', '--template=', '--quiet'], cwd=workspace,
                            env={'HOME': str(config), 'GIT_CONFIG_NOSYSTEM': '1'}, check=True)
-            engine = Engine(binary, workspace, cache, config)
+            engine = Engine(binary, workspace, cache, config, multiuser=multiuser, daemon=daemon)
             engine.start()
             origin = f'http://127.0.0.1:{engine.port}'
-            with urllib.request.urlopen(origin + '/dist/chat/index.umd.cjs', timeout=20) as response:
+            local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with local.open(origin + '/dist/chat/index.umd.cjs', timeout=20) as response:
                 bundle = hashlib.sha256(response.read()).hexdigest()
             assert bundle == os.environ['REFACT_TEST_GUI_SHA256'], 'served GUI did not match pinned build'
-            print(json.dumps({'origin': origin, 'bundle': bundle, 'pid': engine.process.pid,
+            mount = '/'
+            if daemon:
+                registration = urllib.request.Request(origin + '/daemon/v1/projects/open',
+                    data=json.dumps({'root': str(workspace), 'settings': {'ast': False}}).encode(),
+                    headers={'Origin': origin, 'Content-Type': 'application/json'})
+                with local.open(registration, timeout=45) as response:
+                    project = json.load(response)
+                worker = project['worker']
+                assert owns_listener(worker['pid'], worker['http_port']), 'unexpected project listener'
+                assert Path(f"/proc/{worker['pid']}/exe").samefile(binary), 'unexpected project executable'
+                mount = f"/p/{project['project_id']}/"
+            print(json.dumps({'origin': origin, 'mount': mount, 'bundle': bundle, 'pid': engine.process.pid,
                               'callsUrl': f'http://127.0.0.1:{provider.port}/test/calls' if provider else None}), flush=True)
             await asyncio.to_thread(sys.stdin.buffer.read)
         finally:
             if engine:
                 engine.stop()
+                if worker:
+                    assert not engine.stop_evidence['killed'], 'daemon did not stop gracefully'
+                    assert not owns_listener(worker['pid'], worker['http_port']), 'project worker still listening'
             if provider:
                 await provider.stop()
 

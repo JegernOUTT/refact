@@ -1,0 +1,20 @@
+.byline {
+  display: flex;
+  align-items: center;
+  gap: var(--rf-space-1);
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow: hidden;
+  color: var(--rf-color-fg);
+  font-size: var(--rf-text-1);
+  font-weight: var(--rf-weight-medium);
+  line-height: var(--rf-line-1);
+}
+
+.byline time {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  color: var(--rf-color-muted);
+  font-weight: var(--rf-weight-regular);
+  white-space: nowrap;
+}

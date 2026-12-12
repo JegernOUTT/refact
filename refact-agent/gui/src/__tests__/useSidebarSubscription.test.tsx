@@ -112,6 +112,33 @@ afterEach(() => {
 });
 
 describe("Core sidebar bus projections", () => {
+  it("retains authors on partial events and clears them on authoritative replacements", async () => {
+    const alice = { id: "a", name: "Alice" };
+    const bob = { id: "b", name: "Bob" };
+    const first = { ...chat, authors: [alice] };
+    const bus = sidebarBus([{ topic: "history.list", payload: page([first]) }]);
+    const { store } = mount(bus);
+    const current = () => store.getState().history.chats[chat.id];
+    const update = (payload: Record<string, unknown>) =>
+      bus.push({
+        topic: "history.list",
+        type: "delta",
+        payload: { type: "updated", id: chat.id, ...payload },
+      });
+    await waitFor(() => expect(current().authors).toEqual([alice]));
+    update({ title: "Renamed" });
+    await waitFor(() => expect(current().title).toBe("Renamed"));
+    expect(current().authors).toEqual([alice]);
+    update({ authors: [alice, bob] });
+    await waitFor(() => expect(current().authors).toEqual([alice, bob]));
+    update({ authors: [] });
+    await waitFor(() => expect(current().authors).toEqual([]));
+    bus.push({ topic: "history.list", payload: page([first]) });
+    await waitFor(() => expect(current().authors).toEqual([alice]));
+    bus.push({ topic: "history.list", payload: page() });
+    await waitFor(() => expect(current().authors).toBeUndefined());
+  });
+
   it("independently folds history, workspace and tasks; replayed duplicates do not replace siblings", async () => {
     const bus = sidebarBus([
       { topic: "tasks.list", payload: list([task, otherTask]) },

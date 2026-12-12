@@ -29,6 +29,35 @@ pub struct TaskMeta {
     pub last_agents_summary_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planner_session_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<TaskOwnerId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct TaskOwnerId(String);
+
+impl TaskOwnerId {
+    pub fn parse(value: &str) -> Option<TaskOwnerId> {
+        let valid = value.len() == 32
+            && value
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        valid.then(|| TaskOwnerId(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for TaskOwnerId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        TaskOwnerId::parse(&value).ok_or_else(|| {
+            serde::de::Error::custom("task owner must be a 32-character lowercase hex account id")
+        })
+    }
 }
 
 fn owner_epoch_is_zero(epoch: &u64) -> bool {
@@ -2207,6 +2236,98 @@ impl TaskBoard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const OWNER: &str = "0123456789abcdef0123456789abcdef";
+
+    fn legacy_task_meta_json() -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 1,
+            "id": "task-legacy",
+            "name": "Legacy task",
+            "status": "active",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-02T00:00:00Z",
+            "cards_total": 3,
+            "cards_done": 1,
+            "cards_failed": 1,
+            "agents_active": 1,
+            "base_branch": "main",
+            "is_name_generated": true,
+            "planner_session_state": "idle"
+        })
+    }
+
+    #[test]
+    fn legacy_task_meta_decodes_unstamped_and_reserializes_unchanged() {
+        let legacy = legacy_task_meta_json();
+        let meta: TaskMeta = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(meta.created_by, None);
+        assert_eq!(meta.status, TaskStatus::Active);
+        assert_eq!(meta.cards_total, 3);
+        assert_eq!(serde_json::to_value(&meta).unwrap(), legacy);
+    }
+
+    #[test]
+    fn stamped_task_meta_round_trips_owner() {
+        let mut stamped = legacy_task_meta_json();
+        stamped["created_by"] = serde_json::json!(OWNER);
+        let meta: TaskMeta = serde_json::from_value(stamped.clone()).unwrap();
+        assert_eq!(meta.created_by, TaskOwnerId::parse(OWNER));
+        assert_eq!(
+            meta.created_by.as_ref().map(TaskOwnerId::as_str),
+            Some(OWNER)
+        );
+        assert_eq!(serde_json::to_value(&meta).unwrap(), stamped);
+        let reloaded: TaskMeta =
+            serde_json::from_str(&serde_json::to_string(&meta).unwrap()).unwrap();
+        assert_eq!(reloaded.created_by, meta.created_by);
+    }
+
+    #[test]
+    fn task_meta_rejects_malformed_owner() {
+        let invalid = [
+            serde_json::json!(""),
+            serde_json::json!(OWNER.to_uppercase()),
+            serde_json::json!(&OWNER[..31]),
+            serde_json::json!(format!("{OWNER}0")),
+            serde_json::json!(format!("g{}", &OWNER[1..])),
+            serde_json::json!(format!(" {}", &OWNER[1..])),
+            serde_json::json!(format!("{}\n", &OWNER[..31])),
+            serde_json::json!(12345678901234567890u64),
+            serde_json::json!(true),
+            serde_json::json!({ "id": OWNER }),
+            serde_json::json!([OWNER]),
+        ];
+        for value in invalid {
+            let mut document = legacy_task_meta_json();
+            document["created_by"] = value.clone();
+            assert!(
+                serde_json::from_value::<TaskMeta>(document).is_err(),
+                "accepted owner {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn task_owner_id_parse_accepts_only_lowercase_hex_account_ids() {
+        assert_eq!(TaskOwnerId::parse(OWNER).unwrap().as_str(), OWNER);
+        assert_eq!(
+            TaskOwnerId::parse("ffffffffffffffffffffffffffffffff")
+                .unwrap()
+                .as_str(),
+            "ffffffffffffffffffffffffffffffff"
+        );
+        for invalid in [
+            String::new(),
+            OWNER.to_uppercase(),
+            OWNER[..31].to_string(),
+            format!("{OWNER}0"),
+            format!("{}-", &OWNER[..31]),
+            format!("{}é", &OWNER[..30]),
+        ] {
+            assert_eq!(TaskOwnerId::parse(&invalid), None, "{invalid:?}");
+        }
+    }
 
     #[test]
     fn custody_chain_accepts_predecessor_but_not_a_gap_or_evicted_owner() {

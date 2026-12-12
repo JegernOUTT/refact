@@ -22,11 +22,13 @@ export function pythonRunResult(
     const normalized = normalizePythonRunExtra(message.extra?.python);
     if (normalized)
       return {
+        message,
         extra: normalized,
         rawContent: typeof message.content === "string" ? message.content : "",
       };
   }
   return {
+    message: result,
     extra: normalizePythonRunExtra(result?.extra?.python),
     rawContent: typeof result?.content === "string" ? result.content : "",
   };

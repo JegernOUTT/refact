@@ -3,6 +3,10 @@ import {
   type LspChatMode,
   type ReasoningEffort,
 } from "../features/Chat/Thread/types";
+import {
+  accountKey,
+  getEventBusAccount,
+} from "../services/refact/eventBus/account";
 import { SystemPrompts } from "../services/refact/prompts";
 
 const MODE_PARAMS_KEY_PREFIX = "refact_mode_params_";
@@ -39,7 +43,7 @@ type DraftMessagesStorage = Partial<
 >;
 
 function getModeKey(mode: LspChatMode): string {
-  return `${MODE_PARAMS_KEY_PREFIX}${mode}`;
+  return accountKey(`${MODE_PARAMS_KEY_PREFIX}${mode}`);
 }
 
 export function saveModeParams(
@@ -91,10 +95,12 @@ export function saveLastThreadParams(
   saveModeParams(mode, modeParams);
 }
 
-function loadDraftMessagesStorage(): DraftMessagesStorage {
+function loadDraftMessagesStorage(
+  owner = getEventBusAccount(),
+): DraftMessagesStorage {
   try {
     if (typeof localStorage === "undefined") return {};
-    const stored = localStorage.getItem(DRAFT_MESSAGES_KEY);
+    const stored = localStorage.getItem(accountKey(DRAFT_MESSAGES_KEY, owner));
     if (!stored) return {};
     return JSON.parse(stored) as DraftMessagesStorage;
   } catch {
@@ -102,7 +108,10 @@ function loadDraftMessagesStorage(): DraftMessagesStorage {
   }
 }
 
-function saveDraftMessagesStorage(storage: DraftMessagesStorage): void {
+function saveDraftMessagesStorage(
+  storage: DraftMessagesStorage,
+  owner = getEventBusAccount(),
+): void {
   try {
     if (typeof localStorage === "undefined") return;
     const entries = Object.entries(storage).filter(
@@ -112,25 +121,35 @@ function saveDraftMessagesStorage(storage: DraftMessagesStorage): void {
     if (entries.length > MAX_DRAFT_MESSAGES) {
       const sorted = entries.sort((a, b) => b[1].timestamp - a[1].timestamp);
       const pruned = Object.fromEntries(sorted.slice(0, MAX_DRAFT_MESSAGES));
-      localStorage.setItem(DRAFT_MESSAGES_KEY, JSON.stringify(pruned));
+      localStorage.setItem(
+        accountKey(DRAFT_MESSAGES_KEY, owner),
+        JSON.stringify(pruned),
+      );
     } else {
-      localStorage.setItem(DRAFT_MESSAGES_KEY, JSON.stringify(storage));
+      localStorage.setItem(
+        accountKey(DRAFT_MESSAGES_KEY, owner),
+        JSON.stringify(storage),
+      );
     }
   } catch {
     // Silent fail
   }
 }
 
-export function saveDraftMessage(threadId: string, content: string): void {
+export function saveDraftMessage(
+  threadId: string,
+  content: string,
+  owner = getEventBusAccount(),
+): void {
   try {
     if (!threadId) return;
-    const storage = loadDraftMessagesStorage();
+    const storage = loadDraftMessagesStorage(owner);
     if (!content.trim()) {
       const { [threadId]: _, ...rest } = storage;
-      saveDraftMessagesStorage(rest);
+      saveDraftMessagesStorage(rest, owner);
     } else {
       storage[threadId] = { content, timestamp: Date.now() };
-      saveDraftMessagesStorage(storage);
+      saveDraftMessagesStorage(storage, owner);
     }
   } catch {
     // Silent fail
@@ -161,7 +180,7 @@ export function clearDraftMessage(threadId: string): void {
 export function clearAllDraftMessages(): void {
   try {
     if (typeof localStorage === "undefined") return;
-    localStorage.removeItem(DRAFT_MESSAGES_KEY);
+    localStorage.removeItem(accountKey(DRAFT_MESSAGES_KEY));
   } catch {
     // Silent fail
   }

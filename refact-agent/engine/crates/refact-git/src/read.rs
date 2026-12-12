@@ -295,6 +295,20 @@ pub fn read_status_snapshot_with(
     repository: &Repository,
     scan: &StatusScan,
 ) -> Result<StatusSnapshot, String> {
+    status_snapshot_where(repository, scan, None)
+}
+
+fn status_snapshot_where(
+    repository: &Repository,
+    scan: &StatusScan,
+    visible: Option<&dyn Fn(&Path) -> bool>,
+) -> Result<StatusSnapshot, String> {
+    let permitted = |bytes: &[u8]| {
+        if !scan.exact_names && visible.is_none() {
+            return true;
+        }
+        exact_path(bytes).is_some_and(|name| visible.is_none_or(|allow| allow(Path::new(name))))
+    };
     let repo_workdir = repository
         .workdir()
         .ok_or_else(|| "Failed to get workdir from repository".to_string())?
@@ -337,14 +351,14 @@ pub fn read_status_snapshot_with(
         if status.is_conflicted() || status.is_ignored() {
             continue;
         }
-        if scan.exact_names
+        if (scan.exact_names || visible.is_some())
             && ![entry.head_to_index(), entry.index_to_workdir()]
                 .into_iter()
                 .flatten()
                 .flat_map(|delta| [delta.old_file().path_bytes(), delta.new_file().path_bytes()])
                 .chain([entry.path_bytes().into()])
                 .flatten()
-                .all(|bytes| exact_path(bytes).is_some())
+                .all(permitted)
         {
             snapshot.inexact += 1;
             continue;
@@ -471,11 +485,11 @@ pub fn read_status_snapshot_with(
             else {
                 continue;
             };
-            if scan.exact_names
+            if (scan.exact_names || visible.is_some())
                 && [&conflict.our, &conflict.their, &conflict.ancestor]
                     .into_iter()
                     .flatten()
-                    .any(|entry| exact_path(&entry.path).is_none())
+                    .any(|entry| !permitted(&entry.path))
             {
                 snapshot.inexact += 1;
                 continue;
@@ -549,9 +563,20 @@ pub fn head_status(repository: &Repository) -> HeadStatus {
 }
 
 pub fn status_for_repo(root: &Path) -> Result<GitStatusRoot, String> {
+    status_for_repo_where(root, None)
+}
+
+pub fn status_for_repo_where(
+    root: &Path,
+    visible: Option<&dyn Fn(&Path) -> bool>,
+) -> Result<GitStatusRoot, String> {
     let repository =
         Repository::open(root).map_err(|error| format!("Failed to open repo: {}", error))?;
-    let snapshot = read_status_snapshot(&repository)?;
+    let scan = StatusScan {
+        exclude_submodules: visible.is_some(),
+        ..Default::default()
+    };
+    let snapshot = status_snapshot_where(&repository, &scan, visible)?;
     let head = head_status(&repository);
 
     Ok(GitStatusRoot {
@@ -633,6 +658,15 @@ pub fn diff_for_repo<'a>(
     paths: impl IntoIterator<Item = &'a str>,
     base: impl Into<DiffBase>,
 ) -> Result<GitDiffRoot, String> {
+    diff_for_repo_where(root, paths, base, None)
+}
+
+pub fn diff_for_repo_where<'a>(
+    root: &Path,
+    paths: impl IntoIterator<Item = &'a str>,
+    base: impl Into<DiffBase>,
+    visible: Option<&dyn Fn(&Path) -> bool>,
+) -> Result<GitDiffRoot, String> {
     let repository =
         Repository::open(root).map_err(|error| format!("Failed to open repo: {}", error))?;
     let paths = validate_diff_paths(&paths.into_iter().map(str::to_string).collect::<Vec<_>>())?;
@@ -668,20 +702,41 @@ pub fn diff_for_repo<'a>(
 
     let mut patch = String::new();
     let mut truncated = false;
-    diff.print(git2::DiffFormat::Patch, |_, _, line| {
-        if matches!(line.origin(), '+' | '-' | ' ') {
-            let mut prefix = [0u8; 4];
-            let prefix = line.origin().encode_utf8(&mut prefix);
-            append_patch_text(&mut patch, prefix, &mut truncated);
+    let mut append =
+        |_: git2::DiffDelta<'_>, _: Option<git2::DiffHunk<'_>>, line: git2::DiffLine<'_>| {
+            if matches!(line.origin(), '+' | '-' | ' ') {
+                let mut prefix = [0u8; 4];
+                let prefix = line.origin().encode_utf8(&mut prefix);
+                append_patch_text(&mut patch, prefix, &mut truncated);
+            }
+            append_patch_text(
+                &mut patch,
+                &String::from_utf8_lossy(line.content()),
+                &mut truncated,
+            );
+            true
+        };
+    let failed = |error| format!("Failed to print diff: {}", error);
+    if let Some(visible) = visible {
+        // Select whole deltas before rendering; pathspecs can name a directory or all files.
+        for (index, delta) in diff.deltas().enumerate() {
+            if [delta.old_file(), delta.new_file()].iter().any(|file| {
+                matches!(file.mode(), git2::FileMode::Link | git2::FileMode::Commit)
+                    || !file
+                        .path_bytes()
+                        .and_then(exact_path)
+                        .is_some_and(|path| visible(Path::new(path)))
+            }) {
+                continue;
+            }
+            if let Some(mut file) = git2::Patch::from_diff(&diff, index).map_err(failed)? {
+                file.print(&mut append).map_err(failed)?;
+            }
         }
-        append_patch_text(
-            &mut patch,
-            &String::from_utf8_lossy(line.content()),
-            &mut truncated,
-        );
-        true
-    })
-    .map_err(|error| format!("Failed to print diff: {}", error))?;
+    } else {
+        diff.print(git2::DiffFormat::Patch, append)
+            .map_err(failed)?;
+    }
 
     Ok(GitDiffRoot {
         root: root.to_string_lossy().to_string(),
@@ -843,7 +898,7 @@ pub fn commit_touches_path(commit: &git2::Commit<'_>, path: &Path) -> bool {
     current != parent
 }
 
-fn commit_matches(commit: &git2::Commit<'_>, filters: &LogFilters) -> bool {
+fn commit_matches(commit: &git2::Commit<'_>, filters: &LogFilters, message: &str) -> bool {
     if let Some(author) = &filters.author {
         let signature = commit.author();
         let name = signature.name().unwrap_or_default().to_lowercase();
@@ -856,13 +911,7 @@ fn commit_matches(commit: &git2::Commit<'_>, filters: &LogFilters) -> bool {
         let oid_match = text.len() >= 4
             && text.chars().all(|ch| ch.is_ascii_hexdigit())
             && commit.id().to_string().starts_with(text.as_str());
-        if !oid_match
-            && !commit
-                .message()
-                .unwrap_or_default()
-                .to_lowercase()
-                .contains(text.as_str())
-        {
+        if !oid_match && !message.to_lowercase().contains(text.as_str()) {
             return false;
         }
     }
@@ -878,8 +927,15 @@ pub fn commit_json(
     commit: &git2::Commit<'_>,
     labels: &HashMap<git2::Oid, Vec<GitRefLabel>>,
 ) -> GitCommitJson {
+    commit_json_with_message(commit, labels, commit.message().unwrap_or_default())
+}
+
+fn commit_json_with_message(
+    commit: &git2::Commit<'_>,
+    labels: &HashMap<git2::Oid, Vec<GitRefLabel>>,
+    message: &str,
+) -> GitCommitJson {
     let oid = commit.id().to_string();
-    let message = commit.message().unwrap_or_default().to_string();
     let author = commit.author();
     GitCommitJson {
         short_oid: oid.chars().take(12).collect(),
@@ -888,7 +944,7 @@ pub fn commit_json(
         author_name: author.name().unwrap_or_default().to_string(),
         author_email: author.email().unwrap_or_default().to_string(),
         message_first_line: message.lines().next().unwrap_or_default().to_string(),
-        message,
+        message: message.to_string(),
         parents: commit.parent_ids().map(|oid| oid.to_string()).collect(),
         refs: labels.get(&commit.id()).cloned().unwrap_or_default(),
     }
@@ -899,6 +955,18 @@ pub fn log_for_repo(
     limit: usize,
     skip: usize,
     filters: &LogFilters,
+) -> Result<GitLogRoot, GitReadError> {
+    log_for_repo_with_message_projection(root, limit, skip, filters, |message| message)
+}
+
+/// Search and page using the same projected message returned in each log entry.
+/// Commit IDs, author and path predicates are unchanged by message projection.
+pub fn log_for_repo_with_message_projection(
+    root: &Path,
+    limit: usize,
+    skip: usize,
+    filters: &LogFilters,
+    project_message: impl Fn(&str) -> &str,
 ) -> Result<GitLogRoot, GitReadError> {
     let repository = Repository::open(root)
         .map_err(|error| GitReadError::Internal(format!("Failed to open repo: {}", error)))?;
@@ -969,14 +1037,21 @@ pub fn log_for_repo(
         let commit = repository
             .find_commit(oid)
             .map_err(git_error("Failed to read commit"))?;
-        if filtering && !commit_matches(&commit, filters) {
+        let project = || project_message(commit.message().unwrap_or_default());
+        // Unless matching text, project only selected entries, not skipped commits.
+        let message = filters.text.as_ref().map(|_| project());
+        if filtering && !commit_matches(&commit, filters, message.unwrap_or_default()) {
             continue;
         }
         matched += 1;
         if matched <= skip {
             continue;
         }
-        result.commits.push(commit_json(&commit, &labels));
+        result.commits.push(commit_json_with_message(
+            &commit,
+            &labels,
+            message.unwrap_or_else(project),
+        ));
     }
     Ok(result)
 }

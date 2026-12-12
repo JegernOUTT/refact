@@ -2985,6 +2985,7 @@ mod tests {
                 session
                     .command_queue
                     .push_back(refact_chat_api::CommandRequest {
+                        author: None,
                         native_approval_guard: None,
                         supervision_guard: None,
                         client_request_id: "pending-user-input".into(),
@@ -3340,6 +3341,7 @@ mod tests {
             session
                 .command_queue
                 .push_back(refact_chat_api::CommandRequest {
+                    author: None,
                     native_approval_guard: None,
                     supervision_guard: None,
                     client_request_id: "latest-user-regenerate".into(),

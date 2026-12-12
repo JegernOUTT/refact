@@ -13,7 +13,11 @@ const adminSession: WhoamiSession = {
   caller: { kind: "account", account: admin },
 };
 
-async function openMenu(session?: WhoamiSession, host: Config["host"] = "web") {
+async function openMenu(
+  session?: WhoamiSession,
+  host: Config["host"] = "web",
+  first = "Settings",
+) {
   const dropdown = <Dropdown handleNavigation={vi.fn()} />;
   const { user } = render(
     session ? provideSessionPermissions(session, dropdown) : dropdown,
@@ -27,7 +31,8 @@ async function openMenu(session?: WhoamiSession, host: Config["host"] = "web") {
   await user.keyboard("{ArrowDown}");
   const menu = await screen.findByRole("menu");
   const items = within(menu);
-  expect(items.getByRole("menuitem", { name: "Settings" })).toHaveFocus();
+  expect(items.getByRole("menuitem", { name: first })).toHaveFocus();
+  expect(items.queryByRole("menuitem", { name: "Users" })).toBeNull();
   return { user, items, menu };
 }
 
@@ -59,10 +64,14 @@ describe("Dropdown account menu", () => {
     "shows the verified $label and submits a native POST from $path by $activation",
     async ({ path, endpoint, account, label, activation }) => {
       window.history.replaceState(null, "", path);
-      const { user, items } = await openMenu({
-        mode: "on",
-        caller: { kind: "account", account },
-      });
+      const { user, items } = await openMenu(
+        {
+          mode: "on",
+          caller: { kind: "account", account },
+        },
+        "web",
+        label === "User" ? "Knowledge" : "Settings",
+      );
       expect(items.getByText(account.username)).toBeVisible();
       expect(items.getByText(label)).toBeVisible();
       expect(items.queryByText(/Host owner/)).toBeNull();
@@ -101,6 +110,38 @@ describe("Dropdown account menu", () => {
     },
   );
 
+  it("keeps only read paths, appearance and sign-out for a member named owner", async () => {
+    const { items } = await openMenu(
+      {
+        mode: "on",
+        caller: { kind: "account", account: { ...admin, role: "user" } },
+      },
+      "web",
+      "Knowledge",
+    );
+    expect(
+      items.getAllByRole("menuitem").map((item) => item.textContent?.trim()),
+    ).toEqual([
+      "Knowledge",
+      "Code Intelligence",
+      "Toggle Dark Mode",
+      "Sign out",
+    ]);
+  });
+
+  it("retains project tools for admins without inventing Users context", async () => {
+    const { items } = await openMenu(adminSession);
+    for (const name of [
+      "Manage Knowledge",
+      "Code Intelligence",
+      "Report a bug",
+      "Usage Dashboard",
+      "Performance",
+    ]) {
+      expect(items.getByRole("menuitem", { name })).toBeVisible();
+    }
+  });
+
   it("identifies the host owner without offering sign-out", async () => {
     const { items, menu } = await openMenu({
       mode: "on",
@@ -123,9 +164,15 @@ describe("Dropdown account menu", () => {
       session: { mode: "on", caller: { kind: "unauthenticated" } },
     },
   ] as const)(
-    "keeps the browser menu unchanged with $name",
+    "keeps appearance but omits account actions with $name",
     async ({ session }) => {
-      const { items, menu } = await openMenu(session);
+      const signedOut = session?.mode === "on";
+      const { items, menu } = await openMenu(
+        session,
+        "web",
+        signedOut ? "Toggle Dark Mode" : "Settings",
+      );
+      if (signedOut) expect(items.getAllByRole("menuitem")).toHaveLength(1);
       expect(
         items.getByRole("menuitem", { name: "Toggle Dark Mode" }),
       ).toBeVisible();

@@ -40,6 +40,15 @@ import {
   type TopicKey,
 } from "./protocol";
 import { fetchBusTransport, ideBusTransport } from "./transport";
+import {
+  accountChanged,
+  accountScopedTopics,
+  canSubscribe,
+  chatAccessDenied,
+  getEventBusAccount,
+  taskAccessDenied,
+  watchEventBusAccount,
+} from "./account";
 
 export type { ProjectionFrame } from "./protocol";
 export type ProjectInterest = {
@@ -79,6 +88,7 @@ export const eventBusSlice = createSlice({
         status: BusStatus;
         error?: BusError;
         localDaemon?: boolean;
+        requireFreshChat?: boolean;
       }>,
     ) {
       state.status = action.payload.status;
@@ -129,8 +139,15 @@ function resolveKey(
   interest: ProjectInterest,
   identity: Identity | undefined,
 ): TopicKey | undefined {
-  const { topic, project_id, chat_id, resource_id, variant } = interest;
-  if (!isTopic(topic) || !identity) return;
+  const { topic, project_id, chat_id, variant } = interest;
+  if (!isTopic(topic) || !identity || !canSubscribe(topic)) return;
+  let { resource_id } = interest;
+  if (accountScopedTopics.has(topic)) {
+    const account = getEventBusAccount();
+    const ownId = account?.role === "user" ? account.id : undefined;
+    if (resource_id !== undefined && resource_id !== ownId) return;
+    resource_id = ownId;
+  }
   const projectId = project_id ?? identity.project_id;
   const scope = topic.startsWith("daemon.")
     ? { kind: "daemon" as const }
@@ -260,6 +277,7 @@ class BusCoordinator {
   private expectedRosterRoot?: string;
   private rosterRootFailed = false;
   private enabled = false;
+  private unwatchAccount?: () => void;
   private hostBackendReady = false;
   private nativeProjectId?: string;
   private identity?: Identity;
@@ -291,11 +309,20 @@ class BusCoordinator {
   }
 
   start(nativeProjectId?: string) {
-    if (!this.enabled) this.nativeProjectId = nativeProjectId;
+    if (!this.enabled) {
+      this.nativeProjectId = nativeProjectId;
+      this.unwatchAccount = watchEventBusAccount(() => {
+        this.stop();
+        this.dispatch(bindingReset());
+        this.dispatch(accountChanged());
+      });
+    }
     this.enabled = true;
     this.configure();
   }
   stop() {
+    this.unwatchAccount?.();
+    this.unwatchAccount = undefined;
     this.enabled = false;
     this.hostBackendReady = false;
     this.nativeProjectId = undefined;
@@ -408,8 +435,22 @@ class BusCoordinator {
           this.ownsRosterRoots
         )
           this.dispatch(agentRosterAuthorityLost("reconnect"));
+        if (
+          status === "failed" &&
+          error?.code === "unauthorized" &&
+          mode === "web" &&
+          (config.engineServed === true || getEventBusAccount() !== null)
+        )
+          this.dispatch(accountChanged());
         if (epoch === this.epoch)
-          this.dispatch(statusChanged({ status, error, localDaemon }));
+          this.dispatch(
+            statusChanged({
+              status,
+              error,
+              localDaemon,
+              requireFreshChat: getEventBusAccount()?.role === "user",
+            }),
+          );
       },
       hello: (identity) => {
         if (epoch !== this.epoch) return;
@@ -496,6 +537,12 @@ class BusCoordinator {
           sub.onFrame(frame);
           if (epoch !== this.epoch) return;
         }
+        if (
+          getEventBusAccount()?.role === "user" &&
+          this.byKey.get(id)?.size === 0 &&
+          !admittedRoots
+        )
+          return;
         if (cacheBusProjection(frame)) {
           const error =
             frame.type === "unavailable"
@@ -549,6 +596,14 @@ class BusCoordinator {
       topicError: (id, error) => {
         if (epoch !== this.epoch) return;
         this.retain(id, { error });
+        if (getEventBusAccount()?.role === "user" && error.status === 403) {
+          const interest = this.byKey.get(id)?.values().next().value?.interest;
+          if (interest?.topic === "chat.thread" && interest.chat_id)
+            this.dispatch(chatAccessDenied({ id: interest.chat_id }));
+          if (interest?.topic === "task.detail" && interest.resource_id)
+            this.dispatch(taskAccessDenied({ id: interest.resource_id }));
+          if (epoch !== this.epoch) return;
+        }
         const roots = resolveKey(rootsInterest, this.identity);
         if (roots && id === topicKeyId(roots)) this.failRosterRoots(epoch);
         for (const sub of this.byKey.get(id) ?? []) {
@@ -667,8 +722,12 @@ class BusCoordinator {
       if (entry.id !== undefined) {
         const listeners = this.byKey.get(entry.id);
         listeners?.delete(entry);
-        if (listeners?.size === 0 && isReviewProjection(interest.topic)) {
-          this.client?.retireReview(entry.id);
+        if (
+          listeners?.size === 0 &&
+          (isReviewProjection(interest.topic) ||
+            getEventBusAccount()?.role === "user")
+        ) {
+          this.client?.retire(entry.id);
           this.retained.delete(entry.id);
           this.dispatch(topicInvalidated(entry.id));
         }
@@ -954,6 +1013,23 @@ export function selectBusProjection<T>(
     : (frame?.payload as T | undefined);
 }
 
+export function selectBusAccessDenied(
+  state: { eventBus: BusState },
+  interest: ProjectInterest,
+) {
+  const key = resolveKey(interest, state.eventBus.identity);
+  return (
+    key !== undefined &&
+    state.eventBus.byKey[topicKeyId(key)]?.error?.status === 403
+  );
+}
+
+const forbidden: Projection = {
+  error: {
+    code: "forbidden",
+    message: "Your account cannot access this topic.",
+  },
+};
 const ignoreFrame = () => undefined;
 export function useBusProjection<T>(interest: ProjectInterest | undefined) {
   const dispatch = useDispatch.withTypes<AppDispatch>()();
@@ -961,6 +1037,8 @@ export function useBusProjection<T>(interest: ProjectInterest | undefined) {
   const stable = useStableInterest(interest);
   useBusTopic(stable, ignoreFrame);
   const projection = select((state) => {
+    if (stable && isTopic(stable.topic) && !canSubscribe(stable.topic))
+      return forbidden;
     const key = stable && resolveKey(stable, state.eventBus.identity);
     return key ? state.eventBus.byKey[topicKeyId(key)] : undefined;
   });

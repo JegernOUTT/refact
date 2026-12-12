@@ -5,6 +5,7 @@ use std::sync::Arc;
 use axum::extract::{Query, State};
 use axum::response::Result;
 use hyper::{Body, Response, StatusCode};
+use refact_lsp::http::{multiuser::current_member, resource_guard::workspace};
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::AppState;
@@ -328,31 +329,103 @@ fn projection_json(value: &impl Serialize) -> Result<serde_json::Value, ScratchE
     serde_json::to_value(value).map_err(|error| store_error(error.to_string()))
 }
 
+async fn member_paths(
+    gcx: Arc<GlobalContext>,
+    service: &refact_codegraph::CodeGraphService,
+    filter: Option<&str>,
+) -> Result<(PathBuf, HashSet<String>), ScratchError> {
+    let root = super::files::member_root(gcx).await?;
+    let filter = filter.map(str::to_owned);
+    let paths = service.all_paths().await.map_err(store_error)?;
+    tokio::task::spawn_blocking(move || {
+        let allowed = |raw: &str| {
+            let path = Path::new(raw);
+            workspace::safe_git_path(&root, path.strip_prefix(&root).unwrap_or(path))
+        };
+        if filter.as_deref().is_some_and(|raw| !allowed(raw)) {
+            return Err(ScratchError::new(
+                StatusCode::FORBIDDEN,
+                "Code path unavailable".into(),
+            ));
+        }
+        let paths = paths.into_iter().filter(|path| allowed(path)).collect();
+        Ok((root, paths))
+    })
+    .await
+    .map_err(|_| store_error("Code paths unavailable".into()))?
+}
+
+async fn graph_analytics(
+    gcx: Arc<GlobalContext>,
+    service: &refact_codegraph::CodeGraphService,
+    member: bool,
+) -> Result<Arc<refact_codegraph::CachedGraphAnalytics>, ScratchError> {
+    if member {
+        let (_, paths) = member_paths(gcx, service, None).await?;
+        service
+            .scoped_graph_analytics(&paths)
+            .await
+            .map_err(store_error)
+    } else {
+        service.cached_graph_analytics().await.map_err(store_error)
+    }
+}
+
+async fn member_git_intel(
+    root: PathBuf,
+    mut intel: refact_git_intel::GitIntel,
+) -> Result<refact_git_intel::GitIntel, ScratchError> {
+    tokio::task::spawn_blocking(move || {
+        intel
+            .file_churn
+            .retain(|path, _| workspace::safe_git_path(&root, Path::new(path)));
+        let paths = &intel.file_churn;
+        intel
+            .file_authors
+            .retain(|path, _| paths.contains_key(path));
+        intel
+            .fix_commit_counts
+            .retain(|path, _| paths.contains_key(path));
+        intel
+            .co_change
+            .retain(|(a, b), _| paths.contains_key(a) && paths.contains_key(b));
+        intel.commit_records.retain_mut(|record| {
+            record.files.retain(|(path, _, _)| paths.contains_key(path));
+            if super::git_read::mentions_internal_path(&record.message) {
+                record.message.clear();
+            }
+            !record.files.is_empty()
+        });
+        intel.commits_analyzed = intel.commit_records.len() as u32;
+        intel
+    })
+    .await
+    .map_err(|_| store_error("Git analysis unavailable".into()))
+}
+
 pub async fn handle_v1_code_intel_overview(
     State(app): State<AppState>,
 ) -> Result<Response<Body>, ScratchError> {
-    json_response(&project_overview(app.gcx).await?)
+    json_response(&project_overview(app.gcx, current_member()).await?)
 }
 
 pub async fn handle_v1_code_intel_health(
     State(app): State<AppState>,
     Query(query): Query<CodeIntelListQuery>,
 ) -> Result<Response<Body>, ScratchError> {
-    json_response(&project_health(app.gcx, query).await?)
+    json_response(&project_health(app.gcx, query, current_member()).await?)
 }
 
 pub(crate) async fn project_overview(
     gcx: Arc<GlobalContext>,
+    member: bool,
 ) -> Result<serde_json::Value, ScratchError> {
     let Some(service) = gcx.codegraph.lock().await.clone() else {
         return Ok(serde_json::json!({"detail": CODEGRAPH_OFF}));
     };
 
     let index_state = codegraph_index_state(&service).await?;
-    let cached = service
-        .cached_graph_analytics()
-        .await
-        .map_err(store_error)?;
+    let cached = graph_analytics(gcx, &service, member).await?;
     let overview = cached.analytics.overview.truncated(OVERVIEW_TOP_N);
     let file_centrality = cached
         .analytics
@@ -383,6 +456,7 @@ pub(crate) async fn project_overview(
 pub(crate) async fn project_graph(
     gcx: Arc<GlobalContext>,
     query: GraphQuery,
+    member: bool,
 ) -> Result<serde_json::Value, ScratchError> {
     let Some(service) = gcx.codegraph.lock().await.clone() else {
         return Ok(serde_json::json!({"detail": CODEGRAPH_OFF}));
@@ -393,10 +467,7 @@ pub(crate) async fn project_graph(
         .clamp(1, MAX_GRAPH_LIMIT);
 
     let index_state = codegraph_index_state(&service).await?;
-    let cached = service
-        .cached_graph_analytics()
-        .await
-        .map_err(store_error)?;
+    let cached = graph_analytics(gcx, &service, member).await?;
     let node_centrality = cached.analytics.node_centrality.truncated(limit);
     let selected = select_graph_node_ids(&cached.data.nodes, &node_centrality, limit);
 
@@ -479,15 +550,13 @@ fn select_graph_node_ids(
 
 pub(crate) async fn project_communities(
     gcx: Arc<GlobalContext>,
+    member: bool,
 ) -> Result<serde_json::Value, ScratchError> {
     let Some(service) = gcx.codegraph.lock().await.clone() else {
         return Ok(serde_json::json!({"detail": CODEGRAPH_OFF}));
     };
     let index_state = codegraph_index_state(&service).await?;
-    let cached = service
-        .cached_graph_analytics()
-        .await
-        .map_err(store_error)?;
+    let cached = graph_analytics(gcx, &service, member).await?;
     tokio::task::spawn_blocking(move || {
         let mut communities = cached.communities.iter().collect::<Vec<_>>();
         communities.sort_by(|a, b| {
@@ -515,19 +584,36 @@ pub(crate) async fn project_communities(
 pub(crate) async fn project_dead_code(
     gcx: Arc<GlobalContext>,
     query: DeadCodeQuery,
+    member: bool,
 ) -> Result<serde_json::Value, ScratchError> {
-    if gcx.codegraph.lock().await.clone().is_none() {
+    let Some(service) = gcx.codegraph.lock().await.clone() else {
         return Ok(serde_json::json!({"detail": CODEGRAPH_OFF}));
-    }
+    };
     let limit = clamped_limit(query.limit, 500, 500);
     let filter = path_filter(query.path);
-    let report = crate::tools::tool_codegraph::dead_code_report(
-        gcx.clone(),
-        limit,
-        filter.as_deref(),
-        query.min_confidence.unwrap_or(0.0),
-    )
-    .await
+    let min_confidence = query.min_confidence.unwrap_or(0.0);
+    let report = if member {
+        // The query path gates the request and filters the displayed candidates, but
+        // reachability must include every allowed project file, including callers.
+        let (root, paths) = member_paths(gcx, &service, filter.as_deref()).await?;
+        crate::tools::tool_codegraph::scoped_dead_code_report(
+            &service,
+            &paths,
+            &root,
+            limit,
+            filter.as_deref(),
+            min_confidence,
+        )
+        .await
+    } else {
+        crate::tools::tool_codegraph::dead_code_report(
+            gcx,
+            limit,
+            filter.as_deref(),
+            min_confidence,
+        )
+        .await
+    }
     .map_err(store_error)?;
     projection_json(&report)
 }
@@ -535,6 +621,7 @@ pub(crate) async fn project_dead_code(
 pub(crate) async fn project_health(
     gcx: Arc<GlobalContext>,
     query: CodeIntelListQuery,
+    member: bool,
 ) -> Result<serde_json::Value, ScratchError> {
     let Some(service) = gcx.codegraph.lock().await.clone() else {
         return Ok(serde_json::json!({"detail": CODEGRAPH_OFF}));
@@ -559,6 +646,14 @@ pub(crate) async fn project_health(
     .await
     .map(Arc::new);
     let mut snapshots = crate::tools::tool_codegraph::load_health_snapshots(&service).await;
+    let mut files_text = service.all_files_with_text().await.map_err(store_error)?;
+    if member {
+        let (_, paths) = member_paths(gcx, &service, filter.as_deref()).await?;
+        files_text.retain(|(path, _)| paths.contains(path));
+        for snapshot in &mut snapshots {
+            snapshot.per_file.retain(|path, _| paths.contains(path));
+        }
+    }
     let mut trend_findings = if filter.is_some() {
         refact_codehealth::trends::evaluate_trends(&snapshots)
     } else {
@@ -566,7 +661,7 @@ pub(crate) async fn project_health(
     };
     let git_function_fact_paths =
         crate::tools::tool_codegraph::top_git_function_fact_paths(intel.as_deref());
-    let files_text = Arc::new(service.all_files_with_text().await.map_err(store_error)?);
+    let files_text = Arc::new(files_text);
     let mut analyses = analyze_health_files_for_response(
         files_text.clone(),
         filter.clone(),
@@ -582,7 +677,7 @@ pub(crate) async fn project_health(
         return Ok(serde_json::json!({"detail": "path is not indexed in codegraph"}));
     }
 
-    if filter.is_none() {
+    if !member && filter.is_none() {
         let snapshot = crate::tools::tool_codegraph::build_health_snapshot(&analyses);
         let mut trend_history = snapshots.clone();
         crate::tools::tool_codegraph::push_health_snapshot(&mut trend_history, snapshot.clone());
@@ -672,6 +767,7 @@ async fn analyze_health_files_for_response(
 pub(crate) async fn project_git_risk(
     gcx: Arc<GlobalContext>,
     query: CodeIntelListQuery,
+    member: bool,
 ) -> Result<serde_json::Value, ScratchError> {
     let Some(service) = gcx.codegraph.lock().await.clone() else {
         return Ok(serde_json::json!({"detail": CODEGRAPH_OFF}));
@@ -681,10 +777,20 @@ pub(crate) async fn project_git_risk(
     let Some(dir) = crate::tools::tool_codegraph::project_dir(gcx.clone()).await else {
         return Ok(serde_json::json!({"detail": "no project directory available"}));
     };
-    let repo_root =
+    let repo_root = if member {
+        super::git_read::projection_roots(
+            gcx.clone(),
+            Some(dir.to_string_lossy().into_owned()),
+            true,
+        )
+        .await
+        .ok()
+        .and_then(|roots| roots.into_iter().next())
+    } else {
         super::git_read::resolve_requested_root(gcx.clone(), dir.to_string_lossy().into_owned())
             .await
-            .ok();
+            .ok()
+    };
     let (intel, assembly) = match repo_root {
         Some(repo_root) => {
             let intel = crate::tools::tool_codegraph::cached_mine_history_async(
@@ -693,10 +799,15 @@ pub(crate) async fn project_git_risk(
             )
             .await
             .map_err(store_error)?;
+            let intel = if member {
+                member_git_intel(repo_root.clone(), intel).await?
+            } else {
+                intel
+            };
             let assembly = crate::tools::tool_codegraph::build_git_risk_assembly(
                 &intel,
                 &repo_root,
-                None,
+                member.then_some(repo_root.as_path()),
                 Some(&service),
                 limit,
                 filter.as_deref(),
@@ -822,8 +933,9 @@ pub(crate) async fn project_git_risk(
 pub(crate) async fn project_duplication(
     gcx: Arc<GlobalContext>,
     query: CodeIntelListQuery,
+    member: bool,
 ) -> Result<serde_json::Value, ScratchError> {
-    let Some(_service) = gcx.codegraph.lock().await.clone() else {
+    let Some(service) = gcx.codegraph.lock().await.clone() else {
         return Ok(serde_json::json!({"detail": CODEGRAPH_OFF}));
     };
     let limit = clamped_limit(
@@ -835,6 +947,18 @@ pub(crate) async fn project_duplication(
     let analysis = crate::tools::tool_codegraph::cached_cross_file_clones(gcx.clone())
         .await
         .map_err(store_error)?;
+    let analysis = if member {
+        let (_, paths) = member_paths(gcx.clone(), &service, filter.as_deref()).await?;
+        Arc::new(
+            crate::tools::tool_codegraph::scoped_clone_analysis(&analysis, |path| {
+                paths.contains(path)
+            })
+            .await
+            .map_err(store_error)?,
+        )
+    } else {
+        analysis
+    };
     if analysis.files == 0 {
         return projection_json(&DuplicationResponse {
             aggregate: DuplicationAggregateResponse {

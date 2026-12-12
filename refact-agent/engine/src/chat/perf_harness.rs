@@ -2434,6 +2434,7 @@ async fn measure_full_soak_sample(
             locked.thread.include_project_info = false;
             locked.thread.auto_enrichment_enabled = Some(false);
             let request = crate::chat::types::CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: format!("full-soak-goal-{chat_index}"),

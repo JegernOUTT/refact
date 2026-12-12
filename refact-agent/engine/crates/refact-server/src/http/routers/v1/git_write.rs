@@ -908,8 +908,12 @@ fn tree_blob(
     repository: &Repository,
     tree: &git2::Tree<'_>,
     path: &Path,
+    member: bool,
 ) -> Result<Option<(u64, Vec<u8>)>, HttpError> {
     match tree.get_path(path) {
+        Ok(entry) if member && !matches!(entry.filemode(), 0o100644 | 0o100755) => {
+            Err(api_error(StatusCode::FORBIDDEN, "Git file unavailable"))
+        }
         Ok(entry) if entry.kind() == Some(git2::ObjectType::Blob) => {
             blob_payload(repository, entry.id()).map(Some)
         }
@@ -939,12 +943,16 @@ fn read_revision_file(
     root: &Path,
     path: &Path,
     rev: &str,
+    member: bool,
 ) -> Result<Option<(u64, Vec<u8>)>, HttpError> {
     let repository = open_repo(root)?;
     match rev {
         "WORKTREE" => match contained_leaf(root, path).map_err(bad_request)? {
             Containment::Missing => Ok(None),
             Containment::Directory => Err(bad_request("Path is a directory")),
+            Containment::Symlink if member => {
+                Err(api_error(StatusCode::FORBIDDEN, "Git file unavailable"))
+            }
             Containment::Symlink => {
                 let target = std::fs::read_link(root.join(path))
                     .map_err(|error| internal_error(format!("Failed to read link: {}", error)))?;
@@ -980,6 +988,9 @@ fn read_revision_file(
                 .index()
                 .map_err(git2_error("Failed to read index"))?;
             match index.get_path(path, 0) {
+                Some(entry) if member && !matches!(entry.mode, 0o100644 | 0o100755) => {
+                    Err(api_error(StatusCode::FORBIDDEN, "Git file unavailable"))
+                }
                 Some(entry) if file_mode_from_raw(entry.mode) != git2::FileMode::Commit => {
                     blob_payload(&repository, entry.id).map(Some)
                 }
@@ -989,7 +1000,7 @@ fn read_revision_file(
         "HEAD" => match head_commit(&repository)? {
             Some(commit) => {
                 let tree = commit.tree().map_err(git2_error("Failed to read tree"))?;
-                tree_blob(&repository, &tree, path)
+                tree_blob(&repository, &tree, path, member)
             }
             None => Ok(None),
         },
@@ -999,7 +1010,7 @@ fn read_revision_file(
                 .and_then(|object| object.peel_to_commit())
                 .map_err(|_| api_error(StatusCode::NOT_FOUND, "Revision not found"))?;
             let tree = commit.tree().map_err(git2_error("Failed to read tree"))?;
-            tree_blob(&repository, &tree, path)
+            tree_blob(&repository, &tree, path, member)
         }
     }
 }
@@ -1035,7 +1046,7 @@ pub(super) fn diff_file_identities(
                 .as_ref()
                 .and_then(|index| index.get_path(path, 0))
                 .map(|entry| entry.id.to_string());
-            let worktree = read_revision_file(root, path, "WORKTREE")
+            let worktree = read_revision_file(root, path, "WORKTREE", false)
                 .ok()
                 .flatten()
                 .map(|(size, bytes)| format!("{size}:{}", hex::encode(Sha256::digest(bytes))));
@@ -1075,8 +1086,9 @@ pub async fn handle_v1_git_file(
             .next()
             .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "No active git root"))?,
     };
+    let member = refact_lsp::http::multiuser::current_member();
     run_blocking(move || {
-        let payload = read_revision_file(&root, &path, &rev)?;
+        let payload = read_revision_file(&root, &path, &rev, member)?;
         let (exists, size, (binary, truncated, content)) = match payload {
             Some((size, bytes)) => (true, size, file_payload(bytes, size)),
             None => (false, 0, (false, false, String::new())),
@@ -1506,6 +1518,36 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn member_projection_git_file_checks_historical_modes_without_a_worktree_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_repo(dir.path());
+        let mut builder = repo.treebuilder(None).unwrap();
+        let target = b".refact/hidden";
+        builder
+            .insert("link", repo.blob(target).unwrap(), 0o120000)
+            .unwrap();
+        builder
+            .insert("ordinary", repo.blob(b"hello").unwrap(), 0o100755)
+            .unwrap();
+        let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+        let sig = git2::Signature::now("Test User", "test@example.com").unwrap();
+        let oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
+            .unwrap()
+            .to_string();
+        let mut index = repo.index().unwrap();
+        index.read_tree(&tree).unwrap();
+        index.write().unwrap();
+        for rev in ["HEAD", "INDEX", oid.as_str()] {
+            let read =
+                |name: &str, member| read_revision_file(dir.path(), Path::new(name), rev, member);
+            assert_eq!(read("link", false).unwrap().unwrap().1, target);
+            assert_eq!(read("link", true).unwrap_err().0, StatusCode::FORBIDDEN);
+            assert_eq!(read("ordinary", true).unwrap().unwrap().1, b"hello");
+        }
+    }
+
     #[tokio::test]
     async fn git_file_revisions_and_head_diff_use_literal_repeated_paths() {
         let dir = tempfile::tempdir().unwrap();

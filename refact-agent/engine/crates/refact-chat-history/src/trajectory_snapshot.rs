@@ -1,6 +1,6 @@
 use refact_chat_api::versioned_settings::SettingsRevision;
 use refact_chat_api::{
-    AdmissionScope, BuddyThreadMeta, ClaudeCodeIdentity, EmptyPromptGovernance,
+    AdmissionScope, BuddyThreadMeta, ChatOwnerId, ClaudeCodeIdentity, EmptyPromptGovernance,
     FrozenRequestPrefix, GenerationBaseline, GoalLedgerEntry, GoalSnapshot, SentProviderHistory,
     StoredAppWorkspace, TaskMeta, ThreadParams, WorktreeMeta,
 };
@@ -85,6 +85,8 @@ pub struct TrajectorySnapshot {
     pub parent_id: Option<String>,
     pub link_type: Option<String>,
     pub root_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<ChatOwnerId>,
     pub reasoning_effort: Option<String>,
     pub thinking_budget: Option<usize>,
     pub temperature: Option<f32>,
@@ -192,6 +194,7 @@ impl TrajectorySnapshot {
             parent_id: thread.parent_id.clone(),
             link_type: thread.link_type.clone(),
             root_chat_id: thread.root_chat_id.clone(),
+            created_by: thread.created_by.clone(),
             reasoning_effort: thread.reasoning_effort.clone(),
             thinking_budget: thread.thinking_budget,
             temperature: thread.temperature,
@@ -273,6 +276,65 @@ mod tests {
             "2026-06-18T00:00:00Z".to_string(),
             1,
         )
+    }
+
+    const OWNER: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn created_by_is_omitted_when_unstamped_and_legacy_snapshots_decode_unstamped() {
+        let encoded = serde_json::to_value(snapshot()).unwrap();
+        assert!(encoded.get("created_by").is_none());
+        let legacy: TrajectorySnapshot = serde_json::from_value(encoded.clone()).unwrap();
+        assert!(legacy.created_by.is_none());
+        assert_eq!(serde_json::to_value(legacy).unwrap(), encoded);
+    }
+
+    #[test]
+    fn created_by_roundtrips_from_the_thread_through_the_snapshot() {
+        let thread = ThreadParams {
+            created_by: ChatOwnerId::parse(OWNER),
+            ..Default::default()
+        };
+        let snapshot = TrajectorySnapshot::from_thread_parts(
+            "owned-chat".to_string(),
+            &thread,
+            Vec::new(),
+            "2026-06-18T00:00:00Z".to_string(),
+            1,
+        );
+        assert_eq!(snapshot.created_by, thread.created_by);
+        let encoded = serde_json::to_string(&snapshot).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(value["created_by"], serde_json::json!(OWNER));
+        let restored: TrajectorySnapshot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            restored.created_by.as_ref().map(ChatOwnerId::as_str),
+            Some(OWNER)
+        );
+        assert_eq!(serde_json::to_string(&restored).unwrap(), encoded);
+    }
+
+    #[test]
+    fn created_by_rejects_invalid_persisted_ids() {
+        let mut value = serde_json::to_value(snapshot()).unwrap();
+        for invalid in [
+            serde_json::json!(""),
+            serde_json::json!("0123456789ABCDEF0123456789ABCDEF"),
+            serde_json::json!("not-an-account"),
+            serde_json::json!(42),
+            serde_json::json!({"id": OWNER}),
+        ] {
+            value["created_by"] = invalid.clone();
+            assert!(
+                serde_json::from_value::<TrajectorySnapshot>(value.clone()).is_err(),
+                "{invalid}"
+            );
+        }
+        value["created_by"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<TrajectorySnapshot>(value)
+            .unwrap()
+            .created_by
+            .is_none());
     }
 
     #[test]

@@ -12,11 +12,19 @@ use axum::{
 };
 use tracing::info;
 
+pub mod multiuser;
 pub mod oauth_transport;
+pub mod resource_guard;
 pub mod routers;
 pub mod utils;
 
 pub async fn handler_404(path: Uri) -> impl IntoResponse {
+    if utils::private_request(path.path()) {
+        return (
+            StatusCode::NOT_FOUND,
+            "no handler for private request".to_owned(),
+        );
+    }
     info!("404 {}", path);
     (StatusCode::NOT_FOUND, format!("no handler for {}", path))
 }
@@ -48,6 +56,19 @@ pub struct GuiPublicOriginCandidates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn private_fallback_retains_the_route_marker_without_echoing_the_uri() {
+        for path in [
+            "/v1/shared/example/extra",
+            "/auth/reset/example?source=test",
+        ] {
+            let response = handler_404(path.parse().unwrap()).await.into_response();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            assert_eq!(body, "no handler for private request");
+        }
+    }
 
     #[test]
     fn http_bind_defaults_to_loopback() {

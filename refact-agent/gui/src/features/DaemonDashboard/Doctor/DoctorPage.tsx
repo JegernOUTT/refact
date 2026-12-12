@@ -1,3 +1,4 @@
+import { useDashboardAccess } from "../useDashboardAccess";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw, Stethoscope } from "lucide-react";
 
@@ -179,6 +180,12 @@ function FindingFix({
   fix: DoctorFix;
   onOpenSettings: () => void;
 }) {
+  const { manageHostRuntime } = useDashboardAccess();
+  if (
+    !manageHostRuntime &&
+    (fix.kind === "open_settings" || fix.kind === "run_update")
+  )
+    return null;
   switch (fix.kind) {
     case "stale_default_model":
       return <StaleModelFixControl daemonBase={daemonBase} fix={fix} />;

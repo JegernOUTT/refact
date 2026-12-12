@@ -326,6 +326,7 @@ mod tests {
         session
             .command_queue
             .push_back(crate::chat::types::CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: "goal-nudge-x".to_string(),
@@ -335,6 +336,7 @@ mod tests {
         session
             .command_queue
             .push_back(crate::chat::types::CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: "user-x".to_string(),

@@ -9,9 +9,11 @@ import { Button } from "../ui";
 import styles from "./ChatContent.module.css";
 import { Reveal } from "../Reveal";
 import { MessageFooter, MessageWrapper } from "./MessageFooter";
+import { ChatAuthor } from "./ChatAuthor";
 
 export type UserInputProps = {
   children: UserMessage["content"];
+  author?: UserMessage["author"];
   bodyContent?: React.ReactNode;
   messageId?: string;
   onEdit?: (messageId: string) => void;
@@ -25,6 +27,7 @@ const LONG_USER_MESSAGE_MIN_LINES = 12;
 
 const _UserInput: React.FC<UserInputProps> = ({
   messageId,
+  author,
   children,
   bodyContent,
   onEdit,
@@ -35,26 +38,6 @@ const _UserInput: React.FC<UserInputProps> = ({
   const copyToClipboard = useCopyToClipboard();
 
   const [expanded, setExpanded] = useState(false);
-
-  const handleCopy = useCallback(() => {
-    const text =
-      typeof children === "string"
-        ? children
-        : children
-            .filter((c) => {
-              if ("type" in c && c.type === "text") return true;
-              if ("m_type" in c && c.m_type === "text") return true;
-              return false;
-            })
-            .map((c) => {
-              if ("text" in c) return c.text;
-              if ("m_content" in c) return String(c.m_content);
-              return "";
-            })
-            .filter(Boolean)
-            .join("\n");
-    copyToClipboard(text);
-  }, [children, copyToClipboard]);
 
   const editMessage = useCallback(() => {
     if (messageId) onEdit?.(messageId);
@@ -86,6 +69,10 @@ const _UserInput: React.FC<UserInputProps> = ({
       .filter(Boolean)
       .join("\n");
   }, [children]);
+
+  const handleCopy = useCallback(() => {
+    copyToClipboard(textContent);
+  }, [copyToClipboard, textContent]);
 
   // Extract images for rendering
   const images = useMemo(() => {
@@ -127,6 +114,7 @@ const _UserInput: React.FC<UserInputProps> = ({
   return (
     <MessageWrapper>
       <Container pt="1">
+        <ChatAuthor author={author} className={styles.userAuthor} />
         <Flex justify="end">
           <Box
             className={styles.userInput}
@@ -206,7 +194,7 @@ const _UserInput: React.FC<UserInputProps> = ({
         <Flex justify="end">
           <MessageFooter
             messageId={messageId}
-            onCopy={handleCopy}
+            onCopy={textContent.trim() ? handleCopy : undefined}
             onEdit={editable ? editMessage : undefined}
             onBranch={onBranch}
             onDelete={onDelete}

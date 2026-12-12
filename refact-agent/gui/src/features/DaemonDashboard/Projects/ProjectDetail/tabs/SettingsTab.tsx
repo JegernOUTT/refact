@@ -1,3 +1,4 @@
+import { useDashboardAccess } from "../../../useDashboardAccess";
 import { useState } from "react";
 import { Pin, PinOff, RefreshCw, Square, Trash2 } from "lucide-react";
 
@@ -27,6 +28,7 @@ type SettingsTabProps = {
 };
 
 export function SettingsTab({ worker, logsUrl }: SettingsTabProps) {
+  const { manageHostRuntime } = useDashboardAccess();
   const dispatch = useAppDispatch();
   const [forgetOpen, setForgetOpen] = useState(false);
   const [pin, pinState] = usePinProjectMutation();
@@ -110,20 +112,25 @@ export function SettingsTab({ worker, logsUrl }: SettingsTabProps) {
           >
             Stop
           </Button>
-          <Button
-            disabled={pending}
-            leftIcon={Trash2}
-            onClick={() => setForgetOpen(true)}
-            size="sm"
-            variant="danger"
-          >
-            Forget
-          </Button>
+          {manageHostRuntime && (
+            <Button
+              disabled={pending}
+              leftIcon={Trash2}
+              onClick={() => setForgetOpen(true)}
+              size="sm"
+              variant="danger"
+            >
+              Forget
+            </Button>
+          )}
         </div>
         {error ? <FieldError>{error}</FieldError> : null}
       </Surface>
 
-      <Dialog open={forgetOpen} onOpenChange={setForgetOpen}>
+      <Dialog
+        open={manageHostRuntime && forgetOpen}
+        onOpenChange={setForgetOpen}
+      >
         <Dialog.Content maxWidth="calc(var(--rf-space-6) * 12)">
           <Dialog.Title>Forget {worker.slug}?</Dialog.Title>
           <Dialog.Description>

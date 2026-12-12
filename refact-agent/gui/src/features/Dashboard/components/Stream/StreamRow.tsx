@@ -1,3 +1,4 @@
+import { SharedWith } from "../../../Sharing/NamedAccess/SharedWith";
 import { useOrganization } from "../../hooks/useOrganization";
 import { organizationItemKey } from "../../../../services/refact/organization";
 import { useAppSelector } from "../../../../hooks/useAppSelector";
@@ -25,6 +26,7 @@ import {
   statusTone,
   TONE_CLASS,
 } from "./streamRowUtils";
+import { ChatAuthorStack } from "./ChatAuthorStack";
 import styles from "./Stream.module.css";
 
 export type StreamRowProps = {
@@ -149,6 +151,8 @@ export const StreamRow: React.FC<StreamRowProps> = ({
         ) : (
           <span className={styles.title}>{item.title}</span>
         )}
+        {isChat && <ChatAuthorStack authors={item.authors} />}
+        <SharedWith item={item.organizationKey ?? item} />
         {isChat && item.alias && (
           <span
             className={classNames(styles.chip, styles.chipMono)}

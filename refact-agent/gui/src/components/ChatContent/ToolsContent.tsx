@@ -74,6 +74,8 @@ import { Button } from "../ui";
 import { Text } from "@radix-ui/themes";
 import { TranscriptItem } from "./TranscriptItem";
 import { AgentDialog } from "./AgentDialog";
+import { agentToolExtra, receiptRoute } from "./AgentDialog/agentRoute";
+import { taskDialog } from "../Tools/AgenticTool/agentToolDialog";
 import { subagentAssignmentDialog } from "./AgentDialog/normalizeAgentDialog";
 
 const EXEC_TOOL_NAMES = new Set([
@@ -378,6 +380,7 @@ function subagentAssignment(
     status: readStringField(result, "background_agent_status"),
     parentChatId: readStringField(result, "background_agent_parent_chat_id"),
     childChatId: readStringField(result, "child_chat_id"),
+    route: receiptRoute(agentToolExtra(result)?.delivery_receipt),
   });
   return dialog ? <AgentDialog variant="bubble" {...dialog} /> : null;
 }
@@ -595,6 +598,30 @@ function processToolCalls(
           key={`python-${head.id}`}
           toolCall={normalizedHead}
           result={result}
+          renderLaunch={({ native, seq }) =>
+            native
+              ? decorateBackgroundAgentTool(
+                  null,
+                  {
+                    id: native.tool_call_id,
+                    index: seq,
+                    type: "function",
+                    function: {
+                      name: native.name,
+                      arguments: native.arguments,
+                    },
+                  },
+                  native.name,
+                  {
+                    tool_call_id: native.tool_call_id,
+                    content: "",
+                    extra: native.extra ?? undefined,
+                  },
+                  threadId,
+                  onOpenTrajectory,
+                )
+              : null
+          }
         />,
       ],
       contextFilesByToolId,
@@ -937,16 +964,31 @@ function processToolCalls(
   }
 
   if (headName === "agent_finish") {
+    const extra = agentToolExtra(result);
+    const dialog =
+      result &&
+      !result.tool_failed &&
+      head.id &&
+      result.tool_call_id === head.id
+        ? taskDialog(
+            headName,
+            parseAgenticArgs(normalizedHead.function.arguments).args,
+            extra?.delivery_receipt,
+            null,
+          )
+        : null;
     const elem = (
-      <FinalReportTool
-        key={`final-report-tool-${head.id ?? processed.length}`}
-        toolCall={normalizedHead}
-        content={typeof result?.content === "string" ? result.content : null}
-        hasResult={Boolean(result)}
-        toolFailed={result?.tool_failed}
-        rawContent={result?.content}
-        extra={result?.extra}
-      />
+      <React.Fragment key={`final-report-tool-${head.id ?? processed.length}`}>
+        {dialog && <AgentDialog {...dialog} />}
+        <FinalReportTool
+          toolCall={normalizedHead}
+          content={typeof result?.content === "string" ? result.content : null}
+          hasResult={Boolean(result)}
+          toolFailed={result?.tool_failed}
+          rawContent={result?.content}
+          extra={extra}
+        />
+      </React.Fragment>
     );
     return processToolCalls(
       tail,

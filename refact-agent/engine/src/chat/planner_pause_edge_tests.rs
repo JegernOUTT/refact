@@ -202,6 +202,7 @@ async fn queued_abort_on_paused_agent_cancels_parked_batch() {
         assert_eq!(session.runtime.state, SessionState::Idle);
         assert_eq!(
             session.enqueue_accepted_priority_command(CommandRequest {
+                author: None,
                 client_request_id: "queued-abort".into(),
                 priority: true,
                 command: ChatCommand::Abort {},

@@ -3,6 +3,7 @@ import { X } from "lucide-react";
 
 import {
   Button,
+  ErrorState,
   FieldError,
   IconButton,
   LoadingState,
@@ -20,6 +21,9 @@ import {
 } from "../../services/refact/knowledgeGraphApi";
 import type { KnowledgeMemoRecord } from "../../services/refact/types";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
+import { useAppSelector } from "../../hooks/useAppSelector";
+import { useAccountNavigation } from "../Users/AccountNavigation";
+import { selectHost } from "../Config/configSlice";
 import { KnowledgeGraphView } from "./KnowledgeGraphView";
 import { isActiveKnowledgeDocNode } from "./knowledgeGraphFilters";
 import { MemoryDetailsEditor } from "./MemoryDetailsEditor";
@@ -94,7 +98,38 @@ function sortMemories(memories: KnowledgeMemoRecord[], sortKey: MemorySortKey) {
   });
 }
 
+function ProjectedMemoryDetails({ node }: { node: MemoryNode }) {
+  const hasContent = Boolean(node.content?.trim());
+  return (
+    <div className={styles.projectedDetails}>
+      {node.kind && <div>Kind: {node.kind}</div>}
+      {node.tags && node.tags.length > 0 && (
+        <div>Tags: {node.tags.join(", ")}</div>
+      )}
+      {node.created && <div>Created: {node.created}</div>}
+      {node.file_path && <div>File: {node.file_path}</div>}
+      <Sheet.Description>
+        {hasContent
+          ? "Content from the knowledge graph"
+          : "Full content is unavailable in this view."}
+      </Sheet.Description>
+      {hasContent && (
+        <div className={styles.projectedContent}>{node.content}</div>
+      )}
+    </div>
+  );
+}
+
 export function KnowledgeWorkspace() {
+  const host = useAppSelector(selectHost);
+  const { readKnowledge, editKnowledge: canEdit } = useAccountNavigation(host);
+  if (!readKnowledge) {
+    return <ErrorState title="You don’t have access to Knowledge" />;
+  }
+  return <KnowledgeContent key={canEdit ? "edit" : "read"} canEdit={canEdit} />;
+}
+
+function KnowledgeContent({ canEdit }: { canEdit: boolean }) {
   const dispatch = useAppDispatch();
   const { data: graph, isLoading, error } = useGetKnowledgeGraphQuery();
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -194,6 +229,10 @@ export function KnowledgeWorkspace() {
     setSelectedId(id);
     detailRequest.current?.abort();
     detailRequest.current = null;
+    if (!canEdit) {
+      setDetails({ id, memory: null });
+      return;
+    }
     if (!node.file_path) {
       setDetails({ id, memory: null, error: true });
       return;
@@ -226,6 +265,10 @@ export function KnowledgeWorkspace() {
   };
 
   const handleSelectNode = (id: string | null) => {
+    if (!canEdit && id !== null) {
+      handleOpenMemory(id);
+      return;
+    }
     setSelectedId(id);
   };
 
@@ -352,14 +395,16 @@ export function KnowledgeWorkspace() {
               <span className={styles.graphHint}>
                 {relinkResult ?? `${linkedDocNodes.length} linked memories`}
               </span>
-              <Button
-                variant="soft"
-                size="sm"
-                onClick={handleRelink}
-                loading={isRelinking}
-              >
-                Rebuild links
-              </Button>
+              {canEdit && (
+                <Button
+                  variant="soft"
+                  size="sm"
+                  onClick={handleRelink}
+                  loading={isRelinking}
+                >
+                  Rebuild links
+                </Button>
+              )}
             </div>
             <div className={styles.graphBody}>
               <KnowledgeGraphView
@@ -376,8 +421,8 @@ export function KnowledgeWorkspace() {
         <Tabs.Content className={styles.tabContent} value="superseded">
           <Surface className={styles.listSection} variant="plain">
             <div className={styles.controls}>
-              Superseded memories are excluded from search. Open one to see why
-              or restore it.
+              Superseded memories are excluded from search.
+              {canEdit && " Open one to see why or restore it."}
             </div>
             <MemoryListView
               memories={superseded}
@@ -415,7 +460,9 @@ export function KnowledgeWorkspace() {
             </Sheet.Close>
           </div>
           <div className={styles.detailsBody}>
-            {details?.error ? (
+            {!canEdit && detailNode ? (
+              <ProjectedMemoryDetails node={detailNode} />
+            ) : details?.error ? (
               <>
                 <FieldError>Failed to load memory content</FieldError>
                 {detailNode?.file_path && (

@@ -14,6 +14,7 @@ import { ChatForm, ChatFormProps } from "./ChatForm";
 import { composerRenderer } from "./composerBusFixture";
 import { QueuePanel } from "../ChatContent/QueuePanel";
 import { beginPendingSubmission } from "../../features/Chat/PendingSubmission/state";
+import { provideSessionPermissions } from "../../features/Auth/AuthGate/authPermissions";
 import { createDefaultChatState } from "../../utils/test-utils";
 import {
   applyChatEvent,
@@ -256,6 +257,55 @@ const App: React.FC<Partial<ChatFormProps>> = ({ ...props }) => {
 describe("ChatForm", () => {
   beforeEach(() => {
     server.use(...handlers);
+  });
+
+  test("shows the sender only for a verified multi-user session composing a new message", () => {
+    const sender = {
+      mode: "on",
+      caller: {
+        kind: "owner",
+        account: { id: "owner", username: "Alice", role: "admin" },
+      },
+    } as const;
+    const { rerender } = render(provideSessionPermissions(sender, <App />), {
+      preloadedState: {
+        config: { host: "web", themeProps: {}, lspPort: 8001 },
+      },
+    });
+    expect(screen.getByTitle("Sending as Alice")).toHaveTextContent(
+      "Sending as Alice",
+    );
+    rerender(
+      provideSessionPermissions(
+        sender,
+        <App
+          historyEdit={{
+            key: 1,
+            value: "Existing message",
+            onChange: vi.fn(),
+            onSubmit: vi.fn(),
+            onCancel: vi.fn(),
+            pending: false,
+            locked: false,
+          }}
+        />,
+      ),
+    );
+    expect(screen.queryByTitle(/Sending as/)).not.toBeInTheDocument();
+    rerender(
+      provideSessionPermissions(
+        { mode: "off", caller: { kind: "owner", account: null } },
+        <App />,
+      ),
+    );
+    expect(screen.queryByTitle(/Sending as/)).not.toBeInTheDocument();
+    rerender(
+      provideSessionPermissions(
+        { mode: "on", caller: { kind: "unauthenticated" } },
+        <App />,
+      ),
+    );
+    expect(screen.queryByTitle(/Sending as/)).not.toBeInTheDocument();
   });
 
   test("only slow sends use the animated input placeholder", () => {

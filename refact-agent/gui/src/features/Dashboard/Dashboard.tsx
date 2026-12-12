@@ -1,4 +1,5 @@
 import React, { useCallback, useMemo, useRef, useState } from "react";
+import { SharingMarkers } from "../Sharing/NamedAccess/SharedWith";
 import { FilterBar } from "./components/FilterBar/FilterBar";
 import { StreamSection } from "./components/Stream";
 import { BuddyDashboardScene } from "../Buddy/BuddyDashboardScene";
@@ -97,11 +98,13 @@ export const Dashboard: React.FC = () => {
           ) : isLoading ? (
             <LoadingState label="Loading" className={styles.stateBlock} />
           ) : (
-            <StreamSection
-              filter={streamFilter}
-              onOpenChat={handleOpenChat}
-              onOpenTask={handleOpenTask}
-            />
+            <SharingMarkers>
+              <StreamSection
+                filter={streamFilter}
+                onOpenChat={handleOpenChat}
+                onOpenTask={handleOpenTask}
+              />
+            </SharingMarkers>
           )}
         </div>
       )}

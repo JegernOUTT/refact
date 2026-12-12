@@ -11,6 +11,7 @@ const DOTTED = "v1.abc~def";
 
 const VALID: [string, AuthRoute][] = [
   ["#/sign-in", { type: "sign-in" }],
+  ["#/sign-in?error=invalid", { type: "sign-in", failed: true }],
   [`#/invite/${BASE64URL}`, { type: "invite", code: BASE64URL }],
   [`#/invite/${UUID}`, { type: "invite", code: UUID }],
   [`#/invite/${LONG}`, { type: "invite", code: LONG }],
@@ -29,6 +30,8 @@ const INVALID: [string, AuthLinkKind][] = [
   ["#/sign-in/", "sign-in"],
   [`#/sign-in/${BASE64URL}`, "sign-in"],
   ["#/sign-in?next=%2F", "sign-in"],
+  ["#/sign-in?error=invalid&next=/", "sign-in"],
+  ["#/sign-in?error=unknown", "sign-in"],
   ["#/sign-in/..", "sign-in"],
   ["#/invite", "invite"],
   ["#/invite/", "invite"],

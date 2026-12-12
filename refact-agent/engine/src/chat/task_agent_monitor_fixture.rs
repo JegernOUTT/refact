@@ -216,6 +216,7 @@ pub async fn setup_monitor_case(
         is_name_generated: true,
         last_agents_summary_at: None,
         planner_session_state: None,
+        created_by: None,
     };
     crate::tasks::storage::save_task_meta(gcx.clone(), &task.id, &meta)
         .await

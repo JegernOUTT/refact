@@ -144,6 +144,21 @@
   flex: 1;
 }
 
+.projectedDetails {
+  min-width: 0;
+  flex: 1;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.projectedDetails > * + * {
+  margin-top: var(--rf-space-2);
+}
+
+.projectedContent {
+  white-space: pre-wrap;
+}
+
 .error {
   display: grid;
   height: 100%;

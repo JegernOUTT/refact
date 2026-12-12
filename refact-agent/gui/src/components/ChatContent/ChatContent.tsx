@@ -7,6 +7,11 @@ import React, {
   useState,
   useRef,
 } from "react";
+import { useStore } from "react-redux";
+import type { AppStore } from "../../app/store";
+import { getEventBusAccount } from "../../services/refact/eventBus/account";
+import { setError } from "../../features/Errors/errorsSlice";
+import { sameSettingsConnection } from "../../features/Chat/Thread/versionedSettings";
 import { v4 as uuidv4 } from "uuid";
 import { ChatMessages } from "../../services/refact";
 import { UserInput } from "./UserInput";
@@ -66,6 +71,8 @@ import {
 } from "./ChatContentDisplayItems";
 import { EventRow } from "./EventRow";
 import { PeerMailBubble, peerMailOf } from "./PeerMailBubble";
+import { AgentDialog } from "./AgentDialog";
+import { childResultDialog } from "./AgentDialog/agentEventDialog";
 import {
   groupToolRuns,
   isInterruptedAssistant,
@@ -81,6 +88,7 @@ import { DeferredHistoryMessage } from "./DeferredHistoryMessage";
 import {
   removeMessage,
   branchFromChat,
+  createFreshChat,
 } from "../../services/refact/chatCommands";
 import { ChatThreadProvider, useThreadId } from "../../features/Chat/Thread";
 import { selectConfig, selectApiKey } from "../../features/Config/configSlice";
@@ -422,35 +430,61 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     }
   }, [renderChatId, collapsibleState, compressionActive, compressionPulseSeq]);
 
+  const store = useStore.withTypes<AppStore>()();
   const handleBranch = useCallback(
     (messageId: string) => {
-      const newChatId = uuidv4();
       const title = `[branched] ${threadTitle ?? "Chat"}`;
-
-      dispatch(
-        createChatWithId({
-          id: newChatId,
-          title,
-          parentId: renderChatId,
-          linkType: "branch",
-          worktree: threadWorktree ?? undefined,
-        }),
-      );
-
-      dispatch(switchToThread({ id: newChatId }));
-
-      void branchFromChat(
-        newChatId,
-        renderChatId,
-        messageId,
-        config,
-        apiKey ?? undefined,
-      ).catch((err) => {
-        // eslint-disable-next-line no-console
-        console.error("Failed to branch chat:", err);
+      const account = getEventBusAccount();
+      const source = store.getState();
+      const current = () =>
+        account === getEventBusAccount() &&
+        sameSettingsConnection(source, store.getState());
+      const branch = async () => {
+        const id =
+          account?.role === "user"
+            ? (
+                await createFreshChat(config, apiKey ?? undefined, uuidv4(), {
+                  title,
+                })
+              ).chat_id
+            : uuidv4();
+        if (!current()) return;
+        const openTab = () => {
+          dispatch(
+            createChatWithId({
+              id,
+              title,
+              parentId: renderChatId,
+              linkType: "branch",
+              worktree: threadWorktree ?? undefined,
+            }),
+          );
+          dispatch(switchToThread({ id }));
+        };
+        if (account?.role !== "user") openTab();
+        await branchFromChat(
+          id,
+          renderChatId,
+          messageId,
+          config,
+          apiKey ?? undefined,
+        );
+        if (account?.role === "user" && current()) openTab();
+      };
+      void branch().catch(() => {
+        if (current())
+          dispatch(setError("Could not create a branch from this chat."));
       });
     },
-    [dispatch, threadTitle, threadWorktree, renderChatId, config, apiKey],
+    [
+      dispatch,
+      threadTitle,
+      threadWorktree,
+      renderChatId,
+      config,
+      apiKey,
+      store,
+    ],
   );
 
   const handleDelete = useCallback(
@@ -760,7 +794,8 @@ export const ChatContent: React.FC<ChatContentProps> = ({
           );
         }
 
-        case "assistant":
+        case "assistant": {
+          const result = childResultDialog(item.message, renderChatId);
           return (
             <>
               {isInterruptedAssistant(item.message) && (
@@ -771,7 +806,9 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               <AssistantInput
                 message={item.message.content}
                 bodyContent={
-                  isRichReviewContribution(item.message.extra) ? (
+                  result ? (
+                    <AgentDialog {...result} />
+                  ) : isRichReviewContribution(item.message.extra) ? (
                     <ReviewChatContribution
                       extra={item.message.extra}
                       chatId={renderChatId}
@@ -798,6 +835,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               />
             </>
           );
+        }
 
         case "user": {
           const job = parseToolJobReceipt(item.message.extra?.tool_job);
@@ -807,6 +845,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               : null;
           return (
             <UserInput
+              author={item.message.author}
               onEdit={
                 isCompanionChat || completion !== null || switching
                   ? undefined
@@ -911,6 +950,8 @@ export const ChatContent: React.FC<ChatContentProps> = ({
           return <ToolJobResult key={item.key} result={item.result} />;
 
         case "event": {
+          if (item.dialog)
+            return <AgentDialog key={item.key} {...item.dialog} />;
           const mail = peerMailOf(item.event);
           if (mail !== null) {
             return (

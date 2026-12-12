@@ -88,3 +88,26 @@
 .alert {
   color: var(--rf-color-danger);
 }
+
+.projectLinks {
+  padding: var(--rf-panel-pad);
+}
+
+.links {
+  display: grid;
+  gap: var(--rf-space-2);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.links li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: var(--rf-space-2);
+  overflow-wrap: anywhere;
+}

@@ -86,6 +86,7 @@ async fn user_answer(
             .unwrap()
             .clone();
         let request = CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "user-approval-answer".into(),
@@ -509,6 +510,14 @@ async fn approval_notice_stays_in_the_live_parent_runner_queue() {
     let notice = &state.runner_pending_deliveries[1];
     assert_eq!(notice.push, PushMode::Append);
     assert_eq!(notice.source, crate::agents::push::NOTICE_APPROVAL);
+    let route = notice.route.as_ref().unwrap();
+    assert_eq!(route.kind, "approval_request");
+    assert_eq!(route.question_id.as_ref(), Some(&pending.id));
+    assert_eq!(route.from.chat_id, "subchat-approval-test");
+    assert_eq!(route.from.agent_id.as_ref(), Some(&fixture.agent_id));
+    assert_eq!(route.to.chat_id, "parent");
+    assert_eq!(route.to.agent_id.as_ref(), Some(&runner_id));
+    assert!(notice.preview_text().contains(&route.from.alias));
     assert!(notice.wake);
     let notice_id = notice.id.clone();
     state.set_runtime_state(crate::chat::types::SessionState::Idle, None);

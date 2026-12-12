@@ -63,6 +63,7 @@ async fn create_warning_chat(gcx: Arc<GlobalContext>, reason: &str) -> Result<St
         parent_id: None,
         link_type: None,
         root_chat_id: None,
+        created_by: None,
         reasoning_effort: None,
         thinking_budget: None,
         temperature: None,

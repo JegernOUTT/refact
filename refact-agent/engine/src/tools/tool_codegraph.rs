@@ -689,7 +689,7 @@ fn scoped_graph_paths(
         .collect()
 }
 
-async fn scoped_clone_analysis(
+pub async fn scoped_clone_analysis(
     analysis: &CloneAnalysis,
     allowed: impl Fn(&str) -> bool,
 ) -> Result<CloneAnalysis, String> {
@@ -1093,6 +1093,32 @@ pub async fn dead_code_report(
     .await
 }
 
+pub async fn scoped_dead_code_report(
+    service: &refact_codegraph::CodeGraphService,
+    allowed_paths: &HashSet<String>,
+    project_root: &Path,
+    limit: usize,
+    path_filter: Option<&str>,
+    min_confidence: f64,
+) -> Result<DeadCodeReport, String> {
+    let readiness = service.index_readiness().await?;
+    let dead = service
+        .scoped_graph_analytics(allowed_paths)
+        .await?
+        .dead_code
+        .clone();
+    build_dead_code_report(
+        dead,
+        &readiness,
+        limit,
+        path_filter,
+        min_confidence,
+        Some(project_root),
+        Some(project_root),
+    )
+    .await
+}
+
 async fn dead_code_report_with_roots(
     gcx: Arc<crate::global_context::GlobalContext>,
     limit: usize,
@@ -1110,8 +1136,6 @@ async fn dead_code_report_with_roots(
         .clone()
         .ok_or_else(|| "codegraph is not available".to_string())?;
     let readiness = service.index_readiness().await?;
-    let index_state = dead_code_index_state(&readiness);
-    let mut warning = dead_code_partial_warning(&index_state);
     let allowed_paths = match model_context {
         Some((model, roots)) if analytics_scope_root.is_some() || crate::privacy::filename_filter::is_enabled(&gcx) => {
             let cached = service.cached_graph_analytics().await?;
@@ -1123,6 +1147,29 @@ async fn dead_code_report_with_roots(
         Some(paths) => service.scoped_graph_analytics(&paths).await?.dead_code.clone(),
         None => service.dead_code().await?,
     };
+    build_dead_code_report(
+        dead,
+        &readiness,
+        limit,
+        path_filter,
+        min_confidence,
+        git_root,
+        indexed_root,
+    )
+    .await
+}
+
+async fn build_dead_code_report(
+    dead: refact_codegraph::dead_code::DeadCodeResult,
+    readiness: &refact_codegraph::IndexReadiness,
+    limit: usize,
+    path_filter: Option<&str>,
+    min_confidence: f64,
+    git_root: Option<&Path>,
+    indexed_root: Option<&Path>,
+) -> Result<DeadCodeReport, String> {
+    let index_state = dead_code_index_state(readiness);
+    let mut warning = dead_code_partial_warning(&index_state);
     let intel = match git_root {
         Some(dir) => cached_mine_history_async(dir, DEAD_CODE_HISTORY_COMMITS)
             .await

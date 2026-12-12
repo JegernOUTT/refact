@@ -123,6 +123,8 @@
 
 .tileActions {
   display: flex;
+  max-width: 100%;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--rf-space-1);
   margin-top: auto;

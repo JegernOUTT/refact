@@ -36,6 +36,33 @@ function expand() {
   fireEvent.click(screen.getByRole("button", { name: /1 Agent continuation/ }));
 }
 describe("QueueRow", () => {
+  it("identifies signed user messages and deliveries without changing their controls", () => {
+    const author = { id: "a", name: "Alice", at_ms: 1754300000000 };
+    const { container, rerender } = render(
+      <QueueRow
+        queuedItem={{ ...item, command_type: "user_message", author }}
+        position={1}
+      />,
+    );
+    expect(screen.getByText("Alice")).toBeVisible();
+    expect(screen.getByRole("combobox")).toHaveAccessibleName(
+      /Message from Alice/,
+    );
+    expect(screen.queryByText("Your message")).not.toBeInTheDocument();
+    expect(container.querySelector("time")).toHaveAttribute(
+      "datetime",
+      new Date(author.at_ms).toISOString(),
+    );
+    rerender(<QueueRow queuedItem={{ ...item, author }} position={1} />);
+    expect(screen.getByText("Alice")).toBeVisible();
+    expect(screen.getByRole("combobox")).toHaveAccessibleName(
+      /Delivery timing for User message/,
+    );
+    rerender(<QueueRow queuedItem={item} position={1} />);
+    expect(screen.queryByText("Alice")).not.toBeInTheDocument();
+    expect(screen.getByText("Agent continuation")).toBeVisible();
+  });
+
   it("changes timing with expanded shared controls using the wire id", async () => {
     render(<QueueRow queuedItem={item} position={1} />);
     expand();

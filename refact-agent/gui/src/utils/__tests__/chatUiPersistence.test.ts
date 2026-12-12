@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { setEventBusAccount } from "../../services/refact/eventBus/account";
 import {
   clearAskQuestionsDraft,
   loadAskQuestionsDraft,
@@ -100,6 +101,45 @@ describe("chatUiPersistence", () => {
     localStorage.clear();
     sessionStorage.clear();
     setProjectStorageNamespace("/workspace/default");
+  });
+
+  it("isolates persisted tabs, task labels and question drafts by verified account and role", () => {
+    onTestFinished(() => setEventBusAccount(null));
+    setProjectStorageNamespace("project");
+    const tab = { id: "chat-a", title: "Private chat title" };
+    const save = () => {
+      savePersistedChatTabs({
+        openThreadIds: [tab.id],
+        currentThreadId: tab.id,
+        tabs: [tab],
+      });
+      savePersistedActiveTab({ type: "chat", id: tab.id });
+      savePersistedTasksUIState({
+        openTasks: [
+          { id: "t", name: "Secret", plannerChats: [], activeChat: null },
+        ],
+      });
+      saveAskQuestionsDraft("tool", {}, "answer");
+    };
+    const empty = () => {
+      expect(loadPersistedChatTabs().tabs).toEqual([]);
+      expect(loadPersistedActiveTab()).toBeNull();
+      expect(loadPersistedTasksUIState().openTasks).toEqual([]);
+      expect(loadAskQuestionsDraft("tool")).toBeNull();
+    };
+    save();
+    setEventBusAccount({ id: "a", role: "admin" });
+    empty();
+    save();
+    setEventBusAccount({ id: "a", role: "user" });
+    empty();
+    save();
+    expect(loadPersistedChatTabs().tabs[0]?.title).toBeUndefined();
+    expect(loadPersistedTasksUIState().openTasks[0]?.name).toBe("Task");
+    setEventBusAccount({ id: "b", role: "user" });
+    empty();
+    setEventBusAccount(null);
+    expect(loadPersistedChatTabs().tabs[0]).toMatchObject(tab);
   });
 
   it("scopes chat UI state by project namespace", () => {

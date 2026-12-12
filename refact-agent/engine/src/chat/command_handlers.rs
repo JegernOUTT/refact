@@ -18,6 +18,7 @@ pub enum QueueCommandOutcome {
 }
 
 pub(super) struct QueueCommandContext {
+    author: Option<refact_chat_api::MessageAuthor>,
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
     request_id: String,
@@ -41,6 +42,7 @@ impl QueueCommandContext {
             app,
             session_arc,
             request_id: request_id.into(),
+            author: None,
             native_guard: None,
             supervision_guard: None,
             board_operation: AMutex::new(None),
@@ -320,6 +322,7 @@ pub(super) async fn handle_selected_command(
         app,
         session_arc,
         request_id: request.client_request_id,
+        author: request.author,
         native_guard: request.native_approval_guard,
         supervision_guard: request.supervision_guard,
         board_operation: AMutex::new(board_operation),
@@ -696,11 +699,13 @@ pub(super) async fn handle_selected_command(
         ChatCommand::BranchFromChat {
             source_chat_id,
             up_to_message_id,
+            member_owner,
         } => {
             Box::pin(handle_branch_from_chat(
                 &context,
                 source_chat_id,
                 up_to_message_id,
+                member_owner.as_ref(),
             ))
             .await
         }
@@ -1019,14 +1024,19 @@ async fn handle_retry_from_index(
         session.update_recovery(None);
     }
     session.recovery_budget = None;
+    let edit_root = guarded.then(|| {
+        let original = &session.messages[index];
+        original
+            .extra
+            .get("history_edit_root_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&original.message_id)
+            .to_owned()
+    });
     session.truncate_messages(index);
     let parsed_content = parse_content_with_attachments(&content, &attachments);
-    let mut user_message = ChatMessage {
-        message_id: Uuid::new_v4().to_string(),
-        role: "user".to_string(),
-        content: parsed_content,
-        ..Default::default()
-    };
+    let mut user_message =
+        user_message_with_client_message_id(parsed_content, None, context.author.as_ref());
     if context
         .request_id
         .starts_with(refact_chat_history::history_gates::ENGINE_REQUEST_PREFIX)
@@ -1039,7 +1049,11 @@ async fn handle_retry_from_index(
         );
         user_message = delivery.stamp_messages().pop().unwrap_or(user_message);
     }
-    if guarded {
+    if let Some(edit_root) = edit_root {
+        user_message.extra.insert(
+            "history_edit_root_id".into(),
+            serde_json::Value::String(edit_root),
+        );
         user_message.extra.insert(
             "history_edit_request_id".into(),
             serde_json::Value::String(context.request_id.clone()),
@@ -1101,6 +1115,7 @@ async fn legacy_queued_code_mode_toggles_are_no_ops_and_ignore_invalid_values() 
         app,
         session_arc: session_arc.clone(),
         request_id: "queued-code-mode-toggle".into(),
+        author: None,
         native_guard: None,
         supervision_guard: None,
         board_operation: AMutex::new(None),
@@ -1431,6 +1446,7 @@ async fn handle_answer_questions(
                 let message = user_message_with_client_message_id(
                     ChatContent::SimpleText(content),
                     Some(request_id.clone()),
+                    context.author.as_ref(),
                 );
                 let staged_at = std::time::Instant::now();
                 session.append_admitted_input(message);
@@ -1815,11 +1831,40 @@ async fn handle_restore_messages(
     QueueCommandOutcome::Finished
 }
 
+pub(in crate::chat) fn fresh_branch_target(
+    session: &ChatSession,
+    owner: &refact_chat_api::ChatOwnerId,
+    request: Option<&str>,
+) -> bool {
+    session.fresh_client_chat
+        && session.thread.created_by.as_ref() == Some(owner)
+        && session.thread.is_ownership_root()
+        && session.thread.link_type.is_none()
+        && session.thread.buddy_meta.is_none()
+        && session.thread.worktree.is_none()
+        && session.thread.app_workspace.is_none()
+        && session.goal.is_none()
+        && session.messages.is_empty()
+        && session.pending_deliveries.is_empty()
+        && session.runner_pending_deliveries.is_empty()
+        && session.command_queue.is_empty()
+        && session
+            .recent_request_ids
+            .iter()
+            .map(String::as_str)
+            .eq(request)
+}
+
 async fn handle_branch_from_chat(
     context: &QueueCommandContext,
     source_chat_id: String,
     up_to_message_id: String,
+    member_owner: Option<&refact_chat_api::ChatOwnerId>,
 ) -> QueueCommandOutcome {
+    let can_branch = |session: &ChatSession| {
+        member_owner
+            .is_none_or(|owner| fresh_branch_target(session, owner, Some(&context.request_id)))
+    };
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
     if let Err(e) = trajectories::validate_trajectory_id(&source_chat_id) {
@@ -1835,11 +1880,11 @@ async fn handle_branch_from_chat(
     };
     let (before, version, requests, aborted, interrupted) = {
         let mut session = session_arc.lock().await;
-        if session.project_goal_custody.is_some() {
+        if session.project_goal_custody.is_some() || !can_branch(&session) {
             reject_guard(
                 &mut session,
                 &context.request_id,
-                "This chat controls durable work; choose a different chat as the branch destination".into(),
+                "Choose an unused chat as the branch destination".into(),
             );
             return QueueCommandOutcome::Continue;
         }
@@ -2067,7 +2112,8 @@ async fn handle_branch_from_chat(
                 crate::chat::worktree_lifecycle::check_unchanged_attachment(&session, &before)
             })
             .and_then(|_| {
-                if session.trajectory_version != version
+                if !can_branch(&session)
+                    || session.trajectory_version != version
                     || session.recent_request_ids != requests
                     || session
                         .abort_flag
@@ -2090,7 +2136,9 @@ async fn handle_branch_from_chat(
         session.thread.parent_id = target_thread.parent_id;
         session.thread.link_type = target_thread.link_type;
         session.thread.root_chat_id = target_thread.root_chat_id;
+        session.thread.created_by = None;
         session.thread.worktree = target_thread.worktree;
+        session.publish_scope_binding();
         if let Some(forked) = session
             .thread
             .app_workspace
@@ -2169,6 +2217,9 @@ mod branch_artifacts_tests {
                 tools_canonical: Some(serde_json::json!([])),
             });
             destination.lock().await.thread.frozen_request_prefix = prefix.clone();
+            destination.lock().await.thread.created_by = Some(
+                refact_chat_api::ChatOwnerId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+            );
             {
                 let mut sessions = app.chat.sessions.write().await;
                 sessions.insert(source_id.into(), source.clone());
@@ -2195,12 +2246,14 @@ mod branch_artifacts_tests {
                 app: app.clone(),
                 session_arc: destination.clone(),
                 request_id: "branch-artifacts".into(),
+                author: None,
                 native_guard: None,
                 supervision_guard: None,
                 board_operation: AMutex::new(None),
             };
             let outcome =
-                handle_branch_from_chat(&context, source_id.into(), "branch-end".into()).await;
+                handle_branch_from_chat(&context, source_id.into(), "branch-end".into(), None)
+                    .await;
             assert!(matches!(outcome, QueueCommandOutcome::Finished));
             let destination_dir =
                 crate::python_tool::workspace::PythonWorkspace::for_chat(&app, destination_id)
@@ -2213,6 +2266,7 @@ mod branch_artifacts_tests {
             );
             let session = destination.lock().await;
             assert_eq!(session.thread.root_chat_id.as_deref(), Some(source_id));
+            assert!(session.thread.created_by.is_none());
             assert_eq!(
                 session.messages[0].content,
                 ChatContent::SimpleText(expected)
@@ -2349,6 +2403,7 @@ async fn handle_browser_context_decision(
         let prompt = user_message_with_client_message_id(
             parse_content_with_attachments(&pending.content, &pending.attachments),
             pending.client_message_id.clone(),
+            pin.author.as_ref(),
         );
         if session.runtime.recovery.is_some() {
             session.archive_recovery();
@@ -2561,6 +2616,7 @@ async fn handle_user_message(
         let message = user_message_with_client_message_id(
             parse_content_with_attachments(&serde_json::json!(text), &[]),
             client_message_id,
+            context.author.as_ref(),
         );
         #[cfg(test)]
         if let Ok((false, entered, release)) = COMPANION_PREPARATION_GATE.try_with(Clone::clone) {
@@ -2634,6 +2690,7 @@ async fn handle_user_message(
             let input = user_context_batch(
                 parsed.clone(),
                 client_message_id.clone(),
+                context.author.as_ref(),
                 &context_files,
                 app_messages,
             );
@@ -3312,6 +3369,7 @@ fn normalized_input(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
 fn user_context_batch(
     content: ChatContent,
     client_message_id: Option<String>,
+    author: Option<&refact_chat_api::MessageAuthor>,
     context_files: &[serde_json::Value],
     app_context: Vec<ChatMessage>,
 ) -> Vec<ChatMessage> {
@@ -3323,6 +3381,7 @@ fn user_context_batch(
     input.push(user_message_with_client_message_id(
         content,
         client_message_id,
+        author,
     ));
     input
 }
@@ -3522,6 +3581,7 @@ async fn finish_user_message(
             input.extend(user_context_batch(
                 parsed_content.clone(),
                 client_message_id,
+                context.author.as_ref(),
                 &context_files,
                 app_context_msgs,
             ));
@@ -3665,6 +3725,7 @@ mod legacy_planner_use_tests {
             app: app.clone(),
             session_arc,
             request_id: "send".into(),
+            author: None,
             native_guard: None,
             supervision_guard: None,
             board_operation: AMutex::new(None),
@@ -3841,6 +3902,7 @@ mod answer_replay_tests {
         session.add_message(user_message_with_client_message_id(
             ChatContent::SimpleText(answer_content.clone()),
             Some("answer-request".into()),
+            None,
         ));
         session
             .pending_questions
@@ -3878,6 +3940,7 @@ mod answer_replay_tests {
             app,
             session_arc: session_arc.clone(),
             request_id: "answer-request".into(),
+            author: None,
             native_guard: None,
             supervision_guard: None,
             board_operation: AMutex::new(None),
@@ -3960,6 +4023,7 @@ mod queued_browser_tests {
             app: app.clone(),
             session_arc: session_arc.clone(),
             request_id: request_id.into(),
+            author: None,
             native_guard: None,
             supervision_guard: None,
             board_operation: AMutex::new(None),
@@ -3981,15 +4045,17 @@ mod queued_browser_tests {
     #[tokio::test]
     async fn browser_decision_resumes_the_original_pinned_send_as_a_new_user_message() {
         let (_dir, app, session_arc) = fixture("browser-decision-resume").await;
-        crate::chat::enqueue_live_test_send(
-            &app,
-            &session_arc,
-            crate::chat::queued_user_message(
-                "original-send",
-                serde_json::json!({"content": "second"}),
-            ),
-        )
-        .await;
+        let mut request = crate::chat::queued_user_message(
+            "original-send",
+            serde_json::json!({"content": "second"}),
+        );
+        let sender = refact_chat_api::MessageAuthor {
+            id: "a".into(),
+            name: "Alice".into(),
+            at_ms: 42,
+        };
+        request.author = Some(sender.clone());
+        crate::chat::enqueue_live_test_send(&app, &session_arc, request).await;
         let descriptor = pending("pending-browser", "second");
         {
             let mut session = session_arc.lock().await;
@@ -4024,6 +4090,7 @@ mod queued_browser_tests {
         assert_eq!(users[0].content.content_text_only(), "first");
         assert_eq!(users[1].content.content_text_only(), "second");
         let settings = session.settings.lock().unwrap();
+        assert_eq!(users[1].extra["author"], serde_json::json!(sender));
         assert!(settings.browser.is_none());
         assert_eq!(
             settings.awaiting_dispatch.as_ref().unwrap().request_id,
@@ -4186,6 +4253,7 @@ mod recovery_acceptance_regressions {
             app,
             session_arc,
             request_id: "new-request".into(),
+            author: None,
             native_guard: None,
             supervision_guard: None,
             board_operation: AMutex::new(None),
@@ -4207,6 +4275,7 @@ mod recovery_acceptance_regressions {
                 context.app.clone(),
                 context.session_arc.clone(),
                 CommandRequest {
+                    author: None,
                     client_request_id: context.request_id.clone(),
                     priority: false,
                     native_approval_guard: None,
@@ -4279,6 +4348,7 @@ mod recovery_acceptance_regressions {
                 context.app.clone(),
                 context.session_arc.clone(),
                 CommandRequest {
+                    author: None,
                     client_request_id: id.into(),
                     priority: false,
                     native_approval_guard: None,
@@ -4364,16 +4434,23 @@ mod recovery_acceptance_regressions {
                 serde_json::to_value(&session.messages).unwrap())
         };
         let retry = |id: &str, model: String| {
-            Box::pin(handle_queue_command(app.clone(), session_arc.clone(), CommandRequest {
-                client_request_id: id.into(),
-                priority: false,
-                native_approval_guard: None,
-                supervision_guard: None,
-                command: ChatCommand::RecoveryRetry {
-                    run_id: run_id.clone(), expected_revision: revision,
-                    options: Default::default(), model: Some(model),
+            Box::pin(handle_queue_command(
+                app.clone(),
+                session_arc.clone(),
+                CommandRequest {
+                    author: None,
+                    client_request_id: id.into(),
+                    priority: false,
+                    native_approval_guard: None,
+                    supervision_guard: None,
+                    command: ChatCommand::RecoveryRetry {
+                        run_id: run_id.clone(),
+                        expected_revision: revision,
+                        options: Default::default(),
+                        model: Some(model),
+                    },
                 },
-            }))
+            ))
         };
         let mut events = session_arc.lock().await.subscribe();
         let _publication = app.gcx.caps_state.write().await;
@@ -4713,6 +4790,9 @@ mod recovery_acceptance_regressions {
     #[tokio::test]
     async fn guarded_retry_acknowledges_only_after_replacing_message() {
         let context = context("guarded-retry-applied").await;
+        let original_id = context.session_arc.lock().await.messages[1]
+            .message_id
+            .clone();
         let (mut events, retry) = {
             let mut session = context.session_arc.lock().await;
             session.set_runtime_state(SessionState::Generating, None);
@@ -4740,6 +4820,8 @@ mod recovery_acceptance_regressions {
                     assert!(truncated);
                     assert_eq!(message.content.content_text_only(), "updated user message");
                     assert_eq!(message.extra["history_edit_request_id"], context.request_id);
+                    assert_ne!(message.message_id, original_id);
+                    assert_eq!(message.extra["history_edit_root_id"], original_id);
                     appended = true;
                 }
                 ChatEvent::Ack {
@@ -5048,6 +5130,7 @@ mod recovery_acceptance_regressions {
                     session_arc.lock().await.add_message(message);
                 }
                 let request = CommandRequest {
+                    author: None,
                     client_request_id: id.into(),
                     priority: false,
                     native_approval_guard: None,

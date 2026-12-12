@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Extension, State};
-use axum::http::{header, HeaderValue, Request, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -26,8 +26,14 @@ use tokio_util::sync::CancellationToken;
 use super::auth::BusAccess;
 use super::state::DaemonState;
 use refact_lsp::event_bus::hub::{
-    is_log, Hub, LogSnapshot, Partition, PublishError, BROKER_MAX_CONTROL_BYTES, BROKER_MAX_TOPICS,
+    is_log, scoped_list, Hub, LogSnapshot, Partition, PublishError, BROKER_MAX_CONTROL_BYTES,
+    BROKER_MAX_TOPICS,
 };
+use refact_lsp::http::multiuser::RequestIdentity;
+
+mod access;
+#[cfg(test)]
+mod access_tests;
 
 const BUS_PATH: &str = "/v1/event-bus";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,6 +48,7 @@ pub(crate) struct DaemonBus {
     pub(super) hub: Arc<Hub>,
     instance_id: String,
     updates: watch::Sender<u64>,
+    access: watch::Sender<u64>,
     pub(super) managed_chats: ManagedChats,
 }
 
@@ -50,17 +57,30 @@ impl DaemonBus {
         hub: Arc<Hub>,
         managed_chats: ManagedChats,
         updates: watch::Sender<u64>,
+        access: watch::Sender<u64>,
     ) -> Self {
         Self {
             hub,
             instance_id: uuid::Uuid::new_v4().to_string(),
             updates,
+            access,
             managed_chats,
         }
     }
 
     pub(super) fn changed(&self) {
         self.updates.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    pub(super) fn access_changed(&self) {
+        self.access.send_modify(|revision| {
+            *revision = revision.wrapping_add(1);
+            for (partition, key) in self.hub.interests() {
+                if scoped_list(&key) {
+                    self.hub.forget(partition, &key);
+                }
+            }
+        });
     }
 
     fn identity(&self, project_id: Option<String>) -> Identity {
@@ -97,6 +117,8 @@ pub(super) fn routes() -> Router<RouteState> {
 async fn stream(
     State((state, _)): State<RouteState>,
     Extension(access): Extension<BusAccess>,
+    Extension(identity): Extension<RequestIdentity>,
+    headers: HeaderMap,
 ) -> Response {
     let mut shutdown = state.shutdown_receiver();
     if state.is_shutting_down() {
@@ -107,10 +129,14 @@ async fn stream(
             return error(ErrorCode::NotFound);
         }
     }
-    let live_project = access.route_project.clone();
+    let client = match access::Client::bind(access, identity, &headers) {
+        Ok(client) => client,
+        Err(code) => return error(code),
+    };
+    let live_project = client.route.route_project.clone();
     let mut connection = match state.event_bus.hub.open(
-        access.principal,
-        state.event_bus.identity(access.route_project),
+        client.route.principal.clone(),
+        state.event_bus.identity(live_project.clone()),
     ) {
         Ok(connection) => connection,
         Err(code) => return error(code),
@@ -127,16 +153,24 @@ async fn stream(
         }
         None => None,
     };
+    let mut checks = access::Checks::start(client, state.clone(), connection.id(), live_stream);
     let records = async_stream::stream! {
-        let _live_stream = live_stream;
         loop {
-            let record = tokio::select! {
-                _ = shutdown.recv() => {
-                    let closing = WireRecord::Control(ControlEnvelope::new(ControlRecord::Closing(Closing { code: ErrorCode::Shutdown })));
+            let next = tokio::select! {
+                biased;
+                _ = shutdown.recv() => Err(ErrorCode::Shutdown),
+                next = checks.next(&state, &mut connection) => next,
+            };
+            let record = match next {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(code) => {
+                    drop(checks);
+                    drop(connection);
+                    let closing = WireRecord::Control(ControlEnvelope::new(ControlRecord::Closing(Closing { code })));
                     yield Ok::<_, Infallible>(Event::default().data(serde_json::to_string(&closing).expect("wire closing")));
                     break;
                 }
-                next = connection.next_line() => match next { Some(line) => line, None => break },
             };
             yield Ok::<_, Infallible>(Event::default().data(record));
         }
@@ -155,21 +189,64 @@ async fn stream(
 async fn control(
     State((state, _)): State<RouteState>,
     Extension(access): Extension<BusAccess>,
+    Extension(identity): Extension<RequestIdentity>,
     request: Request<Body>,
 ) -> Response {
     if state.is_shutting_down() {
         return error(ErrorCode::Shutdown);
     }
+    let client = match access::Client::bind(access, identity, request.headers()) {
+        Ok(client) => client,
+        Err(code) => return error(code),
+    };
     let request: ControlRequest = match read_json(request, MAX_CONTROL_BYTES).await {
         Ok(request) => request,
         Err(response) => return response,
     };
+    if !state
+        .event_bus
+        .hub
+        .owns_connection(&client.route.principal, &request.connection_id)
+    {
+        return error(ErrorCode::NotFound);
+    }
+    if request
+        .replace
+        .as_ref()
+        .is_some_and(|keys| keys.len() > MAX_TOPICS)
+        || request
+            .reset
+            .as_ref()
+            .is_some_and(|keys| keys.len() > MAX_TOPICS)
+    {
+        return error(ErrorCode::InvalidControl);
+    }
+    let revision = *state.event_bus.access.borrow();
+    let subscribed = state.event_bus.hub.current_keys(&request.connection_id);
+    let grants = match client.control_grants(&state, &request, &subscribed).await {
+        Ok(grants) => grants,
+        Err(code) => return error(code),
+    };
+    if !client.valid().await {
+        state
+            .event_bus
+            .hub
+            .revoke_connection(&request.connection_id);
+        return error(ErrorCode::Revoked);
+    }
     let projects = state.projects.read().await;
+    let current = state.event_bus.access.borrow();
+    if *current != revision {
+        return error(ErrorCode::Unavailable);
+    }
+    // Dropping lost keys also invalidates a cached acknowledgement for the same request.
+    client.retire_denied(&state, &request.connection_id, &subscribed, grants.as_ref());
     match state.event_bus.hub.commit_with_fresh_snapshots(
-        &access.principal,
+        &client.route.principal,
         request,
         |key| {
-            authorize(&access, key, |project| {
+            client.authorize(key, grants.as_ref())?;
+            authorize(&client.route, key, |project| {
                 if key.topic == Topic::ProjectLogs {
                     projects.project_log_owner(project).is_some()
                 } else {
@@ -187,16 +264,24 @@ async fn control(
 async fn ack(
     State((state, _)): State<RouteState>,
     Extension(access): Extension<BusAccess>,
+    Extension(identity): Extension<RequestIdentity>,
     request: Request<Body>,
 ) -> Response {
     if state.is_shutting_down() {
         return error(ErrorCode::Shutdown);
     }
+    let client = match access::Client::bind(access, identity, request.headers()) {
+        Ok(client) => client,
+        Err(code) => return error(code),
+    };
     let ack: AckRequest = match read_json(request, MAX_ACK_BYTES).await {
         Ok(ack) => ack,
         Err(response) => return response,
     };
-    match state.event_bus.hub.ack(&access.principal, &ack) {
+    if !client.valid().await {
+        return error(ErrorCode::Revoked);
+    }
+    match state.event_bus.hub.ack(&client.route.principal, &ack) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(code) => error(code),
     }
@@ -493,6 +578,7 @@ impl WorkerFeed {
         broker_secret: &str,
         managed_chats: ManagedChats,
         updates: watch::Sender<u64>,
+        access: watch::Receiver<u64>,
     ) -> Self {
         let (status_tx, status) = watch::channel(FeedStatus::Connecting);
         let cancel = CancellationToken::new();
@@ -511,6 +597,7 @@ impl WorkerFeed {
             ready.clone(),
             managed_chats,
             updates,
+            access,
         ));
         Self {
             cancel,
@@ -534,6 +621,7 @@ async fn worker_feed(
     ready: Arc<AtomicBool>,
     managed_chats: ManagedChats,
     updates: watch::Sender<u64>,
+    access: watch::Receiver<u64>,
 ) {
     let url = format!("http://127.0.0.1:{port}{BUS_PATH}");
     let mut attempt = 0u32;
@@ -541,7 +629,7 @@ async fn worker_feed(
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            outcome = worker_connection(&hub, &guard, &client, &url, &project, &instance, &token, &cancel, &status, &ready, &managed_chats, &updates) => outcome,
+            outcome = worker_connection(&hub, &guard, &client, &url, &project, &instance, &token, &cancel, &status, &ready, &managed_chats, &updates, access.clone()) => outcome,
         };
         let was_live = *status.borrow() == FeedStatus::Live;
         {
@@ -628,6 +716,23 @@ impl Link<'_> {
             current.insert(key.clone(), demand);
         }
         self.overflowed = current;
+    }
+
+    fn apply_current(
+        &mut self,
+        record: WireRecord,
+        access: &watch::Receiver<u64>,
+        cut: u64,
+    ) -> Result<Option<Upstream>, FeedStatus> {
+        let revision = access.borrow();
+        if *revision != cut
+            && matches!(&record, WireRecord::Data(data)
+            if data.topic.access_class() == topic_access::AccessClass::OwnList
+                && matches!(data.scope, Scope::Project { resource_id: Some(_), .. }))
+        {
+            return Ok(None);
+        }
+        self.apply(record)
     }
 
     fn apply(&mut self, record: WireRecord) -> Result<Option<Upstream>, FeedStatus> {
@@ -723,6 +828,7 @@ async fn worker_connection(
     ready: &AtomicBool,
     managed_chats: &ManagedChats,
     updates: &watch::Sender<u64>,
+    mut access: watch::Receiver<u64>,
 ) -> Result<(), FeedStatus> {
     let response = timeout(
         CONTROL_TIMEOUT,
@@ -768,6 +874,7 @@ async fn worker_connection(
         signal_change(updates);
     }
     let mut interests = hub.interest_changes();
+    let mut applied_access = *access.borrow_and_update();
     let mut link = Link {
         hub,
         guard,
@@ -830,6 +937,12 @@ async fn worker_connection(
         }
         link.reset.retain(|key| next.contains(key));
         link.checkpoints_in_flight.retain(|key| next.contains(key));
+        let requested_access = *access.borrow_and_update();
+        if requested_access != applied_access {
+            // The old broker revision may still have list frames queued before the grant changed.
+            link.reset
+                .extend(next.iter().filter(|key| scoped_list(key)).cloned());
+        }
         for key in &next {
             if !link.checkpoints_in_flight.contains(key)
                 && hub.needs_upstream_checkpoint(&Partition::Project, key)
@@ -886,7 +999,7 @@ async fn worker_connection(
                         .await
                         .map_err(|_| FeedStatus::Connecting)?
                         .map_err(|_| FeedStatus::Connecting)?;
-                    match link.apply(item)? {
+                    match link.apply_current(item, &access, applied_access)? {
                         Some(Upstream::Ack(got)) if got == ack => break,
                         Some(Upstream::Ack(_)) => return Err(FeedStatus::Connecting),
                         _ => {}
@@ -905,6 +1018,7 @@ async fn worker_connection(
                     }
                 }
                 link.revision = ack.subscription_revision;
+                applied_access = requested_access;
                 link.applied = next;
                 link.reset.retain(|key| !sent_reset.contains(key));
                 link.checkpoints_in_flight.extend(sent_reset);
@@ -916,7 +1030,7 @@ async fn worker_connection(
                         .await
                         .map_err(|_| FeedStatus::Connecting)?
                         .map_err(|_| FeedStatus::Connecting)?;
-                    match link.apply(item)? {
+                    match link.apply_current(item, &access, applied_access)? {
                         Some(Upstream::Rejected(problem))
                             if problem.request_id == Some(request_id) =>
                         {
@@ -948,10 +1062,11 @@ async fn worker_connection(
             _ = tokio::time::sleep_until(deadline) => return Err(FeedStatus::Connecting),
             _ = cancel.cancelled() => return Ok(()),
             changed = interests.changed() => { if changed.is_err() { return Ok(()); } continue; }
+            Ok(()) = access.changed() => continue,
             record = feed.next() => record.map_err(|_| FeedStatus::Connecting)?,
         };
         deadline = Instant::now() + Duration::from_millis(HEARTBEAT_DEADLINE_MS);
-        if let Some(Upstream::Ack(_)) = link.apply(record)? {
+        if let Some(Upstream::Ack(_)) = link.apply_current(record, &access, applied_access)? {
             return Err(FeedStatus::Connecting);
         }
     }
@@ -972,7 +1087,7 @@ fn observe_managed_chat(
     managed: &ManagedChats,
     updates: &watch::Sender<u64>,
 ) {
-    if record.topic != Topic::ChatActivity {
+    if record.topic != Topic::ChatActivity || record.scope != Scope::project(project) {
         return;
     }
     if record.data_type == DataType::Snapshot {
@@ -1392,44 +1507,14 @@ async fn bounded_log_projection(
     let lines = body
         .lines()
         .skip(usize::from(start > 0))
-        .filter_map(|line| {
-            let lower = line.to_ascii_lowercase();
-            if [
-                "authorization",
-                "cookie",
-                "token",
-                "secret",
-                "password",
-                "api_key",
-                "api-key",
-                "device_code",
-                "oauth",
-            ]
-            .iter()
-            .any(|word| lower.contains(word))
-                || state
-                    .auth_token
-                    .as_deref()
-                    .is_some_and(|token| !token.is_empty() && line.contains(token))
-                || state
-                    .config
-                    .auth
-                    .password
-                    .as_deref()
-                    .is_some_and(|pass| !pass.is_empty() && line.contains(pass))
-                || state
-                    .config
-                    .hooks
-                    .token
-                    .as_deref()
-                    .is_some_and(|token| !token.is_empty() && line.contains(token))
-            {
-                return Some("[redacted]".into());
+        .map(|line| {
+            if super::multiuser::sensitive_log_line(state, line) {
+                "[redacted]".into()
+            } else if line.len() > 4096 {
+                "[oversized log line omitted]".into()
+            } else {
+                super::auth::redact_daemon_query_token(line)
             }
-            if line.len() > 4096 {
-                return Some("[oversized log line omitted]".into());
-            }
-            Some(super::auth::redact_daemon_query_token(line))
         })
         .collect();
     Ok(LogProjection {
@@ -1445,7 +1530,7 @@ mod tests {
     use axum::extract::ConnectInfo;
     use tower::ServiceExt;
 
-    async fn fixture() -> (tempfile::TempDir, Arc<DaemonState>, String) {
+    pub(super) async fn fixture() -> (tempfile::TempDir, Arc<DaemonState>, String) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = super::super::config::DaemonConfig::default();
         config.auth.enabled = true;
@@ -1463,7 +1548,7 @@ mod tests {
         (dir, state, project.id)
     }
 
-    fn remote(
+    pub(super) fn remote(
         uri: &str,
         method: &str,
         body: Body,
@@ -1757,14 +1842,21 @@ mod tests {
         })
         .await;
         let frame = log_frame(&mut connection).await;
-        assert_eq!(frame.payload["lines"], serde_json::json!(["before the change"]));
+        assert_eq!(
+            frame.payload["lines"],
+            serde_json::json!(["before the change"])
+        );
 
         // FSEvents (macOS) names entries under the canonical spelling of a daemon directory
         // reached through a symlink (`/private/var/...` for `/var/...`), not the configured one.
         let canonical = PathBuf::from("/private/canonical/daemon/logs");
         let directory = state.daemon_dir.join("logs");
         let mut pending = (false, BTreeSet::new());
-        note_log_event(&mut pending, &directory, vec![canonical.join("worker-other.log")]);
+        note_log_event(
+            &mut pending,
+            &directory,
+            vec![canonical.join("worker-other.log")],
+        );
         refresh_logs(&state, &mut prior, pending.0, &pending.1, 0, |_| async {
             panic!("an unrelated log change must not reread this log")
         })
@@ -1778,7 +1870,10 @@ mod tests {
         })
         .await;
         let frame = log_frame(&mut connection).await;
-        assert_eq!(frame.payload["lines"], serde_json::json!(["after the change"]));
+        assert_eq!(
+            frame.payload["lines"],
+            serde_json::json!(["after the change"])
+        );
     }
 
     #[tokio::test]
@@ -1810,14 +1905,22 @@ mod tests {
             .await
             .project_log_path(&state.daemon_dir, &project)
             .unwrap();
-        tokio::fs::write(&log_path, "first line\nfixture-auth\n")
-            .await
-            .unwrap();
+        let sample = format!(
+            "first line\nfixture-auth\nGET /v1/shared/fixture\nGET /v1/auth/invite/fixture\n{}\n",
+            "a".repeat(64)
+        );
+        tokio::fs::write(&log_path, sample).await.unwrap();
         let mut connection = subscribe_project_logs(&state, &key).await;
         let task = tokio::spawn(log_sources(state.clone()));
         assert_eq!(
             next_log_lines(&mut connection).await,
-            serde_json::json!(["first line", "[redacted]"])
+            serde_json::json!([
+                "first line",
+                "[redacted]",
+                "[redacted]",
+                "[redacted]",
+                "[redacted]"
+            ])
         );
         let remote = worker_key(Topic::BrowserStatus, &project);
         hub.replace(
@@ -2206,6 +2309,7 @@ mod tests {
             refact_lsp::event_bus::TEST_BROKER_SECRET,
             ManagedChats::default(),
             watch::channel(0).0,
+            watch::channel(0).1,
         );
         let mut status = feed.status.clone();
         timeout(
@@ -2615,13 +2719,13 @@ mod tests {
         request
     }
 
-    struct SseFeed {
-        body: axum::body::BoxBody,
-        buffer: Vec<u8>,
+    pub(super) struct SseFeed {
+        pub(super) body: axum::body::BoxBody,
+        pub(super) buffer: Vec<u8>,
     }
 
     impl SseFeed {
-        async fn record(&mut self) -> WireRecord {
+        pub(super) async fn record(&mut self) -> WireRecord {
             use hyper::body::HttpBody;
             loop {
                 if let Some(end) = self.buffer.windows(2).position(|w| w == b"\n\n") {

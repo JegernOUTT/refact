@@ -1,3 +1,4 @@
+import { canSubscribe } from "../../services/refact/eventBus/account";
 import type { Capabilities, Config } from "../Config/configSlice";
 
 type WorkspacePanelCapabilities = Pick<
@@ -27,12 +28,8 @@ export function isDockSectionAvailable(
   section: WorkspaceDockSectionId,
   availability: WorkspaceDockAvailability,
 ): boolean {
-  return (
-    section === "python" ||
-    section === "agents" ||
-    section === "browser" ||
-    availability[section]
-  );
+  if (section === "browser") return canSubscribe("browser.status");
+  return section === "python" || section === "agents" || availability[section];
 }
 
 export function resolveWorkspaceDockAvailability(
@@ -48,11 +45,12 @@ export function resolveWorkspaceDockAvailability(
 
   return {
     dock,
-    apps: true,
+    apps: canSubscribe("apps.catalog"),
     files,
     git,
     activity: dock,
     terminal:
-      panelsForced || (capabilitiesEnabled && capabilities.terminalPanel),
+      canSubscribe("exec.list") &&
+      (panelsForced || (capabilitiesEnabled && capabilities.terminalPanel)),
   };
 }

@@ -179,6 +179,7 @@ impl Tool for ToolBuddyLaunchInvestigation {
             parent_id: None,
             link_type: None,
             root_chat_id: None,
+            created_by: None,
             reasoning_effort: None,
             thinking_budget: None,
             temperature: None,

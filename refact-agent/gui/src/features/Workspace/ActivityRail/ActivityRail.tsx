@@ -61,6 +61,7 @@ import {
 } from "../workspaceAvailability";
 import styles from "./ActivityRail.module.css";
 import { DaemonConsoleIcon } from "./DaemonConsoleIcon";
+import { canSubscribe } from "../../../services/refact/eventBus/account";
 import { daemonConsoleUrl } from "./daemonConsoleUrl";
 
 const isMac =
@@ -231,7 +232,7 @@ export function ActivityRail() {
 
   return (
     <nav aria-label="Workspace sections" className={styles.rail}>
-      {daemonUrl && (
+      {daemonUrl && canSubscribe("daemon.identity") && (
         <div className={styles.slot}>
           <Tooltip content="Daemon console">
             <Button

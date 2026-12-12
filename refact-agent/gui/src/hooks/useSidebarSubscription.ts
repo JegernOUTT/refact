@@ -27,6 +27,7 @@ import {
   useBusProjection,
   useBusTopic,
 } from "../services/refact/eventBus/store";
+import { getEventBusAccount } from "../services/refact/eventBus/account";
 import { isRecord } from "../utils/isRecord";
 import {
   type TrajectoryEvent,
@@ -234,6 +235,7 @@ export function useSidebarSubscription() {
 
       const existsInHistory = event.id in store.getState().history.chats;
       const hasMetaUpdate =
+        event.authors !== undefined ||
         event.persistence_pending !== undefined ||
         event.title !== undefined ||
         event.updated_at !== undefined ||
@@ -265,6 +267,7 @@ export function useSidebarSubscription() {
 
       if (existsInHistory && hasMetaUpdate) {
         const metaPatch: Record<string, unknown> = { id: event.id };
+        if (event.authors !== undefined) metaPatch.authors = event.authors;
         if (event.title !== undefined) metaPatch.title = event.title;
         if (event.persistence_pending !== undefined)
           metaPatch.persistence_pending = event.persistence_pending;
@@ -359,6 +362,7 @@ export function useSidebarSubscription() {
               id: event.id,
               title: event.title ?? "New Chat",
               created_at: event.updated_at,
+              authors: event.authors,
               updated_at: event.updated_at,
               model: event.model ?? "",
               mode: event.mode ?? "AGENT",
@@ -479,7 +483,7 @@ export function useSidebarSubscription() {
   });
 
   const migrateFromLocalStorage = useCallback(async () => {
-    if (isMigrationDone()) return;
+    if (getEventBusAccount() !== null || isMigrationDone()) return;
 
     const legacyChats = getLegacyHistory();
     if (legacyChats.length === 0) {
@@ -677,6 +681,7 @@ export function useSidebarSubscription() {
       dispatch(
         replaceSnapshotHistory({
           items: snapshot.trajectories,
+          filtered: frame.scope.resource_id !== undefined,
           pagination: {
             cursor: snapshot.pagination.next_cursor,
             hasMore: snapshot.pagination.has_more,
@@ -770,7 +775,7 @@ export function useSidebarSubscription() {
       chatsState.error?.code === "unauthorized" ||
       chatsState.error?.code === "revoked"
     )
-      dispatch(replaceSnapshotHistory({ items: [] }));
+      dispatch(replaceSnapshotHistory({ items: [], filtered: true }));
     dispatch(setHistoryLoadError("Chat history unavailable"));
     dispatch(setHistoryLoading(false));
     dispatch(

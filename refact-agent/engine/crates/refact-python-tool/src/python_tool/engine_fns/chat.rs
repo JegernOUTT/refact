@@ -1403,6 +1403,7 @@ pub(super) async fn queue_built_as(
         ));
     }
     let request = refact_chat_api::CommandRequest {
+        author: None,
         native_approval_guard: None,
         supervision_guard: None,
         client_request_id: request_id.clone(),

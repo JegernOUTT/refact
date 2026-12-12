@@ -388,7 +388,8 @@ mod tests {
             (Get, "/providers/openai"),
             (Get, "/v1/providers"),
             (Get, "/providers/quotas/refresh"),
-            (Get, "/auth/whoami"),
+            (Post, "/auth/whoami"),
+            (Get, "/auth/whoami/:id"),
             (Get, "/chats/:chat_id"),
         ];
         for (method, template) in unregistered {

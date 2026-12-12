@@ -2,7 +2,7 @@ export type AuthLinkKind = "sign-in" | "invite" | "reset";
 
 export type AuthRoute =
   | { type: "none" }
-  | { type: "sign-in" }
+  | { type: "sign-in"; failed?: true }
   | { type: "invite"; code: string }
   | { type: "reset"; code: string }
   | { type: "invalid"; kind: AuthLinkKind };
@@ -15,6 +15,8 @@ export function parseAuthRoute(hash: string): AuthRoute {
   if (kind !== "sign-in" && kind !== "invite" && kind !== "reset")
     return { type: "none" };
   const rest = hash.slice(`#/${kind}`.length);
+  if (kind === "sign-in" && rest === "?error=invalid")
+    return { type: "sign-in", failed: true };
   if (kind === "sign-in")
     return rest === "" ? { type: "sign-in" } : { type: "invalid", kind };
   const code = CODE_SEGMENT.exec(rest)?.[1];

@@ -1817,6 +1817,7 @@ mod tests {
         };
         assert!(validate_chat_command(&candidate, "another-chat", &command).is_err());
         let request = refact_chat_api::CommandRequest {
+            author: None,
             client_request_id: "supervised-goal".into(),
             priority: false,
             command,
@@ -1828,6 +1829,7 @@ mod tests {
             crate::chat::types::EnqueueCommandOutcome::Accepted
         );
         let takeover = refact_chat_api::CommandRequest {
+            author: None,
             client_request_id: "takeover".into(),
             priority: false,
             command: refact_chat_api::ChatCommand::GoalControl {
@@ -1909,6 +1911,7 @@ mod tests {
                 response: None,
             });
         let request = refact_chat_api::CommandRequest {
+            author: None,
             client_request_id: "supervised-answer".into(),
             priority: false,
             command: refact_chat_api::ChatCommand::AnswerQuestions {

@@ -70,6 +70,9 @@ import {
 import { ClampedText, ScriptCodeView } from "./PythonBlocks";
 import { ScriptDisplays } from "./ScriptDisplays";
 import { pythonDisplayProps, pythonRunResult } from "./pythonRunResult";
+import { AgentDialog } from "../AgentDialog";
+import { DeliveryPreview } from "../../Tools/AgenticTool/MessageToolView";
+import { pythonAgentDialogs } from "../AgentDialog/pythonAgentDialog";
 import {
   HELPER_CALLEES,
   callCounts,
@@ -126,9 +129,11 @@ export const STOP_RETRY_MS = 10_000;
 export function PythonTool({
   toolCall,
   result: suppliedResult,
+  renderLaunch,
 }: {
   toolCall: ToolCall;
   result?: ToolResult;
+  renderLaunch?: (record: PythonCallRecord) => React.ReactNode;
 }) {
   const activity = useToolCallActivity(toolCall.id);
   const chatId = activity.threadId;
@@ -154,9 +159,16 @@ export function PythonTool({
   const deferred = useDeferredToolOutput(chatId, compact, open);
   const result = deferred.result ?? compact;
   const pendingDetail = deferred.enabled && !deferred.result;
-  const { extra, rawContent } = useMemo(
+  const { extra, rawContent, message } = useMemo(
     () => pythonRunResult(jobs, toolCallId, result),
     [jobs, toolCallId, result],
+  );
+  const dialogs = useMemo(
+    () =>
+      message && message.tool_call_id === toolCallId
+        ? pythonAgentDialogs(extra, message, chatId)
+        : [],
+    [extra, message, chatId, toolCallId],
   );
   const receipt = parseToolJobReceipt(result?.extra?.tool_job);
   const receiptPending =
@@ -416,6 +428,16 @@ export function PythonTool({
               roots={roots}
               waitingCallIds={waitingCallIds}
             />
+            {dialogs.map(({ record, dialog }) => (
+              <div key={record.call_id}>
+                {dialog.variant === "delivery" ? (
+                  <DeliveryPreview {...dialog} />
+                ) : (
+                  <AgentDialog {...dialog} />
+                )}
+                {record.tool === "subagent" && renderLaunch?.(record)}
+              </div>
+            ))}
             {scriptDisplays}
           </div>
         ) : null

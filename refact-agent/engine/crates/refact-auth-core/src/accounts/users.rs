@@ -9,7 +9,7 @@ use super::{
 pub struct UsersService<'a> {
     store: &'a AccountStore,
     actor: AdministrationActor<'a>,
-    project: &'a ProjectId,
+    project: Option<&'a ProjectId>,
 }
 
 #[derive(Debug)]
@@ -56,8 +56,20 @@ impl<'a> UsersService<'a> {
         Self {
             store,
             actor,
-            project,
+            project: Some(project),
         }
+    }
+
+    pub fn accounts_only(store: &'a AccountStore, actor: AdministrationActor<'a>) -> Self {
+        Self {
+            store,
+            actor,
+            project: None,
+        }
+    }
+
+    fn project(&self) -> Result<&ProjectId, AdministrationError> {
+        self.project.ok_or(AdministrationError::ProjectMismatch)
     }
 
     fn read(&self) -> Result<Loaded, AdministrationError> {
@@ -86,7 +98,9 @@ impl<'a> UsersService<'a> {
                         change_role: active,
                         reset_password: active,
                         remove,
-                        manage_access: active && account.role() == AccountRole::User,
+                        manage_access: self.project.is_some()
+                            && active
+                            && account.role() == AccountRole::User,
                     },
                 }
             })
@@ -135,7 +149,7 @@ impl<'a> UsersService<'a> {
     pub fn list_invites(&self, now: SystemTime) -> Result<Vec<UserInvite>, AdministrationError> {
         Ok(self
             .read()?
-            .active_invites(self.project, now)
+            .active_invites(self.project()?, now)
             .map(|invite| invite.user_invite())
             .collect())
     }
@@ -148,18 +162,19 @@ impl<'a> UsersService<'a> {
         expiry: InviteExpiry,
         now: SystemTime,
     ) -> Result<IssuedInvite, AdministrationError> {
-        if request_project != self.project {
+        if request_project != self.project()? {
             return Err(AdministrationError::ProjectMismatch);
         }
         self.store
-            .issue_invite_checked(self.project, role, uses, expiry, now, |loaded| {
+            .issue_invite_checked(request_project, role, uses, expiry, now, |loaded| {
                 loaded.require_administrator(self.actor)
             })
     }
 
     pub fn revoke_invite(&self, id: &str) -> Result<(), AdministrationError> {
+        let project = self.project()?;
         self.store.administer(self.actor, |loaded| {
-            if loaded.document.remove_invite(id, Some(self.project)) == 0 {
+            if loaded.document.remove_invite(id, Some(project)) == 0 {
                 return Err(AdministrationError::Invite(InviteError::Unavailable));
             }
             Ok(())

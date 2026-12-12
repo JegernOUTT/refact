@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, OpenOptions};
 use refact_runtime_api::caller::AccountId;
 use refact_runtime_api::resource_access::Grant;
 use serde::de::{self, MapAccess, Visitor};
@@ -28,9 +30,14 @@ pub enum GrantStoreError {
 }
 
 pub struct GrantStore {
-    folder: PathBuf,
-    path: PathBuf,
-    lock_path: PathBuf,
+    root: PathBuf,
+}
+
+pub(super) struct ProjectGrants(Dir);
+
+pub(super) struct LockedGrants {
+    folder: Dir,
+    _lock: File,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,16 +58,13 @@ impl GrantStore {
         if !project_root.is_absolute() {
             return Err(GrantStoreError::InvalidRoot);
         }
-        let folder = project_root.join(FOLDER);
-        Ok(GrantStore {
-            path: folder.join(FILE_NAME),
-            lock_path: folder.join(LOCK_NAME),
-            folder,
+        Ok(Self {
+            root: project_root.to_owned(),
         })
     }
 
     pub fn grant(&self, account: &AccountId) -> Result<Option<Grant>, GrantStoreError> {
-        Ok(self.read()?.grants.0.remove(account.as_str()))
+        Ok(self.snapshot()?.remove(account.as_str()))
     }
 
     pub fn replace(
@@ -68,72 +72,159 @@ impl GrantStore {
         account: &AccountId,
         grant: Option<Grant>,
     ) -> Result<(), GrantStoreError> {
-        fs::create_dir_all(&self.folder).map_err(|error| GrantStoreError::Folder(error.kind()))?;
-        let lock = self.open_lock()?;
-        lock.lock()
-            .map_err(|error| GrantStoreError::Locking(error.kind()))?;
-        let mut document = self.read()?;
+        self.project()?.lock()?.replace(account, grant).map(|_| ())
+    }
+
+    pub(super) fn project(&self) -> Result<ProjectGrants, GrantStoreError> {
+        let authority = cap_std::ambient_authority();
+        let root = match (self.root.parent(), self.root.file_name()) {
+            (Some(parent), Some(name)) => Dir::open_ambient_dir(parent, authority)
+                .and_then(|parent| parent.open_dir_nofollow(name)),
+            _ => Dir::open_ambient_dir(&self.root, authority),
+        };
+        root.map(ProjectGrants).map_err(folder_error)
+    }
+
+    pub(super) fn snapshot(&self) -> Result<BTreeMap<String, Grant>, GrantStoreError> {
+        let project = self.project()?;
+        match project.0.open_dir_nofollow(FOLDER) {
+            Ok(folder) => Ok(read_document(&folder)?.grants.0),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(error) => Err(folder_error(error)),
+        }
+    }
+}
+
+fn folder_error(error: io::Error) -> GrantStoreError {
+    GrantStoreError::Folder(error.kind())
+}
+
+impl ProjectGrants {
+    pub(super) fn lock(&self) -> Result<LockedGrants, GrantStoreError> {
+        match self.0.create_dir(FOLDER) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(folder_error(error)),
+        }
+        let folder = self.0.open_dir_nofollow(FOLDER).map_err(folder_error)?;
+        let locking = |error: io::Error| GrantStoreError::Locking(error.kind());
+        let lock = open_regular(&folder, LOCK_NAME, true).map_err(locking)?;
+        lock.lock().map_err(locking)?;
+        Ok(LockedGrants {
+            folder,
+            _lock: lock,
+        })
+    }
+}
+
+impl LockedGrants {
+    pub(super) fn replace(
+        &self,
+        account: &AccountId,
+        grant: Option<Grant>,
+    ) -> Result<bool, GrantStoreError> {
+        self.update(account, |_| Ok(grant))
+    }
+
+    pub(super) fn update<E: From<GrantStoreError>>(
+        &self,
+        account: &AccountId,
+        change: impl FnOnce(Option<&Grant>) -> Result<Option<Grant>, E>,
+    ) -> Result<bool, E> {
+        let mut document = read_document(&self.folder)?;
         let key = account.as_str();
-        if document.grants.0.get(key) == grant.as_ref() {
-            return Ok(());
+        let current = document.grants.0.get(key);
+        let grant = change(current)?;
+        if current == grant.as_ref() {
+            return Ok(false);
         }
         match grant {
             Some(grant) => document.grants.0.insert(key.to_owned(), grant),
             None => document.grants.0.remove(key),
         };
-        self.publish(&document)
+        publish(&self.folder, &document)?;
+        Ok(true)
     }
+}
 
-    fn read(&self) -> Result<Document, GrantStoreError> {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Document {
-                    version: VERSION,
-                    grants: Grants::default(),
-                })
-            }
-            Err(error) => return Err(GrantStoreError::Unreadable(error.kind())),
-        };
-        if !bytes.trim_ascii_start().starts_with(b"{") {
-            return Err(GrantStoreError::Corrupt);
-        }
-        let document: Document =
-            serde_json::from_slice(&bytes).map_err(|_| GrantStoreError::Corrupt)?;
-        if document.version != VERSION {
-            return Err(GrantStoreError::Corrupt);
-        }
-        Ok(document)
+fn file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NONBLOCK);
     }
+    options
+}
 
-    fn open_lock(&self) -> Result<File, GrantStoreError> {
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+fn open_regular(folder: &Dir, name: &str, create_lock: bool) -> io::Result<File> {
+    let mut options = file_options();
+    options.read(true).write(create_lock).create(create_lock);
+    let file = folder.open_with(name, &options)?.into_std();
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() > 1 {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        options
-            .open(&self.lock_path)
-            .map_err(|error| GrantStoreError::Locking(error.kind()))
     }
+    Ok(file)
+}
 
-    fn publish(&self, document: &Document) -> Result<(), GrantStoreError> {
-        let bytes = serde_json::to_vec_pretty(document).map_err(|_| GrantStoreError::Encoding)?;
-        let writing = |error: io::Error| GrantStoreError::Writing(error.kind());
-        let mut staged = tempfile::NamedTempFile::new_in(&self.folder).map_err(writing)?;
-        staged.write_all(&bytes).map_err(writing)?;
-        staged.as_file().sync_all().map_err(writing)?;
-        staged
-            .persist(&self.path)
-            .map_err(|error| GrantStoreError::Publishing(error.error.kind()))?;
-        #[cfg(unix)]
-        File::open(&self.folder)
-            .and_then(|folder| folder.sync_all())
-            .map_err(|error| GrantStoreError::Unsynced(error.kind()))?;
-        Ok(())
+fn read_document(folder: &Dir) -> Result<Document, GrantStoreError> {
+    let mut file = match open_regular(folder, FILE_NAME, false) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(Document {
+                version: VERSION,
+                grants: Grants::default(),
+            });
+        }
+        Err(error) => return Err(GrantStoreError::Unreadable(error.kind())),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| GrantStoreError::Unreadable(error.kind()))?;
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(GrantStoreError::Corrupt);
     }
+    let document: Document =
+        serde_json::from_slice(&bytes).map_err(|_| GrantStoreError::Corrupt)?;
+    if document.version != VERSION {
+        return Err(GrantStoreError::Corrupt);
+    }
+    Ok(document)
+}
+
+fn publish(folder: &Dir, document: &Document) -> Result<(), GrantStoreError> {
+    let bytes = serde_json::to_vec_pretty(document).map_err(|_| GrantStoreError::Encoding)?;
+    let writing = |error: io::Error| GrantStoreError::Writing(error.kind());
+    let name = format!(".access.{}.tmp", uuid::Uuid::new_v4());
+    let mut options = file_options();
+    options.write(true).create_new(true);
+    let mut staged = folder.open_with(&name, &options).map_err(writing)?;
+    let written = staged.write_all(&bytes).and_then(|()| staged.sync_all());
+    drop(staged);
+    let published = written.map_err(writing).and_then(|()| {
+        folder
+            .rename(&name, folder, FILE_NAME)
+            .map_err(|error| GrantStoreError::Publishing(error.kind()))
+    });
+    if let Err(error) = published {
+        let _ = folder.remove_file(&name);
+        return Err(error);
+    }
+    #[cfg(unix)]
+    folder
+        .open(".")
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| GrantStoreError::Unsynced(error.kind()))?;
+    Ok(())
 }
 
 impl<'de> Deserialize<'de> for Grants {

@@ -610,7 +610,7 @@ describe("one bus session", () => {
       receive(siblingFrames[0]);
       observer.frame.mockClear();
 
-      client.retireReview(topicKeyId(review));
+      client.retire(topicKeyId(review));
       client.replace([review, roots]);
       await settle();
       expect(controls[1]).toEqual({
@@ -650,7 +650,7 @@ describe("one bus session", () => {
       receive(topicFrame(roots, "snapshot", "1", 1));
       observer.frame.mockClear();
 
-      client.retireReview(topicKeyId(review));
+      client.retire(topicKeyId(review));
       client.replace([review, roots, health]);
       await settle();
       expect(controls[1]).toMatchObject({
@@ -702,7 +702,7 @@ describe("one bus session", () => {
       receive(unavailable);
       expect(observer.topicError).toHaveBeenCalledTimes(1);
 
-      client.retireReview(topicKeyId(review));
+      client.retire(topicKeyId(review));
       client.replace([review]);
       await settle();
       expect(controls[1]).toMatchObject({ request_id: 2, reset: [review] });

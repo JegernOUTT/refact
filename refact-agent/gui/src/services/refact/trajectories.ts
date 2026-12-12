@@ -1,12 +1,13 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import { ChatThread } from "../../features/Chat/Thread/types";
-import { ChatMessages } from "./types";
+import type { ChatAuthor, ChatMessages } from "./types";
 import { RootState } from "../../app/store";
 import type { WorktreeMeta } from "./worktrees";
 import { buildApiUrlFromState, getEngineEndpointIdentity } from "./apiUrl";
 
 export type TrajectoryMeta = {
   persistence_pending?: boolean;
+  authors?: ChatAuthor[];
   id: string;
   title: string;
   created_at: string;
@@ -73,6 +74,7 @@ export type TrajectoryNavigationMetadata = Pick<
 
 export type TrajectoryEvent = {
   persistence_pending?: boolean;
+  authors?: ChatAuthor[];
   type: "created" | "updated" | "deleted";
   id: string;
   updated_at?: string;

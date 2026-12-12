@@ -79,6 +79,10 @@ class StubProvider:
             response = {"id": "stub-followup", "object": "chat.completion", "created": 2,
                 "model": MODEL, "choices": [{"index": 0, "finish_reason": "stop",
                     "message": {"role": "assistant", "content": text}}]}
+        return self.respond(payload, response)
+
+    @staticmethod
+    def respond(payload, response):
         if payload.get("stream"):
             choice = response["choices"][0]
             delta = dict(choice["message"])
@@ -105,9 +109,11 @@ class StubProvider:
 
 
 class Engine:
-    def __init__(self, binary: Path, workspace: Path, cache: Path, config: Path, port=None, scheduler=False):
+    def __init__(self, binary: Path, workspace: Path, cache: Path, config: Path, port=None, scheduler=False, *, multiuser=False, daemon=False):
         self.port = port or ephemeral_port()
         self.scheduler = scheduler
+        self.multiuser = multiuser
+        self.daemon = daemon
         self.binary, self.workspace, self.cache, self.config = binary, workspace, cache, config
         self.process = None
 
@@ -127,10 +133,19 @@ class Engine:
                     "ALL_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1,localhost",
                     "http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9",
                     "all_proxy": "http://127.0.0.1:9", "no_proxy": "127.0.0.1,localhost"})
+        if self.multiuser or self.daemon:
+            daemon = self.workspace.parent / "daemon"
+            daemon.mkdir(mode=0o700)
+            env["REFACT_DAEMON_DIR"] = str(daemon)
+            if self.daemon:
+                (daemon / "daemon.yaml").write_text(
+                    "bind: 127.0.0.1\nmdns: {enabled: false}\nscheduler: {enabled: false}\n")
         self.log_path = self.workspace.parent / "engine.log"
         self.log = self.log_path.open("wb")
-        self.process = subprocess.Popen([str(self.binary), "--http-port", str(self.port),
-            "--workspace-folder", str(self.workspace), * ([] if self.scheduler else ["--no-scheduler"]), "--logs-stderr"],
+        args = (["daemon", "--foreground", "--port", str(self.port)] if self.daemon else [
+            "--http-port", str(self.port), "--workspace-folder", str(self.workspace),
+            *([] if self.scheduler else ["--no-scheduler"]), "--logs-stderr"])
+        self.process = subprocess.Popen([str(self.binary), *args],
             cwd=self.workspace, env=env, stdout=self.log, stderr=self.log)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:

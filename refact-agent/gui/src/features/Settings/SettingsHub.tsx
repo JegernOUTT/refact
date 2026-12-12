@@ -2,6 +2,7 @@ import React from "react";
 import { ArrowLeft } from "lucide-react";
 import { useAppDispatch } from "../../hooks";
 import { change } from "../Pages/pagesSlice";
+import { useAccountNavigation } from "../Users/AccountNavigation";
 import type { Page } from "../Pages/pagesSlice";
 import type { Config } from "../Config/configSlice";
 import { SETTINGS_SECTIONS } from "./settingsSections";
@@ -40,6 +41,8 @@ export const SettingsHub: React.FC<SettingsHubProps> = ({
   tabbed,
 }) => {
   const dispatch = useAppDispatch();
+  const { manageProjectSettings } = useAccountNavigation(host);
+  if (!manageProjectSettings) return null;
   const activeSection: SettingsSectionId =
     settingsPageToSection(page) ?? "general";
 

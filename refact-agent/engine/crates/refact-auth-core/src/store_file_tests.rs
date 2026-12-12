@@ -3,6 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Barrier};
 use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize, Serializer};
 use tempfile::TempDir;
@@ -160,6 +161,34 @@ fn failure_before_publication_leaves_the_committed_file_untouched() {
     assert_eq!(names(dir.path()), [FILE, LOCK]);
 }
 
+#[cfg(unix)]
+#[test]
+fn failed_temporary_file_creation_preserves_committed_bytes_and_releases_lock() {
+    let dir = TempDir::new().unwrap();
+    let live = dir.path().join("live");
+    let moved = dir.path().join("moved");
+    fs::create_dir(&live).unwrap();
+    let store = store_in(&live);
+    append(&store, "kept");
+    let before = fs::read(live.join(FILE)).unwrap();
+    let result = store.update(|current| {
+        assert_eq!(current, Some(doc(&["kept"])));
+        fs::rename(&live, &moved).unwrap();
+        Ok::<_, TestError>(appended(current, "not published"))
+    });
+    fs::rename(&moved, &live).unwrap();
+    assert_eq!(
+        result,
+        Err(TestError::Store(StoreFileError::Writing(
+            io::ErrorKind::NotFound
+        )))
+    );
+    assert_eq!(fs::read(live.join(FILE)).unwrap(), before);
+    assert!(independent_lock(&live).try_write().is_ok());
+    assert_eq!(append(&store, "next"), doc(&["kept", "next"]));
+    assert_eq!(names(&live), [FILE, LOCK]);
+}
+
 #[test]
 fn corrupt_files_are_errors_and_stay_unchanged() {
     let corrupt = [
@@ -283,24 +312,28 @@ fn independent_writers_serialize_on_the_adjacent_os_lock() {
         thread::spawn(move || {
             store.update(|current| {
                 entered.send(()).unwrap();
-                released.recv().unwrap();
+                released.recv_timeout(Duration::from_secs(10)).unwrap();
                 Ok::<_, TestError>(appended(current, "first"))
             })
         })
     };
-    inside.recv().unwrap();
+    inside.recv_timeout(Duration::from_secs(10)).unwrap();
 
     let mut probe = independent_lock(dir.path());
     let attempt = probe.try_write().map(drop).map_err(|error| error.kind());
     assert_eq!(attempt, Err(io::ErrorKind::WouldBlock));
     assert!(!dir.path().join(FILE).exists());
 
+    let (probe_lock, observed) = mpsc::channel();
     let second = {
-        let store = store_in(dir.path());
+        let mut store = store_in(dir.path());
+        store.before_lock = Some(probe_lock);
         thread::spawn(move || {
             store.update(|current| Ok::<_, TestError>(appended(current, "second")))
         })
     };
+    let contention = observed.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(contention.unwrap_err().kind(), io::ErrorKind::WouldBlock);
     release.send(()).unwrap();
 
     assert_eq!(first.join().unwrap(), Ok(doc(&["first"])));
@@ -315,17 +348,17 @@ fn independent_writers_serialize_on_the_adjacent_os_lock() {
 #[test]
 fn writers_wait_for_an_external_lock_holder_and_reload_its_commit() {
     let dir = TempDir::new().unwrap();
-    let store = store_in(dir.path());
+    let mut store = store_in(dir.path());
     append(&store, "seed");
     let mut holder = independent_lock(dir.path());
     let guard = holder.write().unwrap();
-
-    let (started, start) = mpsc::channel();
+    let (probe, observed) = mpsc::channel();
+    store.before_lock = Some(probe);
     let writer = thread::spawn(move || {
-        started.send(()).unwrap();
         store.update(|current| Ok::<_, TestError>(appended(current, "writer")))
     });
-    start.recv().unwrap();
+    let contention = observed.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(contention.unwrap_err().kind(), io::ErrorKind::WouldBlock);
     fs::write(dir.path().join(FILE), r#"{"entries":["seed","external"]}"#).unwrap();
     drop(guard);
 

@@ -13,6 +13,7 @@ import {
 } from "../../features/Chat/Thread";
 import { isLocalDraftChatId } from "../../features/Chat/Thread/draftSettings";
 import { push } from "../../features/Pages/pagesSlice";
+import { provideSessionPermissions } from "../../features/Auth/AuthGate/authPermissions";
 import { openTask } from "../../features/Tasks";
 import {
   makeSurfaceKey,
@@ -152,6 +153,32 @@ afterEach(() => {
 });
 
 describe("Dropdown navigation", () => {
+  it("removes the open daemon shortcut immediately on loss of project settings access", async () => {
+    useToolbarHandlers();
+    const toolbar = (role: "admin" | "user") =>
+      provideSessionPermissions(
+        {
+          mode: "on",
+          caller: {
+            kind: "account",
+            account: { id: "a", username: "Pat", role },
+          },
+        },
+        <Toolbar activeTab={{ type: "dashboard" }} />,
+      );
+    const { user, rerender } = render(toolbar("admin"), {
+      preloadedState: { config: baseConfig },
+    });
+    await user.click(screen.getByRole("button", { name: "Engine status" }));
+    expect(
+      await screen.findByRole("button", { name: "Refact Daemon" }),
+    ).toBeVisible();
+    rerender(toolbar("user"));
+    expect(screen.queryByRole("button", { name: "Engine status" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Refact Daemon" })).toBeNull();
+    expect(screen.getByRole("button", { name: "New Chat" })).toBeVisible();
+  });
+
   it("clicking Settings dispatches push({name:'general settings'})", async () => {
     useToolbarHandlers();
     const { store } = renderToolbar({ type: "dashboard" });

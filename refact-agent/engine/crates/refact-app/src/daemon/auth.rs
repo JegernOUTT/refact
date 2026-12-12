@@ -1,4 +1,10 @@
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use refact_lsp::http::multiuser::{resolve, RequestIdentity};
+use refact_runtime_api::caller::{Caller, MultiUserMode};
+
+use super::{multiuser, state::DaemonState};
 
 use axum::extract::ConnectInfo;
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
@@ -9,7 +15,10 @@ use base64::Engine;
 use serde_json::json;
 
 use crate::daemon::config::DaemonConfig;
-pub(crate) use refact_lsp::host::auth_tokens::{origin_is_trusted_ide_webview, token_matches, bearer_token_from_headers, has_multiple_authorization_headers};
+pub(crate) use refact_lsp::host::auth_tokens::{
+    origin_is_trusted_ide_webview, token_matches, bearer_token_from_headers,
+    has_multiple_authorization_headers,
+};
 
 const BASIC_AUTH_REALM: &str = "Refact daemon";
 
@@ -304,7 +313,7 @@ fn is_static_asset_path(path: &str) -> bool {
     path.starts_with("/dist/chat/")
 }
 
-fn is_project_index_path(path: &str) -> bool {
+pub(super) fn is_project_index_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/p/") else {
         return false;
     };
@@ -578,8 +587,36 @@ fn bus_authorize<B>(
                     )
                     .is_some_and(|(authority, host)| authority.as_str().eq_ignore_ascii_case(host))
         });
-    if headers.get_all(header::ORIGIN).iter().count() > 1 || (origin.is_some() && !same_origin) {
+    let identity = request
+        .extensions()
+        .get::<RequestIdentity>()
+        .filter(|i| i.mode == MultiUserMode::On);
+    let ide = identity.is_some_and(|i| i.caller == Caller::Owner)
+        && peer_is_loopback(request)
+        && origin
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(origin_is_trusted_ide_webview);
+    if headers.get_all(header::ORIGIN).iter().count() > 1
+        || (origin.is_some() && !same_origin && !ide)
+    {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(identity) = identity {
+        if matches!(identity.caller, Caller::Account(_)) || ide {
+            if !ide
+                && (headers
+                    .get_all("sec-fetch-site")
+                    .iter()
+                    .any(|site| site != "same-origin" && site != "none")
+                    || (request.method() == Method::POST && !same_origin))
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            return Ok(BusAccess {
+                route_project: route_project.map(str::to_owned),
+                principal: refact_lsp::event_bus::hub::Principal::new(identity.principal_id()),
+            });
+        }
     }
     let token = policy.token.as_deref().filter(|token| !token.is_empty());
     let has_daemon_cookie = headers.get_all(header::COOKIE).iter().any(|header| {
@@ -649,23 +686,14 @@ fn bus_authorize<B>(
 }
 
 pub(crate) async fn enforce<B>(
-    policy: DaemonAuthPolicy,
+    state: Arc<DaemonState>,
     mut req: Request<B>,
     next: Next<B>,
 ) -> Response
 where
     B: Send + 'static,
 {
-    if let Some(route_project) = bus_project(req.uri().path()) {
-        return match bus_authorize(&policy, &req, route_project) {
-            Ok(access) => {
-                req.extensions_mut().insert(access);
-                next.run(req).await
-            }
-            Err(status) => (status, Json(json!({"code": "unauthorized"}))).into_response(),
-        };
-    }
-    let peer_loopback = loopback_trust_allowed(&req);
+    let mut policy = super::server::auth_policy(&state);
     if is_hook_request(&req) {
         if query_contains_daemon_token(req.uri().query()) {
             return (
@@ -705,16 +733,92 @@ where
         }
         return next.run(req).await;
     }
-    if peer_loopback || is_public_request(&req) {
-        return next.run(req).await;
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0);
+    let legacy = policy.requires_auth() && remote_authorized(&req, &policy);
+    let transport = state
+        .auth_token
+        .as_deref()
+        .is_some_and(|token| !token.trim().is_empty() && request_authorized(&req, token));
+    let mut identity = match resolve(
+        state.accounts.clone(),
+        peer,
+        req.headers(),
+        legacy || transport,
+    )
+    .await
+    {
+        Ok(identity) => identity,
+        Err(status) => return multiuser::refusal(status),
+    };
+    let enabled = identity.mode == MultiUserMode::On;
+    let bus = bus_project(req.uri().path());
+    if !enabled {
+        let local = loopback_trust_allowed(&req);
+        // A running network listener can outlive the account file or a CLI mode change.
+        if !state.listener_ip.is_loopback()
+            && !daemon_lan_auth_ok(&state.config)
+            && peer.is_some()
+            && !(local && (identity.setup_allowed || identity.resume_allowed))
+            && !is_public_request(&req)
+        {
+            return unauthorized_basic();
+        }
+        if bus.is_none() && !local && !is_public_request(&req) && !legacy {
+            return unauthorized_basic();
+        }
+        if transport && !legacy && !local {
+            identity.setup_allowed = false;
+            identity.resume_allowed = false;
+        }
     }
-    if !policy.requires_auth() {
-        return unauthorized_basic();
+    if enabled || (bus.is_some() && peer_is_loopback(&req)) {
+        policy.token = state.auth_token.clone();
     }
-    if !remote_authorized(&req, &policy) {
-        return unauthorized_basic();
+    let path = req.uri().path();
+    let changed = multiuser::access_mutation(path, req.method());
+    let private = enabled && !is_static_asset_path(path) && bus.is_none();
+    let form_page = matches!(path, "/" | "/picker") || is_project_index_path(path);
+    if let Err(status) =
+        multiuser::authorize(&state, &mut identity, path, req.method(), req.headers()).await
+    {
+        return multiuser::refusal(status);
     }
-    next.run(req).await
+    let bus = bus.map(|project| project.map(str::to_owned));
+    req.extensions_mut().insert(identity);
+    if let Some(project) = bus {
+        match bus_authorize(&policy, &req, project.as_deref()) {
+            Ok(access) => {
+                req.extensions_mut().insert(access);
+            }
+            Err(status) => return multiuser::refusal(status),
+        }
+    }
+    let mut response = next.run(req).await;
+    if enabled {
+        response.headers_mut().remove(header::WWW_AUTHENTICATE);
+    }
+    if private {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private, no-store"),
+        );
+        response.headers_mut().insert(
+            "referrer-policy",
+            // A no-referrer document posts native forms with Origin: null.
+            axum::http::HeaderValue::from_static(if form_page {
+                "same-origin"
+            } else {
+                "no-referrer"
+            }),
+        );
+    }
+    if changed && (response.status().is_success() || response.status() == StatusCode::SEE_OTHER) {
+        state.event_bus.access_changed();
+    }
+    response
 }
 
 #[cfg(test)]
@@ -743,14 +847,20 @@ mod tests {
     async fn router_response(peer: SocketAddr, origin: Option<&str>) -> StatusCode {
         use tower::ServiceExt;
 
-        let policy = DaemonAuthPolicy {
-            token: Some("secret".to_string()),
-            ..Default::default()
-        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DaemonConfig::default();
+        config.auth.enabled = true;
+        let state = DaemonState::new_with_daemon_dir(
+            config,
+            crate::daemon::events::EventBus::new(dir.path().join("events.jsonl")),
+            Some("secret".into()),
+            dir.path().to_owned(),
+            0,
+        );
         let app = Router::new()
             .route("/p/project/v1/ping", get(|| async { StatusCode::OK }))
             .layer(axum::middleware::from_fn(move |req, next| {
-                enforce(policy.clone(), req, next)
+                enforce(state.clone(), req, next)
             }));
         app.oneshot(request_from(peer, origin))
             .await

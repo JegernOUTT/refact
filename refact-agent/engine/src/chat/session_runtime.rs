@@ -883,6 +883,11 @@ tokio::task_local! {
     pub static IDLE_CLEANUP_BEFORE_FENCE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
+pub fn new_chat_owner() -> Option<ChatOwnerId> {
+    crate::http::multiuser::current_account()
+        .and_then(|account| ChatOwnerId::parse(account.id().as_str()))
+}
+
 pub(super) async fn create_fresh_ordinary_chat(
     app: &AppState,
     seed: Option<&super::versioned_settings::OrdinaryPatch>,
@@ -1022,6 +1027,7 @@ async fn create_ordinary_chat(
     };
     candidate.chat_id.clone_from(&chat_id);
     candidate.thread.id.clone_from(&chat_id);
+    candidate.thread.created_by = new_chat_owner();
     candidate.work_project_root = modes
         .has_workspace
         .then(|| dunce::simplified(&modes.storage_root).to_path_buf());
@@ -1996,6 +2002,9 @@ async fn get_or_create_session_under_transition(
             .unwrap_or(false);
         session.settings.get_mut().unwrap().draft_admission = Some(draft);
         session.settings_revision();
+    }
+    if is_new && !worker_open && session.thread.is_ownership_root() {
+        session.thread.created_by = new_chat_owner();
     }
     let loaded_backing = if is_new { None } else { session.persistence_binding.clone() };
     let writer = if loaded_backing.is_some() {
@@ -7479,6 +7488,7 @@ mod tests {
         {
             let mut session = session_arc.lock().await;
             session.enqueue_priority_command(CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: "queued-before-removal".to_string(),
@@ -7518,6 +7528,7 @@ mod tests {
         {
             let mut session = delayed_enqueue_ref.lock().await;
             session.enqueue_priority_command(CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: "queued-from-outstanding-ref".to_string(),

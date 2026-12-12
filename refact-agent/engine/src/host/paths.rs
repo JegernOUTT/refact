@@ -110,6 +110,10 @@ pub fn daemon_config_path() -> PathBuf {
         .unwrap_or_else(|| daemon_config_root().join("daemon.yaml"))
 }
 
+pub fn multiuser_config_path() -> std::io::Result<PathBuf> {
+    std::path::absolute(daemon_config_path().with_file_name("multiuser.json"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +133,42 @@ mod tests {
                 previous,
             }
         }
+    }
+
+    #[test]
+    #[serial(daemon)]
+    fn account_store_uses_the_config_override_not_the_cache() {
+        let cfg = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let _dir = EnvVarGuard::set(DAEMON_DIR_ENV, Path::new(""));
+        let _config = EnvVarGuard::set("REFACT_DAEMON_CONFIG_DIR", cfg.path());
+        let _cache = EnvVarGuard::set("REFACT_DAEMON_CACHE_DIR", cache.path());
+        assert_eq!(
+            multiuser_config_path().unwrap(),
+            cfg.path().join("multiuser.json")
+        );
+        assert!(!multiuser_config_path().unwrap().exists());
+    }
+
+    #[test]
+    #[serial(daemon)]
+    fn relative_daemon_directory_opens_the_same_off_mode_store() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let relative = Path::new(dir.path().file_name().unwrap());
+        let _guard = EnvVarGuard::set(DAEMON_DIR_ENV, relative);
+        let path = multiuser_config_path().unwrap();
+        assert_eq!(
+            path,
+            std::path::absolute(relative)
+                .unwrap()
+                .join("multiuser.json")
+        );
+        let accounts = refact_auth_core::AccountStore::new(path.clone()).unwrap();
+        assert_eq!(
+            accounts.state().unwrap().mode(),
+            refact_auth_core::MultiUserMode::Off
+        );
+        assert!(!path.exists());
     }
 
     impl Drop for EnvVarGuard {
@@ -159,5 +199,9 @@ mod tests {
             tempdir.path().join("logs").join("daemon.log")
         );
         assert_eq!(daemon_config_path(), tempdir.path().join("daemon.yaml"));
+        assert_eq!(
+            multiuser_config_path().unwrap(),
+            tempdir.path().join("multiuser.json")
+        );
     }
 }

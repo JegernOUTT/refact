@@ -304,7 +304,7 @@ use super::config::timeouts;
 use super::session::has_displayable_assistant_content;
 use super::trajectory_index;
 use super::types::{
-    ChatSession, ExternalReloadPending, GoalSnapshotBudgetExt, SessionState, TaskMeta,
+    ChatOwnerId, ChatSession, ExternalReloadPending, GoalSnapshotBudgetExt, SessionState, TaskMeta,
     ThreadParams, TrajectorySourceIdentity, TrajectorySourceIdentitySessionExt,
 };
 use super::SessionsMap;
@@ -778,6 +778,8 @@ pub struct TrajectoryMeta {
     pub model: String,
     pub mode: String,
     pub message_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<refact_chat_api::ChatAuthor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3046,6 +3048,8 @@ async fn read_existing_trajectory_object(
     if !trajectory_root_id_matches(&json, chat_id, path) {
         return Err(trajectory_id_mismatch_error(path));
     }
+    stored_chat_owner(json.get("created_by"))
+        .map_err(|error| format!("Invalid trajectory creator for {chat_id}: {error}"))?;
     match json {
         serde_json::Value::Object(object) => Ok(Some(object)),
         _ => Err(format!(
@@ -3201,6 +3205,7 @@ fn is_known_trajectory_top_level_key(key: &str) -> bool {
             | "parent_id"
             | "link_type"
             | "root_chat_id"
+            | "created_by"
             | "task_meta"
             | "goal"
             | "goal_ledger"
@@ -3214,6 +3219,34 @@ fn is_known_trajectory_top_level_key(key: &str) -> bool {
     )
 }
 
+fn preserve_chat_owner(
+    object: &mut serde_json::Map<String, Value>,
+    id: &str,
+    existing: Option<&serde_json::Map<String, Value>>,
+    new_owner: Option<&ChatOwnerId>,
+) {
+    object.shift_remove("created_by");
+    if object
+        .get("task_meta")
+        .is_some_and(|value| !value.is_null())
+        || object
+            .get("parent_id")
+            .is_some_and(|value| !value.is_null())
+        || object
+            .get("root_chat_id")
+            .is_some_and(|value| !value.is_null() && value != id)
+    {
+        return;
+    }
+    let owner = match existing {
+        Some(previous) => previous.get("created_by").and_then(Value::as_str),
+        None => new_owner.map(ChatOwnerId::as_str),
+    };
+    if let Some(owner) = owner {
+        object.insert("created_by".into(), json!(owner));
+    }
+}
+
 fn preserve_existing_trajectory_metadata(
     trajectory: &mut serde_json::Value,
     existing: Option<&serde_json::Map<String, serde_json::Value>>,
@@ -3224,6 +3257,9 @@ fn preserve_existing_trajectory_metadata(
     let Some(trajectory_object) = trajectory.as_object_mut() else {
         return;
     };
+    if let Some(id) = existing.get("id").and_then(Value::as_str) {
+        preserve_chat_owner(trajectory_object, id, Some(existing), None);
+    }
     for (key, value) in existing {
         let preserve_browser_meta = key == "browser_meta" && !trajectory_object.contains_key(key);
         let preserve_unknown = !is_known_trajectory_top_level_key(key)
@@ -3852,6 +3888,9 @@ async fn load_pinned_trajectory(
     source_pin: super::persistence::FilePin,
     durable_deliveries: bool,
 ) -> Option<LoadedTrajectory> {
+    let created_by = stored_chat_owner(t.get("created_by"))
+        .map_err(|error| warn!(%chat_id, %error, "Invalid trajectory creator"))
+        .ok()?;
     let app = AppState::from_gcx(gcx.clone()).await;
     let persistence = t
         .as_object_mut()
@@ -4118,6 +4157,7 @@ async fn load_pinned_trajectory(
 
     let thread = ThreadParams {
         admission_scope: None,
+        created_by,
         id: chat_id.to_string(),
         title: t
             .get("title")
@@ -4419,6 +4459,317 @@ impl ValidTrajectoryCandidate {
     }
 }
 
+pub(super) fn stored_chat_owner(value: Option<&Value>) -> Result<Option<ChatOwnerId>, String> {
+    value
+        .filter(|value| !value.is_null())
+        .map(ChatOwnerId::deserialize)
+        .transpose()
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatAccessMetadata {
+    pub id: String,
+    pub title: String,
+    pub created_by: Option<ChatOwnerId>,
+    pub root_chat_id: Option<String>,
+    pub parent_id: Option<String>,
+    pub task_id: Option<String>,
+    pub source_path: PathBuf,
+}
+
+impl ChatAccessMetadata {
+    fn validated(mut self, task_roots: &[PathBuf]) -> Result<Self, String> {
+        for id in [
+            Some(&self.id),
+            self.root_chat_id.as_ref(),
+            self.parent_id.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            validate_trajectory_id(id).map_err(|error| error.message)?;
+        }
+        if !trajectory_path_stem_matches_id(&self.source_path, &self.id) {
+            return Err("Trajectory path does not match the chat ID".into());
+        }
+        if let Some((task_id, _, _)) =
+            task_trajectory_context_from_path(&self.source_path, task_roots)
+        {
+            if self.task_id.as_ref().is_some_and(|id| id != &task_id) {
+                return Err("Trajectory task does not match its directory".into());
+            }
+            self.task_id = Some(task_id);
+        }
+        if let Some(task_id) = &self.task_id {
+            crate::tasks::storage::validate_task_id(task_id)?;
+        }
+        Ok(self)
+    }
+}
+
+async fn chat_access_dirs(gcx: &Arc<GlobalContext>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let indexed = list_trajectory_dirs(gcx).await;
+    let mut all = indexed.clone();
+    all.extend(list_chat_folder_dirs(gcx).await);
+    if let Ok(buddy) = get_buddy_conversations_dir(gcx.clone()).await {
+        if is_real_dir(&buddy).await {
+            all.push(buddy);
+        }
+    }
+    all.sort_unstable();
+    all.dedup();
+    (indexed, all)
+}
+
+pub async fn load_chat_access_metadata(
+    gcx: Arc<GlobalContext>,
+    chat_id: &str,
+) -> Result<Option<ChatAccessMetadata>, String> {
+    validate_trajectory_id(chat_id).map_err(|error| error.message)?;
+    let (_, dirs) = chat_access_dirs(&gcx).await;
+    let mut paths = READ_ONLY_WORKSPACE_LOOKUP
+        .scope((), existing_trajectory_paths_in_dirs(dirs, chat_id))
+        .await;
+    let Some(source_path) = paths.pop() else {
+        return Ok(None);
+    };
+    if !paths.is_empty() {
+        return Err("Ambiguous chat: multiple saved trajectories".into());
+    }
+    #[derive(Deserialize)]
+    struct Metadata<'a> {
+        id: String,
+        #[serde(default)]
+        title: String,
+        created_by: Option<ChatOwnerId>,
+        root_chat_id: Option<String>,
+        parent_id: Option<String>,
+        task_meta: Option<TaskMeta>,
+        #[serde(borrow)]
+        messages: &'a serde_json::value::RawValue,
+    }
+    let meta = tokio::task::spawn_blocking(move || {
+        let text = std::fs::read_to_string(&source_path).map_err(|error| error.to_string())?;
+        let data: Metadata<'_> = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+        if !data.messages.get().starts_with('[') {
+            return Err("Invalid trajectory messages".to_string());
+        }
+        Ok(ChatAccessMetadata {
+            id: data.id,
+            title: trajectory_meta_title(&data.title),
+            created_by: data.created_by,
+            root_chat_id: data.root_chat_id,
+            parent_id: data.parent_id,
+            task_id: data.task_meta.map(|meta| meta.task_id),
+            source_path,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    if meta.id != chat_id {
+        return Err("Trajectory ID mismatch".into());
+    }
+    meta.validated(&get_all_task_roots(gcx).await).map(Some)
+}
+
+// The history index intentionally coalesces duplicate IDs. Access must not choose a winner.
+fn unambiguous_chat_files(
+    dirs: Vec<PathBuf>,
+) -> std::io::Result<std::collections::HashMap<String, Option<PathBuf>>> {
+    let mut files = std::collections::HashMap::new();
+    for dir in dirs {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json")
+                || !entry.file_type()?.is_file()
+            {
+                continue;
+            }
+            if let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) {
+                files
+                    .entry(id.to_owned())
+                    .and_modify(|row| *row = None)
+                    .or_insert(Some(path));
+            }
+        }
+    }
+    Ok(files)
+}
+
+pub async fn list_chat_access_metadata(
+    gcx: Arc<GlobalContext>,
+) -> Result<Vec<ChatAccessMetadata>, String> {
+    let app = AppState::from_gcx(gcx.clone()).await;
+    let task_roots = get_all_task_roots(gcx.clone()).await;
+    let (indexed, dirs) = chat_access_dirs(&gcx).await;
+    let files = tokio::task::spawn_blocking(move || unambiguous_chat_files(dirs))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    let mut rows = Vec::new();
+    for dir in indexed {
+        let Some(entries) = list_trajectory_entries_for_listing(
+            &app,
+            &dir,
+            false,
+            trajectory_index::TrajectoryIndexListingCaller::AllTrajectoriesMetadata,
+        )
+        .await?
+        else {
+            continue;
+        };
+        for entry in entries.iter() {
+            use trajectory_index::TrajectoryIndexSource;
+            let source_path = trajectory_index::trajectory_file_path_for_entry(&dir, entry);
+            if files.get(&entry.id).and_then(Option::as_ref) != Some(&source_path) {
+                continue;
+            }
+            let task_id = match &entry.source {
+                TrajectoryIndexSource::Task {
+                    task_id, ..
+                } => Some(task_id.clone()),
+                TrajectoryIndexSource::Buddy => continue,
+                TrajectoryIndexSource::Normal => None,
+            };
+            let row = ChatAccessMetadata {
+                id: entry.id.clone(),
+                title: entry.title.clone(),
+                created_by: entry.created_by.clone(),
+                root_chat_id: entry.root_chat_id.clone(),
+                parent_id: entry.parent_id.clone(),
+                task_id,
+                source_path,
+            };
+            match row.validated(&task_roots) {
+                Ok(row) => rows.push(row),
+                Err(error) => warn!(%error, "Ignoring invalid chat access metadata"),
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Offline picker membership uses current source files, not cached/indexed owner rows.
+/// Only ordinary top-level chats can independently establish membership.
+pub(crate) async fn stored_project_chat_owner(root: &Path, account: &str) -> Result<bool, String> {
+    let base = root.join(".refact/trajectories");
+    if !real_dir_tree_exists(&base).await? {
+        return Ok(false);
+    }
+    let task_root = root.join(".refact/tasks");
+    let has_tasks = real_dir_tree_exists(&task_root).await?;
+    let buddy = root.join(".refact/buddy/chats/conversations");
+    let has_buddy = real_dir_tree_exists(&buddy).await?;
+    let root = root.to_owned();
+    let account = account.to_owned();
+    tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+        let mut dirs = vec![base.clone()];
+        for entry in std::fs::read_dir(&base)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+        // The live access inventory rejects ambiguous IDs across source namespaces.
+        if has_tasks {
+            dirs.extend(task_trajectory_dirs_sync(&[task_root]));
+        }
+        if has_buddy {
+            dirs.push(buddy);
+        }
+        for (id, source) in unambiguous_chat_files(dirs)? {
+            let Some(source) = source.filter(|path| path.starts_with(&base)) else {
+                continue;
+            };
+            if validate_trajectory_id(&id).is_err()
+                || !source
+                    .strip_prefix(&base)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .is_some_and(|name| {
+                        #[cfg(windows)]
+                        let normalized = name.replace('\\', "/");
+                        #[cfg(windows)]
+                        let name = normalized.as_str();
+                        trajectory_index::index_entry_file_name_is_valid(name)
+                    })
+                || crate::python_tool::workspace::is_python_workspace_path(&source)
+            {
+                continue;
+            }
+            let relative = source.strip_prefix(&root).expect("source under project");
+            if saved_root_chat_owned_by(&root, relative, &id, &account).unwrap_or(false) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+fn saved_root_chat_owned_by(
+    root: &Path,
+    relative: &Path,
+    id: &str,
+    account: &str,
+) -> std::io::Result<bool> {
+    use serde_json::value::RawValue;
+
+    #[derive(Deserialize)]
+    struct Saved<'a> {
+        id: &'a str,
+        created_at: &'a str,
+        created_by: Option<ChatOwnerId>,
+        parent_id: Option<&'a RawValue>,
+        root_chat_id: Option<&'a str>,
+        task_meta: Option<&'a RawValue>,
+        buddy_meta: Option<&'a RawValue>,
+        link_type: Option<&'a str>,
+        #[serde(borrow)]
+        messages: &'a RawValue,
+    }
+
+    let file = open_saved_trajectory_source(root, relative)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.nlink() != 1 {
+            return Ok(false);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if info.nNumberOfLinks != 1 {
+            return Ok(false);
+        }
+    }
+    let text = read_saved_trajectory_source(file)?;
+    let data: Saved<'_> = serde_json::from_str(&text)?;
+    Ok(data.id == id
+        && !data.created_at.is_empty()
+        && data
+            .created_by
+            .is_some_and(|owner| owner.as_str() == account)
+        && data.parent_id.is_none()
+        && data.root_chat_id.is_none_or(|root| root == id)
+        && data.task_meta.is_none()
+        && data.buddy_meta.is_none()
+        && !is_internal_trace_link_type(data.link_type)
+        && data.messages.get().starts_with('['))
+}
+
 pub async fn load_trajectory_for_chat(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
@@ -4429,9 +4780,9 @@ pub async fn load_trajectory_for_chat(
 
 const MAX_SAVED_GOAL_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 
-fn read_saved_goal_source(root: &Path, relative: &Path) -> std::io::Result<String> {
+fn open_saved_trajectory_source(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
     use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-    use std::io::{self, Read};
+    use std::io;
 
     let invalid = || io::Error::other("Invalid saved goal source");
     if !root.is_absolute() || !relative.starts_with(".refact/trajectories") {
@@ -4470,8 +4821,14 @@ fn read_saved_goal_source(root: &Path, relative: &Path) -> std::io::Result<Strin
     if !metadata.is_file() {
         return Err(invalid());
     }
+    Ok(file.into_std())
+}
+
+fn read_saved_trajectory_source(file: std::fs::File) -> std::io::Result<String> {
+    use std::io::{self, Read};
+
     let too_large = || io::Error::other("Saved goal source exceeds the read limit");
-    if metadata.len() > MAX_SAVED_GOAL_SOURCE_BYTES {
+    if file.metadata()?.len() > MAX_SAVED_GOAL_SOURCE_BYTES {
         return Err(too_large());
     }
     let mut content = String::new();
@@ -4496,8 +4853,9 @@ pub(super) async fn load_goal_source_at(
     let id = chat_id.to_owned();
     let candidate = tokio::task::spawn_blocking(move || {
         let path = root.join(&relative);
-        let content =
-            read_saved_goal_source(&root, &relative).map_err(|error| error.to_string())?;
+        let content = open_saved_trajectory_source(&root, &relative)
+            .and_then(read_saved_trajectory_source)
+            .map_err(|error| error.to_string())?;
         let json: Value =
             serde_json::from_str(&content).map_err(|_| "Saved goal source is not valid JSON")?;
         if json["id"].as_str() != Some(id.as_str())
@@ -4989,6 +5347,7 @@ pub async fn save_initial_task_chat(
         parent_id: None,
         link_type: None,
         root_chat_id: None,
+        created_by: None,
         reasoning_effort: None,
         thinking_budget: None,
         temperature: None,
@@ -5096,6 +5455,7 @@ pub async fn save_trajectory_as_checked(
         parent_id: thread.parent_id.clone(),
         link_type: thread.link_type.clone(),
         root_chat_id: thread.root_chat_id.clone(),
+        created_by: thread.created_by.clone(),
         reasoning_effort: thread.reasoning_effort.clone(),
         thinking_budget: thread.thinking_budget,
         temperature: thread.temperature,
@@ -5409,10 +5769,10 @@ fn preservable_trajectory_metadata(
         .iter()
         .filter(|(key, _)| {
             // Every key a re-save reads from existing metadata: `id` (write-cache identity check),
-            // `created_at`, `app_workspace`, `browser_meta` and unknown keys. Never `messages`.
+            // creation data, `app_workspace`, `browser_meta` and unknown keys. Never `messages`.
             matches!(
                 key.as_str(),
-                "id" | "browser_meta" | "created_at" | "app_workspace"
+                "id" | "browser_meta" | "created_at" | "created_by" | "app_workspace"
             ) || !is_known_trajectory_top_level_key(key)
         })
         .map(|(key, value)| (key.clone(), value.clone()))
@@ -5767,6 +6127,14 @@ fn trajectory_value_from_snapshot(
 
     if let Some(ref task_meta) = snapshot.task_meta {
         trajectory["task_meta"] = serde_json::to_value(task_meta).unwrap_or_default();
+    }
+    if let Some(owner) = snapshot.created_by.as_ref() {
+        preserve_chat_owner(
+            trajectory.as_object_mut().ok_or("Invalid trajectory")?,
+            &snapshot.chat_id,
+            None,
+            Some(owner),
+        );
     }
 
     Ok(trajectory)
@@ -6320,6 +6688,7 @@ async fn prepare_normal_snapshot_event(
         session_state,
         error: session_error,
         message_count: Some(message_count),
+        authors: Some(metrics.authors),
         parent_id: snapshot.parent_id.clone(),
         link_type: snapshot.link_type.clone(),
         root_chat_id: Some(effective_root),
@@ -6569,6 +6938,7 @@ async fn persist_trajectory_snapshot(
         && snapshot.pending_browser_decision.is_none()
         && snapshot.task_meta.is_none()
         && snapshot.buddy_meta.is_none()
+        && snapshot.created_by.is_none()
         && snapshot.frozen_request_prefix.is_none()
         && snapshot.app_workspace.is_none()
         && snapshot.goal.is_none()
@@ -7508,6 +7878,7 @@ fn external_reload_preserves_attachment(
     if !current
         || session.closed
         || thread.id != session.thread.id
+        || thread.created_by != session.thread.created_by
         || (established
             && (session.thread.worktree != thread.worktree
                 || session.thread.task_meta != thread.task_meta
@@ -10176,6 +10547,7 @@ pub(crate) fn calculate_token_totals_from_messages(messages: &[serde_json::Value
 
 #[derive(Default, Clone)]
 pub(crate) struct TrajectoryMetrics {
+    pub(crate) authors: Vec<refact_chat_api::ChatAuthor>,
     pub(crate) line_changes: (i64, i64),
     pub(crate) task_progress: (i32, i32, i32),
     pub(crate) token_totals: TokenTotals,
@@ -10192,6 +10564,7 @@ struct SnapshotMetrics {
 impl SnapshotMetrics {
     fn observe(&mut self, msg: &Value) {
         let metrics = &mut self.totals;
+        super::author::observe_saved(&mut metrics.authors, msg);
         let one = std::slice::from_ref(msg);
         let lines = calculate_line_changes_from_messages(one);
         metrics.line_changes.0 += lines.0;
@@ -10337,10 +10710,12 @@ where
     let mut total_removed: i64 = 0;
     let mut token_totals = TokenTotals::default();
     let mut measured_tokens: Option<u64> = None;
+    let mut authors = Vec::new();
     let mut successful_tool_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut tasks_set_calls: Vec<(&str, &str)> = Vec::new();
 
     for msg in messages {
+        super::author::observe(&mut authors, super::author::signed_by(msg));
         if let Some(usage) = msg.usage.as_ref() {
             measured_tokens = Some(
                 measured_tokens
@@ -10393,6 +10768,7 @@ where
 
     TrajectoryMetrics {
         line_changes: (total_added, total_removed),
+        authors,
         task_progress,
         token_totals,
         measured_tokens,
@@ -10452,6 +10828,7 @@ fn trajectory_data_to_meta(data: &TrajectoryData) -> TrajectoryMeta {
         model: data.model.clone(),
         mode: data.mode.clone(),
         message_count: data.messages.len(),
+        authors: super::author::saved_authors(&data.messages),
         parent_id,
         link_type,
         task_id,
@@ -10550,6 +10927,7 @@ fn loaded_trajectory_to_meta(loaded: &LoadedTrajectory, task_roots: &[PathBuf]) 
         model: loaded.thread.model.clone(),
         mode: loaded.thread.mode.clone(),
         message_count: loaded.messages.len(),
+        authors: metrics.authors,
         parent_id: loaded.thread.parent_id.clone(),
         link_type: loaded.thread.link_type.clone(),
         task_id,
@@ -10588,6 +10966,7 @@ fn deleted_trajectory_event(id: String) -> TrajectoryEvent {
         session_state: None,
         error: None,
         message_count: None,
+        authors: None,
         parent_id: None,
         link_type: None,
         root_chat_id: None,
@@ -10644,6 +11023,7 @@ fn updated_trajectory_event_from_meta_with_worktree(
         session_state: Some(session_state),
         error: session_error,
         message_count: Some(meta.message_count),
+        authors: Some(meta.authors),
         parent_id: meta.parent_id,
         link_type: meta.link_type,
         root_chat_id: meta.root_chat_id,
@@ -10793,9 +11173,9 @@ async fn list_trajectory_entries_for_listing(
 
 async fn collect_trajectory_list_candidates(
     gcx: &Arc<GlobalContext>,
-    cursor_filter: Option<&(String, String)>,
     displayable_only: bool,
     caller: trajectory_index::TrajectoryIndexListingCaller,
+    allows_id: &impl Fn(&str) -> bool,
 ) -> Vec<TrajectoryListCandidate> {
     let mut candidates = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
@@ -10827,16 +11207,8 @@ async fn collect_trajectory_list_candidates(
             if displayable_only && !entry.displayable_chat {
                 continue;
             }
-            if !seen_ids.insert(entry.id.clone()) {
+            if !allows_id(&entry.id) || !seen_ids.insert(entry.id.clone()) {
                 continue;
-            }
-            if let Some((cursor_updated_at, cursor_id)) = cursor_filter {
-                if !cursor_precedes_item(
-                    (entry.updated_at.as_str(), entry.id.as_str()),
-                    (cursor_updated_at.as_str(), cursor_id.as_str()),
-                ) {
-                    continue;
-                }
             }
             candidates.push(trajectory_index::list_candidate_from_entry(
                 &trajectories_dir,
@@ -10876,7 +11248,7 @@ async fn allowed_real_dir_symlink_target(_path: &Path) -> Option<PathBuf> {
     None
 }
 
-async fn real_dir_tree_exists(path: &Path) -> Result<bool, String> {
+pub(crate) async fn real_dir_tree_exists(path: &Path) -> Result<bool, String> {
     let mut current = PathBuf::new();
     for component in path.components() {
         if matches!(component, Component::ParentDir) {
@@ -11113,19 +11485,22 @@ async fn overlay_live_trajectories(
     rows: &mut Vec<TrajectoryMeta>,
     include_new: bool,
     displayable_only: bool,
+    allows_id: &impl Fn(&str) -> bool,
 ) -> usize {
     let sessions = app
         .chat
         .sessions
         .read()
         .await
-        .values()
-        .cloned()
+        .iter()
+        .filter(|(id, _)| allows_id(id))
+        .map(|(_, session)| session.clone())
         .collect::<Vec<_>>();
     let mut added = 0;
     for session in sessions {
         let session = session.lock().await;
         if session.closed
+            || !allows_id(&session.chat_id)
             || session.thread.buddy_meta.is_some()
             || is_internal_trace_link_type(session.thread.link_type.as_deref())
         {
@@ -11149,6 +11524,7 @@ async fn overlay_live_trajectories(
         {
             row.title = trajectory_meta_title(&session.thread.title);
             row.message_count = session.messages.len();
+            row.authors.clone_from(&session.authors);
             row.model.clone_from(&session.thread.model);
             row.mode.clone_from(&session.thread.mode);
             row.persistence_pending = Some(session.trajectory_dirty);
@@ -11171,6 +11547,7 @@ async fn overlay_live_trajectories(
             model: session.thread.model.clone(),
             mode: session.thread.mode.clone(),
             message_count: session.messages.len(),
+            authors: session.authors.clone(),
             parent_id: session.thread.parent_id.clone(),
             link_type: session.thread.link_type.clone(),
             task_id,
@@ -11212,6 +11589,18 @@ pub async fn list_trajectories_page_for(
     displayable_only: bool,
     caller: trajectory_index::TrajectoryIndexListingCaller,
 ) -> Result<PaginatedTrajectories, String> {
+    list_trajectories_page_for_with_filter(app, limit, cursor, displayable_only, caller, |_| true)
+        .await
+}
+
+pub async fn list_trajectories_page_for_with_filter(
+    app: AppState,
+    limit: usize,
+    cursor: Option<String>,
+    displayable_only: bool,
+    caller: trajectory_index::TrajectoryIndexListingCaller,
+    allows_id: impl Fn(&str) -> bool,
+) -> Result<PaginatedTrajectories, String> {
     let gcx = app.gcx.clone();
     let limit = limit.max(1);
     let cursor_filter = match cursor.as_deref() {
@@ -11223,15 +11612,13 @@ pub async fn list_trajectories_page_for(
 
     let task_roots = get_all_task_roots(gcx.clone()).await;
     let mut candidates =
-        collect_trajectory_list_candidates(&gcx, cursor_filter.as_ref(), displayable_only, caller)
-            .await;
-    let total_count = if cursor_filter.is_none() {
-        candidates.len()
-    } else {
-        collect_trajectory_list_candidates(&gcx, None, displayable_only, caller)
-            .await
-            .len()
-    };
+        collect_trajectory_list_candidates(&gcx, displayable_only, caller, &allows_id).await;
+    let total_count = candidates.len();
+    if let Some((updated_at, id)) = &cursor_filter {
+        candidates.retain(|candidate| {
+            cursor_precedes_item((&candidate.updated_at, &candidate.id), (updated_at, id))
+        });
+    }
     candidates.sort_by(|a, b| match b.updated_at.cmp(&a.updated_at) {
         std::cmp::Ordering::Equal => b.id.cmp(&a.id),
         other => other,
@@ -11256,9 +11643,14 @@ pub async fn list_trajectories_page_for(
         None
     };
 
-    let live_added =
-        overlay_live_trajectories(&app, &mut items, cursor_filter.is_none(), displayable_only)
-            .await;
+    let live_added = overlay_live_trajectories(
+        &app,
+        &mut items,
+        cursor_filter.is_none(),
+        displayable_only,
+        &allows_id,
+    )
+    .await;
     let total_count = total_count.saturating_add(live_added);
     attach_aliases(&app, &mut items, &roots).await;
 
@@ -11423,6 +11815,7 @@ async fn enrich_with_session_state(app: AppState, trajectories: &mut Vec<Traject
             continue;
         }
         trajectories[idx].session_state = Some(session.runtime.state.to_string());
+        trajectories[idx].authors.clone_from(&session.authors);
         if trajectories[idx].worktree.is_none() {
             trajectories[idx].worktree = session.thread.worktree.clone();
         }
@@ -11579,6 +11972,17 @@ pub async fn handle_v1_trajectories_save(
             format!("Invalid trajectory source for watcher suppression: {}", e),
         )
     })?;
+    let new_owner = match app.chat.sessions.committed_session(&id) {
+        Some(live) => {
+            let session = live.lock().await;
+            if source.matches_session(&session) {
+                session.thread.created_by.clone()
+            } else {
+                super::session_runtime::new_chat_owner()
+            }
+        }
+        None => super::session_runtime::new_chat_owner(),
+    };
     let board_guard =
         crate::tasks::custody::lock_task_planner_trajectory(gcx.clone(), &file_path).await?;
     if let Some((task_id, guard)) = &board_guard {
@@ -11603,6 +12007,8 @@ pub async fn handle_v1_trajectories_save(
         let previous = read_existing_trajectory_object(&file_path, &id)
             .await
             .map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?;
+        preserve_chat_owner(&mut data.extra, &id, previous.as_ref(), new_owner.as_ref());
+        super::author::sanitize_save(&mut data, previous.as_ref());
         atomic_write_json(&file_path, &data, source)
             .await
             .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -11688,6 +12094,7 @@ pub async fn handle_v1_trajectories_save(
             session_state: Some(session_state),
             error: session_error,
             message_count: Some(data.messages.len()),
+            authors: Some(super::author::saved_authors(&data.messages)),
             parent_id,
             link_type,
             root_chat_id: Some(effective_root),
@@ -13828,6 +14235,186 @@ mod tests {
             .join(format!("{chat_id}.json"))
     }
 
+    const CHAT_CREATOR: &str = "0123456789abcdef0123456789abcdef";
+
+    #[tokio::test]
+    async fn created_by_survives_export_rewrite_reload_and_index_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gcx, _) = make_app_with_workspace(dir.path()).await;
+        let owner = ChatOwnerId::parse(CHAT_CREATOR).unwrap();
+        let id = "owned-root";
+        let mut thread = ThreadParams {
+            id: id.into(),
+            title: "Owned chat".into(),
+            created_by: Some(owner.clone()),
+            ..Default::default()
+        };
+        let history = vec![ChatMessage::new("user".into(), "first".into())];
+        save_trajectory_as_checked(gcx.clone(), &thread, &history)
+            .await
+            .unwrap();
+        let path = nested_trajectory_path(dir.path(), id, id);
+        let saved: Value = serde_json::from_slice(&fs::read(&path).await.unwrap()).unwrap();
+        assert_eq!(saved["created_by"], CHAT_CREATOR);
+        thread.created_by = None;
+        thread.title = "Renamed".into();
+        save_trajectory_as_checked(gcx.clone(), &thread, &history)
+            .await
+            .unwrap();
+        let loaded = load_trajectory_for_chat(gcx.clone(), id).await.unwrap();
+        assert_eq!(loaded.thread.title, "Renamed");
+        assert_eq!(loaded.thread.created_by.as_ref(), Some(&owner));
+        assert_eq!(loaded.messages[0].content.content_text_only(), "first");
+        let row = load_chat_access_metadata(gcx.clone(), id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.created_by, Some(owner));
+        assert_eq!(row.root_chat_id.as_deref(), Some(id));
+        assert!(row.task_id.is_none());
+        let rows = list_chat_access_metadata(gcx).await.unwrap();
+        assert_eq!(rows.iter().find(|item| item.id == id), Some(&row));
+    }
+
+    #[tokio::test]
+    async fn created_by_is_root_only_and_task_paths_supply_the_access_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gcx, _) = make_app_with_workspace(dir.path()).await;
+        let mut child = test_snapshot("branch-chat", "Branch", Vec::new());
+        child.root_chat_id = Some("root-chat".into());
+        child.parent_id = Some("parent-chat".into());
+        child.link_type = Some("branch".into());
+        child.created_by = Some(ChatOwnerId::parse(CHAT_CREATOR).unwrap());
+        save_trajectory_snapshot(gcx.clone(), child).await.unwrap();
+        let branch = load_chat_access_metadata(gcx.clone(), "branch-chat")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(branch.parent_id.as_deref(), Some("parent-chat"));
+        assert_eq!(branch.root_chat_id.as_deref(), Some("root-chat"));
+        assert!(branch.created_by.is_none());
+
+        let path = dir
+            .path()
+            .join(".refact/tasks/task-a/trajectories/planner/planner-a.json");
+        write_trajectory_file(&path, "planner-a", "Planner", "2024-01-01T00:00:00Z").await;
+        let planner = load_chat_access_metadata(gcx.clone(), "planner-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(planner.task_id.as_deref(), Some("task-a"));
+        let rows = list_chat_access_metadata(gcx.clone()).await.unwrap();
+        assert!(rows.contains(&planner));
+        assert!(rows.contains(&branch));
+
+        let mut conflicting = sample_trajectory("planner-a", "Planner", "2024-01-01T00:00:01Z");
+        conflicting["task_meta"] = json!({"task_id": "other-task", "role": "planner"});
+        fs::write(path, serde_json::to_vec(&conflicting).unwrap())
+            .await
+            .unwrap();
+        assert!(load_chat_access_metadata(gcx, "planner-a").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn created_by_raw_save_cannot_claim_legacy_or_replace_a_creator() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gcx, app) = make_app_with_workspace(dir.path()).await;
+        let root = dir.path().join(".refact/trajectories");
+        fs::create_dir_all(&root).await.unwrap();
+        for (id, owner) in [
+            ("legacy", None),
+            ("owned", Some(CHAT_CREATOR)),
+            ("new", None),
+        ] {
+            let mut value = sample_trajectory(id, "Before", "2024-01-01T00:00:00Z");
+            if let Some(owner) = owner {
+                value["created_by"] = json!(owner);
+            }
+            if id != "new" {
+                fs::write(
+                    root.join(format!("{id}.json")),
+                    serde_json::to_vec(&value).unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+            value["created_by"] = json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            value["title"] = json!("After");
+            let response = handle_v1_trajectories_save(
+                State(app.clone()),
+                AxumPath(id.into()),
+                hyper::body::Bytes::from(serde_json::to_vec(&value).unwrap()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let row = load_chat_access_metadata(gcx.clone(), id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.title, "After");
+            assert_eq!(row.created_by.as_ref().map(ChatOwnerId::as_str), owner);
+            let saved: Value =
+                serde_json::from_slice(&fs::read(row.source_path).await.unwrap()).unwrap();
+            assert_eq!(saved.get("created_by"), owner.map(Value::from).as_ref());
+        }
+    }
+
+    #[tokio::test]
+    async fn access_metadata_rejects_ambiguous_files_without_changing_legacy_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gcx, app) = make_app_with_workspace(dir.path()).await;
+        let id = "duplicate";
+        let flat = dir.path().join(".refact/trajectories/duplicate.json");
+        let mut data = sample_trajectory(id, "Original", "2024-01-01T00:00:00Z");
+        data["messages"] = json!([{"role":"user", "content":"original"}]);
+        data["created_by"] = json!(CHAT_CREATOR);
+        fs::create_dir_all(flat.parent().unwrap()).await.unwrap();
+        fs::write(&flat, serde_json::to_vec(&data).unwrap())
+            .await
+            .unwrap();
+        let original = load_chat_access_metadata(gcx.clone(), id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.created_by.as_ref().unwrap().as_str(), CHAT_CREATOR);
+        let duplicate = nested_trajectory_path(dir.path(), "different-folder", id);
+        fs::create_dir_all(duplicate.parent().unwrap())
+            .await
+            .unwrap();
+        data["created_by"] = json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        fs::write(&duplicate, serde_json::to_vec(&data).unwrap())
+            .await
+            .unwrap();
+        assert!(load_chat_access_metadata(gcx.clone(), id).await.is_err());
+        assert!(list_chat_access_metadata(gcx.clone())
+            .await
+            .unwrap()
+            .is_empty());
+        let loaded = load_trajectory_for_chat(gcx, id).await.unwrap();
+        assert_eq!(loaded.source_path, original.source_path);
+        assert_eq!(loaded.thread.created_by, original.created_by);
+        assert!(app.chat.sessions.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn created_by_invalid_files_cannot_be_restored_or_silently_reassigned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gcx, _) = make_app_with_workspace(dir.path()).await;
+        let id = "bad-owner";
+        let path = nested_trajectory_path(dir.path(), id, id);
+        fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+        let mut value = sample_trajectory(id, "Original", "2024-01-01T00:00:00Z");
+        value["created_by"] = json!("not-an-account");
+        let bytes = serde_json::to_vec(&value).unwrap();
+        fs::write(&path, &bytes).await.unwrap();
+        assert!(load_chat_access_metadata(gcx.clone(), id).await.is_err());
+        assert!(load_trajectory_for_chat(gcx.clone(), id).await.is_none());
+        let replacement = test_snapshot(id, "Replacement", Vec::new());
+        assert!(save_trajectory_snapshot(gcx, replacement).await.is_err());
+        assert_eq!(fs::read(path).await.unwrap(), bytes);
+    }
+
     #[tokio::test]
     async fn new_root_chat_saves_into_its_own_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -15142,6 +15729,7 @@ mod tests {
             parent_id: None,
             link_type: None,
             root_chat_id: None,
+            created_by: None,
             reasoning_effort: None,
             thinking_budget: None,
             temperature: None,
@@ -15536,6 +16124,56 @@ mod tests {
             Some("alias-a"),
             "the listed alias is the one tools resolve"
         );
+    }
+
+    #[tokio::test]
+    async fn access_filter_precedes_pagination_totals_and_live_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, app) = make_app_with_workspace(dir.path()).await;
+        for (id, seconds) in [("denied", 3), ("allowed-a", 2), ("allowed-b", 1)] {
+            write_trajectory_file(
+                &nested_trajectory_path(dir.path(), id, id),
+                id,
+                id,
+                &format!("2024-01-01T00:00:0{seconds}Z"),
+            )
+            .await;
+        }
+        let live_id = "denied-live";
+        let mut live = ChatSession::new(live_id.into());
+        live.add_message(ChatMessage::new("user".into(), "unpublished".into()));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(live_id.into(), Arc::new(AMutex::new(live)));
+        let caller = trajectory_index::TrajectoryIndexListingCaller::Sidebar;
+        let unfiltered = list_trajectories_page_for(app.clone(), 10, None, false, caller)
+            .await
+            .unwrap();
+        assert_eq!(unfiltered.total_count, 4);
+        assert!(unfiltered.items.iter().any(|row| row.id == live_id));
+
+        let allowed = |id: &str| id.starts_with("allowed-");
+        let first =
+            list_trajectories_page_for_with_filter(app.clone(), 1, None, false, caller, allowed)
+                .await
+                .unwrap();
+        assert_eq!(first.total_count, 2);
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].id, "allowed-a");
+        assert!(first.has_more);
+        let cursor = first.next_cursor.unwrap();
+        assert_eq!(decode_cursor(&cursor).unwrap().1, "allowed-a");
+        let second =
+            list_trajectories_page_for_with_filter(app, 1, Some(cursor), false, caller, allowed)
+                .await
+                .unwrap();
+        assert_eq!(second.total_count, 2);
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].id, "allowed-b");
+        assert!(!second.has_more);
+        assert!(second.next_cursor.is_none());
     }
 
     #[tokio::test]
@@ -18845,9 +19483,48 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn author_metrics_match_durable_index_and_clear_the_last_avatar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.json");
+        let mut data = json!({
+            "id":"shared", "title":"Shared", "created_at":"2026-01-01T00:00:00Z",
+            "updated_at":"2026-01-02T00:00:00Z", "model":"model", "mode":"chat", "tool_use":"agent",
+            "messages":[
+                {"role":"user", "content":"legacy"},
+                {"role":"user", "content":"one", "author":{"name":"Alice", "id":"a", "at_ms":1}},
+                {"role":"assistant", "content":"two", "author":{"name":"Skip", "id":"s", "at_ms":2}},
+                {"role":"user", "content":"three", "author":{"name":"Ben", "id":"b", "at_ms":3}},
+                {"role":"user", "content":"four", "author":{"name":"Alice", "id":"a", "at_ms":4}}
+            ]
+        });
+        std::fs::write(&path, data.to_string()).unwrap();
+        let saved = scan_saved_trajectory_metrics(data["messages"].as_array().unwrap());
+        let messages = parse_stored_messages(data["messages"].clone()).unwrap();
+        let expected = json!([{"id":"a","name":"Alice"}, {"id":"b","name":"Ben"}]);
+        assert_eq!(json!(saved.authors), expected);
+        assert_eq!(json!(scan_trajectory_metrics(&messages).authors), expected);
+        let entry =
+            trajectory_index::entry_from_trajectory_value(dir.path(), &path, &data, None, None)
+                .unwrap();
+        let meta = trajectory_index::meta_from_entry(&entry);
+        assert_eq!(json!(meta)["authors"], expected);
+        let event = updated_trajectory_event_from_meta(meta, None, "idle".into(), None);
+        assert_eq!(json!(event)["authors"], expected);
+        data["messages"] = json!([]);
+        let empty = trajectory_data_to_meta(&serde_json::from_value(data).unwrap());
+        assert!(json!(empty).get("authors").is_none());
+        let clear = updated_trajectory_event_from_meta(empty, None, "idle".into(), None);
+        assert_eq!(json!(clear)["authors"], json!([]));
+        assert!(json!(deleted_trajectory_event("shared".into()))
+            .get("authors")
+            .is_none());
+    }
+
     fn reference_metrics_from_values(messages: &[serde_json::Value]) -> TrajectoryMetrics {
         TrajectoryMetrics {
             line_changes: calculate_line_changes_from_messages(messages),
+            authors: crate::chat::author::saved_authors(messages),
             task_progress: calculate_task_progress_from_messages(messages),
             token_totals: calculate_token_totals_from_messages(messages),
             measured_tokens: messages
@@ -18862,6 +19539,7 @@ mod tests {
         assert_eq!(actual.line_changes, expected.line_changes, "{label}");
         assert_eq!(actual.task_progress, expected.task_progress, "{label}");
         assert_eq!(actual.measured_tokens, expected.measured_tokens, "{label}");
+        assert_eq!(actual.authors, expected.authors, "{label}");
         let (a, e) = (&actual.token_totals, &expected.token_totals);
         assert_eq!(a.prompt_tokens, e.prompt_tokens, "{label}");
         assert_eq!(a.completion_tokens, e.completion_tokens, "{label}");
@@ -21253,6 +21931,7 @@ mod tests {
                 allow_skills_tools: true,
                 generation_baseline: None,
                 admission_scope: None,
+                created_by: None,
                 id: "test-123".to_string(),
                 title: "Test Thread".to_string(),
                 model: "gpt-4".to_string(),
@@ -21327,6 +22006,7 @@ mod tests {
             recent_request_ids: VecDeque::new(),
             recent_request_ids_set: std::collections::HashSet::new(),
             persistence_history: Default::default(),
+            authors: Vec::new(),
             persistence_source: None,
             worker_restore_authority: crate::chat::types::WorkerRestoreAuthority::Current,
             persistence_binding: None,
@@ -21537,6 +22217,7 @@ mod tests {
             recent_request_ids: VecDeque::new(),
             recent_request_ids_set: std::collections::HashSet::new(),
             persistence_history: Default::default(),
+            authors: Vec::new(),
             persistence_source: None,
             worker_restore_authority: crate::chat::types::WorkerRestoreAuthority::Current,
             persistence_binding: None,
@@ -22437,6 +23118,7 @@ mod tests {
             parent_id: None,
             link_type: None,
             root_chat_id: None,
+            created_by: None,
             reasoning_effort: None,
             thinking_budget: None,
             temperature: None,
@@ -25476,6 +26158,7 @@ mod tests {
             is_name_generated: true,
             last_agents_summary_at: None,
             planner_session_state: None,
+            created_by: None,
         };
         tokio::fs::write(
             task_dir.join("meta.yaml"),

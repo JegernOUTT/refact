@@ -476,12 +476,16 @@ pub struct TrajectoryIndexEntry {
     pub model: String,
     pub mode: String,
     pub message_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<refact_chat_api::ChatAuthor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<refact_chat_api::ChatOwnerId>,
     #[serde(default)]
     pub is_title_generated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3604,6 +3608,7 @@ pub(crate) fn entry_from_owned_trajectory_value(
     let data = serde_json::from_value::<TrajectoryData>(value)
         .map_err(|e| format!("Failed to parse trajectory {:?}: {e}", path))?;
     let metrics = crate::chat::trajectories::TrajectoryMetrics {
+        authors: super::author::saved_authors(&data.messages),
         line_changes: calculate_line_changes_from_messages(&data.messages),
         task_progress: calculate_task_progress_from_messages(&data.messages),
         token_totals: calculate_token_totals_from_messages(&data.messages),
@@ -3714,6 +3719,8 @@ fn entry_from_trajectory_metadata(
         .get("root_chat_id")
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
+    let created_by = super::trajectories::stored_chat_owner(data.extra.get("created_by"))
+        .map_err(|error| format!("Trajectory {path:?} has an invalid created_by: {error}"))?;
     let is_title_generated = data
         .extra
         .get("isTitleGenerated")
@@ -3776,9 +3783,11 @@ fn entry_from_trajectory_metadata(
         model: data.model,
         mode: data.mode,
         message_count,
+        authors: metrics.authors.clone(),
         parent_id,
         link_type,
         root_chat_id,
+        created_by,
         is_title_generated,
         worktree,
         total_lines_added,
@@ -5005,6 +5014,7 @@ pub fn meta_from_entry(entry: &TrajectoryIndexEntry) -> TrajectoryMeta {
         model: entry.model.clone(),
         mode: entry.mode.clone(),
         message_count: entry.message_count,
+        authors: entry.authors.clone(),
         parent_id: entry.parent_id.clone(),
         link_type: entry.link_type.clone(),
         task_id,
@@ -5259,6 +5269,83 @@ mod tests {
             "root_chat_id": id
         });
         serde_json::to_string_pretty(&value).unwrap()
+    }
+
+    const OWNER: &str = "0123456789abcdef0123456789abcdef";
+
+    async fn write_owned_trajectory(
+        dir: &Path,
+        id: &str,
+        created_by: serde_json::Value,
+    ) -> PathBuf {
+        fs::create_dir_all(dir).await.unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_str(&trajectory_text(id, "Owned", "agent")).unwrap();
+        value["created_by"] = created_by;
+        let path = dir.join(format!("{id}.json"));
+        fs::write(&path, serde_json::to_string_pretty(&value).unwrap())
+            .await
+            .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn index_entry_projects_created_by_and_keeps_legacy_entries_unstamped() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let legacy_path = write_trajectory(dir, "legacy", "Legacy", "agent").await;
+        let legacy = entry_for_path(dir, &legacy_path).await;
+        assert!(legacy.created_by.is_none());
+        let encoded = serde_json::to_value(&legacy).unwrap();
+        assert!(encoded.get("created_by").is_none());
+
+        let owned_path = write_owned_trajectory(dir, "owned", json!(OWNER)).await;
+        let owned = entry_for_path(dir, &owned_path).await;
+        assert_eq!(
+            owned
+                .created_by
+                .as_ref()
+                .map(refact_chat_api::ChatOwnerId::as_str),
+            Some(OWNER)
+        );
+        let encoded = serde_json::to_value(&owned).unwrap();
+        assert_eq!(encoded["created_by"], json!(OWNER));
+        assert_eq!(
+            serde_json::from_value::<TrajectoryIndexEntry>(encoded.clone()).unwrap(),
+            owned
+        );
+        let mut old_index_entry = encoded;
+        old_index_entry
+            .as_object_mut()
+            .unwrap()
+            .remove("created_by");
+        assert!(
+            serde_json::from_value::<TrajectoryIndexEntry>(old_index_entry)
+                .unwrap()
+                .created_by
+                .is_none()
+        );
+
+        let null_path = write_owned_trajectory(dir, "null-owner", serde_json::Value::Null).await;
+        assert!(entry_for_path(dir, &null_path).await.created_by.is_none());
+    }
+
+    #[tokio::test]
+    async fn index_entry_rejects_invalid_created_by() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for (id, invalid) in [
+            ("empty", json!("")),
+            ("upper", json!("0123456789ABCDEF0123456789ABCDEF")),
+            ("short", json!("0123456789abcdef")),
+            ("number", json!(7)),
+            ("object", json!({"id": OWNER})),
+        ] {
+            let path = write_owned_trajectory(dir, id, invalid.clone()).await;
+            let value = serde_json::from_str(&fs::read_to_string(&path).await.unwrap()).unwrap();
+            let error = entry_from_trajectory_value(dir, &path, &value, None, None).unwrap_err();
+            assert!(error.contains("invalid created_by"), "{invalid}: {error}");
+        }
     }
 
     async fn write_trajectory(dir: &Path, id: &str, title: &str, mode: &str) -> PathBuf {

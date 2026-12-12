@@ -6,12 +6,14 @@ use axum::extract::{Query, State};
 use axum::response::Json;
 use git2::Repository;
 use hyper::StatusCode;
+use refact_lsp::http::{multiuser::current_member, resource_guard::workspace};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub(super) use refact_git::read::{repo_relative_paths, resolve_commit_ref, validate_rev_input};
 use refact_git::read::{
-    branches_for_repo, commit_details_for_repo, diff_for_repo, log_for_repo, status_for_repo,
+    branches_for_repo, commit_details_for_repo, diff_for_repo, diff_for_repo_where, log_for_repo,
+    log_for_repo_with_message_projection, status_for_repo, status_for_repo_where,
     validate_diff_paths, DiffBase, GitBranchesRoot, GitCommitDetails, GitDiffRoot, GitLogRoot,
     GitReadError, GitStatusRoot, LogFilters,
 };
@@ -219,10 +221,74 @@ pub(crate) fn linked_checkout_matches(root: &Path, source: &Path) -> bool {
         && worktree_common_dir == common_dir(&source_repository)
 }
 
+fn forbidden_root() -> HttpError {
+    api_error(StatusCode::FORBIDDEN, "Git root unavailable")
+}
+
+async fn member_roots(
+    gcx: Arc<GlobalContext>,
+    requested: Option<String>,
+) -> Result<Vec<PathBuf>, HttpError> {
+    let project = super::files::member_root(gcx.clone())
+        .await
+        .map_err(|_| forbidden_root())?;
+    let mut roots = gcx
+        .documents_state
+        .workspace_vcs_roots
+        .lock()
+        .unwrap()
+        .clone();
+    if roots.is_empty() {
+        roots.push(project.clone());
+    }
+    if let Some(requested) = &requested {
+        roots.retain(|root| root == Path::new(requested));
+    }
+    tokio::task::spawn_blocking(move || {
+        roots.retain(|root| {
+            if root != &project
+                && !root
+                    .strip_prefix(&project)
+                    .is_ok_and(|rel| workspace::safe_git_path(&project, rel))
+            {
+                return false;
+            }
+            let git_dir = root.join(".git");
+            if !std::fs::symlink_metadata(&git_dir).is_ok_and(|m| m.is_dir()) {
+                return false;
+            }
+            Repository::open(root).is_ok_and(|repo| {
+                repo.workdir()
+                    .and_then(|dir| dunce::canonicalize(dir).ok())
+                    .as_ref()
+                    == Some(root)
+                    && dunce::canonicalize(repo.commondir()).is_ok_and(|dir| dir == git_dir)
+            })
+        });
+        if requested.is_some() && roots.is_empty() {
+            return Err(forbidden_root());
+        }
+        Ok(roots)
+    })
+    .await
+    .map_err(|_| forbidden_root())?
+}
+
 pub(crate) async fn selected_roots(
     gcx: Arc<GlobalContext>,
     requested: Option<String>,
 ) -> Result<Vec<PathBuf>, (StatusCode, Json<Value>)> {
+    projection_roots(gcx, requested, current_member()).await
+}
+
+pub(super) async fn projection_roots(
+    gcx: Arc<GlobalContext>,
+    requested: Option<String>,
+    member: bool,
+) -> Result<Vec<PathBuf>, HttpError> {
+    if member {
+        return member_roots(gcx, requested).await;
+    }
     let cache_dir = gcx.cache_dir.clone();
     let roots = effective_git_roots(gcx).await?;
 
@@ -364,26 +430,42 @@ where
     .map_err(internal_error)
 }
 
+async fn collect_status(
+    roots: Vec<PathBuf>,
+    member: bool,
+) -> ApiResult<RootsResponse<GitStatusRoot>> {
+    collect_roots(roots, move |root| {
+        if member {
+            status_for_repo_where(root, Some(&|path| workspace::safe_git_path(root, path)))
+                .map_err(|_| "Git status unavailable".to_owned())
+        } else {
+            status_for_repo(root)
+        }
+    })
+    .await
+}
+
 pub async fn handle_v1_git_status(
     State(app): State<AppState>,
     Query(query): Query<RootQuery>,
 ) -> ApiResult<RootsResponse<GitStatusRoot>> {
     let roots = selected_roots(app.gcx.clone(), query.root).await?;
-    collect_roots(roots, status_for_repo).await
+    collect_status(roots, current_member()).await
 }
 
 pub(crate) async fn project_git_status(
     gcx: Arc<GlobalContext>,
     selected: Vec<String>,
+    member: bool,
 ) -> Result<RootsResponse<GitStatusRoot>, StatusCode> {
     let mut roots = Vec::new();
     if selected.is_empty() {
-        roots = selected_roots(gcx, None)
+        roots = projection_roots(gcx, None, member)
             .await
             .map_err(|(status, _)| status)?;
     } else {
         for requested in selected {
-            for root in selected_roots(gcx.clone(), Some(requested))
+            for root in projection_roots(gcx.clone(), Some(requested), member)
                 .await
                 .map_err(|(status, _)| status)?
             {
@@ -393,7 +475,7 @@ pub(crate) async fn project_git_status(
             }
         }
     }
-    collect_roots(roots, status_for_repo)
+    collect_status(roots, member)
         .await
         .map(|Json(data)| data)
         .map_err(|(status, _)| status)
@@ -410,8 +492,23 @@ pub(crate) async fn project_git_diff(
     gcx: Arc<GlobalContext>,
     query: DiffQuery,
 ) -> Result<RootsResponse<GitDiffProjection>, StatusCode> {
+    git_diff(gcx, query, false).await
+}
+
+pub(crate) async fn project_member_git_diff(
+    gcx: Arc<GlobalContext>,
+    query: DiffQuery,
+) -> Result<RootsResponse<GitDiffProjection>, StatusCode> {
+    git_diff(gcx, query, true).await
+}
+
+async fn git_diff(
+    gcx: Arc<GlobalContext>,
+    query: DiffQuery,
+    member: bool,
+) -> Result<RootsResponse<GitDiffProjection>, StatusCode> {
     validate_diff_paths(&query.paths).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let roots = selected_roots(gcx, query.root)
+    let roots = projection_roots(gcx, query.root, member)
         .await
         .map_err(|(status, _)| status)?;
     let paths = query.paths;
@@ -420,30 +517,90 @@ pub(crate) async fn project_git_diff(
     } else {
         DiffBase::from(query.staged)
     };
-    collect_roots(roots, move |root| {
-        let file_identities = super::git_write::diff_file_identities(root, &paths)?;
-        let diff = diff_for_repo(root, paths.iter().map(String::as_str), base)?;
-        Ok(GitDiffProjection {
-            diff,
-            file_identities,
+    tokio::task::spawn_blocking(move || {
+        let mut results = Vec::new();
+        for root in roots {
+            let visible = |path: &Path| workspace::safe_git_path(&root, path);
+            if member
+                && paths
+                    .iter()
+                    .any(|raw| !visible(Path::new(raw)) || root.join(raw).is_dir())
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let file_identities = super::git_write::diff_file_identities(&root, &paths)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let paths = paths.iter().map(String::as_str);
+            let diff = if member {
+                diff_for_repo_where(&root, paths, base, Some(&visible))
+            } else {
+                diff_for_repo(&root, paths, base)
+            }
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            results.push(GitDiffProjection {
+                diff,
+                file_identities,
+            });
+        }
+        Ok(RootsResponse {
+            roots: results,
         })
     })
     .await
-    .map(|Json(data)| data)
-    .map_err(|(status, _)| status)
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 }
 
 pub(crate) async fn project_git_branches(
     gcx: Arc<GlobalContext>,
     root: Option<String>,
+    member: bool,
 ) -> Result<RootsResponse<GitBranchesRoot>, StatusCode> {
-    let roots = selected_roots(gcx, root)
+    let roots = projection_roots(gcx, root, member)
         .await
         .map_err(|(status, _)| status)?;
     collect_roots(roots, branches_for_repo)
         .await
         .map(|Json(data)| data)
         .map_err(|(status, _)| status)
+}
+
+pub(super) fn mentions_internal_path(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains(".refact") || lower.contains(".git/") || lower.contains(".git\\")
+}
+
+fn member_log(
+    root: &Path,
+    limit: usize,
+    skip: usize,
+    filters: &LogFilters,
+) -> Result<GitLogRoot, GitReadError> {
+    if filters
+        .path
+        .as_deref()
+        .is_some_and(|path| !workspace::safe_git_path(root, path))
+    {
+        return Err(GitReadError::BadRequest("Git path unavailable".into()));
+    }
+    log_for_repo_with_message_projection(root, limit, skip, filters, |message| {
+        if mentions_internal_path(message) {
+            ""
+        } else {
+            message
+        }
+    })
+}
+
+fn member_commit_details(root: &Path, oid: &str) -> Result<GitCommitDetails, GitReadError> {
+    let mut commit = commit_details_for_repo(root, oid)?;
+    let visible = |name: &str| workspace::safe_git_path(root, Path::new(name));
+    commit
+        .files
+        .retain(|file| visible(&file.path) && file.old_path.as_deref().is_none_or(visible));
+    if mentions_internal_path(&commit.message) {
+        commit.message.clear();
+    }
+    Ok(commit)
 }
 
 pub async fn handle_v1_git_log(
@@ -453,10 +610,15 @@ pub async fn handle_v1_git_log(
     let filters = log_filters(&query)?;
     let roots = selected_roots(app.gcx.clone(), query.root).await?;
     let (limit, skip) = (query.limit, query.skip);
+    let read = if current_member() {
+        member_log
+    } else {
+        log_for_repo
+    };
     tokio::task::spawn_blocking(move || {
         roots
             .iter()
-            .map(|root| log_for_repo(root, limit, skip, &filters))
+            .map(|root| read(root, limit, skip, &filters))
             .collect::<Result<Vec<_>, _>>()
     })
     .await
@@ -479,7 +641,12 @@ pub async fn handle_v1_git_commit_details(
         .next()
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "No active git root"))?;
     let oid = query.oid;
-    tokio::task::spawn_blocking(move || commit_details_for_repo(&root, &oid))
+    let read = if current_member() {
+        member_commit_details
+    } else {
+        commit_details_for_repo
+    };
+    tokio::task::spawn_blocking(move || read(&root, &oid))
         .await
         .map_err(|error| internal_error(format!("Git operation task failed: {}", error)))?
         .map(Json)
@@ -566,6 +733,106 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repository::init(dir.path()).unwrap();
         (dir, repo)
+    }
+
+    #[test]
+    fn member_projection_history_filters_commit_files_messages_and_log_paths() {
+        let (dir, repo) = init_repo();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        fs::create_dir(root.join(".refact")).unwrap();
+        let mut index = repo.index().unwrap();
+        for name in [".refact/private.json", "visible.txt"] {
+            fs::write(root.join(name), name).unwrap();
+            index.add_path(Path::new(name)).unwrap();
+        }
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("Test User", "test@example.com").unwrap();
+        let oid = repo
+            .commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "update .refact/private.json",
+                &tree,
+                &[],
+            )
+            .unwrap()
+            .to_string();
+        let raw = commit_details_for_repo(&root, &oid).unwrap();
+        assert_eq!(raw.files.len(), 2);
+        let member = member_commit_details(&root, &oid).unwrap();
+        assert_eq!(member.files.len(), 1);
+        assert_eq!(member.files[0].path, "visible.txt");
+        assert_eq!(member.message, "");
+        let log = member_log(&root, 10, 0, &LogFilters::default()).unwrap();
+        assert_eq!(log.commits[0].oid, oid);
+        assert_eq!(log.commits[0].message, "");
+        assert_eq!(log.commits[0].message_first_line, "");
+        let hidden = LogFilters {
+            path: Some(".refact/private.json".into()),
+            ..Default::default()
+        };
+        assert_eq!(log_for_repo(&root, 1, 0, &hidden).unwrap().commits.len(), 1);
+        assert!(matches!(
+            member_log(&root, 1, 0, &hidden),
+            Err(GitReadError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn member_projection_git_log_pages_projected_text_and_keeps_oid_search() {
+        let (dir, repo) = init_repo();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let tree_id = repo.index().unwrap().write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let time = git2::Time::new(1_700_000_000, 0);
+        let sig = git2::Signature::new("Test User", "test@example.com", &time).unwrap();
+        let mut parent = None;
+        let mut commit = |message| {
+            let parents = parent.iter().collect::<Vec<_>>();
+            let oid = repo
+                .commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)
+                .unwrap();
+            parent = Some(repo.find_commit(oid).unwrap());
+            oid.to_string()
+        };
+        let older = commit("Update visible older");
+        let hidden = commit("Update .git/internal-note");
+        let newer = commit("UPDATE visible newer\n\nPublic details");
+        let latest_message = "Update latest\n\nReferences .REFACT/private.json";
+        let latest = commit(latest_message);
+        let text = LogFilters {
+            text: Some("update".into()),
+            ..Default::default()
+        };
+        let raw = log_for_repo(&root, 1, 0, &text).unwrap();
+        assert_eq!(raw.commits[0].oid, latest);
+        assert_eq!(raw.commits[0].message, latest_message);
+        for (skip, expected) in [(0, &newer), (1, &older)] {
+            let page = member_log(&root, 1, skip, &text).unwrap();
+            assert_eq!(page.commits.len(), 1);
+            assert_eq!(&page.commits[0].oid, expected);
+            assert!(!page.scan_truncated);
+        }
+        let only_private_text = LogFilters {
+            text: Some("private.json".into()),
+            ..Default::default()
+        };
+        assert!(member_log(&root, 1, 0, &only_private_text)
+            .unwrap()
+            .commits
+            .is_empty());
+
+        let prefix = LogFilters {
+            text: Some(hidden[..12].to_owned()),
+            ..Default::default()
+        };
+        let match_by_oid = member_log(&root, 1, 0, &prefix).unwrap();
+        assert_eq!(match_by_oid.commits.len(), 1);
+        assert_eq!(match_by_oid.commits[0].oid, hidden);
+        assert_eq!(match_by_oid.commits[0].message, "");
+        assert_eq!(match_by_oid.commits[0].message_first_line, "");
     }
 
     #[test]

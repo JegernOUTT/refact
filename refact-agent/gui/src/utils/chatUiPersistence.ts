@@ -3,6 +3,10 @@ import {
   collectTabIds,
   type PaneNode,
 } from "../features/ChatPanes/panesTree";
+import {
+  accountKey,
+  getEventBusAccount,
+} from "../services/refact/eventBus/account";
 import type { Config } from "../features/Config/configSlice";
 import type { QuestionDraft } from "./questionResponses";
 import {
@@ -188,11 +192,13 @@ function writeSessionProjectStorageNamespace(value: string | null): void {
 
 function trustedProjectScopedStorageKey(baseKey: string): string | null {
   if (!projectStorageNamespaceTrusted || !projectStorageNamespace) return null;
-  return `refact:project:${projectStorageNamespace}:${baseKey}`;
+  return `refact:project:${accountKey(projectStorageNamespace)}:${baseKey}`;
 }
 
 export function getProjectStorageNamespace(): string | null {
-  return projectStorageNamespace ?? readSessionProjectStorageNamespace();
+  const namespace =
+    projectStorageNamespace ?? readSessionProjectStorageNamespace();
+  return namespace ? accountKey(namespace) : null;
 }
 
 export function isProjectStorageNamespaceTrusted(): boolean {
@@ -262,6 +268,7 @@ export function setProjectStorageNamespaceFromProjectInfo(input: {
     : undefined;
   if (
     namespace &&
+    getEventBusAccount() === null &&
     input.projectRoot &&
     (namespace !== projectStorageNamespace || !projectStorageNamespaceTrusted)
   ) {
@@ -426,7 +433,11 @@ export function savePersistedChatTabs(input: PersistedChatTabsState): void {
     version: 1,
     openThreadIds,
     currentThreadId,
-    tabs: openThreadIds.map((id) => tabsById.get(id) ?? { id }),
+    tabs: openThreadIds.map((id) =>
+      getEventBusAccount()?.role === "user"
+        ? { id }
+        : tabsById.get(id) ?? { id },
+    ),
     updatedAt: Date.now(),
   });
 }
@@ -1004,7 +1015,11 @@ export function savePersistedTasksUIState(state: PersistedTasksUIState): void {
 
   writeRecord(storageKey, {
     version: 1,
-    openTasks: state.openTasks.slice(-MAX_OPEN_TASKS),
+    openTasks: state.openTasks
+      .slice(-MAX_OPEN_TASKS)
+      .map((task) =>
+        getEventBusAccount()?.role === "user" ? { id: task.id } : task,
+      ),
     updatedAt: Date.now(),
   });
 }
@@ -1062,7 +1077,7 @@ function normalizeAskQuestionsDraft(value: unknown): AskQuestionsDraft | null {
 }
 
 function loadAskQuestionsDrafts(): Record<string, AskQuestionsDraft> {
-  const record = readRecord(ASK_QUESTIONS_STORAGE_KEY);
+  const record = readRecord(accountKey(ASK_QUESTIONS_STORAGE_KEY));
   const draftsRecord = isRecord(record?.drafts) ? record.drafts : {};
   const drafts: Record<string, AskQuestionsDraft> = {};
   const cutoff = Date.now() - ASK_QUESTIONS_DRAFT_TTL_MS;
@@ -1083,7 +1098,7 @@ function saveAskQuestionsDrafts(
     .sort(([, left], [, right]) => right.updatedAt - left.updatedAt)
     .slice(0, MAX_ASK_QUESTIONS_DRAFTS);
 
-  writeRecord(ASK_QUESTIONS_STORAGE_KEY, {
+  writeRecord(accountKey(ASK_QUESTIONS_STORAGE_KEY), {
     version: 1,
     drafts: Object.fromEntries(entries),
     updatedAt: Date.now(),
@@ -1124,7 +1139,7 @@ export function clearAskQuestionsDraft(toolCallId: string | undefined): void {
   const { [toolCallId]: _, ...rest } = drafts;
 
   if (Object.keys(rest).length === 0) {
-    removeRecord(ASK_QUESTIONS_STORAGE_KEY);
+    removeRecord(accountKey(ASK_QUESTIONS_STORAGE_KEY));
     return;
   }
 

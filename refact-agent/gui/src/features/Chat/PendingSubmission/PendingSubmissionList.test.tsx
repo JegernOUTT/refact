@@ -9,6 +9,8 @@ import { Provider } from "react-redux";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { setUpStore } from "../../../app/store";
 import { useChatActions } from "../../../hooks/useChatActions";
+import { provideSessionPermissions } from "../../Auth/AuthGate/authPermissions";
+import type { WhoamiSession } from "../../../services/refact/authApi";
 import { resetChatParamsSyncState } from "../../../services/refact/chatCommands";
 import type { ChatEventEnvelope } from "../../../services/refact/chatSubscription";
 import { createDefaultChatState } from "../../../utils/test-utils";
@@ -50,7 +52,13 @@ function deferredResponse() {
   return { promise, resolve, reject };
 }
 
-function setup(options: { image?: boolean; noHeader?: boolean } = {}) {
+function setup(
+  options: {
+    image?: boolean;
+    noHeader?: boolean;
+    session?: WhoamiSession;
+  } = {},
+) {
   const chat = createDefaultChatState();
   const chatId = chat.current_thread_id;
   const runtime = chat.threads[chatId];
@@ -81,7 +89,13 @@ function setup(options: { image?: boolean; noHeader?: boolean } = {}) {
     throw new Error("Unexpected command");
   });
   vi.stubGlobal("fetch", fetch);
-  store.dispatch(updateConfig({ lspUrl: null, host: "vscode", lspPort: 8001 }));
+  store.dispatch(
+    updateConfig({
+      lspUrl: null,
+      host: options.session ? "web" : "vscode",
+      lspPort: 8001,
+    }),
+  );
   if (!options.noHeader)
     store.dispatch(
       observeChatSettingsHeader({
@@ -118,12 +132,15 @@ function setup(options: { image?: boolean; noHeader?: boolean } = {}) {
     );
   }
 
-  render(
+  const view = (
     <Provider store={store}>
       <Composer />
       <PendingSubmissionList chatId={chatId} />
       <PendingSubmissionList chatId="different-chat" />
-    </Provider>,
+    </Provider>
+  );
+  render(
+    options.session ? provideSessionPermissions(options.session, view) : view,
   );
   const send = () =>
     fireEvent.click(screen.getByRole("button", { name: "Send test message" }));
@@ -216,6 +233,44 @@ afterEach(() => {
 });
 
 describe("ordinary composer Send", () => {
+  test("previews the verified sender locally without posting author fields", async () => {
+    const chat = setup({
+      session: {
+        mode: "on",
+        caller: {
+          kind: "account",
+          account: { id: "a", username: "Alice", role: "user" },
+        },
+      },
+    });
+    chat.send();
+    const preview = screen.getByRole("list", { name: "Message delivery" });
+    expect(preview).toHaveTextContent("Alice");
+    expect(preview).toHaveTextContent(TEXT);
+    expect(preview.querySelector("time")).toHaveAttribute("datetime");
+    expect(chat.userCommand()).toMatchObject({ content: TEXT });
+    expect(chat.userCommand()).not.toHaveProperty("author");
+    expect(chat.userCommand()).not.toHaveProperty("previewAuthor");
+    expect(selectMessagesById(chat.store.getState(), chat.chatId)).toEqual([]);
+    chat.event({
+      type: "queue_updated",
+      chat_id: chat.chatId,
+      seq: "1",
+      queue_size: 1,
+      queued_items: [
+        {
+          client_request_id: chat.requestId(),
+          priority: false,
+          command_type: "user_message",
+          preview: TEXT,
+          author: { id: "a", name: "Alice", at_ms: 1754300000000 },
+        },
+      ],
+    });
+    expect(preview).not.toBeInTheDocument();
+    await chat.accept();
+  });
+
   test("sends attachments and hands off on HTTP acceptance without a warning", async () => {
     const chat = setup({ image: true });
     chat.send();

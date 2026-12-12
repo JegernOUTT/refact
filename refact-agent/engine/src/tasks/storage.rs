@@ -14,7 +14,7 @@ use crate::files_correction::get_project_dirs;
 use super::board_lock::{self, BoardLockGuard, BOARD_LOCK_FILE};
 use super::types::{
     BoardCard, BoardReviewAttestation, BoardReviewPolicy, BoardRuleViolation, CardClaim,
-    ClaimOutcome, DependencyOverride, TaskBoard, TaskMeta, TaskStatus, TrajectoryInfo,
+    ClaimOutcome, DependencyOverride, TaskBoard, TaskMeta, TaskOwnerId, TaskStatus, TrajectoryInfo,
 };
 use crate::coordination::error::WorkError;
 use super::events::{emit_task_event, emit_task_updated, TaskEvent};
@@ -3724,6 +3724,14 @@ fn detect_git_branch_and_commit(workspace_root: &Path) -> (Option<String>, Optio
 }
 
 pub async fn create_task(gcx: Arc<GlobalContext>, name: &str) -> Result<TaskMeta, String> {
+    create_task_with_owner(gcx, name, None).await
+}
+
+pub async fn create_task_with_owner(
+    gcx: Arc<GlobalContext>,
+    name: &str,
+    created_by: Option<TaskOwnerId>,
+) -> Result<TaskMeta, String> {
     let tasks_dir = ensure_tasks_dir(gcx.clone()).await?;
     let task_id = Uuid::new_v4().to_string();
     let task_dir = tasks_dir.join(&task_id);
@@ -3767,6 +3775,7 @@ pub async fn create_task(gcx: Arc<GlobalContext>, name: &str) -> Result<TaskMeta
         is_name_generated: has_user_provided_name,
         last_agents_summary_at: None,
         planner_session_state: None,
+        created_by,
     };
 
     save_task_meta(gcx.clone(), &task_id, &meta).await?;
@@ -4898,6 +4907,7 @@ mod tests {
             is_name_generated: false,
             last_agents_summary_at: None,
             planner_session_state: None,
+            created_by: None,
         }
     }
 
@@ -5636,5 +5646,118 @@ mod tests {
         claim_card(gcx, "task-override", "T-2", "agent-a", "key")
             .await
             .unwrap();
+    }
+
+    const DIGIT_OWNER: &str = "01234567890123456789012345678901";
+
+    fn task_meta_path(root: &Path, task_id: &str) -> PathBuf {
+        root.join(".refact/tasks").join(task_id).join("meta.yaml")
+    }
+
+    #[tokio::test]
+    async fn task_owner_persists_across_updates_reload_and_index_rebuild() {
+        let temp = tempfile::tempdir().unwrap();
+        let gcx = setup_workspace(temp.path()).await;
+        let owner = TaskOwnerId::parse(DIGIT_OWNER).unwrap();
+
+        let created = create_task_with_owner(gcx.clone(), "Owned task", Some(owner.clone()))
+            .await
+            .unwrap();
+        assert_eq!(created.created_by, Some(owner.clone()));
+        let meta_path = task_meta_path(temp.path(), &created.id);
+        let on_disk: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&meta_path).await.unwrap()).unwrap();
+        assert_eq!(
+            on_disk["created_by"],
+            serde_yaml::Value::String(DIGIT_OWNER.into())
+        );
+
+        let renamed = update_task_name(gcx.clone(), &created.id, "Renamed")
+            .await
+            .unwrap();
+        assert_eq!(renamed.created_by, Some(owner.clone()));
+        let counted = update_task_stats(gcx.clone(), &created.id).await.unwrap();
+        assert_eq!(counted.created_by, Some(owner.clone()));
+
+        let reloaded = load_task_meta(gcx.clone(), &created.id).await.unwrap();
+        assert_eq!(reloaded.name, "Renamed");
+        assert_eq!(reloaded.created_by, Some(owner.clone()));
+        let pin = PinnedTaskRead::capture(find_task_dir(gcx.clone(), &created.id).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            pin.load_meta(&created.id).await.unwrap().created_by,
+            Some(owner.clone())
+        );
+        let listed = list_tasks(gcx.clone()).await.unwrap();
+        let listed = listed.iter().find(|meta| meta.id == created.id).unwrap();
+        assert_eq!(listed.created_by, Some(owner.clone()));
+        let rebuilt = super::super::index::rebuild_task_index_from_disk(
+            meta_path.parent().unwrap().parent().unwrap(),
+        )
+        .await
+        .unwrap();
+        let rebuilt = rebuilt.iter().find(|meta| meta.id == created.id).unwrap();
+        assert_eq!(rebuilt.created_by, Some(owner));
+    }
+
+    #[tokio::test]
+    async fn unstamped_and_legacy_task_meta_stay_unstamped_across_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let gcx = setup_workspace(temp.path()).await;
+
+        let created = create_task(gcx.clone(), "Unowned task").await.unwrap();
+        assert_eq!(created.created_by, None);
+        let meta_path = task_meta_path(temp.path(), &created.id);
+        assert!(!fs::read_to_string(&meta_path)
+            .await
+            .unwrap()
+            .contains("created_by"));
+
+        let legacy = format!(
+            "schema_version: 1\nid: {}\nname: Legacy task\nstatus: active\n\
+             created_at: 2026-01-01T00:00:00Z\nupdated_at: 2026-01-01T00:00:00Z\n\
+             cards_total: 0\ncards_done: 0\ncards_failed: 0\nagents_active: 0\n\
+             is_name_generated: true\n",
+            created.id
+        );
+        fs::write(&meta_path, &legacy).await.unwrap();
+        let loaded = load_task_meta(gcx.clone(), &created.id).await.unwrap();
+        assert_eq!(loaded.name, "Legacy task");
+        assert_eq!(loaded.status, TaskStatus::Active);
+        assert_eq!(loaded.created_by, None);
+
+        let renamed = update_task_name(gcx.clone(), &created.id, "Renamed legacy")
+            .await
+            .unwrap();
+        assert_eq!(renamed.created_by, None);
+        let saved = fs::read_to_string(&meta_path).await.unwrap();
+        assert!(!saved.contains("created_by"), "{saved}");
+        let reloaded = load_task_meta(gcx.clone(), &created.id).await.unwrap();
+        assert_eq!(reloaded.name, "Renamed legacy");
+        assert_eq!(reloaded.created_by, None);
+    }
+
+    #[tokio::test]
+    async fn malformed_task_owner_fails_to_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let gcx = setup_workspace(temp.path()).await;
+        let created = create_task(gcx.clone(), "Tampered task").await.unwrap();
+        let meta_path = task_meta_path(temp.path(), &created.id);
+        let valid = fs::read_to_string(&meta_path).await.unwrap();
+        for owner in [
+            "''",
+            "ABCDEF0123456789ABCDEF0123456789",
+            "0123456789abcdef",
+            "[owner]",
+        ] {
+            fs::write(&meta_path, format!("{valid}created_by: {owner}\n"))
+                .await
+                .unwrap();
+            assert!(
+                load_task_meta(gcx.clone(), &created.id).await.is_err(),
+                "accepted owner {owner}"
+            );
+        }
     }
 }

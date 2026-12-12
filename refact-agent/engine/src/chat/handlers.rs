@@ -31,6 +31,12 @@ use super::types::*;
 pub(crate) mod instant_settings;
 
 #[cfg(test)]
+#[path = "author_ingress_tests.rs"]
+mod author_ingress_tests;
+
+#[cfg(test)]
+mod agent_route_ingress_tests;
+#[cfg(test)]
 mod draft_settings_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod open_chat_buddy_fixture;
@@ -954,6 +960,50 @@ pub fn cancel_queued_locked(
     }
 }
 
+pub(super) fn strip_agent_route_fields(fields: &mut serde_json::Map<String, serde_json::Value>) {
+    for key in ["route", "delivery_receipt", "delivery_receipts"] {
+        fields.shift_remove(key);
+    }
+    if let Some(calls) = fields
+        .get_mut("python")
+        .and_then(|python| python.get_mut("calls"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for call in calls {
+            if let Some(extra) = call
+                .pointer_mut("/native/extra")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                strip_agent_route_fields(extra);
+            }
+        }
+    }
+}
+
+fn strip_client_agent_routes(command: &mut ChatCommand) {
+    match command {
+        ChatCommand::DeliverMessages {
+            delivery,
+        } => {
+            delivery.route = None;
+            for message in &mut delivery.messages {
+                strip_agent_route_fields(&mut message.extra);
+            }
+        }
+        ChatCommand::RestoreMessages {
+            messages,
+        } => {
+            for message in messages
+                .iter_mut()
+                .filter_map(serde_json::Value::as_object_mut)
+            {
+                strip_agent_route_fields(message);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn command_kind(body: &[u8]) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Kind {
@@ -1308,7 +1358,7 @@ async fn dispatch_chat_command(
         _ => {}
     }
 
-    let request: CommandRequest = match serde_json::from_slice(&body_bytes) {
+    let mut request: CommandRequest = match serde_json::from_slice(&body_bytes) {
         Ok(request) => request,
         Err(error) => {
             return Err(ScratchError::new(
@@ -1317,6 +1367,8 @@ async fn dispatch_chat_command(
             ));
         }
     };
+    strip_client_agent_routes(&mut request.command);
+    super::author::admit(&mut request, super::author::current());
     if matches!(request.command, ChatCommand::PatchMessages { .. }) {
         return Err(ScratchError::new(
             StatusCode::BAD_REQUEST,
@@ -1517,6 +1569,25 @@ async fn dispatch_chat_command(
             .header("Content-Type", "application/json")
             .body(Body::from(r#"{"status":"duplicate"}"#))
             .unwrap());
+    }
+
+    if let ChatCommand::BranchFromChat {
+        member_owner, ..
+    } = &mut request.command
+    {
+        if crate::http::multiuser::current_member() {
+            let owner = super::session_runtime::new_chat_owner().ok_or_else(|| {
+                ScratchError::new(StatusCode::FORBIDDEN, "Missing branch owner".into())
+            })?;
+            if !super::queue::command_handlers::fresh_branch_target(&session, &owner, None) {
+                return Ok(command_error_response(
+                    StatusCode::CONFLICT,
+                    "branch_target_in_use",
+                    "Choose a new chat as the branch destination".into(),
+                ));
+            }
+            *member_owner = Some(owner);
+        }
     }
 
     if guarded_retry {
@@ -2213,11 +2284,17 @@ fn canonical_json(value: &serde_json::Value, out: &mut Vec<u8>) {
 }
 
 /// Identity of the complete admitted input, independent of JSON key order.
-fn send_digest(send: &refact_chat_api::SendRequest) -> [u8; 32] {
+fn send_digest(
+    send: &refact_chat_api::SendRequest,
+    author: Option<&refact_chat_api::MessageAuthor>,
+) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut value = serde_json::to_value(send).unwrap_or_default();
     if let Some(fields) = value.as_object_mut() {
         fields.remove("client_request_id");
+        if let Some(author) = author {
+            fields.insert("author_id".into(), serde_json::json!(author.id));
+        }
         fields.insert("priority".into(), serde_json::json!(send.priority));
         fields.insert(
             "suppress_auto_enrichment".into(),
@@ -2229,8 +2306,12 @@ fn send_digest(send: &refact_chat_api::SendRequest) -> [u8; 32] {
     Sha256::digest(&bytes).into()
 }
 
-fn queued_send_request(send: &refact_chat_api::SendRequest) -> CommandRequest {
+fn queued_send_request(
+    send: &refact_chat_api::SendRequest,
+    author: Option<refact_chat_api::MessageAuthor>,
+) -> CommandRequest {
     CommandRequest {
+        author,
         native_approval_guard: None,
         supervision_guard: None,
         client_request_id: send.client_request_id.clone(),
@@ -2397,8 +2478,8 @@ async fn admit_send(
             "Engine is stopping".into(),
         ));
     }
-    let digest = send_digest(&send);
-    let request = queued_send_request(&send);
+    let request = queued_send_request(&send, super::author::current());
+    let digest = send_digest(&send, request.author.as_ref());
     let sessions = app.chat.sessions.clone();
     use super::draft_settings::{DraftAdmission, DraftError};
     use super::session_runtime::{SessionOpenError, open_draft_send_session};
@@ -2716,6 +2797,7 @@ async fn handle_versioned_settings_command(
         send_owner_scope(&session)
     };
     let request = CommandRequest {
+        author: None,
         client_request_id: client_request_id.clone(),
         priority: false,
         native_approval_guard: None,
@@ -4430,6 +4512,7 @@ mod tests {
             },
         ] {
             let request = CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: uuid::Uuid::new_v4().to_string(),
@@ -4470,6 +4553,7 @@ mod tests {
                 },
             ] {
                 let request = CommandRequest {
+                    author: None,
                     native_approval_guard: None,
                     supervision_guard: None,
                     client_request_id: uuid::Uuid::new_v4().to_string(),
@@ -4550,6 +4634,7 @@ mod tests {
         let writer =
             crate::chat::persistence::source_lock(&path.with_extension("trajectory.lock")).unwrap();
         let request = CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "wake-up-request".to_string(),
@@ -4619,6 +4704,7 @@ mod tests {
         {
             let mut session = session_arc.lock().await;
             session.command_queue.push_back(CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: "queued-request".to_string(),
@@ -4660,6 +4746,7 @@ mod tests {
         {
             let mut session = session_arc.lock().await;
             session.command_queue.push_back(CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: "priority-first".to_string(),
@@ -4667,6 +4754,7 @@ mod tests {
                 command: ChatCommand::Regenerate {},
             });
             session.command_queue.push_back(CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: "normal-last".to_string(),
@@ -4674,6 +4762,7 @@ mod tests {
                 command: ChatCommand::Regenerate {},
             });
             session.command_queue.push_back(CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: "multimodal".to_string(),

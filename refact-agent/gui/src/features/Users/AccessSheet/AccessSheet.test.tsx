@@ -146,16 +146,16 @@ describe("AccessSheet", () => {
     ).toBeInTheDocument();
   });
 
-  it("warns that Everything covers every current and future chat and task in this project", async () => {
+  it("explains that Everything excludes items without a recorded creator", async () => {
     const { user } = setup({ grant: { mode: "everything" } });
 
     const everything = screen.getByRole("radio", { name: "Everything" });
     expect(everything).toBeChecked();
     expect(everything).toHaveAccessibleDescription(
-      "Every chat and task in this project, including ones created later.",
+      "All current and future chats and tasks with a recorded creator.",
     );
     const warning = screen.getByText(
-      "maria.k will see every chat and task in this project, and everything created in it from now on.",
+      "To share items without a recorded creator with maria.k, choose Selected chats and tasks.",
     );
     expect(warning.textContent).not.toMatch(/\d/);
     expect(screen.queryByRole("searchbox")).toBeNull();
@@ -165,7 +165,9 @@ describe("AccessSheet", () => {
       screen.getByRole("radio", { name: "Selected chats and tasks" }),
     );
 
-    expect(screen.queryByText(/will see every chat and task/)).toBeNull();
+    expect(
+      screen.queryByText(/To share items without a recorded creator/),
+    ).toBeNull();
     expect(searchBox()).toBeInTheDocument();
     expect(screen.getByText("0 selected")).toBeInTheDocument();
   });

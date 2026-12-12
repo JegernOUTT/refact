@@ -36,6 +36,10 @@ import {
   type DisplayItem,
   type DisplayItemAssistant,
 } from "./ChatContentDisplayItems";
+import {
+  deliveryBody,
+  isDeliveryTool,
+} from "../Tools/AgenticTool/messageReceipt";
 import { peerMailOf } from "./PeerMailBubble/peerMail";
 
 type ToolRunCategory =
@@ -197,9 +201,12 @@ function isSubagentLaunch(call: ToolCall): boolean {
 }
 
 function isToolRunBreaker(call: ToolCall): boolean {
+  const name = normalizeToolName(call.function.name) ?? "";
   return (
-    BREAKER_TOOLS.has(normalizeToolName(call.function.name) ?? "") ||
-    isSubagentLaunch(call)
+    BREAKER_TOOLS.has(name) ||
+    isSubagentLaunch(call) ||
+    (isDeliveryTool(name) &&
+      deliveryBody(name, parseArgs(call.function.arguments)) !== null)
   );
 }
 
@@ -625,7 +632,10 @@ function toolChunks(item: DisplayItemAssistant): ToolChunk[] {
     current = [];
   };
   for (const call of [...server, ...(item.message.tool_calls ?? [])]) {
-    if (isToolRunBreaker(call)) {
+    if (
+      isToolRunBreaker(call) ||
+      (call.id && item.dialogCallIds?.includes(call.id))
+    ) {
       flush();
       chunks.push({ kind: "breaker", call });
     } else {
@@ -776,6 +786,7 @@ function isWorkCard(item: DisplayItem): boolean {
     case "event":
       return (
         item.event.subkind !== VERIFIER_REPORT_SUBKIND &&
+        !item.dialog &&
         peerMailOf(item.event) === null
       );
     case "tool_job_result":

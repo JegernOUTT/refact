@@ -11,11 +11,19 @@ use hyper::body::HttpBody;
 use serde::Deserialize;
 use serde_json::json;
 
+use refact_lsp::host::browser_session_cookie::{
+    browser_session_from_headers, BrowserSessionCookie, BrowserSessionToken, BROWSER_SESSION_COOKIE,
+};
+use refact_lsp::http::multiuser::RequestIdentity;
+use refact_runtime_api::caller::{Caller, MultiUserMode};
+
 use crate::daemon::projects::ProjectEntry;
 use crate::daemon::state::DaemonState;
 use crate::daemon::supervisor::{WorkerInfo, WorkerState};
 use refact_server::http::routers::v1::client_state::INDEXING_REFRESH_PATH;
-pub(crate) use refact_lsp::host::worker_forward::{WORKER_FORWARD_HEADER, WORKER_FORWARD_ENV, RECOVERY_OPERATOR_HEADER, RecoveryOperatorCheck};
+pub(crate) use refact_lsp::host::worker_forward::{
+    WORKER_FORWARD_HEADER, WORKER_FORWARD_ENV, RECOVERY_OPERATOR_HEADER, RecoveryOperatorCheck,
+};
 
 pub const PROXY_BODY_LIMIT: usize = 15 * 1024 * 1024;
 #[cfg(not(test))]
@@ -28,6 +36,8 @@ const PROXY_STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const PROXY_STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 
 const PROJECT_HEADER: &str = "x-refact-project-id";
+const CALLER_HEADER: &str = "x-refact-multiuser-caller";
+const DISABLE_HEADER: &str = "x-refact-multiuser-disable";
 struct RecoveryOperatorRequest {
     daemon: std::sync::Weak<DaemonState>,
     project: String,
@@ -148,15 +158,28 @@ async fn proxy_to_worker(
         Err(response) => return response,
     };
     let path = upstream.path();
+    let Some(identity) = request.extensions().get::<RequestIdentity>() else {
+        return json_response(StatusCode::FORBIDDEN, json!({"code": "forbidden"}));
+    };
+    let enabled = identity.mode == MultiUserMode::On;
+    if path == "/v1/access/check"
+        || (path != worker_path && (enabled || path.starts_with("/v1/auth/")))
+    {
+        return json_response(StatusCode::NOT_FOUND, json!({"error": "not found"}));
+    }
+    if enabled && identity.project.as_ref().map(|id| id.as_str()) != Some(project_id.as_str()) {
+        return json_response(StatusCode::FORBIDDEN, json!({"code":"forbidden"}));
+    }
+    let shared = path
+        .strip_prefix("/v1/")
+        .is_some_and(|api| super::multiuser::shared_view(api, request.method()));
     if is_project_browser_path(path)
         && !refact_integrations_rt::http::routers::v1::v1_browser_project::shell::guard::daemon_host_trusted(
             request.headers(),
-            super::server::listener_ip(&state.config),
+            if enabled { state.listener_ip } else { super::server::listener_ip(&state.config) },
             || {
-                crate::daemon::auth::remote_authorized(
-                    &request,
-                    &super::server::auth_policy(&state),
-                )
+                (enabled && matches!(identity.caller, Caller::Account(_))) ||
+                crate::daemon::auth::remote_authorized(&request, &super::server::auth_policy(&state))
             },
         )
     {
@@ -241,11 +264,24 @@ async fn proxy_to_worker(
     } else {
         match ready_worker(&state, &entry).await {
             Ok(worker) => worker,
+            Err(_) if enabled && identity.actor().is_none() => {
+                return json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"code":"unavailable"}),
+                );
+            }
             Err(response) => return response,
         }
     };
 
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
+    let identity = parts
+        .extensions
+        .remove::<RequestIdentity>()
+        .expect("checked identity");
+    if shared {
+        parts.headers.remove(COOKIE);
+    }
     let body = if cached_indexing_refresh {
         hyper::body::Bytes::new()
     } else {
@@ -264,7 +300,12 @@ async fn proxy_to_worker(
     upstream
         .set_port(Some(worker.http_port))
         .expect("HTTP URL has a port");
-    let forward_token = state.supervisor.worker_forward_token(&worker).await;
+    let Some(forward_token) = state.supervisor.worker_forward_token(&worker).await else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"code":"unavailable"}),
+        );
+    };
     let mut request = match worker_request(
         client,
         &project_id,
@@ -280,12 +321,7 @@ async fn proxy_to_worker(
         Ok(request) => request,
         Err(response) => return response,
     };
-    if let Some(token) = forward_token {
-        let mut marker =
-            reqwest::header::HeaderValue::from_str(&token).expect("hex is a valid header");
-        marker.set_sensitive(true);
-        request = request.header(WORKER_FORWARD_HEADER, marker);
-    }
+    request = with_identity(request, &forward_token, &identity, shared);
     let _operator_lease = if let Some(operation) = recovery_operation {
         let Some(lease) = recovery_operator_lease(&state, project_id.clone(), operation) else {
             return json_response(
@@ -330,13 +366,7 @@ async fn proxy_to_worker(
         ),
         Err(ProxySendError::Request(_)) if cached_indexing_refresh => indexing_worker_unavailable(),
         Err(ProxySendError::Request(error)) => {
-            worker_unreachable(
-                state,
-                entry,
-                worker.pid,
-                crate::daemon::auth::redact_daemon_query_token(&error.to_string()),
-            )
-            .await
+            worker_unreachable(state, entry, worker.pid, error.without_url().to_string()).await
         }
     }
 }
@@ -358,6 +388,215 @@ fn indexing_worker_unavailable() -> Response<Body> {
         HeaderValue::from_static("private, no-store"),
     );
     response
+}
+
+fn with_identity(
+    request: reqwest::RequestBuilder,
+    marker: &str,
+    identity: &RequestIdentity,
+    shared: bool,
+) -> reqwest::RequestBuilder {
+    let mut marker = reqwest::header::HeaderValue::from_str(marker).expect("hex worker marker");
+    marker.set_sensitive(true);
+    let label = match &identity.caller {
+        _ if shared => "anonymous".to_owned(),
+        Caller::Owner
+            if identity.mode == MultiUserMode::On
+                || identity.setup_allowed
+                || identity.resume_allowed =>
+        {
+            "owner".to_owned()
+        }
+        Caller::Account(account) => format!("account:{}", account.id.as_str()),
+        _ => "anonymous".to_owned(),
+    };
+    let request = request
+        .header(WORKER_FORWARD_HEADER, marker)
+        .header(CALLER_HEADER, label);
+    if !shared
+        && identity.mode == MultiUserMode::On
+        && identity.disable_allowed
+        && identity.actor().is_some()
+    {
+        request.header(DISABLE_HEADER, "allowed")
+    } else {
+        request
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct CheckedAccess {
+    pub project: bool,
+    pub chats: Vec<String>,
+    pub tasks: Vec<String>,
+}
+
+const ACCESS_UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+
+fn access_session(
+    state: &DaemonState,
+    project: &str,
+    identity: &RequestIdentity,
+    headers: &HeaderMap,
+) -> Result<BrowserSessionToken, StatusCode> {
+    if identity.mode != MultiUserMode::On
+        || !super::multiuser::is_member(identity)
+        || identity
+            .project
+            .as_ref()
+            .is_some_and(|id| id.as_str() != project)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let BrowserSessionCookie::Valid(session) = browser_session_from_headers(headers) else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if state.is_shutting_down() {
+        return Err(ACCESS_UNAVAILABLE);
+    }
+    Ok(session)
+}
+
+pub(super) async fn check_access(
+    state: &DaemonState,
+    project: &str,
+    identity: &RequestIdentity,
+    headers: &HeaderMap,
+    chat_ids: &[String],
+    task_ids: &[String],
+) -> Result<CheckedAccess, StatusCode> {
+    let session = access_session(state, project, identity, headers)?;
+    let entry = project_entry(state, project)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let worker = ready_worker(state, &entry)
+        .await
+        .map_err(|_| ACCESS_UNAVAILABLE)?;
+    worker_access(state, &worker, identity, &session, chat_ids, task_ids).await
+}
+
+pub(super) async fn check_existing_access(
+    state: &DaemonState,
+    project: &str,
+    identity: &RequestIdentity,
+    headers: &HeaderMap,
+    chat_ids: &[String],
+    task_ids: &[String],
+) -> Result<CheckedAccess, StatusCode> {
+    let session = access_session(state, project, identity, headers)?;
+    if state.projects.read().await.get(project).is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let worker = state
+        .supervisor
+        .worker_info(project)
+        .await
+        .filter(|info| info.state == WorkerState::Ready)
+        .ok_or(ACCESS_UNAVAILABLE)?;
+    // Never substitute stored membership for the live authority on subscribed data.
+    worker_access(state, &worker, identity, &session, chat_ids, task_ids).await
+}
+
+pub(super) async fn listed_membership(
+    state: &DaemonState,
+    project: &str,
+    identity: &RequestIdentity,
+    headers: &HeaderMap,
+) -> Result<bool, StatusCode> {
+    let session = access_session(state, project, identity, headers)?;
+    let entry = project_entry(state, project)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if let Some(worker) = picker_worker(state, project).await? {
+        return Ok(worker_access(state, &worker, identity, &session, &[], &[])
+            .await?
+            .project);
+    }
+    let stored =
+        refact_lsp::http::resource_guard::stored_member(&identity.caller, &entry.root).await;
+    // If a worker became ready while we read the backing, use that authority instead.
+    if let Some(worker) = picker_worker(state, project).await? {
+        return Ok(worker_access(state, &worker, identity, &session, &[], &[])
+            .await?
+            .project);
+    }
+    if !state
+        .projects
+        .read()
+        .await
+        .get(project)
+        .is_some_and(|p| p.root == entry.root)
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    stored
+}
+
+async fn picker_worker(
+    state: &DaemonState,
+    project: &str,
+) -> Result<Option<WorkerInfo>, StatusCode> {
+    match state.supervisor.worker_info(project).await {
+        Some(info) if info.state == WorkerState::Ready => Ok(Some(info)),
+        Some(info)
+            if info.pid.is_none()
+                && matches!(info.state, WorkerState::Stopped | WorkerState::Crashed) =>
+        {
+            Ok(None)
+        }
+        None => Ok(None),
+        // An in-flight or failed worker is not evidence that persisted backing is authoritative.
+        _ => Err(ACCESS_UNAVAILABLE),
+    }
+}
+
+async fn worker_access(
+    state: &DaemonState,
+    worker: &WorkerInfo,
+    identity: &RequestIdentity,
+    session: &BrowserSessionToken,
+    chat_ids: &[String],
+    task_ids: &[String],
+) -> Result<CheckedAccess, StatusCode> {
+    let marker = state
+        .supervisor
+        .worker_forward_token(worker)
+        .await
+        .ok_or(ACCESS_UNAVAILABLE)?;
+    let mut cookie = reqwest::header::HeaderValue::from_str(&format!(
+        "{BROWSER_SESSION_COOKIE}={}",
+        session.as_str()
+    ))
+    .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    cookie.set_sensitive(true);
+    let request = state
+        .proxy_client
+        .post(target_url(worker.http_port, "/v1/access/check", None))
+        .timeout(Duration::from_secs(5))
+        .header(PROJECT_HEADER, &worker.project_id)
+        .header(reqwest::header::COOKIE, cookie)
+        .json(&json!({"chatIds":chat_ids, "taskIds":task_ids}));
+    let response = with_identity(request, &marker, identity, false)
+        .send()
+        .await
+        .map_err(|_| ACCESS_UNAVAILABLE)?;
+    let grants = match response.status().as_u16() {
+        200 => response.json().await.map_err(|_| ACCESS_UNAVAILABLE)?,
+        401 => return Err(StatusCode::UNAUTHORIZED),
+        403 => return Err(StatusCode::FORBIDDEN),
+        404 => return Err(StatusCode::NOT_FOUND),
+        _ => return Err(ACCESS_UNAVAILABLE),
+    };
+    if state
+        .supervisor
+        .worker_forward_token(worker)
+        .await
+        .as_deref()
+        != Some(marker.as_str())
+    {
+        return Err(ACCESS_UNAVAILABLE);
+    }
+    Ok(grants)
 }
 
 fn worker_request(
@@ -547,14 +786,14 @@ async fn send_worker_request(
 }
 
 async fn ready_worker(
-    state: &Arc<DaemonState>,
+    state: &DaemonState,
     entry: &ProjectEntry,
 ) -> Result<WorkerInfo, Response<Body>> {
     ready_worker_with_timeout(state, entry, PROXY_WORKER_READY_TIMEOUT).await
 }
 
 async fn ready_worker_with_timeout(
-    state: &Arc<DaemonState>,
+    state: &DaemonState,
     entry: &ProjectEntry,
     timeout: Duration,
 ) -> Result<WorkerInfo, Response<Body>> {
@@ -681,7 +920,7 @@ async fn worker_response(
                     yield Ok::<_, io::Error>(chunk);
                 }
                 Err(error) => {
-                    let message = crate::daemon::auth::redact_daemon_query_token(&error.to_string());
+                    let message = error.without_url().to_string();
                     if stream_refreshes_activity {
                         stream_state.refresh_proxy_activity(&stream_entry.id).await;
                     }
@@ -834,7 +1073,11 @@ fn request_headers(headers: &HeaderMap, project_id: &str) -> reqwest::header::He
         if name == axum::http::header::AUTHORIZATION
             || matches!(
                 name.as_str(),
-                RECOVERY_OPERATOR_HEADER | WORKER_FORWARD_HEADER
+                RECOVERY_OPERATOR_HEADER
+                    | WORKER_FORWARD_HEADER
+                    | CALLER_HEADER
+                    | DISABLE_HEADER
+                    | PROJECT_HEADER
             )
         {
             continue;
@@ -1058,6 +1301,184 @@ mod tests {
         };
         state.sync_project_liveness(&entry).await;
         (dir, state, entry)
+    }
+
+    #[tokio::test]
+    async fn multiuser_proxy_binds_worker_identity_and_filters_member_projects() {
+        use axum::extract::ConnectInfo;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use refact_auth_core::{InviteAccess, InviteExpiry, InviteRole, ProjectId};
+        use std::net::SocketAddr;
+        use std::time::SystemTime;
+
+        let (dir, state, entry) = proxy_harness().await;
+        let hidden_root = dir.path().join("private-project");
+        std::fs::create_dir(&hidden_root).unwrap();
+        let hidden = state
+            .projects
+            .write()
+            .await
+            .open(hidden_root)
+            .await
+            .unwrap();
+        let store = &state.accounts;
+        store
+            .bootstrap_first_admin("admin", "fixture-admin")
+            .unwrap();
+        let project = ProjectId::parse(&entry.id).unwrap();
+        let invite = store
+            .issue_invite(
+                &project,
+                InviteRole::User(InviteAccess::Everything {}),
+                1,
+                InviteExpiry::Never,
+                SystemTime::UNIX_EPOCH,
+            )
+            .unwrap();
+        let member = store
+            .redeem_invite(
+                invite.code().as_str(),
+                &project,
+                "member",
+                "fixture-pass",
+                SystemTime::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert!(store
+            .complete_pending_grant(member.grant().unwrap())
+            .unwrap());
+        let cookie = format!("refact_session={}", member.session().token().as_str());
+        let label = format!("account:{}", member.session().account().id().as_str());
+        // A live negative answer wins even when the on-disk grant alone would list the project.
+        let member_id =
+            refact_runtime_api::caller::AccountId::new(member.session().account().id().as_str())
+                .unwrap();
+        refact_lsp::event_bus_core::grant_store::GrantStore::new(&hidden.root)
+            .unwrap()
+            .replace(
+                &member_id,
+                Some(refact_runtime_api::resource_access::Grant::Everything {}),
+            )
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for project in [&entry.id, &hidden.id] {
+            state
+                .supervisor
+                .set_test_worker_info(project, 91, WorkerState::Ready, project)
+                .await;
+            state
+                .supervisor
+                .set_test_worker_http_port(project, port)
+                .await;
+        }
+        let info = state.supervisor.worker_info(&entry.id).await.unwrap();
+        let marker = state.supervisor.worker_forward_token(&info).await.unwrap();
+        let granted = entry.id.clone();
+        let check = move |headers: HeaderMap| async move {
+            Json(
+                json!({"chats":[], "tasks":[], "project": headers[PROJECT_HEADER] == granted.as_str()}),
+            )
+        };
+        let (observed, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let capture = move |headers: HeaderMap| async move {
+            observed.send(headers).unwrap();
+            StatusCode::NO_CONTENT
+        };
+        let worker = Router::new()
+            .route("/v1/access/check", post(check))
+            .route("/v1/ping", get(capture.clone()))
+            .route("/v1/shared/:code", get(capture));
+        let server = axum::Server::from_tcp(listener)
+            .unwrap()
+            .serve(worker.into_make_service());
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(server));
+        let router = crate::daemon::server::make_router(state.clone(), 8488);
+        let send = |path: &str, local: bool, origin: &str| {
+            let peer = if local {
+                "127.0.0.1:4567"
+            } else {
+                "192.0.2.1:4567"
+            };
+            let req = Request::get(path)
+                .header("host", "daemon.test")
+                .header("origin", origin)
+                .header(COOKIE, &cookie)
+                .header(PROJECT_HEADER, &hidden.id)
+                .header(CALLER_HEADER, "owner")
+                .header(CALLER_HEADER, "account:impostor")
+                .header(WORKER_FORWARD_HEADER, "spoofed")
+                .header(DISABLE_HEADER, "allowed")
+                .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+                .body(Body::empty())
+                .unwrap();
+            router.clone().oneshot(req)
+        };
+        let origin = "http://daemon.test";
+        let ping = format!("/p/{}/v1/ping", entry.id);
+        let response = send(&ping, false, origin).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let worker_headers = received.try_recv().unwrap();
+        assert_eq!(worker_headers.get_all(CALLER_HEADER).iter().count(), 1);
+        assert_eq!(worker_headers[CALLER_HEADER], label.as_str());
+        assert_eq!(worker_headers[WORKER_FORWARD_HEADER], marker.as_str());
+        assert_eq!(worker_headers[PROJECT_HEADER], entry.id.as_str());
+        assert_eq!(worker_headers[COOKIE], cookie.as_str());
+        assert!(!worker_headers.contains_key(DISABLE_HEADER));
+        for path in [
+            format!("/p/{}/v1/ping", hidden.id),
+            format!("/p/{}/v1/users", entry.id),
+            "/daemon/v1/logs".to_owned(),
+        ] {
+            assert_eq!(
+                send(&path, false, origin).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            send(&ping, false, "http://other.test")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(received.try_recv().is_err());
+        let picker = send("/picker", false, origin).await.unwrap();
+        assert_eq!(picker.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            hyper::body::to_bytes(picker.into_body())
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains(&format!("/p/{}/", entry.id)));
+        assert!(!html.contains(&hidden.id));
+        assert!(!html.contains(&hidden.slug));
+        assert!(!html.contains(&entry.root.to_string_lossy().to_string()));
+        let shared = format!("/p/{}/v1/shared/{}", hidden.id, "a".repeat(64));
+        for (local, origin) in [(false, "http://other.test"), (true, "http://localhost")] {
+            assert_eq!(
+                send(&shared, local, origin).await.unwrap().status(),
+                StatusCode::NO_CONTENT
+            );
+            let headers = received.try_recv().unwrap();
+            assert_eq!(headers[CALLER_HEADER], "anonymous");
+            assert_eq!(headers[PROJECT_HEADER], hidden.id.as_str());
+            assert!(!headers.contains_key(COOKIE));
+            assert!(!headers.contains_key(DISABLE_HEADER));
+        }
+        assert_eq!(
+            send(&ping, true, "http://localhost")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let headers = received.try_recv().unwrap();
+        assert_eq!(headers[CALLER_HEADER], "owner");
+        assert_eq!(headers[DISABLE_HEADER], "allowed");
     }
 
     async fn wait_for_starting(state: &DaemonState, project_id: &str) {
@@ -1379,14 +1800,10 @@ mod tests {
             .header(axum::http::header::ORIGIN, "http://127.0.0.1:8488")
             .body(Body::empty())
             .unwrap();
-        let response = proxy_v1(
-            State((state, 8488)),
-            AxumPath(ProxyV1Path {
-                project_id: "unknown-project".into(),
-            }),
-            request,
-        )
-        .await;
+        let response = crate::daemon::server::make_router(state, 8488)
+            .oneshot(request)
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -1478,14 +1895,10 @@ mod tests {
                 .header(axum::http::header::ACCEPT, "text/event-stream")
                 .body(Body::empty())
                 .unwrap();
-            let response = proxy_v1(
-                State((state.clone(), 8488)),
-                AxumPath(ProxyV1Path {
-                    project_id: entry.id.clone(),
-                }),
-                request,
-            )
-            .await;
+            let response = crate::daemon::server::make_router(state.clone(), 8488)
+                .oneshot(request)
+                .await
+                .unwrap();
             if method == Method::POST {
                 assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
                 assert_eq!(
@@ -1502,15 +1915,10 @@ mod tests {
 
     #[tokio::test]
     async fn indexing_refresh_preserves_the_suffix_with_an_encoded_project_segment() {
-        use axum::{routing::any, Router};
-        use tower::ServiceExt;
-
         let (_dir, state, entry) = proxy_harness().await;
         let project = &entry.id;
         let encoded_project = format!("%{:02X}{}", project.as_bytes()[0], &project[1..]);
-        let router = Router::new()
-            .route("/p/:project_id/v1/*path", any(proxy_v1))
-            .with_state((state.clone(), 8488));
+        let router = crate::daemon::server::make_router(state.clone(), 8488);
         let request = Request::builder()
             .method(Method::POST)
             .uri(format!("/p/{encoded_project}{INDEXING_REFRESH_PATH}"))
@@ -1527,8 +1935,18 @@ mod tests {
 
         let (_dir, state, entry) = proxy_harness().await;
         let (_still_open, body) = Body::channel();
+        let identity = refact_lsp::http::multiuser::resolve(
+            state.accounts.clone(),
+            Some("127.0.0.1:4567".parse().unwrap()),
+            &HeaderMap::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(identity.mode, MultiUserMode::Off);
         let request = Request::builder()
             .method(Method::POST)
+            .extension(identity)
             .uri(format!("/p/{}{INDEXING_REFRESH_PATH}", entry.id))
             .body(body)
             .unwrap();

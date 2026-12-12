@@ -1,4 +1,5 @@
 import { createSelector, createSlice, PayloadAction } from "@reduxjs/toolkit";
+import { accountChanged } from "../../services/refact/eventBus/account";
 import { adoptFreshChat } from "../Chat/Thread/draftSettings";
 import {
   closeLeaf,
@@ -2759,6 +2760,7 @@ export const workspaceSlice = createSlice({
     },
   },
   extraReducers: (builder) => {
+    builder.addCase(accountChanged, () => initialState);
     builder.addCase(
       adoptFreshChat,
       (state, { payload: { draftId, chatId } }) => {

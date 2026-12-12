@@ -1,3 +1,4 @@
+import { useDashboardAccess } from "../useDashboardAccess";
 import { useEffect, useMemo, useState } from "react";
 
 import { useAppDispatch } from "../../../hooks";
@@ -55,6 +56,7 @@ function readWizardDone(): boolean {
 }
 
 export function HomePage() {
+  const { manageHostRuntime } = useDashboardAccess();
   const dispatch = useAppDispatch();
   const [wizardDone, setWizardDone] = useState(readWizardDone);
   const [setupRequested, setSetupRequested] = useState(false);
@@ -169,7 +171,7 @@ export function HomePage() {
         </div>
       </header>
 
-      {!isLoading && !wizardDone ? (
+      {manageHostRuntime && !isLoading && !wizardDone ? (
         <FirstRunWizard
           hasChats={chats.length > 0}
           onDone={() => persistWizardDone(true)}
@@ -198,10 +200,12 @@ export function HomePage() {
             onNavigate={navigate}
           />
           <QuickActions
-            onAddProject={() => setAddProjectOpen(true)}
+            onAddProject={
+              manageHostRuntime ? () => setAddProjectOpen(true) : undefined
+            }
             onNavigate={navigate}
             onSetup={openSetup}
-            setupAvailable={wizardDone}
+            setupAvailable={manageHostRuntime && wizardDone}
           />
         </div>
       </div>
@@ -211,7 +215,7 @@ export function HomePage() {
         onOpenChange={setAddProjectOpen}
         onOpening={() => undefined}
         onProjectOpened={handleProjectOpened}
-        open={addProjectOpen}
+        open={manageHostRuntime && addProjectOpen}
       />
     </section>
   );

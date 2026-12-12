@@ -7,6 +7,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use notify::event::{EventKind, ModifyKind};
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
+use refact_lsp::http::resource_guard::workspace::safe_relative;
 use refact_runtime_api::event_bus::{ErrorCode, Scope, Topic, TopicKey};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -121,12 +122,28 @@ fn decode<T: serde::de::DeserializeOwned + Serialize>(
 fn selection(key: &TopicKey) -> Option<Selection> {
     let Scope::Project {
         chat_id: None,
-        resource_id: None,
+        resource_id,
         variant,
         ..
     } = &key.scope
     else {
         return None;
+    };
+    if let Some(id) = resource_id {
+        if !matches!(key.topic, Topic::WorkspaceFiles | Topic::WorkspaceGit)
+            || crate::chat::types::ChatOwnerId::parse(id).is_none()
+        {
+            return None;
+        }
+    }
+    let member = resource_id.is_some();
+    let allowed_root = |raw: &str| {
+        absolute_path(raw)
+            && (!member
+                || Path::new(raw).components().all(|part| match part {
+                    Component::Normal(name) => safe_relative(Path::new(name)),
+                    _ => true,
+                }))
     };
     let bounded = |variant: &str| variant.len() <= keyed::MAX_VARIANT_BYTES;
     let variant = variant.as_deref();
@@ -137,7 +154,7 @@ fn selection(key: &TopicKey) -> Option<Selection> {
         (Topic::WorkspaceFiles, None) => Some(Selection::Tree(Default::default())),
         (Topic::WorkspaceFiles, Some(variant)) => {
             decode(variant, "tree", |q: &files::TreeQuery| {
-                optional_absolute(&q.path)
+                q.path.as_deref().is_none_or(allowed_root)
                     && q.max_entries
                         .is_none_or(|limit| (1..=5_000).contains(&limit))
             })
@@ -145,7 +162,7 @@ fn selection(key: &TopicKey) -> Option<Selection> {
             .or_else(|| {
                 decode(variant, "search", |q: &files_search::SearchQuery| {
                     q.q.chars().count() <= 256
-                        && optional_absolute(&q.root)
+                        && q.root.as_deref().is_none_or(allowed_root)
                         && q.limit.is_none_or(|limit| (1..=1000).contains(&limit))
                 })
                 .map(Selection::Search)
@@ -155,16 +172,17 @@ fn selection(key: &TopicKey) -> Option<Selection> {
         (Topic::WorkspaceGit, Some(variant)) => decode(variant, "status", |q: &StatusQuery| {
             !q.roots.is_empty()
                 && q.roots.len() <= 16
-                && q.roots.iter().all(|root| absolute_path(root))
+                && q.roots.iter().all(|root| allowed_root(root))
         })
         .map(|q| Selection::Status(q.roots))
         .or_else(|| {
             decode(variant, "diff", |q: &git_read::DiffQuery| {
-                optional_absolute(&q.root)
+                q.root.as_deref().is_none_or(allowed_root)
                     && q.paths.len() <= 32
                     && (!q.staged || !q.against_head)
                     && q.paths.iter().all(|raw| {
-                        !raw.contains('\0')
+                        (!member || safe_relative(Path::new(raw)))
+                            && !raw.contains('\0')
                             && Path::new(raw)
                                 .components()
                                 .all(|part| matches!(part, Component::Normal(_)))
@@ -175,7 +193,7 @@ fn selection(key: &TopicKey) -> Option<Selection> {
         })
         .or_else(|| {
             decode(variant, "branches", |q: &BranchesQuery| {
-                optional_absolute(&q.root)
+                q.root.as_deref().is_none_or(allowed_root)
             })
             .map(Selection::Branches)
         }),
@@ -299,10 +317,11 @@ async fn compute(gcx: Arc<GlobalContext>, key: TopicKey) -> Projection {
     let Some(selection) = selection(&key) else {
         return Projection::Revoked;
     };
+    let member = keyed::resource_id(&key).is_some();
     let worktree_root = match selection {
         Selection::Tree(q) => {
             return response(
-                files::project_files_tree(gcx, q)
+                files::project_files_tree(gcx, q, member)
                     .await
                     .map_err(|err| err.status_code),
                 false,
@@ -310,19 +329,29 @@ async fn compute(gcx: Arc<GlobalContext>, key: TopicKey) -> Projection {
         }
         Selection::Search(q) => {
             return response(
-                files_search::project_files_search(gcx, q)
+                files_search::project_files_search(gcx, q, member)
                     .await
                     .map_err(|err| err.status_code),
                 false,
             )
         }
         Selection::Status(roots) => {
-            return response(git_read::project_git_status(gcx, roots).await, true)
+            return response(git_read::project_git_status(gcx, roots, member).await, true)
         }
         Selection::Branches(q) => {
-            return response(git_read::project_git_branches(gcx, q.root).await, true)
+            return response(
+                git_read::project_git_branches(gcx, q.root, member).await,
+                true,
+            )
         }
-        Selection::Diff(q) => return response(git_read::project_git_diff(gcx, q).await, true),
+        Selection::Diff(q) => {
+            let result = if member {
+                git_read::project_member_git_diff(gcx, q).await
+            } else {
+                git_read::project_git_diff(gcx, q).await
+            };
+            return response(result, true);
+        }
         Selection::WorktreeList(ref q) => &q.source_workspace_root,
         Selection::WorktreeDetail(ref q) => &q.source_workspace_root,
         Selection::WorktreeDiff(ref q) => &q.source_workspace_root,
@@ -745,6 +774,279 @@ mod tests {
     fn key(gcx: &GlobalContext, topic: Topic, kind: &str, query: &impl Serialize) -> TopicKey {
         let variant = keyed::encode_variant(kind, query).expect("bounded fixture variant");
         keyed::scoped_key(gcx, topic, None, None, Some(&variant))
+    }
+
+    const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
+
+    fn scoped(gcx: &GlobalContext, key: &TopicKey) -> TopicKey {
+        keyed::scoped_key(gcx, key.topic, None, Some(ACCOUNT), keyed::variant(key))
+    }
+
+    async fn projected(gcx: &Arc<GlobalContext>, key: &TopicKey) -> Value {
+        crate::event_bus::validate_project_key(key, crate::event_bus::project_id(gcx)).unwrap();
+        let Projection::Snapshot(payload) = compute(gcx.clone(), key.clone()).await else {
+            panic!("no workspace snapshot for {key:?}");
+        };
+        payload
+    }
+
+    #[tokio::test]
+    async fn member_projection_files_and_git_are_independent_of_privileged_snapshots() {
+        let (_tmp, root, gcx) = setup().await;
+        let root_name = root.to_string_lossy().into_owned();
+        std::fs::create_dir_all(root.join("src/.refact")).unwrap();
+        for (path, data) in [
+            ("src/.refact/private.txt", "withheld staged"),
+            ("src/.refact/untracked.txt", "withheld untracked"),
+            ("src/public.txt", "public staged"),
+            ("src/next.txt", "public untracked"),
+        ] {
+            std::fs::write(root.join(path), data).unwrap();
+        }
+        {
+            let repo = git2::Repository::open(&root).unwrap();
+            let mut index = repo.index().unwrap();
+            index
+                .add_path(Path::new("src/.refact/private.txt"))
+                .unwrap();
+            index.add_path(Path::new("src/public.txt")).unwrap();
+            index.write().unwrap();
+        }
+        crate::file_index::build_blocking(
+            &gcx.file_index,
+            std::slice::from_ref(&root),
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        let files = super::super::project_key(&gcx, Topic::WorkspaceFiles);
+        let roots = projected(&gcx, &scoped(&gcx, &files)).await;
+        assert_eq!(roots["entries"][0]["path"], root_name);
+        let tree = key(
+            &gcx,
+            Topic::WorkspaceFiles,
+            "tree",
+            &files::TreeQuery {
+                path: Some(root.join("src").to_string_lossy().into_owned()),
+                max_entries: Some(2),
+            },
+        );
+        let search = key(
+            &gcx,
+            Topic::WorkspaceFiles,
+            "search",
+            &files_search::SearchQuery {
+                q: ".txt".into(),
+                root: Some(root_name.clone()),
+                show_ignored: true,
+                ..Default::default()
+            },
+        );
+        for query in [tree, search] {
+            let data = projected(&gcx, &scoped(&gcx, &query)).await;
+            let names: Vec<_> = data["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["next.txt", "public.txt"]);
+            assert_eq!(data["truncated"], false);
+        }
+        let status = super::super::project_key(&gcx, Topic::WorkspaceGit);
+        let explicit = key(
+            &gcx,
+            Topic::WorkspaceGit,
+            "status",
+            &StatusQuery {
+                roots: vec![root_name.clone()],
+            },
+        );
+        start_producers(&gcx);
+        let mut privileged = listener(&gcx, std::slice::from_ref(&status)).await;
+        let raw = snapshot(&mut privileged, &status, |_| true).await;
+        assert!(raw.to_string().contains(".refact"));
+        for query in [status, explicit] {
+            let scoped = scoped(&gcx, &query);
+            let mut member = listener(&gcx, std::slice::from_ref(&scoped)).await;
+            let data = snapshot(&mut member, &scoped, |_| true).await;
+            let repo = &data["roots"][0];
+            assert_eq!(repo["root"], root_name);
+            assert_eq!(repo["staged"][0]["relative_path"], "src/public.txt");
+            assert_eq!(repo["untracked"][0]["relative_path"], "src/next.txt");
+            assert!(!data.to_string().contains(".refact"));
+        }
+        for (staged, against_head, expected) in [
+            (true, false, "+public staged"),
+            (false, false, "+public untracked"),
+            (false, true, "+public staged"),
+        ] {
+            let diff = key(
+                &gcx,
+                Topic::WorkspaceGit,
+                "diff",
+                &git_read::DiffQuery {
+                    root: Some(root_name.clone()),
+                    paths: vec![],
+                    staged,
+                    against_head,
+                },
+            );
+            let raw = projected(&gcx, &diff).await;
+            assert!(raw["roots"][0]["patch"]
+                .as_str()
+                .unwrap()
+                .contains("withheld"));
+            let data = projected(&gcx, &scoped(&gcx, &diff)).await;
+            let patch = data["roots"][0]["patch"].as_str().unwrap();
+            assert!(patch.contains(expected), "{patch}");
+            assert!(
+                !patch.contains("withheld") && !patch.contains(".refact"),
+                "{patch}"
+            );
+        }
+        let diff = key(
+            &gcx,
+            Topic::WorkspaceGit,
+            "diff",
+            &git_read::DiffQuery {
+                paths: vec!["src/next.txt".into()],
+                ..Default::default()
+            },
+        );
+        let data = projected(&gcx, &scoped(&gcx, &diff)).await;
+        assert!(data["roots"][0]["file_identities"]["src/next.txt"]["worktree"].is_string());
+        let branches = key(
+            &gcx,
+            Topic::WorkspaceGit,
+            "branches",
+            &BranchesQuery {
+                root: Some(root_name.clone()),
+            },
+        );
+        assert_eq!(
+            projected(&gcx, &scoped(&gcx, &branches)).await["roots"][0]["root"],
+            root_name
+        );
+        gcx.client_state.cancellation().cancel();
+    }
+
+    #[tokio::test]
+    async fn member_projection_refuses_hidden_escaped_and_unverified_selectors() {
+        let (tmp, root, gcx) = setup().await;
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let hidden = root.join(".refact");
+        std::fs::create_dir(&hidden).unwrap();
+        for topic in [Topic::WorkspaceFiles, Topic::WorkspaceGit] {
+            for id in ["bad", "0123456789ABCDEF0123456789ABCDEF"] {
+                let malformed = keyed::scoped_key(&gcx, topic, None, Some(id), None);
+                assert_eq!(validate(&malformed), Err(ErrorCode::InvalidScope));
+                assert!(matches!(
+                    compute(gcx.clone(), malformed).await,
+                    Projection::Revoked
+                ));
+            }
+        }
+        let worktrees =
+            keyed::scoped_key(&gcx, Topic::WorkspaceWorktrees, None, Some(ACCOUNT), None);
+        assert_eq!(validate(&worktrees), Err(ErrorCode::InvalidScope));
+        let tree = |path: &Path| {
+            key(
+                &gcx,
+                Topic::WorkspaceFiles,
+                "tree",
+                &files::TreeQuery {
+                    path: Some(path.to_string_lossy().into_owned()),
+                    max_entries: None,
+                },
+            )
+        };
+        assert!(validate(&tree(&hidden)).is_ok());
+        assert_eq!(
+            validate(&scoped(&gcx, &tree(&hidden))),
+            Err(ErrorCode::InvalidScope)
+        );
+        let diff = |path: &str| {
+            key(
+                &gcx,
+                Topic::WorkspaceGit,
+                "diff",
+                &git_read::DiffQuery {
+                    paths: vec![path.into()],
+                    ..Default::default()
+                },
+            )
+        };
+        for name in [
+            ".refact/private",
+            "nested/.REFACT/private",
+            ".git/config",
+            "../outside",
+            "nested\\.refact\\private",
+        ] {
+            assert_eq!(
+                validate(&scoped(&gcx, &diff(name))),
+                Err(ErrorCode::InvalidScope)
+            );
+        }
+        let outside_root = outside.to_string_lossy().into_owned();
+        for query in [
+            tree(&outside),
+            key(
+                &gcx,
+                Topic::WorkspaceFiles,
+                "search",
+                &files_search::SearchQuery {
+                    root: Some(outside_root.clone()),
+                    ..Default::default()
+                },
+            ),
+            key(
+                &gcx,
+                Topic::WorkspaceGit,
+                "branches",
+                &BranchesQuery {
+                    root: Some(outside_root.clone()),
+                },
+            ),
+            key(
+                &gcx,
+                Topic::WorkspaceGit,
+                "status",
+                &StatusQuery {
+                    roots: vec![root.to_string_lossy().into_owned(), outside_root.clone()],
+                },
+            ),
+            key(
+                &gcx,
+                Topic::WorkspaceGit,
+                "diff",
+                &git_read::DiffQuery {
+                    root: Some(outside_root),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            assert!(matches!(
+                compute(gcx.clone(), scoped(&gcx, &query)).await,
+                Projection::Revoked
+            ));
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+            std::os::unix::fs::symlink(&hidden, root.join("alias")).unwrap();
+            for query in [
+                tree(&root.join("link")),
+                tree(&root.join("alias")),
+                diff("link/doc"),
+                diff("alias"),
+            ] {
+                assert!(matches!(
+                    compute(gcx.clone(), scoped(&gcx, &query)).await,
+                    Projection::Revoked
+                ));
+            }
+        }
     }
 
     async fn listener(gcx: &GlobalContext, keys: &[TopicKey]) -> Connection {

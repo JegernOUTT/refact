@@ -9,9 +9,10 @@ use axum::Json;
 use refact_chat_api::{ChatEvent, ChatMessage};
 use crate::call_validation::{ChatUsage, MeteringUsd};
 use refact_core::active_context::{active_context_mutable_start, ActiveContextError};
+use refact_core::string_utils::{bounded_redaction_window, redact_sensitive};
 use refact_runtime_api::event_bus::MAX_RECORD_BYTES;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, value::RawValue, Value};
+use serde_json::{json, value::RawValue, Map, Value};
 use tokio::sync::Mutex;
 
 use crate::app_state::AppState;
@@ -29,6 +30,11 @@ const PAGE_BYTES: usize = LIVE_PAYLOAD_BYTES;
 const SUMMARY_FIELD_BYTES: usize = 1024;
 const PYTHON_SUMMARY_BYTES: usize = 10 * 1024;
 const PYTHON_PREVIEW_BYTES: usize = 256;
+const PYTHON_SUMMARY_CALLS: usize = 3;
+const PYTHON_CALL_HEADER_BYTES: usize = 512;
+const PYTHON_DIALOG_SCAN_CALLS: usize = 200;
+const PYTHON_NATIVE_INPUT_BYTES: usize = 64 * 1024;
+const DIALOG_TEXT_BYTES: usize = 768;
 const MESSAGE_ID_BYTES: usize = 1024;
 const LIVE_PAYLOAD_BYTES: usize = MAX_RECORD_BYTES - 2048;
 const CHECKPOINT_METADATA_BYTES: usize = 1024 * 1024;
@@ -65,19 +71,197 @@ fn bounded_message(message: &ChatMessage, limit: usize) -> (usize, Cow<'_, ChatM
     (size, Cow::Owned(summary))
 }
 
-fn short_python_preview(value: &Value) -> Value {
-    let text = value.as_str().unwrap_or_default();
-    let mut end = text.len().min(PYTHON_PREVIEW_BYTES);
+fn wire_text_prefix(text: &str, bytes: usize) -> &str {
+    let mut end = text.len().min(bytes);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    while wire_size(&&text[..end], PYTHON_PREVIEW_BYTES + 2).is_none() {
+    while wire_size(&&text[..end], bytes + 2).is_none() {
         end -= 1;
         while !text.is_char_boundary(end) {
             end -= 1;
         }
     }
-    Value::String(text[..end].to_owned())
+    &text[..end]
+}
+
+fn dialog_text_preview(text: &str) -> Option<String> {
+    let (window, omitted) = bounded_redaction_window(text, 4 * 1024);
+    let safe = redact_sensitive(window);
+    let prefix = wire_text_prefix(&safe, DIALOG_TEXT_BYTES - '…'.len_utf8());
+    if prefix.trim().is_empty() {
+        return None;
+    }
+    let mut text = prefix.to_owned();
+    if omitted || prefix.len() < safe.len() {
+        text.push('…');
+    }
+    Some(text)
+}
+
+// Preserve identity and refusal fields verbatim, or omit the projection. In
+// particular, never trim a call ID or drop a mismatching receipt destination.
+fn dialog_fields(source: &Map<String, Value>, keys: &[&str]) -> Option<Map<String, Value>> {
+    let mut projected = Map::new();
+    for &key in keys {
+        if let Some(value) = source.get(key) {
+            wire_size(value, SUMMARY_FIELD_BYTES)?;
+            projected.insert(key.into(), value.clone());
+        }
+    }
+    Some(projected)
+}
+
+fn correlated_receipt(receipt: &Value, call: &Value) -> bool {
+    // The GUI compares JSON numbers, so a malformed duplicate written as 1.0
+    // must still make a receipt written as 1 ambiguous.
+    call["seq"]
+        .as_f64()
+        .is_some_and(|seq| receipt["seq"].as_f64() == Some(seq))
+        && call["call_id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty() && receipt["call_id"].as_str() == Some(id))
+}
+
+fn native_dialog_summary(call: &Value) -> Option<Value> {
+    let tool = call["tool"].as_str()?;
+    let (identity_keys, body_key): (&[&str], Option<&str>) = match tool {
+        "subagent" => (&["action"], Some("task")),
+        "agent_message" => (&["to", "expects_reply", "reply_to"], Some("text")),
+        "agent_result" => (&["agent_id"], None),
+        _ => return None,
+    };
+    let native = call.get("native")?.as_object()?;
+    let failed = native.get("tool_failed")?;
+    if native.get("name")?.as_str()? != tool
+        || native.get("tool_call_id")?.as_str()? != call["call_id"].as_str()?
+        || !(failed.is_null() || failed.as_bool() == Some(false))
+    {
+        return None;
+    }
+    let arguments = native.get("arguments")?.as_str()?;
+    if arguments.len() > PYTHON_NATIVE_INPUT_BYTES {
+        return None;
+    }
+    let arguments: Value = serde_json::from_str(arguments).ok()?;
+    let mut args = dialog_fields(arguments.as_object()?, identity_keys)?;
+    let extra = native.get("extra")?;
+    if (!extra.is_null() && !extra.is_object()) || extra.get("delivery_receipts").is_some() {
+        return None;
+    }
+    let content = native.get("content")?.as_str()?;
+    let (content, projected_extra) = if let Some(body_key) = body_key {
+        let receipt = extra.get("delivery_receipt")?;
+        if receipt["kind"].as_str()? != tool || !correlated_receipt(receipt, call) {
+            return None;
+        }
+        let mut projected_extra = if tool == "subagent" {
+            if arguments["action"] == "preview" || extra["preview"] == true {
+                return None;
+            }
+            dialog_fields(
+                extra.as_object()?,
+                &[
+                    "background_agent_id",
+                    "background_agent_parent_chat_id",
+                    "background_agent_kind",
+                    "background_agent_status",
+                    "child_chat_id",
+                    "preview",
+                ],
+            )?
+        } else {
+            Map::new()
+        };
+        projected_extra.insert(
+            "delivery_receipt".into(),
+            Value::Object(dialog_fields(
+                receipt.as_object()?,
+                &[
+                    "call_id",
+                    "seq",
+                    "kind",
+                    "outcome",
+                    "route",
+                    "to",
+                    "question_id",
+                    "accepted",
+                    "delivery_id",
+                    "followup_stored",
+                    "ttl_secs",
+                ],
+            )?),
+        );
+        let body = dialog_text_preview(arguments.get(body_key)?.as_str()?)?;
+        args.insert(body_key.into(), Value::String(body));
+        (String::new(), projected_extra)
+    } else {
+        // agent_result has no receipt; its dedicated native response is already
+        // the GUI's result evidence. Keep its intact metadata header and a body
+        // preview, never script stdout or an arbitrary tool's output.
+        if extra.get("delivery_receipt").is_some() || content.len() > PYTHON_NATIVE_INPUT_BYTES {
+            return None;
+        }
+        let (header, body) = content.split_once("\n\n")?;
+        if !header.starts_with("# Agent Result: ") {
+            return None;
+        }
+        wire_size(&header, SUMMARY_FIELD_BYTES)?;
+        let agent_id = args.get("agent_id")?.as_str()?.trim();
+        if agent_id.is_empty()
+            || header
+                .lines()
+                .find_map(|line| line.strip_prefix("- Agent ID: "))
+                .map(str::trim)
+                != Some(agent_id)
+        {
+            return None;
+        }
+        // Keep the GUI's identity/status evidence intact, or defer this result.
+        if redact_sensitive(header) != header {
+            return None;
+        }
+        let body = dialog_text_preview(body)?;
+        (format!("{header}\n\n{body}"), Map::new())
+    };
+    Some(json!({
+        "tool_call_id": call["call_id"], "name": tool,
+        "arguments": Value::Object(args).to_string(), "content": content,
+        "extra": projected_extra, "tool_failed": failed,
+    }))
+}
+
+fn outer_mail_summary(call: &Value, receipts: &[Value]) -> Option<Value> {
+    let mut matched = receipts
+        .iter()
+        .filter(|receipt| correlated_receipt(receipt, call));
+    let receipt = matched.next()?;
+    if matched.next().is_some() || receipt["kind"] != "chat_mail" {
+        return None;
+    }
+    match (call["tool"].as_str()?, receipt["mail_kind"].as_str()?) {
+        ("engine.chats.mail", "assignment" | "request" | "note")
+        | ("engine.chats.reply", "reply")
+        | ("engine.chats.withdraw", "withdrawn")
+        | ("engine.chats.goal_control", "branch") => {}
+        _ => return None,
+    }
+    let mut projection = dialog_fields(
+        receipt.as_object()?,
+        &[
+            "call_id",
+            "seq",
+            "kind",
+            "mail_kind",
+            "outcome",
+            "delivery_id",
+            "route",
+            "to",
+        ],
+    )?;
+    let text = dialog_text_preview(receipt.get("text")?.as_str()?)?;
+    projection.insert("text".into(), Value::String(text));
+    Some(Value::Object(projection))
 }
 
 fn python_call_summary(value: &Value) -> Option<Value> {
@@ -96,12 +280,24 @@ fn python_call_summary(value: &Value) -> Option<Value> {
     summary.insert("summary".into(), Value::String(String::new()));
     summary.insert("diffs".into(), Value::Array(Vec::new()));
     let summary = Value::Object(summary);
-    wire_size(&summary, 512)?;
+    wire_size(&summary, PYTHON_CALL_HEADER_BYTES)?;
     Some(summary)
 }
 
-fn python_run_summary(python: &Value) -> Option<Value> {
-    let source = python.as_object()?;
+fn python_mail_receipts(extra: &Map<String, Value>) -> &[Value] {
+    match (
+        extra.get("delivery_receipt"),
+        extra.get("delivery_receipts"),
+    ) {
+        (Some(one), None) => std::slice::from_ref(one),
+        (None, Some(Value::Array(many))) if many.len() <= PYTHON_DIALOG_SCAN_CALLS => many,
+        _ => &[],
+    }
+}
+
+// Return only the receipts for selected calls; their bytes share the run budget.
+fn python_run_summary(extra: &Map<String, Value>) -> Option<(Value, Vec<Value>)> {
+    let source = extra.get("python")?.as_object()?;
     if source.get("schema")?.as_u64()? != 1 {
         return None;
     }
@@ -120,14 +316,12 @@ fn python_run_summary(python: &Value) -> Option<Value> {
         }
     }
     for field in ["stdout_preview", "result_preview"] {
-        summary.insert(field.into(), short_python_preview(source.get(field)?));
+        let text = source.get(field)?.as_str().unwrap_or_default();
+        summary.insert(
+            field.into(),
+            json!(wire_text_prefix(text, PYTHON_PREVIEW_BYTES)),
+        );
     }
-    let calls: Vec<_> = source.get("calls")?.as_array()?.iter().take(3).filter_map(python_call_summary).collect();
-    summary.insert("calls_truncated".into(), json!(
-        source.get("calls_truncated").and_then(Value::as_bool).unwrap_or(false)
-            || source.get("calls_total").and_then(Value::as_u64).unwrap_or(0) > calls.len() as u64
-    ));
-    summary.insert("calls".into(), Value::Array(calls));
     for field in ["files_read", "files_written", "artifacts"] {
         summary.insert(field.into(), Value::Array(Vec::new()));
     }
@@ -150,9 +344,83 @@ fn python_run_summary(python: &Value) -> Option<Value> {
         })
     };
     summary.insert("error".into(), error);
+
+    let records = source.get("calls")?.as_array()?;
+    let mail = python_mail_receipts(extra);
+    let mut calls = Vec::new();
+    let mut receipts = Vec::new();
+    // Keep the existing three slots. Prefer visible dialogs to generic headers;
+    // reserve room for all three base calls, their enclosing keys and separators.
+    let mut remaining = PYTHON_SUMMARY_BYTES
+        .saturating_sub(wire_size(&summary, PYTHON_SUMMARY_BYTES)?)
+        .saturating_sub(PYTHON_SUMMARY_CALLS * (PYTHON_CALL_HEADER_BYTES + 1) + 80);
+    for (index, call) in records.iter().enumerate().take(PYTHON_DIALOG_SCAN_CALLS) {
+        if call["status"] != "ok"
+            || matches!(call["approval"].as_str(), Some("denied" | "cancelled"))
+        {
+            continue;
+        }
+        let Some(mut header) = python_call_summary(call) else {
+            continue;
+        };
+        let outer = call["tool"]
+            .as_str()
+            .is_some_and(|tool| tool.starts_with("engine.chats."));
+        let projection = if outer {
+            outer_mail_summary(call, mail)
+        } else {
+            native_dialog_summary(call)
+        };
+        let Some(projection) = projection else {
+            continue;
+        };
+        let Some(size) = wire_size(&projection, remaining.saturating_sub(16)) else {
+            continue;
+        };
+        remaining -= size + 16;
+        if outer {
+            receipts.push(projection);
+        } else {
+            header["native"] = projection;
+        }
+        calls.push((index, header));
+        if calls.len() == PYTHON_SUMMARY_CALLS {
+            break;
+        }
+    }
+    for (index, call) in records.iter().enumerate().take(PYTHON_SUMMARY_CALLS) {
+        if calls.len() == PYTHON_SUMMARY_CALLS {
+            break;
+        }
+        if !calls.iter().any(|(existing, _)| *existing == index) {
+            if let Some(header) = python_call_summary(call) {
+                calls.push((index, header));
+            }
+        }
+    }
+    calls.sort_unstable_by_key(|(index, _)| *index);
+    summary.insert(
+        "calls_truncated".into(),
+        json!(
+            source
+                .get("calls_truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || records.len() > calls.len()
+                || source
+                    .get("calls_total")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    > calls.len() as u64
+        ),
+    );
+    summary.insert(
+        "calls".into(),
+        Value::Array(calls.into_iter().map(|(_, call)| call).collect()),
+    );
     let summary = Value::Object(summary);
     wire_size(&summary, PYTHON_SUMMARY_BYTES)?;
-    Some(summary)
+    Some((summary, receipts))
 }
 
 fn summarize_message(message: &ChatMessage) -> (usize, ChatMessage) {
@@ -172,8 +440,16 @@ fn summarize_message(message: &ChatMessage) -> (usize, ChatMessage) {
         usage: message.usage.clone(),
         ..Default::default()
     };
-    summary.extra.insert("deferred_output".into(), Value::Bool(true));
-    for field in ["tool_job_result", "delivery", "_ui_only", "goal_completion"] {
+    summary
+        .extra
+        .insert("deferred_output".into(), Value::Bool(true));
+    for field in [
+        "tool_job_result",
+        "delivery",
+        "_ui_only",
+        "goal_completion",
+        "author",
+    ] {
         if let Some(value) = message.extra.get(field) {
             if wire_size(value, SUMMARY_FIELD_BYTES).is_some() {
                 summary.extra.insert(field.into(), value.clone());
@@ -181,8 +457,37 @@ fn summarize_message(message: &ChatMessage) -> (usize, ChatMessage) {
         }
     }
     if message.role == "tool" {
-        if let Some(python) = message.extra.get("python").and_then(python_run_summary) {
+        if let Some((python, mut receipts)) = python_run_summary(&message.extra) {
             summary.extra.insert("python".into(), python);
+            if receipts.len() == 1 {
+                summary
+                    .extra
+                    .insert("delivery_receipt".into(), receipts.pop().unwrap());
+            } else if !receipts.is_empty() {
+                summary
+                    .extra
+                    .insert("delivery_receipts".into(), Value::Array(receipts));
+            }
+        }
+    }
+    if matches!(message.role.as_str(), "event" | "user") {
+        if let Some(route) = message
+            .extra
+            .get("route")
+            .filter(|route| wire_size(route, SUMMARY_FIELD_BYTES).is_some())
+        {
+            summary.extra.insert("route".into(), route.clone());
+        }
+    } else if message.role == "assistant" {
+        if let Some(receipt) = message.extra.get("delivery_receipt").filter(|receipt| {
+            receipt["kind"] == "subagent_finished"
+                && receipt["outcome"] == "recorded"
+                && receipt["route"]["kind"] == "subagent_finished"
+                && wire_size(receipt, SUMMARY_FIELD_BYTES).is_some()
+        }) {
+            summary
+                .extra
+                .insert("delivery_receipt".into(), receipt.clone());
         }
     }
     if let Some(calls) = &message.tool_calls {
@@ -995,6 +1300,7 @@ mod tests {
         chat.work_project_root = Some(root_path);
         chat.add_message(ChatMessage::new("user".into(), "previous".into()));
         chat.command_queue.push_back(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "queued-fixture".into(),
@@ -1193,6 +1499,256 @@ mod tests {
         assert_eq!(python["calls"][0]["diffs"], json!([]));
         assert!(wire_size(python, PYTHON_SUMMARY_BYTES).is_some());
         assert_eq!(chat.messages[1].extra["python"]["stdout_preview"].as_str().unwrap().len(), 32 * 1024);
+    }
+
+    fn dialog_call(seq: u32, tool: &str) -> Value {
+        json!({
+            "seq": seq, "call_id": format!("py_run-1_{seq}"), "tool": tool,
+            "status": "ok", "started_at_ms": 2, "duration_ms": 1, "approval": "not_needed",
+            "args_preview": "private nested arguments", "summary": "raw nested summary",
+            "diffs": [{"file_name": "private-file"}],
+        })
+    }
+
+    fn attach_native(call: &mut Value, args: Value, content: &str, extra: Value) {
+        call["native"] = json!({
+            "tool_call_id": call["call_id"], "name": call["tool"],
+            "arguments": args.to_string(), "content": content, "extra": extra, "tool_failed": false,
+        });
+    }
+
+    fn compact_dialog_page(calls: Vec<Value>, receipts: Map<String, Value>) -> Value {
+        let mut invocation = ChatMessage::new("assistant".into(), String::new());
+        invocation.tool_calls = Some(serde_json::from_value(json!([{
+            "id": "python-call", "type": "function", "function": {"name": "python", "arguments": "{}"},
+        }])).unwrap());
+        let raw = "private raw output ".repeat(2048);
+        let mut result = ChatMessage::new("tool".into(), raw);
+        result.tool_call_id = "python-call".into();
+        result.extra = receipts;
+        result.extra.insert(
+            "python".into(),
+            json!({
+                "schema": 1, "run_id": "run-1", "status": "completed", "background": false,
+                "started_at_ms": 1, "finished_at_ms": 2, "workspace_dir": "/project",
+                "run_dir": "/project/run-1", "description": "Palette review",
+                "calls_total": calls.len(), "calls": calls, "calls_truncated": false,
+                "stdout_preview": "shown preview", "stdout_bytes": 20,
+                "result_preview": "", "result_bytes": 0, "error": null,
+                "files_read": [], "files_written": [], "artifacts": [],
+                "state": {"restored": false, "persisted": true, "bytes": 0, "reset_reason": null},
+            }),
+        );
+        let mut history = vec![invocation, result];
+        history
+            .extend((0..WINDOW_ROWS - 1).map(|_| ChatMessage::new("user".into(), "later".into())));
+        let old_end = old_history_end(&history);
+        assert!(old_end > 1);
+        assert!(wire_size(&history[1], OLD_TOOL_ROW_BYTES).is_none());
+
+        let (start, messages) = encode_page_rows(2, &history[..2], old_end);
+        assert_eq!(start, 0);
+        assert_eq!(messages.len(), 2);
+        assert!(messages[1].get().len() <= OLD_TOOL_ROW_BYTES);
+        let page = serde_json::to_value(Page {
+            start,
+            messages,
+            revision: "rev".into(),
+            usage_before: None,
+        })
+        .unwrap();
+        assert!(wire_size(&page, PAGE_BYTES).is_some());
+        let rows = page["messages"].as_array().unwrap();
+        assert_eq!(rows[0]["tool_calls"][0]["id"], rows[1]["tool_call_id"]);
+        assert_eq!(rows[1]["deferred_output"], true);
+        assert_eq!(rows[1]["content"], "");
+        rows[1].clone()
+    }
+
+    #[test]
+    fn compact_python_dialog_page_preserves_assignment_question_and_answer() {
+        let parent = json!({"chat_id": "parent", "alias": "Coordinator"});
+        let child = json!({"chat_id": "child", "alias": "Palette", "agent_id": "bgagent-palette"});
+        let mut launch = dialog_call(4, "subagent");
+        let assignment = json!({"kind": "subagent_brief", "from": parent, "to": child});
+        let launch_receipt = json!({
+            "kind": "subagent", "route": assignment, "to": child, "outcome": "queued", "accepted": true,
+            "seq": 4, "call_id": "py_run-1_4",
+        });
+        attach_native(
+            &mut launch,
+            json!({"task": "Check the palette.", "expected_result": "private launch parameters"}),
+            "raw spawn response",
+            json!({
+                "delivery_receipt": launch_receipt, "background_agent_id": "bgagent-palette",
+                "background_agent_parent_chat_id": "parent", "background_agent_kind": "subagent",
+                "background_agent_status": "queued", "child_chat_id": "child",
+            }),
+        );
+        let mut question = dialog_call(5, "agent_message");
+        let question_receipt = json!({
+            "kind": "agent_message", "outcome": "queued", "accepted": true, "ttl_secs": 60,
+            "delivery_id": "question-delivery", "question_id": "q1", "seq": 5, "call_id": "py_run-1_5",
+            "route": {"kind": "subagent_question", "from": child, "to": parent, "question_id": "q1"}, "to": parent,
+        });
+        attach_native(
+            &mut question,
+            json!({"to": "parent", "expects_reply": true, "text": "Which swatch should I use?"}),
+            "Question q1 sent to parent.",
+            json!({"delivery_receipt": question_receipt}),
+        );
+        let mut answer = dialog_call(6, "agent_message");
+        let answer_receipt = json!({
+            "kind": "agent_message", "outcome": "delivered", "accepted": true, "ttl_secs": 60,
+            "delivery_id": "answer-delivery", "seq": 6, "call_id": "py_run-1_6",
+            "route": {"kind": "agent_answer", "from": parent, "to": child, "question_id": "q1"}, "to": child,
+        });
+        let long_answer = format!(
+            "Use the cobalt swatch. password=do-not-inline {} end-of-answer",
+            "🎨\n".repeat(700)
+        );
+        attach_native(
+            &mut answer,
+            json!({"to": "bgagent-palette", "reply_to": "q1", "text": long_answer}),
+            "Message landed at the recipient's boundary.",
+            json!({"delivery_receipt": answer_receipt}),
+        );
+
+        let mut records = (1..=3)
+            .map(|seq| dialog_call(seq, "grep"))
+            .collect::<Vec<_>>();
+        records.extend([launch, question, answer]);
+        let compact = compact_dialog_page(records, Map::new());
+        let run = &compact["python"];
+        assert_eq!(run["calls_total"], 6);
+        assert_eq!(run["calls_truncated"], true);
+        let calls = run["calls"].as_array().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call["seq"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [4, 5, 6]
+        );
+        for (call, expected) in calls
+            .iter()
+            .zip([launch_receipt, question_receipt, answer_receipt])
+        {
+            let native = &call["native"];
+            assert_eq!(native["tool_call_id"], call["call_id"]);
+            assert_eq!(native["name"], call["tool"]);
+            assert_eq!(native["extra"]["delivery_receipt"], expected);
+            assert_eq!(native["content"], "");
+            assert_eq!(call["args_preview"], "");
+            assert_eq!(call["diffs"], json!([]));
+        }
+        let args = |i: usize| {
+            serde_json::from_str::<Value>(calls[i]["native"]["arguments"].as_str().unwrap())
+                .unwrap()
+        };
+        assert_eq!(args(0), json!({"task": "Check the palette."}));
+        assert_eq!(
+            args(1),
+            json!({"to": "parent", "expects_reply": true, "text": "Which swatch should I use?"})
+        );
+        let answer = args(2);
+        assert_eq!(answer["to"], "bgagent-palette");
+        assert_eq!(answer["reply_to"], "q1");
+        let preview = answer["text"].as_str().unwrap();
+        assert!(preview.starts_with("Use the cobalt swatch. password=[REDACTED]"));
+        assert!(preview.ends_with('…'));
+        assert!(wire_size(&preview, DIALOG_TEXT_BYTES + 2).is_some());
+        let serialized = compact.to_string();
+        for omitted in [
+            "private launch parameters",
+            "do-not-inline",
+            "end-of-answer",
+            "raw spawn response",
+            "private raw output",
+        ] {
+            assert!(!serialized.contains(omitted), "leaked {omitted}");
+        }
+    }
+
+    #[test]
+    fn compact_python_dialog_page_keeps_only_unambiguous_mail_and_native_results() {
+        let parent = json!({"chat_id": "parent", "alias": "Coordinator"});
+        let peer = json!({"chat_id": "peer", "alias": "Palette"});
+        let request = json!({
+            "kind": "chat_mail", "mail_kind": "request", "text": "Which swatch?", "delivery_id": "mail-2",
+            "outcome": "queued", "call_id": "py_run-1_2", "seq": 2, "to": peer,
+            "route": {"kind": "chat_mail", "from": parent, "to": peer, "question_id": "request-1", "status": "request"},
+        });
+        let reply = json!({
+            "kind": "chat_mail", "mail_kind": "reply", "text": "Use cobalt.", "delivery_id": "mail-3",
+            "outcome": "delivered", "call_id": "py_run-1_3", "seq": 3, "to": peer,
+            "route": {"kind": "chat_mail", "from": parent, "to": peer, "question_id": "request-2", "status": "answered"},
+        });
+        let mut forged = request.clone();
+        forged["call_id"] = json!("py_run-1_1");
+        forged["seq"] = json!(1);
+        let mut duplicate = forged.clone();
+        duplicate["seq"] = json!(1.0);
+        let mail_calls = || {
+            vec![
+                dialog_call(1, "engine.chats.mail"),
+                dialog_call(2, "engine.chats.mail"),
+                dialog_call(3, "engine.chats.reply"),
+            ]
+        };
+        let mut result = dialog_call(4, "agent_result");
+        let result_content = format!("# Agent Result: Palette check\n- Status: ✅ completed\n- Agent ID: bgagent-palette\n\nCobalt confirmed. {} hidden detail", "detail ".repeat(1000));
+        attach_native(
+            &mut result,
+            json!({"agent_id": "bgagent-palette", "include_details": true}),
+            &result_content,
+            Value::Null,
+        );
+
+        let mut calls = mail_calls();
+        calls.push(result.clone());
+        let receipts = Map::from_iter([(
+            "delivery_receipts".into(),
+            json!([forged, request, duplicate, reply]),
+        )]);
+        let compact = compact_dialog_page(calls, receipts);
+        assert_eq!(compact["delivery_receipts"], json!([request, reply]));
+        assert!(compact.get("delivery_receipt").is_none());
+        let calls = compact["python"]["calls"].as_array().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call["seq"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+        assert_eq!(
+            calls[2]["native"]["arguments"],
+            r#"{"agent_id":"bgagent-palette"}"#
+        );
+        let body = calls[2]["native"]["content"].as_str().unwrap();
+        assert!(body.starts_with("# Agent Result: Palette check\n- Status: ✅ completed\n- Agent ID: bgagent-palette\n\nCobalt confirmed."));
+        assert!(!body.contains("hidden detail"));
+
+        let one = Map::from_iter([("delivery_receipt".into(), request.clone())]);
+        let single = compact_dialog_page(vec![dialog_call(2, "engine.chats.mail")], one);
+        assert_eq!(single["delivery_receipt"], request);
+        assert!(single.get("delivery_receipts").is_none());
+
+        // A wrong native ID and competing outer shapes must not become successful previews.
+        result["native"]["tool_call_id"] = json!("some-other-call");
+        let conflicting = Map::from_iter([
+            ("delivery_receipt".into(), request.clone()),
+            ("delivery_receipts".into(), json!([request])),
+        ]);
+        let rejected = compact_dialog_page(
+            vec![dialog_call(2, "engine.chats.mail"), result],
+            conflicting,
+        );
+        assert_eq!(rejected["python"]["calls"][1]["seq"], 4);
+        assert!(rejected["python"]["calls"][1].get("native").is_none());
+        assert!(rejected.get("delivery_receipt").is_none());
+        assert!(rejected.get("delivery_receipts").is_none());
     }
 
     #[test]

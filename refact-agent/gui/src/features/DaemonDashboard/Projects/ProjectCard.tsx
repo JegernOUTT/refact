@@ -1,3 +1,4 @@
+import { useDashboardAccess } from "../useDashboardAccess";
 import { useState } from "react";
 import {
   ExternalLink,
@@ -53,6 +54,7 @@ function mutationError(error: unknown): string | null {
 }
 
 export function ProjectCard({ daemonBase, worker }: ProjectCardProps) {
+  const { manageHostRuntime } = useDashboardAccess();
   const dispatch = useAppDispatch();
   const [forgetOpen, setForgetOpen] = useState(false);
   const [restart, restartState] = useRestartProjectMutation();
@@ -223,14 +225,19 @@ export function ProjectCard({ daemonBase, worker }: ProjectCardProps) {
             >
               View logs
             </Menu.Item>
-            <Menu.Item onSelect={() => setForgetOpen(true)}>
-              Forget project…
-            </Menu.Item>
+            {manageHostRuntime && (
+              <Menu.Item onSelect={() => setForgetOpen(true)}>
+                Forget project…
+              </Menu.Item>
+            )}
           </Menu.Content>
         </Menu>
       </div>
 
-      <Dialog open={forgetOpen} onOpenChange={setForgetOpen}>
+      <Dialog
+        open={manageHostRuntime && forgetOpen}
+        onOpenChange={setForgetOpen}
+      >
         <Dialog.Content maxWidth="calc(var(--rf-space-6) * 12)">
           <Dialog.Title>Forget {worker.slug}?</Dialog.Title>
           <Dialog.Description>

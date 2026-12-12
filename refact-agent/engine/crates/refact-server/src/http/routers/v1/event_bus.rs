@@ -13,10 +13,13 @@ use refact_runtime_api::event_bus::{
     TopicKey, WireRecord, MAX_ACK_BYTES, MAX_CONTROL_BYTES, MAX_RECORD_BYTES,
 };
 
+use refact_lsp::http::multiuser::RequestIdentity;
+use refact_runtime_api::caller::{Caller, MultiUserMode};
+
 use crate::app_state::AppState;
 use crate::event_bus::hub::{Connection, Limits, Partition, Principal, BROKER_MAX_CONTROL_BYTES};
 use crate::event_bus::adapters::Admission;
-use crate::event_bus::{self, validate_project_key};
+use crate::event_bus::{self, stream_access, validate_project_key};
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -31,11 +34,14 @@ pub(crate) fn routes() -> Router<AppState> {
         )
 }
 
-pub(crate) fn response_for(connection: Connection) -> Response {
-    response_with_guard(connection, ())
-}
-
-fn response_with_guard(mut connection: Connection, guard: impl Send + 'static) -> Response {
+fn response_with_guard(
+    mut connection: Connection,
+    app: AppState,
+    identity: Option<RequestIdentity>,
+    guard: impl Send + 'static,
+) -> Response {
+    let access = identity
+        .map(|identity| stream_access::Guard::start(app.clone(), identity, connection.id()));
     let mut shutdown = connection.shutdown_receiver();
     let stream = async_stream::stream! {
         let _keep_alive = guard;
@@ -49,7 +55,35 @@ fn response_with_guard(mut connection: Connection, guard: impl Send + 'static) -
                     }
                     break;
                 }
-                line = connection.next_line() => match line { Some(line) => line, None => break },
+                next = async {
+                    loop {
+                        let (line, meta) = connection.next_line_with_cursor().await?;
+                        let Some((key, cursor)) = meta else { return Some(line) };
+                        let allowed = match &access {
+                            Some((guard, _)) => guard.deliver(&key, &cursor).await,
+                            None if event_bus::hub::scoped_list(&key) => {
+                                let Some(cut) = app.gcx.event_bus.list_audience(&key, &cursor) else { continue };
+                                if !cut.allows(&key) || !cut.sources_current(&app) { continue; }
+                                match cut.check_authorization(&app).await {
+                                    Ok(()) => cut.sources_current(&app)
+                                        && app.gcx.event_bus.cursor(&Partition::Project, &key).as_ref() == Some(&cursor)
+                                        && app.gcx.event_bus.subscribed(connection.id(), &key),
+                                    Err(ErrorCode::Unavailable) => {
+                                        if cut.sources_current(&app)
+                                            && app.gcx.event_bus.cursor(&Partition::Project, &key).as_ref() == Some(&cursor)
+                                        {
+                                            app.gcx.event_bus.restart_connection(connection.id());
+                                        }
+                                        false
+                                    }
+                                    Err(_) => false,
+                                }
+                            }
+                            None => true,
+                        };
+                        if allowed { return Some(line); }
+                    }
+                } => match next { Some(line) => line, None => break },
             };
             if line.len() > MAX_RECORD_BYTES { break; }
             yield Ok::<_, Infallible>(Event::default().data(line));
@@ -91,34 +125,45 @@ enum Access {
 fn request_principal(
     app: &AppState,
     parts: &axum::http::request::Parts,
-) -> Result<(Principal, Access), ErrorCode> {
+) -> Result<(Principal, Access, RequestIdentity), ErrorCode> {
+    let identity = parts
+        .extensions
+        .get::<RequestIdentity>()
+        .cloned()
+        .ok_or(ErrorCode::Unauthorized)?;
     let peer = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|peer| peer.0);
-    let (mut principal, access) = principal(app, &parts.headers, peer)?;
-    if access != Access::Broker
-        && !crate::wiring::integrations::browser_caller_trusted(app, parts)
+    let (mut principal, access) = principal(app, &parts.headers, peer, &identity)?;
+    if access != Access::Broker && !crate::wiring::integrations::browser_caller_trusted(app, parts)
     {
         principal = principal.restrict_browser_topics();
     }
-    Ok((principal, access))
+    Ok((principal, access, identity))
 }
 
 fn principal(
     app: &AppState,
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
+    identity: &RequestIdentity,
 ) -> Result<(Principal, Access), ErrorCode> {
     if let Some(observation) = headers.get("x-refact-observation") {
         if observation != "1"
+            || (identity.mode == MultiUserMode::On
+                && (identity.caller != Caller::Owner
+                    || !peer.is_some_and(|addr| addr.ip().is_loopback())))
             || app.gcx.cmdline.daemon_auth_token.is_some()
             || !app.gcx.cmdline.project_id.is_empty()
             || headers.contains_key(header::AUTHORIZATION)
         {
             return Err(ErrorCode::Unauthorized);
         }
-        return Ok((Principal::new("observation".into()), Access::Observation));
+        return Ok((
+            Principal::new(format!("observation:{}", identity.principal_id())),
+            Access::Observation,
+        ));
     }
     if peer.is_some_and(|a| a.ip().is_loopback())
         && crate::host::auth_tokens::bearer_token_from_headers(headers)
@@ -130,14 +175,34 @@ fn principal(
         ));
     }
     super::work::authorize(app, headers).map_err(|_| ErrorCode::Unauthorized)?;
-    Ok((Principal::new("engine-operator".into()), Access::Operator))
+    if identity.caller == Caller::Unauthenticated
+        || (stream_access::member(identity).is_some()
+            && (identity.project.is_none() || identity.root.is_none()))
+    {
+        return Err(ErrorCode::Unauthorized);
+    }
+    Ok((Principal::new(identity.principal_id()), Access::Operator))
 }
 
 async fn stream(State(app): State<AppState>, request: Request<Body>) -> Response {
     let (parts, _) = request.into_parts();
-    let Ok((principal, access)) = request_principal(&app, &parts) else {
+    let Ok((principal, access, identity)) = request_principal(&app, &parts) else {
         return error(ErrorCode::Unauthorized);
     };
+    if access == Access::Operator && stream_access::member(&identity).is_some() {
+        let Some(root) = identity.root.as_deref() else {
+            return error(ErrorCode::Unauthorized);
+        };
+        if let Err(status) =
+            refact_lsp::http::resource_guard::member(&app, &identity.caller, root).await
+        {
+            return error(if status == StatusCode::SERVICE_UNAVAILABLE {
+                ErrorCode::Unavailable
+            } else {
+                ErrorCode::Unauthorized
+            });
+        }
+    }
     let limits = if access == Access::Broker {
         Limits::BROKER
     } else {
@@ -149,9 +214,10 @@ async fn stream(State(app): State<AppState>, request: Request<Body>) -> Response
         .open_with(principal, event_bus::identity(&app.gcx), limits)
     {
         Ok(conn) if access == Access::Broker => {
-            response_with_guard(conn, crate::daemon_link::broker_lease(&app.gcx))
+            let lease = crate::daemon_link::broker_lease(&app.gcx);
+            response_with_guard(conn, app, None, lease)
         }
-        Ok(conn) => response_for(conn),
+        Ok(conn) => response_with_guard(conn, app, Some(identity), ()),
         Err(code) => error(code),
     }
 }
@@ -191,7 +257,7 @@ async fn read_control<T: serde::de::DeserializeOwned>(
 
 async fn ack(State(app): State<AppState>, request: Request<Body>) -> Response {
     let (parts, body) = request.into_parts();
-    let Ok((principal, _)) = request_principal(&app, &parts) else {
+    let Ok((principal, access, identity)) = request_principal(&app, &parts) else {
         return error(ErrorCode::Unauthorized);
     };
     let ack: AckRequest = match read_control(Request::from_parts(parts, body), MAX_ACK_BYTES).await
@@ -199,6 +265,9 @@ async fn ack(State(app): State<AppState>, request: Request<Body>) -> Response {
         Ok(ack) => ack,
         Err(response) => return response,
     };
+    if access != Access::Broker && !identity.revalidate().await {
+        return error(ErrorCode::Revoked);
+    }
     match app.gcx.event_bus.ack(&principal, &ack) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(code) => error(code),
@@ -207,7 +276,7 @@ async fn ack(State(app): State<AppState>, request: Request<Body>) -> Response {
 
 async fn control(State(app): State<AppState>, request: Request<Body>) -> Response {
     let (parts, body) = request.into_parts();
-    let Ok((principal, access)) = request_principal(&app, &parts) else {
+    let Ok((principal, access, identity)) = request_principal(&app, &parts) else {
         return error(ErrorCode::Unauthorized);
     };
     let limit = if access == Access::Broker {
@@ -220,6 +289,13 @@ async fn control(State(app): State<AppState>, request: Request<Body>) -> Respons
         Ok(request) => request,
         Err(response) => return response,
     };
+    if !app
+        .gcx
+        .event_bus
+        .owns_connection(&principal, &request.connection_id)
+    {
+        return error(ErrorCode::NotFound);
+    }
     let project_id = event_bus::project_id(&app.gcx);
     let current = app.gcx.event_bus.current_keys(&request.connection_id);
     let acl = event_bus::adapters::admission(&app, &request, project_id, &current).await;
@@ -242,11 +318,43 @@ async fn control(State(app): State<AppState>, request: Request<Body>) -> Respons
         })
         .collect();
     let device = event_bus::device::admission(&app, &request, project_id).await;
+    let view = if access == Access::Operator {
+        stream_access::load(&app, &identity).await
+    } else {
+        Ok(None)
+    };
+    if access != Access::Broker && !identity.revalidate().await {
+        app.gcx.event_bus.revoke_connection(&request.connection_id);
+        return error(ErrorCode::Revoked);
+    }
+    let view = match view {
+        Ok(view) => view,
+        Err(code) => return error(code),
+    };
+    if view
+        .as_ref()
+        .is_some_and(|view| !view.sources_current(&app))
+    {
+        return error(ErrorCode::Unavailable);
+    }
+    if access == Access::Operator {
+        for key in &current {
+            if !stream_access::permits(&identity, view.as_deref(), key) {
+                app.gcx
+                    .event_bus
+                    .revoke_connection_key(&request.connection_id, key);
+            }
+        }
+    }
     match app.gcx.event_bus.commit_with_fresh_snapshots(
         &principal,
         request,
         |key: &TopicKey| {
             validate_project_key(key, project_id)?;
+            if access != Access::Broker && !stream_access::permits(&identity, view.as_deref(), key)
+            {
+                return Err(ErrorCode::Unauthorized);
+            }
             if access == Access::Observation
                 && !matches!(
                     key.topic,
@@ -281,6 +389,9 @@ async fn control(State(app): State<AppState>, request: Request<Body>) -> Respons
             Ok(Partition::Project)
         },
         |key| {
+            if event_bus::hub::scoped_list(key) {
+                return true;
+            }
             if event_bus::task_state::owns(key.topic)
                 || matches!(
                     key.topic,
@@ -1048,6 +1159,1059 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    struct SignedIn {
+        worker: Worker,
+        accounts: refact_auth_core::AccountStore,
+        grants: crate::event_bus_core::grant_store::GrantStore,
+        member: refact_runtime_api::caller::AccountId,
+        token: String,
+        admin: String,
+        root: std::path::PathBuf,
+    }
+
+    fn browser(token: &str) -> axum::http::request::Builder {
+        Request::builder()
+            .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 45], 4010))))
+            .header(header::HOST, "workspace.test")
+            .header(header::ORIGIN, "http://workspace.test")
+            .header(header::COOKIE, format!("refact_session={token}"))
+    }
+
+    async fn stream_as(worker: &Worker, token: &str) -> (Feed, String) {
+        let response = worker
+            .router
+            .clone()
+            .oneshot(
+                browser(token)
+                    .uri("/event-bus")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut feed = Feed {
+            body: response.into_body(),
+            buffer: vec![],
+            seen: vec![],
+        };
+        let WireRecord::Control(ControlEnvelope {
+            record: ControlRecord::Hello(hello),
+            ..
+        }) = feed.record().await
+        else {
+            panic!("expected hello")
+        };
+        (feed, hello.connection_id)
+    }
+
+    async fn post_as(worker: &Worker, token: &str, request: Value) -> StatusCode {
+        worker
+            .router
+            .clone()
+            .oneshot(
+                browser(token)
+                    .method("POST")
+                    .uri("/event-bus/control")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    impl Worker {
+        async fn standalone() -> (Self, std::path::PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("workspace");
+            std::fs::create_dir(&root).unwrap();
+            let root = dunce::canonicalize(root).unwrap();
+            let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+                dir.path().join("cache"),
+                dir.path().join("config"),
+            )
+            .await;
+            *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+            let app = AppState::from_gcx(gcx).await;
+            let router =
+                crate::http::routers::v1::make_v1_router(app.clone()).with_state(app.clone());
+            (
+                Self {
+                    app,
+                    router,
+                    _dir: dir,
+                },
+                root,
+            )
+        }
+    }
+
+    impl SignedIn {
+        async fn new() -> Self {
+            use crate::event_bus_core::grant_store::GrantStore;
+            use refact_auth_core::AccountStore;
+            let (worker, root) = Worker::standalone().await;
+            let accounts =
+                AccountStore::new(worker.app.gcx.config_dir.join("multiuser.json")).unwrap();
+            let grants = GrantStore::new(&root).unwrap();
+            let (accounts, grants, token, member, admin) = tokio::task::spawn_blocking(move || {
+                let admin = accounts
+                    .bootstrap_first_admin_session("Alice", "temporary password")
+                    .unwrap();
+                let (token, member) = Self::invite_member(&accounts, &grants, "Bob");
+                (
+                    accounts,
+                    grants,
+                    token,
+                    member,
+                    admin.token().as_str().to_owned(),
+                )
+            })
+            .await
+            .unwrap();
+            Self {
+                worker,
+                accounts,
+                grants,
+                member,
+                token,
+                admin,
+                root,
+            }
+        }
+
+        fn invite_member(
+            accounts: &refact_auth_core::AccountStore,
+            grants: &crate::event_bus_core::grant_store::GrantStore,
+            username: &str,
+        ) -> (String, refact_runtime_api::caller::AccountId) {
+            use crate::event_bus_core::project_access::ProjectAccess;
+            use refact_auth_core::{InviteAccess, InviteExpiry, InviteRole, ProjectId};
+            use refact_runtime_api::caller::AccountId;
+
+            let now = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            let project = ProjectId::parse("test-project").unwrap();
+            let role = InviteRole::User(InviteAccess::Selected {
+                keys: Default::default(),
+            });
+            let invite = accounts
+                .issue_invite(&project, role, 1, InviteExpiry::OneDay, now)
+                .unwrap();
+            let accepted = ProjectAccess::new(accounts, &project, grants)
+                .accept_invite(invite.code().as_str(), username, "member password", now)
+                .unwrap();
+            let user = accepted.session();
+            (
+                user.token().as_str().to_owned(),
+                AccountId::new(user.account().id().as_str()).unwrap(),
+            )
+        }
+
+        async fn chat(&self, id: &str, mine: bool) -> Arc<AMutex<ChatSession>> {
+            self.chat_owned_by(id, mine.then_some(self.member.as_str()))
+                .await
+        }
+
+        async fn chat_owned_by(&self, id: &str, owner: Option<&str>) -> Arc<AMutex<ChatSession>> {
+            let mut session = ChatSession::new(id.to_owned());
+            session.work_project_root = Some(self.root.clone());
+            session.thread.created_by = owner.and_then(crate::chat::types::ChatOwnerId::parse);
+            session.add_message(refact_chat_api::ChatMessage::new(
+                "user".into(),
+                format!("Content of {id}"),
+            ));
+            let shared = Arc::new(AMutex::new(session));
+            self.worker
+                .app
+                .chat
+                .sessions
+                .write()
+                .await
+                .insert(id.to_owned(), shared.clone());
+            shared
+        }
+
+        fn grant(&self, keys: &[&str]) {
+            let keys = keys.iter().map(|key| key.parse().unwrap()).collect();
+            self.grants
+                .replace(
+                    &self.member,
+                    Some(refact_runtime_api::resource_access::Grant::Selected {
+                        keys,
+                    }),
+                )
+                .unwrap();
+        }
+
+        fn key(&self, topic: Topic) -> TopicKey {
+            event_bus::keyed::scoped_key(
+                &self.worker.app.gcx,
+                topic,
+                None,
+                Some(self.member.as_str()),
+                None,
+            )
+        }
+    }
+
+    impl Drop for SignedIn {
+        fn drop(&mut self) {
+            self.worker.app.gcx.event_bus.close();
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_history_does_not_block_late_interest_or_updates_for_another_member() {
+        let f = SignedIn::new().await;
+        let worker = &f.worker;
+        let app = &worker.app;
+        let hub = &app.gcx.event_bus;
+        let (other_token, other) = SignedIn::invite_member(&f.accounts, &f.grants, "Carol");
+        assert_ne!(f.member, other);
+        let a_chat = f.chat("only-a", true).await;
+        f.chat_owned_by("only-b", Some(other.as_str())).await;
+        let a_key = f.key(Topic::HistoryList);
+        let b_key = event_bus::keyed::scoped_key(
+            &app.gcx,
+            Topic::HistoryList,
+            None,
+            Some(other.as_str()),
+            None,
+        );
+        let (_a_feed, a_id) = stream_as(worker, &f.token).await;
+        let held = a_chat.lock().await;
+        let idle_refs = Arc::strong_count(&a_chat);
+        assert_eq!(
+            post_as(
+                worker,
+                &f.token,
+                json!({"connection_id": a_id, "request_id": 1, "replace": [a_key]}),
+            )
+            .await,
+            StatusCode::OK
+        );
+        let _producer = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            event_bus::account_lists::run(app.clone()),
+        ));
+        // Only the scoped history producer is running. Its live overlay pins A's session
+        // while it waits for the held lock, proving the projection is already pending.
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while Arc::strong_count(&a_chat) <= idle_refs {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("A's history projection is waiting on A's chat lock");
+        assert!(hub.needs_checkpoint(&Partition::Project, &a_key));
+        assert!(hub.cursor(&Partition::Project, &a_key).is_none());
+
+        let (mut b_feed, b_id) = stream_as(worker, &other_token).await;
+        assert_eq!(
+            post_as(
+                worker,
+                &other_token,
+                json!({"connection_id": b_id, "request_id": 1, "replace": [b_key]}),
+            )
+            .await,
+            StatusCode::OK
+        );
+        let mut after = None;
+        for expected in [["only-b"].as_slice(), ["another-b", "only-b"].as_slice()] {
+            let data = tokio::time::timeout(
+                Duration::from_secs(4),
+                b_feed.until(|record| match record {
+                    WireRecord::Data(data)
+                        if data.scope == b_key.scope
+                            && data.data_type == DataType::Snapshot
+                            && after.is_none_or(|seq| data.seq != seq) =>
+                    {
+                        Some(data.clone())
+                    }
+                    WireRecord::Control(ControlEnvelope {
+                        record: ControlRecord::Closing(close),
+                        ..
+                    }) => panic!("B's list must stay connected: {:?}", close.code),
+                    _ => None,
+                }),
+            )
+            .await
+            .expect("B's history must arrive before releasing A's chat lock");
+            let rows = data.payload["trajectories"].as_array().unwrap();
+            let ids: std::collections::BTreeSet<_> =
+                rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, expected.iter().copied().collect());
+            assert_eq!(rows.len(), expected.len());
+            if after.is_none() {
+                f.chat_owned_by("another-b", Some(other.as_str())).await;
+            }
+            after = Some(data.seq);
+            assert!(hub.cursor(&Partition::Project, &a_key).is_none());
+        }
+
+        // Removing A's last demand cancels the blocked projection without releasing the lock.
+        assert_eq!(
+            post_as(
+                worker,
+                &f.token,
+                json!({"connection_id": a_id, "request_id": 2, "replace": []}),
+            )
+            .await,
+            StatusCode::OK
+        );
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while Arc::strong_count(&a_chat) > idle_refs {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("unwatching A must cancel its projection");
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn unstable_member_refresh_is_retryable_in_control_and_delivery() {
+        use crate::event_bus_core::grant_store::GrantStore;
+        use refact_runtime_api::resource_access::Grant;
+
+        let f = SignedIn::new().await;
+        let worker = &f.worker;
+        let hub = &worker.app.gcx.event_bus;
+        f.chat("shared", false).await;
+        let key = f.key(Topic::WorkspaceFiles);
+        let (mut feed, id) = stream_as(worker, &f.token).await;
+        let request = json!({"connection_id": id, "request_id": 1, "replace": [key]});
+        let update_grant = |keys: &[&str]| {
+            let grants = GrantStore::new(&f.root).unwrap();
+            let member = f.member.clone();
+            let keys = keys.iter().map(|key| key.parse().unwrap()).collect();
+            move || {
+                grants
+                    .replace(
+                        &member,
+                        Some(Grant::Selected {
+                            keys,
+                        }),
+                    )
+                    .unwrap();
+            }
+        };
+        let status = stream_access::after_next_audience_load(
+            update_grant(&["chat:shared"]),
+            post_as(worker, &f.token, request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(hub.current_keys(&id).is_empty());
+        assert_eq!(post_as(worker, &f.token, request).await, StatusCode::OK);
+
+        let payload = json!({"paths": ["recoverable.txt"]});
+        hub.replace(Partition::Project, key.clone(), &payload)
+            .unwrap();
+        let code = stream_access::after_next_audience_load(
+            update_grant(&[]),
+            feed.until(|record| match record {
+                WireRecord::Data(data) if data.scope == key.scope => {
+                    panic!("data delivered against an unstable grant")
+                }
+                WireRecord::Control(ControlEnvelope {
+                    record: ControlRecord::Closing(close),
+                    ..
+                }) => Some(close.code),
+                _ => None,
+            }),
+        )
+        .await;
+        assert_eq!(code, ErrorCode::Unavailable);
+
+        let (mut recovered, next_id) = stream_as(worker, &f.token).await;
+        assert_eq!(
+            post_as(
+                worker,
+                &f.token,
+                json!({"connection_id": next_id, "request_id": 1, "replace": [key]}),
+            )
+            .await,
+            StatusCode::OK
+        );
+        hub.replace(Partition::Project, key.clone(), &payload)
+            .unwrap();
+        recovered
+            .until(|record| match record {
+                WireRecord::Data(data) if data.scope == key.scope => {
+                    assert_eq!(data.payload, payload);
+                    Some(())
+                }
+                _ => None,
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn member_control_and_refresh_ignore_unrelated_busy_chat() {
+        let f = SignedIn::new().await;
+        let worker = &f.worker;
+        let app = &worker.app;
+        let hub = &app.gcx.event_bus;
+        let unrelated = f.chat("unshared", false).await;
+        let mine = f.chat("mine", true).await;
+        let project = worker.project();
+        let chat_key = event_bus::chat_key(&app.gcx, Topic::ChatThread, "mine");
+        let files = f.key(Topic::WorkspaceFiles);
+        let (mut feed, id) = stream_as(worker, &f.token).await;
+        assert_eq!(
+            post_as(
+                worker,
+                &f.token,
+                json!({"connection_id": id, "request_id": 1, "replace": [files]})
+            )
+            .await,
+            StatusCode::OK
+        );
+        hub.replace(
+            Partition::Project,
+            files.clone(),
+            &json!({"paths": ["initial.txt"]}),
+        )
+        .unwrap();
+        feed.until(|record| match record {
+            WireRecord::Data(data) if data.topic == Topic::WorkspaceFiles => {
+                assert_eq!(data.payload["paths"], json!(["initial.txt"]));
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+
+        let held = unrelated.lock().await;
+        let held_requested = mine.lock().await;
+        f.grant(&["chat:mine"]); // Invalidate the previously warmed stream audience.
+        let status = tokio::time::timeout(Duration::from_secs(4), post_as(worker, &f.token,
+            json!({"connection_id": id, "request_id": 2, "replace": [files, thread(&project, "mine")]})))
+            .await
+            .expect("control must not wait for an unrequested private chat");
+        assert_eq!(status, StatusCode::OK);
+        assert!(hub.needs_checkpoint(&Partition::Project, &chat_key));
+        // The requested locked chat is pending, not denied; its producer cuts after unlock.
+        drop(held_requested);
+        crate::event_bus::adapters::start(app.clone());
+        hub.replace(
+            Partition::Project,
+            files.clone(),
+            &json!({"paths": ["refreshed.txt"]}),
+        )
+        .unwrap();
+        feed.data_for("mine", DataType::Snapshot).await;
+        if !feed.seen.iter().any(|record| matches!(record, WireRecord::Data(data)
+            if data.topic == Topic::WorkspaceFiles && data.payload["paths"] == json!(["refreshed.txt"]))) {
+            feed.until(|record| matches!(record, WireRecord::Data(data)
+                if data.topic == Topic::WorkspaceFiles && data.payload["paths"] == json!(["refreshed.txt"])).then_some(())).await;
+        }
+        assert_eq!(hub.current_keys(&id), [files, chat_key].into());
+        assert!(!feed.closed());
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn scoped_list_drops_queued_cut_after_unloaded_chat_deletion() {
+        let f = SignedIn::new().await;
+        let worker = &f.worker;
+        let app = &worker.app;
+        let hub = &app.gcx.event_bus;
+        let disk = f.root.join(".refact/trajectories");
+        std::fs::create_dir_all(&disk).unwrap();
+        std::fs::write(
+            disk.join("saved.json"),
+            json!({
+                "id":"saved", "title":"Saved member chat", "created_by":f.member.as_str(),
+                "model":"test", "mode":"agent", "tool_use":"agent", "messages":[],
+                "created_at":"2025-01-01T00:00:00Z", "updated_at":"2025-01-01T00:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let key = f.key(Topic::ChatActivity);
+        let (mut feed, id) = stream_as(worker, &f.token).await;
+        assert_eq!(
+            post_as(
+                worker,
+                &f.token,
+                json!({"connection_id": id, "request_id": 1, "replace": [key]})
+            )
+            .await,
+            StatusCode::OK
+        );
+        let audience = || crate::event_bus_core::admission::Audience::load(app, &f.member, &f.root);
+        let before = Arc::new(audience().await.unwrap());
+        assert!(before.access.allows_chat("saved"));
+        let demand = hub.demand(&Partition::Project, &key).unwrap();
+        let empty = json!({"chats": []});
+        assert!(hub.complete_list_snapshot(key.clone(), demand, before, Some(&empty)));
+        let first = hub.cursor(&Partition::Project, &key).unwrap();
+        feed.until(|record| matches!(record, WireRecord::Data(data) if data.topic == Topic::ChatActivity && data.seq == first.seq).then_some(())).await;
+
+        let row = |title: &str| json!({"chats": [{"id":"saved", "title":title}]});
+        assert!(hub.complete_list_snapshot(
+            key.clone(),
+            demand,
+            Arc::new(audience().await.unwrap()),
+            Some(&row("visible"))
+        ));
+        feed.until(|record| matches!(record, WireRecord::Data(data) if data.topic == Topic::ChatActivity && data.payload == row("visible")).then_some(())).await;
+        let previous_cut = hub.cursor(&Partition::Project, &key).unwrap();
+        f.chat("unshared", false).await;
+        let refreshed = Arc::new(audience().await.unwrap());
+        assert!(!refreshed.access.allows_chat("unshared"));
+        assert!(hub.complete_list_snapshot(key.clone(), demand, refreshed, Some(&row("visible"))));
+        let refreshed_cut = hub.cursor(&Partition::Project, &key).unwrap();
+        assert_ne!(
+            refreshed_cut, previous_cut,
+            "even identical bytes need a fresh cursor after invalidation"
+        );
+        assert!(hub.complete_list_snapshot(
+            key.clone(),
+            demand,
+            Arc::new(audience().await.unwrap()),
+            Some(&row("queued before delete"))
+        ));
+        let old = hub.cursor(&Partition::Project, &key).unwrap();
+        assert!(app.chat.sessions.committed_session("saved").is_none());
+        assert!(!crate::chat::trajectories::delete_trajectory(app, "saved")
+            .await
+            .unwrap());
+        assert!(!disk.join("saved.json").exists());
+
+        // Keep the scoped producer paused; a subsequently queued workspace frame is a positive
+        // delivery barrier proving the old list was inspected, not superseded at the hub.
+        let files = f.key(Topic::WorkspaceFiles);
+        assert_eq!(
+            post_as(
+                worker,
+                &f.token,
+                json!({"connection_id": id, "request_id": 2, "replace": [key, files]})
+            )
+            .await,
+            StatusCode::OK
+        );
+        hub.replace(Partition::Project, files, &json!({"paths":["barrier.txt"]}))
+            .unwrap();
+        feed.until(|record| match record {
+            WireRecord::Data(data) if data.topic == Topic::ChatActivity && data.seq == old.seq => {
+                panic!("stale list sent after deletion: {:?}", data.payload)
+            }
+            WireRecord::Data(data) if data.topic == Topic::WorkspaceFiles => Some(()),
+            _ => None,
+        })
+        .await;
+        let fresh = Arc::new(audience().await.unwrap());
+        assert!(!fresh.access.allows_chat("saved"));
+        assert!(hub.complete_list_snapshot(key.clone(), demand, fresh, Some(&empty)));
+        feed.until(|record| matches!(record, WireRecord::Data(data) if data.topic == Topic::ChatActivity && data.payload == empty).then_some(())).await;
+        assert!(!feed.closed());
+    }
+
+    #[tokio::test]
+    async fn user_controls_require_project_membership_exact_account_keys_and_session() {
+        let f = SignedIn::new().await;
+        let worker = &f.worker;
+        let hub = &worker.app.gcx.event_bus;
+        let (mut feed, id) = stream_as(worker, &f.token).await;
+        let control =
+            |key: &TopicKey| json!({"connection_id": id, "request_id": 1, "replace": [key]});
+        let mut allowed = vec![];
+        for topic in [
+            Topic::ChatActivity,
+            Topic::HistoryList,
+            Topic::Notifications,
+            Topic::TasksList,
+            Topic::AgentsStatus,
+            Topic::WorkspaceFiles,
+            Topic::WorkspaceGit,
+            Topic::CodeintelStatus,
+        ] {
+            let variant = match topic {
+                Topic::HistoryList => Some("aGlzdG9yeQ"),
+                Topic::CodeintelStatus => Some("knowledge-graph-e30"),
+                _ => None,
+            };
+            let key = |account: Option<&str>| {
+                event_bus::keyed::scoped_key(&worker.app.gcx, topic, None, account, variant)
+            };
+            for denied in [key(None), key(Some("11111111111111111111111111111111"))] {
+                assert_eq!(
+                    post_as(worker, &f.token, control(&denied)).await,
+                    StatusCode::FORBIDDEN,
+                    "{denied:?}"
+                );
+                assert!(
+                    matches!(feed.record().await, WireRecord::Control(ControlEnvelope { record: ControlRecord::TopicError(err), .. }) if err.code == ErrorCode::Unauthorized && err.request_id == Some(1) && err.scope == denied.scope)
+                );
+            }
+            allowed.push(key(Some(f.member.as_str())));
+        }
+        for topic in [Topic::ProviderCatalog, Topic::WorkerHealth, Topic::ExecList] {
+            assert_eq!(
+                post_as(
+                    worker,
+                    &f.token,
+                    control(&event_bus::project_key(&worker.app.gcx, topic))
+                )
+                .await,
+                StatusCode::FORBIDDEN,
+                "{topic:?}"
+            );
+        }
+        assert!(hub.current_keys(&id).is_empty());
+        let request = json!({"connection_id": id, "request_id": 1, "replace": allowed});
+        assert_eq!(
+            post_as(worker, &f.admin, request.clone()).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(post_as(worker, &f.token, request).await, StatusCode::OK);
+        assert_eq!(hub.current_keys(&id), allowed.into_iter().collect());
+        f.grants.replace(&f.member, None).unwrap();
+        let open = event_bus::project_key(&worker.app.gcx, Topic::CatalogTools);
+        assert_eq!(
+            post_as(
+                worker,
+                &f.token,
+                json!({"connection_id": id, "request_id": 2, "replace": [open]})
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert!(hub.current_keys(&id).is_empty());
+        let (_stream, admin_id) = stream_as(worker, &f.admin).await;
+        for denied in [
+            event_bus::project_key(&worker.app.gcx, Topic::ExecList),
+            f.key(Topic::HistoryList),
+        ] {
+            assert_eq!(
+                post_as(
+                    worker,
+                    &f.admin,
+                    json!({"connection_id":admin_id,"request_id":1,"replace":[denied]})
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            );
+        }
+        let shared = event_bus::project_key(&worker.app.gcx, Topic::HistoryList);
+        assert_eq!(
+            post_as(
+                worker,
+                &f.admin,
+                json!({"connection_id":admin_id,"request_id":1,"replace":[shared]})
+            )
+            .await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_blocks_queued_frames_and_rechecks_reset_without_disrupting_other_viewers() {
+        let f = SignedIn::new().await;
+        let worker = &f.worker;
+        let chat = f.chat("shared", false).await;
+        f.chat("private", false).await;
+        f.chat("own", true).await;
+        crate::event_bus::adapters::start(worker.app.clone());
+        f.grant(&["chat:shared"]);
+        let (mut feed, id) = stream_as(worker, &f.token).await;
+        let (mut admin, admin_id) = stream_as(worker, &f.admin).await;
+        let project = worker.project();
+        let key = thread(&project, "shared");
+        let roster = event_bus::keyed::scoped_key(
+            &worker.app.gcx,
+            Topic::AgentsStatus,
+            Some("private"),
+            Some(f.member.as_str()),
+            None,
+        );
+        for denied in [thread(&project, "private"), json!(roster)] {
+            assert_eq!(
+                post_as(
+                    worker,
+                    &f.token,
+                    json!({"connection_id":id,"request_id":1,"replace":[denied]})
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            post_as(
+                worker,
+                &f.admin,
+                json!({"connection_id":admin_id,"request_id":1,"replace":[key]})
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            post_as(
+                worker,
+                &f.token,
+                json!({"connection_id":id,"request_id":1,"replace":[key,thread(&project,"own")]})
+            )
+            .await,
+            StatusCode::OK
+        );
+        feed.data_for("shared", DataType::Snapshot).await;
+        admin.data_for("shared", DataType::Snapshot).await;
+        chat.lock().await.emit_queue_update();
+        admin.data_for("shared", DataType::Delta).await;
+        f.grant(&[]);
+        feed.until(|record| match record {
+            WireRecord::Data(data)
+                if data.scope
+                    == event_bus::chat_key(&worker.app.gcx, Topic::ChatThread, "shared").scope =>
+            {
+                panic!("grant removed before polling, got {:?}", data.data_type)
+            }
+            WireRecord::Control(ControlEnvelope {
+                record: ControlRecord::TopicError(error),
+                ..
+            }) if error.code == ErrorCode::Revoked => {
+                assert_eq!(serde_json::to_value(&error.scope).unwrap(), key["scope"]);
+                assert_eq!(error.request_id, None);
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            post_as(
+                worker,
+                &f.token,
+                json!({"connection_id":id,"request_id":2,"reset":[key]})
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        let hub = &worker.app.gcx.event_bus;
+        assert_eq!(
+            hub.current_keys(&id),
+            [event_bus::chat_key(
+                &worker.app.gcx,
+                Topic::ChatThread,
+                "own"
+            )]
+            .into()
+        );
+        chat.lock().await.emit_queue_update();
+        admin.data_for("shared", DataType::Delta).await;
+        f.accounts.sign_out(&f.token).unwrap();
+        let own = worker.app.chat.sessions.read().await["own"].clone();
+        own.lock().await.emit_queue_update();
+        feed.until(|record| match record {
+            WireRecord::Data(_) => panic!("data delivered after sign-out"),
+            WireRecord::Control(ControlEnvelope {
+                record: ControlRecord::Closing(close),
+                ..
+            }) => Some(assert_eq!(close.code, ErrorCode::Revoked)),
+            _ => None,
+        })
+        .await;
+        assert!(hub.current_keys(&id).is_empty());
+        assert!(admin.seen.iter().all(|record| !matches!(
+            record,
+            WireRecord::Control(ControlEnvelope {
+                record: ControlRecord::Closing(_),
+                ..
+            })
+        )));
+    }
+
+    #[tokio::test]
+    async fn enabling_mode_retires_off_stream_before_queued_data_and_disallows_remote_observation()
+    {
+        let (worker, _root) = Worker::standalone().await;
+        let (mut stream, id) = stream_as(&worker, "off").await;
+        let key = event_bus::project_key(&worker.app.gcx, Topic::WorkerHealth);
+        let hub = &worker.app.gcx.event_bus;
+        assert_eq!(
+            post_as(
+                &worker,
+                "off",
+                json!({"connection_id":id,"request_id":1,"replace":[key]})
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert!(matches!(
+            stream.record().await,
+            WireRecord::Control(ControlEnvelope {
+                record: ControlRecord::SubscriptionAck(_),
+                ..
+            })
+        ));
+        hub.replace(Partition::Project, key, &json!({"private": true}))
+            .unwrap();
+        let path = worker.app.gcx.config_dir.join("multiuser.json");
+        let admin = tokio::task::spawn_blocking(move || {
+            refact_auth_core::AccountStore::new(path)
+                .unwrap()
+                .bootstrap_first_admin_session("Alice", "temporary password")
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(stream.record().await, WireRecord::Control(ControlEnvelope {record: ControlRecord::Closing(close), ..}) if close.code == ErrorCode::Revoked)
+        );
+        let observed = worker
+            .router
+            .clone()
+            .oneshot(
+                browser(admin.token().as_str())
+                    .uri("/event-bus")
+                    .header("x-refact-observation", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(observed.status(), StatusCode::FORBIDDEN);
+        let host = worker
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/event-bus")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5000))))
+                    .header("x-refact-observation", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(host.status(), StatusCode::OK);
+        hub.close();
+    }
+
+    #[tokio::test]
+    async fn own_lists_filter_before_delivery_and_refresh_after_a_grant_and_a_new_chat() {
+        use std::collections::BTreeMap;
+        use crate::tasks::storage;
+        let f = SignedIn::new().await;
+        let worker = &f.worker;
+        f.chat("visible", true).await;
+        f.chat("unshared", false).await;
+        let app = &worker.app;
+        let gcx = &app.gcx;
+        let hub = &gcx.event_bus;
+        let mine = storage::create_task_with_owner(
+            gcx.clone(),
+            "My work",
+            crate::tasks::types::TaskOwnerId::parse(f.member.as_str()),
+        )
+        .await
+        .unwrap();
+        let hidden = storage::create_task(gcx.clone(), "Unshared work")
+            .await
+            .unwrap();
+        event_bus::task_state::start(app.clone());
+        let source = event_bus::project_key(gcx, Topic::TasksList);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !hub
+                .list_source::<Value>(&source)
+                .is_some_and(|s| s["tasks"].as_array().is_some_and(|rows| rows.len() == 2))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both real tasks listed before filtering");
+        hub.keep_producer(tokio::spawn(event_bus::account_lists::run(app.clone())));
+        let activity = |id: &str| json!({"id":id, "title":id, "updated_at_ms":1,"session_state":null,"recovery_state":null,"schedule_count":0,"paused_schedule_count":0});
+        let note =
+            |id: &str| json!({"type":"task_done","chat_id":id,"tool_call_id":"call","summary":id});
+        hub.replace(
+            Partition::Project,
+            event_bus::project_key(gcx, Topic::ChatActivity),
+            &json!({"chats":[activity("visible"),activity("unshared")]}),
+        )
+        .unwrap();
+        let notifications = event_bus::project_key(gcx, Topic::Notifications);
+        hub.replace(
+            Partition::Project,
+            notifications.clone(),
+            &json!({"notifications":[note("visible"),note("unshared")]}),
+        )
+        .unwrap();
+        let roster = event_bus::chat_key(gcx, Topic::AgentsStatus, "visible");
+        let row = |child: &str| refact_chat_api::BackgroundAgentSummary {
+            agent_id: child.to_owned(),
+            parent_chat_id: "visible".to_owned(),
+            child_chat_id: Some(child.to_owned()),
+            ..Default::default()
+        };
+        hub.replace(
+            Partition::Project,
+            roster,
+            &[row("visible"), row("unshared")],
+        )
+        .unwrap();
+        let scoped_roster = event_bus::keyed::scoped_key(
+            gcx,
+            Topic::AgentsStatus,
+            Some("visible"),
+            Some(f.member.as_str()),
+            None,
+        );
+        let lists = [
+            f.key(Topic::HistoryList),
+            f.key(Topic::ChatActivity),
+            f.key(Topic::Notifications),
+            f.key(Topic::TasksList),
+            scoped_roster,
+        ];
+        let (mut feed, id) = stream_as(worker, &f.token).await;
+        let thread_key = event_bus::task_state::resource_key(gcx, Topic::TaskDetail, &hidden.id);
+        assert_eq!(
+            post_as(
+                worker,
+                &f.token,
+                json!({"connection_id":id,"request_id":1,"replace":[thread_key]})
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        let own_task_key = event_bus::task_state::resource_key(gcx, Topic::TaskDetail, &mine.id);
+        assert_eq!(
+            post_as(
+                worker,
+                &f.token,
+                json!({"connection_id":id,"request_id":1,"replace":[own_task_key]})
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            post_as(
+                worker,
+                &f.token,
+                json!({"connection_id":id,"request_id":2,"replace":lists})
+            )
+            .await,
+            StatusCode::OK
+        );
+        let mut first = BTreeMap::new();
+        while first.len() < lists.len() {
+            if let WireRecord::Data(data) = feed.record().await {
+                assert_eq!(data.data_type, DataType::Snapshot);
+                assert!(lists
+                    .iter()
+                    .any(|key| key.topic == data.topic && key.scope == data.scope));
+                first.insert(data.topic, data.payload);
+            }
+        }
+        let history = &first[&Topic::HistoryList];
+        assert_eq!(history["pagination"]["total_count"], 1);
+        assert_eq!(history["trajectories"].as_array().unwrap().len(), 1);
+        assert_eq!(history["trajectories"][0]["id"], "visible");
+        assert_eq!(
+            first[&Topic::ChatActivity]["chats"],
+            json!([activity("visible")])
+        );
+        assert_eq!(
+            first[&Topic::Notifications]["notifications"],
+            json!([note("visible")])
+        );
+        assert_eq!(first[&Topic::AgentsStatus], json!([row("visible")]));
+        let tasks = first[&Topic::TasksList]["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["id"], mine.id);
+
+        f.grant(&["chat:unshared", &format!("task:{}", hidden.id)]);
+        let mut gained = BTreeMap::new();
+        while gained.len() < lists.len() {
+            if let WireRecord::Data(data) = feed.record().await {
+                assert_eq!(data.data_type, DataType::Snapshot);
+                gained.insert(data.topic, data.payload);
+            }
+        }
+        for (topic, field) in [
+            (Topic::HistoryList, "trajectories"),
+            (Topic::TasksList, "tasks"),
+            (Topic::Notifications, "notifications"),
+            (Topic::ChatActivity, "chats"),
+        ] {
+            assert_eq!(
+                gained[&topic][field].as_array().unwrap().len(),
+                2,
+                "{topic:?}"
+            );
+        }
+        assert_eq!(
+            gained[&Topic::AgentsStatus],
+            json!([row("visible"), row("unshared")])
+        );
+        let old = hub.cursor(&Partition::Project, &f.key(Topic::Notifications));
+        let removed = json!({"type":"task_done","chat_id":"unshared","tool_call_id":"other","summary":"must not replay"});
+        hub.publish(
+            Partition::Project,
+            notifications,
+            &json!({"notifications":[note("visible"), removed]}),
+            Some(&removed),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hub.cursor(&Partition::Project, &f.key(Topic::Notifications)) == old {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("pending user snapshot built with old grant");
+        f.grant(&[]);
+        f.chat("new-chat", true).await;
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.len() < lists.len() {
+            if let WireRecord::Data(data) = feed.record().await {
+                assert_eq!(data.data_type, DataType::Snapshot);
+                match data.topic {
+                    Topic::HistoryList => {
+                        let mut ids = data.payload["trajectories"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|row| row["id"].as_str().unwrap())
+                            .collect::<Vec<_>>();
+                        ids.sort();
+                        assert_eq!(ids, ["new-chat", "visible"]);
+                    }
+                    Topic::TasksList => {
+                        assert_eq!(data.payload["tasks"], first[&Topic::TasksList]["tasks"])
+                    }
+                    _ => assert_eq!(data.payload, first[&data.topic]),
+                }
+                seen.insert(data.topic);
+            }
+        }
+        assert_eq!(
+            post_as(
+                worker,
+                &f.token,
+                json!({"connection_id":id,"request_id":3,"reset":[lists[0]]})
+            )
+            .await,
+            StatusCode::OK
+        );
+        let reset = feed
+            .until(|record| match record {
+                WireRecord::Data(data) if data.topic == Topic::HistoryList => Some(data.clone()),
+                _ => None,
+            })
+            .await;
+        assert_eq!(
+            (reset.data_type, reset.subscription_revision),
+            (DataType::Snapshot, 3)
+        );
+        assert_eq!(reset.payload["pagination"]["total_count"], 2);
+    }
+
     #[tokio::test]
     async fn only_the_launch_broker_secret_grants_broker_access() {
         let worker = Worker::start().await;
@@ -1081,5 +2245,4 @@ mod tests {
             );
         }
     }
-
 }

@@ -10,6 +10,7 @@ import {
   QUEUED_MESSAGE_EDIT_EVENT,
   type QueuedMessageEditDetail,
 } from "../utils/queuedMessageEdit";
+import { getEventBusAccount } from "../services/refact/eventBus/account";
 import { useDebounceCallback } from "usehooks-ts";
 
 export function useDraftMessage(
@@ -38,9 +39,7 @@ export function useDraftMessage(
     onQueuedMessageEditRef.current = onQueuedMessageEdit;
   }, [onQueuedMessageEdit]);
 
-  const debouncedSave = useDebounceCallback((id: string, content: string) => {
-    saveDraftMessage(id, content);
-  }, 500);
+  const debouncedSave = useDebounceCallback(saveDraftMessage, 500);
 
   useEffect(() => {
     return () => {
@@ -90,11 +89,12 @@ export function useDraftMessage(
 
   const setValue = useCallback(
     (newValue: string | ((prev: string) => string)) => {
+      const owner = getEventBusAccount();
       setValueInternal((prev) => {
         const next = typeof newValue === "function" ? newValue(prev) : newValue;
         valueRef.current = next;
         if (draftId) {
-          debouncedSave(draftId, next);
+          debouncedSave(draftId, next, owner);
         }
         return next;
       });

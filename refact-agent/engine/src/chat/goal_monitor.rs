@@ -1410,6 +1410,7 @@ mod tests {
         let mut session = session_arc.lock().await;
         let ledger_before = session.goal_ledger.clone();
         session.command_queue.push_back(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "queued-user".to_string(),

@@ -6,6 +6,7 @@ import { daemonEventBus, daemonKey } from "../../__fixtures__/daemonEventBus";
 import { server } from "../../utils/mockServer";
 import { render, screen, waitFor, within } from "../../utils/test-utils";
 import { InnerApp } from "../App";
+import { provideSessionPermissions } from "../Auth/AuthGate/authPermissions";
 import { navigateDashboard, selectDashboardNavigation } from "./dashboardSlice";
 
 const dashboardConfig = {
@@ -33,6 +34,56 @@ describe("dashboardSlice", () => {
 });
 
 describe("App dashboard surface", () => {
+  it("keeps the admin console live without offering host operations or subscriptions", async () => {
+    const store = setUpStore({ config: dashboardConfig });
+    const bus = daemonEventBus();
+    bus.snapshot(daemonKey("daemon.identity"), {
+      pid: 10,
+      version: "9.1.0",
+      port: 8488,
+      started_at_ms: Date.now(),
+    });
+    bus.snapshot(daemonKey("daemon.workers"), []);
+    const view = render(
+      provideSessionPermissions(
+        {
+          mode: "on",
+          caller: {
+            kind: "account",
+            account: { id: "admin", username: "Ada", role: "admin" },
+          },
+        },
+        <InnerApp />,
+      ),
+      { store },
+    );
+    bus.start(store);
+    expect(await screen.findByText("Live")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Sign out" }).closest("form"),
+    ).toHaveAttribute("action", "v1/auth/logout");
+    expect(screen.getByRole("heading", { name: "Projects" })).toBeVisible();
+    for (const name of ["Settings", "Engines", "Add project"]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+    await view.user.click(screen.getByRole("button", { name: "Home" }));
+    expect(screen.queryByRole("button", { name: "Add project" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Setup" })).toBeNull();
+    store.dispatch(navigateDashboard({ page: "settings", params: {} }));
+    expect(await screen.findByText("This page is unavailable")).toBeVisible();
+    const topics = bus.controls.flatMap((control) =>
+      (control.replace ?? []).map(({ topic }) => topic),
+    );
+    expect(topics).toContain("daemon.workers");
+    for (const topic of [
+      "daemon.settings",
+      "daemon.runtime",
+      "daemon.update",
+    ]) {
+      expect(topics).not.toContain(topic);
+    }
+  });
+
   it("renders the dashboard shell and all navigation destinations", async () => {
     const store = setUpStore({ config: dashboardConfig });
     const bus = daemonEventBus();

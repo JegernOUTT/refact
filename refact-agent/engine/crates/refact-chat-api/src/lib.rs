@@ -841,6 +841,35 @@ pub struct ThreadParams {
     /// Engine-owned admission binding for detached provider preparation, never accepted on the wire.
     #[serde(skip)]
     pub admission_scope: Option<AdmissionScope>,
+    #[serde(skip)]
+    pub created_by: Option<ChatOwnerId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ChatOwnerId(String);
+
+impl ChatOwnerId {
+    pub fn parse(value: &str) -> Option<ChatOwnerId> {
+        let valid = value.len() == 32
+            && value
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        valid.then(|| ChatOwnerId(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for ChatOwnerId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        ChatOwnerId::parse(&value).ok_or_else(|| {
+            serde::de::Error::custom("chat owner must be a 32-character lowercase hex account id")
+        })
+    }
 }
 
 /// The mode scope a chat bound to no project root or worktree was admitted in, persisted with the
@@ -903,6 +932,12 @@ pub fn default_auto_compression_cap(
 }
 
 impl ThreadParams {
+    pub fn is_ownership_root(&self) -> bool {
+        self.task_meta.is_none()
+            && self.parent_id.is_none()
+            && self.root_chat_id.as_deref().is_none_or(|id| id == self.id)
+    }
+
     pub fn primary_skill(&self) -> Option<&str> {
         match &self.active_skills {
             Some(skills) => skills.first().map(|skill| skill.id.as_str()),
@@ -1016,6 +1051,7 @@ impl Default for ThreadParams {
             reactive_compact_attempts: None,
             app_workspace: None,
             admission_scope: None,
+            created_by: None,
         }
     }
 }
@@ -1040,8 +1076,23 @@ fn thread_tool_family_flags_default_on_for_legacy_and_roundtrip_false() {
     assert!(legacy.allow_skills_tools);
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAuthor {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageAuthor {
+    pub id: String,
+    pub name: String,
+    pub at_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueuedItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<MessageAuthor>,
     pub client_request_id: String,
     pub priority: bool,
     pub command_type: String,
@@ -1068,6 +1119,12 @@ impl QueuedItem {
     pub fn from_pending_delivery(delivery: &PendingDelivery) -> Self {
         let preview = serde_json::Value::String(delivery.preview_text());
         Self {
+            author: delivery.messages.iter().find_map(|message| {
+                if message.role != "user" {
+                    return None;
+                }
+                serde_json::from_value(message.extra.get("author")?.clone()).ok()
+            }),
             client_request_id: delivery.id.clone(),
             priority: delivery.push == PushMode::Preempt,
             command_type: DELIVERY_COMMAND_TYPE.to_string(),
@@ -1773,6 +1830,8 @@ pub enum ChatCommand {
     BranchFromChat {
         source_chat_id: String,
         up_to_message_id: String,
+        #[serde(skip)]
+        member_owner: Option<ChatOwnerId>,
     },
     BrowserContextDecision {
         pending_message_id: String,
@@ -2005,6 +2064,8 @@ pub struct SupervisionCommandGuard {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandRequest {
+    #[serde(skip)]
+    pub author: Option<MessageAuthor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_approval_guard: Option<NativeApprovalGuard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2211,6 +2272,7 @@ impl CommandRequest {
         };
         QueuedItem {
             client_request_id: self.client_request_id.clone(),
+            author: self.author.clone(),
             priority: self.priority,
             command_type,
             preview,
@@ -2886,6 +2948,67 @@ mod tests {
         assert!(serde_json::from_value::<ThreadParams>(wire).unwrap().admission_scope.is_none());
     }
 
+    const OWNER: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn thread_created_by_is_engine_owned_and_never_crosses_the_wire() {
+        let legacy = serde_json::to_value(ThreadParams::default()).unwrap();
+        assert!(legacy.get("created_by").is_none());
+        assert!(serde_json::from_value::<ThreadParams>(legacy.clone())
+            .unwrap()
+            .created_by
+            .is_none());
+
+        let thread = ThreadParams {
+            created_by: ChatOwnerId::parse(OWNER),
+            ..ThreadParams::default()
+        };
+        let mut wire = serde_json::to_value(&thread).unwrap();
+        assert!(wire.get("created_by").is_none());
+        assert_eq!(
+            thread.created_by.as_ref().map(ChatOwnerId::as_str),
+            Some(OWNER)
+        );
+
+        wire["created_by"] = json!(OWNER);
+        assert!(serde_json::from_value::<ThreadParams>(wire)
+            .unwrap()
+            .created_by
+            .is_none());
+    }
+
+    #[test]
+    fn chat_owner_id_accepts_only_account_ids() {
+        let owner = ChatOwnerId::parse(OWNER).unwrap();
+        assert_eq!(owner.as_str(), OWNER);
+        assert_eq!(serde_json::to_value(&owner).unwrap(), json!(OWNER));
+        assert_eq!(
+            serde_json::from_value::<ChatOwnerId>(json!(OWNER)).unwrap(),
+            owner
+        );
+        for invalid in [
+            "",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcdeg",
+            " 123456789abcdef0123456789abcdef",
+            "01234567-89ab-cdef-0123-456789abcdef",
+        ] {
+            assert!(ChatOwnerId::parse(invalid).is_none(), "{invalid:?}");
+            assert!(
+                serde_json::from_value::<ChatOwnerId>(json!(invalid)).is_err(),
+                "{invalid:?}"
+            );
+        }
+        for invalid in [json!(null), json!(7), json!({"id": OWNER}), json!([OWNER])] {
+            assert!(
+                serde_json::from_value::<ChatOwnerId>(invalid.clone()).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
     #[test]
     fn test_event_envelope_seq_deserializes_from_string() {
         let json = r#"{"chat_id":"abc","seq":"999","type":"pause_cleared"}"#;
@@ -3054,6 +3177,7 @@ mod tests {
     #[test]
     fn test_command_request_flattens_command() {
         let req = CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "req-1".into(),
@@ -3129,6 +3253,7 @@ mod tests {
             explicit: false,
         };
         let req = CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "req-budget".into(),

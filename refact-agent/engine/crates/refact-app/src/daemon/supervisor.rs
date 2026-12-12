@@ -174,6 +174,7 @@ pub struct Supervisor {
     bus_hub: Arc<Hub>,
     bus_chats: event_bus::ManagedChats,
     bus_updates: watch::Sender<u64>,
+    bus_access: watch::Sender<u64>,
     bus_client: reqwest::Client,
     daemon_dir: PathBuf,
     daemon_auth_token: Option<String>,
@@ -240,6 +241,7 @@ impl Supervisor {
             bus_hub: Arc::new(Hub::new()),
             bus_chats: event_bus::ManagedChats::new(SyncRwLock::new(Default::default())),
             bus_updates: watch::channel(0).0,
+            bus_access: watch::channel(0).0,
             bus_client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(2))
                 .redirect(reqwest::redirect::Policy::none())
@@ -280,6 +282,7 @@ impl Supervisor {
             self.bus_hub.clone(),
             self.bus_chats.clone(),
             self.bus_updates.clone(),
+            self.bus_access.clone(),
         )
     }
 
@@ -360,6 +363,7 @@ impl Supervisor {
             record.broker_secret.as_deref().unwrap_or_default(),
             self.bus_chats.clone(),
             self.bus_updates.clone(),
+            self.bus_access.subscribe(),
         ));
         slot.notify_readiness();
         event_bus::signal_change(&self.bus_updates);
@@ -989,6 +993,12 @@ impl Supervisor {
             state,
             last_error: None,
         };
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_test_worker_http_port(&self, project_id: &str, port: u16) {
+        let slot = self.get_slot(project_id).await.expect("test worker");
+        slot.record.lock().await.info.http_port = port;
     }
 
     pub async fn notify_proxy_unreachable(
@@ -1676,6 +1686,14 @@ impl Supervisor {
         }
         if std::env::var_os("RUST_LOG").is_none() {
             command.env("RUST_LOG", crate::daemon::default_log_filter_directives());
+        }
+        let daemon_dir_env = super::paths::DAEMON_DIR_ENV;
+        if let Some(path) = std::env::var_os(daemon_dir_env).filter(|path| !path.is_empty()) {
+            // Changing cwd must not move a relative daemon/account-store override into the project.
+            let path = std::path::absolute(path).map_err(|error| {
+                format!("failed to resolve {daemon_dir_env} for worker: {error}")
+            })?;
+            command.env(daemon_dir_env, path);
         }
         command.current_dir(&spec.root);
         Ok(command)
@@ -2890,6 +2908,59 @@ mod tests {
         assert!(is_port_busy_exit(Some(48)));
         assert!(is_port_busy_exit(Some(98)));
         assert!(is_port_busy_exit(Some(10048)));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(daemon)]
+    async fn worker_command_preserves_relative_daemon_dir_across_project_cwd() {
+        const KEY: &str = super::super::paths::DAEMON_DIR_ENV;
+        struct Restore(Option<OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var(KEY, value),
+                    None => std::env::remove_var(KEY),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os(KEY));
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::new(
+            EventBus::new(dir.path().join("events.jsonl")),
+            dir.path().join("daemon"),
+            8488,
+        );
+        let spec = test_launch_spec(dir.path().join("project"));
+        let log = supervisor.worker_log_path(&spec).unwrap();
+        let ports = PortPair {
+            http_port: 8111,
+            lsp_port: 8112,
+        };
+        let relative = Path::new("custom-daemon-fixture");
+        let absolute = std::path::absolute(relative).unwrap();
+        for (override_dir, expected) in [
+            (Some(relative), Some(absolute.as_path())),
+            (Some(absolute.as_path()), Some(absolute.as_path())),
+            (Some(Path::new("")), None),
+            (None, None),
+        ] {
+            match override_dir {
+                Some(value) => std::env::set_var(KEY, value),
+                None => std::env::remove_var(KEY),
+            }
+            let command = supervisor
+                .worker_command(&spec, ports, "nonce", "broker-secret", &log)
+                .await
+                .unwrap();
+            assert_eq!(
+                command.as_std().get_current_dir(),
+                Some(spec.root.as_path())
+            );
+            assert_eq!(
+                command.as_std().get_envs().find(|(name, _)| *name == KEY),
+                expected.map(|path| (std::ffi::OsStr::new(KEY), Some(path.as_os_str())))
+            );
+        }
     }
 
     #[tokio::test]

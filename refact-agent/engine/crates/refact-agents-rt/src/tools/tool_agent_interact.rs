@@ -582,19 +582,42 @@ impl Tool for ToolAgentMessage {
             };
             let caller = app.agents.get_any(&agent_id).await?;
             let parent_notice_chat_id = caller.parent_chat_id.clone();
+            let mut route = crate::chat::alias::background_route(
+                &app,
+                if expects_reply {
+                    "subagent_question"
+                } else {
+                    "subagent_note"
+                },
+                (Some(&chat_id), Some(&agent_id)),
+                (Some(&parent_notice_chat_id), None),
+            )
+            .await;
+            let sender = route.as_ref().map_or_else(
+                || agent_id.clone(),
+                |route| {
+                    format!(
+                        "{agent_id} ({}, chat_id {})",
+                        route.from.alias, route.from.chat_id
+                    )
+                },
+            );
             let (notice, question_id) = if expects_reply {
                 let (updated, question_id) =
                     app.agents.add_question(&agent_id, text.clone()).await?;
                 crate::agents::spawn::emit_background_agent_update(app.clone(), &updated).await;
                 (
                     format!(
-                        "[subagent question] agent {agent_id} asks: {text} — answer with agent_message(to=\"{agent_id}\", reply_to=\"{question_id}\", text=...)"
+                        "[subagent question] agent {sender} asks: {text} — answer with agent_message(to=\"{agent_id}\", reply_to=\"{question_id}\", text=...)"
                     ),
                     Some(question_id),
                 )
             } else {
-                (format!("[subagent note] agent {agent_id}: {text}"), None)
+                (format!("[subagent note] agent {sender}: {text}"), None)
             };
+            if let Some(route) = &mut route {
+                route.question_id = question_id.clone();
+            }
             let receipt = crate::agents::push::push_notice_to_chat_with_receipt_kind(
                 app,
                 &parent_notice_chat_id,
@@ -602,6 +625,7 @@ impl Tool for ToolAgentMessage {
                 push,
                 Some(ttl_secs),
                 !expects_reply,
+                route.clone(),
             )
             .await?;
             let outcome = receipt.outcome;
@@ -615,10 +639,8 @@ impl Tool for ToolAgentMessage {
             }
             let mut result = output(tool_call_id, text);
             if let Some(ContextEnum::ChatMessage(message)) = result.1.first_mut() {
-                message.extra.insert(
-                    "delivery_receipt".into(),
-                    json!({
-                        "kind": "agent_message",
+                let receipt = json!({
+                    "kind": "agent_message",
                         "delivery_id": receipt.delivery_id,
                         "outcome": outcome,
                         "trajectory_persistence": receipt.trajectory_persistence,
@@ -631,14 +653,20 @@ impl Tool for ToolAgentMessage {
                                 | refact_chat_api::DeliveryOutcome::Delivered
                         ),
                         "ttl_secs": ttl_secs,
-                        "push": push,
-                    }),
+                    "push": push,
+                });
+                message.extra.insert(
+                    "delivery_receipt".into(),
+                    match route {
+                        Some(route) => route.receipt(receipt),
+                        None => receipt,
+                    },
                 );
             }
             return Ok(result);
         }
 
-        let (_target, peer_mail) = can_message_agent(
+        let (target, peer_mail) = can_message_agent(
             &app,
             &chat_id,
             &root_chat_id,
@@ -670,18 +698,38 @@ impl Tool for ToolAgentMessage {
         } else {
             "parent"
         };
+        let mut route = crate::chat::alias::background_route(
+            &app,
+            if reply_to.is_some() {
+                "agent_answer"
+            } else {
+                "agent_message"
+            },
+            (Some(&chat_id), caller_agent_id.as_deref()),
+            (target.child_chat_id.as_deref(), Some(&target.agent_id)),
+        )
+        .await;
+        let mut sender = from.to_owned();
+        if let Some(route) = &mut route {
+            route.question_id = reply_to.clone();
+            sender.push_str(&format!(
+                " {} · chat_id {}",
+                route.from.alias, route.from.chat_id
+            ));
+        }
         let mut delivery = PendingDelivery::new(
             vec![crate::chat::internal_roles::event(
                 crate::chat::internal_roles::EventSubkind::SystemNotice,
                 crate::agents::push::NOTICE_MESSAGE,
                 json!({"from": from}),
-                format!("[message from {from}]\n{message_text}"),
+                format!("[message from {sender}]\n{message_text}"),
             )],
             push,
             crate::agents::push::NOTICE_MESSAGE.to_string(),
             // Peer mail is informational: it never wakes another root's agent.
             peer_mail.is_none(),
         );
+        delivery.route = route.clone();
         delivery.peer_mail = peer_mail;
         delivery.set_ttl_secs(ttl_secs);
         let delivery_id = delivery.id.clone();
@@ -707,10 +755,8 @@ impl Tool for ToolAgentMessage {
         }
         let mut result = output(tool_call_id, text);
         if let Some(ContextEnum::ChatMessage(message)) = result.1.first_mut() {
-            message.extra.insert(
-                "delivery_receipt".into(),
-                json!({
-                    "kind": "agent_message",
+            let receipt = json!({
+                "kind": "agent_message",
                     "delivery_id": delivery_id,
                     "outcome": if saved { json!("followup_saved") } else { json!(outcome) },
                     "followup_stored": saved,
@@ -722,8 +768,14 @@ impl Tool for ToolAgentMessage {
                             | refact_chat_api::DeliveryOutcome::Delivered
                     ),
                     "ttl_secs": ttl_secs,
-                    "push": push,
-                }),
+                "push": push,
+            });
+            message.extra.insert(
+                "delivery_receipt".into(),
+                match route {
+                    Some(route) => route.receipt(receipt),
+                    None => receipt,
+                },
             );
         }
         Ok(result)
@@ -1980,6 +2032,19 @@ mod tests {
             assert_eq!(session.pending_deliveries.len(), 2);
             let question = &session.pending_deliveries[0];
             assert_eq!(json!(question.id), receipt["delivery_id"]);
+            let route = &receipt["route"];
+            assert_eq!(route["kind"], "subagent_question");
+            assert_eq!(route["from"]["chat_id"], "child-chat");
+            assert_eq!(route["from"]["agent_id"], child.agent_id);
+            assert_eq!(route["to"]["chat_id"], "root");
+            assert_eq!(route["to"], receipt["to"]);
+            assert_eq!(route["question_id"], receipt["question_id"]);
+            assert_eq!(&question.stamp_messages()[0].extra["route"], route);
+            assert!(question.preview_text().starts_with(&format!(
+                "[subagent question] agent {} ({}, chat_id child-chat) asks: May I edit frogs?",
+                child.agent_id,
+                route["from"]["alias"].as_str().unwrap()
+            )));
             assert!(question.wake);
             assert_eq!(
                 question.expires_at_ms,
@@ -1988,6 +2053,12 @@ mod tests {
             assert!(question.preview_text().contains(&after.questions[0].id));
             let note = &mut session.pending_deliveries[1];
             assert_eq!(json!(note.id), note_receipt["delivery_id"]);
+            assert_eq!(note_receipt["route"]["kind"], "subagent_note");
+            assert_eq!(note_receipt["route"]["to"], receipt["to"]);
+            assert_eq!(
+                note.stamp_messages()[0].extra["route"],
+                note_receipt["route"]
+            );
             assert_eq!(
                 note.expires_at_ms,
                 Some(PendingDelivery::deadline_ms(
@@ -2091,6 +2162,11 @@ mod tests {
     async fn reply_answers_question_and_delivers_inbox() {
         let (app, ccx) = test_context("root", "root", None).await;
         let child = create(&app, "root", "child").await;
+        let (_workspace, _) = parent_delivery_fixture(&app, "root").await;
+        app.agents
+            .mark_running(&child.agent_id, "answer-chat".into())
+            .await
+            .unwrap();
         let (_, question_id) = app
             .agents
             .add_question(&child.agent_id, "Can I edit frogs?".to_string())
@@ -2099,17 +2175,18 @@ mod tests {
         let mut tool = ToolAgentMessage {
             config_path: String::new(),
         };
-        tool.tool_execute(
-            ccx,
-            &"call".to_string(),
-            &args(&[
-                ("to", json!(child.agent_id)),
-                ("reply_to", json!(question_id)),
-                ("text", json!("Yes")),
-            ]),
-        )
-        .await
-        .unwrap();
+        let result = tool
+            .tool_execute(
+                ccx,
+                &"call".to_string(),
+                &args(&[
+                    ("to", json!(child.agent_id)),
+                    ("reply_to", json!(question_id)),
+                    ("text", json!("Yes")),
+                ]),
+            )
+            .await
+            .unwrap();
         let after = app.agents.get_any(&child.agent_id).await.unwrap();
         assert_eq!(after.questions[0].answer.as_deref(), Some("Yes"));
         let inbox = app
@@ -2118,6 +2195,17 @@ mod tests {
             .await
             .unwrap()
             .pending_deliveries;
+        let receipt = receipt_of(&result);
+        let route = &receipt["route"];
+        assert_eq!(route["kind"], "agent_answer");
+        assert_eq!(route["to"]["chat_id"], "answer-chat");
+        assert_eq!(route["question_id"], question_id);
+        assert_eq!(receipt["to"], route["to"]);
+        assert_eq!(&inbox[0].stamp_messages()[0].extra["route"], route);
+        assert!(inbox[0].preview_text().starts_with(&format!(
+            "[message from parent {} · chat_id root]\n",
+            route["from"]["alias"].as_str().unwrap()
+        )));
         assert_eq!(inbox[0].push, PushMode::Append);
         assert!(inbox[0].messages[0]
             .content

@@ -5,6 +5,7 @@ import { configureStore } from "@reduxjs/toolkit";
 import { reducer as configReducer } from "../Config/configSlice";
 import { pagesSlice, type Page } from "../Pages/pagesSlice";
 import { SettingsHub } from "./SettingsHub";
+import { provideSessionPermissions } from "../Auth/AuthGate/authPermissions";
 
 vi.mock("../Providers", () => ({
   Providers: ({ embedded }: { embedded?: boolean }) => (
@@ -113,6 +114,40 @@ function renderHub(page: Page, onBack = vi.fn()) {
   );
   return { store, onBack };
 }
+
+describe("SettingsHub — verified project access", () => {
+  it("unmounts selected settings and navigation on role loss and ignores browser roles in the IDE", () => {
+    const store = createTestStore();
+    const settings = (role: "admin" | "user", host: "web" | "vscode") => (
+      <Provider store={store}>
+        {provideSessionPermissions(
+          {
+            mode: "on",
+            caller: {
+              kind: "account",
+              account: { id: "a", username: "Pat", role },
+            },
+          },
+          <SettingsHub
+            page={{ name: "limits settings" }}
+            host={host}
+            tabbed={false}
+            onBack={vi.fn()}
+          />,
+        )}
+      </Provider>
+    );
+    const { rerender } = render(settings("admin", "web"));
+    expect(screen.getByTestId("limits-section")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Browser" })).toBeVisible();
+    rerender(settings("user", "web"));
+    expect(screen.queryByTestId("limits-section")).toBeNull();
+    expect(screen.queryByTestId("coordination-section")).toBeNull();
+    expect(screen.queryByText("Browser")).toBeNull();
+    rerender(settings("user", "vscode"));
+    expect(screen.getByTestId("limits-section")).toBeVisible();
+  });
+});
 
 describe("SettingsHub — section routing by page name", () => {
   it("shows Web Search section", () => {

@@ -10,6 +10,7 @@ use crate::chat::types::{ChatCommand, CommandRequest, SessionState};
 
 fn make_request(cmd: ChatCommand) -> CommandRequest {
     CommandRequest {
+        author: None,
         native_approval_guard: None,
         supervision_guard: None,
         client_request_id: "req-1".into(),

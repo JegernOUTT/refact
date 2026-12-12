@@ -75,9 +75,18 @@ function editContent(edit: EditDraft): UserMessage["content"] {
   ];
 }
 
-export function useHistoryEditDraft(chatId: string) {
+export function useHistoryEditDraftState() {
   const [edit, setEdit] = useState<EditDraft>();
   const nextKey = useRef(0);
+  return { edit, setEdit, nextKey };
+}
+
+export type HistoryEditDraftState = ReturnType<typeof useHistoryEditDraftState>;
+
+export function useHistoryEditDraft(
+  chatId: string,
+  { edit, setEdit, nextKey }: HistoryEditDraftState,
+) {
   const submitting = useRef(false);
   const [requestOwner, setRequestOwner] = useState<number>();
   const checkingStatus = useRef<number>();
@@ -124,12 +133,15 @@ export function useHistoryEditDraft(chatId: string) {
           : createEditDraft(key, messageId, message.content),
       );
     },
-    [companion, messages, requestInFlight],
+    [companion, messages, nextKey, requestInFlight, setEdit],
   );
 
-  const closeEdit = useCallback((key: number) => {
-    setEdit((current) => (current?.key === key ? undefined : current));
-  }, []);
+  const closeEdit = useCallback(
+    (key: number) => {
+      setEdit((current) => (current?.key === key ? undefined : current));
+    },
+    [setEdit],
+  );
   useEffect(() => {
     if (!requestInFlight && checkingStatus.current !== undefined) {
       if (phase === "applied") closeEdit(checkingStatus.current);

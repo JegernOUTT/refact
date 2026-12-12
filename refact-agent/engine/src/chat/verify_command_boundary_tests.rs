@@ -385,6 +385,7 @@ async fn http_update_goal_with_an_unverifiable_criterion_is_not_a_bad_request() 
         }
         let before = session.lock().await.messages.clone();
         let request = CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: uuid::Uuid::new_v4().to_string(),

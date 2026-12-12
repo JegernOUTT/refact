@@ -7,6 +7,8 @@ import React, {
   useState,
 } from "react";
 import { Flex } from "@radix-ui/themes";
+import { ArrowLeft } from "lucide-react";
+import { ScrollArea } from "../components/ScrollArea";
 import {
   selectThreadIds,
   selectChatId,
@@ -38,6 +40,8 @@ import { Provider } from "react-redux";
 import { Theme } from "../components/Theme";
 import { useEventBusForWeb } from "../hooks/useEventBusForWeb";
 import {
+  type Page,
+  change,
   push,
   popBackTo,
   pop,
@@ -50,6 +54,8 @@ import { Tab } from "../components/Toolbar/Toolbar";
 import { PageWrapper } from "../components/PageWrapper";
 
 import { LoginPage } from "./Login";
+import { useAccountNavigation } from "./Users/AccountNavigation";
+import { UsersWorkspace } from "./Users/UsersWorkspace";
 import { selectOpenTasksFromRoot, TaskList } from "./Tasks";
 import { KnowledgeWorkspace } from "./Knowledge";
 import { CodeIntelWorkspace } from "./CodeIntel";
@@ -67,6 +73,8 @@ import { BuddyErrorBoundary } from "./Buddy/BuddyErrorBoundary";
 import { ChatLoading } from "../components/ChatContent/ChatLoading";
 import { Button, ErrorState, LoadingState } from "../components/ui";
 import { SplashScreen } from "./Splash";
+import { StartupScreen } from "./Splash/StartupScreen";
+import { startupCopy } from "./Splash/startupCopy";
 import { selectBackendLastOkAt, selectBackendStatus } from "./Connection";
 import {
   beginBuddyCrashSession,
@@ -150,8 +158,15 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
   const backendStatus = useAppSelector(selectBackendStatus);
   const backendLastOkAt = useAppSelector(selectBackendLastOkAt);
   const isGlobalAuthError = useAppSelector(getIsAuthError);
-  const providerBootstrap = useProviderBootstrapState();
+  const config = useConfig();
+  const { manageProjectSettings, isMember } = useAccountNavigation(config.host);
+  const providerBootstrap = useProviderBootstrapState(manageProjectSettings);
+  const busError = isMember
+    ? providerBootstrap.capsQuery.connection.error
+    : undefined;
   const isAuthError =
+    busError?.code === "unauthorized" ||
+    busError?.code === "revoked" ||
     providerBootstrap.capsQuery.isAuthError ||
     providerBootstrap.providersQuery.isAuthError ||
     isGlobalAuthError;
@@ -164,7 +179,6 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
   useProjectBrowserAutoOpen();
   useBrowserOnlineStatus();
 
-  const config = useConfig();
   const projectStorageNamespaceTrusted = isProjectStorageNamespaceTrusted();
   const projectStorageNamespace = getProjectStorageNamespace();
   const trustedProjectStorageNamespace = projectStorageNamespaceTrusted
@@ -323,7 +337,8 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
     isPageInHistory("task workspace") ||
     isPageInHistory("task agent");
 
-  const canAccessApp = providerBootstrap.canAccessApp;
+  const canAccessApp =
+    providerBootstrap.canAccessApp && (!isMember || !isAuthError);
   useBuddyWorkDeepLink(canAccessApp && isLoggedIn);
   const deepLink = useChatDeepLink(
     canAccessApp && isLoggedIn,
@@ -386,6 +401,8 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
       hadAppAccessRef.current = true;
       if (!isLoggedIn) {
         dispatch(push({ name: "history" }));
+      } else if (isMember && desiredPage.name === "login page") {
+        dispatch(popBackTo({ name: "history" }));
       }
       return;
     }
@@ -420,6 +437,7 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
     providerBootstrap.status,
     desiredPage.name,
     isAuthError,
+    isMember,
     isLoggedIn,
     dispatch,
   ]);
@@ -438,10 +456,6 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
   useEffectOnce(() => {
     setIsChatReady(true);
   });
-
-  const goBack = useCallback(() => {
-    dispatch(pop());
-  }, [dispatch]);
 
   const pageWrapperStyle = useMemo<React.CSSProperties | undefined>(() => {
     if (renderedPage.name === "history") {
@@ -470,6 +484,7 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
     }
     if (
       desiredPage.name === "knowledge graph" ||
+      desiredPage.name === "users" ||
       desiredPage.name === "code intel" ||
       desiredPage.name === "performance" ||
       desiredPage.name === "refact daemon" ||
@@ -596,6 +611,30 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
 
   const showWorkspaceShell =
     canAccessApp && isLoggedIn && renderedPage.name !== "login page";
+  const restrictedStartup =
+    !manageProjectSettings &&
+    !canAccessApp &&
+    (isAuthError ? (
+      <ErrorState title="Workspace access denied" />
+    ) : (
+      <StartupScreen
+        {...startupCopy(
+          providerBootstrap.status,
+          providerBootstrap.connectionIssue,
+        )}
+        showDiagnostics={false}
+        actions={
+          providerBootstrap.status === "provider_error" && (
+            <Button
+              onClick={providerBootstrap.retry}
+              disabled={providerBootstrap.isRetrying}
+            >
+              Retry
+            </Button>
+          )
+        }
+      />
+    ));
 
   return (
     <Flex
@@ -606,7 +645,9 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
       className={styles.rootFlex}
       data-element="app-root"
     >
-      {showStartupSplash ? (
+      {restrictedStartup ? (
+        restrictedStartup
+      ) : showStartupSplash ? (
         <SplashScreen
           status={providerBootstrap.status}
           issue={providerBootstrap.connectionIssue}
@@ -628,7 +669,9 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
                 renderedPage.name === "login page"
               }
             >
-              {renderedPage.name === "login page" && <LoginPage />}
+              {renderedPage.name === "login page" && manageProjectSettings && (
+                <LoginPage />
+              )}
               {navigation.pending && (
                 <LoadingState label="Opening linked target…" />
               )}
@@ -670,47 +713,7 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
                   <WorkspaceView />
                 </InternalLinkProvider>
               )}
-              {!pageHidden && isSettingsPage(renderedPage) && (
-                <SettingsHub
-                  page={renderedPage}
-                  onBack={goBack}
-                  host={config.host}
-                  tabbed={config.tabbed}
-                />
-              )}
-              {!pageHidden && renderedPage.name === "tasks list" && (
-                <TaskList backFromTasks={goBack} />
-              )}
-              {!pageHidden && renderedPage.name === "knowledge graph" && (
-                <KnowledgeWorkspace />
-              )}
-
-              {!pageHidden && renderedPage.name === "code intel" && (
-                <CodeIntelWorkspace
-                  backFromCodeIntel={goBack}
-                  host={config.host}
-                />
-              )}
-
-              {!pageHidden && renderedPage.name === "stats dashboard" && (
-                <StatsDashboard
-                  backFromDashboard={goBack}
-                  tabbed={config.tabbed}
-                  host={config.host}
-                />
-              )}
-
-              {!pageHidden && renderedPage.name === "performance" && (
-                <PerformancePage onBack={goBack} />
-              )}
-
-              {!pageHidden && renderedPage.name === "refact daemon" && (
-                <RefactDaemonPage backFromDaemon={goBack} />
-              )}
-
-              {!pageHidden && renderedPage.name === "bug report" && (
-                <BugReportPage onBack={goBack} />
-              )}
+              {!pageHidden && <WorkspacePage page={renderedPage} />}
             </PageWrapper>
           </MaybeWorkspaceShell>
           {renderedPage.name !== "login page" && (
@@ -733,9 +736,89 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
   );
 };
 
+export function WorkspacePage({ page }: { page: Page }) {
+  const { host, tabbed } = useConfig();
+  const access = useAccountNavigation(host);
+  const dispatch = useAppDispatch();
+  const hasPrevious = useAppSelector((state) => selectPages(state).length > 1);
+  const goBack = useCallback(() => {
+    dispatch(hasPrevious ? pop() : change({ name: "history" }));
+  }, [dispatch, hasPrevious]);
+  const back = (
+    <Button variant="ghost" leftIcon={ArrowLeft} onClick={goBack}>
+      Back
+    </Button>
+  );
+  const denied = <ErrorState title="This page is unavailable" retry={back} />;
+
+  switch (page.name) {
+    case "users":
+      return access.users ? (
+        <ScrollArea asChild scrollbars="vertical">
+          <main>
+            {back}
+            <UsersWorkspace {...access.users} />
+          </main>
+        </ScrollArea>
+      ) : (
+        denied
+      );
+    case "tasks list":
+      return <TaskList backFromTasks={goBack} />;
+    case "knowledge graph":
+      return access.readKnowledge ? <KnowledgeWorkspace /> : denied;
+    case "code intel":
+      return access.readCodeIntelligence ? (
+        <CodeIntelWorkspace backFromCodeIntel={goBack} host={host} />
+      ) : (
+        denied
+      );
+    case "history":
+    case "chat":
+    case "login page":
+    case "task workspace":
+    case "task agent":
+    case "buddy":
+      return null;
+  }
+
+  if (!access.manageProjectSettings) return denied;
+  switch (page.name) {
+    case "stats dashboard":
+      return (
+        <StatsDashboard
+          backFromDashboard={goBack}
+          tabbed={tabbed}
+          host={host}
+        />
+      );
+    case "performance":
+      return <PerformancePage onBack={goBack} />;
+    case "refact daemon":
+      return <RefactDaemonPage backFromDaemon={goBack} />;
+    case "bug report":
+      return <BugReportPage onBack={goBack} />;
+    default:
+      return isSettingsPage(page) ? (
+        <SettingsHub page={page} onBack={goBack} host={host} tabbed={tabbed} />
+      ) : null;
+  }
+}
+
 export const InnerApp: React.FC<AppProps> = (props) => {
   const surface = useAppSelector(selectSurface);
-  if (surface === "dashboard") return <DaemonDashboardShell />;
+  const { host } = useConfig();
+  const access = useAccountNavigation(host);
+  if (surface === "dashboard") {
+    return access.manageProjectSettings ? (
+      <DaemonDashboardShell />
+    ) : (
+      <ErrorState title="This page is unavailable" />
+    );
+  }
+  if (!access.manageProjectSettings && !access.isMember) {
+    return <ErrorState title="Workspace access denied" />;
+  }
   return (
     <WorkspaceSurfaceRoutes>
       <WorkspaceApp {...props} />
@@ -744,18 +827,25 @@ export const InnerApp: React.FC<AppProps> = (props) => {
 };
 
 // TODO: move this to the `app` directory.
-export const App = () => {
+export const App = ({
+  wrapWorkspace,
+}: {
+  wrapWorkspace?: (children: React.ReactNode) => React.ReactNode;
+}) => {
+  const workspace = (
+    <>
+      <BuildMismatchBanner />
+      <AbortControllerProvider>
+        <BuddyErrorBoundary showThreadReportPanel>
+          <InnerApp />
+        </BuddyErrorBoundary>
+      </AbortControllerProvider>
+    </>
+  );
   return (
     <BuddyErrorBoundary>
       <Provider store={store}>
-        <Theme>
-          <BuildMismatchBanner />
-          <AbortControllerProvider>
-            <BuddyErrorBoundary showThreadReportPanel>
-              <InnerApp />
-            </BuddyErrorBoundary>
-          </AbortControllerProvider>
-        </Theme>
+        <Theme>{wrapWorkspace ? wrapWorkspace(workspace) : workspace}</Theme>
       </Provider>
     </BuddyErrorBoundary>
   );

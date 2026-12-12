@@ -63,6 +63,7 @@ fn run_git(cwd: &Path, args: &[&str]) -> String {
 
 fn init_repo(root: &Path) {
     run_git(root, &["init"]);
+    std::fs::write(root.join(".git/info/exclude"), ".refact/\n").expect("exclude engine state");
     run_git(root, &["checkout", "-b", "main"]);
     run_git(root, &["config", "core.autocrlf", "false"]);
     run_git(root, &["config", "user.email", "test@example.com"]);
@@ -3426,4 +3427,276 @@ async fn completed_child_takes_a_continued_turn_without_rewriting_its_completion
         Some("first answer")
     );
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+fn recorded_small_name(project: &Path, chat_id: &str) -> String {
+    let registry: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(project.join(".refact").join("chat-aliases.json"))
+            .expect("small-name registry"),
+    )
+    .expect("small-name registry json");
+    let names = registry["aliases"]
+        .as_object()
+        .expect("small-name registry entries")
+        .iter()
+        .filter(|(_, owner)| owner.as_str() == Some(chat_id))
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(names.len(), 1, "{chat_id} has small names {names:?}");
+    names.into_iter().next().unwrap()
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn accepted_children_have_distinct_project_small_names_before_they_start() {
+    use refact_work_core::{AdmissionRequest, CoordinationSettings, WorkKey, WorkScope};
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let _runner = {
+        let started = started.clone();
+        crate::agents::spawn::install_test_runner(Arc::new(move |_gcx, messages, config| {
+            let started = started.clone();
+            Box::pin(async move {
+                started
+                    .lock()
+                    .await
+                    .push(config.chat_id.clone().expect("child chat id"));
+                Ok(completed_result(messages, config))
+            })
+        }))
+    };
+    let fixture = repo_fixture().await;
+    fixture
+        .app
+        .work_scheduler
+        .configure(CoordinationSettings {
+            max_active_engine: 1,
+            max_active_project: 1,
+            max_active_root: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    let project = crate::coordination::roots::project_identity(&fixture.source);
+    let blocker = fixture
+        .app
+        .work_scheduler
+        .reserve(AdmissionRequest::new(
+            WorkKey::trajectory("small-name-blocker").run(1),
+            WorkScope::new(
+                refact_work_core::ProjectKey::new(project),
+                refact_work_core::CheckoutKey::new("small-name-blocker"),
+            ),
+        ))
+        .unwrap()
+        .acquire()
+        .await
+        .unwrap();
+    let parent_worktree = WorktreeService::new(fixture.cache.clone(), fixture.source.clone())
+        .expect("service")
+        .create_worktree(crate::worktrees::types::CreateWorktreeRequest {
+            branch: Some("refact/subagent/small-name-parent".to_string()),
+            base_branch: Some("work".to_string()),
+            chat_id: Some("small-name-parent".to_string()),
+            kind: Some("subagent".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("create parent worktree")
+        .worktree
+        .meta;
+    let mut request = spawn_request("small-name-parent", BgAgentKind::Subagent);
+    request.parent_worktree = Some(parent_worktree.clone());
+    fixture.install_parent(&request).await;
+
+    let first = crate::agents::spawn::spawn_background_agent(fixture.app.clone(), request.clone())
+        .await
+        .expect("first child accepted");
+    let second = crate::agents::spawn::spawn_background_agent(fixture.app.clone(), request)
+        .await
+        .expect("second child accepted");
+
+    let first_name = recorded_small_name(&fixture.source, &first.child_chat_id);
+    let second_name = recorded_small_name(&fixture.source, &second.child_chat_id);
+    assert_ne!(first_name, second_name);
+    assert_eq!(first.route.from.chat_id, "small-name-parent");
+    assert_eq!(first.route.to.alias, first_name);
+    let queued = fixture.app.agents.pending_deliveries(&first.agent_id).await;
+    let notice = queued
+        .iter()
+        .find(|d| d.source == crate::agents::push::NOTICE_SIBLING)
+        .unwrap();
+    let route = notice.route.as_ref().unwrap();
+    assert_eq!(route.kind, "sibling_notice");
+    assert_eq!(route.from, second.route.to);
+    assert_eq!(route.to, first.route.to);
+    assert_eq!(
+        notice.stamp_messages()[0].extra["route"],
+        serde_json::json!(route)
+    );
+    for (name, child) in [
+        (&first_name, &first.child_chat_id),
+        (&second_name, &second.child_chat_id),
+    ] {
+        assert!(crate::chat::alias::looks_like_alias(name), "{name}");
+        assert_eq!(
+            crate::chat::alias::resolve(&fixture.source, name)
+                .await
+                .as_deref(),
+            Some(child.as_str())
+        );
+        assert!(!fixture.app.chat.sessions.read().await.contains_key(child));
+    }
+    assert!(!parent_worktree
+        .root
+        .join(".refact")
+        .join("chat-aliases.json")
+        .exists());
+    assert!(started.lock().await.is_empty());
+
+    drop(blocker);
+    let children = vec![first.child_chat_id.clone(), second.child_chat_id.clone()];
+    assert_eq!(
+        await_completion(first).await.status,
+        BgAgentStatus::Completed
+    );
+    assert_eq!(
+        await_completion(second).await.status,
+        BgAgentStatus::Completed
+    );
+    let mut ran = started.lock().await.clone();
+    ran.sort();
+    let mut expected = children.clone();
+    expected.sort();
+    assert_eq!(ran, expected);
+    assert_eq!(
+        recorded_small_name(&fixture.source, &children[0]),
+        first_name
+    );
+    let registry = fixture.source.join(".refact").join("chat-aliases.json");
+    let settled = std::fs::read_to_string(&registry).unwrap();
+    assert_eq!(
+        crate::chat::alias::alias_for(&fixture.source, &children[1])
+            .await
+            .unwrap(),
+        second_name
+    );
+    assert_eq!(std::fs::read_to_string(&registry).unwrap(), settled);
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn previews_and_launches_refused_before_creation_leave_small_names_untouched() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let runs = Arc::new(AtomicUsize::new(0));
+    let _runner = {
+        let runs = runs.clone();
+        crate::agents::spawn::install_test_runner(Arc::new(move |_gcx, messages, config| {
+            let runs = runs.clone();
+            Box::pin(async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(completed_result(messages, config))
+            })
+        }))
+    };
+    let fixture = repo_fixture().await;
+    let parent_id = "small-name-refusals";
+    let request = spawn_request(parent_id, BgAgentKind::Subagent);
+    fixture.install_parent(&request).await;
+    let registry = fixture.source.join(".refact").join("chat-aliases.json");
+
+    crate::agents::spawn::preview_launch(&fixture.app, &request)
+        .await
+        .expect("preview before any launch");
+    assert!(!registry.exists());
+
+    let accepted =
+        crate::agents::spawn::spawn_background_agent(fixture.app.clone(), request.clone())
+            .await
+            .expect("accepted child");
+    let accepted_child = accepted.child_chat_id.clone();
+    assert_eq!(
+        await_completion(accepted).await.status,
+        BgAgentStatus::Completed
+    );
+    recorded_small_name(&fixture.source, &accepted_child);
+    let named = std::fs::read_to_string(&registry).unwrap();
+
+    crate::agents::spawn::preview_launch(&fixture.app, &request)
+        .await
+        .expect("preview after a launch");
+    let mut unbounded = request.clone();
+    unbounded.max_steps = 0;
+    assert_eq!(
+        crate::agents::spawn::spawn_background_agent(fixture.app.clone(), unbounded)
+            .await
+            .err()
+            .as_deref(),
+        Some("launch step bound exceeds Settings ceiling")
+    );
+    fixture.app.gcx.shutdown_flag.store(true, Ordering::Release);
+    assert_eq!(
+        crate::agents::spawn::spawn_background_agent(fixture.app.clone(), request)
+            .await
+            .err()
+            .as_deref(),
+        Some("launch cancelled before acceptance")
+    );
+
+    assert_eq!(std::fs::read_to_string(&registry).unwrap(), named);
+    assert_eq!(
+        fixture
+            .app
+            .agents
+            .list_for_parent(parent_id, Default::default())
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+#[serial(test_runner)]
+#[tokio::test]
+async fn unusable_small_name_registry_fails_the_launch_and_keeps_the_failed_record() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let runs = Arc::new(AtomicUsize::new(0));
+    let _runner = {
+        let runs = runs.clone();
+        crate::agents::spawn::install_test_runner(Arc::new(move |_gcx, messages, config| {
+            let runs = runs.clone();
+            Box::pin(async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(completed_result(messages, config))
+            })
+        }))
+    };
+    let fixture = repo_fixture().await;
+    let parent_id = "small-name-broken-registry";
+    let request = spawn_request(parent_id, BgAgentKind::Subagent);
+    fixture.install_parent(&request).await;
+    let registry = fixture.source.join(".refact").join("chat-aliases.json");
+    std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
+    std::fs::write(&registry, "{not json").unwrap();
+
+    let error = crate::agents::spawn::spawn_background_agent(fixture.app.clone(), request)
+        .await
+        .err()
+        .expect("a launch without a small name is refused");
+    assert!(
+        error.starts_with("chat alias registry is unreadable"),
+        "{error}"
+    );
+    let records = fixture
+        .app
+        .agents
+        .list_for_parent(parent_id, Default::default())
+        .await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].status, BgAgentStatus::Failed);
+    assert_eq!(records[0].error.as_deref(), Some(error.as_str()));
+    assert!(records[0].child_chat_id.is_none());
+    let scheduler = fixture.app.work_scheduler.snapshot();
+    assert_eq!((scheduler.active, scheduler.outstanding), (0, 0));
+    assert_eq!(fixture.app.chat.sessions.read().await.len(), 1);
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read_to_string(&registry).unwrap(), "{not json");
 }

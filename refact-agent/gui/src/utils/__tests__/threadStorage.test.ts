@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, onTestFinished } from "vitest";
+import { setEventBusAccount } from "../../services/refact/eventBus/account";
 import {
   saveLastThreadParams,
   getLastThreadParams,
@@ -14,6 +15,39 @@ import {
 describe("threadStorage", () => {
   beforeEach(() => {
     localStorage.clear();
+  });
+
+  it("isolates shared-chat drafts and mode parameters by account and role without migrating legacy values", () => {
+    onTestFinished(() => setEventBusAccount(null));
+    const save = (value: string) => {
+      saveDraftMessage("shared", value);
+      saveModeParams("agent", { model: value });
+    };
+    const check = (value?: string) => {
+      expect(getDraftMessage("shared")).toBe(value ?? "");
+      expect(getModeParams("agent").model).toBe(value);
+    };
+    save("host");
+    setEventBusAccount({ id: "a", role: "admin" });
+    check();
+    save("admin");
+    setEventBusAccount({ id: "a", role: "user" });
+    check();
+    save("member");
+    setEventBusAccount({ id: "b", role: "user" });
+    check();
+    save("other");
+    clearAllDraftMessages();
+    expect(getDraftMessage("shared")).toBe("");
+    setEventBusAccount({ id: "a", role: "user" });
+    check("member");
+    clearDraftMessage("shared");
+    setEventBusAccount({ id: "a", role: "admin" });
+    check("admin");
+    setEventBusAccount(null);
+    check("host");
+    expect(localStorage.getItem("refact_mode_params_agent")).toContain("host");
+    expect(localStorage.getItem("refact_draft_messages")).toContain("host");
   });
 
   describe("thread parameters", () => {

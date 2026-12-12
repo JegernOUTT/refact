@@ -42,6 +42,7 @@ pub fn start(app: AppState) {
     let hub = app.gcx.event_bus.clone();
     hub.keep_producer(tokio::spawn(workspace_and_activity(app.clone())));
     hub.keep_producer(tokio::spawn(history(app.clone())));
+    hub.keep_producer(tokio::spawn(super::account_lists::run(app.clone())));
     hub.keep_producer(tokio::spawn(super::projections::run(app.clone())));
     hub.keep_producer(tokio::spawn(chats(app)));
 }
@@ -103,6 +104,14 @@ async fn load_history(
     app: &AppState,
     key: &TopicKey,
 ) -> Option<HistoryListPayload<crate::chat::TrajectoryMeta>> {
+    load_filtered_history(app, key, |_| true).await
+}
+
+pub(super) async fn load_filtered_history(
+    app: &AppState,
+    key: &TopicKey,
+    allows: impl Fn(&str) -> bool,
+) -> Option<HistoryListPayload<crate::chat::TrajectoryMeta>> {
     let variant = match &key.scope {
         Scope::Project {
             variant, ..
@@ -110,12 +119,13 @@ async fn load_history(
         Scope::Daemon => None,
     };
     let limit = if variant.is_none() { 300 } else { 200 };
-    let page = crate::chat::list_trajectories_page_for(
+    let page = crate::chat::trajectories::list_trajectories_page_for_with_filter(
         app.clone(),
         limit,
         variant,
         true,
         TrajectoryIndexListingCaller::Sidebar,
+        allows,
     )
     .await
     .ok()?;
@@ -141,7 +151,11 @@ async fn history(app: AppState) {
         let desired: BTreeSet<_> = hub
             .interests()
             .into_iter()
-            .filter(|(p, k)| *p == Partition::Project && k.topic == Topic::HistoryList)
+            .filter(|(p, k)| {
+                *p == Partition::Project
+                    && k.topic == Topic::HistoryList
+                    && super::keyed::resource_id(k).is_none()
+            })
             .map(|(_, k)| k)
             .collect();
         for key in pages.difference(&desired) {

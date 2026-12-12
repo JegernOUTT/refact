@@ -1,4 +1,5 @@
 import { isRecord } from "../../utils/isRecord";
+import { isCurrentUsersProject } from "./usersApi";
 
 export type WhoamiAccount = {
   id: string;
@@ -17,8 +18,18 @@ export type WhoamiSession =
 
 export type WhoamiFailure = "unavailable" | "malformed" | "cancelled";
 
+export type VerifiedWhoami = {
+  ok: true;
+  session: WhoamiSession;
+  project?: {
+    projectId: string | null;
+    setupAllowed: boolean;
+    resumeAllowed?: true;
+  };
+};
+
 export type WhoamiResult =
-  | { ok: true; session: WhoamiSession }
+  | VerifiedWhoami
   | { ok: false; reason: WhoamiFailure };
 
 const WHOAMI_PATH = "v1/auth/whoami";
@@ -104,7 +115,30 @@ async function requestWhoami(
     return { ok: false, reason: "malformed" };
   }
   const session = parseWhoami(value);
-  return session ? { ok: true, session } : { ok: false, reason: "malformed" };
+  if (!session || !isRecord(value)) return { ok: false, reason: "malformed" };
+  if (
+    !hasOwn(value, "projectId") &&
+    !hasOwn(value, "setupAllowed") &&
+    !hasOwn(value, "resumeAllowed")
+  )
+    return { ok: true, session };
+  const projectId = own(value, "projectId");
+  const setupAllowed = own(value, "setupAllowed");
+  const resumeAllowed = own(value, "resumeAllowed");
+  if (
+    typeof setupAllowed !== "boolean" ||
+    (resumeAllowed !== undefined && (resumeAllowed !== true || setupAllowed)) ||
+    ((resumeAllowed ?? setupAllowed) &&
+      (session.mode !== "off" || projectId === null)) ||
+    (projectId !== null &&
+      (typeof projectId !== "string" ||
+        !isCurrentUsersProject({ projectId, mount: window.location.pathname })))
+  )
+    return { ok: false, reason: "malformed" };
+  const project: VerifiedWhoami["project"] = resumeAllowed
+    ? { projectId, setupAllowed, resumeAllowed }
+    : { projectId, setupAllowed };
+  return { ok: true, session, project };
 }
 
 export async function readWhoami(signal?: AbortSignal): Promise<WhoamiResult> {

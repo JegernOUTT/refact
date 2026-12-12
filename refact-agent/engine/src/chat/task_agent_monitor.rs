@@ -203,6 +203,29 @@ async fn ensure_planner_task_meta(
     Err(error)
 }
 
+pub(crate) struct PlannerNoticeReceipt {
+    pub outcome: DeliveryOutcome,
+    pub receipt: serde_json::Value,
+}
+
+async fn deliver_planner_notice(
+    app: AppState,
+    mut delivery: PendingDelivery,
+    route: refact_core::chat_types::AgentRoute,
+    tool: &str,
+) -> Result<PlannerNoticeReceipt, String> {
+    let id = delivery.id.clone();
+    delivery.route = Some(route.clone());
+    let outcome = deliver_to_chat(app, &route.to.chat_id, delivery).await?;
+    Ok(PlannerNoticeReceipt {
+        outcome,
+        receipt: route.receipt(json!({
+            "kind": tool, "delivery_id": id, "outcome": outcome,
+            "accepted": matches!(outcome, DeliveryOutcome::Delivered | DeliveryOutcome::Queued | DeliveryOutcome::Duplicate),
+        })),
+    })
+}
+
 /// Wake the planner for a blocking question raised via `agent_ask_planner`.
 /// The question itself is already durably recorded on the card as an `[ASK:...]`
 /// status update; the chosen push mode controls when the notice lands, while
@@ -211,13 +234,22 @@ pub(crate) async fn notify_planner_blocking_question(
     app: AppState,
     task_id: &str,
     card_id: &str,
-    _planner_chat_id: &str,
+    sender: (&str, Option<&str>),
     question_id: &str,
     question: &str,
     push: PushMode,
-) -> Result<DeliveryOutcome, String> {
+) -> Result<PlannerNoticeReceipt, String> {
     let owner = current_owner(&app, task_id).await?;
     let planner_chat_id = owner.as_str();
+    let mut route = crate::chat::alias::task_route(
+        app.gcx.clone(),
+        task_id,
+        "planner_question",
+        sender,
+        (planner_chat_id, None),
+    )
+    .await?;
+    route.question_id = Some(question_id.into());
     let notice = task_agent_monitor_notice(
         json!({
             "kind": "blocking_question",
@@ -226,8 +258,8 @@ pub(crate) async fn notify_planner_blocking_question(
             "question_id": question_id,
         }),
         format!(
-            "Task agent raised a BLOCKING question on card {} (question {}). Answer it with planner_reply(card_id=\"{}\", question_id=\"{}\", answer=\"...\").\n\nQuestion:\n{}",
-            card_id, question_id, card_id, question_id, question
+            "Task agent raised a BLOCKING question on card {} (question {}, from {} · chat_id {}). Answer it with planner_reply(card_id=\"{}\", question_id=\"{}\", answer=\"...\").\n\nQuestion:\n{}",
+            card_id, question_id, route.from.alias, route.from.chat_id, card_id, question_id, question
         ),
     );
 
@@ -247,9 +279,8 @@ pub(crate) async fn notify_planner_blocking_question(
     )
     .await?;
 
-    deliver_to_chat(
+    deliver_planner_notice(
         app,
-        planner_chat_id,
         PendingDelivery::with_id(
             format!("task-agent-blocking-question:{task_id}:{card_id}:{question_id}"),
             vec![notice],
@@ -257,6 +288,8 @@ pub(crate) async fn notify_planner_blocking_question(
             TASK_AGENT_MONITOR_SOURCE,
             true,
         ),
+        route,
+        "agent_ask_planner",
     )
     .await
 }
@@ -942,7 +975,7 @@ async fn mark_agent_as_failed(
     task_id: &str,
     card_id: &str,
     expected_agent_id: Option<&str>,
-    planner_chat_id: Option<&str>,
+    _planner_chat_id: Option<&str>,
     reason: &str,
     failure_kind: AgentFailureKind,
 ) -> Result<(), String> {
@@ -1145,12 +1178,16 @@ async fn mark_agent_as_failed(
             board.clone()
         });
 
+    let sender = board
+        .get_card(card_id)
+        .and_then(|card| Some((card.agent_chat_id.as_deref()?, card.assignee.as_deref())));
     if let Err(e) = notify_planner_agents_finished(
         app.clone(),
         task_id,
         &notification_board,
         all_finished,
-        planner_chat_id,
+        sender,
+        false,
     )
     .await
     {
@@ -1218,8 +1255,9 @@ pub(crate) async fn notify_planner_agents_finished(
     task_id: &str,
     board: &crate::tasks::types::TaskBoard,
     all_finished: bool,
-    _planner_chat_id: Option<&str>,
-) -> Result<(), String> {
+    sender: Option<(&str, Option<&str>)>,
+    success: bool,
+) -> Result<Option<PlannerNoticeReceipt>, String> {
     let since = match storage::load_task_meta(app.gcx.clone(), task_id).await {
         Ok(meta) => meta
             .last_agents_summary_at
@@ -1315,6 +1353,25 @@ pub(crate) async fn notify_planner_agents_finished(
         "Other agents may still be running. Run `check_agents` to see live status or `board_get(card_id)` for full details."
     };
 
+    let planner_chat_id = current_owner(&app, task_id).await?;
+    let mut route = None;
+    let mut heading = heading.to_owned();
+    if let Some(sender) = sender {
+        let mut notification = crate::chat::alias::task_route(
+            app.gcx.clone(),
+            task_id,
+            "task_finished",
+            sender,
+            (&planner_chat_id, None),
+        )
+        .await?;
+        notification.status = Some(if success { "done" } else { "failed" }.into());
+        heading.push_str(&format!(
+            "\nFrom {} · chat_id {}",
+            notification.from.alias, notification.from.chat_id
+        ));
+        route = Some(notification);
+    }
     let planner_message = format!(
         "{}\n\n{}\n\n{}",
         heading,
@@ -1341,8 +1398,6 @@ pub(crate) async fn notify_planner_agents_finished(
     );
 
     let sessions = app.chat.sessions.clone();
-
-    let planner_chat_id = current_owner(&app, task_id).await?;
     let planner_session =
         get_or_create_session_with_trajectory(app.clone(), &sessions, &planner_chat_id)
             .await
@@ -1357,17 +1412,21 @@ pub(crate) async fn notify_planner_agents_finished(
     )
     .await?;
 
-    deliver_to_chat(
-        app.clone(),
-        &planner_chat_id,
-        PendingDelivery::new(
-            vec![notice],
-            PushMode::Append,
-            TASK_AGENT_MONITOR_SOURCE,
-            true,
-        ),
-    )
-    .await?;
+    let delivery = PendingDelivery::new(
+        vec![notice],
+        PushMode::Append,
+        TASK_AGENT_MONITOR_SOURCE,
+        true,
+    );
+    let receipt = match route {
+        Some(route) => {
+            Some(deliver_planner_notice(app.clone(), delivery, route, "agent_finish").await?)
+        }
+        None => {
+            deliver_to_chat(app.clone(), &planner_chat_id, delivery).await?;
+            None
+        }
+    };
 
     // Best-effort: mark summary as emitted.
     if let Ok(mut meta) = storage::load_task_meta(app.gcx.clone(), task_id).await {
@@ -1375,7 +1434,7 @@ pub(crate) async fn notify_planner_agents_finished(
         let _ = storage::save_task_meta(app.gcx.clone(), task_id, &meta).await;
     }
 
-    Ok(())
+    Ok(receipt)
 }
 
 pub(crate) async fn remove_agent_worktree_and_branch(
@@ -2506,7 +2565,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn blocking_question_append_preserves_busy_draft_and_deduplicates() {
-        let (_temp, app, task_id, _agent_chat_id, _agent_arc, planner_arc) =
+        let (_temp, app, task_id, agent_chat_id, _agent_arc, planner_arc) =
             setup_monitor_case("doing", SessionState::Idle, Duration::from_secs(90), vec![]).await;
         let (draft, messages) = {
             let planner = planner_arc.lock().await;
@@ -2516,19 +2575,28 @@ pub(crate) mod tests {
             )
         };
         for expected in [DeliveryOutcome::Queued, DeliveryOutcome::Duplicate] {
+            let notice = notify_planner_blocking_question(
+                app.clone(),
+                &task_id,
+                "T-1",
+                (&agent_chat_id, Some("agent-1")),
+                "q-1",
+                "Which approach?",
+                PushMode::Append,
+            )
+            .await
+            .unwrap();
+            assert_eq!(notice.outcome, expected);
+            let route = &notice.receipt["route"];
+            assert_eq!(route["kind"], "planner_question");
+            assert_eq!(route["from"]["chat_id"], agent_chat_id);
+            assert_eq!(route["to"]["chat_id"], "planner-test");
+            assert_eq!(route["question_id"], "q-1");
+            assert_eq!(route["to"], notice.receipt["to"]);
+            let planner = planner_arc.lock().await;
             assert_eq!(
-                notify_planner_blocking_question(
-                    app.clone(),
-                    &task_id,
-                    "T-1",
-                    "planner-test",
-                    "q-1",
-                    "Which approach?",
-                    PushMode::Append,
-                )
-                .await
-                .unwrap(),
-                expected
+                &planner.pending_deliveries[0].stamp_messages()[0].extra["route"],
+                route
             );
         }
         let mut planner = planner_arc.lock().await;
@@ -2721,7 +2789,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn cancelled_agent_failure_attempts_cleanup() {
-        let (_temp, app, task_id, _agent_chat_id, _agent_arc, _planner_arc) =
+        let (_temp, app, task_id, agent_chat_id, _agent_arc, planner_arc) =
             setup_monitor_case("doing", SessionState::Idle, Duration::from_secs(90), vec![]).await;
 
         mark_agent_as_failed(
@@ -2746,6 +2814,20 @@ pub(crate) mod tests {
         assert!(report.contains("no worktree recorded"));
         assert!(report.contains("no branch recorded"));
         assert!(!report.contains("retained for inspection or retry"));
+        let planner = planner_arc.lock().await;
+        let route = planner
+            .pending_deliveries
+            .iter()
+            .find_map(|delivery| {
+                delivery
+                    .route
+                    .as_ref()
+                    .filter(|route| route.kind == "task_finished")
+            })
+            .expect("finish notification");
+        assert_eq!(route.from.chat_id, agent_chat_id);
+        assert_eq!(route.to.chat_id, "planner-test");
+        assert_eq!(route.status.as_deref(), Some("failed"));
     }
 
     #[tokio::test]
@@ -2974,6 +3056,7 @@ pub(crate) mod tests {
             is_name_generated: true,
             last_agents_summary_at: None,
             planner_session_state: None,
+            created_by: None,
         };
         crate::tasks::storage::save_task_meta(gcx.clone(), &task.id, &meta)
             .await

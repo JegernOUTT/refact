@@ -45,6 +45,7 @@ import {
 import {
   beginPendingSubmission,
   pendingSubmissionStore,
+  type SubmissionContent,
 } from "../PendingSubmission/state";
 import {
   adoptFreshChat,
@@ -140,6 +141,7 @@ export interface TaskMeta {
 
 type SubmitChatMessage = {
   chatId: string;
+  previewAuthor?: SubmissionContent["author"];
   content: MessageContent;
   onRequestId?: (requestId: string) => void;
   priority?: boolean;
@@ -406,7 +408,8 @@ async function submitToChat(
   const state = store.getState();
   const config = selectConfig(state);
   const apiKey = selectApiKey(state) ?? undefined;
-  const preview = {
+  const preview: SubmissionContent = {
+    author: input.previewAuthor,
     text:
       typeof content === "string"
         ? content
@@ -574,7 +577,7 @@ type FreshSendRetry = {
   revision: string;
   request: UserMessageRequest;
   clientMessageId: string;
-  preview: { text: string; imageCount: number };
+  preview: SubmissionContent;
 };
 const retryStore = new WeakMap<AppStore, Map<string, FreshSendRetry>>();
 function freshSendRetries(store: AppStore) {

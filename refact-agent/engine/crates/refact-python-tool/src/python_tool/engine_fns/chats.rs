@@ -1500,30 +1500,58 @@ async fn acts_for(
     }
 }
 
+impl EngineOutput {
+    fn with_mail_receipt(mut self, receipt: Option<Value>) -> Self {
+        self.mail_receipt = receipt;
+        self
+    }
+}
+
 /// Delivers project mail as a trusted event from this chat; it never reads as a user message.
 async fn deliver_mail(
     ctx: &EngineCtx,
+    root: &std::path::Path,
     to: &str,
     payload: Value,
     text: String,
+    body: Option<&str>,
     wake: bool,
-) -> Result<refact_chat_api::DeliveryOutcome, EngineError> {
+) -> Result<(refact_chat_api::DeliveryOutcome, Value), EngineError> {
+    let mut route = crate::chat::alias::route(root, "chat_mail", (&ctx.chat_id, None), (to, None))
+        .await
+        .map_err(EngineError::Failed)?;
+    let mail = &payload["mail"];
+    let receipt_text = super::mask::scrub_text(body.unwrap_or(&text));
+    let mail_kind = mail["kind"].clone();
+    route.question_id = mail["request_id"].as_str().map(str::to_owned);
+    route.status = mail["status"]
+        .as_str()
+        .or_else(|| mail["kind"].as_str())
+        .map(str::to_owned);
     let message = crate::chat::internal_roles::event(
         crate::chat::internal_roles::EventSubkind::SystemNotice,
         "chat.mail",
         payload,
         text,
     );
-    let delivery = refact_chat_api::PendingDelivery::new(
+    let mut delivery = refact_chat_api::PendingDelivery::new(
         vec![message],
         refact_chat_api::PushMode::WhenIdle,
         "chat.mail",
         wake,
     );
-    crate::chat::delivery::deliver_to_chat_with_receipt(ctx.app.clone(), to, delivery)
-        .await
-        .map(|receipt| receipt.outcome)
-        .map_err(EngineError::Failed)
+    delivery.route = Some(route.clone());
+    let receipt =
+        crate::chat::delivery::deliver_to_chat_with_receipt(ctx.app.clone(), to, delivery)
+            .await
+            .map_err(EngineError::Failed)?;
+    Ok((
+        receipt.outcome,
+        route.receipt(json!({
+            "kind": "chat_mail", "mail_kind": mail_kind, "text": receipt_text,
+            "outcome": receipt.outcome, "delivery_id": receipt.delivery_id,
+        })),
+    ))
 }
 
 fn mail_kind(args: &Value) -> Result<Option<crate::chat::mail::MailKind>, EngineError> {
@@ -1610,7 +1638,16 @@ fn mail<'a>(
             ));
         }
         let payload = json!({"mail":{"from_chat":ctx.chat_id,"from_alias":alias,"kind":kind_name,"request_id":record.as_ref().map(|record| &record.id),"work":work.map(|(work, _)| work)}});
-        let outcome = deliver_mail(ctx, &id, payload, body, record.is_some()).await?;
+        let (outcome, receipt) = deliver_mail(
+            ctx,
+            &root,
+            &id,
+            payload,
+            body,
+            Some(&text),
+            record.is_some(),
+        )
+        .await?;
         Ok(EngineOutput::new(
             json!({"chat_id":id,"kind":kind_name,"request_id":record.as_ref().map(|record| &record.id),"outcome":outcome}),
             format!(
@@ -1621,7 +1658,7 @@ fn mail<'a>(
                     .map(|record| format!("; wait on or follow {}", record.id))
                     .unwrap_or_default()
             ),
-        ))
+        ).with_mail_receipt(Some(receipt)))
     })
 }
 
@@ -1733,17 +1770,24 @@ fn reply<'a>(
         let payload = json!({"mail":{"from_chat":me,"from_alias":alias,"kind":"reply","request_id":id,"status":status_name}});
         let body = format!("[{status_name} from {alias} on {id}] {text}");
         let delivered = match recipient {
-            Ok(recipient) => deliver_mail(ctx, &recipient, payload, body, false)
-                .await
-                .map(|outcome| (recipient.clone(), outcome))
-                .map_err(|error| format!("chat {recipient} did not get the note: {}", engine_error_text(&error))),
+            Ok(recipient) => {
+                deliver_mail(ctx, &root, &recipient, payload, body, Some(&text), false)
+                    .await
+                    .map(|(outcome, receipt)| (recipient.clone(), outcome, receipt))
+                    .map_err(|error| {
+                        format!(
+                            "chat {recipient} did not get the note: {}",
+                            engine_error_text(&error)
+                        )
+                    })
+            }
             Err(reason) => Err(reason),
         };
         Ok(match delivered {
-            Ok((recipient, outcome)) => EngineOutput::new(
+            Ok((recipient, outcome, receipt)) => EngineOutput::new(
                 json!({"request_id":id,"status":status_name,"delivered_to":recipient,"delivery":outcome}),
                 format!("{id} is {status_name}; chat {recipient} got a note"),
-            ),
+            ).with_mail_receipt(Some(receipt)),
             Err(reason) => EngineOutput::new(
                 json!({"request_id":id,"status":status_name,"delivered_to":null,"not_delivered":reason}),
                 format!("{id} is {status_name}; the answer is kept on the request but was not delivered: {reason}"),
@@ -1833,19 +1877,19 @@ fn withdraw<'a>(
         let payload = json!({"mail":{"from_chat":me,"from_alias":alias,"kind":"withdrawn","request_id":id}});
         let body = format!("[withdrawn by {alias}] {id} no longer needs an answer.");
         let delivered = match &recipient {
-            Ok(recipient) => deliver_mail(ctx, recipient, payload, body, false)
+            Ok(recipient) => deliver_mail(ctx, &root, recipient, payload, body, None, false)
                 .await
-                .map(|_| ())
+                .map(|(_, receipt)| receipt)
                 .map_err(|error| engine_error_text(&error).to_string()),
             Err(reason) => Err(reason.clone()),
         };
         Ok(EngineOutput::new(
             json!({"request_id":id,"status":"withdrawn","notified":recipient.as_ref().ok(),"not_notified":delivered.as_ref().err()}),
             match &delivered {
-                Ok(()) => format!("{id} withdrawn; that chat keeps running"),
+                Ok(_) => format!("{id} withdrawn; that chat keeps running"),
                 Err(reason) => format!("{id} withdrawn; that chat keeps running but was not notified: {reason}"),
             },
-        ))
+        ).with_mail_receipt(delivered.ok()))
     })
 }
 
@@ -2596,6 +2640,7 @@ fn fork<'a>(
             ctx,
             &target,
             refact_chat_api::ChatCommand::BranchFromChat {
+                member_owner: None,
                 source_chat_id: id.clone(),
                 up_to_message_id: message_id,
             },
@@ -5655,9 +5700,11 @@ async fn branch_goal(ctx: &EngineCtx, view: &TargetView) -> Result<EngineOutput,
     let alias = sender_alias(ctx, &root).await;
     let note = deliver_mail(
         ctx,
+        &root,
         &view.id,
         json!({"mail":{"from_chat":ctx.chat_id,"from_alias":alias,"kind":"branch","work":work}}),
         format!("[branch from {alias}] This chat's goal is distinct new work branched from {work}; it is paused until resumed."),
+        None,
         false,
     )
     .await;
@@ -5687,7 +5734,7 @@ async fn branch_goal(ctx: &EngineCtx, view: &TargetView) -> Result<EngineOutput,
             view.thread.title,
             if opened { " (the chat was opened)" } else { "" }
         ),
-    ))
+    ).with_mail_receipt(note.ok().map(|(_, receipt)| receipt)))
 }
 
 fn durable_goal_request(args: &Value) -> Result<Option<refact_chat_api::send::AdoptGoalWorkRequest>, EngineError> {

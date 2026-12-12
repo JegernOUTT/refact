@@ -168,6 +168,32 @@ pub fn build_canonical_openai_tools(tools: &[ToolDesc], supports_tools: bool) ->
     build_canonical_openai_tools_from_aliases(aliases, supports_tools)
 }
 
+// Only project request-owned messages. Removing the stamp keeps re-preparation idempotent.
+pub(crate) fn project_author(message: &mut ChatMessage) {
+    let Some((_, name)) = super::author::signed_by(message) else {
+        return;
+    };
+    let prefix = format!("[{name}] ");
+    message.extra.shift_remove("author");
+    match &mut message.content {
+        ChatContent::SimpleText(text) => text.insert_str(0, &prefix),
+        ChatContent::Multimodal(parts) => {
+            if let Some(text) = parts.iter_mut().find(|part| part.is_text()) {
+                text.m_content.insert_str(0, &prefix);
+            } else {
+                parts.insert(
+                    0,
+                    refact_core::chat_types::MultimodalElement {
+                        m_type: "text".into(),
+                        m_content: prefix,
+                    },
+                );
+            }
+        }
+        ChatContent::ContextFiles(_) => {}
+    }
+}
+
 fn responses_stateful_tail(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     // For stateful Responses API (previous_response_id), we should send only *new* items.
     // In our chat representation, those are the messages *after* the last assistant message
@@ -692,6 +718,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     // operate on exactly what reaches the model. Running the limiter first
     // mutates/reorders messages, which previously made suppression unreliable
     // and silently re-sent every summarized source under context pressure.
+    messages.iter_mut().for_each(project_author);
     let linearized_msgs = apply_summarization_linearize(messages)?;
 
     // 7.5. History validation and fixing
@@ -1176,6 +1203,10 @@ fn fit_outbound_images_to_budget(
     }
     Ok(messages)
 }
+
+#[cfg(test)]
+#[path = "author_projection_tests.rs"]
+mod author_projection_tests;
 
 #[cfg(test)]
 mod tests {

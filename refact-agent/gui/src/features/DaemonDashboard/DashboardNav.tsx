@@ -1,3 +1,4 @@
+import { useDashboardAccess } from "./useDashboardAccess";
 import {
   Activity,
   House,
@@ -41,10 +42,11 @@ const NAV_ITEMS: DashboardNavItem[] = [
 export function DashboardNav({ onNavigate }: { onNavigate?: () => void } = {}) {
   const dispatch = useAppDispatch();
   const currentPage = useAppSelector(selectDashboardPage);
+  const { canOpen } = useDashboardAccess();
 
   return (
     <nav className={styles.nav} aria-label="Dashboard navigation">
-      {NAV_ITEMS.map((item) => {
+      {NAV_ITEMS.filter(({ page }) => canOpen(page)).map((item) => {
         const active = item.page === currentPage;
         return (
           <button

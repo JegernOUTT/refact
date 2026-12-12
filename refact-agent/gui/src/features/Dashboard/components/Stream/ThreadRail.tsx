@@ -11,6 +11,7 @@ import {
 import type { FamilyChild } from "../../streamSelectors";
 import { selectFamilyChildren } from "../../streamSelectors";
 import { formatRelativeTime } from "./streamRowUtils";
+import { ChatAuthorStack } from "./ChatAuthorStack";
 import styles from "./Stream.module.css";
 
 function ChildActivity({ id }: { id: string }) {
@@ -128,6 +129,7 @@ export const ThreadRail: React.FC<ThreadRailProps> = ({
               ) : (
                 <span className={titleClassName}>{child.title}</span>
               )}
+              <ChatAuthorStack authors={child.authors} />
               <span className={styles.railMeta}>
                 <ChildActivity id={child.id} />
                 {meta !== null && <> · {meta}</>}

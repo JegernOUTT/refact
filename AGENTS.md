@@ -218,9 +218,18 @@ taxonomy: `component/*`, `type/*`, `P0-critical`/`P1-important`/`P2-nice`,
        └──────────────► Integrations (GitHub, MCP, shell, browser, DBs)
 ```
 
-- **Engine ↔ GUI**: HTTP REST + SSE streaming (`/v1/chats/subscribe`). GUI sends commands via `POST /v1/chats/{id}/commands`, receives state via SSE events with monotonic `seq` numbers.
+- **Engine ↔ GUI**: HTTP commands (`POST /v1/chats/{id}/commands`) and one SSE event bus (`GET /v1/event-bus`, `POST /v1/event-bus/control`). The daemon mounts project routes under `/p/{project_id}/`. Cursors are per topic key, not global.
 - **Engine ↔ IDE**: LSP protocol (tower-lsp) for editor integration, plus HTTP for chat and tools.
 - **IDE ↔ GUI**: `postMessage` bridge (VSCode `acquireVsCodeApi`, JetBrains `postIntellijMessage`). Events: file context, theme, tool calls.
+
+### Multi-user mode
+
+Off by default. See [the operator guide](docs/multiuser.md) for the trust model, setup,
+recovery and checks. `refact-auth-core` owns the shared account file; named grants are
+project-local. The standalone engine and daemon must agree on caller, route and topic
+permissions. Public links grant a separate read-only projection, never a workspace session.
+The UI hides unavailable operations; enforcement belongs on the server. Agent tools still
+run with host rights. Use isolated temporary accounts and projects for all tests.
 
 ### Background subagents
 
@@ -286,7 +295,7 @@ AGENTS.md files can appear at any directory level. Scope = entire directory tree
 
 - **Shutdown hangs**: `loop {}` without `shutdown_flag`, bare `.recv().await`/`.changed().await` without `select!` + timeout, `tokio::spawn` without stored handle.
 - **Lock inversion**: `gcx.read().await` → inner mutex is safe order. Reversing (inner mutex → gcx) causes deadlocks under load.
-- **SSE sequence gaps**: Every event has monotonic `seq`. Gap → client reconnects for fresh snapshot. Never skip or reorder events.
+- **Event-bus gaps**: A gap or epoch change invalidates the affected topic cursor. Request a fresh snapshot before applying more deltas; never reuse cursors across identities.
 - **Thinking block signatures**: Anthropic thinking blocks with cryptographic signatures must be preserved byte-for-byte. No JSON rebuilding, no field reordering.
 - **GUI state**: Chat/history state is ephemeral (not persisted). Only `tour` and `userSurvey` survive Redux persist.
 - **CodeGraph docs**: Source-code indexing is CodeGraph-backed and stored under `~/.cache/refact/codegraph/`; memory/knowledge search is a lexical `KnowledgeIndex` plus knowledge-graph expansion (no vector/embedding search), and past-chat search (`search_trajectories`) is BM25 keyword search over saved trajectories. Do not describe old AST database internals, and do not document CodeGraph-specific CLI flags unless they exist in `global_context.rs`.

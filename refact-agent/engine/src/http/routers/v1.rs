@@ -39,6 +39,7 @@ pub fn make_v1_router(app_state: AppState) -> Router<AppState> {
         crate::wiring::uninstalled_fallback("server", crate::wiring::server::SERVER_NOT_INSTALLED);
     }
     let builder = Router::new()
+        .route("/access/check", post(crate::http::multiuser::check_access))
         .merge(chat_routes())
         .merge(trajectories_routes())
         .merge(tool_jobs::router())
@@ -49,6 +50,10 @@ pub fn make_v1_router(app_state: AppState) -> Router<AppState> {
     let builder = crate::wiring::http::apply(builder, &app_state);
     builder
         .layer(axum::middleware::from_fn(request_logging_middleware))
+        .layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            crate::http::multiuser::enforce,
+        ))
         .with_state(app_state)
 }
 

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ChatAuthor } from "../../../components/ChatContent/ChatAuthor";
 import { Button } from "../../../components/ui";
 import { useAppSelector } from "../../../hooks/useAppSelector";
 import { useCopyToClipboard } from "../../../hooks/useCopyToClipboard";
@@ -28,10 +29,34 @@ export function PendingSubmissionList({ chatId }: { chatId: string }) {
   const warnings = submissions.filter(
     ({ phase }) => phase === "failed" || phase === "unknown",
   );
-  if (warnings.length === 0 && !engineFailure) return null;
+  const previews = submissions.filter(
+    ({ author, phase }) =>
+      author && (phase === "preparing" || phase === "sending"),
+  );
+  if (warnings.length === 0 && !engineFailure && previews.length === 0)
+    return null;
 
   return (
-    <ul className={styles.list} aria-label="Message delivery warnings">
+    <ul
+      className={styles.list}
+      aria-label={
+        previews.length ? "Message delivery" : "Message delivery warnings"
+      }
+    >
+      {previews.map((item) => (
+        <li key={item.id} className={styles.preview}>
+          <ChatAuthor author={item.author} />
+          <span className={styles.status}>
+            {item.phase === "preparing" ? "Preparing…" : "Sending…"}
+          </span>
+          <span className="rf-truncate">{item.text}</span>
+          {item.imageCount > 0 && (
+            <span className={styles.status}>
+              {item.imageCount} {item.imageCount === 1 ? "image" : "images"}
+            </span>
+          )}
+        </li>
+      ))}
       {engineFailure && (
         <li key={engineFailure.requestId} className={styles.item}>
           <div className={styles.status} role="status">
@@ -51,6 +76,7 @@ export function PendingSubmissionList({ chatId }: { chatId: string }) {
       )}
       {warnings.map((item) => (
         <li key={item.id} className={styles.item}>
+          <ChatAuthor author={item.author} />
           <div className={styles.status} role="status">
             {item.phase === "failed"
               ? "Message not sent"

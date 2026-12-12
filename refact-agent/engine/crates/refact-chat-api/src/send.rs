@@ -10,9 +10,20 @@ pub struct SettingsMutationRequest {
     pub patch: serde_json::Value,
 }
 
+fn ignore_author<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| ())
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendRequest {
+    #[serde(
+        default,
+        rename = "author",
+        deserialize_with = "ignore_author",
+        skip_serializing
+    )]
+    pub ignored_author: (),
     pub client_request_id: String,
     #[serde(default)]
     pub priority: bool,

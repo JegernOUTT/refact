@@ -84,7 +84,7 @@ import { PythonApprovalBar } from "./PythonApprovalBar";
 import { ToolConfirmation } from "./ToolConfirmation";
 import { selectThreadConfirmationById } from "../../features/Chat/Thread";
 import { AttachImagesButton } from "../Dropzone";
-import { Button } from "../ui";
+import { Avatar, Button, Chip } from "../ui";
 import { MicrophoneButton, MicrophoneButtonRef } from "./MicrophoneButton";
 import { useAttachedImages } from "../../hooks/useAttachedImages";
 import {
@@ -322,7 +322,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     !document.activeElement?.matches(
       '[aria-label="Workspace toolbar"] :is([role="tab"], [data-pane-tab-overflow])',
     );
-  const { abort, regenerate } = useChatActions(chatId);
+  const { abort, regenerate, sendingAccount } = useChatActions(chatId);
   useFirstSendAutoFlip();
 
   const attachedFiles = useAttachedFiles();
@@ -1107,6 +1107,22 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                 editor={
                   <div ref={editorRef} className={styles.textareaWrapper}>
                     <div className={styles.inputHeader}>
+                      {!editingHistory && sendingAccount && (
+                        <Chip
+                          className={styles.sendingAs}
+                          icon={
+                            <Avatar
+                              decorative
+                              kind="person"
+                              name={sendingAccount.username}
+                              size="xs"
+                            />
+                          }
+                          title={`Sending as ${sendingAccount.username}`}
+                        >
+                          Sending as <bdi>{sendingAccount.username}</bdi>
+                        </Chip>
+                      )}
                       <UnifiedAttachmentsTray
                         attachedFiles={
                           editingHistory ? undefined : attachedFiles

@@ -14,7 +14,6 @@ import { push } from "../../../features/Pages/pagesSlice";
 import type { ToolCall, ToolMessage } from "../../../services/refact/types";
 import { normalizeToolName } from "../../../utils/toolNameAliases";
 import { Button } from "../../ui";
-import { Markdown } from "../../Markdown";
 import {
   TranscriptClamp,
   TranscriptItem,
@@ -29,7 +28,12 @@ import { agenticIcon } from "./agenticIcons";
 import { lookupAgenticFamily } from "./agenticFamilies";
 import { buildAgenticRow } from "./agenticRow";
 import type { AgentLookup, OverviewAgentRow } from "./agenticRowShared";
+import { DeliveryPreview, MessageBody } from "./MessageToolView";
+import { isDeliveryTool, recordedDelivery } from "./messageReceipt";
 import { AgenticFamilyView } from "./AgenticFamilyView";
+import { AgentDialog } from "../../ChatContent/AgentDialog";
+import { agentToolExtra } from "../../ChatContent/AgentDialog/agentRoute";
+import { routedMessageDialog, recordedToolDialog } from "./agentToolDialog";
 import type { CompactTransportState } from "./compactPresentation";
 import styles from "./AgenticTool.module.css";
 
@@ -37,6 +41,7 @@ export type AgenticToolProps = {
   toolCall: ToolCall;
   suppliedResult?: ToolMessage;
   threadId?: string;
+  dialogInPreview?: boolean;
 };
 
 function AgentList({
@@ -82,6 +87,7 @@ export const AgenticTool: React.FC<AgenticToolProps> = ({
   toolCall,
   suppliedResult,
   threadId,
+  dialogInPreview = false,
 }) => {
   const contextThreadId = useThreadId();
   const resolvedThreadId = threadId ?? contextThreadId;
@@ -96,7 +102,13 @@ export const AgenticTool: React.FC<AgenticToolProps> = ({
   const agentPool = useAppSelector(selectBackgroundAgentPool);
 
   const toolName = toolCall.function.name ?? "";
+  const name = normalizeToolName(toolName) ?? toolName;
+  const isDelivery = isDeliveryTool(name);
   const argumentsRaw = toolCall.function.arguments;
+  const args = useMemo(
+    () => parseAgenticArgs(argumentsRaw).args,
+    [argumentsRaw],
+  );
   const content =
     maybeResult && typeof maybeResult.content === "string"
       ? maybeResult.content
@@ -108,6 +120,29 @@ export const AgenticTool: React.FC<AgenticToolProps> = ({
     : isBusy
       ? "running"
       : "pending";
+
+  const metadata = useMemo(() => agentToolExtra(maybeResult), [maybeResult]);
+  const recorded =
+    transport === "succeeded" &&
+    Boolean(toolCall.id) &&
+    toolCall.id === maybeResult?.tool_call_id;
+  const delivery = useMemo(
+    () =>
+      isDelivery && recorded ? recordedDelivery(name, args, metadata) : null,
+    [args, isDelivery, metadata, name, recorded],
+  );
+  const extra = isDelivery && !delivery ? undefined : metadata;
+  const dialog = useMemo(() => {
+    if (!recorded) return null;
+    if (delivery)
+      return routedMessageDialog(
+        args,
+        extra?.delivery_receipt,
+        delivery.receipt,
+        delivery.body,
+      );
+    return recordedToolDialog(name, args, content, extra, resolvedThreadId);
+  }, [args, content, delivery, extra, name, recorded, resolvedThreadId]);
 
   const lookup = useCallback<AgentLookup>(
     (agentId) => {
@@ -127,27 +162,19 @@ export const AgenticTool: React.FC<AgenticToolProps> = ({
     () =>
       buildAgenticRow({
         toolName,
-        args: parseAgenticArgs(argumentsRaw).args,
+        args,
         content,
-        extra: maybeResult?.extra,
+        extra,
         transport,
         lookup,
         unrecorded,
       }),
-    [
-      argumentsRaw,
-      content,
-      lookup,
-      maybeResult?.extra,
-      toolName,
-      transport,
-      unrecorded,
-    ],
+    [args, content, lookup, extra, toolName, transport, unrecorded],
   );
 
   const model = useMemo(
     () =>
-      row.useFamilyView
+      row.useFamilyView && !delivery
         ? buildAgenticToolViewModel({
             toolName,
             argumentsRaw,
@@ -157,7 +184,15 @@ export const AgenticTool: React.FC<AgenticToolProps> = ({
             isBusy,
           })
         : null,
-    [argumentsRaw, content, isBusy, maybeResult, row.useFamilyView, toolName],
+    [
+      argumentsRaw,
+      content,
+      delivery,
+      isBusy,
+      maybeResult,
+      row.useFamilyView,
+      toolName,
+    ],
   );
 
   const openChild = useCallback(
@@ -178,43 +213,47 @@ export const AgenticTool: React.FC<AgenticToolProps> = ({
 
   const family = lookupAgenticFamily(toolName);
   if (!family) return null;
-  const name = normalizeToolName(toolName) ?? toolName;
-  const childChatId = row.childChatId ?? model?.childChatId ?? null;
+  const childChatId =
+    row.childChatId ?? (isDelivery ? null : model?.childChatId);
   const title = row.target ?? row.verb;
 
-  const output = model ? (
-    <AgenticFamilyView
-      model={model}
-      toolName={name}
-      content={content}
-      extra={maybeResult?.extra}
-      argumentsRaw={argumentsRaw}
-    />
-  ) : row.markdown !== null || row.agents !== null || row.criteria !== null ? (
-    <TranscriptClamp>
-      {row.agents && <AgentList agents={row.agents} onOpen={openChild} />}
-      {row.markdown !== null && (
-        <div data-testid="agentic-tool-message">
-          <Markdown canHaveInteractiveElements={false}>{row.markdown}</Markdown>
-        </div>
-      )}
-      {row.criteria && (
-        <ol aria-label="Criteria" className={styles.criteria}>
-          {row.criteria.map((criterion, index) => (
-            <li key={index}>{criterion}</li>
-          ))}
-        </ol>
-      )}
-    </TranscriptClamp>
-  ) : null;
+  const output =
+    delivery !== null ||
+    (dialog !== null &&
+      (model?.family === "message" ||
+        name === "agent_list" ||
+        name === "agent_result")) ? null : model ? (
+      <AgenticFamilyView
+        model={model}
+        toolName={name}
+        content={content}
+        extra={extra}
+        argumentsRaw={argumentsRaw}
+      />
+    ) : row.markdown !== null ||
+      row.agents !== null ||
+      row.criteria !== null ? (
+      <TranscriptClamp>
+        {row.agents && <AgentList agents={row.agents} onOpen={openChild} />}
+        {row.markdown !== null && (
+          <MessageBody body={row.markdown} inert={isDelivery} />
+        )}
+        {row.criteria && (
+          <ol aria-label="Criteria" className={styles.criteria}>
+            {row.criteria.map((criterion, index) => (
+              <li key={index}>{criterion}</li>
+            ))}
+          </ol>
+        )}
+      </TranscriptClamp>
+    ) : null;
 
   const raw: TranscriptRawBlock[] = [
     { label: "Arguments", value: argumentsRaw },
   ];
   if (maybeResult)
     raw.push({ label: "Response", value: content ?? maybeResult.content });
-  if (maybeResult?.extra)
-    raw.push({ label: "Metadata", value: maybeResult.extra });
+  if (metadata) raw.push({ label: "Metadata", value: metadata });
 
   const Icon = agenticIcon(family.icon);
   return (
@@ -223,12 +262,20 @@ export const AgenticTool: React.FC<AgenticToolProps> = ({
       data-tool={name}
       icon={<Icon aria-hidden />}
       verb={row.verb}
-      target={row.target}
+      target={delivery && name !== "agent_message" ? null : row.target}
       separator={row.separator}
-      meta={row.meta}
+      meta={delivery ? null : row.meta}
       status={row.status}
       statusLabel={row.statusLabel}
-      summary={row.facts}
+      preview={
+        !dialogInPreview &&
+        (dialog ? (
+          <AgentDialog {...dialog} />
+        ) : (
+          delivery && <DeliveryPreview {...delivery} />
+        ))
+      }
+      summary={delivery?.receipt.kind === "agent_steer" ? null : row.facts}
       output={output}
       error={row.error}
       actions={

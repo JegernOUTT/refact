@@ -71,14 +71,17 @@ fn metrics(variant: &str) -> Option<Metrics> {
 }
 
 pub(crate) fn validate(key: &TopicKey) -> Result<(), ErrorCode> {
-    if !matches!(
-        key.scope,
-        Scope::Project {
-            chat_id: None,
-            resource_id: None,
-            ..
-        }
-    ) {
+    let Scope::Project {
+        chat_id: None,
+        resource_id,
+        ..
+    } = &key.scope
+    else {
+        return Err(ErrorCode::InvalidScope);
+    };
+    if resource_id.as_deref().is_some_and(|id| {
+        key.topic != Topic::CodeintelStatus || crate::chat::types::ChatOwnerId::parse(id).is_none()
+    }) {
         return Err(ErrorCode::InvalidScope);
     }
     let variant = keyed::variant(key);
@@ -111,17 +114,38 @@ fn owns_usage(key: &TopicKey) -> bool {
 
 async fn compute(gcx: Arc<GlobalContext>, key: TopicKey) -> Projection {
     let variant = keyed::variant(&key);
+    let member = keyed::resource_id(&key).is_some();
+    if member && validate(&key).is_err() {
+        return Projection::Revoked;
+    }
     match key.topic {
         Topic::CodeintelStatus => {
             let result = match variant.and_then(code_intel) {
-                Some(CodeIntel::Overview) => code_intel::project_overview(gcx).await,
-                Some(CodeIntel::Graph(query)) => code_intel::project_graph(gcx, query).await,
-                Some(CodeIntel::Communities) => code_intel::project_communities(gcx).await,
-                Some(CodeIntel::DeadCode(query)) => code_intel::project_dead_code(gcx, query).await,
-                Some(CodeIntel::Health(query)) => code_intel::project_health(gcx, query).await,
-                Some(CodeIntel::GitRisk(query)) => code_intel::project_git_risk(gcx, query).await,
+                Some(CodeIntel::Overview) => code_intel::project_overview(gcx, member).await,
+                Some(CodeIntel::Graph(query)) => {
+                    code_intel::project_graph(gcx, query, member).await
+                }
+                Some(CodeIntel::Communities) => code_intel::project_communities(gcx, member).await,
+                Some(CodeIntel::DeadCode(query)) => {
+                    code_intel::project_dead_code(gcx, query, member).await
+                }
+                Some(CodeIntel::Health(query)) => {
+                    code_intel::project_health(gcx, query, member).await
+                }
+                Some(CodeIntel::GitRisk(query)) => {
+                    code_intel::project_git_risk(gcx, query, member).await
+                }
                 Some(CodeIntel::Duplication(query)) => {
-                    code_intel::project_duplication(gcx, query).await
+                    code_intel::project_duplication(gcx, query, member).await
+                }
+                Some(CodeIntel::KnowledgeGraph) if member => {
+                    return match knowledge_graph::member_knowledge_graph(gcx).await {
+                        Ok(graph) => Projection::of(&graph),
+                        Err(error) if error.status_code == hyper::StatusCode::FORBIDDEN => {
+                            Projection::Revoked
+                        }
+                        Err(_) => Projection::Unavailable,
+                    };
                 }
                 Some(CodeIntel::KnowledgeGraph) => {
                     return Projection::of(
@@ -338,6 +362,204 @@ mod tests {
 
     fn key(gcx: &GlobalContext, topic: Topic, variant: Option<&str>) -> TopicKey {
         keyed::scoped_key(gcx, topic, None, None, variant)
+    }
+
+    const MEMBER: &str = "0123456789abcdef0123456789abcdef";
+
+    async fn projected(gcx: &Arc<GlobalContext>, variant: &str, account: Option<&str>) -> Value {
+        let key = keyed::scoped_key(gcx, Topic::CodeintelStatus, None, account, Some(variant));
+        crate::event_bus::validate_project_key(&key, crate::event_bus::project_id(gcx)).unwrap();
+        let Projection::Snapshot(data) = compute(gcx.clone(), key).await else {
+            panic!("no snapshot for {variant}");
+        };
+        data
+    }
+
+    #[tokio::test]
+    async fn member_projection_knowledge_rebuilds_only_visible_metadata_and_indices() {
+        let (gcx, _router, dir) = fixture(false).await;
+        let workspace = dir.path().join("workspace");
+        let knowledge = workspace.join(crate::file_filter::KNOWLEDGE_FOLDER_NAME);
+        std::fs::create_dir_all(&knowledge).unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace];
+        std::fs::write(knowledge.join("visible.md"), "---\nid: visible\ntitle: Decision\ntags: [common]\nlinks: [hidden]\nsource_chat_id: private-chat\n---\nprivate-body").unwrap();
+        std::fs::write(knowledge.join("hidden.md"), "---\nid: hidden\nkind: trajectory\ntitle: Internal\ntags: [secret, common]\nlinks: [visible]\n---\n`SecretEntity`").unwrap();
+        std::fs::write(knowledge.join("old.md"), "---\ntitle: Old note\nstatus: deprecated\nsuperseded_by: visible\nsource_trajectory_id: hidden\n---\nold").unwrap();
+        let variant = "knowledge-graph-e30";
+        let raw = projected(&gcx, variant, None).await;
+        assert_eq!(raw["stats"]["trajectory_count"], 1);
+        assert_eq!(raw["stats"]["entity_count"], 1);
+        assert_eq!(raw["superseded"][0]["has_source"], true);
+        let scoped = projected(&gcx, variant, Some(MEMBER)).await;
+        assert_eq!(
+            scoped["stats"],
+            json!({"doc_count":1,"active_docs":1,"deprecated_docs":0,"trajectory_count":0,"tag_count":1,"file_count":0,"entity_count":0,"edge_count":1})
+        );
+        assert_eq!(scoped["nodes"][0]["label"], "Decision");
+        assert_eq!(scoped["superseded"][0]["label"], "Old note");
+        assert_eq!(
+            scoped["edges"],
+            json!([{"source":"visible","target":"tag:common","edge_type":"tagged_with"}])
+        );
+        for private in [
+            "file_path",
+            "has_source",
+            ".refact",
+            "hidden",
+            "SecretEntity",
+            "secret",
+            "private-chat",
+            "private-body",
+        ] {
+            assert!(!scoped.to_string().contains(private), "{private}");
+        }
+        assert_eq!(projected(&gcx, variant, None).await["stats"], raw["stats"]);
+    }
+
+    #[tokio::test]
+    async fn member_projection_code_intel_excludes_external_and_internal_files() {
+        let (gcx, _router, dir) = fixture(false).await;
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".refact")).unwrap();
+        let workspace = dunce::canonicalize(workspace).unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace.clone()];
+        let graph = Arc::new(refact_codegraph::CodeGraphService::open_in_memory().unwrap());
+        *gcx.codegraph.lock().await = Some(graph.clone());
+        for (path, name) in [
+            (workspace.join("lib.rs"), "visible"),
+            (workspace.join(".refact/hidden.rs"), "hidden"),
+            (dir.path().join("outside.rs"), "outside"),
+        ] {
+            let source = format!("pub fn {name}() -> u32 {{ 42 }}");
+            std::fs::write(&path, &source).unwrap();
+            graph
+                .index_file(path.to_str().unwrap(), &source, "rust")
+                .await
+                .unwrap();
+        }
+        {
+            let repo = git2::Repository::init(&workspace).unwrap();
+            let mut index = repo.index().unwrap();
+            index.add_path(std::path::Path::new("lib.rs")).unwrap();
+            index
+                .add_path(std::path::Path::new(".refact/hidden.rs"))
+                .unwrap();
+            index.write().unwrap();
+            let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+            let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+            repo.commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "update .refact/hidden.rs",
+                &tree,
+                &[],
+            )
+            .unwrap();
+        }
+        let risk = projected(&gcx, "git-risk-e30", None).await;
+        assert_eq!(risk["hotspots"].as_array().unwrap().len(), 2);
+        let raw = projected(&gcx, "overview-e30", None).await;
+        assert_eq!(raw["counts"]["files"], 3);
+        for kind in [
+            "overview",
+            "graph",
+            "communities",
+            "dead-code",
+            "health",
+            "git-risk",
+            "duplication",
+        ] {
+            let data = projected(&gcx, &format!("{kind}-e30"), Some(MEMBER)).await;
+            assert!(!data.to_string().contains("hidden.rs"), "{kind}: {data}");
+            assert!(!data.to_string().contains("outside.rs"), "{kind}: {data}");
+            match kind {
+                "overview" => assert_eq!(data["counts"]["files"], 1),
+                "graph" => assert!(data["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|node| node["name"] == "visible")),
+                "git-risk" => {
+                    assert_eq!(data["hotspots"].as_array().unwrap().len(), 1);
+                    assert_eq!(data["hotspots"][0]["path"], "lib.rs");
+                }
+                "health" | "duplication" => {
+                    assert_eq!(data["aggregate"]["file_count"], 1, "{kind}: {data}")
+                }
+                _ => {}
+            }
+        }
+        for (topic, account, variant) in [
+            (Topic::CodeintelStatus, "invalid", "overview-e30"),
+            (Topic::CodeintelStatus, MEMBER, "overview-e30="),
+            (Topic::MetricsOverview, MEMBER, "telemetry"),
+        ] {
+            let key = keyed::scoped_key(&gcx, topic, None, Some(account), Some(variant));
+            assert_eq!(validate(&key), Err(ErrorCode::InvalidScope));
+            assert!(matches!(
+                compute(gcx.clone(), key).await,
+                Projection::Revoked
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn member_projection_dead_code_ranks_the_allowed_graph_before_limiting() {
+        let (gcx, _router, dir) = fixture(false).await;
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".refact")).unwrap();
+        let workspace = dunce::canonicalize(workspace).unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace.clone()];
+        let graph = Arc::new(refact_codegraph::CodeGraphService::open_in_memory().unwrap());
+        *gcx.codegraph.lock().await = Some(graph.clone());
+        for (file, source) in [
+            (
+                ".refact/hidden.rs",
+                "fn hidden_unused() {}\nfn hidden_caller() { hidden_only_target(); }\n",
+            ),
+            (
+                "visible.rs",
+                "fn hidden_only_target() {}\nfn visible_unused() {}\nfn visible_used() {}\n",
+            ),
+            ("caller.rs", "fn main() { visible_used(); }\n"),
+        ] {
+            let path = workspace.join(file);
+            std::fs::write(&path, source).unwrap();
+            graph
+                .index_file(path.to_str().unwrap(), source, "rust")
+                .await
+                .unwrap();
+        }
+        graph.connect_usages().await.unwrap();
+
+        let limited = keyed::encode_variant("dead-code", &json!({"limit": 1})).unwrap();
+        let filtered_query = json!({"path": "visible.rs", "limit": 1});
+        let filtered = keyed::encode_variant("dead-code", &filtered_query).unwrap();
+        let owner = projected(&gcx, &limited, None).await;
+        assert_eq!(owner["entries"][0]["name"], "hidden_unused");
+        let owner = projected(&gcx, &filtered, None).await;
+        assert_eq!(owner["entries"][0]["name"], "visible_unused");
+
+        for variant in [&limited, &filtered] {
+            let member = projected(&gcx, variant, Some(MEMBER)).await;
+            assert_eq!(member["entries"].as_array().unwrap().len(), 1);
+            assert_eq!(member["entries"][0]["name"], "hidden_only_target");
+            assert_eq!(member["entries"][0]["incoming_edges"], 0);
+            assert_eq!(member["analysis_total_found"], 2);
+            assert_eq!(member["analysis_truncated"], false);
+            assert_eq!(member["partial"], false);
+            assert_eq!(member["warning"], Value::Null);
+        }
+
+        graph.enqueue_files(&[workspace.join("queued.rs").to_string_lossy().into_owned()]);
+        let partial = projected(&gcx, &limited, Some(MEMBER)).await;
+        assert_eq!(partial["analysis_total_found"], 2);
+        assert_eq!(partial["partial"], true);
+        assert!(partial["warning"]
+            .as_str()
+            .unwrap()
+            .contains("1 files queued"));
     }
 
     #[tokio::test]
@@ -631,7 +853,15 @@ mod tests {
             .await;
             assert_eq!(response.status(), expected);
         }
-        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy { blocked: vec!["**/bus-note.md".into()], ..Default::default() }).await.unwrap();
+        crate::privacy::save_privacy_policy(
+            gcx.clone(),
+            refact_privacy::PrivacyPolicy {
+                blocked: vec!["**/bus-note.md".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let response = request(
             &router,
             "POST",

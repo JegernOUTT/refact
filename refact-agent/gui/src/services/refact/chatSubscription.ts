@@ -14,6 +14,7 @@ import {
 import type {
   BackgroundAgentSummary,
   ChatMessage,
+  MessageAuthor,
   HandoffGap,
   HandoffGapCategory,
   HandoffReport,
@@ -250,6 +251,7 @@ export type QueuedEvent = {
 };
 
 export type QueuedItem = {
+  author?: MessageAuthor;
   client_request_id: string;
   priority: boolean;
   command_type: string;

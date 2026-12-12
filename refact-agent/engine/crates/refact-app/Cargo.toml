@@ -109,6 +109,7 @@ refact-buddy-core = { path = "../refact-buddy-core" }
 refact-chat-api = { path = "../refact-chat-api" }
 refact-core = { path = "../refact-core" }
 refact-runtime-api = { path = "../refact-runtime-api" }
+refact-auth-core = { path = "../refact-auth-core" }
 refact-scheduler-core = { path = "../refact-scheduler-core" }
 refact-self-update = { path = "../refact-self-update" }
 reqwest.workspace = true

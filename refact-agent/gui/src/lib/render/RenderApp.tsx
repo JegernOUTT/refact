@@ -1,10 +1,13 @@
-import { StrictMode } from "react";
+import { StrictMode, type ReactNode } from "react";
+import { LoadingState } from "../../components/ui";
+import { BrowserWorkspace } from "./BrowserWorkspace";
 import { type Config, updateConfig } from "../../features/Config/configSlice";
 import { App } from "../../features/App";
 import { reportBuddyFrontendError } from "../../features/Buddy/reportBuddyFrontendError";
 import { withBuddyErrorReport } from "../../features/Buddy/withBuddyErrorReport";
 import ReactDOM from "react-dom/client";
 import { store } from "../../app/store";
+import { setEventBusAccount } from "../../services/refact/eventBus/account";
 import { startEventBus } from "../../services/refact/eventBus/store";
 import "./web.css";
 
@@ -19,29 +22,10 @@ declare global {
   }
 }
 
-function startRenderEventBus(config: Partial<Config> | undefined) {
-  const { pathname, search } = window.location;
-  const projectId = /^\/p\/([A-Za-z0-9_-]+)\/$/.exec(pathname)?.[1];
-  if (
-    !projectId ||
-    config?.host !== "web" ||
-    config.surface !== "workspace" ||
-    !config.engineServed
-  ) {
-    store.dispatch(startEventBus());
-    return;
-  }
-
-  // Routing may scrub the query on a later reload. The marker can suppress
-  // HTTP, but only native approval can select the relay for this document.
+function startNativeEventBus(projectId: string, onReady: () => void) {
   const bootstrap = window.refactIntellijBusBootstrapV1;
-  if (typeof bootstrap !== "function") {
-    if (new URLSearchParams(search).get("refact_ide_bus") !== "1")
-      store.dispatch(startEventBus());
-    return;
-  }
-  if (window.top !== window) return;
-  const origin = window.location.origin;
+  if (typeof bootstrap !== "function" || window.top !== window) return;
+  const { origin, pathname } = window.location;
   const startWhenBridgeReady = () => {
     if (
       !window.__REFACT_MESSAGE_LISTENER__ ||
@@ -55,8 +39,10 @@ function startRenderEventBus(config: Partial<Config> | undefined) {
     if (
       window.location.origin === origin &&
       window.location.pathname === pathname
-    )
+    ) {
       store.dispatch(startEventBus(projectId));
+      onReady();
+    }
   };
   bootstrap({
     request: "project",
@@ -77,7 +63,7 @@ export function renderApp(element: HTMLElement, config?: Partial<Config>) {
     store.dispatch(updateConfig(config));
   }
 
-  startRenderEventBus(config);
+  setEventBusAccount(null);
 
   const root = withBuddyErrorReport(
     () =>
@@ -98,17 +84,42 @@ export function renderApp(element: HTMLElement, config?: Partial<Config>) {
     },
   );
 
-  withBuddyErrorReport(
-    () =>
-      root.render(
-        <StrictMode>
-          <App />
-        </StrictMode>,
-      ),
-    {
-      source: "react_root_render",
-      sourceFile: "frontend/react_root_render",
-      toolName: "react_root_render",
-    },
-  );
+  const render = (content: ReactNode) =>
+    withBuddyErrorReport(
+      () => root.render(<StrictMode>{content}</StrictMode>),
+      {
+        source: "react_root_render",
+        sourceFile: "frontend/react_root_render",
+        toolName: "react_root_render",
+      },
+    );
+  const { pathname, search } = window.location;
+  const projectId = /^\/p\/([A-Za-z0-9_-]+)\/$/.exec(pathname)?.[1];
+  if (!config?.engineServed || (config.host ?? "web") !== "web") {
+    store.dispatch(startEventBus());
+    render(<App />);
+  } else if (
+    config.surface !== "dashboard" &&
+    projectId &&
+    (typeof window.refactIntellijBusBootstrapV1 === "function" ||
+      new URLSearchParams(search).get("refact_ide_bus") === "1")
+  ) {
+    // The marker may suppress HTTP but only native approval can open the workspace.
+    render(<LoadingState label="Waiting for the IDE…" variant="full" />);
+    startNativeEventBus(projectId, () => render(<App />));
+  } else {
+    render(
+      <App
+        wrapWorkspace={(children) => (
+          <BrowserWorkspace
+            mount={pathname}
+            dashboard={config.surface === "dashboard"}
+          >
+            {children}
+          </BrowserWorkspace>
+        )}
+      />,
+    );
+  }
+  return root;
 }

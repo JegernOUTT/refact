@@ -106,6 +106,20 @@ const access = z.object({
     .array(z.object({ accountId: id, grant }))
     .refine((items) => unique(items, (item) => item.accountId)),
 });
+const itemAccess = z.object({
+  users: z
+    .array(
+      z.object({
+        id,
+        username: z.string().min(1),
+        granted: z.boolean(),
+        everything: z.boolean(),
+      }),
+    )
+    .refine((items) => unique(items, (item) => item.id)),
+});
+export type ItemUser = z.infer<typeof itemAccess>["users"][number];
+
 const terms = {
   projectId: z.string(),
   uses: z.union([z.literal(1), z.literal(10)]),
@@ -139,6 +153,15 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
   if (!result.success) failed();
   return result.data;
+}
+
+let accessVersion = 0;
+const accessListeners = new Set<() => void>();
+
+export const getAccessVersion = () => accessVersion;
+export function subscribeAccessChanges(onChange: () => void) {
+  accessListeners.add(onChange);
+  return () => accessListeners.delete(onChange);
 }
 
 export function usersApi(
@@ -195,13 +218,27 @@ export function usersApi(
   const users = "v1/users";
   const invitations = `${users}/invites`;
   const permissions = "v1/access/users";
+  const itemPath = (item: AccessKey) =>
+    `v1/access/items/${encodeURIComponent(parse(key, item))}`;
   const change = (
     method: "POST" | "PATCH" | "DELETE" | "PUT",
     path: string,
     body?: unknown,
-  ) => request(method, path, 204, z.void(), body);
+  ) =>
+    request(method, path, 204, z.void(), body).then(() => {
+      if (method === "POST" || path.startsWith(`${invitations}/`)) return;
+      accessVersion++;
+      for (const notify of accessListeners) notify();
+    });
 
   return {
+    loadAccess: () => request("GET", permissions, 200, access),
+    itemAccess: (item: AccessKey) =>
+      request("GET", itemPath(item), 200, itemAccess),
+    setItemAccess: (item: AccessKey, accountId: string, granted: boolean) =>
+      change("PUT", `${itemPath(item)}/users/${parse(id, accountId)}`, {
+        granted,
+      }),
     async load(): Promise<UsersData> {
       const [people, links, permissionsData] = await Promise.all([
         request("GET", users, 200, accounts),

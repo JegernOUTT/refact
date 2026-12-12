@@ -3,6 +3,7 @@ import { useStore } from "react-redux";
 import { v4 as uuidv4 } from "uuid";
 import type { AppStore, RootState } from "../app/store";
 import { appContextsConsumed } from "../features/Apps/appsSlice";
+import { useVerifiedSession } from "../features/Auth/AuthGate/authPermissions";
 import {
   markAppContextsInFlight,
   selectStagedAppContextsById,
@@ -204,6 +205,13 @@ export function useChatActions(
   const dispatch = useAppDispatch();
   const store = useAppStore();
   const config = useAppSelector(selectConfig);
+  const session = useVerifiedSession();
+  const sendingAccount =
+    config.host === "web" &&
+    session?.mode === "on" &&
+    session.caller.kind !== "unauthenticated"
+      ? session.caller.account
+      : null;
   const apiKey = useAppSelector(selectApiKey);
   const contextId = useThreadId();
   const chatId = explicitChatId ?? contextId;
@@ -276,6 +284,13 @@ export function useChatActions(
         const current = await submitChatMessage(store, {
           chatId,
           content,
+          previewAuthor: sendingAccount
+            ? {
+                id: sendingAccount.id,
+                name: sendingAccount.username,
+                at_ms: Date.now(),
+              }
+            : undefined,
           priority: priority ?? sendImmediately,
           contextFiles,
           suppressAutoEnrichment: manualPreviewRan && contextFiles.length > 0,
@@ -334,6 +349,7 @@ export function useChatActions(
       dispatch,
       store,
       sendImmediately,
+      sendingAccount,
       manualPreviewItems,
       manualPreviewRan,
     ],
@@ -527,6 +543,7 @@ export function useChatActions(
   );
 
   return {
+    sendingAccount,
     submit,
     submitWithPending,
     abort,

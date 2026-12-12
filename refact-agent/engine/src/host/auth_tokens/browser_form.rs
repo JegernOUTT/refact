@@ -4,13 +4,23 @@ use std::fmt;
 use axum::http::{header, HeaderMap};
 use hyper::body::{Bytes, HttpBody};
 
-pub const SIGN_IN_FORM_MAX_BYTES: usize = 8 * 1024;
+pub const SIGN_IN_FORM_MAX_BYTES: usize = 3 * 4096 + 512;
 
 const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
 
 pub struct SignInForm {
     username: String,
     password: String,
+}
+
+pub struct ResetForm {
+    password: String,
+}
+
+impl ResetForm {
+    pub fn password(&self) -> &str {
+        &self.password
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,13 +75,40 @@ pub fn parse_sign_in_form(headers: &HeaderMap, body: &[u8]) -> Result<SignInForm
     if body.len() > SIGN_IN_FORM_MAX_BYTES {
         return Err(SignInFormError::TooLarge);
     }
-    decode_fields(body)
+    decode_sign_in(body)
 }
 
 pub async fn read_sign_in_form<B>(
     headers: &HeaderMap,
-    mut body: B,
+    body: B,
 ) -> Result<SignInForm, SignInFormError>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+{
+    decode_sign_in(&read_body(headers, body).await?)
+}
+
+pub async fn read_reset_form<B>(headers: &HeaderMap, body: B) -> Result<ResetForm, SignInFormError>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+{
+    let (username, password) = decode_fields(&read_body(headers, body).await?)?;
+    if username.is_some() {
+        return Err(SignInFormError::UnknownField);
+    }
+    Ok(ResetForm {
+        password,
+    })
+}
+
+pub async fn read_resume_form<B>(headers: &HeaderMap, body: B) -> Result<bool, SignInFormError>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+{
+    Ok(read_body(headers, body).await?.as_slice() == b"action=resume")
+}
+
+async fn read_body<B>(headers: &HeaderMap, mut body: B) -> Result<Vec<u8>, SignInFormError>
 where
     B: HttpBody<Data = Bytes> + Unpin,
 {
@@ -87,7 +124,7 @@ where
         }
         bytes.extend_from_slice(&chunk);
     }
-    decode_fields(&bytes)
+    Ok(bytes)
 }
 
 fn check_content_type(headers: &HeaderMap) -> Result<(), SignInFormError> {
@@ -120,7 +157,15 @@ fn check_content_type(headers: &HeaderMap) -> Result<(), SignInFormError> {
     }
 }
 
-fn decode_fields(body: &[u8]) -> Result<SignInForm, SignInFormError> {
+fn decode_sign_in(body: &[u8]) -> Result<SignInForm, SignInFormError> {
+    let (username, password) = decode_fields(body)?;
+    Ok(SignInForm {
+        username: username.ok_or(SignInFormError::MissingField)?,
+        password,
+    })
+}
+
+fn decode_fields(body: &[u8]) -> Result<(Option<String>, String), SignInFormError> {
     let mut username = None;
     let mut password = None;
     if !body.is_empty() {
@@ -141,13 +186,7 @@ fn decode_fields(body: &[u8]) -> Result<SignInForm, SignInFormError> {
             }
         }
     }
-    match (username, password) {
-        (Some(username), Some(password)) => Ok(SignInForm {
-            username,
-            password,
-        }),
-        _ => Err(SignInFormError::MissingField),
-    }
+    Ok((username, password.ok_or(SignInFormError::MissingField)?))
 }
 
 fn decode_component(encoded: &[u8]) -> Result<String, SignInFormError> {

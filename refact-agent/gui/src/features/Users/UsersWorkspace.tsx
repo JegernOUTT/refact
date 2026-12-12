@@ -11,6 +11,7 @@ import {
   usersApi,
 } from "../../services/refact/usersApi";
 import type { UsersData, UsersProject } from "../../services/refact/usersApi";
+import { ProjectPublicLinks } from "../Sharing/PublicLinkDialog/PublicLinks";
 import { AccessSheet } from "./AccessSheet";
 import { CreateInviteDialog } from "./CreateInviteDialog";
 import { ResetLinkDialog } from "./ResetLinkDialog";
@@ -350,6 +351,11 @@ function WorkspaceSession({
         modeRequest={modeRequest}
         onRequestEnable={refresh}
       />
+      {authorized &&
+        state.status === "on" &&
+        modeRequest.status !== "pending" && (
+          <ProjectPublicLinks project={{ projectId, mount }} />
+        )}
       {controller && state.status === "on" && dialog?.kind === "invite" && (
         <CreateInviteDialog
           open

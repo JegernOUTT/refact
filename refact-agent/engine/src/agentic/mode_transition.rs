@@ -176,7 +176,10 @@ fn capsule_free_history(messages: &[ChatMessage]) -> std::borrow::Cow<'_, [ChatM
         m.extra
             .contains_key(crate::coordination::capsule::CAPSULE_MARKER_KEY)
     };
-    if !messages.iter().any(capsule) {
+    if !messages
+        .iter()
+        .any(|m| capsule(m) || crate::chat::author::signed_by(m).is_some())
+    {
         return std::borrow::Cow::Borrowed(messages);
     }
     std::borrow::Cow::Owned(
@@ -188,7 +191,9 @@ fn capsule_free_history(messages: &[ChatMessage]) -> std::borrow::Cow<'_, [ChatM
                     empty.extra.insert("_ui_only".into(), true.into());
                     empty
                 } else {
-                    m.clone()
+                    let mut projected = m.clone();
+                    crate::chat::prepare::project_author(&mut projected);
+                    projected
                 }
             })
             .collect(),
@@ -961,6 +966,25 @@ pub async fn assemble_new_chat<T: PathsAccess + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn author_projection_reaches_the_actual_reconstruction_prompt() {
+        let mut user = ChatMessage::new("user".into(), "continue".into());
+        user.extra.insert(
+            "author".into(),
+            serde_json::json!({
+                "name": "Alice", "id": "private-id", "at_ms": 42,
+            }),
+        );
+        let source = [user];
+        let clean = capsule_free_history(&source);
+        let metadata = extract_conversation_metadata(&clean);
+        let entries = analysis_entries(&metadata);
+        let text = render_annotated_messages(&entries, analysis_render_steps(0).next().unwrap());
+        assert_eq!(text, "[MSG_ID:0] [user]\n[Alice] continue\n");
+        assert_eq!(source[0].content.content_text_only(), "continue");
+        assert_eq!(source[0].extra["author"]["id"], "private-id");
+    }
 
     #[test]
     fn capsule_metadata_and_size_do_not_enter_analysis() {

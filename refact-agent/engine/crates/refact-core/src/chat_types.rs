@@ -1387,8 +1387,44 @@ pub struct GoalWakeOrigin {
     pub goal_body_digest: [u8; 32],
 }
 
+/// Engine-authored transcript metadata, never an authority to send or accept mail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRoute {
+    pub kind: String,
+    pub from: AgentEndpoint,
+    pub to: AgentEndpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentEndpoint {
+    pub chat_id: String,
+    pub alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+}
+
+impl AgentRoute {
+    pub fn stamp(&self, message: &mut ChatMessage) {
+        message
+            .extra
+            .insert("route".into(), serde_json::json!(self));
+    }
+
+    pub fn receipt(&self, mut receipt: Value) -> Value {
+        receipt["route"] = serde_json::json!(self);
+        receipt["to"] = serde_json::json!(self.to);
+        receipt
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingDelivery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<AgentRoute>,
     /// Only the live agent notice producer can mark progress deferrable. An
     /// untrusted or restored envelope with the same source must still wake waits.
     #[serde(skip)]
@@ -1446,7 +1482,8 @@ pub struct RunnerDeliveryRecipient {
 /// form, since `ChatMessage` intentionally does not implement `PartialEq`.
 impl PartialEq for PendingDelivery {
     fn eq(&self, other: &Self) -> bool {
-        self.informational_progress == other.informational_progress
+        self.route == other.route
+            && self.informational_progress == other.informational_progress
             && self.runner_recipient == other.runner_recipient
             && self.deferred_job == other.deferred_job
             && self.after_tool_call_id == other.after_tool_call_id
@@ -1514,6 +1551,7 @@ impl PendingDelivery {
             enqueued_at_ms: delivery_epoch_ms_now(),
             expires_at_ms: None,
             supersede_key: None,
+            route: None,
             peer_mail: None,
             causal: None,
             thread_patch: None,
@@ -1609,6 +1647,9 @@ impl PendingDelivery {
                 message
                     .extra
                     .insert(DELIVERY_EXTRA_KEY.to_string(), stamp.clone());
+                if let Some(route) = &self.route {
+                    route.stamp(&mut message);
+                }
                 message
             })
             .collect()
@@ -1705,6 +1746,47 @@ mod delivery_tests {
                 .contains("peer_mail"),
             "an ordinary delivery serializes byte-for-byte as before"
         );
+    }
+
+    #[test]
+    fn route_survives_queue_and_transcript_roundtrips_without_changing_the_delivery_stamp() {
+        let route = serde_json::json!({
+            "kind":"subagent_question", "question_id":"q-9",
+            "from":{"chat_id":"child","alias":"ash-61","agent_id":"a1"},
+            "to":{"chat_id":"parent","alias":"rook-40"}
+        });
+        let mut delivery = PendingDelivery::with_id(
+            "d1",
+            vec![
+                ChatMessage::new("event".into(), "question".into()),
+                ChatMessage::new("event".into(), "context".into()),
+            ],
+            PushMode::Append,
+            "agents.notice",
+            true,
+        );
+        let legacy = delivery.clone();
+        assert!(serde_json::to_value(&legacy)
+            .unwrap()
+            .get("route")
+            .is_none());
+        delivery.route = Some(serde_json::from_value(route.clone()).unwrap());
+        let saved: PendingDelivery =
+            serde_json::from_slice(&serde_json::to_vec(&delivery).unwrap()).unwrap();
+        assert_eq!(saved, delivery);
+        assert_ne!(saved, legacy);
+        let messages: Vec<ChatMessage> =
+            serde_json::from_slice(&serde_json::to_vec(&saved.stamp_messages()).unwrap()).unwrap();
+        assert_eq!(messages.len(), 2);
+        for message in messages {
+            assert_eq!(message.extra["route"], route);
+            assert_eq!(delivery_id_of_message(&message), Some("d1"));
+            assert_eq!(
+                message.extra["delivery"],
+                legacy.stamp_messages()[0].extra["delivery"]
+            );
+        }
+        assert!(!saved.messages[0].extra.contains_key("route"));
     }
 
     #[test]

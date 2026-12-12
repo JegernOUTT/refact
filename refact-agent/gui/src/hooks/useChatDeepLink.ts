@@ -12,6 +12,8 @@ import { chatRemovedRemotely } from "../features/History/historySlice";
 import { popBackTo, push } from "../features/Pages/pagesSlice";
 import { selectWorkspaceSection } from "../features/Sidebar/sidebarSlice";
 import { getEngineEndpointIdentity } from "../services/refact/apiUrl";
+import { getEventBusAccount } from "../services/refact/eventBus/account";
+import { selectBusAccessDenied } from "../services/refact/eventBus/store";
 import { trajectoriesApi } from "../services/refact/trajectories";
 import { useAppSelector } from "./useAppSelector";
 import { useConfig } from "./useConfig";
@@ -68,6 +70,11 @@ export function useChatDeepLink(ready: boolean, active = true) {
 
   const workspaceLoaded =
     useAppSelector(selectWorkspaceSection).status !== "loading";
+  const denied = useAppSelector(
+    (state) =>
+      targetId !== null &&
+      selectBusAccessDenied(state, { topic: "chat.thread", chat_id: targetId }),
+  );
   const snapshot = useAppSelector((state): Snapshot => {
     const runtime = targetId ? state.chat.threads[targetId] : undefined;
     if (!runtime?.snapshot_received) return "none";
@@ -118,6 +125,10 @@ export function useChatDeepLink(ready: boolean, active = true) {
   useEffect(() => {
     if (!targetId || phase !== "opened" || listed) return;
     if (snapshot !== "empty" || existence !== "unknown") return;
+    if (getEventBusAccount()?.role === "user") {
+      setExistence("exists");
+      return;
+    }
     setExistence("checking");
     const endpoint = getEngineEndpointIdentity(store.getState().config);
     void store
@@ -152,7 +163,7 @@ export function useChatDeepLink(ready: boolean, active = true) {
 
   useEffect(() => {
     if (!targetId || phase !== "opened") return;
-    if (listed || snapshot === "messages" || existence === "exists") {
+    if (denied || listed || snapshot === "messages" || existence === "exists") {
       clearChatDeepLinkParam();
       setPhase("done");
       return;
@@ -164,7 +175,7 @@ export function useChatDeepLink(ready: boolean, active = true) {
     clearChatDeepLinkParam();
     setError(`Chat not found: ${targetId}`);
     setPhase("failed");
-  }, [existence, listed, phase, snapshot, store, targetId]);
+  }, [denied, existence, listed, phase, snapshot, store, targetId]);
 
   return {
     targetId,

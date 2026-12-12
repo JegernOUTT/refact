@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use std::sync::Arc;
 use hyper::StatusCode;
+use refact_lsp::http::resource_guard::workspace;
 use serde::{Deserialize, Serialize};
 
 use super::files::{
@@ -127,6 +128,7 @@ fn search_inventory(
     indexing: &IndexingEverywhere,
     privacy: &TreePrivacyResolver,
     query: &SearchQuery,
+    member: bool,
 ) -> SearchResponse {
     let generation = index.generation();
     let status = index.status();
@@ -151,11 +153,11 @@ fn search_inventory(
             continue;
         };
         let is_dir = facts.is_none();
-        let relative_path = path
-            .strip_prefix(root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
+        let relative = path.strip_prefix(root).unwrap();
+        if member && !workspace::safe_relative(relative) {
+            continue;
+        }
+        let relative_path = relative.to_string_lossy().replace('\\', "/");
         if !relative_path.to_lowercase().contains(&needle) {
             continue;
         }
@@ -202,6 +204,11 @@ fn search_inventory(
     // A stale finalist is omitted and completeness withheld instead of requesting a walk.
     entries.retain_mut(|entry| {
         let path = Path::new(&entry.path);
+        if member
+            && !workspace::safe_git_path(Path::new(&entry.root), Path::new(&entry.relative_path))
+        {
+            return false;
+        }
         let Ok(metadata) = std::fs::symlink_metadata(path) else {
             uncertain = true;
             return false;
@@ -236,6 +243,7 @@ fn search_inventory(
 pub(crate) async fn project_files_search(
     gcx: Arc<GlobalContext>,
     query: SearchQuery,
+    member: bool,
 ) -> Result<SearchResponse, ScratchError> {
     if query.q.chars().count() > 256 {
         return Err(ScratchError::new(
@@ -243,7 +251,22 @@ pub(crate) async fn project_files_search(
             "Search query exceeds 256 characters".into(),
         ));
     }
-    let configured = crate::files_correction::get_unscoped_project_dirs(gcx.clone()).await;
+    let configured = if member {
+        let root = super::files::member_root(gcx.clone()).await?;
+        if query
+            .root
+            .as_deref()
+            .is_some_and(|raw| Path::new(raw) != root)
+        {
+            return Err(ScratchError::new(
+                StatusCode::FORBIDDEN,
+                "Root is not a current project root".into(),
+            ));
+        }
+        vec![root]
+    } else {
+        crate::files_correction::get_unscoped_project_dirs(gcx.clone()).await
+    };
     let mut roots = Vec::new();
     for root in configured {
         let root = tokio::fs::canonicalize(&root).await.map_err(|_| {
@@ -278,7 +301,7 @@ pub(crate) async fn project_files_search(
     let indexing = crate::files_blocklist::reload_indexing_everywhere_now(gcx.clone()).await;
     let index = gcx.file_index.clone();
     tokio::task::spawn_blocking(move || {
-        search_inventory(&index, &roots, &indexing, &privacy, &query)
+        search_inventory(&index, &roots, &indexing, &privacy, &query, member)
     })
     .await
     .map_err(|_| {
@@ -330,6 +353,7 @@ mod tests {
             &IndexingEverywhere::default(),
             &privacy,
             &SearchQuery::default(),
+            false,
         );
         let names: Vec<_> = response
             .entries
@@ -364,7 +388,8 @@ mod tests {
             SearchQuery {
                 root: Some(workspace.path().to_string_lossy().into_owned()),
                 ..Default::default()
-            }
+            },
+            false,
         )
         .await
         .is_ok());
@@ -374,6 +399,7 @@ mod tests {
                 root: Some(outside.path().to_string_lossy().into_owned()),
                 ..Default::default()
             },
+            false,
         )
         .await
         else {
@@ -415,6 +441,7 @@ mod tests {
                 limit: Some(1),
                 ..Default::default()
             },
+            false,
         );
         assert_eq!(response.entries.len(), 1);
         assert_eq!(response.entries[0].relative_path, "Nested/a.rs");

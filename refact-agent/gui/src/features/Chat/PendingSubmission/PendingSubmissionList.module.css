@@ -10,6 +10,22 @@
   padding: 0;
 }
 
+.preview {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: var(--rf-space-2);
+  font-size: var(--rf-text-2);
+}
+
+.preview > :global(.rf-truncate) {
+  flex: 1 1 0;
+}
+
+.preview .status {
+  flex: none;
+}
+
 .item {
   border: var(--rf-hairline) solid var(--rf-color-warning);
   border-radius: var(--rf-radius-ctl);

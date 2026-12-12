@@ -500,11 +500,11 @@ describe("groupToolRuns review regressions", () => {
 });
 
 describe("groupToolRuns notices and cards", () => {
-  it("merges notices interleaved with tool runs into one group", () => {
-    const first = [
-      call("agent_message", { to: "bgagent-1", text: "Use main" }),
-      call("agents_overview"),
-    ];
+  it.each([
+    ["a submitted message", { to: "bgagent-1", text: "Use main" }, true],
+    ["a legacy call without a body", { to: "bgagent-1" }, false],
+  ] as const)("groups interleaved notices around %s", (_, args, standalone) => {
+    const first = [call("agent_message", args), call("agents_overview")];
     const waitOne = [call("wait", { target: { kind: "agents" } })];
     const waitTwo = [call("wait", { target: { kind: "agents" } })];
     const messages = turn(
@@ -525,6 +525,24 @@ describe("groupToolRuns notices and cards", () => {
       assistant("a5", "All agents finished."),
     );
     const items = group(messages);
+    if (standalone) {
+      expect(shape(items)).toEqual([
+        "u1",
+        "run[e1,e2]",
+        "a1",
+        "run[a1:post:1,e3,a2,e4,a3,a4]",
+        "a5",
+      ]);
+      expect(runText(runOf(items))).toBe("Received 2 notices");
+      expect(items[2]).toMatchObject({
+        type: "assistant",
+        view: { toolCalls: [first[0]] },
+      });
+      expect(runText(items[3] as DisplayItemToolRun)).toBe(
+        "Checked agents 1× · Waited 2× · Received 2 notices",
+      );
+      return;
+    }
     expect(shape(items)).toEqual(["u1", "run[e1,e2,a1,e3,a2,e4,a3,a4]", "a5"]);
     expect(runText(runOf(items))).toBe(
       "Sent 1 message · Checked agents 1× · Waited 2× · Received 4 notices",
@@ -741,15 +759,24 @@ describe("groupToolRuns notices and cards", () => {
     expect(later[1].key).toBe("run:e1");
   });
 
-  it("renders the BuddyNotices story as one group followed by the prose", () => {
+  it("keeps the BuddyNotices message between the two work groups", () => {
     const items = group(BuddyNotices.args.messages);
     expect(shape(items)).toEqual([
       "b-user",
-      "run[b-n1,b-a1,b-n2,b-q1,b-thought,b-a2,b-approval,b-a3,b-goal,b-a4,b-n3,b-a5,b-a6,b-n4]",
+      "run[b-n1,b-a1,b-n2,b-q1,b-thought]",
+      "b-a2",
+      "run[b-approval,b-a3,b-goal,b-a4,b-n3,b-a5,b-a6,b-n4]",
       "b-final",
     ]);
     expect(runText(runOf(items))).toBe(
-      "Ran 1 command · Ran 11 scripts · Sent 1 message · Checked agents 2× · Managed agents 2× · Waited 2× · Received 7 notices",
+      "Ran 1 command · Checked agents 2× · Received 3 notices",
+    );
+    expect(items[2]).toMatchObject({
+      type: "assistant",
+      message: { tool_calls: [{ id: "b-message" }] },
+    });
+    expect(runText(items[3] as DisplayItemToolRun)).toBe(
+      "Ran 11 scripts · Managed agents 2× · Waited 2× · Received 4 notices",
     );
   });
 
@@ -883,6 +910,84 @@ describe("groupToolRuns peer mail", () => {
     expect(shape(items)).toEqual(["u1", "run[a1,x1,a2]", "a3"]);
     expect(runText(runOf(items))).toBe(
       "Read 1 file · Searched 2× · Browsed 1× · Received 1 notice",
+    );
+  });
+});
+
+describe("groupToolRuns agent delivery", () => {
+  it.each<[string, Record<string, unknown>]>([
+    ["agent_message", { to: "parent", text: "Ready?" }],
+    ["t_agent_message", { to: "child", text: "Ready?" }],
+    ["agent_steer", { card_id: "T-1", message: "Pause" }],
+    ["t_agent_steer", { card_id: "T-1", message: "Pause" }],
+    ["task_broadcast", { message: "Pause" }],
+    ["t_task_broadcast", { message: "Pause" }],
+  ])(
+    "keeps %s once between independent groups, including at the live tail",
+    (name, args) => {
+      const delivery = call(name, args);
+      const calls = [
+        call("cat"),
+        call("tree"),
+        delivery,
+        call("glob"),
+        call("web"),
+      ];
+      const turnStart = turn(assistant("a1", "", calls), ...results(calls));
+      const live = group(turnStart, true);
+      expect(shape(live)).toEqual(["u1", "run[a1]", "a1:post:1", "a1:post:2"]);
+      expect(live[2]).toMatchObject({
+        type: "assistant",
+        view: { toolCalls: [delivery] },
+      });
+      const items = group([...turnStart, assistant("a2", "Done")]);
+      expect(shape(items)).toEqual([
+        "u1",
+        "run[a1]",
+        "a1:post:1",
+        "run[a1:post:2]",
+        "a2",
+      ]);
+      const before = items[1] as DisplayItemToolRun;
+      const after = items[3] as DisplayItemToolRun;
+      expect(runText(before)).toBe("Read 1 file · Searched 1×");
+      expect(runText(after)).toBe("Searched 1× · Browsed 1×");
+      const middle = items[2];
+      if (middle.type !== "assistant") throw new Error("missing delivery row");
+      expect(middle.view?.toolCalls).toHaveLength(1);
+      expect(middle.view?.toolCalls[0]).toBe(delivery);
+      expect(before.owners.map(({ call }) => call)).toEqual(calls.slice(0, 2));
+      expect(after.owners.map(({ call }) => call)).toEqual(calls.slice(3));
+    },
+  );
+
+  it.each<[string, string]>([
+    ["agent_message", "{bad"],
+    ["agent_message", '{"to":"  ","text":"hi"}'],
+    ["agent_message", '{"to":"parent","text":1}'],
+    ["agent_steer", '{"card_id":"T-1","text":"not the body"}'],
+    ["agent_steer", '{"message":"no card"}'],
+    ["task_broadcast", '{"message":"  "}'],
+    ["task_broadcast", '{"text":"not the body"}'],
+    ["agent_ask_planner", '{"question":"Ready?"}'],
+    ["planner_reply", '{"answer":"Yes"}'],
+  ])("keeps non-dialog %s %s in the message summary", (name, raw) => {
+    const calls = [
+      call("cat"),
+      { ...call(name), function: { name, arguments: raw } },
+      call("web"),
+    ];
+    const items = group(
+      turn(
+        assistant("a1", "", calls),
+        ...results(calls),
+        assistant("a2", "Done"),
+      ),
+    );
+    expect(shape(items)).toEqual(["u1", "run[a1]", "a2"]);
+    expect(runOf(items).owners.map(({ call }) => call)).toEqual(calls);
+    expect(runText(runOf(items))).toBe(
+      "Read 1 file · Browsed 1× · Sent 1 message",
     );
   });
 });

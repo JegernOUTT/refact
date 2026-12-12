@@ -35,6 +35,7 @@ export type StreamItem = {
   messageCount: number | null;
   persistencePending?: boolean;
   alias?: string;
+  authors?: ChatHistoryItem["authors"];
   diff: { adds: number; dels: number } | null;
   branch: string | null;
   costUsd: number | null;
@@ -58,6 +59,7 @@ export type FamilyChild = {
   updatedAtMs: number;
   messageCount: number | null;
   depth: number;
+  authors?: ChatHistoryItem["authors"];
 };
 
 export type StreamFilter = {
@@ -231,6 +233,7 @@ function familyToStream(
     messageCount: sumOrNull(family.map((node) => node.message_count)),
     persistencePending: family.some((node) => node.persistence_pending),
     alias: root.alias,
+    authors: root.authors,
     diff: adds > 0 || dels > 0 ? { adds, dels } : null,
     branch,
     costUsd: sumOrNull(family.map((node) => node.total_cost_usd)),
@@ -420,6 +423,7 @@ export const selectFamilyChildren = createSelector(
           status: chatSessionStateToStatus(child.session_state),
           updatedAtMs: toMs(child.updatedAt),
           messageCount: numOrNull(child.message_count),
+          authors: child.authors,
           depth,
         });
         walk(child, depth + 1);

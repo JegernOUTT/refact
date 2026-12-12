@@ -267,6 +267,95 @@ fn provisional_removal_publishes_once_and_reopens_without_stale_intent() {
 }
 
 #[test]
+fn password_replacement_is_one_publication_and_invalidates_only_the_target_credentials() {
+    let (dir, store, alice) = initialized();
+    let bob = join(&store, "Bob", InviteRole::Admin);
+    let second = store.sign_in("Bob", PASSWORD).unwrap();
+    let id = bob.session().account().id();
+    let reset = store.issue_reset_link(id, UNIX_EPOCH).unwrap();
+    let kept = store
+        .issue_reset_link(alice.account().id(), UNIX_EPOCH)
+        .unwrap();
+    for session in [bob.session(), &second] {
+        assert_session(&store, session, AccountRole::Admin);
+    }
+    assert!(matches!(
+        store.inspect_reset_link(reset.as_str(), UNIX_EPOCH).unwrap(),
+        ResetLink::Usable(name) if name.as_str() == "Bob"
+    ));
+
+    let replacement = "replacement passphrase";
+    let writer = open(&dir);
+    writer
+        .set_password(VerifiedHostOwner, id, replacement)
+        .unwrap();
+    assert_eq!(writer.publications.lock().unwrap().len(), 1);
+    assert!(!document(&dir).to_string().contains(replacement));
+    let reopened = open(&dir);
+    for session in [bob.session(), &second] {
+        assert!(reopened
+            .session_account(session.token().as_str())
+            .unwrap()
+            .is_none());
+    }
+    assert!(matches!(
+        reopened
+            .inspect_reset_link(reset.as_str(), UNIX_EPOCH)
+            .unwrap(),
+        ResetLink::Unavailable
+    ));
+    assert!(matches!(
+        reopened.sign_in("Bob", PASSWORD),
+        Err(SignInError::Denied)
+    ));
+    assert_eq!(
+        reopened.sign_in("Bob", replacement).unwrap().account().id(),
+        id
+    );
+    assert_session(&reopened, &alice, AccountRole::Admin);
+    assert_eq!(
+        reopened.sign_in("Alice", PASSWORD).unwrap().account().id(),
+        alice.account().id()
+    );
+    assert!(matches!(
+        reopened.inspect_reset_link(kept.as_str(), UNIX_EPOCH).unwrap(),
+        ResetLink::Usable(name) if name.as_str() == "Alice"
+    ));
+}
+
+#[test]
+fn refused_password_replacements_leave_sessions_resets_and_verifiers_untouched() {
+    let (dir, store, alice) = initialized();
+    let bob = provisional(&store, "Bob");
+    let carol = join(&store, "Carol", InviteRole::Admin);
+    let admin = carol.session().account().id();
+    store.issue_reset_link(admin, UNIX_EPOCH).unwrap();
+    let before = fs::read(dir.path().join(FILE)).unwrap();
+    let writer = open(&dir);
+    let replace = |target| writer.set_password(VerifiedHostOwner, target, "another passphrase");
+    assert_eq!(
+        replace(alice.account().id()),
+        Err(AdministrationError::OwnerProtected)
+    );
+    assert_eq!(
+        replace(bob.session().account().id()),
+        Err(AdministrationError::Provisional)
+    );
+    assert_eq!(
+        writer.set_password(VerifiedHostOwner, admin, "short"),
+        Err(AdministrationError::Store(AccountStoreError::Password(
+            crate::PasswordError::TooShort
+        )))
+    );
+    assert_eq!(
+        writer.set_password(VerifiedAccount(admin), admin, "another passphrase"),
+        Err(AdministrationError::SelfTarget)
+    );
+    assert!(writer.publications.lock().unwrap().is_empty());
+    assert_eq!(fs::read(dir.path().join(FILE)).unwrap(), before);
+}
+
+#[test]
 fn admin_removal_revokes_all_and_only_the_target_credentials() {
     let (dir, store, alice) = initialized();
     let carol = join(&store, "Carol", InviteRole::Admin);

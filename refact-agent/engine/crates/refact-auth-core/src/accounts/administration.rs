@@ -2,7 +2,7 @@ use std::fmt;
 
 use super::{
     encode, load, AccountId, AccountRole, AccountStore, AccountStoreError, InviteError, Loaded,
-    MultiUserMode, ResetLinkError, StoredMode, StoredRole,
+    MultiUserMode, ResetLinkError, StoredDocument, StoredMode, StoredRole,
 };
 use crate::store_file::StoreFileError;
 
@@ -43,6 +43,21 @@ impl AccountStore {
         })
     }
 
+    pub fn set_password(
+        &self,
+        actor: AdministrationActor<'_>,
+        target: &AccountId,
+        password: &str,
+    ) -> Result<(), AdministrationError> {
+        let hash = crate::hash_password(password).map_err(AccountStoreError::Password)?;
+        self.manage_active_account(actor, target, |loaded, index| {
+            let document = &mut loaded.document;
+            document.accounts[index].password_hash = hash;
+            document.revoke_account_credentials(target);
+            Ok(())
+        })
+    }
+
     pub fn remove_account(
         &self,
         actor: AdministrationActor<'_>,
@@ -51,10 +66,7 @@ impl AccountStore {
         self.manage_account(actor, target, |loaded, index| {
             let document = &mut loaded.document;
             document.accounts.remove(index);
-            document.remove_account_sessions(target);
-            document
-                .password_resets
-                .retain(|reset| reset.account_id != target.as_str());
+            document.revoke_account_credentials(target);
             document
                 .pending_grants
                 .retain(|grant| grant.account_id != target.as_str());
@@ -133,6 +145,14 @@ impl AccountStore {
             Ok(encode(loaded.document)?)
         })?;
         Ok(())
+    }
+}
+
+impl StoredDocument {
+    fn revoke_account_credentials(&mut self, target: &AccountId) {
+        self.remove_account_sessions(target);
+        self.password_resets
+            .retain(|reset| reset.account_id != target.as_str());
     }
 }
 

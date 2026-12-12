@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { openScheduler, pagesSlice, push } from "./pagesSlice";
+import { openScheduler, pagesSlice, pop, push } from "./pagesSlice";
 
 describe("pagesSlice", () => {
+  it("opens Users without identity data and returns to the previous task", () => {
+    const task = { name: "task workspace", taskId: "task-1" } as const;
+    const stack = pagesSlice.reducer([task], push({ name: "users" }));
+    expect(stack).toEqual([task, { name: "users" }]);
+    expect(pagesSlice.reducer(stack, pop())).toEqual([task]);
+  });
+
   it("opens scheduler with task deep-link payload", () => {
     const state = pagesSlice.reducer(
       undefined,

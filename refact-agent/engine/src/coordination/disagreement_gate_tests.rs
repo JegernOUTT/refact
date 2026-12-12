@@ -230,6 +230,7 @@ async fn prepare_verify_card(root: &Path, cache: &Path, endpoint: &str) -> AppSt
         is_name_generated: false,
         last_agents_summary_at: None,
         planner_session_state: None,
+        created_by: None,
     };
     storage::save_task_meta(app.gcx.clone(), TASK_ID, &meta)
         .await

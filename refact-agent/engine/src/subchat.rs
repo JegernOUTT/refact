@@ -2932,12 +2932,31 @@ pub fn prepare_child_history(
     config: &SubchatConfig,
 ) -> Vec<ChatMessage> {
     let mut selected = sanitize_messages_for_new_thread(messages);
-    if config.history_source_model.as_deref() == Some(config.model.as_str()) {
-        for (target, source) in selected.iter_mut().zip(
-            messages
-                .iter()
-                .filter(|message| !is_never_model_visible(message)),
+    let same_model = config.history_source_model.as_deref() == Some(config.model.as_str());
+    for (target, source) in selected.iter_mut().zip(
+        messages
+            .iter()
+            .filter(|message| !is_never_model_visible(message)),
+    ) {
+        if let (Some(route), Some(agent), Some(chat)) = (
+            source.extra.get("route"),
+            config.background_agent_id.as_deref(),
+            config.chat_id.as_deref(),
         ) {
+            if source.role == "event"
+                && source
+                    .extra
+                    .get("event")
+                    .is_some_and(|event| event["source"] == crate::agents::push::NOTICE_SPAWN)
+                && route["kind"] == "subagent_brief"
+                && route["to"]["agent_id"] == agent
+                && route["to"]["chat_id"] == chat
+                && route["from"]["chat_id"].as_str() == config.parent_id.as_deref()
+            {
+                target.extra.insert("route".into(), route.clone());
+            }
+        }
+        if same_model {
             target.thinking_blocks = source.thinking_blocks.clone();
             target.reasoning_content = source.reasoning_content.clone();
             target.server_content_blocks = source.server_content_blocks.clone();
@@ -2972,7 +2991,41 @@ pub fn run_subchat_with_lease(
     config: SubchatConfig,
     runner_guard: Option<RunnerLeaseGuard>,
 ) -> futures::future::BoxFuture<'static, Result<SubchatResult, String>> {
-    Box::pin(run_subchat_with_lease_body(gcx, messages, config, runner_guard))
+    Box::pin(async move {
+        run_subchat_with_lease_body(gcx, messages, config, runner_guard, ResultMode::Immediate)
+            .await
+            .map(|(result, _)| result)
+    })
+}
+
+enum ResultMode<'a> {
+    Immediate,
+    Deferred,
+    Correction(&'a mut BackgroundResultBoundary),
+}
+
+/// A correction borrows the previous answer's lease until it produces a replacement.
+pub fn run_subchat_for_background_result(
+    gcx: Arc<GlobalContext>,
+    messages: Vec<ChatMessage>,
+    mut config: SubchatConfig,
+    runner_guard: Option<RunnerLeaseGuard>,
+    correction: Option<&mut BackgroundResultBoundary>,
+) -> futures::future::BoxFuture<'_, Result<(SubchatResult, Option<BackgroundResultBoundary>), String>>
+{
+    if let Some(previous) = &correction {
+        config.runner_lease_token = Some(previous.lease.token.clone());
+        config.prepend_system_prompt = false;
+    } else if let Some(guard) = &runner_guard {
+        config.runner_lease_token = Some(guard.token.clone());
+    }
+    Box::pin(run_subchat_with_lease_body(
+        gcx,
+        messages,
+        config,
+        runner_guard,
+        correction.map_or(ResultMode::Deferred, ResultMode::Correction),
+    ))
 }
 
 async fn run_subchat_with_lease_body(
@@ -2980,7 +3033,8 @@ async fn run_subchat_with_lease_body(
     mut messages: Vec<ChatMessage>,
     config: SubchatConfig,
     runner_guard: Option<RunnerLeaseGuard>,
-) -> Result<SubchatResult, String> {
+    result_mode: ResultMode<'_>,
+) -> Result<(SubchatResult, Option<BackgroundResultBoundary>), String> {
     if let ToolsPolicy::Supervised {
         budget, ..
     } = &config.tools
@@ -3027,7 +3081,7 @@ async fn run_subchat_with_lease_body(
     };
     background_budget::with_scope(
         scope,
-        run_subchat_with_lease_scoped(gcx, messages, config, runner_guard),
+        run_subchat_with_lease_scoped(gcx, messages, config, runner_guard, result_mode),
     )
     .await
 }
@@ -3071,8 +3125,11 @@ async fn run_subchat_with_lease_scoped(
     messages: Vec<ChatMessage>,
     mut config: SubchatConfig,
     mut runner_guard: Option<RunnerLeaseGuard>,
-) -> Result<SubchatResult, String> {
-    if runner_guard.is_none() {
+    result_mode: ResultMode<'_>,
+) -> Result<(SubchatResult, Option<BackgroundResultBoundary>), String> {
+    let correcting = matches!(result_mode, ResultMode::Correction(_));
+    let deferred = !matches!(result_mode, ResultMode::Immediate);
+    if runner_guard.is_none() && !correcting {
         config.runner_lease_token = Some(Uuid::new_v4().simple().to_string());
         if config.abort_flag.is_none() {
             config.abort_flag = Some(Arc::new(AtomicBool::new(false)));
@@ -3128,7 +3185,9 @@ async fn run_subchat_with_lease_scoped(
         .map_err(|e| e.to_string())?
         .messages;
     let resuming = config.stateful
-        && (migrated || agent_resume_boundary(&active, config.background_agent_id.as_deref()).is_some()
+        && (correcting
+            || migrated
+            || agent_resume_boundary(&active, config.background_agent_id.as_deref()).is_some()
             || previous_agent_cap(&active, config.background_agent_id.as_deref()).is_some());
     let mut messages = if resuming {
         // A continuation is the same thread, not a clone for a new model.
@@ -3177,7 +3236,7 @@ async fn run_subchat_with_lease_scoped(
             .background_agent_id
             .as_deref()
             .and_then(|agent_id| app.agent_executions.saved_scope(agent_id));
-        if runner_guard.is_none() {
+        if runner_guard.is_none() && !correcting {
             runner_guard = install_stateful_subchat_session(
                 &app,
                 &chat_id,
@@ -3246,78 +3305,142 @@ async fn run_subchat_with_lease_scoped(
     let mut _usage = ChatUsage::default();
 
     let trace = (!config.stateful).then(|| trace_thread_from_config(&chat_id, &config));
+    let input_ids = deferred.then(|| {
+        messages
+            .iter()
+            .map(|message| message.message_id.clone())
+            .collect::<std::collections::HashSet<_>>()
+    });
     let run = SUBCHAT_ERROR_CONTEXT.scope(
-            (config.clone(), progress_messages.clone(), chat_id.clone()),
-            async {
-                let mut messages = messages;
-                loop {
-                    let wrap_up = config
-                        .wrap_up
-                        .as_ref()
-                        .filter(|_| !config.ordinary_background_has_unlimited_steps());
-                    let (mut completed, aborted) = if let Some(wrap_up) = wrap_up {
-                        Box::pin(run_subchat_with_wrap_up(
-                            ccx.clone(),
-                            &config,
-                            messages,
-                            &config.tools,
-                            wrap_up,
-                            &mut _usage,
-                            &progress_messages,
-                        ))
-                        .await?
-                    } else {
-                        Box::pin(run_subchat_loop(
-                            ccx.clone(),
-                            &config,
-                            messages,
-                            &config.tools,
-                            &mut _usage,
-                            &progress_messages,
-                        ))
-                        .await?
-                    };
-                    if aborted {
-                        break Ok((completed, true));
-                    }
-                    // Outside interruptible-wait boundaries, C becomes eligible after
-                    // forced finals and wrap-up. The registry closes acceptance atomically
-                    // with this drain so a successful enqueue cannot be stranded on exit.
-                    let wake = if let Some(agent_id) = config.background_agent_id.as_deref() {
-                        import_runner_local_deliveries(
-                            &app,
-                            agent_id,
-                            &chat_id,
-                            config.runner_lease_token.as_deref().filter(|_| config.stateful),
-                            &completed,
-                        )
-                        .await;
-                        let session_arc = app.chat.sessions.committed_session(&chat_id);
-                        let session = match session_arc.as_ref() {
-                            Some(session) => Some(session.lock().await),
-                            None => None,
-                        };
-                        let wake = append_authorized_runner_batch(
-                            &app, agent_id, &chat_id, config.runner_lease_token.as_deref().filter(|_| config.stateful),
-                            session_arc.as_ref().zip(session.as_deref()), true, true, &mut completed,
-                        ).await?;
-                        drop(session);
-                        crate::agents::delivery::publish_runner_queue(&app, agent_id).await;
-                        wake
-                    } else {
-                        false
-                    };
-                    persist_subchat_progress(&ccx, &config, &progress_messages, &completed).await?;
-                    if !wake {
-                        break Ok((completed, false));
-                    }
-                    messages = completed;
+        (config.clone(), progress_messages.clone(), chat_id.clone()),
+        async {
+            let mut messages = messages;
+            loop {
+                let wrap_up = config
+                    .wrap_up
+                    .as_ref()
+                    .filter(|_| !config.ordinary_background_has_unlimited_steps());
+                let (mut completed, aborted) = if let Some(wrap_up) = wrap_up {
+                    Box::pin(run_subchat_with_wrap_up(
+                        ccx.clone(),
+                        &config,
+                        messages,
+                        &config.tools,
+                        wrap_up,
+                        &mut _usage,
+                        &progress_messages,
+                    ))
+                    .await?
+                } else {
+                    Box::pin(run_subchat_loop(
+                        ccx.clone(),
+                        &config,
+                        messages,
+                        &config.tools,
+                        &mut _usage,
+                        &progress_messages,
+                    ))
+                    .await?
+                };
+                if aborted {
+                    break Ok((completed, true, None));
                 }
-            },
-        );
-    let current_messages_result: Result<(Vec<ChatMessage>, bool), String> = crate::chat::trajectories::SUBCHAT_TRACE_THREAD.scope(trace, run).await;
-    let (current_messages, aborted) = match current_messages_result {
-        Ok((messages, aborted)) => (messages, aborted),
+                let final_answer = has_final_answer(&completed).then(|| completed.len() - 1);
+                // Outside interruptible-wait boundaries, C becomes eligible after
+                // forced finals and wrap-up. The registry closes acceptance atomically
+                // with this drain so a successful enqueue cannot be stranded on exit.
+                let wake = if let Some(agent_id) = config.background_agent_id.as_deref() {
+                    import_runner_local_deliveries(
+                        &app,
+                        agent_id,
+                        &chat_id,
+                        config
+                            .runner_lease_token
+                            .as_deref()
+                            .filter(|_| config.stateful),
+                        &completed,
+                    )
+                    .await;
+                    let session_arc = app.chat.sessions.committed_session(&chat_id);
+                    let session = match session_arc.as_ref() {
+                        Some(session) => Some(session.lock().await),
+                        None => None,
+                    };
+                    let wake = append_authorized_runner_batch(
+                        &app,
+                        agent_id,
+                        &chat_id,
+                        config
+                            .runner_lease_token
+                            .as_deref()
+                            .filter(|_| config.stateful),
+                        session_arc.as_ref().zip(session.as_deref()),
+                        true,
+                        true,
+                        &mut completed,
+                    )
+                    .await?;
+                    drop(session);
+                    crate::agents::delivery::publish_runner_queue(&app, agent_id).await;
+                    wake
+                } else {
+                    false
+                };
+                if !deferred && !wake && !is_aborted(&config.abort_flag) {
+                    if let (Some(index), Some(agent_id), Some(parent_id)) = (
+                        final_answer,
+                        config.background_agent_id.as_deref(),
+                        config.parent_id.as_deref(),
+                    ) {
+                        let answer = &mut completed[index];
+                        if !answer.content.content_text_only().trim().is_empty() {
+                            if let Some(mut route) = crate::chat::alias::background_route(
+                                &app,
+                                "subagent_finished",
+                                (Some(&chat_id), Some(agent_id)),
+                                (Some(parent_id), None),
+                            )
+                            .await
+                            {
+                                route.status = Some("completed".into());
+                                answer.extra.insert(
+                                    "delivery_receipt".into(),
+                                    route.receipt(json!({
+                                        "kind":"subagent_finished", "outcome":"recorded",
+                                    })),
+                                );
+                            }
+                        }
+                    }
+                }
+                persist_subchat_progress(&ccx, &config, &progress_messages, &completed).await?;
+                if !wake {
+                    // A non-waking delivery can follow the answer in the saved history.
+                    // Keep the exact row from before that drain, never search backward
+                    // for a prior answer when this turn produced none.
+                    let answer = final_answer.and_then(|index| {
+                        let answer = &completed[index];
+                        input_ids
+                            .as_ref()
+                            .filter(|ids| {
+                                !answer.message_id.is_empty()
+                                    && !ids.contains(&answer.message_id)
+                                    && !answer.content.content_text_only().trim().is_empty()
+                            })
+                            .map(|_| answer.clone())
+                    });
+                    break Ok((completed, is_aborted(&config.abort_flag), answer));
+                }
+                messages = completed;
+            }
+        },
+    );
+    let current_messages_result: Result<(Vec<ChatMessage>, bool, Option<ChatMessage>), String> =
+        crate::chat::trajectories::SUBCHAT_TRACE_THREAD
+            .scope(trace, run)
+            .await;
+    let (current_messages, aborted, answer) = match current_messages_result {
+        Ok(outcome) => outcome,
         Err(e) => {
             save_failed_subchat_trajectory(gcx.clone(), &chat_id, &config, &progress_messages, &e)
                 .await;
@@ -3343,16 +3466,125 @@ async fn run_subchat_with_lease_scoped(
     }
 
     let metering = serde_json::Map::new();
-    finish_stateful_subchat_session(&app, &chat_id, &config).await;
+    let boundary = match result_mode {
+        ResultMode::Deferred if !aborted => {
+            runner_guard.take().map(|lease| BackgroundResultBoundary {
+                lease,
+                answer,
+            })
+        }
+        ResultMode::Correction(previous) if !aborted => {
+            previous.answer = answer;
+            None
+        }
+        _ => None,
+    };
+    if boundary.is_none() && !correcting {
+        finish_stateful_subchat_session(&app, &chat_id, &config).await;
+    }
     clear_unbound_openai_codex_websocket_session(&chat_id).await;
     release_runner_chat(&app, &chat_id, &config, &mut runner_guard).await;
 
-    Ok(SubchatResult {
+    let result = SubchatResult {
         messages: current_messages,
         metering,
         chat_id: if config.stateful { Some(chat_id) } else { None },
         aborted,
-    })
+    };
+    Ok((result, boundary))
+}
+
+pub struct BackgroundResultBoundary {
+    lease: RunnerLeaseGuard,
+    answer: Option<ChatMessage>,
+}
+
+impl BackgroundResultBoundary {
+    /// Publish only the row from this runner and only for its committed completion.
+    pub async fn finish(
+        mut self,
+        app: &AppState,
+        completed: Option<&crate::agents::types::BackgroundAgent>,
+    ) {
+        if let (Some(record), Some(answer), Some(hand_off)) = (
+            completed,
+            self.answer.as_ref(),
+            self.lease.hand_off.as_ref(),
+        ) {
+            if record.status == crate::agents::types::BgAgentStatus::Completed
+                && record.child_chat_id.as_deref() == Some(hand_off.chat_id.as_str())
+                && hand_off.agent.as_ref().is_some_and(|(id, generation)| {
+                    id == &record.agent_id && *generation == record.run_generation
+                })
+            {
+                if let Err(error) = self.record_receipt(app, record, answer).await {
+                    warn!(agent_id = %record.agent_id, %error, "Terminal background result receipt not recorded");
+                }
+            }
+        }
+        self.lease.release_and_hand_back().await;
+    }
+
+    async fn record_receipt(
+        &self,
+        app: &AppState,
+        record: &crate::agents::types::BackgroundAgent,
+        answer: &ChatMessage,
+    ) -> Result<(), String> {
+        let chat_id = record
+            .child_chat_id
+            .as_deref()
+            .ok_or("Child chat unavailable")?;
+        let mut route = crate::chat::alias::background_route(
+            app,
+            "subagent_finished",
+            (Some(chat_id), Some(&record.agent_id)),
+            (Some(&record.parent_chat_id), None),
+        )
+        .await
+        .ok_or("Background result route unavailable")?;
+        route.status = Some("completed".into());
+        let receipt = route.receipt(json!({"kind": "subagent_finished", "outcome": "recorded"}));
+
+        let session = &self.lease.session;
+        let _transition = crate::chat::worktree_lifecycle::try_transition_lock(session)?;
+        let mut live = session.lock().await;
+        let _owner = app
+            .chat
+            .sessions
+            .owner_guard(chat_id)
+            .filter(|owner| owner.is_owner(session))
+            .ok_or("Child chat owner changed")?;
+        if live.closed
+            || !live.runner_owned_by(Some(&self.lease.token))
+            || !live.runner_history_unchanged()
+        {
+            return Err("Runner no longer owns the saved child history".into());
+        }
+        let mut matches = live
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message.message_id == answer.message_id);
+        let (index, message) = matches.next().ok_or("Child result row no longer exists")?;
+        if matches.next().is_some()
+            || serde_json::to_value(message).map_err(|error| error.to_string())?
+                != serde_json::to_value(answer).map_err(|error| error.to_string())?
+            || message.extra.contains_key("delivery_receipt")
+        {
+            return Err("Child result row does not match the committed answer".into());
+        }
+        let mut messages = live.messages.clone();
+        messages[index]
+            .extra
+            .insert("delivery_receipt".into(), receipt);
+        live.mirror_runner_messages(messages);
+        live.increment_version();
+        drop(live);
+        drop(_owner);
+        crate::chat::trajectories::maybe_save_trajectory_background(app.clone(), session.clone());
+        Ok(())
+    }
 }
 
 pub struct RunnerLeaseGuard {

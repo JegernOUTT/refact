@@ -1,8 +1,8 @@
 # Multi-user mode: operator guide
 
-> **Status: Planned.** This guide describes the approved design, not a verified release.
-> Check the release notes for your version to see which features are available and
-> which checks have passed.
+> **Unreleased.** This guide describes this checkout. Keep trials on an isolated host
+> with disposable accounts. Multi-user mode controls access to the UI and API. It does
+> not sandbox agents or provide encrypted transport.
 
 Contents:
 
@@ -18,7 +18,7 @@ Contents:
 
 ## What changes and what does not
 
-**Planned.** Multi-user mode is an optional sign-in layer, **off by default**. With it
+Multi-user mode is an optional sign-in layer, **off by default**. With it
 off, existing access checks stay in place. The mode adds no sign-in form, session
 cookie or new `401` responses.
 
@@ -27,20 +27,15 @@ tasks each person can open, messages show who wrote them, and the model sees the
 author's username. Owners and admins can also create public read-only links to a single
 message, chat or published App.
 
-| Capability | Status |
-| --- | --- |
-| Turning the mode on and off from the Users page | Planned |
-| `refact multi-user` and `refact users` commands | Planned |
-| Sign-in, invite and password-reset forms served by the standalone engine | Planned |
-| Roles and admin-only areas enforced by the engine | Planned |
-| Named access to chats and tasks | Planned |
-| Author names on messages and in what the model reads | Planned |
-| Public read-only links to a message, a chat or a published App | Planned |
-| The same feature behind `refact daemon`, with IDE panels acting as the owner | Planned |
+Use the standalone engine for a single project or open a project under
+`/p/<project>/` on the daemon. Use the project's **Users** page to manage access.
+The accounts are shared across runtimes using the same configuration, while each
+project has its own grants. Account setup and project sharing require a single
+configured workspace root. Do not share a workspace URL carrying a daemon token.
 
 ## Who is who
 
-**Planned.** Every request is resolved once to one caller, and every later check uses
+Every request is resolved once to one caller, and every later check uses
 that result.
 
 | Caller | How Refact recognises it | What it may do |
@@ -72,7 +67,7 @@ rules; their links are served on separate read-only routes.
 
 ### What a user cannot reach
 
-**Planned.** Every API route and event-bus topic has a class. Anything without a class is
+Every API route and event-bus topic has a class. Anything without a class is
 refused for users, so a route added later is closed until someone classifies it.
 
 | Area | For a user |
@@ -94,7 +89,7 @@ The UI hides what a user cannot use, but the engine refuses it regardless of the
 
 ## Turning the mode on
 
-**Planned.** Turning the mode on is always a deliberate step by the owner.
+Turning the mode on is always a deliberate step by the owner.
 
 Before you start:
 
@@ -105,15 +100,11 @@ Before you start:
 - Use a machine where you are the owner: you need a browser on the host, an IDE panel, or
   the daemon token.
 
-The on/off state lives in a shared account file, `multiuser.json`, which is planned to sit
-in the Refact config directory next to `daemon.yaml`. The standalone engine, the daemon
+The on/off state lives in `multiuser.json` next to `daemon.yaml` in the Refact
+config directory (or in `REFACT_DAEMON_DIR` when overridden). The standalone engine, the daemon
 and the command line all read it live, so switching needs no restart. The file is
 written atomically under a lock with owner-only permissions. It holds password hashes and
 hashes of session and link codes, never the plain values.
-
-In a build without per-person access to chats and tasks, the design requires
-`--experimental` to show the switch. Do not turn the mode on for real people in that
-state: they could still see every chat.
 
 ### Standalone engine
 
@@ -130,9 +121,12 @@ mode is off. Turning the mode on does not make exposure to an untrusted network 
    characters. The mode turns on and this browser is signed in as the first admin.
 4. Invite people from the Users page ([Managing people](#managing-people)).
 
-Alternatively, run `refact multi-user on` on the host. The command prompts for the first
-admin's password; it never takes a password as a command-line argument.
-`refact multi-user status` shows whether the mode is on.
+For first setup from the command line, use
+`refact multi-user on --admin <name> --password-stdin`. Supply the
+password as a single UTF-8 line from a private pipe or protected file, never as an
+argument. The command refuses a terminal as password input. Check the mode with
+`refact multi-user status`. To restore previously configured accounts, use the **Users**
+switch on the host or `refact multi-user on` without either setup option.
 
 ### Daemon
 
@@ -145,10 +139,11 @@ With the mode on, the daemon:
   files publicly, so the sign-in form can load;
 - always creates its daemon token;
 - accepts the mode as authentication for a non-loopback `bind`;
-- lets a user open only the projects where an admin gave them access;
+- shows members a project picker limited to projects where they have a grant or own work;
 - keeps the daemon dashboard and `/daemon/v1/*` for the owner and admins, apart from
   status and the sign-in routes, because the dashboard shows chat titles across
-  projects.
+  projects. Only the owner can add or forget a project, attach engines, change runtime
+  settings, update the daemon or shut it down. Admins can manage existing project workers.
 
 The daemon token and the shared password from `daemon.yaml` keep working, and whoever
 holds them is the owner. IDE panels need no change and never sign in.
@@ -160,7 +155,7 @@ Whoever holds the token is the owner and can turn the mode on from the UI.
 
 ## Safe transport
 
-**Planned.** The design does not include TLS termination in Refact. Encryption protects
+The design does not include TLS termination in Refact. Encryption protects
 traffic, not the host: [agents still run with the host account's rights](#limits-of-the-design).
 
 - **Plain HTTP is readable on the network.** Passwords and session cookies cross it
@@ -175,9 +170,10 @@ traffic, not the host: [agents still run with the host account's rights](#limits
   request with no forwarding header as the owner. Configure the proxy to add
   `X-Forwarded-For` or `Forwarded` to every request; otherwise every visitor arriving
   through it is the owner.
-- **Planned:** the exact reverse-proxy contract, including which headers Refact reads and
-  how the cookie gets `Secure` behind a TLS proxy, is not settled. Check the release
-  notes before relying on a proxy setup.
+- **Do not assume HTTPS proxy compatibility.** Native forms and account requests
+  validate the origin against the transport seen by the server. A proxy that terminates
+  TLS may cause these checks to fail. Forwarded headers do not opt a request into secure
+  cookie handling. Do not remove the forwarding header to make the form work.
 - **An SSH tunnel is the owner.** Refact cannot tell a tunnelled browser from a local one.
   Give tunnel access only to people you would trust with the host.
 - **Do not share IDE "open in browser" links.** A VS Code link containing the daemon
@@ -185,7 +181,7 @@ traffic, not the host: [agents still run with the host account's rights](#limits
 
 ## Turning the mode off and recovering access
 
-**Planned.** With the mode off, every admitted request is treated as the owner. A
+With the mode off, every admitted request is treated as the owner. A
 standalone engine performs no access check, even on a network address.
 
 **Before turning the mode off, even for lockout recovery, isolate every standalone
@@ -200,7 +196,8 @@ standalone engine.
 
 - **Normal use:** After isolation, an owner or admin can turn the mode off from the
   Users page, or the owner can run `refact multi-user off` on the host.
-  Accounts and named access are kept, so turning it on again restores them.
+  Accounts and named access are kept. Revoke unwanted public links and sign out
+  unwanted sessions before disabling: retained access can resume when the mode returns.
 - **If every admin is locked out,** open `http://localhost:<port>` on the host as the
   owner to recover access without turning the mode off. If you must disable it, first
   complete the isolation steps above, then run `refact multi-user off` on the host.
@@ -208,7 +205,7 @@ standalone engine.
 
 ## Managing people
 
-**Planned.** Owners and admins manage people from the Users page, or the owner uses the
+Owners and admins manage people from the Users page, or the owner uses the
 command line on the host.
 
 | Task | How |
@@ -218,7 +215,7 @@ command line on the host.
 | Reset a password | Choose **Create password reset link…** for the person and give them the link; it expires after 24 hours. Setting a new password signs that account out of every browser. |
 | Sign someone out of every browser | Use the per-person sign-out action on the Users page. Their open browsers lose access within seconds. |
 | Remove someone | Choose **Remove** for the person and confirm. Their sessions end and their open views close. |
-| List or remove from the host | `refact users list`, `refact users reset-password <name>`, `refact users remove <name>`. |
+| List or remove from the host | `refact users list`, `refact users reset-password <name> --password-stdin`, `refact users remove <name>`. |
 
 Usernames are 2 to 32 letters, digits, dots, dashes or underscores, start with a letter
 or digit and are unique ignoring case. Names that look like a chat's small name (such as
@@ -230,7 +227,7 @@ that person out of every browser, on a password reset or when the account is rem
 
 ## Named access and public links
 
-**Planned.** There are two separate ways to let someone see a chat. Choose deliberately:
+There are two separate ways to let someone see a chat. Choose deliberately:
 they grant different things and are revoked differently.
 
 | | Named access | Public link |
@@ -247,23 +244,36 @@ they grant different things and are revoked differently.
 - One grant covers a whole chat tree: a subagent, branch or handoff follows its root
   chat, and planner and card-agent chats follow their task.
 - A user can always open what they started. Admins and the owner can open everything.
-- Chats created before the mode was turned on have no recorded starter and are visible
-  to admins only until someone shares them.
+- **Everything** covers current and future chats and tasks with a recorded creator.
+  For older items with no recorded creator, use **Selected chats and tasks** to share
+  them explicitly. Switching from Everything to Selected replaces the previous grant.
 - Removing a grant closes that chat or task in the person's open browser without a
   reload.
 - Everyone who can open a chat can post in it. There are no read-only members.
 - A grant, even "Everything", does not enable operations refused for that person's role.
+  An empty selection lets a member start new work without opening existing items.
+  Each project stores its named grants in `.refact/access.json`.
 
 ### Public links
 
-- **Planned.** A public link is a bearer secret. Treat it like a password: anyone who has
+- A public link is a bearer secret. Treat it like a password: anyone who has
   the URL can read what it points to, until you revoke it.
 - A message link shows that one message and nothing around it: not the rest of the chat,
   its attachments or its tools, and it never gives the visitor chat membership.
-- A chat link shows that chat read-only.
+- A chat link shows a read-only transcript of that chat. A snapshot is a separate
+  copy: editing or deleting the original does not withdraw it. Revoke it explicitly.
+  Owners and admins can list and revoke links from **Users** even after the original
+  message, chat or App is gone. The full link is available only when created.
 - An App link opens one published App read-only, even for a signed-in viewer: no App
   actions, no saved changes, no drafts or other Apps, and never the sharer's
-  permissions.
+  permissions. Only supported static HTML up to 256 KiB can be shared. Publishing a new
+  revision does not change an existing link.
+- Chat views include the most recent visible user and assistant messages, up to 256
+  messages and 256 KiB of text. They do not include tool output or hidden context.
+  Reading a saved transcript for a link requires a file no larger than 32 MiB.
+- Link records and snapshot contents live in a project-specific database under
+  `public-links/` in the engine configuration directory, not in the project checkout.
+  Protect that directory and its backups like the original conversations.
 - Choosing **Live** for a message or chat means later edits, and for a chat new replies,
   become visible to everyone with the link.
 - Revoking stops the link and any live view it has open. Copies of content people already
@@ -272,7 +282,7 @@ they grant different things and are revoked differently.
 
 ## Limits of the design
 
-**Planned.** These limits apply even when the access checks work as designed.
+These limits apply even when the access checks work as designed.
 
 1. **Agents are not confined.** Agents run with the host account's rights and keep full
    access to every chat, by design. A user can ask an agent to read another chat's files,
@@ -296,7 +306,7 @@ IDE plugins connecting to Refact on another machine.
 
 ## Verification procedures
 
-**Planned.** Run these on a disposable trial instance with made-up accounts: a separate OS
+Run these on a disposable trial instance with made-up accounts: a separate OS
 user, virtual machine or container, so the trial account file and grants never touch
 your real configuration. Never trial the mode on an instance other people rely on.
 Keep all network checks on an isolated, trusted test network with only the trial
@@ -323,6 +333,26 @@ npm run lint:css && npm run lint:boundaries && npm run build-storybook
 ```
 
 See [Rust testing guidance](rust-test-policy.md) for how to report these runs.
+
+The browser suite needs local Chromium for Playwright and Python with `aiohttp` and
+`pytest-asyncio`. Build
+from the same checkout, without `REFACT_SKIP_GUI_BUILD`, then pin both outputs. On
+Linux with the default Cargo target directory, run from the repository root:
+
+```bash
+(cd refact-agent/engine && cargo build --locked --profile ci-test -p refact-app --bin refact-lsp --bin refact)
+cd refact-agent/gui
+export REFACT_TEST_BINARY="$PWD/../engine/target/ci-test/refact-lsp"
+export REFACT_TEST_DAEMON="$PWD/../engine/target/ci-test/refact"
+export REFACT_TEST_DAEMON_SHA256="$(sha256sum "$REFACT_TEST_DAEMON" | cut -d' ' -f1)"
+export REFACT_TEST_BINARY_SHA256="$(sha256sum "$REFACT_TEST_BINARY" | cut -d' ' -f1)"
+export REFACT_TEST_GUI_SHA256="$(sha256sum dist/chat/index.umd.cjs | cut -d' ' -f1)"
+node_modules/.bin/playwright test -c playwright.multiuser.config.ts
+```
+
+Each test starts its own loopback engine, temporary project and local model fixture.
+The suite checks the served bundle and executable hashes before opening a workspace.
+It does not replace the password-manager, network or IDE checks below.
 
 ### Mode off
 

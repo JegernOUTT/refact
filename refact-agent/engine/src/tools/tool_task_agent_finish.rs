@@ -922,6 +922,7 @@ impl Tool for ToolTaskAgentFinish {
         let success_clone = success;
         let commit_hash = commit_result.clone();
 
+        let sender_chat_id = finish_chat_id.clone();
         let finish_agent_id_for_update = finish_agent_id.clone();
         let ab_variant_key_for_update = ab_variant_key.clone();
         let verifier_gcx = gcx.clone();
@@ -1065,16 +1066,16 @@ impl Tool for ToolTaskAgentFinish {
             }
         }
 
-        let notify_error = crate::chat::task_agent_monitor::notify_planner_agents_finished(
+        let notification = crate::chat::task_agent_monitor::notify_planner_agents_finished(
             crate::app_state::AppState::from_gcx(gcx.clone()).await,
             &task_id,
             &board,
             all_finished,
-            planner_chat_id.as_deref(),
+            Some((&sender_chat_id, finish_agent_id.as_deref())),
+            success,
         )
-        .await
-        .err();
-        if let Some(ref error) = notify_error {
+        .await;
+        if let Err(error) = &notification {
             tracing::warn!(
                 "Agent finished card {}, but planner notification failed: {}",
                 card_id,
@@ -1087,7 +1088,7 @@ impl Tool for ToolTaskAgentFinish {
             ccx_lock.abort_flag.store(true, Ordering::SeqCst);
         }
 
-        let result_message = if let Some(error) = notify_error {
+        let result_message = if let Err(error) = &notification {
             format!(
                 "{}\n\n⚠️ Planner notification failed: {}",
                 result_message, error
@@ -1102,6 +1103,9 @@ impl Tool for ToolTaskAgentFinish {
             tool_call_id: tool_call_id.clone(),
             ..Default::default()
         };
+        if let Ok(Some(notice)) = notification {
+            message.extra.insert("delivery_receipt".into(), notice.receipt);
+        }
         if success {
             message.extra.insert(FINISH_STOP_REQUESTED.into(), json!(true));
         }
@@ -1250,6 +1254,7 @@ mod tests {
             is_name_generated: false,
             last_agents_summary_at: None,
             planner_session_state: None,
+            created_by: None,
         };
         storage::save_task_meta(gcx.clone(), "task-1", &meta)
             .await

@@ -262,9 +262,11 @@ function renderPythonResult(calls: PythonCallRecord[], code = "pass") {
 describe("ToolsContent Python calls", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it("matches exactly the engine's 67 native nested tool result names", () => {
+  it("matches exactly the engine's 80 native nested tool result names", () => {
     const expected = `
-      spawn_agent spawn_ab spawn_agents_batch check_agents wait_agents
+      subagent agent_message agent_list agents_overview agent_status agent_result
+      agent_approval agent_lifecycle agent_mailbox agent_peer_grant agent_cancel
+      team_seat team_role_grant spawn_agent spawn_ab spawn_agents_batch check_agents wait_agents
       restart_agent resume_agent pause_agent cancel_agent assign_agent merge_agent
       merge_ready_in_order pick_ab_winner task_broadcast agent_steer agent_ask_planner
       planner_reply agent_update agent_complete agent_fail agent_chat_summary task_overview
@@ -277,7 +279,7 @@ describe("ToolsContent Python calls", () => {
       search_trajectories get_trajectory_context search_pattern search_symbol_definition glob
       web_search web
     `;
-    expect(PYTHON_NATIVE_RESULT_TOOLS.size).toBe(67);
+    expect(PYTHON_NATIVE_RESULT_TOOLS.size).toBe(80);
     expect(PYTHON_NATIVE_RESULT_TOOLS).toEqual(
       new Set(expected.trim().split(/\s+/u)),
     );

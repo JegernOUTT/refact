@@ -13,6 +13,7 @@ import {
 } from "../features/AgentsPanel/agentsPanelSlice";
 import { updateConfig } from "../features/Config/configSlice";
 import { server } from "../utils/mockServer";
+import { setEventBusAccount } from "../services/refact/eventBus/account";
 import { trajectoriesApi } from "../services/refact/trajectories";
 import type { BackgroundAgentSummary } from "../services/refact";
 import { type TaskMeta, type TaskBoard } from "../services/refact/tasks";
@@ -111,6 +112,7 @@ function setup(
 afterEach(() => {
   for (const store of taskStores.splice(0)) store.dispatch(stopEventBus());
   vi.useRealTimers();
+  setEventBusAccount(null);
   setProjectStorageNamespace(undefined);
 });
 
@@ -1015,6 +1017,78 @@ describe("useInternalNavigation metadata lifecycle", () => {
     });
     expect(store.getState().chat.threads.child).toBeUndefined();
   });
+
+  it("opens a member link via open_chat and scoped chat settings, never raw trajectory metadata", async () => {
+    setEventBusAccount({ id: "viewer", role: "user" });
+    const bus = taskBusFixture(({ topic }) =>
+      topic === "chat.settings"
+        ? {
+            topic,
+            chat_id: "child",
+            payload: { type: "snapshot", chat_id: "child", thread: metadata },
+          }
+        : undefined,
+    );
+    const raw = vi.fn();
+    const commands: unknown[] = [];
+    const incarnation = "a".repeat(32);
+    server.use(
+      http.post("*/v1/chats/child/commands", async ({ request }) => {
+        const body = (await request.json()) as { client_request_id: string };
+        commands.push(body);
+        return HttpResponse.json({
+          status: "existing",
+          client_request_id: body.client_request_id,
+          incarnation,
+          settings_revision: `${incarnation}.1`,
+        });
+      }),
+      http.get("*/v1/trajectories/child", () => {
+        raw();
+        return new HttpResponse(null, { status: 403 });
+      }),
+    );
+    const { store, result } = setup(undefined, bus);
+    await act(async () => {
+      expect(await result.current.navigate("refact://chat/child")).toBe(true);
+    });
+    expect(commands).toEqual([expect.objectContaining({ type: "open_chat" })]);
+    expect(raw).not.toHaveBeenCalled();
+    expect(store.getState().chat.current_thread_id).toBe("child");
+    expect(bus.controls.flatMap((ctl) => ctl.replace ?? [])).toContainEqual({
+      topic: "chat.settings",
+      scope: { kind: "project", project_id: "project-test", chat_id: "child" },
+    });
+  });
+
+  it.each([
+    [403, "This chat is not shared with you"],
+    [401, "Sign in"],
+    [404, "no longer available"],
+    [500, "Could not reach this chat"],
+  ] as const)(
+    "handles member deep-link HTTP %i without exposing response details",
+    async (status, reason) => {
+      setEventBusAccount({ id: "viewer", role: "user" });
+      server.use(
+        http.post("*/v1/chats/child/commands", () =>
+          HttpResponse.json({ detail: "Sensitive details" }, { status }),
+        ),
+      );
+      const { store, result } = setup(
+        undefined,
+        taskBusFixture(() => undefined),
+      );
+      await act(async () => {
+        expect(await result.current.navigate("refact://chat/child")).toBe(
+          false,
+        );
+      });
+      expect(result.current.error).toContain(reason);
+      expect(result.current.error).not.toContain("Sensitive details");
+      expect(store.getState().chat.threads.child).toBeUndefined();
+    },
+  );
 
   it("keeps the source on denied or mismatched metadata", async () => {
     server.use(

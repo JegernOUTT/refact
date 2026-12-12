@@ -125,6 +125,70 @@ afterEach(() => {
 
 describe("readWhoami", () => {
   it.each([
+    ["/", "atlas", true],
+    ["/p/atlas/", "atlas", false],
+    ["/", null, false],
+  ] as const)(
+    "binds setup to the verified project at %s",
+    async (mount, projectId, setupAllowed) => {
+      window.history.replaceState(null, "", mount);
+      const project = { projectId, setupAllowed };
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({ ...MODE_OFF, ...project }),
+      );
+      await expect(readWhoami()).resolves.toStrictEqual({
+        ok: true,
+        session: MODE_OFF,
+        project,
+      });
+    },
+  );
+
+  it("accepts the retained-account switch only for an eligible off-mode owner", async () => {
+    const project = {
+      projectId: "atlas",
+      setupAllowed: false,
+      resumeAllowed: true,
+    };
+    window.history.replaceState(null, "", "/p/atlas/");
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ...MODE_OFF, ...project }));
+    await expect(readWhoami()).resolves.toStrictEqual({
+      ok: true,
+      session: MODE_OFF,
+      project,
+    });
+    for (const session of [OWNER, ADMIN, USER, SIGNED_OUT]) {
+      fetchMock.mockResolvedValueOnce(jsonResponse({ ...session, ...project }));
+      await expect(readWhoami()).resolves.toStrictEqual({
+        ok: false,
+        reason: "malformed",
+      });
+    }
+  });
+
+  it.each([
+    { resumeAllowed: true },
+    { projectId: "atlas", setupAllowed: false, resumeAllowed: false },
+    { projectId: "atlas", setupAllowed: false, resumeAllowed: "true" },
+    { projectId: "atlas", setupAllowed: true, resumeAllowed: true },
+    { projectId: null, setupAllowed: false, resumeAllowed: true },
+    { projectId: null, setupAllowed: true },
+    { projectId: "atlas" },
+    { setupAllowed: true },
+    { projectId: 2, setupAllowed: false },
+    { projectId: "atlas", setupAllowed: "true" },
+    { projectId: "beacon", setupAllowed: true },
+    { projectId: "", setupAllowed: true },
+  ])("rejects invalid or mismatched workspace metadata %j", async (project) => {
+    window.history.replaceState(null, "", "/p/atlas/");
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ...MODE_OFF, ...project }));
+    await expect(readWhoami()).resolves.toStrictEqual({
+      ok: false,
+      reason: "malformed",
+    });
+  });
+
+  it.each([
     ["/", "/v1/auth/whoami"],
     ["/#/sign-in", "/v1/auth/whoami"],
     ["/p/demo-project/", "/p/demo-project/v1/auth/whoami"],

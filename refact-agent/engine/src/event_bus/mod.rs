@@ -10,9 +10,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use refact_runtime_api::event_bus::payload::{
-    EngineIdentityPayload, WorkerHealthPayload, WorkerState,
-};
+use refact_runtime_api::event_bus::payload::{EngineIdentityPayload, WorkerHealthPayload, WorkerState};
 use refact_runtime_api::event_bus::{ErrorCode, Scope, ScopeKind, Topic, TopicKey};
 
 use crate::global_context::GlobalContext;
@@ -42,6 +40,14 @@ pub use crate::event_bus_core::{
 /// Buddy topics a broker connection may not read (moved from `event_bus::buddy`).
 pub fn buddy_broker_denied(topic: Topic) -> bool {
     matches!(topic, Topic::BuddySupervision | Topic::BuddyEditorial)
+}
+
+pub fn account_scoped(topic: Topic) -> bool {
+    topic.access_class() == refact_runtime_api::event_bus::topic_access::AccessClass::OwnList
+        || matches!(
+            topic,
+            Topic::WorkspaceFiles | Topic::WorkspaceGit | Topic::CodeintelStatus
+        )
 }
 
 pub fn validate_project_key(key: &TopicKey, expected: &str) -> Result<(), ErrorCode> {
@@ -77,7 +83,8 @@ pub fn validate_project_key(key: &TopicKey, expected: &str) -> Result<(), ErrorC
             }
         }
         ScopeKind::Project
-            if resource_id.is_none()
+            if (resource_id.is_none()
+                || (account_scoped(key.topic) && valid(resource_id.as_deref())))
                 && (chat_id.is_none()
                     || (key.topic == AgentsStatus && valid(chat_id.as_deref()))
                     || (state_topics::accepts_chat(key.topic) && valid(chat_id.as_deref()))) => {}

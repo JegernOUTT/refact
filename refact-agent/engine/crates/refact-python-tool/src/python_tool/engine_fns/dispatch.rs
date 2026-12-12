@@ -82,6 +82,7 @@ async fn wait_for_run_result(app: &crate::app_state::AppState, chat_id: &str, ru
 /// Per-run `engine()` state: the applied changes and a shutdown asked for by `system.shutdown`.
 #[derive(Default)]
 pub struct EngineRunState {
+    mail_receipts: Mutex<std::collections::BTreeMap<u32, Value>>,
     changes: Mutex<(Vec<PythonEngineChange>, usize)>,
     shutdown: std::sync::atomic::AtomicBool,
 }
@@ -154,6 +155,21 @@ impl EngineRunState {
             }
         });
     }
+    pub(crate) fn attach_mail_receipts(&self, extra: &mut serde_json::Map<String, Value>) {
+        let receipts = self.mail_receipts.lock().unwrap();
+        if receipts.len() == 1 {
+            extra.insert(
+                "delivery_receipt".into(),
+                receipts.values().next().unwrap().clone(),
+            );
+        } else if !receipts.is_empty() {
+            extra.insert(
+                "delivery_receipts".into(),
+                Value::Array(receipts.values().cloned().collect()),
+            );
+        }
+    }
+
     fn record(&self, change: PythonEngineChange) {
         let mut changes = self.changes.lock().unwrap();
         changes.1 += 1;
@@ -872,6 +888,17 @@ impl NestedDispatcher {
             Ok(output) => output,
             Err(error) => return raise(error),
         };
+        if let (Some(state), Some(mut receipt)) = (&self.config.engine, output.mail_receipt.take())
+        {
+            receipt["seq"] = json!(record.seq);
+            receipt["call_id"] = json!(record.call_id);
+            state
+                .mail_receipts
+                .lock()
+                .unwrap()
+                .insert(record.seq, receipt.clone());
+            output.data["delivery_receipt"] = receipt;
+        }
         super::mask::scrub(&mut output.data);
         let text = super::mask::scrub_text(&output.text);
         let error = output

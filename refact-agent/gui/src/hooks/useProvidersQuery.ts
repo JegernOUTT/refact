@@ -105,8 +105,10 @@ export function useProviderOAuthState(providerName: string, enabled = true) {
   );
 }
 
-export function useGetConfiguredProvidersQuery() {
-  const query = useBusProjection<unknown>(providerCatalogInterest);
+export function useGetConfiguredProvidersQuery(enabled = true) {
+  const query = useBusProjection<unknown>(
+    enabled ? providerCatalogInterest : undefined,
+  );
   const data = useMemo(() => readProviderCatalog(query.data), [query.data]);
   const invalid = query.data !== undefined && data === undefined;
 
@@ -127,12 +129,12 @@ export function useGetConfiguredProvidersQuery() {
   };
 }
 
-export function useProviderBootstrapState() {
+export function useProviderBootstrapState(includeProviders = true) {
   const backendStatus = useAppSelector(selectBackendStatus);
   const config = useAppSelector(selectConfig);
-  const providersQuery = useGetConfiguredProvidersQuery();
+  const providersQuery = useGetConfiguredProvidersQuery(includeProviders);
   const capsQuery = useGetCapsQuery();
-  const readinessQuery = useProviderReadiness();
+  const readinessQuery = useProviderReadiness(includeProviders);
   const hasAnyActiveProvider =
     readinessQuery.data?.providers.some(
       (provider) => provider.status === "active",
@@ -174,15 +176,20 @@ export function useProviderBootstrapState() {
     status = "backend_connecting";
   } else if (backendStatus === "offline") {
     status = "backend_offline";
+  } else if (!includeProviders && capsQuery.connection.status !== "connected") {
+    status = "backend_connecting";
   } else if (
     providersQuery.isError ||
     readinessQuery.isError ||
     capsQuery.isError
   ) {
     status = "provider_error";
-  } else if (providersLoading || readinessLoading || capsLoading) {
+  } else if (
+    capsLoading ||
+    (includeProviders && (providersLoading || readinessLoading))
+  ) {
     status = "provider_loading";
-  } else if (hasAnyActiveProvider) {
+  } else if (!includeProviders || hasAnyActiveProvider) {
     status = "ready";
   } else {
     status = "setup_required";

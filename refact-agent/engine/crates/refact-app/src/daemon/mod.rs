@@ -24,6 +24,7 @@ pub mod fs_browse;
 pub mod hooks;
 pub mod idle;
 pub mod mdns;
+mod multiuser;
 pub mod ports;
 pub mod projects;
 pub mod proxy;
@@ -59,18 +60,20 @@ pub(crate) struct RuntimePaths {
     daemon_log_path: PathBuf,
     projects_json_path: PathBuf,
     daemon_dir_path: PathBuf,
+    accounts_path: PathBuf,
 }
 
 impl RuntimePaths {
-    fn default() -> Self {
-        Self {
+    fn resolve() -> std::io::Result<Self> {
+        Ok(Self {
             lock_path: paths::lock_path(),
             daemon_json_path: paths::daemon_json_path(),
             events_jsonl_path: paths::events_jsonl_path(),
             daemon_log_path: paths::daemon_log_path(),
             projects_json_path: paths::projects_json_path(),
             daemon_dir_path: paths::daemon_dir(),
-        }
+            accounts_path: paths::multiuser_config_path()?,
+        })
     }
 
     #[cfg(test)]
@@ -82,6 +85,7 @@ impl RuntimePaths {
             daemon_log_path: path.join("logs").join("daemon.log"),
             projects_json_path: path.join("projects.json"),
             daemon_dir_path: path.to_path_buf(),
+            accounts_path: path.join("multiuser.json"),
         }
     }
 }
@@ -108,7 +112,11 @@ pub async fn run_daemon(foreground: bool, port: Option<u16>) {
         // self-update, restart) inherit the same port.
         std::env::set_var(config::DAEMON_PORT_ENV, value.to_string());
     }
-    let code = run_daemon_entry_with_paths(config, RuntimePaths::default(), foreground, true).await;
+    let paths = RuntimePaths::resolve().unwrap_or_else(|error| {
+        eprintln!("failed to resolve daemon account path: {error}");
+        std::process::exit(1);
+    });
+    let code = run_daemon_entry_with_paths(config, paths, foreground, true).await;
     if code != 0 {
         std::process::exit(code);
     }
@@ -203,7 +211,14 @@ pub(crate) async fn run_daemon_entry_with_paths(
         }
     };
 
-    let listener = match server::bind_listener(&config) {
+    let (accounts, multi_user) = match multiuser::open_accounts(paths.accounts_path.clone()) {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            eprintln!("failed to load daemon accounts: {error}");
+            return 1;
+        }
+    };
+    let listener = match server::bind_listener_for_mode(&config, multi_user) {
         Ok(listener) => listener,
         Err(error) => {
             tracing::error!("{error}");
@@ -219,19 +234,22 @@ pub(crate) async fn run_daemon_entry_with_paths(
         }
     };
 
-    let auth_token = if config.auth.enabled {
-        Some(auth::resolve_token(config.auth.token.as_deref()))
+    // Keep local discovery and worker credentials stable if accounts are enabled at runtime.
+    let auth_token = Some(if config.auth.enabled {
+        auth::resolve_token(config.auth.token.as_deref())
     } else {
-        None
-    };
+        auth::generate_token()
+    });
 
     let events = events::EventBus::new(paths.events_jsonl_path.clone());
-    let state = state::DaemonState::new_with_daemon_dir(
+    let state = state::DaemonState::new_with_accounts(
         config.clone(),
         events,
         auth_token,
         paths.daemon_dir_path.clone(),
         actual_addr.port(),
+        accounts,
+        actual_addr.ip(),
     );
     state.supervisor.set_daemon_bind(actual_addr.ip().to_string());
     state.load_projects(paths.projects_json_path.clone()).await;

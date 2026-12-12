@@ -185,7 +185,17 @@ pub async fn push_completion_to_parent(
     }
     record_sub_goal_outcome(&app, record).await;
 
-    let mut delivery = build_completion_delivery(record);
+    let mut route = crate::chat::alias::background_route(
+        &app,
+        "subagent_finished",
+        (record.child_chat_id.as_deref(), Some(&record.agent_id)),
+        (Some(&record.parent_chat_id), None),
+    )
+    .await;
+    if let Some(route) = &mut route {
+        route.status = Some(record.status.as_str().to_owned());
+    }
+    let mut delivery = build_completion_delivery(record, route.as_ref());
     if parent_session(&app, record).await.is_some() {
         if let Some(partial) = saved_budget_partial(&app, record).await {
             delivery.messages.push(partial);
@@ -237,8 +247,11 @@ pub async fn push_completion_to_parent(
     Ok(())
 }
 
-fn build_completion_delivery(record: &BackgroundAgent) -> PendingDelivery {
-    PendingDelivery::with_id(
+fn build_completion_delivery(
+    record: &BackgroundAgent,
+    route: Option<&refact_core::chat_types::AgentRoute>,
+) -> PendingDelivery {
+    let mut delivery = PendingDelivery::with_id(
         format!(
             "background-agent-finished-{}-{}",
             record.agent_id,
@@ -247,11 +260,16 @@ fn build_completion_delivery(record: &BackgroundAgent) -> PendingDelivery {
                 .unwrap_or(record.created_at)
                 .timestamp_micros()
         ),
-        vec![build_completion_event(record)],
+        vec![build_completion_event(
+            record,
+            route.map(|route| route.from.alias.as_str()),
+        )],
         record.completion_push,
         NOTICE_COMPLETION,
         true,
-    )
+    );
+    delivery.route = route.cloned();
+    delivery
 }
 
 pub async fn push_notice_to_chat(app: AppState, chat_id: &str, text: String) -> Result<(), String> {
@@ -280,7 +298,7 @@ pub async fn push_notice_to_chat_with_receipt(
     push: PushMode,
     ttl_secs: Option<u64>,
 ) -> Result<crate::chat::delivery::DeliveryReceipt, String> {
-    push_notice_to_chat_with_receipt_kind(app, chat_id, text, push, ttl_secs, false).await
+    push_notice_to_chat_with_receipt_kind(app, chat_id, text, push, ttl_secs, false, None).await
 }
 
 pub async fn push_notice_to_chat_with_receipt_kind(
@@ -290,8 +308,10 @@ pub async fn push_notice_to_chat_with_receipt_kind(
     push: PushMode,
     ttl_secs: Option<u64>,
     informational: bool,
+    route: Option<refact_core::chat_types::AgentRoute>,
 ) -> Result<crate::chat::delivery::DeliveryReceipt, String> {
     let mut delivery = build_agent_notice(text, push, informational);
+    delivery.route = route;
     if let Some(ttl_secs) = ttl_secs {
         delivery.set_ttl_secs(ttl_secs);
     }
@@ -363,7 +383,10 @@ fn already_pushed(record: &BackgroundAgent) -> bool {
         .unwrap_or(false)
 }
 
-fn build_completion_event(record: &BackgroundAgent) -> refact_core::chat_types::ChatMessage {
+fn build_completion_event(
+    record: &BackgroundAgent,
+    alias: Option<&str>,
+) -> refact_core::chat_types::ChatMessage {
     let edited_files = cap_file_list(&record.edited_files, MAX_EVENT_EDITED_FILES);
     let diff_summary = record
         .diff_summary
@@ -406,7 +429,7 @@ fn build_completion_event(record: &BackgroundAgent) -> refact_core::chat_types::
             "created_at": record.created_at,
             "last_update_at": record.last_update_at,
         }),
-        build_push_message(record),
+        build_push_message(record, alias),
     );
     message.preserve = Some(true);
     message.output_filter = Some(OutputFilter::no_limits());
@@ -464,7 +487,7 @@ fn last_saved_assistant_text(messages: &[refact_core::chat_types::ChatMessage]) 
         .find(|text| !text.trim().is_empty())
 }
 
-fn build_push_message(record: &BackgroundAgent) -> String {
+fn build_push_message(record: &BackgroundAgent, alias: Option<&str>) -> String {
     let mut lines = vec![
         "[background subagent finished]".to_string(),
         format!("agent_id: {}", record.agent_id),
@@ -477,6 +500,9 @@ fn build_push_message(record: &BackgroundAgent) -> String {
         ),
         String::new(),
     ];
+    if let Some(alias) = alias {
+        lines.insert(2, format!("small_name: {alias}"));
+    }
     if !record.target_files.is_empty() {
         lines.push("Target files:".to_string());
         lines.extend(record.target_files.iter().map(|file| format!("- {}", file)));
@@ -687,7 +713,7 @@ mod tests {
         let mut record = completed_record(BgAgentKind::Subagent).await;
         record.result_summary =
             Some("[Result truncated: output-token limit reached]\npartial report".into());
-        let event = build_completion_event(&record);
+        let event = build_completion_event(&record, None);
         assert_eq!(event.extra["event"]["payload"]["result_truncated"], true);
         assert!(event
             .content
@@ -781,6 +807,18 @@ mod tests {
                 assert_eq!(parent.pending_deliveries.len(), 1, "{scenario}");
                 let delivery = &parent.pending_deliveries[0];
                 assert_eq!(delivery.source, NOTICE_COMPLETION);
+                let route = delivery.route.as_ref().unwrap();
+                assert_eq!(route.from.chat_id, "subchat-push-partial");
+                assert_eq!(route.from.agent_id.as_ref(), Some(&record.agent_id));
+                assert_eq!(route.to.chat_id, "parent");
+                assert_eq!(route.status.as_deref(), Some("failed"));
+                assert_eq!(
+                    delivery.stamp_messages()[0].extra["route"]["kind"],
+                    "subagent_finished"
+                );
+                assert!(delivery
+                    .preview_text()
+                    .contains(&format!("small_name: {}\n", route.from.alias)));
                 assert!(delivery.messages[0]
                     .content
                     .content_text_only()
@@ -826,19 +864,22 @@ mod tests {
     #[tokio::test]
     async fn completion_delivery_defaults_to_append_and_keeps_stable_identity() {
         let mut record = completed_record(BgAgentKind::Subagent).await;
-        let first = build_completion_delivery(&record);
+        let first = build_completion_delivery(&record, None);
         assert_eq!(first.push, PushMode::Append);
         assert!(first.wake);
         record.completion_push = PushMode::WhenIdle;
-        let retry = build_completion_delivery(&record);
+        let retry = build_completion_delivery(&record, None);
         assert_eq!(retry.id, first.id);
         assert_eq!(retry.push, PushMode::WhenIdle);
         record.completion_push = PushMode::Preempt;
-        assert_eq!(build_completion_delivery(&record).push, PushMode::Preempt);
+        assert_eq!(
+            build_completion_delivery(&record, None).push,
+            PushMode::Preempt
+        );
         record.finished_at = record
             .finished_at
             .map(|time| time + TimeDelta::milliseconds(1));
-        assert_ne!(build_completion_delivery(&record).id, first.id);
+        assert_ne!(build_completion_delivery(&record, None).id, first.id);
     }
 
     #[tokio::test]
@@ -884,12 +925,12 @@ mod tests {
             .await
             .unwrap();
 
-        let message = build_push_message(&record);
+        let message = build_push_message(&record, None);
 
         assert!(message.contains(&summary));
         assert!(!message.contains('…'));
 
-        let event = build_completion_event(&record);
+        let event = build_completion_event(&record, None);
         assert!(event.content.content_text_only().contains(&summary));
         assert_eq!(event.preserve, Some(true));
         assert_eq!(

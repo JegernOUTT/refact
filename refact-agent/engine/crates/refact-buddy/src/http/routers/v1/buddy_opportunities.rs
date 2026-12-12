@@ -1445,6 +1445,7 @@ async fn create_investigation_chat(
         parent_id: None,
         link_type: None,
         root_chat_id: None,
+        created_by: refact_lsp::chat::session_runtime::new_chat_owner(),
         reasoning_effort: None,
         thinking_budget: None,
         temperature: None,

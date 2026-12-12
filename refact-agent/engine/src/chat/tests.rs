@@ -303,6 +303,7 @@ mod tests {
         let event = ChatEvent::QueueUpdated {
             queue_size: 2,
             queued_items: vec![QueuedItem {
+                author: None,
                 client_request_id: "req-1".to_string(),
                 priority: false,
                 command_type: "user_message".to_string(),

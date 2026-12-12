@@ -37,6 +37,16 @@ import { normalizeToolName, isToolName } from "../../utils/toolNameAliases";
 import { isSkillReportContent, parseSkillReport } from "./skillReportUtils";
 import { foldedEventIndexFor } from "./foldedEventIndex";
 import {
+  agentEventDialog,
+  plannerDeliveryEvent,
+} from "./AgentDialog/agentEventDialog";
+import { agentToolExtra, incomingRoute } from "./AgentDialog/agentRoute";
+import { pythonAgentDialogs } from "./AgentDialog/pythonAgentDialog";
+import { normalizePythonRunExtra } from "../../services/refact/types";
+import { recordedToolDialog } from "../Tools/AgenticTool/agentToolDialog";
+import { parseAgenticArgs } from "../Tools/AgenticTool/agenticToolModel";
+import type { AgentDialogProps } from "./AgentDialog";
+import {
   parseToolJobReceipt,
   type ToolJobReceipt,
 } from "../../services/refact/toolJobs";
@@ -182,12 +192,60 @@ type ToolJobIndex = {
   resultByMessageIndex: ReadonlyMap<number, NativeToolJobResult>;
   attachedMessageIndices: ReadonlySet<number>;
   byAssistantIndex: ReadonlyMap<number, ToolJobResultsByToolId>;
+  dialogs: ReadonlyMap<number, readonly string[]>;
 };
 
 const toolJobIndexCache = new WeakMap<ChatMessages, ToolJobIndex>();
 
 function sameToolName(left: string | undefined, right: string | undefined) {
   return normalizeToolName(left) === normalizeToolName(right);
+}
+
+const agentDialogTools = new Set([
+  "python",
+  "spawn_agent",
+  "agent_ask_planner",
+  "planner_reply",
+  "agent_list",
+  "agents_overview",
+  "agent_mailbox",
+  "agent_result",
+  "agent_status",
+  "agent_lifecycle",
+  "agent_approval",
+  "team_seat",
+  "team_role_grant",
+  "agent_peer_grant",
+  "agent_cancel",
+  "task_questions_list",
+  "board_discover",
+  "check_agents",
+  "wait",
+]);
+const dialogResultCache = new WeakMap<
+  ToolMessage,
+  { call: ToolCall; visible: boolean }
+>();
+function recordedDialogCall(message: ToolMessage, call: ToolCall) {
+  const name = normalizeToolName(call.function.name);
+  if (!name || !agentDialogTools.has(name)) return false;
+  const cached = dialogResultCache.get(message);
+  if (cached?.call === call) return cached.visible;
+  const visible =
+    name === "python"
+      ? pythonAgentDialogs(
+          normalizePythonRunExtra(message.extra?.python),
+          message,
+        ).length > 0
+      : !message.tool_failed &&
+        recordedToolDialog(
+          name,
+          parseAgenticArgs(call.function.arguments).args,
+          typeof message.content === "string" ? message.content : null,
+          agentToolExtra(message),
+        ) !== null;
+  dialogResultCache.set(message, { call, visible });
+  return visible;
 }
 
 function toolJobIndexFor(messages: ChatMessages): ToolJobIndex {
@@ -201,6 +259,15 @@ function toolJobIndexFor(messages: ChatMessages): ToolJobIndex {
   const receipts = new Map<string, ToolJobReceipt>();
   const resultByMessageIndex = new Map<number, NativeToolJobResult>();
   const attachedMessageIndices = new Set<number>();
+  const dialogs = new Map<number, string[]>();
+  const noteDialog = (message: ToolMessage) => {
+    const owner = calls.get(message.tool_call_id);
+    if (owner && recordedDialogCall(message, owner.call)) {
+      const ids = dialogs.get(owner.assistantIndex) ?? [];
+      ids.push(message.tool_call_id);
+      dialogs.set(owner.assistantIndex, ids);
+    }
+  };
   const byAssistantIndex = new Map<
     number,
     Record<string, NativeToolJobResult[] | undefined>
@@ -239,6 +306,7 @@ function toolJobIndexFor(messages: ChatMessages): ToolJobIndex {
         sameToolName(receipt.tool_name, base.toolName)
       ) {
         attachedMessageIndices.add(i);
+        if (result.message.role === "tool") noteDialog(result.message);
         const byToolId =
           byAssistantIndex.get(matched.assistantIndex) ??
           (Object.create(null) as Record<
@@ -251,6 +319,7 @@ function toolJobIndexFor(messages: ChatMessages): ToolJobIndex {
       continue;
     }
     if (isToolMessage(message) && message.tool_call_id) {
+      noteDialog(message);
       const receipt = parseToolJobReceipt(message.extra?.tool_job);
       if (
         receipt?.status === "accepted" &&
@@ -266,6 +335,7 @@ function toolJobIndexFor(messages: ChatMessages): ToolJobIndex {
     resultByMessageIndex,
     attachedMessageIndices,
     byAssistantIndex,
+    dialogs,
   };
   toolJobIndexCache.set(messages, index);
   return index;
@@ -301,9 +371,15 @@ function withToolJobAttachments(
     if (item.type === "assistant") {
       const next =
         index.byAssistantIndex.get(item.index) ?? EMPTY_TOOL_JOB_RESULTS;
-      if (sameToolJobResults(item.jobResultsByToolId, next)) continue;
+      const dialogCallIds = index.dialogs.get(item.index);
+      if (
+        sameToolJobResults(item.jobResultsByToolId, next) &&
+        item.dialogCallIds?.length === dialogCallIds?.length &&
+        !dialogCallIds?.some((id, i) => id !== item.dialogCallIds?.[i])
+      )
+        continue;
       patched ??= [...items];
-      patched[k] = { ...item, jobResultsByToolId: next };
+      patched[k] = { ...item, jobResultsByToolId: next, dialogCallIds };
     } else if (item.type === "tool_job_result") {
       const next = index.resultByMessageIndex.get(item.messageIndex);
       if (!next || next === item.result) continue;
@@ -394,6 +470,7 @@ export type DisplayItemAssistant = {
   contextFilesByToolId: Record<string, ChatContextFile[]>;
   diffsByToolId: Record<string, DiffChunk[]>;
   jobResultsByToolId: ToolJobResultsByToolId;
+  dialogCallIds?: readonly string[];
   isStreaming: boolean;
   view?: AssistantView;
 };
@@ -480,6 +557,7 @@ type DisplayItemEvent = {
   key: string;
   messageIndex: number;
   event: EventMessage;
+  dialog?: AgentDialogProps;
   run: EventRunPosition;
 };
 
@@ -923,7 +1001,12 @@ function buildDisplayItemsFromIndex(
   let lastAssistantIdx = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
-    if (msg.role === "user" && !hiddenQaIndices.has(i) && lastUserIdx === -1) {
+    if (
+      msg.role === "user" &&
+      !hiddenQaIndices.has(i) &&
+      lastUserIdx === -1 &&
+      !plannerDeliveryEvent(msg)
+    ) {
       lastUserIdx = i;
     }
     if (msg.role === "assistant" && lastAssistantIdx === -1) {
@@ -973,9 +1056,18 @@ function buildDisplayItemsFromIndex(
 
     if (isHiddenDisplayMessage(head)) continue;
 
-    if (isEventMessage(head)) {
-      if (foldedEvents.has(i)) continue;
-      const event = normalizeEventMessageMetadata(head);
+    const event = isEventMessage(head)
+      ? normalizeEventMessageMetadata(head)
+      : head.role === "user"
+        ? plannerDeliveryEvent(head)
+        : null;
+    if (event) {
+      const dialog = agentEventDialog(event);
+      if (
+        foldedEvents.has(i) &&
+        !(dialog && incomingRoute(event)?.kind === "subagent_finished")
+      )
+        continue;
       if (
         event.source === "skill.activation" &&
         event.subkind === "system_notice"
@@ -1007,6 +1099,7 @@ function buildDisplayItemsFromIndex(
         key: getMessageKey(head, i),
         messageIndex: i,
         event,
+        ...(dialog && { dialog }),
         run: "single",
       });
       continue;
@@ -1190,6 +1283,7 @@ function buildDisplayItemsFromIndex(
         diffsByToolId: diffsByToolId as Record<string, DiffChunk[]>,
         jobResultsByToolId:
           toolJobs.byAssistantIndex.get(i) ?? EMPTY_TOOL_JOB_RESULTS,
+        dialogCallIds: toolJobs.dialogs.get(i),
         isStreaming: isStreaming && i === lastAssistantIdx,
       });
 

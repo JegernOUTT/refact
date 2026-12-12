@@ -881,6 +881,7 @@ async fn run_queued_board_agent(
     agent_id: String,
     agent_chat_id: String,
     planner_chat_id: String,
+    route: refact_core::chat_types::AgentRoute,
     task_meta: StoredTaskMeta,
     source: AcceptedAgentSource,
     base_branch: Option<String>,
@@ -1085,7 +1086,7 @@ async fn run_queued_board_agent(
     thread.auto_approve_dangerous_commands =
         crate::agents::approval::dangerous_confirmation_enabled(&app, &planner_chat_id).await;
     let user_prompt = assignment.render_prompt();
-    let user_msg = event(
+    let mut user_msg = event(
         EventSubkind::SystemNotice,
         "tool.task_spawn_agent",
         json!({
@@ -1104,6 +1105,7 @@ async fn run_queued_board_agent(
         }),
         user_prompt,
     );
+    route.stamp(&mut user_msg);
     let mut messages = vec![user_msg];
 
     if let Some(context_message) = initial_context_message {
@@ -1485,7 +1487,7 @@ struct PreparedSpawn {
 }
 
 struct PersistedSpawn {
-    acceptance: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    acceptance: tokio::sync::oneshot::Receiver<Result<refact_core::chat_types::AgentRoute, String>>,
     response: Value,
     tool_call_id: String,
 }
@@ -1784,10 +1786,14 @@ async fn persist_spawn(prepared: PreparedSpawn) -> Result<PersistedSpawn, String
                         })
                         .await?;
                     source.record_pre_session(&claimed);
+                    let route = crate::chat::alias::route(
+                        source.root(), "task_assignment", (&planner_chat_id, None),
+                        (&agent_chat_id, Some(&agent_id)),
+                    ).await?;
                     if accepted
                         .take()
                         .ok_or("spawn acceptance lost")?
-                        .send(Ok(()))
+                        .send(Ok(route.clone()))
                         .is_err()
                     {
                         return Err("spawn caller cancelled during claim".into());
@@ -1800,6 +1806,7 @@ async fn persist_spawn(prepared: PreparedSpawn) -> Result<PersistedSpawn, String
                         agent_id,
                         agent_chat_id.clone(),
                         planner_chat_id,
+                        route,
                         task_meta,
                         source,
                         base_branch,
@@ -1852,7 +1859,7 @@ async fn persist_spawn(prepared: PreparedSpawn) -> Result<PersistedSpawn, String
 async fn start_persisted_spawn(
     persisted: PersistedSpawn,
 ) -> Result<(bool, Vec<ContextEnum>), String> {
-    persisted
+    let route = persisted
         .acceptance
         .await
         .map_err(|_| "board setup ended before acceptance".to_string())??;
@@ -1862,6 +1869,13 @@ async fn start_persisted_spawn(
             role: "tool".into(),
             content: ChatContent::SimpleText(persisted.response.to_string()),
             tool_call_id: persisted.tool_call_id,
+            extra: serde_json::Map::from_iter([(
+                "delivery_receipt".into(),
+                route.receipt(json!({
+                    "kind":"spawn_agent", "card_id":persisted.response["card_id"],
+                    "outcome":"queued", "accepted":true,
+                })),
+            )]),
             ..Default::default()
         })],
     ))
@@ -1995,6 +2009,7 @@ mod tests {
             is_name_generated: false,
             last_agents_summary_at: None,
             planner_session_state: None,
+            created_by: None,
         }
     }
 
@@ -2599,6 +2614,7 @@ mod tests {
             is_name_generated: false,
             last_agents_summary_at: None,
             planner_session_state: None,
+            created_by: None,
         };
         storage::save_task_meta(gcx.clone(), task_id, &meta)
             .await

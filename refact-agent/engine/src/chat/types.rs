@@ -7,6 +7,7 @@ use tokio::sync::{broadcast, Mutex as AMutex, Notify};
 use crate::call_validation::{ChatMessage, ChatUsage};
 use refact_runtime_api::{ToolCatalogSnapshot, TurnToolPool};
 
+pub use refact_chat_api::ChatOwnerId;
 pub use refact_chat_api::chat_local_types::{
     max_queue_size, session_cleanup_interval, session_idle_timeout, stream_heartbeat,
     stream_idle_timeout, stream_total_timeout, EnqueueCommandOutcome, PendingBrowserMessage,
@@ -357,6 +358,7 @@ pub struct ChatSession {
     pub thread: ThreadParams,
     pub messages: Vec<ChatMessage>,
     pub(super) persistence_history: super::persistence::history::History,
+    pub(super) authors: Vec<refact_chat_api::ChatAuthor>,
     pub(super) persistence_source: Option<super::persistence::Source>,
     pub(super) persistence_binding: Option<(std::path::PathBuf, super::persistence::FilePin)>,
     pub runtime: RuntimeState,

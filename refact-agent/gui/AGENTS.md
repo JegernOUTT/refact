@@ -66,17 +66,28 @@ src/
 └── __fixtures__/     # 20+ fixture files for tests
 ```
 
-## Chat Flow (Command/Event SSE)
+## Chat flow and browser accounts
+
+The engine-served browser loads a public link view or verifies the caller via
+`v1/auth/whoami` before mounting the workspace and starting the bus. Preserve the
+current project mount for native sign-in, invite, reset and setup forms. Keep provider
+setup separate. Use verified session permissions for navigation, controls and reads;
+the server makes the final decision. Never bootstrap a workspace or start subscriptions
+on a public view, even when the visitor is signed in. See [the operator guide](../../docs/multiuser.md).
 
 ```
-User sends → POST /v1/chats/{chatId}/commands {type: "user_message", content}
-           → Backend processes, streams via SSE
-           → GET /v1/chats/subscribe?chat_id={id}
-           → Events: snapshot → stream_started → stream_delta* → stream_finished
-           → dispatch(applyChatEvent) per event → reducer updates state → React re-renders
+POST /v1/chats → server chat ID → POST /v1/chats/{chatId}/commands
+GET /v1/event-bus → hello → POST /v1/event-bus/control → topic snapshots and deltas
 ```
 
-### SSE Event Types
+Use `services/refact/eventBus` to share the SSE connection. Member lists and scoped
+workspace projections use the verified account ID in `scope.resource_id`. On identity
+changes discard previous subscriptions and private projections, including tab titles.
+Use server authors for committed and queued messages; a local optimistic name is not
+proof of authorship. `AgentDialog` normalizes recorded delivery routes and receipts
+and keeps old transcripts readable.
+
+### Chat events
 
 | Event                           | Purpose                                                       |
 | ------------------------------- | ------------------------------------------------------------- |
@@ -94,7 +105,6 @@ User sends → POST /v1/chats/{chatId}/commands {type: "user_message", content}
 | `background_agent_updated`      | Live background-agent summary update                          |
 | `queue_updated`                 | Command queue changed                                         |
 | `ack`                           | Command acknowledgment                                        |
-| `subscription_closed`           | Multiplexed only, no `seq`: one chat's stream ended/failed    |
 
 ### Delta Operations
 
@@ -104,11 +114,12 @@ User sends → POST /v1/chats/{chatId}/commands {type: "user_message", content}
 
 `user_message` · `abort` · `regenerate` · `update_message` · `remove_message` · `tool_decision` · `tool_decisions` · `ide_tool_result` · `set_params` · `set_goal` (optional user-set `budget`; omitted/absent = unlimited) · `set_goal_budget` (user-set/clear budget) · `update_goal` · `goal_control` · `retry_from_index` · `branch_from_chat`
 
-### Sequence Validation
+### Sequence validation
 
-Every event has a `seq` number. `snapshot` resets to 0, each subsequent increments by 1. Gap detected → immediate reconnect for fresh snapshot.
-
-`subscription_closed` (`reason`: `ended` or `unavailable`; `retryable`, which defaults to `true` when absent; `message`; sent only when `/v1/chats/subscribe-many` carries `per_chat_close=1`) is handled before seq validation and never counts as a gap: only that chat's consumers fail, the shared stream stays up, and `retryable: false` stops automatic retries. `SSE connect timeout` before response headers fails every chat. When headers arrive, each chat still waiting for its snapshot gets its own full bootstrap window (`connectTimeoutMs`); a chat that misses it fails alone with `SSE chat snapshot timeout`, and re-subscribing it while still pending re-attaches without a rebuild and starts a fresh window. Per-chat failures do not mark the shared agent roster stale, and a partial chunked snapshot left by a timed-out chat does not turn a normal end of stream into an error. Network/HTTP errors and unexpected EOF still fail every chat. Failing chats back off on their own count, subscribe/unsubscribe bursts coalesce into one rebuild that starts before the old stream is stopped, and a scheduled rebuild is cancelled when the desired chats return to the live connection's set. If a chat's first snapshot completes while it has no consumer (bootstrap timeout backoff, refresh gap), the multiplexer parks that snapshot plus the chat's following events (at most 256 events / 8 MiB per chat, 32 MiB across chats; data that would exceed the total is not parked) and replays them in order to the next consumer on the same connection without a new fetch; overflow, `subscription_closed` or the connection stopping drops the parked data and the next subscribe rebuilds, and an overflow after a consumer attached, or a consumer throwing during the handover, schedules a rebuild for that chat's consumers. A chat closed with `retryable: false` before any snapshot records `subscription_failure` on its runtime, busy or not (busy chats also keep the existing `markThreadSseError` error state); `ChatContent` then shows "This chat could not be opened" with the reason and a Retry that dispatches `requestSseRefresh`, which clears the failure and resubscribes.
+A bus cursor belongs to one topic key and contains an epoch and a sequence number.
+Only publish a chunked snapshot once complete. On a gap, request a fresh snapshot for
+that key. A denied or revoked subscription must not leave stale content visible. A
+terminal authentication error requires a fresh identity check before reconnecting.
 
 ## State Management
 
@@ -536,7 +547,7 @@ The project-browser tab surface (`features/Browser/ProjectBrowserTabSurface.tsx`
 
 Threads continue processing even without open tabs. `closeThread` preserves busy runtimes (streaming, waiting, paused). Background thread needs confirmation → auto-switches user to that tab.
 
-**Two SSE systems**: Chat subscription (per-thread, real-time state) + Trajectories subscription (global, metadata sync only). Sidebar v2 also carries section snapshots/updates plus notification envelopes for cross-thread prompts.
+`chat.thread`, `history.list`, `chat.activity` and `notifications` are separate interests on the event bus. Closing a tab does not grant or revoke access. Use filtered history snapshots for members, never an administrator’s list filtered in the browser.
 
 ### Workspace dock / main / drawer contract
 

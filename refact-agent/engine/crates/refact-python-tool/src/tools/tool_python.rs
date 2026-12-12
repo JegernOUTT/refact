@@ -1605,6 +1605,7 @@ impl ExecutePython for ToolPython {
             message.extra.insert("sidecar_publication_error".into(), json!(error));
         }
         if let Some(engine) = &engine_state {
+            engine.attach_mail_receipts(&mut message.extra);
             engine.send_requested_shutdown_when_stored(&app, &chat, &run);
         }
         Ok((false, vec![ContextEnum::ChatMessage(message)]))

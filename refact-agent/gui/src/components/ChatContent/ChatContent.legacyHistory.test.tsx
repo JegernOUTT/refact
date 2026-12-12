@@ -1,7 +1,8 @@
 import { http, HttpResponse } from "msw";
 import { act as testingAct } from "@testing-library/react";
 import type { act as domAct } from "react-dom/test-utils";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { setEventBusAccount } from "../../services/refact/eventBus/account";
 import { setUpStore } from "../../app/store";
 import {
   applyChatEvent,
@@ -184,6 +185,55 @@ describe("historical chat messages with workspace checkpoint metadata", () => {
     expect(
       screen.queryByText("Editing a previous message"),
     ).not.toBeInTheDocument();
+  });
+
+  it("reserves a member branch on the server before subscribing or issuing commands", async () => {
+    setEventBusAccount({ id: "member", role: "user" });
+    onTestFinished(() => setEventBusAccount(null));
+    const target = "12345678-1234-4abc-aaaa-123456789abc";
+    const { chatId, store } = restoreLegacyChat();
+    const actions: unknown[] = [];
+    server.use(
+      http.post("*/v1/chats", async ({ request }) => {
+        const { client_request_id } = (await request.json()) as {
+          client_request_id: string;
+        };
+        actions.push("create");
+        return HttpResponse.json({
+          client_request_id,
+          chat_id: target,
+          status: "created",
+          settings_revision: "revision",
+        });
+      }),
+      http.post("*/v1/chats/:id/commands", async ({ request, params }) => {
+        actions.push([
+          params.id,
+          store.getState().chat.current_thread_id,
+          await request.json(),
+        ]);
+        return HttpResponse.json({ status: "queued" });
+      }),
+    );
+    const { user } = render(<ChatContent onStopStreaming={() => undefined} />, {
+      store,
+    });
+    await user.click(screen.getByRole("button", { name: "Branch from here" }));
+    await waitFor(() =>
+      expect(store.getState().chat.current_thread_id).toBe(target),
+    );
+    expect(actions).toEqual([
+      "create",
+      [
+        target,
+        chatId,
+        expect.objectContaining({
+          type: "branch_from_chat",
+          source_chat_id: chatId,
+          up_to_message_id: "legacy-request",
+        }),
+      ],
+    ]);
   });
 
   it("preserves branching without exposing legacy workspace undo", async () => {

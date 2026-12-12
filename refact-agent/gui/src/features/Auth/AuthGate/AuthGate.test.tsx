@@ -1,4 +1,11 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode, useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -206,6 +213,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -459,7 +467,150 @@ describe("AuthGate project changes", () => {
   });
 });
 
+describe("AuthGate in-app navigation", () => {
+  it.each(["pushState", "replaceState"] as const)(
+    "checks the new project and drops stale answers after %s",
+    async (method) => {
+      const gate = setup("/p/atlas/");
+      whoamiCall(0).reply(wire(OWNER));
+      await screen.findByText(WORKSPACE);
+
+      window.history[method](null, "", "/p/beacon/");
+      await screen.findByRole("status", { name: OPENING });
+      expect(screen.queryByText(WORKSPACE)).toBeNull();
+      expect(count(gate.log, "unmount")).toBe(1);
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+      History.prototype.replaceState.call(
+        window.history,
+        null,
+        "",
+        "/p/atlas/",
+      );
+      window.dispatchEvent(new Event("popstate"));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+      expect(signalOf(whoamiCall(1)).aborted).toBe(true);
+      expect(requestedUrls()).toStrictEqual([
+        whoamiUrl("/p/atlas/"),
+        whoamiUrl("/p/beacon/"),
+        whoamiUrl("/p/atlas/"),
+      ]);
+      whoamiCall(1).reply(wire(USER));
+      whoamiCall(2).reply(wire(SIGNED_OUT));
+      await screen.findByRole("heading", { name: SIGN_IN });
+      expect(count(gate.log, "mount")).toBe(1);
+    },
+  );
+
+  it("replaces invite checks and aborts them even without a hashchange", async () => {
+    const gate = setup("/p/atlas/#/chat/chat-1");
+    whoamiCall(0).reply(wire(USER));
+    await screen.findByText(WORKSPACE);
+    window.history.pushState(null, "", `#/invite/${CODE}`);
+    await screen.findByText(CHECKING_INVITE);
+    const first = loaderCall(gate.invites.calls, 0);
+    expect(screen.queryByText(WORKSPACE)).toBeNull();
+    window.history.replaceState(null, "", `#/invite/${CODE_B}`);
+    await waitFor(() => expect(gate.invites.load).toHaveBeenCalledTimes(2));
+    expect(first.signal.aborted).toBe(true);
+    first.resolve(READY_USER_INVITE);
+    loaderCall(gate.invites.calls, 1).resolve(READY_ADMIN_INVITE);
+    expect(
+      await screen.findByRole("form", { name: JOIN_FORM }),
+    ).toHaveAttribute("action", `v1/auth/invite/${CODE_B}`);
+    expect(document.body).not.toHaveTextContent("maria-k");
+    History.prototype.replaceState.call(
+      window.history,
+      null,
+      "",
+      "#/chat/chat-1",
+    );
+    window.dispatchEvent(new Event("hashchange"));
+    await screen.findByText(WORKSPACE);
+    expect(count(gate.log, "mount")).toBe(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks a reset link moved to another project", async () => {
+    const gate = setup(`/p/atlas/#/reset/${CODE}`);
+    whoamiCall(0).reply(wire(SIGNED_OUT));
+    await screen.findByText(CHECKING_RESET);
+    const first = loaderCall(gate.resets.calls, 0);
+    window.history.pushState(null, "", `/p/beacon/#/reset/${CODE}`);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(first.signal.aborted).toBe(true);
+    first.resolve({ status: "ready", account: "alice" });
+    whoamiCall(1).reply(wire(SIGNED_OUT));
+    await waitFor(() => expect(gate.resets.load).toHaveBeenCalledTimes(2));
+    loaderCall(gate.resets.calls, 1).resolve({
+      status: "ready",
+      account: "bob",
+    });
+    expect(
+      await screen.findByRole("form", { name: RESET_FORM }),
+    ).toHaveAttribute("action", `v1/auth/reset/${CODE}`);
+    expect(document.body).toHaveTextContent("for bob");
+    expect(document.body).not.toHaveTextContent("alice");
+  });
+
+  it.each([
+    ["pushState", `#/invite/${TOKEN}%2Fextra`, "This invite link is not valid"],
+    ["replaceState", `#/reset/${TOKEN}/extra`, "Reset link unavailable"],
+  ] as const)(
+    "closes the workspace on invalid %s links",
+    async (method, hash, heading) => {
+      const gate = setup("/p/atlas/");
+      whoamiCall(0).reply(wire(OWNER));
+      await screen.findByText(WORKSPACE);
+      window.history[method](null, "", hash);
+      await screen.findByRole("heading", { name: heading });
+      expect(screen.queryByText(WORKSPACE)).toBeNull();
+      expect(document.documentElement.outerHTML).not.toContain(TOKEN);
+      expect(gate.invites.load).not.toHaveBeenCalled();
+      expect(gate.resets.load).not.toHaveBeenCalled();
+    },
+  );
+
+  it("observes native Navigation API changes without wrapping history", async () => {
+    const navigation = new EventTarget();
+    vi.stubGlobal("navigation", navigation);
+    const { view } = setup("/p/atlas/");
+    whoamiCall(0).reply(wire(USER));
+    await screen.findByText(WORKSPACE);
+    expect(
+      Object.prototype.hasOwnProperty.call(window.history, "replaceState"),
+    ).toBe(false);
+    History.prototype.replaceState.call(window.history, null, "", "/p/beacon/");
+    navigation.dispatchEvent(new Event("currententrychange"));
+    await screen.findByRole("status", { name: OPENING });
+    expect(screen.queryByText(WORKSPACE)).toBeNull();
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    view.unmount();
+    expect(signalOf(whoamiCall(1)).aborted).toBe(true);
+  });
+});
+
 describe("AuthGate routes", () => {
+  it("only reports wrong credentials for the canonical login redirect", async () => {
+    const gate = setup("/p/atlas/#/sign-in?error=invalid");
+    whoamiCall(0).reply(wire(SIGNED_OUT));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Wrong username or password.",
+    );
+    window.history.replaceState(
+      null,
+      "",
+      "/p/atlas/#/sign-in?error=invalid&other",
+    );
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(screen.getByRole("form", { name: SIGN_IN })).toHaveAttribute(
+      "action",
+      "v1/auth/login",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(gate.log).toStrictEqual([]);
+  });
+
   it.each([
     `#/invite/${CODE}`,
     `#/reset/${CODE}`,
@@ -594,6 +745,71 @@ describe("AuthGate routes", () => {
       document.removeEventListener("submit", record);
     }
   });
+});
+
+describe("browser auth change notices", () => {
+  const notice = "refact:browser-session-changed";
+  const marker = "refact:native-auth-form:/p/atlas/";
+
+  it.each([
+    ["login", "", OWNER, true],
+    ["login", "#/sign-in?error=invalid", SIGNED_OUT, false],
+    ["invite", "", USER, true],
+    ["invite", "", { malformed: true }, false],
+    ["logout", "#/sign-in", SIGNED_OUT, true],
+  ] as const)(
+    "notifies other tabs only after verified native %s: %s %j",
+    async (action, hash, result, published) => {
+      window.history.replaceState(null, "", `/p/atlas/${hash}`);
+      window.localStorage.removeItem(notice);
+      window.sessionStorage.setItem(marker, action);
+      try {
+        const { unmount } = render(
+          <StrictMode>
+            <AuthGate
+              loadInvite={deferredLoader<InviteLinkStatus>().load}
+              loadReset={deferredLoader<ResetLinkStatus>().load}
+              browserSession={{
+                pauseBus: vi.fn(),
+                discardWorkspace: vi.fn(),
+                watchReconnect: () => () => undefined,
+              }}
+            >
+              <p>{WORKSPACE}</p>
+            </AuthGate>
+          </StrictMode>,
+        );
+        expect(window.localStorage.getItem(notice)).toBeNull();
+        expect(signalOf(whoamiCall(0)).aborted).toBe(true);
+        whoamiCall(1).reply(wire(result));
+        await waitFor(() =>
+          expect(screen.queryByRole("status", { name: OPENING })).toBeNull(),
+        );
+        const value = window.localStorage.getItem(notice);
+        if (published) expect(value).toMatch(/^\d+:0\.\d+$/);
+        else expect(value).toBeNull();
+        whoamiCall(0).reply(wire(OWNER));
+        await settle();
+        expect(window.localStorage.getItem(notice)).toBe(value);
+
+        fireEvent(
+          window,
+          new StorageEvent("storage", { key: notice, newValue: "new" }),
+        );
+        const pending = signalOf(whoamiCall(2));
+        unmount();
+        expect(pending.aborted).toBe(true);
+        fireEvent(
+          window,
+          new StorageEvent("storage", { key: notice, newValue: "later" }),
+        );
+        expect(whoamiCalls).toHaveLength(3);
+      } finally {
+        window.localStorage.removeItem(notice);
+        window.sessionStorage.removeItem(marker);
+      }
+    },
+  );
 });
 
 describe("AuthGate invite links", () => {

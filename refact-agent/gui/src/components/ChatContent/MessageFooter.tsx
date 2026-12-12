@@ -10,6 +10,8 @@ import {
   getCacheReadTokens,
 } from "../../utils/calculateUsageInputTokens";
 import { formatUsd } from "../../utils/getMetering";
+import { ChatThreadContext } from "../../features/Chat/Thread/ChatThreadContext";
+import { PublicLinkButton } from "../../features/Sharing/PublicLinkDialog/PublicLinkButton";
 import { Portal } from "../Portal";
 import { Icon, IconButton, Tooltip } from "../ui";
 import styles from "./MessageFooter.module.css";
@@ -59,6 +61,7 @@ export const MessageFooter = React.memo(function MessageFooter({
   usage,
   overlay = false,
 }: MessageFooterProps) {
+  const chatId = React.useContext(ChatThreadContext);
   const contentRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
@@ -134,6 +137,12 @@ export const MessageFooter = React.memo(function MessageFooter({
             </Tooltip.Trigger>
             <Tooltip.Content>Copy message</Tooltip.Content>
           </Tooltip>
+        )}
+        {messageId && chatId && onCopy && (
+          <PublicLinkButton
+            className={styles.footerButton}
+            target={{ kind: "message", id: messageId, chatId }}
+          />
         )}
         {onEdit && (
           <Tooltip delayDuration={150}>

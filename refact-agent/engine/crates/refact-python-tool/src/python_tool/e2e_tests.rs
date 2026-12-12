@@ -425,6 +425,7 @@ async fn parallel_artifact_deny_approval_and_session_reuse() {
             let requests = session.lock().await.runtime.python_approvals.clone();
             for request in requests {
                 let command = CommandRequest {
+                    author: None,
                     native_approval_guard: None,
                     supervision_guard: None,
                     client_request_id: uuid::Uuid::new_v4().to_string(),
@@ -607,6 +608,7 @@ async fn detached_python_delivers_once_without_polling_and_public_stop_delivers_
                 .any(|message| completion_job(message) == Some(job)));
         }
         let command = CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: uuid::Uuid::new_v4().to_string(),

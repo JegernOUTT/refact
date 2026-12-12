@@ -377,6 +377,56 @@ describe("StreamSection", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("shows only the authors of each chat and bounds the visible avatar stack", () => {
+    const alice = { id: "a", name: "Alice" };
+    const authors = [
+      alice,
+      { id: "b", name: "Bob" },
+      alice,
+      { id: "c", name: "Casey" },
+      { id: "d", name: "Dana" },
+    ];
+    render(
+      <StreamSection
+        filter={ALL_FILTER}
+        onOpenChat={vi.fn()}
+        onOpenTask={vi.fn()}
+      />,
+      {
+        preloadedState: preloadedStateWith([
+          makeChat({ id: "original", authors: [alice] }),
+          makeChat({
+            id: "root",
+            title: "Root",
+            parent_id: "original",
+            link_type: "branch",
+            authors,
+          }),
+          makeChat({ id: "legacy" }),
+        ]),
+      },
+    );
+    const root = within(screen.getByTestId("stream-row-root"));
+    const stack = root.getByRole("img", {
+      name: "Authors: Alice, Bob, Casey, Dana",
+    });
+    expect(stack.querySelectorAll("svg")).toHaveLength(3);
+    expect(stack).toHaveTextContent("+1");
+    expect(
+      within(screen.getByTestId("stream-row-legacy")).queryByLabelText(
+        /^Authors:/,
+      ),
+    ).toBeNull();
+    fireEvent.click(
+      root.getByRole("button", { name: "Toggle thread family for Root" }),
+    );
+    expect(
+      within(screen.getByTestId("stream-rail-row-original")).getByRole("img", {
+        name: "Authors: Alice",
+      }),
+    ).toBeInTheDocument();
+  });
+
   it("shows a chat's alias beside its title and not a task's", () => {
     const chat = { ...makeStreamItem("chat"), alias: "fern-27" };
     const { unmount } = render(

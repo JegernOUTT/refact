@@ -354,7 +354,9 @@ impl NestedDispatcher {
                     record.native = direct_result
                         .as_ref()
                         .and_then(|result| result.message.get())
-                        .and_then(|message| gui_native_result(&call, message, &self.native_bytes));
+                        .and_then(|message| {
+                            gui_native_result(&call, message, seq, &self.native_bytes)
+                        });
                 }
                 outcome
             }

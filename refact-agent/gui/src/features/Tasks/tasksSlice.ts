@@ -1,5 +1,9 @@
 import { createAction, createSlice, PayloadAction } from "@reduxjs/toolkit";
 import { RootState } from "../../app/store";
+import {
+  accountChanged,
+  taskAccessDenied,
+} from "../../services/refact/eventBus/account";
 import { tasksApi, type TaskMeta } from "../../services/refact/tasks";
 import type { TaskEvent } from "../../services/refact/sidebarSubscription";
 import {
@@ -225,6 +229,17 @@ export const tasksSlice = createSlice({
     },
   },
   extraReducers: (builder) => {
+    builder.addCase(accountChanged, () => ({ openTasks: [] }));
+    builder.addCase(taskAccessDenied, (state, { payload: { id } }) => {
+      state.list = state.list?.filter((task) => task.id !== id);
+      const task = state.openTasks.find((item) => item.id === id);
+      if (!task) return;
+      task.name = "Private task";
+      task.plannerChats = [];
+      task.activeChat = null;
+      delete task.pendingPlannerIds;
+      persistTasksUIState(state);
+    });
     builder.addCase(hydratePersistedChatTabs, (state) => {
       state.openTasks = loadPersistedTasksUIState().openTasks;
     });

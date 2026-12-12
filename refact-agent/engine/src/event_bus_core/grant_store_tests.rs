@@ -78,6 +78,110 @@ fn missing_store_reads_as_empty_without_creating_files() {
 }
 
 #[test]
+fn unavailable_project_is_not_an_empty_store_or_recreated_on_write() {
+    let root = tempfile::tempdir().unwrap();
+    let absent = root.path().join("removed");
+    let grants = store(&absent);
+    assert!(matches!(
+        grants.grant(&account(BOB)),
+        Err(GrantStoreError::Folder(_))
+    ));
+    assert!(matches!(
+        grants.replace(&account(BOB), Some(no_keys())),
+        Err(GrantStoreError::Folder(_))
+    ));
+    assert!(!absent.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_project_storage_never_borrows_another_projects_grants() {
+    use std::os::unix::fs::symlink;
+
+    let outside = tempfile::tempdir().unwrap();
+    let bob = account(BOB);
+    let external = store(outside.path());
+    external.replace(&bob, Some(Grant::Everything {})).unwrap();
+    let original = fs::read(access_file(outside.path())).unwrap();
+    for entry in ["folder", "linked-file", "hard-link", "dangling"] {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(".refact");
+        let file = access_file(root.path());
+        if entry == "folder" {
+            symlink(outside.path().join(".refact"), &folder).unwrap();
+        } else {
+            fs::create_dir(&folder).unwrap();
+            match entry {
+                "linked-file" => symlink(access_file(outside.path()), &file).unwrap(),
+                "hard-link" => fs::hard_link(access_file(outside.path()), &file).unwrap(),
+                "dangling" => symlink("absent", &file).unwrap(),
+                _ => unreachable!(),
+            }
+        }
+        let grants = store(root.path());
+        assert!(
+            matches!(
+                grants.grant(&bob),
+                Err(GrantStoreError::Unreadable(_) | GrantStoreError::Folder(_))
+            ),
+            "{entry}"
+        );
+        assert!(
+            matches!(
+                grants.replace(&bob, Some(no_keys())),
+                Err(GrantStoreError::Unreadable(_) | GrantStoreError::Folder(_))
+            ),
+            "{entry}"
+        );
+        assert_eq!(fs::read(access_file(outside.path())).unwrap(), original);
+        assert_eq!(
+            file.is_symlink(),
+            matches!(entry, "linked-file" | "dangling")
+        );
+    }
+    assert_eq!(external.grant(&bob), Ok(Some(Grant::Everything {})));
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_lock_is_not_created_outside_the_project() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("missing");
+    let folder = root.path().join(".refact");
+    fs::create_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&target, folder.join("access.json.lock")).unwrap();
+    assert!(matches!(
+        store(root.path()).replace(&account(BOB), Some(no_keys())),
+        Err(GrantStoreError::Locking(_))
+    ));
+    assert!(!target.exists());
+    assert!(!access_file(root.path()).exists());
+}
+
+#[test]
+fn failed_publication_does_not_report_a_change_or_leave_staged_files() {
+    let root = tempfile::tempdir().unwrap();
+    let grants = store(root.path());
+    let locked = grants.project().unwrap().lock().unwrap();
+    let path = access_file(root.path());
+    let result = locked.update::<GrantStoreError>(&account(BOB), |stored| {
+        assert_eq!(stored, None);
+        fs::create_dir(&path).unwrap();
+        Ok(Some(no_keys()))
+    });
+    assert!(matches!(result, Err(GrantStoreError::Publishing(_))));
+    assert!(path.is_dir());
+    assert_eq!(
+        folder_entries(root.path()),
+        BTreeSet::from(["access.json", "access.json.lock"].map(String::from))
+    );
+    fs::remove_dir(&path).unwrap();
+    assert_eq!(locked.replace(&account(BOB), Some(no_keys())), Ok(true));
+    assert_eq!(grants.grant(&account(BOB)), Ok(Some(no_keys())));
+}
+
+#[test]
 fn grants_round_trip_through_a_fresh_store() {
     let root = tempfile::tempdir().unwrap();
     let cases = [

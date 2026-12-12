@@ -9,6 +9,7 @@ type AvailableSetup = {
   status: "available";
   setupIdentity: string;
   mount: string;
+  resume?: true;
 };
 
 export interface UsersSetupProps {
@@ -56,7 +57,8 @@ export function UsersSetup({
   const open =
     eligible &&
     openedFor?.setupIdentity === setupIdentity &&
-    openedFor.mount === mount;
+    openedFor.mount === mount &&
+    openedFor.resume === availability.resume;
   useEffect(() => {
     if (openedFor && !open) setOpenedFor(null);
   }, [openedFor, open]);
@@ -77,6 +79,7 @@ export function UsersSetup({
         enablement={availability.status}
         onOpenChange={(open) => setOpenedFor(open ? availability : null)}
         open={open}
+        resume={availability.resume}
         setupIdentity={setupIdentity}
         viewer={owner}
       />

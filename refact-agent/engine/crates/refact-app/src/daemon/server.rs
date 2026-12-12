@@ -15,6 +15,8 @@ use serde_json::json;
 use tower_http::cors::{AllowCredentials, AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 use crate::daemon::config::DaemonConfig;
+use refact_lsp::http::multiuser::RequestIdentity;
+use refact_runtime_api::caller::MultiUserMode;
 use crate::daemon::state::{DaemonState, DaemonUpdateState, UpdatePhase};
 
 #[path = "runtime_routes.rs"]
@@ -74,9 +76,20 @@ pub(crate) fn listener_ip(config: &DaemonConfig) -> IpAddr {
 }
 
 pub fn bind_listener(config: &DaemonConfig) -> Result<TcpListener, String> {
+    bind_listener_for_mode(config, false)
+}
+
+pub(super) fn bind_listener_for_mode(
+    config: &DaemonConfig,
+    multi_user: bool,
+) -> Result<TcpListener, String> {
     let requested_ip = requested_bind_ip(config)?;
     crate::daemon::auth::validate_hooks_auth_policy(config, requested_ip)?;
-    let ip = effective_bind_ip(config, requested_ip);
+    let ip = if multi_user {
+        requested_ip
+    } else {
+        effective_bind_ip(config, requested_ip)
+    };
     if ip != requested_ip {
         tracing::warn!(
             "daemon bind {requested_ip} is non-loopback but no auth credentials are configured; \
@@ -114,7 +127,7 @@ pub(crate) fn auth_policy(state: &DaemonState) -> crate::daemon::auth::DaemonAut
 }
 
 pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
-    let policy = auth_policy(&state);
+    let auth_state = state.clone();
     let requests = state.requests_in_flight.clone();
     let control = Router::new()
         .merge(runtime_routes::routes())
@@ -138,7 +151,7 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
             "/dist/chat/*path",
             get(crate::daemon::web::handle_daemon_gui_asset),
         )
-        .route("/daemon/v1/doctor", get(crate::daemon::doctor::handle))
+        .route("/daemon/v1/doctor", get(doctor))
         .route("/daemon/v1/settings", post(update_settings))
         .route("/daemon/v1/host", post(update_host))
         .route("/daemon/v1/restart", post(restart))
@@ -257,10 +270,14 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
         .layer(DefaultBodyLimit::max(
             crate::daemon::proxy::PROXY_BODY_LIMIT,
         ));
+    let accounts = refact_server::http::routers::v1::multiuser::router()
+        .merge(refact_server::http::routers::v1::account_management::account_router());
     control
         .merge(proxy)
+        .nest("/v1", accounts.clone())
+        .nest("/daemon/v1", accounts)
         .layer(middleware::from_fn(move |req, next| {
-            crate::daemon::auth::enforce(policy.clone(), req, next)
+            crate::daemon::auth::enforce(auth_state.clone(), req, next)
         }))
         .layer(
             CorsLayer::new()
@@ -1316,8 +1333,34 @@ pub(super) async fn bus_projects(state: &DaemonState) -> Vec<crate::daemon::proj
         .collect()
 }
 
+async fn doctor(
+    State((state, port)): State<(Arc<DaemonState>, u16)>,
+    axum::Extension(identity): axum::Extension<RequestIdentity>,
+) -> Json<super::doctor::DoctorResponse> {
+    let mut report = super::doctor::doctor_report(state.clone(), port).await;
+    if identity.mode == MultiUserMode::On {
+        report
+            .findings
+            .retain(|finding| finding.id != "lan_without_auth");
+        for finding in &mut report.findings {
+            if finding
+                .detail
+                .as_deref()
+                .is_some_and(|line| super::multiuser::sensitive_log_line(&state, line))
+            {
+                finding.detail = None;
+            }
+            if super::multiuser::sensitive_log_line(&state, &finding.message) {
+                finding.message = "[redacted]".into();
+            }
+        }
+    }
+    Json(report)
+}
+
 async fn logs(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
+    axum::Extension(identity): axum::Extension<RequestIdentity>,
     Query(query): Query<LogsQuery>,
 ) -> Response {
     let path = match log_path(&state, query.project_id.as_deref()).await {
@@ -1325,7 +1368,22 @@ async fn logs(
         Err(response) => return response,
     };
     match tail_file(&path, query.tail.clamp(1, 10_000)).await {
-        Ok(text) => ([("content-type", "text/plain; charset=utf-8")], text).into_response(),
+        Ok(text) => {
+            let text = if identity.mode == MultiUserMode::On {
+                text.split_inclusive('\n')
+                    .map(|line| {
+                        if super::multiuser::sensitive_log_line(&state, line) {
+                            "[redacted]\n"
+                        } else {
+                            line
+                        }
+                    })
+                    .collect::<String>()
+            } else {
+                text
+            };
+            ([("content-type", "text/plain; charset=utf-8")], text).into_response()
+        }
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": error})),
@@ -1400,15 +1458,23 @@ struct UpdateHost {
 
 async fn update_host(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
+    axum::Extension(identity): axum::Extension<RequestIdentity>,
     headers: HeaderMap,
     Json(request): Json<UpdateHost>,
 ) -> Response {
     if !crate::daemon::auth::protected_origin_allowed(&headers) {
-        return (StatusCode::FORBIDDEN, Json(json!({"error": "untrusted host-change request origin"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "untrusted host-change request origin"})),
+        )
+            .into_response();
     }
     let mut config = state.config.clone();
     config.bind = request.host.to_string();
-    if !request.host.is_loopback() && !crate::daemon::auth::daemon_lan_auth_ok(&config) {
+    if !request.host.is_loopback()
+        && identity.mode != MultiUserMode::On
+        && !crate::daemon::auth::daemon_lan_auth_ok(&config)
+    {
         return settings_error("Enabling LAN access requires daemon authentication with a username and password or an explicit token.");
     }
     if let Err(error) = crate::daemon::auth::validate_hooks_auth_policy(&config, request.host) {
@@ -1427,12 +1493,19 @@ async fn update_host(
 
 async fn update_settings(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
+    axum::Extension(identity): axum::Extension<RequestIdentity>,
     Json(request): Json<UpdateSettingsRequest>,
 ) -> Response {
-    let config = match settings_config(state.config.clone(), request) {
+    let config = match settings_config(state.config.clone(), request, identity.mode) {
         Ok(config) => config,
         Err(error) => return settings_error(error),
     };
+    if let Err(error) = crate::daemon::auth::validate_hooks_auth_policy(
+        &config,
+        config.bind.parse().expect("validated bind"),
+    ) {
+        return settings_error(&error);
+    }
     save_settings_and_relaunch(&state, &config).await
 }
 
@@ -1468,6 +1541,7 @@ async fn save_settings_and_relaunch(state: &DaemonState, config: &DaemonConfig) 
 fn settings_config(
     mut config: DaemonConfig,
     request: UpdateSettingsRequest,
+    mode: MultiUserMode,
 ) -> Result<DaemonConfig, &'static str> {
     config.bind = if request.lan_enabled {
         "0.0.0.0".to_string()
@@ -1483,7 +1557,7 @@ fn settings_config(
     if let Some(password) = request.password.filter(|value| !value.is_empty()) {
         config.auth.password = Some(password);
     }
-    if request.lan_enabled {
+    if request.lan_enabled && mode == MultiUserMode::Off {
         if !config.auth.enabled {
             return Err("Enabling LAN access requires authentication to be enabled.");
         }
@@ -1971,8 +2045,12 @@ mod tests {
         let mut null_username = initial.clone();
         null_username["username"] = serde_json::Value::Null;
         for patch in [initial.clone(), null_username] {
-            let updated =
-                settings_config(config.clone(), serde_json::from_value(patch).unwrap()).unwrap();
+            let updated = settings_config(
+                config.clone(),
+                serde_json::from_value(patch).unwrap(),
+                MultiUserMode::Off,
+            )
+            .unwrap();
             let auth = DaemonAuthPolicy {
                 username: updated.auth.username,
                 password: updated.auth.password,
@@ -1992,14 +2070,19 @@ mod tests {
         assert_eq!(
             settings_config(
                 config.clone(),
-                serde_json::from_value(clear.clone()).unwrap()
+                serde_json::from_value(clear.clone()).unwrap(),
+                MultiUserMode::Off,
             )
             .err(),
             Some("Enabling LAN access requires a username and password.")
         );
         clear["lan_enabled"] = json!(false);
-        let cleared =
-            settings_config(config.clone(), serde_json::from_value(clear).unwrap()).unwrap();
+        let cleared = settings_config(
+            config.clone(),
+            serde_json::from_value(clear).unwrap(),
+            MultiUserMode::Off,
+        )
+        .unwrap();
         assert!(cleared.auth.username.is_none());
 
         let dir = tempfile::tempdir().unwrap();

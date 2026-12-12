@@ -1,3 +1,4 @@
+import { SharedWith, SharingMarkers } from "../Sharing/NamedAccess/SharedWith";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
@@ -118,6 +119,7 @@ const TaskItem: React.FC<TaskItemProps> = ({
               <Icon icon={statusIcon.icon} size="md" tone={statusIcon.tone} />
             </span>
             <span className={styles.taskItemTitle}>{task.name}</span>
+            <SharedWith item={{ kind: "task", id: task.id }} />
             <Badge tone={statusTones[task.status]}>
               {statusLabel(task.status)}
             </Badge>
@@ -170,10 +172,12 @@ interface TaskListProps {
 export const TaskList: React.FC<TaskListProps> = ({ backFromTasks }) => {
   const config = useAppSelector(selectConfig);
   return (
-    <TaskListContent
-      key={`${getEngineEndpointIdentity(config)}:${config.apiKey ?? ""}`}
-      backFromTasks={backFromTasks}
-    />
+    <SharingMarkers>
+      <TaskListContent
+        key={`${getEngineEndpointIdentity(config)}:${config.apiKey ?? ""}`}
+        backFromTasks={backFromTasks}
+      />
+    </SharingMarkers>
   );
 };
 

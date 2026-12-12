@@ -24,6 +24,8 @@ pub(crate) struct StoreFile<T> {
     directory: PathBuf,
     lock_path: PathBuf,
     document: PhantomData<fn() -> T>,
+    #[cfg(test)]
+    pub(crate) before_lock: Option<std::sync::mpsc::Sender<io::Result<()>>>,
 }
 
 impl<T: Serialize + DeserializeOwned> StoreFile<T> {
@@ -41,7 +43,13 @@ impl<T: Serialize + DeserializeOwned> StoreFile<T> {
             lock_path: directory.join(lock_name),
             directory: directory.to_path_buf(),
             document: PhantomData,
+            #[cfg(test)]
+            before_lock: None,
         })
+    }
+
+    pub(crate) fn ensure_directory(&self) -> Result<(), StoreFileError> {
+        fs::create_dir_all(&self.directory).map_err(|error| StoreFileError::Writing(error.kind()))
     }
 
     pub(crate) fn read(&self) -> Result<Option<T>, StoreFileError> {
@@ -60,6 +68,12 @@ impl<T: Serialize + DeserializeOwned> StoreFile<T> {
         apply: impl FnOnce(Option<T>) -> Result<T, E>,
     ) -> Result<T, E> {
         let mut lock = fd_lock::RwLock::new(self.open_lock()?);
+        #[cfg(test)]
+        if let Some(probe) = &self.before_lock {
+            probe
+                .send(lock.try_write().map(drop))
+                .expect("lock observer");
+        }
         let _guard = lock
             .write()
             .map_err(|error| StoreFileError::Locking(error.kind()))?;

@@ -14,6 +14,7 @@ import {
   useBusProjection,
   type ProjectInterest,
 } from "./eventBus/store";
+import { getEventBusAccount } from "./eventBus/account";
 import { isRecord } from "../../utils/isRecord";
 
 export interface TaskMeta {
@@ -746,6 +747,19 @@ export function waitForTaskProjection<T>(
         if (!accepting || (refresh && frame.type === "delta")) return;
         if (frame.type === "unavailable") {
           const code = isRecord(frame.payload) ? frame.payload.code : undefined;
+          if (getEventBusAccount()?.role === "user") {
+            const subject = interest.topic.startsWith("chat.")
+              ? "chat"
+              : "task";
+            const reason =
+              code === "unauthorized" || code === "revoked"
+                ? `This ${subject} is not shared with you. Ask an admin to share it with your account.`
+                : code === "not_found"
+                  ? `This ${subject} is no longer available.`
+                  : `Could not load this ${subject}. Please try again.`;
+            finish(new Error(reason), true);
+            return;
+          }
           finish(
             new Error(
               code === "not_found"

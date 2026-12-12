@@ -8,6 +8,9 @@ use std::time::Duration;
 use axum::extract::{OriginalUri, Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+use futures::StreamExt;
+use refact_lsp::http::multiuser::RequestIdentity;
+use refact_runtime_api::caller::Caller;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::Serialize;
 
@@ -58,9 +61,14 @@ struct PickerProject {
 pub(crate) async fn handle_project_picker(
     OriginalUri(uri): OriginalUri,
     State((state, port)): State<(Arc<DaemonState>, u16)>,
+    axum::Extension(identity): axum::Extension<RequestIdentity>,
+    headers: HeaderMap,
 ) -> Response {
     if let Some(response) = daemon_auth_redirect(&state, &uri) {
         return response;
+    }
+    if super::multiuser::is_member(&identity) {
+        return member_picker(&state, &identity, &headers).await;
     }
     let data = picker_data(state, port).await;
     html_response(StatusCode::OK, render_picker_html(&data))
@@ -69,15 +77,23 @@ pub(crate) async fn handle_project_picker(
 pub(crate) async fn handle_dashboard_index(
     OriginalUri(uri): OriginalUri,
     State((state, port)): State<(Arc<DaemonState>, u16)>,
+    axum::Extension(identity): axum::Extension<RequestIdentity>,
 ) -> Response {
     if let Some(response) = daemon_auth_redirect(&state, &uri) {
         return response;
     }
-    let data = picker_data(state, port).await;
+    if super::multiuser::is_member(&identity) {
+        return axum::response::Redirect::to("/picker").into_response();
+    }
+    let data = if identity.caller == Caller::Unauthenticated {
+        None
+    } else {
+        Some(picker_data(state, port).await)
+    };
     match ChatGuiAsset::get(INDEX_PATH) {
         Some(asset) => asset_response(
             INDEX_PATH,
-            dashboard_gui_index_body(asset.data, &data, port),
+            dashboard_gui_index_body(asset.data, data.as_ref(), port),
             StatusCode::OK,
         ),
         None => html_response(
@@ -244,6 +260,54 @@ fn redirect_without_daemon_token(uri: &Uri) -> String {
     format!("{}?{}", path, serializer.finish())
 }
 
+async fn member_picker(
+    state: &DaemonState,
+    identity: &RequestIdentity,
+    headers: &HeaderMap,
+) -> Response {
+    let mut entries = state.projects.read().await.list();
+    entries.sort_by(|a, b| a.slug.cmp(&b.slug));
+    let mut results = futures::stream::iter(entries)
+        .map(|entry| async move {
+            let access = super::proxy::listed_membership(state, &entry.id, identity, headers).await;
+            (entry, access)
+        })
+        .buffered(4);
+    let mut links = String::new();
+    let mut unavailable = false;
+    while let Some((entry, access)) = results.next().await {
+        match access {
+            Ok(true) => links.push_str(&format!(
+                r#"<li><a href="{}">{}</a></li>"#,
+                project_gui_path(&entry.id),
+                html_escape(&entry.slug)
+            )),
+            Ok(false) | Err(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => {}
+            Err(StatusCode::UNAUTHORIZED) => {
+                return axum::response::Redirect::to("/").into_response()
+            }
+            Err(_) => unavailable = true,
+        }
+    }
+    if !identity.revalidate().await {
+        return super::multiuser::refusal(StatusCode::UNAUTHORIZED);
+    }
+    let notice = if unavailable {
+        r#"<p>Some projects could not be checked. <a href="/picker">Try again</a></p>"#
+    } else if links.is_empty() {
+        "<p>No projects have been shared with you yet.</p>"
+    } else {
+        ""
+    };
+    let html = format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Refact projects</title>
+<style>body{{font:16px system-ui;color-scheme:light dark;background:Canvas;color:CanvasText;margin:10vh auto;padding:1.5rem;max-width:42rem}}ul{{padding:0;list-style:none}}li a{{display:block;overflow-wrap:anywhere;padding:1rem;border:1px solid;border-radius:.5rem;margin:.75rem 0}}button{{font:inherit;padding:.4rem .8rem}}</style></head>
+<body><main><h1>Refact projects</h1><ul>{links}</ul>{notice}<form action="/v1/auth/logout" method="post"><button>Sign out</button></form></main></body></html>"#
+    );
+    html_response(StatusCode::OK, html.into_bytes().into())
+}
+
 async fn picker_data(state: Arc<DaemonState>, port: u16) -> PickerData {
     let mut entries = {
         let registry = state.projects.read().await;
@@ -394,13 +458,16 @@ fn project_gui_index_body(
 
 fn dashboard_gui_index_body(
     body: Cow<'static, [u8]>,
-    data: &PickerData,
+    data: Option<&PickerData>,
     port: u16,
 ) -> Cow<'static, [u8]> {
     let candidates = daemon_root_origin_candidates(port);
     let body = refact_lsp::http::routers::gui::inject_gui_origin_candidates(body, &candidates);
     let Ok(html) = std::str::from_utf8(body.as_ref()) else {
         return body;
+    };
+    let Some(data) = data else {
+        return Cow::Owned(inject_gui_bootstrap_config(html, "workspace").into_bytes());
     };
     let html = inject_gui_bootstrap_config(html, "dashboard");
     Cow::Owned(inject_dashboard_noscript(&html, &data.projects).into_bytes())
@@ -410,7 +477,7 @@ fn inject_gui_bootstrap_config(html: &str, surface: &str) -> String {
     if html.contains(GUI_BOOTSTRAP_CONFIG_ASSIGNMENT) {
         return html.to_string();
     }
-    let config = serde_json::json!({"surface": surface});
+    let config = serde_json::json!({"surface": surface, "engineServed": true, "host":"web"});
     let script = format!(
         "    <script>{GUI_BOOTSTRAP_CONFIG_ASSIGNMENT}{};</script>",
         json_for_script(&config)

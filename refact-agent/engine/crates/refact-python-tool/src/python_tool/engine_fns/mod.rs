@@ -222,6 +222,7 @@ pub struct NestedCalls {
 /// Typed output of a function.
 #[derive(Clone, Debug, Default)]
 pub struct EngineOutput {
+    mail_receipt: Option<Value>,
     pub data: Value,
     pub text: String,
     /// A change that stopped part of the way: the result is ok false with its data.
@@ -242,6 +243,7 @@ impl EngineOutput {
             data,
             text: text.into(),
             stopped: None,
+            mail_receipt: None,
         }
     }
 }

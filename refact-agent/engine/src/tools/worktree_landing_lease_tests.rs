@@ -106,6 +106,7 @@ async fn task_board(
         is_name_generated: false,
         last_agents_summary_at: None,
         planner_session_state: None,
+        created_by: None,
     };
     let mut board = TaskBoard::default();
     board.cards.push(card(worktree_id, branch, worktree_root));

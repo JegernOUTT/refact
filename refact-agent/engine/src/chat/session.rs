@@ -1,6 +1,6 @@
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 use tokio::sync::{broadcast, Mutex as AMutex, Notify, RwLock as ARwLock};
@@ -483,6 +483,7 @@ pub struct SessionStore(
     pub(crate) super::session_runtime::RestoreTasks,
     pub(super) super::persistence::Registry,
     parking_lot::Mutex<HashMap<String, Arc<SessionOwnerSlot>>>,
+    Arc<AtomicU64>,
 );
 
 impl SessionStore {
@@ -551,6 +552,46 @@ impl SessionStore {
         owner.owner.as_ref()?.upgrade()
     }
 
+    pub(crate) fn access_revision(&self) -> u64 {
+        self.5.load(Ordering::Acquire)
+    }
+
+    /// A live row masks a disk row even when its committed owner has no usable binding.
+    /// The map guard pins the owner set; none of its owners' chat locks are awaited.
+    pub(crate) async fn access_bindings(&self) -> HashMap<String, Option<SessionAccessBinding>> {
+        self.0
+            .read()
+            .await
+            .iter()
+            .map(|(id, session)| (id.clone(), self.access_binding(id, session)))
+            .collect()
+    }
+
+    fn access_binding(
+        &self,
+        id: &str,
+        session: &Arc<AMutex<ChatSession>>,
+    ) -> Option<SessionAccessBinding> {
+        let slot = self.4.lock().get(id).cloned()?;
+        let owner = slot.owner.read_arc_recursive();
+        let weak = owner
+            .as_ref()
+            .filter(|weak| weak.ptr_eq(&Arc::downgrade(session)))?;
+        let mut published = slot.scope.lock();
+        if let Some((_, binding)) = published.as_ref().filter(|(owner, _)| owner.ptr_eq(weak)) {
+            return binding.read().access.clone();
+        }
+        // A generic insertion may have happened while the new owner was locked. Recover its
+        // own binding once readable; until then neither the displaced owner nor disk can win.
+        let session = session.try_lock().ok()?;
+        session.publish_scope_binding();
+        let binding = session.scope_binding.clone();
+        let access = binding.read().access.clone();
+        replace_owner_scope(&mut published, Some((weak.clone(), binding)), &self.5);
+        self.5.fetch_add(1, Ordering::Release);
+        access
+    }
+
     /// The committed owner's scope binding as published with that owner, without taking the
     /// chat's lock; the owner itself when none was published with it. `None` without an owner.
     pub(crate) fn committed_scope(&self, chat_id: &str) -> Option<CommittedScope> {
@@ -597,7 +638,13 @@ impl SessionStore {
         let owner = slot.owner.read_arc_recursive();
         let current = Arc::downgrade(session);
         if owner.as_ref().is_some_and(|weak| Weak::ptr_eq(weak, &current)) {
-            *slot.scope.lock() = Some((current, binding));
+            let mut published = slot.scope.lock();
+            if !published.as_ref().is_some_and(|(weak, previous)| {
+                Weak::ptr_eq(weak, &current) && Arc::ptr_eq(previous, &binding)
+            }) {
+                replace_owner_scope(&mut published, Some((current, binding)), &self.5);
+                self.5.fetch_add(1, Ordering::Release);
+            }
         }
     }
 
@@ -619,6 +666,50 @@ type OwnerScope = (
     Weak<AMutex<ChatSession>>,
     crate::yaml_configs::mode_scope::SharedScopeBinding,
 );
+
+fn replace_owner_scope(
+    published: &mut Option<OwnerScope>,
+    next: Option<OwnerScope>,
+    revision: &Arc<AtomicU64>,
+) {
+    if let Some((_, previous)) = published.as_ref() {
+        previous.write().access_revision = Weak::new();
+    }
+    if let Some((_, binding)) = next.as_ref() {
+        binding.write().access_revision = Arc::downgrade(revision);
+    }
+    *published = next;
+}
+
+/// Only the live owner's access inputs, not its messages or runtime state.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct SessionAccessBinding {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) owner: Option<String>,
+    pub(crate) source_root: Option<std::path::PathBuf>,
+    pub(crate) task: Option<String>,
+    pub(crate) root: Option<String>,
+    pub(crate) parent: Option<String>,
+}
+
+impl SessionAccessBinding {
+    pub(crate) fn of(session: &ChatSession) -> Option<Self> {
+        let thread = &session.thread;
+        if session.chat_id != thread.id || session.closed || thread.buddy_meta.is_some() {
+            return None;
+        }
+        Some(Self {
+            id: thread.id.clone(),
+            title: trajectory_meta_title(&thread.title),
+            owner: thread.created_by.as_ref().map(|id| id.as_str().to_owned()),
+            source_root: crate::coordination::scope::session_source_root(session),
+            task: thread.task_meta.as_ref().map(|meta| meta.task_id.clone()),
+            root: thread.root_chat_id.clone(),
+            parent: thread.parent_id.clone(),
+        })
+    }
+}
 
 impl SessionOwnerSlot {
     fn new(owner: Option<Weak<AMutex<ChatSession>>>) -> Self {
@@ -679,6 +770,7 @@ pub struct SessionStoreWrite<'a> {
     map: tokio::sync::RwLockWriteGuard<'a, HashMap<String, Arc<AMutex<ChatSession>>>>,
     publications: Arc<crate::coordination::catalog_cache::SessionPublications>,
     owner_index: &'a parking_lot::Mutex<HashMap<String, Arc<SessionOwnerSlot>>>,
+    access_revision: &'a Arc<AtomicU64>,
     original: HashMap<String, Weak<AMutex<ChatSession>>>,
     publish_catalog: bool,
     /// Scope bindings the inserting code published with its owners.
@@ -699,6 +791,7 @@ impl<'a> SessionStoreWrite<'a> {
             map,
             publications: store.1.clone(),
             owner_index: &store.4,
+            access_revision: &store.5,
             original,
             publish_catalog,
             scoped: HashMap::new(),
@@ -793,8 +886,9 @@ impl<'a> SessionStoreWrite<'a> {
                 .as_ref()
                 .and_then(|owner| self.owner_scope(&chat_id, owner));
             let mut owner = slot.owner.write_arc();
-            *slot.scope.lock() = scope;
+            replace_owner_scope(&mut slot.scope.lock(), scope, self.access_revision);
             *owner = current;
+            self.access_revision.fetch_add(1, Ordering::Release);
             drop(owner);
             if !self.map.contains_key(&chat_id) {
                 // Remove the tombstone from the index after clearing the owner. A reader that
@@ -1259,6 +1353,7 @@ impl ChatSession {
             },
             messages: Vec::new(),
             persistence_history: Default::default(),
+            authors: Vec::new(),
             persistence_source: None,
             worker_restore_authority: WorkerRestoreAuthority::Current,
             persistence_binding: None,
@@ -1472,6 +1567,7 @@ impl ChatSession {
             recovery_notify: Arc::new(Notify::new()),
             thread,
             persistence_history: super::persistence::history::History::from_slice(&messages),
+            authors: super::author::authors(&messages),
             persistence_source: None,
             worker_restore_authority: WorkerRestoreAuthority::Current,
             persistence_binding: None,
@@ -1630,10 +1726,19 @@ impl ChatSession {
 
     /// Publishes this chat's scope binding to readers that never take its lock.
     pub(crate) fn publish_scope_binding(&self) {
-        use crate::yaml_configs::mode_scope::{PublishedScopeBinding, ScopeBinding, ToolRecoveryBinding};
+        use crate::yaml_configs::mode_scope::{ScopeBinding, ToolRecoveryBinding};
         let scope = ScopeBinding::of(self);
         let tools = Arc::new(ToolRecoveryBinding::of(self, scope.clone()));
-        *self.scope_binding.write() = PublishedScopeBinding { scope, tools: Some(tools) };
+        let access = SessionAccessBinding::of(self);
+        let mut binding = self.scope_binding.write();
+        binding.scope = scope;
+        binding.tools = Some(tools);
+        if binding.access != access {
+            binding.access = access;
+            if let Some(revision) = binding.access_revision.upgrade() {
+                revision.fetch_add(1, Ordering::Release);
+            }
+        }
     }
 
     fn publish_work_metadata(&mut self) {
@@ -1681,6 +1786,7 @@ impl ChatSession {
     pub fn refresh_persistence_history(&mut self) {
         self.invalidate_ui_history();
         self.persistence_history = super::persistence::history::History::from_slice(&self.messages);
+        self.authors = super::author::authors(&self.messages);
     }
 
     pub(crate) fn insert_persistence_message(&mut self, index: usize, message: &ChatMessage) {
@@ -2592,6 +2698,7 @@ impl ChatSession {
         self.thread.codex_developer_instructions = true;
         self.invalidate_instant_enrichment();
         self.persistence_history = super::persistence::history::History::from_slice(&messages);
+        self.authors = super::author::authors(&messages);
         self.messages = messages;
         self.refresh_work_provenance();
         self.rebuild_goal_projection_from_messages();
@@ -3011,6 +3118,7 @@ impl ChatSession {
             self.invalidate_ui_history();
         }
         self.persistence_history = super::persistence::history::History::from_slice(&messages);
+        self.authors = super::author::authors(&messages);
         self.messages = messages;
         if self.runner_lease.is_some() && self.refresh_runner_history().is_err() {
             self.runner_message_digest = None;
@@ -3677,6 +3785,12 @@ impl ChatSession {
     }
 
     fn add_message_at_boundary(&mut self, mut message: ChatMessage) {
+        if let Some(signer) = super::author::signed_by(&message) {
+            if self.authors.is_empty() && !self.messages.iter().any(super::author::is_notice) {
+                self.add_message_at_boundary(super::author::notice());
+            }
+            super::author::observe(&mut self.authors, Some(signer));
+        }
         super::tools::redact_tool_message_urls(&mut message);
         if message.message_id.is_empty() {
             message.message_id = Uuid::new_v4().to_string();
@@ -4944,6 +5058,7 @@ impl ChatSession {
             refact_core::active_context::replace_active_message(&self.messages, 0, message)
                 .map_err(|error| error.to_string())?;
         self.persistence_history = super::persistence::history::History::from_slice(&messages);
+        self.authors = super::author::authors(&messages);
         self.messages = messages;
         let index = match origin {
             MessageOrigin::Stored {
@@ -4993,6 +5108,7 @@ impl ChatSession {
         )
         .map_err(|error| error.to_string())?;
         self.persistence_history = super::persistence::history::History::from_slice(&messages);
+        self.authors = super::author::authors(&messages);
         self.messages = messages;
         if affects_goal {
             self.rebuild_goal_projection_from_messages();
@@ -5118,6 +5234,9 @@ impl ChatSession {
 
             self.persistence_history.remove(idx);
             self.messages.remove(idx);
+            if role == "user" {
+                self.authors = super::author::authors(&self.messages);
+            }
             if affects_goal {
                 self.rebuild_goal_projection_from_messages();
             }
@@ -5167,6 +5286,7 @@ impl ChatSession {
             self.invalidate_instant_enrichment();
             self.persistence_history.truncate(from_index);
             self.messages.truncate(from_index);
+            self.authors = super::author::authors(&self.messages);
             self.rebuild_goal_projection_from_messages();
             self.thread.previous_response_id = None;
             self.thread.sent_provider_history = None;
@@ -5392,6 +5512,7 @@ impl ChatSession {
                 session_state: Some(state_str.to_string()),
                 error: self.runtime.error.clone(),
                 message_count: Some(self.messages.len()),
+                authors: None,
                 parent_id: self.thread.parent_id.clone(),
                 link_type: self.thread.link_type.clone(),
                 root_chat_id: Some(effective_root),
@@ -6171,6 +6292,7 @@ impl ChatSession {
             return Err("retry_not_safe");
         }
         let outcome = self.enqueue_command(CommandRequest {
+            author: None,
             command: ChatCommand::Regenerate {},
             client_request_id: format!("recovery-retry-{}", current.notice_id.as_deref().ok_or("retry_not_safe")?),
             priority: false,
@@ -6535,6 +6657,7 @@ impl ChatSession {
                 session_state: Some(self.runtime.state.to_string()),
                 error: self.runtime.error.clone(),
                 message_count: Some(self.messages.len()),
+                authors: Some(self.authors.clone()),
                 parent_id: self.thread.parent_id.clone(),
                 link_type: self.thread.link_type.clone(),
                 root_chat_id: Some(effective_root),
@@ -6977,6 +7100,7 @@ mod tests {
         for index in 0..150 {
             assert_eq!(
                 session.enqueue_accepted_command(CommandRequest {
+                    author: None,
                     native_approval_guard: None,
                     supervision_guard: None,
                     client_request_id: format!("command-{index}"),
@@ -8314,6 +8438,7 @@ mod tests {
                 SessionState::ExecutingTools,
             );
             let request = CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: "queued".into(),
@@ -8925,6 +9050,7 @@ mod tests {
         let mut session = make_session();
         session.command_queue.extend([
             CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: "first".to_string(),
@@ -8932,6 +9058,7 @@ mod tests {
                 command: ChatCommand::Regenerate {},
             },
             CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: "target".to_string(),
@@ -8939,6 +9066,7 @@ mod tests {
                 command: ChatCommand::Regenerate {},
             },
             CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: "last".to_string(),
@@ -8993,6 +9121,7 @@ mod tests {
         let attachments = vec![json!({"name": "image.png", "mime": "image/png"})];
         let context_files = vec![json!({"file_name": "context.md", "file_content": "details"})];
         session.command_queue.push_back(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "promoted-request".to_string(),
@@ -9079,6 +9208,7 @@ mod tests {
         let (_guard, _) = install_perf_recorder();
         let mut session = make_session();
         session.enqueue_accepted_command(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "queued".to_string(),
@@ -9176,6 +9306,7 @@ mod tests {
         let (_guard, _) = install_perf_recorder();
         let mut session = make_session();
         session.enqueue_accepted_command(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "queued".to_string(),
@@ -11125,6 +11256,7 @@ mod tests {
             text: "partial".into(),
         }]);
         session.enqueue_priority_command(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "priority-regenerate".into(),
@@ -11156,6 +11288,7 @@ mod tests {
         }]);
 
         let outcome = session.enqueue_priority_command(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "priority-regenerate".into(),
@@ -11174,6 +11307,7 @@ mod tests {
         let mut session = make_session();
         for i in 0..max_queue_size() {
             session.command_queue.push_back(CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: format!("queued-{i}"),
@@ -11190,6 +11324,7 @@ mod tests {
         }]);
 
         let outcome = session.enqueue_priority_command(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "priority-regenerate-full".into(),
@@ -11212,6 +11347,7 @@ mod tests {
         session.add_message(ChatMessage::new("user".into(), "accepted prefix".into()));
         for i in 0..max_queue_size() {
             session.command_queue.push_back(CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: format!("queued-{i}"),
@@ -11249,6 +11385,7 @@ mod tests {
         let prefix = serde_json::to_value(&session.messages).unwrap();
 
         let outcome = session.enqueue_priority_command(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "priority-abort-full".into(),
@@ -11292,6 +11429,7 @@ mod tests {
         }]);
 
         session.enqueue_priority_command(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "priority-abort".into(),
@@ -11403,6 +11541,7 @@ mod tests {
         let prefix = serde_json::to_vec(&session.messages).unwrap();
 
         session.enqueue_priority_command(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "priority-regenerate".into(),
@@ -11984,6 +12123,7 @@ mod tests {
     fn test_build_queued_items() {
         let mut session = make_session();
         session.command_queue.push_back(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "req-1".into(),
@@ -11998,6 +12138,7 @@ mod tests {
             },
         });
         session.command_queue.push_back(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "req-2".into(),
@@ -12018,6 +12159,7 @@ mod tests {
     fn test_snapshot_includes_queued_items() {
         let mut session = make_session();
         session.command_queue.push_back(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "req-1".into(),

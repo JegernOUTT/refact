@@ -6,6 +6,12 @@ import {
   mockChatBus,
   PROJECT,
 } from "../../../__tests__/chatBusFixture";
+import { setEventBusAccount } from "./account";
+import {
+  createChatWithId,
+  selectRuntimeById,
+} from "../../../features/Chat/Thread";
+import { openTask } from "../../../features/Tasks/tasksSlice";
 import { setUpStore } from "../../../app/store";
 import {
   agentDisclosureDenied,
@@ -20,6 +26,7 @@ import {
   captureChatOpenReset,
   requestBusTopicReset,
   selectBusProjection,
+  selectBusAccessDenied,
   startEventBus,
   stopEventBus,
   subscribeToBus,
@@ -86,8 +93,274 @@ function setup() {
 }
 
 afterEach(() => {
+  setEventBusAccount(null);
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+describe("account-aware project subscriptions", () => {
+  const member = { id: "u-direct", role: "user" } as const;
+  const lists = [
+    { topic: "history.list" },
+    { topic: "history.list", variant: "next-page" },
+    { topic: "chat.activity" },
+    { topic: "notifications" },
+    { topic: "agents.status" },
+    agentsInterest,
+    { topic: "tasks.list" },
+    { topic: "workspace.files", variant: "tree" },
+    { topic: "workspace.git", variant: "status" },
+    { topic: "codeintel.status", variant: "knowledge-graph" },
+    { topic: "codeintel.status", variant: "overview" },
+  ] as const;
+  it.each(["user", "admin", "legacy"] as const)(
+    "scopes lists, paging, workspace, and reset keys for %s",
+    async (role) => {
+      const { bus, store, settle } = setup();
+      setEventBusAccount(role === "legacy" ? null : { ...member, role });
+      const scoped = role === "user" ? { resource_id: member.id } : {};
+      const expected = lists.map(({ topic, ...selectors }) => ({
+        topic,
+        scope: { ...rootsKey.scope, ...selectors, ...scoped },
+      }));
+      const receive = vi.fn();
+      const other = vi.fn();
+      const blocked = [
+        "worker.health",
+        "settings.defaults",
+        "provider.catalog",
+        "provider.readiness",
+        "daemon.workers",
+        "apps.catalog",
+      ];
+      const host = ["exec.list", "browser.status", "daemon.runtime"];
+      for (const interest of lists)
+        store.dispatch(subscribeToBus(interest, receive));
+      store.dispatch(
+        subscribeToBus({ topic: "history.list", resource_id: "other" }, other),
+      );
+      for (const topic of [...blocked, ...host])
+        store.dispatch(subscribeToBus({ topic }, other));
+      store.dispatch(subscribeToBus({ topic: "catalog.caps" }, other));
+      store.dispatch(startEventBus());
+      try {
+        await settle();
+        bus.emit(rootsFrame("", "0", bus.streams[0].revision));
+        await settle();
+        const actual = bus.controls.at(-1)?.replace ?? [];
+        expect(
+          actual.filter((key) =>
+            lists.some(({ topic }) => key.topic === topic),
+          ),
+        ).toEqual(expected);
+        const topics = actual.map(({ topic }) => topic);
+        expect(topics).toContain("catalog.caps");
+        for (const topic of blocked)
+          expect(topics.includes(topic as (typeof topics)[number])).toBe(
+            role !== "user",
+          );
+        for (const topic of host)
+          expect(topics.includes(topic as (typeof topics)[number])).toBe(
+            role === "legacy",
+          );
+        const page = lists[1];
+        const payload = { trajectories: [{ id: "allowed" }] };
+        bus.emit({
+          ...rootsFrame("", "0", bus.streams[0].revision),
+          ...expected[1],
+          payload,
+        });
+        await settle();
+        expect(receive).toHaveBeenCalledTimes(1);
+        expect(selectBusProjection(store.getState(), page)).toEqual(payload);
+        expect(
+          selectBusProjection(store.getState(), {
+            ...page,
+            resource_id: "other",
+          }),
+        ).toBeUndefined();
+        store.dispatch(requestBusTopicReset(page));
+        await settle();
+        expect(bus.controls.at(-1)?.reset).toEqual([expected[1]]);
+      } finally {
+        store.dispatch(stopEventBus());
+      }
+    },
+  );
+
+  it("forgets member pages on release and never replays a cached page after admission changes", async () => {
+    const { bus, store, settle } = setup();
+    setEventBusAccount(member);
+    const page = lists[1];
+    const stop = store.dispatch(subscribeToBus(page, vi.fn()));
+    store.dispatch(startEventBus());
+    try {
+      await settle();
+      const key = {
+        topic: page.topic,
+        scope: {
+          ...rootsKey.scope,
+          variant: page.variant,
+          resource_id: member.id,
+        },
+      };
+      bus.emit({
+        ...rootsFrame("", "1", bus.streams[0].revision),
+        ...key,
+        payload: { title: "old page" },
+      });
+      await settle();
+      expect(selectBusProjection(store.getState(), page)).toEqual({
+        title: "old page",
+      });
+      stop();
+      await settle();
+      const next = vi.fn();
+      store.dispatch(subscribeToBus(page, next));
+      await settle();
+      expect(next).not.toHaveBeenCalled();
+      expect(selectBusProjection(store.getState(), page)).toBeUndefined();
+      expect(bus.controls.at(-1)?.replace).toEqual([key]);
+    } finally {
+      store.dispatch(stopEventBus());
+    }
+  });
+
+  it("drops stale chat and task state on key revocation without losing sibling subscriptions", async () => {
+    const { bus, store, settle } = setup();
+    setEventBusAccount(member);
+    store.dispatch(
+      createChatWithId({ id: "private", title: "Sensitive chat" }),
+    );
+    store.dispatch(openTask({ id: "board", name: "Sensitive task" }));
+    const thread = { topic: "chat.thread", chat_id: "private" };
+    const detail = { topic: "task.detail", resource_id: "board" };
+    const task = {
+      topic: "task.detail",
+      scope: { ...rootsKey.scope, resource_id: "board" },
+    } as const;
+    const sibling = vi.fn();
+    store.dispatch(subscribeToBus(thread, vi.fn()));
+    store.dispatch(subscribeToBus(detail, vi.fn()));
+    store.dispatch(subscribeToBus({ ...thread, chat_id: "other" }, sibling));
+    store.dispatch(startEventBus());
+    try {
+      await settle();
+      expect(selectRuntimeById(store.getState(), "private")?.thread.title).toBe(
+        "Sensitive chat",
+      );
+      bus.emit({
+        ...rootsFrame("", "1", bus.streams[0].revision),
+        ...task,
+        payload: { meta: { name: "Sensitive task" } },
+      });
+      await settle();
+      expect(selectBusProjection(store.getState(), detail)).toBeDefined();
+      for (const key of [task, busKey("private")])
+        bus.emit({
+          v: 1,
+          topic: "_bus",
+          type: "topic_error",
+          payload: { ...key, code: "revoked" },
+        });
+      await settle();
+      const state = store.getState();
+      expect(selectBusAccessDenied(state, thread)).toBe(true);
+      expect(selectBusAccessDenied(state, detail)).toBe(true);
+      expect(selectBusProjection(state, detail)).toBeUndefined();
+      expect(state.history.chats.private).toBeUndefined();
+      expect(selectRuntimeById(state, "private")?.thread.title).toBe(
+        "Private chat",
+      );
+      expect(state.tasksUI.openTasks[0].name).toBe("Private task");
+      bus.chat({ type: "snapshot", chat_id: "other" }, "2");
+      await settle();
+      expect(sibling).toHaveBeenCalledOnce();
+      expect(bus.streams).toHaveLength(1);
+    } finally {
+      store.dispatch(stopEventBus());
+    }
+  });
+
+  it.each([false, true])(
+    "preserves legacy web data but clears a verified owner after denial (engineServed: %s)",
+    async (engineServed) => {
+      const { bus, store, settle } = setup();
+      store.dispatch(updateConfig({ engineServed }));
+      store.dispatch(
+        createChatWithId({ id: "kept", title: "Work in progress" }),
+      );
+      store.dispatch(openTask({ id: "board", name: "Open task" }));
+      store.dispatch(subscribeToBus(rootsInterest, vi.fn()));
+      store.dispatch(startEventBus());
+      try {
+        await settle();
+        const before = store.getState();
+        expect(before.chat.open_thread_ids).toContain("kept");
+        expect(before.tasksUI.openTasks).toHaveLength(1);
+        bus.emit({
+          v: 1,
+          topic: "_bus",
+          type: "closing",
+          payload: { code: "revoked" },
+        });
+        await settle();
+        const after = store.getState();
+        expect(after.eventBus.error?.code).toBe("unauthorized");
+        expect(after.chat.open_thread_ids).toEqual(
+          engineServed ? [] : before.chat.open_thread_ids,
+        );
+        expect(after.tasksUI.openTasks).toEqual(
+          engineServed ? [] : before.tasksUI.openTasks,
+        );
+      } finally {
+        store.dispatch(stopEventBus());
+      }
+    },
+  );
+
+  it.each(["role", "account", "session"])(
+    "invalidates projections and local data on %s loss",
+    async (change) => {
+      const { bus, store, settle } = setup();
+      setEventBusAccount({ id: member.id, role: "admin" });
+      store.dispatch(createChatWithId({ id: "private", title: "Sensitive" }));
+      store.dispatch(openTask({ id: "board", name: "Sensitive" }));
+      store.dispatch(subscribeToBus(rootsInterest, vi.fn()));
+      store.dispatch(startEventBus());
+      try {
+        await settle();
+        bus.emit(rootsFrame("/sensitive", "0", bus.streams[0].revision));
+        await settle();
+        expect(
+          selectBusProjection(store.getState(), rootsInterest),
+        ).toBeDefined();
+        if (change === "session")
+          bus.emit({
+            v: 1,
+            topic: "_bus",
+            type: "closing",
+            payload: { code: "revoked" },
+          });
+        else
+          setEventBusAccount(
+            change === "role" ? member : { id: "other", role: "admin" },
+          );
+        await settle();
+        expect(bus.streams[0].signal?.aborted).toBe(true);
+        const state = store.getState();
+        expect(state.eventBus.byKey).toEqual({});
+        expect(state.chat.open_thread_ids).toEqual([]);
+        expect(state.tasksUI.openTasks).toEqual([]);
+        expect(state.workspace.tabs).toEqual([]);
+        expect(state.history.chats).toEqual({});
+        if (change === "session")
+          expect(state.eventBus.error?.code).toBe("unauthorized");
+      } finally {
+        store.dispatch(stopEventBus());
+      }
+    },
+  );
 });
 
 describe("event bus store", () => {

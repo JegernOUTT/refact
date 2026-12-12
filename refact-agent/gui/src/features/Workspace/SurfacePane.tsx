@@ -3,6 +3,11 @@ import classNames from "classnames";
 import { MessageSquare } from "lucide-react";
 import { lazy, Suspense, useCallback } from "react";
 
+import { NamedAccess } from "../Sharing/NamedAccess/NamedAccess";
+import { LockedResource } from "../Sharing/NamedAccess/LockedResource";
+import { getEventBusAccount } from "../../services/refact/eventBus/account";
+import { useBusProjection } from "../../services/refact/eventBus/store";
+import { taskDetailInterest } from "../../services/refact/tasks";
 import { EmptyState, Spinner } from "../../components/ui";
 import { useAppSelector, useConfig } from "../../hooks";
 import { ProjectBrowserTabSurface } from "../Browser/ProjectBrowserTabSurface";
@@ -43,6 +48,34 @@ const WorktreeDiffSurface = lazy(() =>
 );
 
 const GitDiffViewer = lazy(() => import("./GitPanel/diff/GitDiffViewer"));
+
+function TaskSurface({
+  taskId,
+  cardId,
+  focused,
+}: {
+  taskId: string;
+  cardId?: string;
+  focused: boolean;
+}) {
+  const member = getEventBusAccount()?.role === "user";
+  const detail = useBusProjection(
+    member ? taskDetailInterest(taskId) : undefined,
+  );
+  if (detail.error?.status === 403) return <LockedResource kind="task" />;
+  if (member && detail.isLoading) return <Spinner label="Loading task" />;
+  return (
+    <>
+      <NamedAccess taskId={taskId} />
+      <TaskWorkspace
+        taskId={taskId}
+        cardId={cardId}
+        embedded
+        focused={focused}
+      />
+    </>
+  );
+}
 
 export type SurfacePaneProps = {
   surfaceKey?: SurfaceKey | null;
@@ -93,14 +126,13 @@ export function SurfacePane({
         >
           <Suspense fallback={<Spinner label="Loading workspace" />}>
             {parsed.kind === "task" ? (
-              <TaskWorkspace
+              <TaskSurface
                 taskId={parsed.id}
                 cardId={
                   taskContext?.taskId === parsed.id
                     ? taskContext.cardId
                     : undefined
                 }
-                embedded
                 focused={focused}
               />
             ) : (
@@ -115,6 +147,7 @@ export function SurfacePane({
       return (
         <div className={styles.surfacePane} data-surface-key={surfaceKey}>
           <ChatThreadProvider chatId={parsed.id}>
+            <NamedAccess chatId={parsed.id} />
             <ReviewChatSurface chatId={parsed.id}>
               <Chat
                 host={config.host}

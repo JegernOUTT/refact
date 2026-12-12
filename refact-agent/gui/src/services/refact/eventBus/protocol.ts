@@ -1,3 +1,5 @@
+import { accountScopedTopics } from "./account";
+
 export const MAX_TOPICS = 128;
 export const MAX_CONTROL_BYTES = 32 * 1024;
 export const MAX_RECORD_BYTES = 256 * 1024;
@@ -300,13 +302,23 @@ export function scopeMatchesTopic(
   if (kind === "daemon")
     return value.kind === "daemon" && keys(value, ["kind"]);
   const required = ["kind", "project_id"];
-  if (topic === "agents.status")
+  if (accountScopedTopics.has(topic)) {
+    const optional = ["resource_id"];
+    if (topic === "agents.status") optional.push("chat_id");
+    if (
+      topic === "history.list" ||
+      topic === "workspace.files" ||
+      topic === "workspace.git" ||
+      topic === "codeintel.status"
+    )
+      optional.push("variant");
     return (
       value.kind === "project" &&
-      keys(value, required, ["chat_id"]) &&
+      keys(value, required, optional) &&
       text(value.project_id) &&
-      (!hasOwn(value, "chat_id") || text(value.chat_id))
+      optional.every((key) => !hasOwn(value, key) || text(value[key]))
     );
+  }
   if (topic === "python.workspace")
     return (
       value.kind === "project" &&

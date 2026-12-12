@@ -7,8 +7,11 @@ use crate::custom_error::ScratchError;
 
 const SPAM_HANDLERS: &[&str] = &["rag-status", "ping"];
 
-fn is_private_submission_status(path: &str) -> bool {
+pub(super) fn private_request(path: &str) -> bool {
     let path = path.strip_prefix("/v1").unwrap_or(path);
+    if path.starts_with("/auth/") || path.starts_with("/shared/") || path.starts_with("/shares") {
+        return true;
+    }
     let Some(path) = path.strip_prefix("/chats/") else { return false };
     let mut parts = path.split('/');
     matches!((parts.next(), parts.next(), parts.next(), parts.next()),
@@ -30,7 +33,7 @@ pub async fn request_logging_middleware<B>(
     next: Next<B>,
 ) -> Result<Response, ScratchError> {
     let handler_name = path.path().trim_start_matches('/');
-    let private = is_private_submission_status(path.path());
+    let private = private_request(path.path());
     let spam = private || is_spam_request(&path, &method);
 
     if !spam {

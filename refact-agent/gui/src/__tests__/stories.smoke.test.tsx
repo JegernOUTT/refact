@@ -1,8 +1,9 @@
 import type { ComponentType } from "react";
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { composeStories, setProjectAnnotations } from "@storybook/react";
 import type { RequestHandler } from "msw";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 // preview.tsx initializes the browser-only MSW worker at module evaluation time.
 // Hoisting this mock lets us reuse the real preview decorators/globalTypes in node;
@@ -32,6 +33,7 @@ import * as errorCalloutStories from "../components/Callout/ErrorCallout.stories
 import * as toolConfirmationStories from "../components/ChatForm/ToolConfirmation.stories";
 import * as addCustomModelModalStories from "../features/Providers/ProviderForm/ProviderModelsList/AddCustomModelModal.stories";
 import * as avatarStories from "../components/ui/Avatar/Avatar.stories";
+import * as multiuserStories from "../features/Auth/Multiuser.stories";
 import { server } from "../utils/mockServer";
 
 setProjectAnnotations(previewAnnotations.default);
@@ -57,6 +59,7 @@ const COVERED_STORY_FILES = [
   "../components/TaskProgressWidget/TaskProgressWidget.stories.tsx",
   "../components/Trajectory/Trajectory.stories.tsx",
   "../components/ui/Avatar/Avatar.stories.tsx",
+  "../features/Auth/Multiuser.stories.tsx",
   "../features/Providers/ProviderForm/ProviderModelsList/AddCustomModelModal.stories.tsx",
   "../features/Worktrees/CreateWorktreeModal.stories.tsx",
 ] as const;
@@ -195,6 +198,8 @@ function flattenHandlers(value: unknown): RequestHandler[] {
   return value == null ? [] : [value as RequestHandler];
 }
 
+const multiuser = composeStories(multiuserStories);
+
 const smokeCases: SmokeCase[] = [
   ...casesFrom("ToolCardsFileOps", composeStories(toolCardsFileOpsStories)),
   ...casesFrom("ToolCardsAgentic", composeStories(toolCardsAgenticStories)),
@@ -239,6 +244,7 @@ const smokeCases: SmokeCase[] = [
   ...casesFrom("ErrorCallout", composeStories(errorCalloutStories)),
   ...casesFrom("ToolConfirmation", composeStories(toolConfirmationStories)),
   ...casesFrom("Avatar", composeStories(avatarStories)),
+  ...casesFrom("Multiuser", multiuser),
 ];
 
 describe("Storybook story smoke tests", () => {
@@ -297,5 +303,168 @@ describe("Storybook story smoke tests", () => {
     );
 
     expect(unclassified, "Unclassified Storybook story files").toEqual([]);
+  });
+});
+
+describe("Multi-user stories", () => {
+  const { Default, LoginError, Walkthrough } = multiuser;
+
+  function preview() {
+    const user = userEvent.setup();
+    const href = window.location.href;
+    const effects = [
+      vi
+        .spyOn(globalThis, "fetch")
+        .mockRejectedValue(new Error("Unexpected request")),
+      vi.spyOn(navigator.clipboard, "write"),
+      vi.spyOn(navigator.clipboard, "writeText"),
+      ...(["debug", "error", "info", "log", "warn"] as const).map((method) =>
+        vi.spyOn(console, method),
+      ),
+    ];
+    const prevented: boolean[] = [];
+    function recordSubmit(event: Event) {
+      prevented.push(event.defaultPrevented);
+      event.preventDefault();
+    }
+    document.addEventListener("submit", recordSubmit);
+    onTestFinished(() => {
+      document.removeEventListener("submit", recordSubmit);
+      for (const spy of effects) spy.mockRestore();
+    });
+
+    return {
+      user,
+      expectLocal: (submits: number) => {
+        expect(prevented).toEqual(Array<boolean>(submits).fill(true));
+        expect(window.location.href).toBe(href);
+        for (const spy of effects) expect(spy).not.toHaveBeenCalled();
+      },
+    };
+  }
+
+  it.each([
+    { name: "Default", Story: Default, failed: false },
+    { name: "LoginError", Story: LoginError, failed: true },
+  ])(
+    "$name shows the real sign-in form but stops its POST",
+    async ({ Story, failed }) => {
+      const { user, expectLocal } = preview();
+      render(<Story />);
+
+      const main = screen.getByRole("main");
+      expect(main).not.toContainElement(
+        screen.getByText(
+          "Storybook preview of the multi-user sign-in screen. This is not a login service.",
+        ),
+      );
+      expect(
+        within(main).getByRole("heading", {
+          level: 1,
+          name: "Sign in to Refact",
+        }),
+      ).toBeInTheDocument();
+      const form = within(main).getByRole("form", {
+        name: "Sign in to Refact",
+      });
+      expect(form).toHaveAttribute("action", "v1/auth/login");
+      expect(form).toHaveAttribute("method", "post");
+      const username = within(form).getByLabelText("Username");
+      const password = within(form).getByLabelText("Password");
+      const submit = within(form).getByRole("button", { name: "Sign in" });
+      expect(username).toHaveValue("");
+      expect(password).toHaveAttribute("type", "password");
+      expect(submit).toHaveAttribute("type", "submit");
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+      if (failed) {
+        const alert = screen.getByRole("alert");
+        expect(form).toContainElement(alert);
+        expect(alert).toHaveTextContent(/^Wrong username or password\.$/);
+      } else {
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      }
+
+      await user.type(username, "sample.user");
+      await user.type(password, "sample-password");
+      await user.click(submit);
+
+      expectLocal(1);
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Preview only: sign-in was blocked. No account was checked and no request was submitted.",
+      );
+      expect(form).toBeInTheDocument();
+      expect(document.body.textContent).not.toContain("sample.user");
+      expect(document.body.textContent).not.toContain("sample-password");
+    },
+  );
+
+  it("keeps invite and password reset submissions inside the walkthrough", async () => {
+    const { user, expectLocal } = preview();
+    render(<Walkthrough />);
+
+    const join = screen.getByRole("form", { name: "Join Refact" });
+    expect(join).toHaveAttribute("action", "v1/auth/invite/preview-invite");
+    await user.type(within(join).getByLabelText("Username"), "sample.user");
+    await user.type(within(join).getByLabelText("Password"), "sample-password");
+    await user.click(
+      within(join).getByRole("button", { name: "Create account and sign in" }),
+    );
+    const result = screen.getByRole("status", { name: "Preview result" });
+    expect(result).toHaveTextContent("the form was stopped before sending");
+
+    await user.click(screen.getByRole("button", { name: "Reset a password" }));
+    expect(result).toBeEmptyDOMElement();
+    const reset = screen.getByRole("form", { name: "Choose a new password" });
+    expect(reset).toHaveAttribute("action", "v1/auth/reset/preview-reset");
+    await user.type(
+      within(reset).getByLabelText("New password"),
+      "sample-password",
+    );
+    await user.click(
+      within(reset).getByRole("button", { name: "Save new password" }),
+    );
+    expect(result).toHaveTextContent("the form was stopped before sending");
+    expect(document.body.textContent).not.toContain("sample-password");
+    await user.click(screen.getByRole("link", { name: "Back to sign in" }));
+    expectLocal(2);
+  });
+
+  it("saves a named task grant separately from making and revoking a public chat link", async () => {
+    const { user, expectLocal } = preview();
+    render(<Walkthrough />);
+
+    await user.click(screen.getByRole("button", { name: "Users and access" }));
+    const accounts = within(screen.getByRole("table"));
+    await user.click(
+      accounts.getByRole("button", {
+        name: "Manage access for casey.demo: 1 chat",
+      }),
+    );
+    const access = within(screen.getByRole("dialog", { name: "casey.demo" }));
+    await user.click(
+      access.getByRole("checkbox", { name: "Task: Launch plan lynx-07" }),
+    );
+    await user.click(access.getByRole("button", { name: "Save access" }));
+    expect(
+      await accounts.findByRole("button", {
+        name: "Manage access for casey.demo: 1 chat, 1 task",
+      }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Public link" }));
+    await user.click(screen.getByRole("button", { name: "Share publicly…" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Public link" }));
+    expect(dialog.getByRole("radio", { name: "Snapshot" })).toBeChecked();
+    await user.click(dialog.getByRole("button", { name: "Create link" }));
+    const link = await dialog.findByRole("textbox", { name: "Public link" });
+    expect(link).toHaveValue("https://share.preview.invalid/chat/sample-1");
+    expect(link).toHaveAttribute("readonly");
+    expect(dialog.queryByRole("button", { name: "Copy link" })).toBeNull();
+    await user.click(dialog.getByRole("button", { name: "Revoke link" }));
+    expect(await dialog.findByRole("status")).toHaveTextContent(
+      "Link revoked.",
+    );
+    expect(link).not.toBeInTheDocument();
+    expectLocal(0);
   });
 });

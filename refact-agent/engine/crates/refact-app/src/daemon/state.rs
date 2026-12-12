@@ -88,6 +88,8 @@ fn worker_row_root_exists_default() -> bool {
 pub struct DaemonState {
     pub config: DaemonConfig,
     pub auth_token: Option<String>,
+    pub(super) accounts: Arc<refact_auth_core::AccountStore>,
+    pub(super) listener_ip: std::net::IpAddr,
     pub started_at_ms: u64,
     pub version: String,
     relaunch_executable: Result<PathBuf, String>,
@@ -232,13 +234,11 @@ pub fn warm_current_executable_sha256() {
 
 impl DaemonState {
     pub fn new(config: DaemonConfig, events: EventBus, auth_token: Option<String>) -> Arc<Self> {
-        Self::new_with_daemon_dir(
-            config,
-            events,
-            auth_token,
-            crate::daemon::paths::daemon_dir(),
-            0,
-        )
+        #[cfg(test)]
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        #[cfg(not(test))]
+        let dir = crate::daemon::paths::daemon_dir();
+        Self::new_with_daemon_dir(config, events, auth_token, dir, 0)
     }
 
     pub fn new_with_daemon_dir(
@@ -265,6 +265,57 @@ impl DaemonState {
         daemon_dir: PathBuf,
         daemon_port: u16,
         relaunch_executable: Result<PathBuf, String>,
+    ) -> Arc<Self> {
+        let path = std::path::absolute(daemon_dir.join("multiuser.json"))
+            .expect("absolute daemon accounts path");
+        let accounts =
+            Arc::new(refact_auth_core::AccountStore::new(path).expect("daemon accounts path"));
+        let ip = config
+            .bind
+            .parse()
+            .unwrap_or_else(|_| super::server::listener_ip(&config));
+        Self::build(
+            config,
+            events,
+            auth_token,
+            daemon_dir,
+            daemon_port,
+            relaunch_executable,
+            accounts,
+            ip,
+        )
+    }
+
+    pub(super) fn new_with_accounts(
+        config: DaemonConfig,
+        events: EventBus,
+        auth_token: Option<String>,
+        daemon_dir: PathBuf,
+        daemon_port: u16,
+        accounts: Arc<refact_auth_core::AccountStore>,
+        listener_ip: std::net::IpAddr,
+    ) -> Arc<Self> {
+        Self::build(
+            config,
+            events,
+            auth_token,
+            daemon_dir,
+            daemon_port,
+            resolve_current_executable(),
+            accounts,
+            listener_ip,
+        )
+    }
+
+    fn build(
+        config: DaemonConfig,
+        events: EventBus,
+        auth_token: Option<String>,
+        daemon_dir: PathBuf,
+        daemon_port: u16,
+        relaunch_executable: Result<PathBuf, String>,
+        accounts: Arc<refact_auth_core::AccountStore>,
+        listener_ip: std::net::IpAddr,
     ) -> Arc<Self> {
         let (shutdown_tx, _) = broadcast::channel(16);
         let cron_pending = Arc::new(SyncRwLock::new(HashMap::new()));
@@ -303,6 +354,8 @@ impl DaemonState {
         Arc::new(Self {
             config,
             auth_token,
+            accounts,
+            listener_ip,
             started_at_ms: now_ms(),
             version: refact_lsp::version::VERSION.to_string(),
             relaunch_executable,

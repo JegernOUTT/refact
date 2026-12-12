@@ -27,6 +27,7 @@ import { useInternalNavigation } from "../../hooks/useInternalNavigation";
 import styles from "./AppsCatalog.module.css";
 import { hasUsableEngineEndpoint } from "../../services/refact/apiUrl";
 import { selectCurrentThreadId } from "../Chat/Thread";
+import { PublicLinkButton } from "../Sharing/PublicLinkDialog/PublicLinkButton";
 import { openRailApp } from "./appsSlice";
 import {
   selectFocusedWorkspaceChatId,
@@ -521,6 +522,11 @@ export function AppsCatalog({
                         }
                       />
                     </Tooltip>
+                    {app.active_revision && (
+                      <PublicLinkButton
+                        target={{ kind: "app", id: app.manifest.app_id }}
+                      />
+                    )}
                     <Tooltip content={`Remove ${app.manifest.name}`}>
                       <IconButton
                         ref={(node) => {

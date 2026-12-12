@@ -906,12 +906,13 @@ fn estimated_tokens(
     messages: &[ChatMessage],
     tokenizer: Option<Arc<tokenizers::Tokenizer>>,
 ) -> usize {
-    let Ok(visible) = crate::chat::linearize::apply_summarization_linearize(messages.to_vec())
+    let Ok(mut visible) = crate::chat::linearize::apply_summarization_linearize(messages.to_vec())
     else {
         return usize::MAX;
     };
     let mut counts = MessageTokenCost::default();
-    for message in &visible {
+    for message in &mut visible {
+        super::prepare::project_author(message);
         counts.add(message_token_cost(message, &tokenizer));
     }
     counts.total()

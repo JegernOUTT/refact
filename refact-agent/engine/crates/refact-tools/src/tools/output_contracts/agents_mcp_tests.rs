@@ -98,7 +98,13 @@ fn wait_outputs_preserve_all_target_renderings() {
 fn subagent_receipt_output_contract_preserves_text() {
     use crate::tools::tool_subagent::{build_background_start_tool_result, ToolSubagent};
     let (_, completion_rx) = tokio::sync::oneshot::channel();
+    let route = json!({
+        "kind":"subagent_brief",
+        "from":{"chat_id":"parent","alias":"ash-29"},
+        "to":{"chat_id":"child","alias":"fern-31","agent_id":"agent"}
+    });
     let handle = crate::agents::spawn::SpawnHandle {
+        route: serde_json::from_value(route.clone()).unwrap(),
         agent_id: "agent".into(),
         child_chat_id: "child".into(),
         launch_revision: 1,
@@ -112,6 +118,8 @@ fn subagent_receipt_output_contract_preserves_text() {
     else {
         panic!()
     };
+    assert_eq!(message.extra["delivery_receipt"]["route"], route);
+    assert_eq!(message.extra["delivery_receipt"]["to"], route["to"]);
     assert_eq!(message.content.content_text_only(), "✓ Accepted background subagent: task\n- agent_id: agent\n- status: queued\n- child_chat_id: child\n- model: model\n\nOpen the child trajectory: [view](refact://chat/child)\n\nThe completion will be pushed back into this chat automatically.");
     assert_eq!(
         message.extra[TOOL_OUTPUT_EXTRA_KEY],

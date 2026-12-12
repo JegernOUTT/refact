@@ -62,6 +62,20 @@ impl Tool for FixtureTool {
                 "python_agents_overview_summary".into(),
                 json!("2 running · 1 completed"),
             );
+        } else if matches!(self.name, "agent_message" | "subagent") {
+            message.extra.insert(
+                "delivery_receipt".into(),
+                json!({
+                    "kind": self.name,
+                    "route":{"kind":self.name,"from":{"chat_id":"a","alias":"ash-00"},
+                        "to":{"chat_id":"b","alias":"oak-90","agent_id":"child"}}
+                }),
+            );
+        } else if self.name == "agent_list" {
+            message.extra.insert(
+                "agent_dialog_roster".into(),
+                json!({"rows":[{"agent_id":"child"}]}),
+            );
         } else if self.name == "check_agents" {
             message.extra.insert(
                 "agent_status".into(),
@@ -257,6 +271,41 @@ async fn nested_native_result_is_gui_only_and_keeps_dispatched_args_and_ids() {
 }
 
 #[tokio::test]
+async fn nested_agent_dialog_captures_dispatched_arguments_and_correlated_receipts_only_for_gui() {
+    for name in ["subagent", "agent_message", "agent_list"] {
+        let (mut d, _dir) = fixture().await;
+        let function = &mut Arc::get_mut(&mut d.config.catalog).unwrap().functions[0];
+        function.tool_name = name.into();
+        let key = if name == "subagent" { "task" } else { "text" };
+        function.input_schema["properties"][key] = json!({"type":"string"});
+        register_named_fixture(&mut d, name, false);
+        set_mode_rule_for(&mut d, name, "allow").await;
+        let mut args = json!({"n":3});
+        args[key] = json!("trusted argument ".repeat(150));
+        let outcome = d.dispatch(7, "fixture", args.clone(), None).await;
+        let HostResult::Ok(value) = outcome.result else {
+            panic!("{}", outcome.record.summary)
+        };
+        assert_eq!(value["data"], json!({"answer":42}));
+        let native = outcome.record.native.as_ref().unwrap();
+        assert_eq!(native["name"], name);
+        assert_eq!(native["tool_call_id"], outcome.record.call_id);
+        assert_eq!(native["arguments"], args.to_string());
+        if name == "agent_list" {
+            assert_eq!(
+                native["extra"]["agent_dialog_roster"]["rows"][0]["agent_id"],
+                "child"
+            );
+        } else {
+            let receipt = &native["extra"]["delivery_receipt"];
+            assert_eq!(receipt["call_id"], outcome.record.call_id);
+            assert_eq!(receipt["seq"], 7);
+            assert_eq!(receipt["route"]["to"]["chat_id"], "b");
+        }
+    }
+}
+
+#[tokio::test]
 async fn nested_non_allowlisted_tool_omits_native_result() {
     let (mut d, _dir) = fixture().await;
     register_fixture(&mut d, false);
@@ -286,7 +335,7 @@ fn native_fixture_result(content: ChatContent) -> (ChatToolCall, ChatMessage) {
 fn nested_native_result_honors_both_serialized_byte_caps() {
     let budget = AtomicUsize::new(0);
     let (call, mut message) = native_fixture_result(ChatContent::default());
-    let base = gui_native_result(&call, &message, &budget).unwrap();
+    let base = gui_native_result(&call, &message, 1, &budget).unwrap();
     assert_eq!(base["extra"], Value::Null);
     assert_eq!(base["tool_failed"], Value::Null);
     let base_size = serde_json::to_vec(&base).unwrap().len();
@@ -295,18 +344,18 @@ fn nested_native_result_honors_both_serialized_byte_caps() {
     let pad = (cap - base_size) / 2;
     let boundary = "α".repeat(pad) + &"x".repeat((cap - base_size) % 2);
     message.content = ChatContent::SimpleText(format!("{boundary}\""));
-    assert!(gui_native_result(&call, &message, &budget).is_none());
+    assert!(gui_native_result(&call, &message, 1, &budget).is_none());
     assert_eq!(budget.load(Ordering::Relaxed), 0);
     message.content = ChatContent::SimpleText(boundary);
     let kept: Vec<_> = (0..10)
-        .filter_map(|_| gui_native_result(&call, &message, &budget))
+        .filter_map(|_| gui_native_result(&call, &message, 1, &budget))
         .collect();
     assert_eq!(kept.len(), 8);
     assert!(kept
         .iter()
         .all(|native| serde_json::to_vec(native).unwrap().len() == cap));
     assert_eq!(budget.load(Ordering::Relaxed), 512 * 1024);
-    assert!(gui_native_result(&call, &message, &budget).is_none());
+    assert!(gui_native_result(&call, &message, 1, &budget).is_none());
 }
 
 #[tokio::test]

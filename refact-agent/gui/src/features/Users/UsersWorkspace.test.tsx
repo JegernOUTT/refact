@@ -256,6 +256,44 @@ describe("UsersWorkspace", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("loads public links only on opening and can revoke a snapshot after its source disappears", async () => {
+    const id = "8adc90f9-210b-499a-bdaf-d5dd2d59bd0e";
+    snapshot();
+    fetchMock
+      .mockResolvedValueOnce(
+        response({
+          links: [
+            { kind: "chat", id, targetId: "deleted-chat", mode: "snapshot" },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(response({ detail: secret }, 403));
+    ok();
+    const { user, rerender } = render(<UsersWorkspace {...defaults} />);
+    const manage = await screen.findByRole("button", {
+      name: "Manage public links",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await user.click(manage);
+    await screen.findByText("deleted-chat");
+    request(3, "GET", "shares");
+    const revoke = button("Revoke Chat · Snapshot · 8adc90f9");
+    await user.click(revoke);
+    expect(
+      await screen.findByText(/Couldn’t revoke the link/),
+    ).toBeInTheDocument();
+    request(4, "DELETE", `shares/${id}`);
+    noSecret();
+    await user.click(revoke);
+    expect(
+      await screen.findByText("No active public links."),
+    ).toBeInTheDocument();
+    request(5, "DELETE", `shares/${id}`);
+    rerender(<UsersWorkspace {...defaults} session={member} />);
+    expect(screen.queryByRole("group", { name: "Public links" })).toBeNull();
+    expect(fetchMock.mock.calls[3][1]?.signal?.aborted).toBe(true);
+  });
+
   it("masks all self and owner actions and uses only server-authorized operations", async () => {
     snapshot([
       host,

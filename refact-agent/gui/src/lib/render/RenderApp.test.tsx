@@ -50,17 +50,11 @@ describe("daemon project event-bus startup", () => {
     vi.unstubAllGlobals();
   });
 
-  it("opens one direct SSE for standalone web", () => {
+  it("does not start standalone web before the React gate mounts", () => {
     vi.stubGlobal("postIntellijMessage", post);
     vi.stubGlobal("__REFACT_MESSAGE_LISTENER__", true);
     start(projectPath);
-    expect(fetch).toHaveBeenCalledExactlyOnceWith(
-      "/v1/event-bus",
-      expect.objectContaining({
-        credentials: "same-origin",
-        headers: { Accept: "text/event-stream" },
-      }),
-    );
+    expect(fetch).not.toHaveBeenCalled();
     expect(post).not.toHaveBeenCalled();
     expect(store.getState().config.host).toBe("web");
   });

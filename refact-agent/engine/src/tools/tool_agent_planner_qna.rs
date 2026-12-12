@@ -210,6 +210,20 @@ fn envelope_hash(envelope: &PendingDelivery) -> Result<String, String> {
     ))
 }
 
+fn reply_text(
+    question_id: &str,
+    answer: &str,
+    route: Option<&refact_core::chat_types::AgentRoute>,
+) -> String {
+    match route {
+        Some(route) => format!(
+            "[Planner REPLY to {question_id} from {} · chat_id {}] {answer}",
+            route.from.alias, route.from.chat_id
+        ),
+        None => format!("[Planner REPLY to {question_id}] {answer}"),
+    }
+}
+
 fn validate_reply_envelope(
     receipt: &ReplyReceipt,
     task_id: &str,
@@ -217,6 +231,20 @@ fn validate_reply_envelope(
     question_id: &str,
 ) -> Result<(), String> {
     let envelope = &receipt.envelope;
+    if let Some(route) = &envelope.route {
+        if route.kind != "planner_reply"
+            || route.from.chat_id != receipt.planner_chat_id
+            || route.from.agent_id.is_some()
+            || Some(route.to.chat_id.as_str()) != receipt.attempt.chat_id.as_deref()
+            || route.to.agent_id != receipt.attempt.assignee
+            || route.question_id.as_deref() != Some(question_id)
+            || route.status.is_some()
+            || !crate::chat::alias::looks_like_alias(&route.from.alias)
+            || !crate::chat::alias::looks_like_alias(&route.to.alias)
+        {
+            return Err("Reply route does not match the recorded question and attempt".into());
+        }
+    }
     if receipt.version == 2 {
         let valid_hash =
             |hash: &str| hash.len() == 32 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
@@ -252,9 +280,10 @@ fn validate_reply_envelope(
         }
         return Ok(());
     }
-    let expected = planner_delivery::planner_user_message(format!(
-        "[Planner REPLY to {question_id}] {}",
-        receipt.answer
+    let expected = planner_delivery::planner_user_message(reply_text(
+        question_id,
+        &receipt.answer,
+        envelope.route.as_ref(),
     ));
     let mut actual = envelope
         .messages
@@ -337,6 +366,13 @@ pub(crate) async fn acknowledge_reply_persisted(
             refact_core::chat_types::delivery_id_of_message(message) == Some(delivery_id)
                 && serde_json::to_value(&message.content).ok()
                     == serde_json::to_value(&expected.envelope.messages[0].content).ok()
+                && message.extra.get("route")
+                    == expected
+                        .envelope
+                        .route
+                        .as_ref()
+                        .map(|route| json!(route))
+                        .as_ref()
                 && message.extra.get("privacy")
                     == expected.envelope.messages[0].extra.get("privacy")
         })
@@ -1075,7 +1111,17 @@ impl Tool for ToolAgentAskPlanner {
             None
         };
         let card_id_for_update = card_id.clone();
-        let asking_chat_id = ccx.lock().await.chat_id.clone();
+        let (sender_chat_id, sender_agent_id) = {
+            let context = ccx.lock().await;
+            (
+                context.chat_id.clone(),
+                context
+                    .task_meta
+                    .as_ref()
+                    .and_then(|meta| meta.agent_id.clone()),
+            )
+        };
+        let asking_chat_id = sender_chat_id.clone();
         let timestamp = Utc::now().to_rfc3339();
         if let Err(error) = storage::update_board_atomic(gcx.clone(), &task_id, move |board| {
             let card = board
@@ -1110,24 +1156,30 @@ impl Tool for ToolAgentAskPlanner {
             return Err(error);
         }
 
+        let planner_chat_id = storage::load_board(gcx.clone(), &task_id)
+            .await
+            .ok()
+            .and_then(|board| crate::tasks::custody::current_planner_chat_id(&board));
+        let mut receipt = None;
+        let sender = (sender_chat_id.as_str(), sender_agent_id.as_deref());
         let wake_note = if urgency == QuestionUrgency::Block {
-            let planner_chat_id = storage::load_board(gcx.clone(), &task_id)
-                .await
-                .ok()
-                .and_then(|board| crate::tasks::custody::current_planner_chat_id(&board));
             match planner_chat_id {
-                Some(planner_chat_id) => {
+                Some(_) => {
                     let app = ccx.lock().await.app.clone();
                     match crate::chat::task_agent_monitor::notify_planner_blocking_question(
                         app,
                         &task_id,
                         &card_id,
-                        &planner_chat_id,
+                        sender,
                         &question_id,
                         &question,
                         push,
                     )
                     .await
+                    .map(|notice| {
+                        receipt = Some(notice.receipt);
+                        notice.outcome
+                    })
                     {
                         Ok(DeliveryOutcome::Delivered) => "\n\nBlocking question delivered to planner; wake requested.",
                         Ok(DeliveryOutcome::Queued) => "\n\nBlocking question queued for planner; wake requested without overriding push mode.",
@@ -1151,6 +1203,25 @@ impl Tool for ToolAgentAskPlanner {
                 }
             }
         } else {
+            if let Some(planner) = planner_chat_id {
+                match crate::chat::alias::task_route(
+                    gcx.clone(),
+                    &task_id,
+                    "planner_question",
+                    sender,
+                    (&planner, None),
+                )
+                .await
+                {
+                    Ok(mut route) => {
+                        route.question_id = Some(question_id.clone());
+                        receipt = Some(route.receipt(json!({
+                            "kind":"agent_ask_planner", "outcome":"recorded", "recorded":true,
+                        })));
+                    }
+                    Err(error) => tracing::warn!(%error, "question recorded without route"),
+                }
+            }
             ""
         };
 
@@ -1170,7 +1241,11 @@ impl Tool for ToolAgentAskPlanner {
         if let Some(notice) = question_notice {
             output = format!("{}\n\n{}", notice, output);
         }
-        Ok((false, vec![tool_message(tool_call_id, output)]))
+        let mut result = tool_message(tool_call_id, output);
+        if let (Some(receipt), ContextEnum::ChatMessage(message)) = (receipt, &mut result) {
+            message.extra.insert("delivery_receipt".into(), receipt);
+        }
+        Ok((false, vec![result]))
     }
 
     fn tool_depends_on(&self) -> Vec<String> {
@@ -1241,6 +1316,7 @@ impl Tool for ToolPlannerReply {
 
         compact_durable_reply_receipts(gcx.clone(), &task_id, &planner_chat_id).await;
         let initial_board = storage::load_board(gcx.clone(), &task_id).await?;
+        let mut route = None;
         if let Some(card) = initial_board.get_card(&card_id) {
             if card.column != "doing"
                 || withdrawn_ids(&card).contains(&question_id)
@@ -1260,16 +1336,28 @@ impl Tool for ToolPlannerReply {
             let prior = reply_receipt(&initial_board, &card_id, &question_id)?;
             if let Some(prior) = &prior {
                 validate_reply_envelope(prior, &task_id, &card_id, &question_id)?;
+            } else if let Some(recipient) = card.agent_chat_id.as_deref() {
+                let mut reply = crate::chat::alias::task_route(
+                    gcx.clone(),
+                    &task_id,
+                    "planner_reply",
+                    (&planner_chat_id, None),
+                    (recipient, card.assignee.as_deref()),
+                )
+                .await?;
+                reply.question_id = Some(question_id.clone());
+                route = Some(reply);
             }
             reseed_board_question(&gcx, &task_id, card, &question_id, prior.as_ref());
         }
 
         let mut envelope = planner_delivery::single_message_delivery(
-            format!("[Planner REPLY to {question_id}] {answer}"),
+            reply_text(&question_id, &answer, route.as_ref()),
             push,
             "planner_reply",
             true,
         );
+        envelope.route = route;
         envelope.ensure_ttl_secs(
             envelope.enqueued_at_ms,
             crate::file_activity::settings().delivery_default_ttl_secs,
@@ -1322,6 +1410,9 @@ impl Tool for ToolPlannerReply {
                     return Err("Legacy reply history has unknown origin/acceptance; inspect the original run, do not replay".into());
                 }
                 validate_reply_question(&gcx, &task_id, card, &question_id, &answer)?;
+                if envelope.route.as_ref().map(|route| route.to.chat_id.as_str()) != attempt.chat_id.as_deref() {
+                    return Err("Reply recipient attempt changed; nothing was delivered".into());
+                }
                 envelope.id = reply_delivery_id(&task_id, &card_id, &question_id, &attempt)?;
                 let receipt = ReplyReceipt {
                     version: 1, task_id: task_id.clone(), card_id: card_id.clone(), question_id: question_id.clone(),
@@ -1521,7 +1612,16 @@ impl Tool for ToolPlannerReply {
         if let Some(notice) = answer_notice {
             output = format!("{}\n\n{}", notice, output);
         }
-        Ok((false, vec![tool_message(tool_call_id, output)]))
+        let mut result = tool_message(tool_call_id, output);
+        if let ContextEnum::ChatMessage(message) = &mut result {
+            let mut wire = receipt_json;
+            wire["kind"] = json!("planner_reply");
+            if let Some(route) = &receipt.envelope.route {
+                wire = route.receipt(wire);
+            }
+            message.extra.insert("delivery_receipt".into(), wire);
+        }
+        Ok((false, vec![result]))
     }
 
     fn tool_depends_on(&self) -> Vec<String> {
@@ -1658,6 +1758,7 @@ mod tests {
             is_name_generated: false,
             last_agents_summary_at: None,
             planner_session_state: None,
+            created_by: None,
         }
     }
 
@@ -1961,7 +2062,20 @@ mod tests {
                 .message()
                 .contains("coordinator-owned")
         );
+        let mut legacy = receipt.clone();
+        legacy.envelope.route = None;
+        legacy.envelope.messages[0].content =
+            ChatContent::SimpleText("[Planner REPLY to 1234abcd] Proceed".into());
+        legacy.envelope_hash = envelope_hash(&legacy.envelope).unwrap();
+        validate_reply_envelope(&legacy, "task-1", "T-1", "1234abcd").unwrap();
         let mut corrupt = receipt.clone();
+        corrupt.envelope.route.as_mut().unwrap().to.chat_id = "different-worker".into();
+        corrupt.envelope_hash = envelope_hash(&corrupt.envelope).unwrap();
+        assert!(validate_reply_envelope(&corrupt, "task-1", "T-1", "1234abcd").is_err());
+        legacy.envelope.route = receipt.envelope.route.clone();
+        legacy.envelope_hash = envelope_hash(&legacy.envelope).unwrap();
+        assert!(validate_reply_envelope(&legacy, "task-1", "T-1", "1234abcd").is_err());
+        corrupt = receipt.clone();
         corrupt.envelope.thread_patch = Some(json!({"mode":"task_planner"}));
         corrupt.envelope_hash = envelope_hash(&corrupt.envelope).unwrap();
         assert!(validate_reply_envelope(&corrupt, "task-1", "T-1", "1234abcd").is_err());
@@ -2114,15 +2228,31 @@ mod tests {
             if let Some(raw) = raw {
                 arguments.insert("push".into(), json!(raw));
             }
-            let failed = output_text(
-                ToolPlannerReply::new()
-                    .tool_execute(ccx.clone(), &"first".into(), &arguments)
-                    .await
-                    .unwrap(),
-            );
+            let result = ToolPlannerReply::new()
+                .tool_execute(ccx.clone(), &"first".into(), &arguments)
+                .await
+                .unwrap();
+            let ContextEnum::ChatMessage(message) = &result.1[0] else {
+                panic!("missing tool result")
+            };
+            let receipt = message.extra["delivery_receipt"].clone();
+            let failed = output_text(result);
             assert!(failed.contains("Reply recorded"));
             let board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
             let first = reply_receipt(&board, "T-1", "1234abcd").unwrap().unwrap();
+            let route = first.envelope.route.as_ref().unwrap();
+            assert_eq!(route.kind, "planner_reply");
+            assert_eq!(route.from.chat_id, "planner-chat");
+            assert_eq!(route.to.chat_id, "agent-chat-T-1");
+            assert_eq!(route.to.agent_id.as_deref(), Some("agent-1"));
+            assert_eq!(route.question_id.as_deref(), Some("1234abcd"));
+            assert_eq!(receipt["route"], json!(route));
+            assert_eq!(receipt["to"], json!(route.to));
+            let expected_text = format!(
+                "[Planner REPLY to 1234abcd from {} · chat_id planner-chat] Proceed",
+                route.from.alias
+            );
+            assert_eq!(first.envelope.preview_text(), expected_text);
             assert_eq!(first.state, ReplyDeliveryState::Failed);
             assert_eq!(first.outcome, "no_live_session");
             assert!(failed.contains("\"accepted\":false"));
@@ -2185,8 +2315,8 @@ mod tests {
                     assert!(session
                         .messages
                         .iter()
-                        .any(|m| m.content.content_text_only()
-                            == "[Planner REPLY to 1234abcd] Proceed"));
+                        .any(|m| m.content.content_text_only() == expected_text
+                            && m.extra.get("route") == Some(&receipt["route"])));
                 } else {
                     assert!(output.contains("message queued"), "{output}");
                     assert_eq!(session.pending_deliveries.len(), 1);
@@ -2229,9 +2359,7 @@ mod tests {
                 + recipient
                     .messages
                     .iter()
-                    .filter(|m| {
-                        m.content.content_text_only() == "[Planner REPLY to 1234abcd] Proceed"
-                    })
+                    .filter(|m| m.content.content_text_only() == expected_text)
                     .count();
             assert_eq!(logical_messages, 1);
             drop(recipient);
@@ -2628,7 +2756,10 @@ mod tests {
             assert!(agent.pending_deliveries.is_empty());
             assert_eq!(
                 agent.messages.last().unwrap().content.content_text_only(),
-                "[Planner REPLY to 1234abcd] Proceed"
+                format!(
+                    "[Planner REPLY to 1234abcd from {} · chat_id planner-chat] Proceed",
+                    terminal.envelope.route.as_ref().unwrap().from.alias
+                )
             );
         }
         arguments.insert("card_id".into(), json!("missing"));

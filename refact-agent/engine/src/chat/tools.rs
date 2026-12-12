@@ -9490,6 +9490,7 @@ mod interruptible_wait_tests {
                 } else {
                     assert_eq!(
                         locked.enqueue_command(crate::chat::types::CommandRequest {
+                            author: None,
                             native_approval_guard: None,
                             supervision_guard: None,
                             client_request_id: "command".into(),

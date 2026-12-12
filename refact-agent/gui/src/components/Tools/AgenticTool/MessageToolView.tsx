@@ -3,36 +3,54 @@ import { Button } from "../../ui";
 import { Markdown } from "../../Markdown";
 import { normalizeToolName } from "../../../utils/toolNameAliases";
 import { parseAgenticArgs } from "./agenticToolModel";
+import { AgentDialog } from "../../ChatContent/AgentDialog";
+import { deliveryDialog } from "../../ChatContent/AgentDialog/normalizeAgentDialog";
+import { TranscriptClamp } from "../../ChatContent/TranscriptItem";
 import {
-  boardReceipt,
-  outcomeLabel,
+  isDeliveryTool,
+  recordedDelivery,
   text,
-  type CardReceipt,
+  type BoardReceipt,
 } from "./messageReceipt";
 import styles from "./AgenticTool.module.css";
 
-const LABEL_CHARS = 240;
 const CARD_PAGE = 5;
 
-function CardReceipts({ cards }: { cards: CardReceipt[] }) {
+export function MessageBody({ body, inert }: { body: string; inert: boolean }) {
+  return (
+    <div data-testid="agentic-tool-message">
+      <Markdown
+        canHaveInteractiveElements={false}
+        inert={inert}
+        linkPolicy={inert ? "display" : undefined}
+      >
+        {body}
+      </Markdown>
+    </div>
+  );
+}
+
+export function DeliveryPreview({
+  receipt,
+  body,
+}: {
+  receipt: BoardReceipt;
+  body: string;
+}) {
   const [page, setPage] = useState(0);
-  const pages = Math.max(1, Math.ceil(cards.length / CARD_PAGE));
+  const broadcast = receipt.kind === "task_broadcast";
+  const pages = broadcast
+    ? Math.max(1, Math.ceil(receipt.total / CARD_PAGE))
+    : 1;
   const index = Math.min(page, pages - 1);
   return (
-    <section aria-label="Board delivery receipts" className={styles.section}>
-      <ul className={styles.agentList}>
-        {cards.slice(index * CARD_PAGE, (index + 1) * CARD_PAGE).map((card) => (
-          <li className={styles.agentRow} key={card.card_id}>
-            <span className={styles.agentTitle}>
-              {(card.title ?? card.card_id).slice(0, LABEL_CHARS)}
-            </span>
-            <span className={styles.agentDetail}>
-              {outcomeLabel(card)}
-              {card.reason ? ` (${card.reason.slice(0, LABEL_CHARS)})` : ""}
-            </span>
-          </li>
-        ))}
-      </ul>
+    <section
+      aria-label={
+        broadcast ? "Board delivery receipts" : "Agent message receipt"
+      }
+      className={styles.section}
+    >
+      <AgentDialog {...deliveryDialog(receipt, index * CARD_PAGE, CARD_PAGE)} />
       {pages > 1 && (
         <nav
           aria-label="Board delivery receipt pages"
@@ -57,6 +75,9 @@ function CardReceipts({ cards }: { cards: CardReceipt[] }) {
           </Button>
         </nav>
       )}
+      <TranscriptClamp>
+        <MessageBody body={body} inert />
+      </TranscriptClamp>
     </section>
   );
 }
@@ -81,22 +102,15 @@ export function MessageToolView({
 }) {
   const name = normalizeToolName(toolName) ?? toolName;
   const { args } = parseAgenticArgs(argumentsRaw);
-  const board = boardReceipt(name, extra);
-  const body =
-    text(args, BODY_KEYS[name] ?? "text") ?? text(args, "message") ?? null;
+  const delivery = recordedDelivery(name, args, extra);
+  if (delivery) return <DeliveryPreview {...delivery} />;
+  const body = isDeliveryTool(name)
+    ? text(args, name === "agent_message" ? "text" : "message")
+    : text(args, BODY_KEYS[name] ?? "text") ?? text(args, "message");
   return (
     <section aria-label="Agent message receipt" className={styles.section}>
-      {board?.kind === "task_broadcast" && (
-        <p>
-          {board.notified} of {board.total} board agents reached
-        </p>
-      )}
-      {board?.kind === "agent_steer" && <p>{outcomeLabel(board.card)}</p>}
-      {board?.kind === "task_broadcast" && <CardReceipts cards={board.cards} />}
       {body !== null ? (
-        <div data-testid="agentic-tool-message">
-          <Markdown canHaveInteractiveElements={false}>{body}</Markdown>
-        </div>
+        <MessageBody body={body} inert={isDeliveryTool(name)} />
       ) : (
         content !== null && <p>{content}</p>
       )}

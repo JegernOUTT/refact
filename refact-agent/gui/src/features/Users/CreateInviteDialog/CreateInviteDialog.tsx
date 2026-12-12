@@ -267,8 +267,9 @@ function CreateInviteSession({
                 ) : null}
                 {role === "user" && access === "everything" ? (
                   <Hint icon={Info}>
-                    Every chat and task in this project, including ones created
-                    later.
+                    All current and future chats and tasks with a recorded
+                    creator. Use Selected to share older items without a
+                    creator.
                   </Hint>
                 ) : null}
                 <OptionRow id={`${labelId}-uses`} label="Link works">

@@ -29,6 +29,7 @@ refact-privacy = { path = "../refact-privacy" }
 refact-providers = { path = "../refact-providers" }
 refact-review-core = { path = "../refact-review-core" }
 refact-runtime-api = { path = "../refact-runtime-api" }
+refact-auth-core = { path = "../refact-auth-core" }
 refact-scheduler-core = { path = "../refact-scheduler-core" }
 refact-skills = { path = "../refact-skills" }
 refact-tool-api = { path = "../refact-tool-api" }

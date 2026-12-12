@@ -4,6 +4,13 @@ import {
 } from "../features/Workspace/workspaceSlice";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useStore } from "react-redux";
+import { z } from "zod";
+import { getEventBusAccount } from "../services/refact/eventBus/account";
+import { subscribeToBus } from "../services/refact/eventBus/store";
+import {
+  ChatCommandHttpError,
+  openChatSession,
+} from "../services/refact/chatCommands";
 import type { AppStore } from "../app/store";
 import type { InternalLinkOrigin } from "../contexts/InternalLinkContext";
 import { parseRefactLink } from "../contexts/internalLinkUtils";
@@ -32,6 +39,8 @@ import { getEngineEndpointIdentity } from "../services/refact/apiUrl";
 import {
   selectTaskDetail,
   selectTaskBoard,
+  taskDetailInterest,
+  taskBoardInterest,
   waitForTaskDetail,
   waitForTaskBoard,
   waitForTaskProjection,
@@ -49,6 +58,77 @@ import {
   getProjectStorageNamespace,
   saveTaskWorkspaceTab,
 } from "../utils/chatUiPersistence";
+
+const memberSettings = z.object({
+  type: z.literal("snapshot"),
+  chat_id: z.string(),
+  thread: z.object({
+    id: z.string(),
+    title: z.string(),
+    model: z.string(),
+    mode: z.string(),
+    parent_id: z.string().nullish(),
+    link_type: z.string().nullish(),
+    root_chat_id: z.string().nullish(),
+    task_meta: z
+      .object({
+        task_id: z.string(),
+        role: z.string(),
+        agent_id: z.string().optional(),
+        card_id: z.string().optional(),
+      })
+      .nullish(),
+  }),
+});
+
+async function memberChatMetadata(
+  store: AppStore,
+  id: string,
+  signal: AbortSignal,
+) {
+  const { config } = store.getState();
+  try {
+    await openChatSession(
+      id,
+      config,
+      config.apiKey ?? undefined,
+      undefined,
+      signal,
+    );
+  } catch (cause) {
+    if (cause instanceof ChatCommandHttpError) {
+      if (cause.status === 403)
+        throw new Error(
+          "This chat is not shared with you. Ask an admin to share it with your account.",
+        );
+      if (cause.status === 404) throw new Error("Chat is no longer available.");
+      if (cause.status === 401) throw new Error("Sign in to open this chat.");
+    }
+    throw new Error("Could not reach this chat. Please try again.");
+  }
+  return waitForTaskProjection(
+    store,
+    { topic: "chat.settings", chat_id: id },
+    (value) => {
+      const result = memberSettings.safeParse(value);
+      if (
+        !result.success ||
+        result.data.chat_id !== id ||
+        result.data.thread.id !== id
+      )
+        return;
+      const thread = result.data.thread;
+      return {
+        ...thread,
+        parent_id: thread.parent_id ?? undefined,
+        root_chat_id: thread.root_chat_id ?? undefined,
+        link_type: thread.link_type ?? undefined,
+        task_meta: thread.task_meta ?? undefined,
+      };
+    },
+    { signal, refresh: true },
+  );
+}
 
 const useAppStore = useStore.withTypes<AppStore>();
 export const INTERNAL_NAVIGATION_TIMEOUT_MS = 15_000;
@@ -235,6 +315,8 @@ export function useInternalNavigation({
         }
       };
       const queryOptions = { forceRefetch: true, subscribe: false };
+      const member = getEventBusAccount()?.role === "user";
+      const release: (() => void)[] = [];
       try {
         if (target.type === "worktree") {
           const inventory = await waitForTaskProjection(
@@ -311,14 +393,16 @@ export function useInternalNavigation({
           return "opened";
         }
 
-        const data = await read(
-          store.dispatch(
-            trajectoriesApi.endpoints.getTrajectoryMetadata.initiate(
-              target.id,
-              queryOptions,
-            ),
-          ),
-        );
+        const data = member
+          ? await memberChatMetadata(store, target.id, controller.signal)
+          : await read(
+              store.dispatch(
+                trajectoriesApi.endpoints.getTrajectoryMetadata.initiate(
+                  target.id,
+                  queryOptions,
+                ),
+              ),
+            );
         if (!checkSource()) return "superseded";
         if (data.id !== target.id)
           throw new Error("Chat response did not match the requested target.");
@@ -393,6 +477,15 @@ export function useInternalNavigation({
         } else if (taskId) {
           if (!parseRefactLink(`refact://task/${taskId}`))
             throw new Error("Invalid task reference in chat response.");
+          if (member) {
+            for (const interest of [
+              taskDetailInterest(taskId),
+              taskBoardInterest(taskId),
+            ])
+              release.push(
+                store.dispatch(subscribeToBus(interest, () => undefined)),
+              );
+          }
           await waitForTaskDetail(store, taskId, { signal: controller.signal });
           if (!checkSource()) return "superseded";
           await waitForTaskBoard(store, taskId, { signal: controller.signal });
@@ -504,6 +597,7 @@ export function useInternalNavigation({
         return "failed";
       } finally {
         unsubscribe();
+        for (const stop of release) stop();
         clearTimeout(timer);
         controller.signal.removeEventListener("abort", onAbort);
         if (cancellation.current === controller) cancellation.current = null;

@@ -14,6 +14,7 @@ export interface FirstAdminDialogProps {
   viewer: UsersViewer;
   enablement: FirstAdminEnablement;
   setupIdentity?: string;
+  resume?: true;
   suggestedUsername?: string;
   failed?: boolean;
 }
@@ -133,6 +134,7 @@ export const FirstAdminDialog: React.FC<FirstAdminDialogProps> = ({
   viewer,
   enablement,
   setupIdentity,
+  resume,
   suggestedUsername,
   failed = false,
 }) => {
@@ -146,7 +148,12 @@ export const FirstAdminDialog: React.FC<FirstAdminDialogProps> = ({
     viewer.kind === "owner" && enablement === "available" && mount !== null
       ? {
           mount,
-          key: JSON.stringify([setupIdentity ?? null, mount, viewer.accountId]),
+          key: JSON.stringify([
+            setupIdentity ?? null,
+            mount,
+            viewer.accountId,
+            resume,
+          ]),
         }
       : null;
   const form = retargeted ? null : target;
@@ -154,10 +161,15 @@ export const FirstAdminDialog: React.FC<FirstAdminDialogProps> = ({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <Dialog.Content>
-        <Dialog.Title>Create your admin account</Dialog.Title>
+        <Dialog.Title>
+          {resume
+            ? "Turn multi-user mode back on?"
+            : "Create your admin account"}
+        </Dialog.Title>
         <Dialog.Description>
-          Multi-user mode needs an admin. This browser signs in right away and
-          stays signed in.
+          {resume
+            ? "People will regain their previous access. Existing public links will work again."
+            : "Multi-user mode needs an admin. This browser signs in right away and stays signed in."}
         </Dialog.Description>
         {retargeted ? (
           <p className={styles.notice} role="alert">
@@ -170,6 +182,20 @@ export const FirstAdminDialog: React.FC<FirstAdminDialogProps> = ({
               ? "Multi-user mode can’t be turned on here right now."
               : "Only the owner can turn on multi-user mode."}
           </p>
+        ) : resume ? (
+          <form
+            action={ENABLE_ACTION}
+            id={formId}
+            method="post"
+            onSubmit={(event) => {
+              if (!targetsMount(event.currentTarget, form.mount)) {
+                event.preventDefault();
+                setRetargeted(true);
+              }
+            }}
+          >
+            <input type="hidden" name="action" value="resume" />
+          </form>
         ) : (
           <EnableForm
             failed={failed}
@@ -186,7 +212,7 @@ export const FirstAdminDialog: React.FC<FirstAdminDialogProps> = ({
           </Dialog.Close>
           {form === null ? null : (
             <Button form={formId} type="submit" variant="primary">
-              Turn on and sign in
+              {resume ? "Turn back on" : "Turn on and sign in"}
             </Button>
           )}
         </Dialog.Footer>

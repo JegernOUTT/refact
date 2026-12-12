@@ -228,9 +228,13 @@ impl Tool for ToolAgentSteer {
         let push = planner_delivery::parse_push_mode(args)?;
         let steer_message = priority.format_message(&message);
 
-        let (gcx, chat_facade) = {
+        let (gcx, chat_facade, planner) = {
             let ccx_lock = ccx.lock().await;
-            (ccx_lock.app.gcx.clone(), ccx_lock.app.chat.facade.clone())
+            (
+                ccx_lock.app.gcx.clone(),
+                ccx_lock.app.chat.facade.clone(),
+                ccx_lock.chat_id.clone(),
+            )
         };
 
         let board = storage::load_board(gcx.clone(), &task_id).await?;
@@ -252,6 +256,14 @@ impl Tool for ToolAgentSteer {
 
         let snapshot = chat_facade.session_snapshot(&agent_chat_id).await?;
         validate_agent_snapshot(&snapshot, &task_id, &card_id, card.assignee.as_deref())?;
+        let route = crate::chat::alias::task_route(
+            gcx.clone(),
+            &task_id,
+            "agent_steer",
+            (&planner, None),
+            (&agent_chat_id, card.assignee.as_deref()),
+        )
+        .await?;
         let session_state = snapshot.session_state;
         let compacted = if should_autocompact_before_steer(session_state, &snapshot.thread) {
             let session = gcx
@@ -304,6 +316,7 @@ impl Tool for ToolAgentSteer {
             "tools.agent_steer",
             true,
         );
+        steer_delivery.route = Some(route.clone());
         steer_delivery.supersede_key = Some(format!("agent_steer:{card_id}"));
         let report = planner_delivery::deliver_to_card(
             gcx.clone(),
@@ -334,7 +347,7 @@ impl Tool for ToolAgentSteer {
             receipt["prior_state"] = serde_json::json!(session_state.to_string());
         }
         let mut extra = serde_json::Map::new();
-        extra.insert("delivery_receipt".into(), receipt);
+        extra.insert("delivery_receipt".into(), route.receipt(receipt));
         Ok((
             false,
             vec![ContextEnum::ChatMessage(ChatMessage {
@@ -558,6 +571,7 @@ mod tests {
             is_name_generated: false,
             last_agents_summary_at: None,
             planner_session_state: None,
+            created_by: None,
         }
     }
 
@@ -738,6 +752,14 @@ mod tests {
         };
         assert_eq!(receipt["kind"], "agent_steer");
         assert_eq!(receipt["card_id"], "T-29");
+        assert_eq!(receipt["route"]["kind"], "agent_steer");
+        assert_eq!(receipt["route"]["from"]["chat_id"], "planner-chat");
+        assert_eq!(receipt["route"]["to"]["chat_id"], "agent-chat-1");
+        assert_eq!(receipt["to"], receipt["route"]["to"]);
+        assert_eq!(
+            mock.deliveries()[0].1.stamp_messages()[0].extra["route"],
+            receipt["route"]
+        );
         assert_eq!(receipt["outcome"], "queued");
         assert_eq!(receipt["reached"], true);
         assert_eq!(receipt["push"], "append");

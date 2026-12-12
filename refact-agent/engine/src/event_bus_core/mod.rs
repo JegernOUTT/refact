@@ -17,7 +17,9 @@ pub mod keyed;
 pub mod metadata;
 pub mod notifications;
 pub mod oauth_attempts;
+pub mod project_access;
 pub mod provider_quota;
+pub mod public_links;
 pub mod signals;
 pub mod task_access;
 

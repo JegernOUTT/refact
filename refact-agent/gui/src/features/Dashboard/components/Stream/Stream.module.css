@@ -196,6 +196,24 @@
   }
 }
 
+.authorStack {
+  display: inline-flex;
+  align-self: center;
+  align-items: center;
+  min-inline-size: var(--rf-avatar-xs);
+  overflow: hidden;
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+}
+
+.authorAvatar + .authorAvatar {
+  margin-inline-start: calc(-1 * var(--rf-space-1));
+}
+
+.authorCount {
+  margin-inline-start: var(--rf-space-1);
+}
+
 .titleCell {
   display: flex;
   align-items: center;

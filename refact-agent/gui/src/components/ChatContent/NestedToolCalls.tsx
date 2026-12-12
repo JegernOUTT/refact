@@ -72,6 +72,10 @@ import {
   PYTHON_NATIVE_RESULT_TOOLS,
   renderDedicatedToolCard,
 } from "./renderDedicatedToolCard";
+import {
+  nativeAgentDialog,
+  validNativeReceipt,
+} from "./AgentDialog/pythonAgentDialog";
 import styles from "./ToolCard/PythonTool.module.css";
 
 export const PythonCodeCallDetails = createContext(false);
@@ -79,8 +83,14 @@ export const PythonCodeCallDetails = createContext(false);
 /** Long lists keep the newest calls visible; earlier ones expand on demand. */
 const VISIBLE_CALLS = 20;
 
-function renderNativeCard({ native, seq }: PythonCallRecord) {
-  if (!native || !PYTHON_NATIVE_RESULT_TOOLS.has(native.name)) return null;
+function renderNativeCard(record: PythonCallRecord) {
+  const { native, seq } = record;
+  if (
+    !native ||
+    !PYTHON_NATIVE_RESULT_TOOLS.has(native.name) ||
+    !validNativeReceipt(record)
+  )
+    return null;
   const call: ToolCall = {
     id: native.tool_call_id,
     index: seq,
@@ -92,12 +102,13 @@ function renderNativeCard({ native, seq }: PythonCallRecord) {
     tool_call_id: native.tool_call_id,
     content: native.content,
     extra: native.extra ?? undefined,
-    tool_failed: native.tool_failed ?? undefined,
+    tool_failed: record.status !== "ok" || native.tool_failed === true,
   };
   return renderDedicatedToolCard({
     toolCall: call,
     index: seq,
     suppliedResult: result,
+    dialogInPreview: nativeAgentDialog(record) !== null,
   });
 }
 

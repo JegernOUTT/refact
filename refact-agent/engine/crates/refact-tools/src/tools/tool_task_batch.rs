@@ -225,6 +225,8 @@ struct BoardCreateBatchItem {
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 struct SpawnBatchResult {
+    #[serde(skip)]
+    receipt: Option<Value>,
     card_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_chat_id: Option<String>,
@@ -422,6 +424,7 @@ fn pre_dispatch_result(
         Err(_) => fallback_name.to_string(),
     };
     validation_error.map(|error| SpawnBatchResult {
+        receipt: None,
         card_id,
         agent_chat_id: None,
         execution_state: None,
@@ -1084,15 +1087,21 @@ impl Tool for ToolSpawnAgentsBatch {
                         }
                         receipt["agent_chat_id"]
                             .as_str()
-                            .map(str::to_owned)
+                            .map(|chat| {
+                                (
+                                    chat.to_owned(),
+                                    message.extra.get("delivery_receipt").cloned(),
+                                )
+                            })
                             .ok_or_else(|| {
                                 "Missing accepted worker identity; inspect the card".into()
                             })
                     });
                     match result {
-                        Ok(agent_chat_id) => (
+                        Ok((agent_chat_id, receipt)) => (
                             idx,
                             SpawnBatchResult {
+                                receipt,
                                 card_id,
                                 agent_chat_id: Some(agent_chat_id),
                                 execution_state: Some("queued"),
@@ -1103,6 +1112,7 @@ impl Tool for ToolSpawnAgentsBatch {
                         Err(error) => (
                             idx,
                             SpawnBatchResult {
+                                receipt: None,
                                 card_id,
                                 agent_chat_id: None,
                                 success: false,
@@ -1124,6 +1134,7 @@ impl Tool for ToolSpawnAgentsBatch {
                             .find(|idx| results[*idx].is_none())
                             .unwrap_or(0);
                         results[idx] = Some(SpawnBatchResult {
+                            receipt: None,
                             card_id: item_name(&raw_items[idx], idx),
                             agent_chat_id: None,
                             success: false,
@@ -1136,7 +1147,11 @@ impl Tool for ToolSpawnAgentsBatch {
         }
 
         let results: Vec<SpawnBatchResult> = results.into_iter().flatten().collect();
-        match schedule {
+        let receipts = results
+            .iter()
+            .filter_map(|row| row.receipt.clone())
+            .collect::<Vec<_>>();
+        let mut output = match schedule {
             None => batch_tool_message(tool_call_id, &results),
             Some(schedule) => batch_tool_message(
                 tool_call_id,
@@ -1148,7 +1163,18 @@ impl Tool for ToolSpawnAgentsBatch {
                     results,
                 },
             ),
+        }?;
+        if !receipts.is_empty() {
+            if let Some(ContextEnum::ChatMessage(message)) = output.1.first_mut() {
+                message.extra.insert(
+                    "delivery_receipts".into(),
+                    json!({
+                        "kind":"spawn_agents_batch", "cards":receipts,
+                    }),
+                );
+            }
         }
+        Ok(output)
     }
 
     fn tool_depends_on(&self) -> Vec<String> {
@@ -1583,6 +1609,7 @@ mod tests {
             is_name_generated: false,
             last_agents_summary_at: None,
             planner_session_state: None,
+            created_by: None,
         }
     }
 

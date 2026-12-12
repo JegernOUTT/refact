@@ -19,6 +19,8 @@ use crate::daemon::update_preview::{self, UpdateSource, UpdateTarget};
 use refact_self_update::runtime_selection::{RuntimeSelection, SelectionSpec};
 use crate::daemon::runtime_coordinator::{RevisionRequest, SelectRequest, StageKey};
 
+mod accounts;
+pub use accounts::AccountCommand;
 #[cfg(target_os = "linux")]
 mod uninstall;
 
@@ -39,6 +41,10 @@ const API_PATH_SEGMENT: &AsciiSet = &CONTROLS
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
+    Accounts {
+        command: AccountCommand,
+        json: bool,
+    },
     Runtime {
         command: RuntimeCommand,
         json: bool,
@@ -187,6 +193,9 @@ impl CliOptions {
             CliCommand::Runtime {
                 json, ..
             }
+            | CliCommand::Accounts {
+                json, ..
+            }
             | CliCommand::UpdateCheck {
                 json, ..
             } => *json,
@@ -319,6 +328,7 @@ pub fn parse_cli_args(args: &[std::ffi::OsString]) -> Result<CliOptions, String>
                 json: take_flag(&mut args, "--json")?,
             },
         },
+        "users" | "multi-user" => return accounts::parse(&subcommand, &args),
         "cron" => parse_cron(&mut args)?,
         "runtime" => parse_runtime(&mut args)?,
         "update" => parse_update_check(&mut args)?,
@@ -802,6 +812,10 @@ pub async fn run_with_io(
 
 async fn run_inner(options: CliOptions, out: &mut dyn Write) -> Result<i32, CliError> {
     match options.command {
+        CliCommand::Accounts {
+            command,
+            json,
+        } => accounts::run(command, json, out).await,
         CliCommand::UpdateEngine { source } => run_engine_update(source, out).await,
         CliCommand::UpdateCheck { target, source, json: json_output } => {
             let candidate = update_preview::inspect(source).await.map_err(CliError::runtime)?;
@@ -2363,13 +2377,15 @@ pub fn runtime_help_text() -> &'static str {
 }
 
 pub fn usage_text() -> &'static str {
-    "refact <SUBCOMMAND> [OPTIONS]\n\nSUBCOMMANDS:\n    --background [--json]\n    --status [--json]\n    --set-host=<IP> [--json]\n    ps [--json]\n    projects [--json] [open <path>|pin <id|path>|unpin <id|path>|forget <id|path>]\n    cron [--json] <list|add|run|rm|pause|resume> [--project <id|path>]\n    restart [--json] (--daemon|<id|path>)\n    stop [--json] (--daemon|<id|path>)\n    logs [--json] [-f] [--daemon|<id|path>]\n    events [--json] [-f] [--kind <kind>]\n    status [--json]\n    doctor [--json]\n    version [--json]\n    runtime <status|select|resolve|stage|plan> [--json]"
+    "refact <SUBCOMMAND> [OPTIONS]\n\nSUBCOMMANDS:\n    --background [--json]\n    --status [--json]\n    --set-host=<IP> [--json]\n    ps [--json]\n    users <list|reset-password <name> --password-stdin|remove <name>> [--json]\n    multi-user <on|off|status> [--json]\n    projects [--json] [open <path>|pin <id|path>|unpin <id|path>|forget <id|path>]\n    cron [--json] <list|add|run|rm|pause|resume> [--project <id|path>]\n    restart [--json] (--daemon|<id|path>)\n    stop [--json] (--daemon|<id|path>)\n    logs [--json] [-f] [--daemon|<id|path>]\n    events [--json] [-f] [--kind <kind>]\n    status [--json]\n    doctor [--json]\n    version [--json]\n    runtime <status|select|resolve|stage|plan> [--json]"
 }
 
 pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
     match subcommand {
         "--background" => Some("refact --background [--json]\n\nStart the current folder under the daemon and print its project UI URL."),
         "--set-host" => Some("refact --set-host=<IP> [--json]\n\nChange the daemon HTTP bind and reopen its active project workers. LAN access requires daemon authentication."),
+        "users" => Some(accounts::USERS_HELP),
+        "multi-user" => Some(accounts::MODE_HELP),
         "runtime" => Some(runtime_help_text()),
         "update" => Some("refact update engine <version|local-build-path>\nrefact update <daemon|engine|all> <version|local-build-path> --check [--json]\n\nEngine installation uses the running local daemon and requires interactive approval and stopped project workers. With --check, only report candidate metadata; no executable is downloaded or installed."),
         "ps" => Some("refact ps [--json]\n\nList daemon workers."),
@@ -3394,6 +3410,89 @@ mod tests {
                 .contains("daemon not running"));
             assert!(!crate::daemon::paths::daemon_json_path().exists());
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(daemon)]
+    async fn account_commands_use_local_files_and_do_not_trust_a_generated_daemon_token() {
+        use crate::daemon::paths;
+        use refact_auth_core::{AccountStore, MultiUserMode};
+
+        let cache = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::set_basic(cache.path(), config.path());
+        let dir = cache.path().join("daemon");
+        assert_eq!(
+            paths::multiuser_config_path().unwrap(),
+            dir.join("multiuser.json")
+        );
+        assert_eq!(paths::daemon_config_path(), dir.join("daemon.yaml"));
+        assert_eq!(paths::daemon_json_path(), dir.join("daemon.json"));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let status = runtime_args(&["multi-user", "status"]).unwrap();
+        assert_eq!(run_with_io(status, &mut stdout, &mut stderr).await, 0);
+        assert_eq!(
+            stdout.as_slice(),
+            b"Multi-user mode: off (not initialized)\n"
+        );
+        assert!(stderr.is_empty());
+        assert!(!dir.exists());
+
+        std::fs::create_dir(&dir).unwrap();
+        let store = AccountStore::new(paths::multiuser_config_path().unwrap()).unwrap();
+        store
+            .bootstrap_first_admin("Alice", "fixture passphrase")
+            .unwrap();
+        stdout.clear();
+        let list = runtime_args(&["users", "list"]).unwrap();
+        assert_eq!(run_with_io(list, &mut stdout, &mut stderr).await, 0);
+        assert_eq!(stdout.as_slice(), b"USERNAME\tROLE\nAlice\tadmin (owner)\n");
+        assert!(stderr.is_empty());
+        assert!(!paths::daemon_json_path().exists());
+
+        let mut info = daemon_info(8488);
+        info.bind = "0.0.0.0".into();
+        let off = runtime_args(&["multi-user", "off", "--json"]).unwrap();
+        let changed_basic =
+            "bind: 0.0.0.0\nauth: {enabled: true, username: alice, password: fixture}";
+        let explicit_token = "bind: 0.0.0.0\nauth: {enabled: true, token: different-token}";
+        for (yaml, started_at) in [
+            ("bind: 127.0.0.1", u64::MAX),
+            ("bind: 0.0.0.0\nauth: {enabled: true}", u64::MAX),
+            (changed_basic, 0),
+            (explicit_token, u64::MAX),
+        ] {
+            info.started_at_ms = started_at;
+            std::fs::write(paths::daemon_config_path(), yaml).unwrap();
+            std::fs::write(
+                paths::daemon_json_path(),
+                serde_json::to_vec(&info).unwrap(),
+            )
+            .unwrap();
+            stdout.clear();
+            assert_eq!(run_with_io(off.clone(), &mut stdout, &mut stderr).await, 1);
+            assert!(stderr.is_empty());
+            let error: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(error["ok"], false);
+            assert_eq!(error["exit_code"], 1);
+            assert!(!error.to_string().contains("different-token"));
+            assert_eq!(store.state().unwrap().mode(), MultiUserMode::On);
+        }
+        info.auth_token = Some("different-token".into());
+        std::fs::write(
+            paths::daemon_json_path(),
+            serde_json::to_vec(&info).unwrap(),
+        )
+        .unwrap();
+        stdout.clear();
+        assert_eq!(run_with_io(off, &mut stdout, &mut stderr).await, 0);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap(),
+            json!({"mode": "off"})
+        );
+        assert!(stderr.is_empty());
+        assert_eq!(store.state().unwrap().mode(), MultiUserMode::Off);
     }
 
     #[tokio::test]

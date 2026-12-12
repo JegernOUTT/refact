@@ -38,6 +38,10 @@ export interface SchedulerPage {
   taskId?: string;
 }
 
+export interface UsersPage {
+  name: "users";
+}
+
 export interface KnowledgeGraphPage {
   name: "knowledge graph";
 }
@@ -152,6 +156,7 @@ export type Page =
   | TaskWorkspacePage
   | TaskAgentPage
   | SchedulerPage
+  | UsersPage
   | KnowledgeGraphPage
   | CodeIntelPage
   | CustomizationPage

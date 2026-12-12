@@ -25,7 +25,7 @@ use crate::chat::internal_roles::{event, EventSubkind};
 use crate::ext::hooks::HookEvent;
 use crate::global_context::GlobalContext;
 use crate::subchat::{
-    RunnerLeaseGuard, SubchatConfig, SubchatProgress, SubchatResult,
+    BackgroundResultBoundary, RunnerLeaseGuard, SubchatConfig, SubchatProgress, SubchatResult,
     resolve_subchat_config_with_parent_in_scope,
 };
 use crate::worktrees::service::WorktreeService;
@@ -990,7 +990,7 @@ async fn spawn_background_agent_body(
         guard.bind_child(&child_chat_id)?;
     }
     crate::coordination::causal::record_spawn(&app, &req.parent_chat_id, &child_chat_id).await;
-    let (prepared, launch_payload) = prepare_launch_for_parent_run(
+    let (prepared, _) = prepare_launch_for_parent_run(
         &app,
         &req,
         &child_chat_id,
@@ -999,7 +999,6 @@ async fn spawn_background_agent_body(
     )
     .await?;
     validate_launch_parent(&app, &req.parent_chat_id, &prepared).await?;
-    let launch_digest = launch_digest(&launch_payload);
     let (send, receive) = oneshot::channel();
     let (start_send, start_receive) = oneshot::channel();
     let executions = app.agent_executions.clone();
@@ -1013,8 +1012,6 @@ async fn spawn_background_agent_body(
                 app,
                 req,
                 prepared,
-                launch_payload,
-                launch_digest,
                 project_root,
                 child_uuid,
                 child_chat_id,
@@ -1046,8 +1043,6 @@ async fn accept_prepared_launch(
     app: AppState,
     req: SpawnRequest,
     prepared: PreparedLaunch,
-    launch_payload: refact_agents_core::storage::AcceptedLaunchPayload,
-    launch_digest: String,
     project_root: PathBuf,
     child_uuid: Uuid,
     child_chat_id: String,
@@ -1058,8 +1053,6 @@ async fn accept_prepared_launch(
         app,
         req,
         prepared,
-        launch_payload,
-        launch_digest,
         project_root,
         child_uuid,
         child_chat_id,
@@ -1073,9 +1066,7 @@ async fn accept_prepared_launch(
 async fn accept_prepared_launch_body(
     app: AppState,
     req: SpawnRequest,
-    prepared: PreparedLaunch,
-    launch_payload: refact_agents_core::storage::AcceptedLaunchPayload,
-    launch_digest: String,
+    mut prepared: PreparedLaunch,
     project_root: PathBuf,
     child_uuid: Uuid,
     child_chat_id: String,
@@ -1154,6 +1145,48 @@ async fn accept_prepared_launch_body(
             return Err(error);
         }
     }
+    let routed = async {
+        let parent_agent = app
+            .agents
+            .find_agent_id_by_child_chat_id(&req.parent_chat_id)
+            .await;
+        let route = crate::chat::alias::route(
+            &project_root,
+            "subagent_brief",
+            (&req.parent_chat_id, parent_agent.as_deref()),
+            (&child_chat_id, Some(&agent_id)),
+        )
+        .await?;
+        // An inherited context can contain an earlier child's startup notice.
+        let brief = prepared
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| {
+                message
+                    .extra
+                    .get("event")
+                    .and_then(|event| event["source"].as_str())
+                    == Some(crate::agents::push::NOTICE_SPAWN)
+            })
+            .ok_or("child startup notice missing")?;
+        route.stamp(brief);
+        let limits = crate::runtime_settings::coordination_for_project(&project_root).await?;
+        let payload = refact_agents_core::storage::AcceptedLaunchPayload::serialize(
+            &prepared,
+            limits.launch_context_bytes,
+        )?;
+        Ok::<_, String>((route, payload))
+    }
+    .await;
+    let (route, launch_payload) = match routed {
+        Ok(routed) => routed,
+        Err(error) => {
+            launch_intent.settle().await;
+            let _ = app.agents.mark_failed(&agent_id, error.clone()).await;
+            return Err(error);
+        }
+    };
     if launch_stopping(&app) || abort_flag.load(Ordering::Acquire) {
         launch_intent.settle().await;
         app.agents
@@ -1228,10 +1261,11 @@ async fn accept_prepared_launch_body(
     )
     .await;
     let handle = SpawnHandle {
+        route,
         agent_id: agent_id.clone(),
         child_chat_id: child_chat_id.clone(),
         launch_revision: prepared.revision,
-        launch_digest,
+        launch_digest: launch_digest(&launch_payload),
         worktree_branch: None,
         auto_merge: match req.worktree_mode {
             SpawnWorktreeMode::Isolated {
@@ -2171,17 +2205,14 @@ mod accepted_launch_tests {
         let child_uuid = Uuid::new_v4();
         let child = format!("subchat-{child_uuid}");
         let root = workspace.path().canonicalize().unwrap();
-        let (prepared, payload) = prepare_launch(&app, &req, &child, root.clone())
+        let (prepared, _) = prepare_launch(&app, &req, &child, root.clone())
             .await
             .unwrap();
-        let digest = launch_digest(&payload);
         let (send, receive) = oneshot::channel();
         let handle = accept_prepared_launch(
             app.clone(),
             req,
             prepared,
-            payload,
-            digest,
             root,
             child_uuid,
             child.clone(),
@@ -2269,13 +2300,13 @@ mod accepted_launch_tests {
         let root = workspace.path().canonicalize().unwrap();
         let child_uuid = Uuid::new_v4();
         let child = format!("subchat-{child_uuid}");
-        let (prepared, payload) = prepare_launch(&app, &req, &child, root.clone())
+        let (prepared, _) = prepare_launch(&app, &req, &child, root.clone())
             .await
             .unwrap();
         assert!(prepared.parent_run.is_some());
         let late_uuid = Uuid::new_v4();
         let late_child = format!("subchat-{late_uuid}");
-        let (late, late_payload) = prepare_launch(&app, &req, &late_child, root.clone())
+        let (late, _) = prepare_launch(&app, &req, &late_child, root.clone())
             .await
             .unwrap();
         let dispatched = Arc::new(AtomicBool::new(false));
@@ -2285,13 +2316,10 @@ mod accepted_launch_tests {
             Box::pin(async { Err("cancelled child dispatched".into()) })
         }));
         let (send, receive) = oneshot::channel();
-        let digest = launch_digest(&payload);
         let handle = accept_prepared_launch(
             app.clone(),
             req.clone(),
             prepared,
-            payload,
-            digest,
             root.clone(),
             child_uuid,
             child.clone(),
@@ -2326,13 +2354,10 @@ mod accepted_launch_tests {
             crate::agents::types::BgAgentStatus::Cancelled
         );
         let (_, late_receive) = oneshot::channel();
-        let late_digest = launch_digest(&late_payload);
         let rejected = accept_prepared_launch(
             app.clone(),
             req,
             late,
-            late_payload,
-            late_digest,
             root,
             late_uuid,
             late_child.clone(),
@@ -2417,18 +2442,15 @@ mod accepted_launch_tests {
         let child_uuid = Uuid::new_v4();
         let child = format!("subchat-{child_uuid}");
         let root = workspace.path().canonicalize().unwrap();
-        let (prepared, payload) = prepare_launch(&app, &req, &child, root.clone())
+        let (prepared, _) = prepare_launch(&app, &req, &child, root.clone())
             .await
             .unwrap();
-        let digest = launch_digest(&payload);
         let (send, receive) = oneshot::channel();
         drop(send);
         let handle = accept_prepared_launch(
             app.clone(),
             req,
             prepared,
-            payload,
-            digest,
             root,
             child_uuid,
             child.clone(),
@@ -2490,7 +2512,7 @@ mod accepted_launch_tests {
             context_messages: Vec::new(),
             parent_instructions: Some("PARENT OVERRIDE ONLY IN STARTUP".into()),
         });
-        let (prepared, payload) = prepare_launch(&app, &req, &child_id, root.clone())
+        let (prepared, _) = prepare_launch(&app, &req, &child_id, root.clone())
             .await
             .unwrap();
         assert!(prepared.config.tools.allows_tool("python"));
@@ -2498,13 +2520,10 @@ mod accepted_launch_tests {
         assert!(prepared.messages.iter().all(|message| message.role != "system"));
 
         let (start, accepted) = oneshot::channel();
-        let digest = launch_digest(&payload);
         let handle = accept_prepared_launch(
             app.clone(),
             req,
             prepared,
-            payload,
-            digest,
             root.clone(),
             child_uuid,
             child_id.clone(),
@@ -2534,6 +2553,34 @@ mod accepted_launch_tests {
             completed.error
         );
         assert_eq!(completed.result_summary.as_deref(), Some(answer));
+        let child = app.chat.sessions.read().await[&child_id].clone();
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &child).await;
+        let saved = crate::chat::trajectories::load_trajectory_for_chat(gcx.clone(), &child_id)
+            .await
+            .unwrap();
+        let brief = saved
+            .messages
+            .iter()
+            .find(|message| {
+                message
+                    .extra
+                    .get("route")
+                    .is_some_and(|route| route["kind"] == "subagent_brief")
+            })
+            .expect("current child startup route is persisted");
+        let last = saved.messages.last().unwrap();
+        assert_eq!(last.role, "assistant");
+        assert_eq!(last.content.content_text_only(), answer);
+        let receipt = &last.extra["delivery_receipt"];
+        assert_eq!(receipt["kind"], "subagent_finished");
+        assert_eq!(receipt["outcome"], "recorded");
+        assert_eq!(receipt["route"]["from"]["chat_id"], child_id);
+        assert_eq!(receipt["route"]["from"]["agent_id"], completed.agent_id);
+        assert_eq!(receipt["route"]["status"], "completed");
+        assert_eq!(receipt["to"]["chat_id"], parent_id);
+        assert_eq!(receipt["to"], receipt["route"]["to"]);
+        assert_eq!(receipt["to"], brief.extra["route"]["from"]);
+        assert_eq!(receipt["route"]["from"], brief.extra["route"]["to"]);
         assert_eq!(requests.len(), 1);
         let tool_names: Vec<_> = requests[0]
             .tools
@@ -2578,6 +2625,367 @@ mod accepted_launch_tests {
         assert!(guidance.contains(&format!("refact://artifact/{child_id}/")));
         assert!(!guidance.contains("refact://artifact/subchat-artifacts-parent/"));
         assert!(!guidance.contains(ARTIFACTS_INSTRUCTIONS_MARKER));
+    }
+
+    async fn accepted_deliverable_launch(
+        parent_id: &str,
+    ) -> (
+        AppState,
+        tempfile::TempDir,
+        SpawnHandle,
+        oneshot::Sender<()>,
+    ) {
+        let (gcx, app, parent, workspace) =
+            super::super::tests::app_with_parent_session(parent_id).await;
+        let caps = {
+            let state = gcx.caps_state.read().await;
+            let mut caps = state.caps.as_ref().unwrap().as_ref().clone();
+            let model = Arc::make_mut(caps.chat_models.get_mut("model").unwrap());
+            model.base.n_ctx = 32_768;
+            model.base.tokenizer = "fake".into();
+            Arc::new(caps)
+        };
+        let now = chrono::Utc::now().timestamp() as u64;
+        crate::global_context::tests::install_stamped_caps(&gcx, caps, now).await;
+        let mut thread = parent.lock().await.thread.clone();
+        thread.mode = "agent".into();
+        let mut req = super::super::tests::subagent_spawn_request(parent_id, "base.txt");
+        req.max_steps = 10;
+        req.notify_parent = NotifyParent::Silent;
+        req.tools = Some(vec![]);
+        req.parent_inherited_launch = Some(ParentInheritedLaunch {
+            thread,
+            context_messages: vec![],
+            parent_instructions: None,
+        });
+        req.deliverable = Some(refact_chat_api::DeliverableContract {
+            required_sections: vec!["Evidence".into()],
+            ..Default::default()
+        });
+        let root = dunce::canonicalize(workspace.path()).unwrap();
+        let uuid = Uuid::new_v4();
+        let chat = format!("subchat-{uuid}");
+        let (prepared, _) = prepare_launch(&app, &req, &chat, root.clone())
+            .await
+            .unwrap();
+        let (start, accepted) = oneshot::channel();
+        let handle = accept_prepared_launch(app.clone(), req, prepared, root, uuid, chat, accepted)
+            .await
+            .unwrap();
+        (app, workspace, handle, start)
+    }
+
+    fn gate_deliverable_replies(
+        chat_id: &str,
+        draft: &str,
+        corrected: &str,
+    ) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let responses = [draft, corrected]
+            .into_iter()
+            .map(|text| {
+                Ok(crate::chat::stream_core::ChoiceFinal {
+                    content: text.into(),
+                    reasoning: "Preserve this reasoning.".into(),
+                    finish_reason: Some("stop".into()),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        crate::subchat::install_model_fixture_replies(chat_id, responses, None, Some(gate.clone()));
+        gate
+    }
+
+    async fn wait_for_deliverable_request(chat_id: &str, number: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while crate::subchat::model_fixture_requests(chat_id).len() < number
+                || crate::subchat::model_fixture_concurrency(chat_id).0 != 1
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("provider did not enter request {number} for {chat_id}"));
+    }
+
+    fn outgoing_results(messages: &[ChatMessage]) -> Vec<&ChatMessage> {
+        messages
+            .iter()
+            .filter(|message| {
+                message
+                    .extra
+                    .get("delivery_receipt")
+                    .is_some_and(|receipt| receipt["kind"] == "subagent_finished")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(test_runner)]
+    async fn corrected_background_launch_and_resume_record_only_committed_results() {
+        use refact_chat_api::{ChatEvent, EventEnvelope};
+        use crate::chat::trajectories::{load_trajectory_for_chat, wait_live_writer_for_test};
+
+        let parent = "corrected-result-parent";
+        let (app, _workspace, handle, start) = accepted_deliverable_launch(parent).await;
+        let chat = handle.child_chat_id.clone();
+        let draft = "Draft without the required section.";
+        let first = "# Evidence\nFirst completed answer.";
+        let gate = gate_deliverable_replies(&chat, draft, first);
+        start.send(()).unwrap();
+        wait_for_deliverable_request(&chat, 1).await;
+        let child = app.chat.sessions.committed_session(&chat).unwrap();
+        let mut events = child.lock().await.event_tx.subscribe();
+        gate.add_permits(1);
+        wait_for_deliverable_request(&chat, 2).await;
+        let requests = crate::subchat::model_fixture_requests(&chat);
+        assert!(requests[1].messages.iter().any(|message| {
+            message.role == "assistant" && message.content.content_text_only() == draft
+        }));
+        assert!(requests[1].messages.iter().any(|message| {
+            message.role == "user"
+                && message
+                    .content
+                    .content_text_only()
+                    .contains("# Deliverable correction 1 of ")
+        }));
+        assert!(outgoing_results(&child.lock().await.messages).is_empty());
+        gate.add_permits(1);
+        let completed = super::super::spawn_lifecycle_tests::await_completion(handle).await;
+        assert_eq!(
+            completed.status,
+            crate::agents::types::BgAgentStatus::Completed,
+            "{:?}",
+            completed.error
+        );
+        assert_eq!(completed.result_summary.as_deref(), Some(first));
+        assert!(completed
+            .deliverable_status
+            .as_ref()
+            .unwrap()
+            .met_after_correction());
+
+        let mut original = None;
+        let mut saw_result = false;
+        loop {
+            let event = match events.try_recv() {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                Err(error) => panic!("lost live child events: {error}"),
+            };
+            let envelope: EventEnvelope = serde_json::from_str(event.as_str()).unwrap();
+            if let ChatEvent::Snapshot {
+                messages, ..
+            } = envelope.event
+            {
+                if original.is_none() {
+                    original = messages
+                        .iter()
+                        .find(|message| {
+                            message.role == "assistant"
+                                && message.content.content_text_only() == draft
+                        })
+                        .map(|message| serde_json::to_value(message).unwrap());
+                }
+                let results = outgoing_results(&messages);
+                if !results.is_empty() {
+                    assert_eq!(results.len(), 1);
+                    assert_eq!(results[0].content.content_text_only(), first);
+                    saw_result = true;
+                }
+            }
+        }
+        assert!(
+            saw_result,
+            "the live thread must publish the committed receipt"
+        );
+        let original = original.expect("the original draft was visible before correction");
+        wait_live_writer_for_test(&app, &child).await;
+        let saved = load_trajectory_for_chat(app.gcx.clone(), &chat)
+            .await
+            .unwrap();
+        let results = outgoing_results(&saved.messages);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].content.content_text_only(), first);
+        let receipt = &results[0].extra["delivery_receipt"];
+        assert_eq!(receipt["route"]["from"]["agent_id"], completed.agent_id);
+        assert_eq!(receipt["to"]["chat_id"], parent);
+        let first_result = serde_json::to_value(results[0]).unwrap();
+        let saved_draft = saved
+            .messages
+            .iter()
+            .find(|message| {
+                message.role == "assistant" && message.content.content_text_only() == draft
+            })
+            .unwrap();
+        assert_eq!(serde_json::to_value(saved_draft).unwrap(), original);
+
+        let resumed_draft = "Another draft without the required section.";
+        let second = "# Evidence\nSecond completed answer.";
+        let gate = gate_deliverable_replies(&chat, resumed_draft, second);
+        // The original launch releases its ownership before sending completion.
+        let before = app.agents.get_any(&completed.agent_id).await.unwrap();
+        let queued = resume_agent(
+            app.clone(),
+            parent,
+            &completed.agent_id,
+            None,
+            before.change_seq,
+            Some("Continue and post updated evidence.".into()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(queued.run_generation, completed.run_generation + 1);
+        gate.add_permits(1);
+        wait_for_deliverable_request(&chat, 2).await;
+        {
+            let live = child.lock().await;
+            let results = outgoing_results(&live.messages);
+            assert_eq!(results.len(), 1);
+            assert_eq!(serde_json::to_value(results[0]).unwrap(), first_result);
+        }
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while app.agent_executions.task_active(&chat) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("resumed execution did not release the child");
+        let completed = app.agents.get_any(&completed.agent_id).await.unwrap();
+        assert_eq!(
+            completed.status,
+            crate::agents::types::BgAgentStatus::Completed,
+            "{:?}",
+            completed.error
+        );
+        assert_eq!(completed.result_summary.as_deref(), Some(second));
+        assert!(completed
+            .deliverable_status
+            .as_ref()
+            .unwrap()
+            .met_after_correction());
+        wait_live_writer_for_test(&app, &child).await;
+        let replay = load_trajectory_for_chat(app.gcx.clone(), &chat)
+            .await
+            .unwrap();
+        let results = outgoing_results(&replay.messages);
+        assert_eq!(results.len(), 2);
+        assert_eq!(serde_json::to_value(results[0]).unwrap(), first_result);
+        assert_eq!(results[1].content.content_text_only(), second);
+        assert!(replay.messages.iter().any(|message| {
+            message.role == "assistant"
+                && message.content.content_text_only() == resumed_draft
+                && !message.extra.contains_key("delivery_receipt")
+        }));
+        assert_eq!(crate::subchat::model_fixture_requests(&chat).len(), 2);
+        crate::subchat::remove_model_fixture(&chat);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(test_runner)]
+    async fn failed_correction_records_only_the_committed_fallback_result() {
+        use crate::chat::trajectories::{load_trajectory_for_chat, wait_live_writer_for_test};
+
+        let parent = "failed-correction-parent";
+        let (app, _workspace, handle, start) = accepted_deliverable_launch(parent).await;
+        let chat = handle.child_chat_id.clone();
+        let draft = "Partial result without the required section.";
+        let failure = "provider rejected the correction request";
+        crate::subchat::install_model_fixture_replies(
+            &chat,
+            vec![
+                Ok(crate::chat::stream_core::ChoiceFinal {
+                    content: draft.into(),
+                    finish_reason: Some("stop".into()),
+                    ..Default::default()
+                }),
+                Err(failure.into()),
+            ],
+            None,
+            None,
+        );
+        start.send(()).unwrap();
+        let completed = super::super::spawn_lifecycle_tests::await_completion(handle).await;
+        let requests = crate::subchat::model_fixture_requests(&chat);
+        crate::subchat::remove_model_fixture(&chat);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].messages.iter().any(|message| {
+            message.role == "user"
+                && message
+                    .content
+                    .content_text_only()
+                    .contains("# Deliverable correction 1 of ")
+        }));
+        assert_eq!(
+            completed.status,
+            crate::agents::types::BgAgentStatus::Completed
+        );
+        assert_eq!(completed.result_summary.as_deref(), Some(draft));
+        assert!(completed.deliverable_status.unwrap().corrections_exhausted);
+        let child = app.chat.sessions.committed_session(&chat).unwrap();
+        let live = child.lock().await.messages.clone();
+        wait_live_writer_for_test(&app, &child).await;
+        let saved = load_trajectory_for_chat(app.gcx.clone(), &chat)
+            .await
+            .unwrap();
+        for messages in [&live, &saved.messages] {
+            assert!(messages
+                .iter()
+                .any(|row| row.content.content_text_only().contains(failure)));
+            let results = outgoing_results(messages);
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].content.content_text_only(), draft);
+            assert_eq!(
+                results[0].extra["delivery_receipt"]["to"]["chat_id"],
+                parent
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(test_runner)]
+    async fn cancelled_background_correction_records_no_result() {
+        use crate::chat::trajectories::{load_trajectory_for_chat, wait_live_writer_for_test};
+
+        let parent = "cancelled-correction-parent";
+        let (app, _workspace, handle, start) = accepted_deliverable_launch(parent).await;
+        let chat = handle.child_chat_id.clone();
+        let draft = "Unaccepted draft.";
+        let gate = gate_deliverable_replies(&chat, draft, "# Evidence\nThis must not land.");
+        start.send(()).unwrap();
+        gate.add_permits(1);
+        wait_for_deliverable_request(&chat, 2).await;
+        let cancelled = app
+            .agents
+            .cancel(
+                parent,
+                &handle.agent_id,
+                Some("cancel during correction".into()),
+            )
+            .await
+            .unwrap();
+        let finished = super::super::spawn_lifecycle_tests::await_completion(handle).await;
+        assert_eq!(
+            finished.status,
+            crate::agents::types::BgAgentStatus::Cancelled
+        );
+        assert_eq!(finished.error, cancelled.error);
+        let child = app.chat.sessions.committed_session(&chat).unwrap();
+        wait_live_writer_for_test(&app, &child).await;
+        let saved = load_trajectory_for_chat(app.gcx.clone(), &chat)
+            .await
+            .unwrap();
+        let assistant_text = saved
+            .messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .map(|message| message.content.content_text_only())
+            .collect::<Vec<_>>();
+        assert_eq!(assistant_text, vec![draft]);
+        assert!(outgoing_results(&saved.messages).is_empty());
+        crate::subchat::remove_model_fixture(&chat);
     }
 
     #[tokio::test]
@@ -3404,7 +3812,7 @@ async fn resume_agent_for_parent_run_body(
         abort.clone(),
         notify.clone(),
         settle_panicked_resume(panicked, async move {
-            // Owned from acceptance; released before the record is settled.
+            // Owned from acceptance, including any correction in this generation.
             let mut runner_guard = lease;
             if !wait_for_acceptance(start_receive, &abort, &notify).await {
                 release_ownership(&app, &agent_id, &child_chat_id, &mut runner_guard).await;
@@ -3767,8 +4175,8 @@ async fn resume_agent_for_parent_run_body(
                     if abort.load(Ordering::Acquire) || launch_stopping(&app) {
                         Err("Aborted before resumed execution".into())
                     } else {
-                        run_background_subchat_with_lease(
-                            app.gcx.clone(), messages, config, runner_guard.take(),
+                        run_background_subchat(
+                            app.gcx.clone(), messages, config, runner_guard.take(), None,
                         ).await
                     }
                 }
@@ -3783,36 +4191,43 @@ async fn resume_agent_for_parent_run_body(
             edited.sort();
             edited.dedup();
             let terminal = match result {
-                Ok(result) if result.aborted || abort.load(Ordering::Relaxed) => {
+                Ok((result, boundary)) if result.aborted || abort.load(Ordering::Acquire) => {
+                    if let Some(boundary) = boundary {
+                        boundary.finish(&app, None).await;
+                    }
                     app.agents
                         .mark_cancelled(&agent_id, Some("Aborted".into()))
                         .await
                 }
-                Ok(mut result) => {
+                Ok((mut result, mut boundary)) => {
                     let mut result_summary = final_assistant_text(&result.messages);
                     let deliverable_status = deliverable_status_with_corrections(
                         &app,
                         &agent_id,
                         &run_config,
                         &mut result,
+                        &mut boundary,
                         &mut result_summary,
                     )
                     .await;
                     let handoff = handoff_report_for(&app, &agent_id, &result_summary).await;
-                    app.agents
-                        .mark_completed(
-                            &agent_id,
-                            AgentCompletion {
-                                result_summary,
-                                edited_files: edited,
-                                diff_summary: diff.or(old.diff_summary),
-                                conflict_summary: conflicts.or(old.conflict_summary),
-                                child_chat_id: Some(child_chat_id.clone()),
-                                deliverable_status,
-                                handoff,
-                            },
-                        )
-                        .await
+                    settle_background_completion(
+                        &app,
+                        &agent_id,
+                        &run_config,
+                        result.aborted,
+                        boundary,
+                        AgentCompletion {
+                            result_summary,
+                            edited_files: edited,
+                            diff_summary: diff.or(old.diff_summary),
+                            conflict_summary: conflicts.or(old.conflict_summary),
+                            child_chat_id: Some(child_chat_id.clone()),
+                            deliverable_status,
+                            handoff,
+                        },
+                    )
+                    .await
                 }
                 Err(error) if error.starts_with("Aborted") || abort.load(Ordering::Relaxed) => {
                     app.agents.mark_cancelled(&agent_id, Some(error)).await
@@ -4662,11 +5077,11 @@ async fn run_spawned_agent_body(
                 biased;
                 _ = cancellation.cancelled() => Err("Aborted: native owner cancelled".into()),
                 _ = app.gcx.shutdown.cancelled() => Err("Aborted: engine shutdown".into()),
-                result = guard.run(&child_chat_id, run_background_subchat(app.gcx.clone(), messages, config)) => result,
+                result = guard.run(&child_chat_id, run_background_subchat(app.gcx.clone(), messages, config, None, None)) => result,
             }
         }
     } else {
-        run_background_subchat(app.gcx.clone(), messages, config).await
+        run_background_subchat(app.gcx.clone(), messages, config, None, None).await
     };
     drop(native_owner);
     progress_task.finish().await;
@@ -4674,38 +5089,45 @@ async fn run_spawned_agent_body(
         crate::subchat::finish_stateful_subchat_session(&app, &child_chat_id, &run_config).await;
     }
     let final_record = match result {
-        Ok(result) if result.aborted || abort_flag.load(Ordering::Relaxed) => {
+        Ok((result, boundary)) if result.aborted || abort_flag.load(Ordering::Acquire) => {
+            if let Some(boundary) = boundary {
+                boundary.finish(&app, None).await;
+            }
             app.agents
                 .mark_cancelled(&agent_id, Some("Aborted".into()))
                 .await
         }
-        Ok(mut result) => {
+        Ok((mut result, mut boundary)) => {
             let mut result_summary = final_assistant_text(&result.messages);
             let deliverable_status = deliverable_status_with_corrections(
                 &app,
                 &agent_id,
                 &run_config,
                 &mut result,
+                &mut boundary,
                 &mut result_summary,
             )
             .await;
             let handoff = handoff_report_for(&app, &agent_id, &result_summary).await;
             let (edited_files, diff_summary, conflict_summary) =
                 collect_workspace_changes(scope_worktree, &dirty_baseline, &req.target_files).await;
-            app.agents
-                .mark_completed(
-                    &agent_id,
-                    AgentCompletion {
-                        result_summary,
-                        edited_files,
-                        diff_summary,
-                        conflict_summary,
-                        child_chat_id: Some(child_chat_id),
-                        deliverable_status,
-                        handoff,
-                    },
-                )
-                .await
+            settle_background_completion(
+                &app,
+                &agent_id,
+                &run_config,
+                result.aborted,
+                boundary,
+                AgentCompletion {
+                    result_summary,
+                    edited_files,
+                    diff_summary,
+                    conflict_summary,
+                    child_chat_id: Some(child_chat_id),
+                    deliverable_status,
+                    handoff,
+                },
+            )
+            .await
         }
         Err(error) if error == "Aborted" || error.starts_with("Aborted") => {
             app.agents.mark_cancelled(&agent_id, Some(error)).await
@@ -4756,19 +5178,16 @@ async fn run_background_subchat(
     gcx: Arc<GlobalContext>,
     messages: Vec<ChatMessage>,
     config: SubchatConfig,
-) -> Result<SubchatResult, String> {
-    run_background_subchat_with_lease(gcx, messages, config, None).await
-}
-
-async fn run_background_subchat_with_lease(
-    gcx: Arc<GlobalContext>,
-    messages: Vec<ChatMessage>,
-    config: SubchatConfig,
     runner_guard: Option<RunnerLeaseGuard>,
-) -> Result<SubchatResult, String> {
+    correction: Option<&mut BackgroundResultBoundary>,
+) -> Result<(SubchatResult, Option<BackgroundResultBoundary>), String> {
     use futures::FutureExt;
-    std::panic::AssertUnwindSafe(run_background_subchat_inner(gcx, messages, config, runner_guard))
-        .catch_unwind().await.unwrap_or_else(|_| Err("child runner panicked; saved completed boundaries remain available for explicit resume".into()))
+    std::panic::AssertUnwindSafe(run_background_subchat_inner(
+        gcx, messages, config, runner_guard, correction,
+    ))
+    .catch_unwind()
+    .await
+    .unwrap_or_else(|_| Err("child runner panicked; saved completed boundaries remain available for explicit resume".into()))
 }
 
 async fn run_background_subchat_inner(
@@ -4776,7 +5195,8 @@ async fn run_background_subchat_inner(
     messages: Vec<ChatMessage>,
     config: SubchatConfig,
     runner_guard: Option<RunnerLeaseGuard>,
-) -> Result<SubchatResult, String> {
+    correction: Option<&mut BackgroundResultBoundary>,
+) -> Result<(SubchatResult, Option<BackgroundResultBoundary>), String> {
     #[cfg(any(test, feature = "test-support"))]
     let mut messages = messages;
     #[cfg(any(test, feature = "test-support"))]
@@ -4821,10 +5241,26 @@ async fn run_background_subchat_inner(
             if let Some(guard) = runner_guard.as_mut() {
                 guard.release().await;
             }
-            return result;
+            return result.map(|result| (result, None));
         }
     }
-    crate::subchat::run_subchat_with_lease(gcx, messages, config, runner_guard).await
+    if config.stateful
+        && config.buddy_meta.is_none()
+        && !matches!(config.tools, crate::subchat::ToolsPolicy::Supervised { .. })
+    {
+        crate::subchat::run_subchat_for_background_result(
+            gcx,
+            messages,
+            config,
+            runner_guard,
+            correction,
+        )
+        .await
+    } else {
+        crate::subchat::run_subchat_with_lease(gcx, messages, config, runner_guard)
+            .await
+            .map(|result| (result, None))
+    }
 }
 
 fn child_startup_notice(
@@ -5334,22 +5770,27 @@ pub(crate) async fn push_sibling_notice(
                 continue;
             }
         }
-        if let Err(error) = crate::agents::delivery::deliver_to_agent(
-            app.clone(),
-            &sibling.agent_id,
-            PendingDelivery::new(
-                vec![event(
-                    EventSubkind::SystemNotice,
-                    crate::agents::push::NOTICE_SIBLING,
-                    serde_json::json!({"from": agent_id}),
-                    text.clone(),
-                )],
-                PushMode::Append,
-                crate::agents::push::NOTICE_SIBLING.to_string(),
-                false,
-            ),
+        let mut delivery = PendingDelivery::new(
+            vec![event(
+                EventSubkind::SystemNotice,
+                crate::agents::push::NOTICE_SIBLING,
+                serde_json::json!({"from": agent_id}),
+                text.clone(),
+            )],
+            PushMode::Append,
+            crate::agents::push::NOTICE_SIBLING.to_string(),
+            false,
+        );
+        delivery.route = crate::chat::alias::background_route(
+            app,
+            "sibling_notice",
+            (None, Some(agent_id)),
+            (sibling.child_chat_id.as_deref(), Some(&sibling.agent_id)),
         )
-        .await
+        .await;
+        if let Err(error) =
+            crate::agents::delivery::deliver_to_agent(app.clone(), &sibling.agent_id, delivery)
+                .await
         {
             tracing::debug!(
                 "Failed to send sibling notice to '{}': {}",
@@ -5658,6 +6099,35 @@ fn result_headroom(
     }
 }
 
+async fn settle_background_completion(
+    app: &AppState,
+    agent_id: &str,
+    config: &SubchatConfig,
+    aborted: bool,
+    boundary: Option<BackgroundResultBoundary>,
+    completion: AgentCompletion,
+) -> Result<BackgroundAgent, String> {
+    // Recheck after correction and other finalization awaits. The registry can
+    // also return an already-terminal cancellation instead of accepting completion.
+    let record = if aborted
+        || launch_stopping(app)
+        || config
+            .abort_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        app.agents
+            .mark_cancelled(agent_id, Some("Aborted".into()))
+            .await
+    } else {
+        app.agents.mark_completed(agent_id, completion).await
+    };
+    if let Some(boundary) = boundary {
+        boundary.finish(app, record.as_ref().ok()).await;
+    }
+    record
+}
+
 /// Evaluates the deliverable contract and, while it is unmet, asks the child to
 /// fix exactly the named elements — at most `deliverable_max_corrections` times.
 /// Runs after the child's subchat returned, so no session lock is held, and under
@@ -5667,6 +6137,7 @@ async fn deliverable_status_with_corrections(
     agent_id: &str,
     config: &crate::subchat::SubchatConfig,
     result: &mut SubchatResult,
+    boundary: &mut Option<BackgroundResultBoundary>,
     result_summary: &mut String,
 ) -> Option<refact_chat_api::DeliverableStatus> {
     let contract = app.agents.get_any(agent_id).await.ok()?.deliverable?;
@@ -5685,7 +6156,7 @@ async fn deliverable_status_with_corrections(
         let aborted = config
             .abort_flag
             .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
         if aborted || launch_stopping(app) {
             status.corrections_exhausted = true;
             break;
@@ -5694,15 +6165,30 @@ async fn deliverable_status_with_corrections(
         messages.push(ChatMessage::new("user".to_string(), request.prompt));
         let mut correction_config = config.clone();
         correction_config.max_steps = config.max_steps.min(CORRECTION_MAX_STEPS);
-        match run_background_subchat(app.gcx.clone(), messages, correction_config).await {
-            Ok(corrected) if !corrected.aborted => {
+        match run_background_subchat(
+            app.gcx.clone(),
+            messages,
+            correction_config,
+            None,
+            boundary.as_mut(),
+        )
+        .await
+        {
+            Ok((corrected, next_boundary)) if !corrected.aborted => {
                 *result_summary = final_assistant_text(&corrected.messages);
                 status = contract
                     .evaluate(result_summary)
                     .after_correction(request.attempt);
                 result.messages = corrected.messages;
+                if next_boundary.is_some() {
+                    *boundary = next_boundary;
+                }
             }
-            _ => {
+            outcome => {
+                result.aborted = match outcome {
+                    Ok((corrected, _)) => corrected.aborted,
+                    Err(error) => error.to_ascii_lowercase().starts_with("aborted"),
+                };
                 status.corrections_exhausted = true;
                 break;
             }

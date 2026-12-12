@@ -90,7 +90,7 @@ export class EventBusClient {
   private awaitingSnapshot = new Set<string>();
   private pending?: Pending;
   private fresh = new Set<string>();
-  private reviewRemounts = new Map<string, number>();
+  private remounts = new Map<string, number>();
   private ackLanes = new Map<string, AckLane>();
   private revision = 0;
   private nextRequest = 1;
@@ -238,7 +238,7 @@ export class EventBusClient {
     this.schedule();
   }
 
-  retireReview(id: string) {
+  retire(id: string) {
     this.desired.delete(id);
     this.cursors.delete(id);
     this.chunks.delete(id);
@@ -250,7 +250,7 @@ export class EventBusClient {
     this.awaitingSnapshot.delete(id);
     this.fresh.delete(id);
     if (this.committed.has(id) || this.pending?.ids.has(id))
-      this.reviewRemounts.set(id, this.nextRequest);
+      this.remounts.set(id, this.nextRequest);
   }
 
   canResetAfterOpen(key: TopicKey) {
@@ -353,7 +353,7 @@ export class EventBusClient {
     this.blocked.clear();
     this.sourceErrors.clear();
     this.fresh.clear();
-    this.reviewRemounts.clear();
+    this.remounts.clear();
     this.ackLanes = new Map();
   }
 
@@ -467,7 +467,7 @@ export class EventBusClient {
       !this.desired.has(id) ||
       this.blocked.has(id) ||
       this.fresh.has(id) ||
-      this.reviewRemounts.has(id)
+      this.remounts.has(id)
     )
       return;
     this.accept(id, frame);
@@ -505,14 +505,14 @@ export class EventBusClient {
       this.ignoredChunks.delete(id);
     }
     for (const id of freshAdds) this.resetKeys.delete(id);
-    for (const [id, earliest] of this.reviewRemounts) {
+    for (const [id, earliest] of this.remounts) {
       if (
         !ids.has(id) ||
         (request.request_id >= earliest &&
           (resetIds.has(id) ||
             (request.replace !== undefined && !this.committed.has(id))))
       )
-        this.reviewRemounts.delete(id);
+        this.remounts.delete(id);
     }
     this.committed = ids;
     clearTimeout(timeout);
@@ -532,7 +532,7 @@ export class EventBusClient {
     const matchesPending =
       this.pending?.request.request_id === error.request_id &&
       error.request_id !== undefined;
-    const remount = this.reviewRemounts.get(id);
+    const remount = this.remounts.get(id);
     if (
       !this.desired.has(id) ||
       (remount !== undefined &&
@@ -638,7 +638,7 @@ export class EventBusClient {
       [...ids.keys()].some((id) => !this.committed.has(id));
     const resets = replace
       ? []
-      : [...new Set([...this.resetKeys, ...this.reviewRemounts.keys()])].filter(
+      : [...new Set([...this.resetKeys, ...this.remounts.keys()])].filter(
           (id) => ids.has(id) && this.committed.has(id),
         );
     const resetTopics = resets.flatMap((id) => {

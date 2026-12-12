@@ -12,7 +12,7 @@ import styles from "./Home.module.css";
 
 type QuickActionsProps = {
   setupAvailable: boolean;
-  onAddProject: () => void;
+  onAddProject?: () => void;
   onNavigate: (page: DashboardPage) => void;
   onSetup: () => void;
 };
@@ -38,9 +38,11 @@ export function QuickActions({
         </div>
       </div>
       <div className={styles.actionGrid}>
-        <Button leftIcon={FolderPlus} onClick={onAddProject} variant="soft">
-          Add project
-        </Button>
+        {onAddProject && (
+          <Button leftIcon={FolderPlus} onClick={onAddProject} variant="soft">
+            Add project
+          </Button>
+        )}
         <Button
           leftIcon={CalendarClock}
           onClick={() => onNavigate("scheduler")}

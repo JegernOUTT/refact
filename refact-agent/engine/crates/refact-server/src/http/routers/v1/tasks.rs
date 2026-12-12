@@ -167,7 +167,9 @@ pub async fn handle_create_task(
     Json(req): Json<CreateTaskRequest>,
 ) -> Result<Json<TaskMeta>, (StatusCode, String)> {
     let gcx = app.gcx.clone();
-    let mut meta = storage::create_task(gcx.clone(), &req.name)
+    let created_by = refact_lsp::http::multiuser::current_account()
+        .and_then(|account| crate::tasks::types::TaskOwnerId::parse(account.id().as_str()));
+    let mut meta = storage::create_task_with_owner(gcx.clone(), &req.name, created_by)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     if !req.target_files.is_empty() {
@@ -1237,6 +1239,7 @@ pub async fn handle_delete_planner_chat(
             session_state: None,
             error: None,
             message_count: None,
+            authors: None,
             parent_id: None,
             link_type: None,
             root_chat_id: None,
@@ -1454,6 +1457,7 @@ mod tests {
             is_name_generated: false,
             last_agents_summary_at: None,
             planner_session_state: None,
+            created_by: None,
         };
         storage::save_task_meta(gcx.clone(), task_id, &meta)
             .await
@@ -1874,6 +1878,7 @@ mod tests {
             parent_id: None,
             link_type: None,
             root_chat_id: None,
+            created_by: None,
             reasoning_effort: None,
             thinking_budget: None,
             temperature: None,

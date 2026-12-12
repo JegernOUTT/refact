@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react-dom/test-utils";
 import { createDefaultChatState, render } from "../utils/test-utils";
 import { ChatThreadProvider } from "../features/Chat/Thread";
+import { setEventBusAccount } from "../services/refact/eventBus/account";
 import { useDraftMessage } from "./useDraftMessage";
 import { handOffQueuedMessageEdit } from "../utils/queuedMessageEdit";
 import { getDraftMessage, saveDraftMessage } from "../utils/threadStorage";
@@ -53,8 +54,28 @@ describe("useDraftMessage queued edit handoff", () => {
   });
 
   afterEach(() => {
+    setEventBusAccount(null);
     vi.useRealTimers();
   });
+
+  it.each(["timer", "unmount"])(
+    "binds a pending draft save to its originating account through %s",
+    (flush) => {
+      vi.useFakeTimers();
+      const initial = { id: "a", role: "admin" } as const;
+      setEventBusAccount(initial);
+      const { currentId, show } = renderPanes();
+      act(() => latestSetValue?.("my draft"));
+      setEventBusAccount(flush === "timer" ? { id: "a", role: "user" } : null);
+      if (flush === "unmount") show(false);
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(getDraftMessage(currentId)).toBe("");
+      setEventBusAccount(initial);
+      expect(getDraftMessage(currentId)).toBe("my draft");
+    },
+  );
 
   it("restores into an unmounted thread composer when it mounts", () => {
     const { currentId, show } = renderPanes(false);

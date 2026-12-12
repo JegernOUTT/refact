@@ -173,6 +173,59 @@ fn administration_uses_current_ids_and_revokes_only_the_targets_credentials() {
 }
 
 #[test]
+fn account_only_administration_never_selects_a_project_or_advertises_grant_operations() {
+    let (dir, store, project, owner) = setup();
+    let bob = join(&store, &project, "Bob", user());
+    assert!(store.complete_pending_grant(bob.grant().unwrap()).unwrap());
+    let id = bob.session().account().id();
+    let host = UsersService::new(&store, VerifiedHostOwner, &project);
+    let invite = host
+        .create_invite(&project, user(), 1, InviteExpiry::Never, now())
+        .unwrap();
+    let directory = UsersService::accounts_only(&store, VerifiedAccount(owner.account().id()));
+    let member = directory
+        .list_accounts()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.account.id() == id)
+        .unwrap();
+    assert!(!member.capabilities.manage_access);
+    assert!(member.capabilities.reset_password);
+    let before = document(&dir);
+    assert_eq!(
+        directory.list_invites(now()).unwrap_err(),
+        AdministrationError::ProjectMismatch
+    );
+    assert_eq!(
+        directory
+            .create_invite(&project, user(), 1, InviteExpiry::Never, now())
+            .unwrap_err(),
+        AdministrationError::ProjectMismatch
+    );
+    assert_eq!(
+        directory.revoke_invite(invite.id().as_str()),
+        Err(AdministrationError::ProjectMismatch)
+    );
+    assert_eq!(
+        UsersService::accounts_only(&store, VerifiedAccount(id))
+            .list_accounts()
+            .unwrap_err(),
+        AdministrationError::Denied
+    );
+    assert_eq!(document(&dir), before);
+    directory.sign_out_everywhere(id).unwrap();
+    assert!(store
+        .session_account(bob.session().token().as_str())
+        .unwrap()
+        .is_none());
+    assert_signed_in(&store, &owner, AccountRole::Admin);
+    assert_eq!(
+        host.list_invites(now()).unwrap()[0].invite.id(),
+        invite.id()
+    );
+}
+
+#[test]
 fn invites_are_bound_to_the_mount_and_lists_only_disclose_safe_summaries() {
     let (dir, store, project, owner) = setup();
     let other = ProjectId::parse("atlas").unwrap();

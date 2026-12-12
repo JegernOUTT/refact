@@ -107,6 +107,43 @@ describe("UsersSetup", () => {
     },
   );
 
+  it("requires new confirmation to restore accounts and posts only the resume action", async () => {
+    const mount = "/p/demo/";
+    window.history.replaceState(null, "", mount);
+    const props = eligible(mount);
+    const { user, rerender } = render(<UsersSetup {...props} />);
+    await user.click(screen.getByRole("switch", mode));
+    await user.type(screen.getByLabelText("Password"), "discarded");
+    rerender(
+      <UsersSetup
+        {...props}
+        availability={{
+          status: "available",
+          setupIdentity: props.setupIdentity,
+          mount,
+          resume: true,
+        }}
+      />,
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(screen.getByRole("switch", mode));
+    expect(
+      screen.getByRole("dialog", { name: "Turn multi-user mode back on?" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("Username")).toBeNull();
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    expect(submissions).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "Turn back on" }));
+    expect(submissions).toEqual([
+      {
+        prevented: false,
+        method: "post",
+        action: `${window.location.origin}${mount}v1/auth/enable`,
+        entries: [["action", "resume"]],
+      },
+    ]);
+  });
+
   it("opens from the switch and discards the draft on cancel without sending", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     const sendSpy = vi.spyOn(XMLHttpRequest.prototype, "send");

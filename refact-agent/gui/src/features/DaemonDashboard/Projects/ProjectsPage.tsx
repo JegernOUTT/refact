@@ -1,3 +1,4 @@
+import { useDashboardAccess } from "../useDashboardAccess";
 import { useEffect, useMemo, useState } from "react";
 import { FolderKanban, Plus } from "lucide-react";
 
@@ -61,6 +62,7 @@ function openedPendingWorker(
 }
 
 export function ProjectsPage() {
+  const { manageHostRuntime } = useDashboardAccess();
   const config = useAppSelector(selectConfig);
   const daemonBase = resolveDaemonBaseUrl(config);
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -154,7 +156,7 @@ export function ProjectsPage() {
             Your workspaces, engines and local activity.
           </p>
         </div>
-        {displayedWorkers.length > 0 ? (
+        {manageHostRuntime && displayedWorkers.length > 0 ? (
           <Button
             className={styles.primaryAction}
             leftIcon={Plus}
@@ -246,22 +248,26 @@ export function ProjectsPage() {
       ) : null}
 
       {displayedWorkers.length === 0 ? (
-        <EmptyState
-          action={
-            <Button
-              leftIcon={Plus}
-              onClick={() => setDialogOpen(true)}
-              size="lg"
-              variant="primary"
-            >
-              Add project
-            </Button>
-          }
-          description="Choose a local folder to start its worker and indexing."
-          icon={FolderKanban}
-          title="Add your first project"
-          variant="full"
-        />
+        !manageHostRuntime ? (
+          <EmptyState title="No projects" icon={FolderKanban} variant="full" />
+        ) : (
+          <EmptyState
+            action={
+              <Button
+                leftIcon={Plus}
+                onClick={() => setDialogOpen(true)}
+                size="lg"
+                variant="primary"
+              >
+                Add project
+              </Button>
+            }
+            description="Choose a local folder to start its worker and indexing."
+            icon={FolderKanban}
+            title="Add your first project"
+            variant="full"
+          />
+        )
       ) : (
         <>
           {present.length > 0 ? (
@@ -303,7 +309,7 @@ export function ProjectsPage() {
         onProjectOpened={(response) => {
           setOptimisticWorker(openedPendingWorker(response));
         }}
-        open={dialogOpen}
+        open={manageHostRuntime && dialogOpen}
       />
     </section>
   );

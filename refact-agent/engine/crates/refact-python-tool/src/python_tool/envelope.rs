@@ -9,6 +9,19 @@ use serde_json::{json, Value};
 use refact_chat_api::PythonChangedFile;
 
 pub const GUI_NATIVE_RESULT_TOOLS: &[&str] = &[
+    "subagent",
+    "agent_message",
+    "agent_list",
+    "agents_overview",
+    "agent_status",
+    "agent_result",
+    "agent_approval",
+    "agent_lifecycle",
+    "agent_mailbox",
+    "agent_peer_grant",
+    "agent_cancel",
+    "team_seat",
+    "team_role_grant",
     "spawn_agent",
     "spawn_ab",
     "spawn_agents_batch",
@@ -117,6 +130,7 @@ pub(super) fn can_capture_gui_native_result(call: &ChatToolCall, used_bytes: &At
 pub(super) fn gui_native_result(
     call: &ChatToolCall,
     message: &ChatMessage,
+    seq: u32,
     used_bytes: &AtomicUsize,
 ) -> Option<Value> {
     if !can_capture_gui_native_result(call, used_bytes)
@@ -125,12 +139,32 @@ pub(super) fn gui_native_result(
     {
         return None;
     }
+    let mut extra = std::borrow::Cow::Borrowed(&message.extra);
+    if extra.contains_key("delivery_receipt") || extra.contains_key("delivery_receipts") {
+        let correlate = |receipt: &mut Value| {
+            if receipt.is_object() {
+                receipt["seq"] = json!(seq);
+                receipt["call_id"] = json!(call.id);
+            }
+        };
+        if let Some(receipt) = extra.to_mut().get_mut("delivery_receipt") {
+            correlate(receipt);
+        }
+        if let Some(cards) = extra
+            .to_mut()
+            .get_mut("delivery_receipts")
+            .and_then(|receipts| receipts.get_mut("cards"))
+            .and_then(Value::as_array_mut)
+        {
+            cards.iter_mut().for_each(correlate);
+        }
+    }
     let native = NativeResult {
         tool_call_id: &call.id,
         name: &call.function.name,
         arguments: &call.function.arguments,
         content: &message.content,
-        extra: (!message.extra.is_empty()).then_some(&message.extra),
+        extra: (!extra.is_empty()).then_some(extra.as_ref()),
         tool_failed: message.tool_failed,
     };
     let mut bytes = CappedNativeJson::default();
@@ -305,7 +339,10 @@ mod cap_tests {
 
     #[test]
     fn gui_native_result_allowlist_matches_dedicated_card_contract() {
-        let expected = "spawn_agent spawn_ab spawn_agents_batch check_agents wait_agents
+        let expected = "subagent agent_message agent_list agents_overview
+            agent_status agent_result agent_approval agent_lifecycle agent_mailbox
+            agent_peer_grant agent_cancel team_seat team_role_grant
+            spawn_agent spawn_ab spawn_agents_batch check_agents wait_agents
             restart_agent resume_agent pause_agent cancel_agent assign_agent merge_agent
             merge_ready_in_order pick_ab_winner task_broadcast agent_steer agent_ask_planner
             planner_reply agent_update agent_complete agent_fail agent_chat_summary task_overview

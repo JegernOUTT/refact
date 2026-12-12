@@ -1,5 +1,6 @@
 import { v4 as uuidv4 } from "uuid";
 import type { AppStore, RootState } from "../../../app/store";
+import type { MessageAuthor } from "../../../services/refact/types";
 import {
   getEngineEndpointIdentity,
   type EngineApiConfig,
@@ -15,7 +16,11 @@ import {
 
 export const CONFIRMATION_WAIT_MS = 15_000;
 
-type SubmissionContent = { text: string; imageCount: number };
+export type SubmissionContent = {
+  text: string;
+  imageCount: number;
+  author?: MessageAuthor;
+};
 
 export type PendingSubmission = SubmissionContent & {
   id: string;

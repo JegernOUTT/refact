@@ -361,6 +361,7 @@ pub fn build_agent_thread_params(
         parent_id: Some(planner_chat_id.to_string()),
         link_type: Some("task_agent".to_string()),
         root_chat_id: Some(planner_chat_id.to_string()),
+        created_by: None,
         reasoning_effort: None,
         thinking_budget: None,
         temperature: None,

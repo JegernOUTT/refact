@@ -78,7 +78,7 @@ function sameText(a: RecordValue, b: RecordValue, key: string): boolean {
   return text(a, key) !== null && a?.[key] === b?.[key];
 }
 
-function discoveryResult(value: unknown): RecordValue {
+export function discoveryResult(value: unknown): RecordValue {
   if (typeof value !== "string") return readCompactRecord(value);
   if (value.length > MAX_DISCOVERY_RECEIPT_CHARS) return null;
   try {
@@ -141,7 +141,7 @@ function failureLabel(name: string, result: unknown): string {
   return "Request failed";
 }
 
-function recognizedReceipt(
+export function recognizedReceipt(
   name: string,
   args: RecordValue,
   result: RecordValue,

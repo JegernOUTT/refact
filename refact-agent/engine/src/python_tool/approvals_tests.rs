@@ -449,6 +449,7 @@ async fn decision_command_handled_while_generation_active() {
     };
     let id = pending(&app).await;
     let request = refact_chat_api::CommandRequest {
+        author: None,
         native_approval_guard: None,
         supervision_guard: None,
         client_request_id: "decide".into(),

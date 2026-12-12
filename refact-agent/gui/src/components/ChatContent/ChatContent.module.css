@@ -65,6 +65,11 @@
   padding: var(--rf-space-2);
 }
 
+.userAuthor {
+  justify-content: flex-end;
+  margin-block-end: var(--rf-space-1);
+}
+
 .userInput {
   display: inline-flex;
   flex-shrink: 1;

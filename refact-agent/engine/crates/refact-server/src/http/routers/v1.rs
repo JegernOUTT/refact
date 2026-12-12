@@ -89,6 +89,7 @@ use crate::http::routers::v1::background_agents::{
 // stay valid here.
 pub use refact_integrations_rt::http::routers::v1::*;
 
+pub mod account_management;
 pub mod artifacts;
 mod ast;
 pub mod at_commands;
@@ -127,11 +128,15 @@ pub mod knowledge_ops;
 pub mod legacy_code_completion;
 pub mod links;
 pub mod lsp_like_handlers;
+pub mod multiuser;
+#[cfg(test)]
+mod multiuser_integration;
 pub mod performance;
 mod plugins;
 pub mod privacy;
 pub(crate) mod project_configs;
 pub mod project_information;
+mod public_links;
 #[cfg(test)]
 mod route_inventory_tests;
 pub mod settings_config;
@@ -198,6 +203,9 @@ use crate::http::routers::v1::knowledge_enrichment::handle_v1_memory_enrichment_
 pub(crate) fn routes(router: Router<AppState>, _app_state: &AppState) -> Router<AppState> {
     router
         .merge(core_routes())
+        .merge(multiuser::router())
+        .merge(account_management::router())
+        .merge(public_links::router())
         .merge(coordination_routes())
         .merge(tools_routes())
         .merge(lsp_routes())

@@ -76,6 +76,7 @@ pub enum NotifyParent {
 }
 
 pub struct SpawnHandle {
+    pub route: refact_core::chat_types::AgentRoute,
     pub agent_id: String,
     pub child_chat_id: String,
     pub launch_revision: u64,

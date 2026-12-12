@@ -22,6 +22,11 @@ import {
   TrajectoryMeta,
   trajectoryDataToChatThread,
 } from "../../services/refact";
+import {
+  accountChanged,
+  chatAccessDenied,
+  taskAccessDenied,
+} from "../../services/refact/eventBus/account";
 import type { WorktreeMeta } from "../../services/refact/worktrees";
 import { AppDispatch, RootState } from "../../app/store";
 import { ideToolCallResponse } from "../../hooks/useEventBusForIDE";
@@ -65,6 +70,7 @@ export type ChatHistoryItem = Omit<ChatThread, "new_chat_suggested"> & {
   total_cache_creation_tokens?: number;
   total_cost_usd?: number;
   alias?: string;
+  authors?: TrajectoryMeta["authors"];
 };
 
 export function isTaskChatLike(
@@ -331,6 +337,7 @@ function trajectoryMetaToHistoryItem(meta: TrajectoryMeta): ChatHistoryItem {
     total_cost_usd: meta.total_cost_usd,
     worktree: meta.worktree,
     alias: meta.alias,
+    authors: meta.authors,
   };
 }
 
@@ -373,6 +380,7 @@ export const historySlice = createSlice({
         chat.agent_id = chat.agent_id ?? existing.agent_id;
         chat.card_id = chat.card_id ?? existing.card_id;
         chat.alias = chat.alias ?? existing.alias;
+        chat.authors = existing.authors;
       }
       state.chats[chat.id] = chat;
     },
@@ -432,6 +440,7 @@ export const historySlice = createSlice({
             meta.total_cache_creation_tokens;
           existing.total_cost_usd = meta.total_cost_usd;
           existing.alias = meta.alias ?? existing.alias;
+          existing.authors = meta.authors;
         }
       }
     },
@@ -440,6 +449,7 @@ export const historySlice = createSlice({
       state,
       action: PayloadAction<{
         items: TrajectoryMeta[];
+        filtered?: boolean;
         append?: boolean;
         pagination?: {
           cursor: string | null;
@@ -453,7 +463,9 @@ export const historySlice = createSlice({
       if (!append) {
         state.chats = Object.fromEntries(
           Object.entries(state.chats).filter(
-            ([id, chat]) => snapshotIds.has(id) || chat.persistence_pending,
+            ([id, chat]) =>
+              snapshotIds.has(id) ||
+              (!action.payload.filtered && chat.persistence_pending),
           ),
         );
       }
@@ -495,6 +507,7 @@ export const historySlice = createSlice({
             meta.total_cache_creation_tokens;
           existing.total_cost_usd = meta.total_cost_usd;
           existing.alias = meta.alias ?? existing.alias;
+          existing.authors = meta.authors;
         }
       }
       if (pagination) {
@@ -607,6 +620,7 @@ export const historySlice = createSlice({
         updatedAt?: string;
         session_state?: ChatHistoryItem["session_state"];
         message_count?: number;
+        authors?: TrajectoryMeta["authors"];
         persistence_pending?: boolean;
         parent_id?: string;
         link_type?: string;
@@ -647,6 +661,9 @@ export const historySlice = createSlice({
       }
       if (action.payload.persistence_pending !== undefined) {
         chat.persistence_pending = action.payload.persistence_pending;
+      }
+      if (action.payload.authors !== undefined) {
+        chat.authors = action.payload.authors;
       }
       if (action.payload.message_count !== undefined) {
         chat.message_count = action.payload.message_count;
@@ -747,6 +764,17 @@ export const historySlice = createSlice({
         action.payload.replaceOnly,
       );
     },
+  },
+  extraReducers: (builder) => {
+    builder.addCase(accountChanged, () => initialState);
+    builder.addCase(chatAccessDenied, (state, { payload: { id } }) => {
+      Reflect.deleteProperty(state.chats, id);
+    });
+    builder.addCase(taskAccessDenied, (state, { payload: { id } }) => {
+      for (const item of Object.values(state.chats)) {
+        if (item.task_id === id) Reflect.deleteProperty(state.chats, item.id);
+      }
+    });
   },
   selectors: {
     selectHistoryIsLoading: (state): boolean => state.isLoading,

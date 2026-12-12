@@ -537,6 +537,7 @@ impl CompressionCapFence {
 
 #[derive(Clone)]
 pub(crate) struct SendPin {
+    pub(in crate::chat) author: Option<refact_chat_api::MessageAuthor>,
     pub(in crate::chat) timing: Option<Arc<crate::chat::request_timing::RequestTiming>>,
     pub(in crate::chat) settings: SettingsPin,
     pub(in crate::chat) ordinary: Arc<PinnedOrdinary>,
@@ -555,6 +556,7 @@ impl SendPin {
         let revision = session.settings.lock().unwrap().cas.current();
         Self {
             timing: None,
+            author: None,
             settings: SettingsPin {
                 revision,
                 request_id: request_id.to_owned(),
@@ -1377,7 +1379,7 @@ pub(crate) struct AdmittedSend {
 impl AdmittedSend {
     pub(super) fn new(
         request: crate::chat::types::CommandRequest,
-        pin: SendPin,
+        mut pin: SendPin,
         digest: [u8; 32],
     ) -> Self {
         debug_assert!(matches!(
@@ -1385,6 +1387,7 @@ impl AdmittedSend {
             crate::chat::types::ChatCommand::UserMessage { .. }
         ));
         debug_assert_eq!(request.client_request_id, pin.request_id);
+        pin.author.clone_from(&request.author);
         Self {
             request,
             pin,
@@ -1725,6 +1728,7 @@ pub fn queued_user_message(
             .unwrap_or_default()
     };
     crate::chat::types::CommandRequest {
+        author: None,
         native_approval_guard: None,
         supervision_guard: None,
         client_request_id: request_id.into(),
@@ -1776,6 +1780,7 @@ fn admit_test_send(
         .map(|model| model.base.id.clone())
         .unwrap_or_default();
     let pin = SendPin {
+        author: None,
         timing: None,
         settings: SettingsPin {
             revision: session.settings_revision(),

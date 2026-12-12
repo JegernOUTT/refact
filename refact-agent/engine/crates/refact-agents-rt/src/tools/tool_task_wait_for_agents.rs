@@ -252,6 +252,7 @@ mod tests {
             let mut locked = planner.lock().await;
             assert_eq!(
                 locked.enqueue_command(CommandRequest {
+                    author: None,
                     native_approval_guard: None,
                     supervision_guard: None,
                     client_request_id: "queued".into(),

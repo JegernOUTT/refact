@@ -8205,6 +8205,7 @@ mod tests {
                 "closed" => session.closed = true,
                 "human" => {
                     session.enqueue_command(CommandRequest {
+                        author: None,
                         native_approval_guard: None,
                         supervision_guard: None,
                         client_request_id: "human-priority".into(),
@@ -10805,6 +10806,7 @@ mod tests {
             locked.messages = vec![make_assistant_with_tool_call("work", "cat")];
             assert_eq!(
                 locked.enqueue_command(crate::chat::types::CommandRequest {
+                    author: None,
                     native_approval_guard: None,
                     supervision_guard: None,
                     client_request_id: "answer".into(),
@@ -10835,6 +10837,7 @@ mod tests {
         locked.set_runtime_state(SessionState::Generating, None);
         assert_eq!(
             locked.enqueue_command(crate::chat::types::CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: "late-answer".into(),

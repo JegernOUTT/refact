@@ -1,23 +1,43 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type BrowserContext } from "@playwright/test";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
 
-type OwnedEngine = { origin: string; callsUrl: string | null };
+type OwnedEngine = { origin: string; mount: string; callsUrl: string | null };
+
+export async function restrictToEngine(
+  context: BrowserContext,
+  origin: string,
+) {
+  await context.route("**/*", (route) =>
+    new URL(route.request().url()).origin === origin
+      ? route.continue()
+      : route.abort(),
+  );
+}
 
 // REFACT_TEST_BINARY, REFACT_TEST_BINARY_SHA256, REFACT_TEST_GUI_SHA256 are mandatory.
 export const live = test.extend<{
   chatSettings: boolean;
+  dialog: boolean;
+  daemon: boolean;
+  multiuser: boolean;
   engine: OwnedEngine;
   origin: string;
 }>({
   chatSettings: [false, { option: true }],
-  engine: async ({ context, chatSettings }, use) => {
+  multiuser: [false, { option: true }],
+  dialog: [false, { option: true }],
+  daemon: [false, { option: true }],
+  engine: async ({ context, chatSettings, multiuser, dialog, daemon }, use) => {
     const child = spawn(
       "python3",
       [
         resolve("tests/live/planner_engine.py"),
         ...(chatSettings ? ["--chat-settings"] : []),
+        ...(multiuser ? ["--multiuser"] : []),
+        ...(dialog ? ["--dialog"] : []),
+        ...(daemon ? ["--daemon"] : []),
       ],
       { stdio: ["pipe", "pipe", "inherit"] },
     );
@@ -32,11 +52,10 @@ export const live = test.extend<{
       expect(done, "owned engine failed to start").toBeFalsy();
       const engine = JSON.parse(value as string) as OwnedEngine;
       expect(engine.origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-      await context.route("**/*", (route) =>
-        new URL(route.request().url()).origin === engine.origin
-          ? route.continue()
-          : route.abort(),
+      expect(engine.mount).toMatch(
+        daemon ? /^\/p\/[a-zA-Z0-9_-]+\/$/u : /^\/$/u,
       );
+      await restrictToEngine(context, engine.origin);
       await use(engine);
     } finally {
       child.stdin.end();

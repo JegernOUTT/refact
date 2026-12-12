@@ -11,9 +11,10 @@ import {
   Settings,
   SlidersHorizontal,
   Sun,
+  Users,
 } from "lucide-react";
 
-import { useVerifiedSession } from "../../features/Auth/AuthGate/authPermissions";
+import { useAccountNavigation } from "../../features/Users/AccountNavigation";
 import { selectHost } from "../../features/Config/configSlice";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { useAppearance } from "../../hooks/useAppearance";
@@ -28,6 +29,7 @@ export type DropdownNavigationOptions =
   | "knowledge graph"
   | "code intel"
   | "general settings"
+  | "users"
   | "bug report"
   | "";
 
@@ -44,13 +46,8 @@ export const Dropdown: React.FC<DropdownProps> = ({
   const { openPrivacyFile } = useEventsBusForIDE();
   const { isDarkMode, toggle: toggleDarkMode } = useAppearance();
   const isWebHost = host === "web";
-  const session = useVerifiedSession();
-  const caller =
-    isWebHost &&
-    session?.mode === "on" &&
-    session.caller.kind !== "unauthenticated"
-      ? session.caller
-      : null;
+  const access = useAccountNavigation(host);
+  const { caller } = access;
 
   const refactProductType = useMemo(() => {
     if (host === "jetbrains") return "Plugin";
@@ -96,15 +93,27 @@ export const Dropdown: React.FC<DropdownProps> = ({
             <Menu.Separator />
           </>
         )}
-        <Menu.Item onSelect={() => handleNavigation("general settings")}>
-          <Icon icon={Settings} size="sm" /> Settings
-        </Menu.Item>
-        <Menu.Item onSelect={() => handleNavigation("knowledge graph")}>
-          <Icon icon={Gauge} size="sm" /> Manage Knowledge
-        </Menu.Item>
-        <Menu.Item onSelect={() => handleNavigation("code intel")}>
-          <Icon icon={BrainCircuit} size="sm" /> Code Intelligence
-        </Menu.Item>
+        {access.manageProjectSettings && (
+          <Menu.Item onSelect={() => handleNavigation("general settings")}>
+            <Icon icon={Settings} size="sm" /> Settings
+          </Menu.Item>
+        )}
+        {access.users && (
+          <Menu.Item onSelect={() => handleNavigation("users")}>
+            <Icon icon={Users} size="sm" /> Users
+          </Menu.Item>
+        )}
+        {access.readKnowledge && (
+          <Menu.Item onSelect={() => handleNavigation("knowledge graph")}>
+            <Icon icon={Gauge} size="sm" />{" "}
+            {access.editKnowledge ? "Manage Knowledge" : "Knowledge"}
+          </Menu.Item>
+        )}
+        {access.readCodeIntelligence && (
+          <Menu.Item onSelect={() => handleNavigation("code intel")}>
+            <Icon icon={BrainCircuit} size="sm" /> Code Intelligence
+          </Menu.Item>
+        )}
         {!isWebHost && (
           <Menu.Item onSelect={() => handleNavigation("settings")}>
             <Icon icon={SlidersHorizontal} size="sm" /> {refactProductType}{" "}
@@ -121,16 +130,20 @@ export const Dropdown: React.FC<DropdownProps> = ({
             <Icon icon={isDarkMode ? Moon : Sun} size="sm" /> Toggle Dark Mode
           </Menu.Item>
         )}
-        <Menu.Separator />
-        <Menu.Item onSelect={() => handleNavigation("bug report")}>
-          <Icon icon={Bug} size="sm" /> Report a bug
-        </Menu.Item>
-        <Menu.Item onSelect={() => handleNavigation("stats")}>
-          <Icon icon={BarChart3} size="sm" /> Usage Dashboard
-        </Menu.Item>
-        <Menu.Item onSelect={() => handleNavigation("performance")}>
-          <Icon icon={Gauge} size="sm" /> Performance
-        </Menu.Item>
+        {access.manageProjectSettings && (
+          <>
+            <Menu.Separator />
+            <Menu.Item onSelect={() => handleNavigation("bug report")}>
+              <Icon icon={Bug} size="sm" /> Report a bug
+            </Menu.Item>
+            <Menu.Item onSelect={() => handleNavigation("stats")}>
+              <Icon icon={BarChart3} size="sm" /> Usage Dashboard
+            </Menu.Item>
+            <Menu.Item onSelect={() => handleNavigation("performance")}>
+              <Icon icon={Gauge} size="sm" /> Performance
+            </Menu.Item>
+          </>
+        )}
         {caller?.kind === "account" && (
           <>
             <Menu.Separator />

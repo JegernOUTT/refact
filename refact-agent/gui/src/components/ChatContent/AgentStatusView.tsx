@@ -1,4 +1,6 @@
 import { useAppSelector } from "../../hooks/useAppSelector";
+import { AgentDialog } from "./AgentDialog";
+import { agentDialogRoster } from "../Tools/AgenticTool/agentDialogRoster";
 import React, { useCallback, useMemo, useState } from "react";
 import classNames from "classnames";
 import {
@@ -57,6 +59,7 @@ type AgentStatusContentProps = {
 type AgentStatusViewProps = {
   toolCall: ToolCall;
   suppliedResult?: ToolMessage;
+  dialogInPreview?: boolean;
 };
 
 type DialogState =
@@ -594,6 +597,7 @@ export const AgentStatusContent: React.FC<AgentStatusContentProps> = ({
 export const AgentStatusView: React.FC<AgentStatusViewProps> = ({
   toolCall,
   suppliedResult,
+  dialogInPreview,
 }) => {
   const chatId = useThreadId();
   const unrecorded = useUnrecordedResultState(toolCall.id);
@@ -617,6 +621,16 @@ export const AgentStatusView: React.FC<AgentStatusViewProps> = ({
     ? mergeAgentAlerts(report.alerts, countAgentAlerts(report.rows))
     : EMPTY_ALERTS;
   const parsed = report !== null && report.roster !== "unparsed";
+  const dialog = useMemo(
+    () =>
+      !dialogInPreview &&
+      maybeResult &&
+      !maybeResult.tool_failed &&
+      maybeResult.tool_call_id === toolCall.id
+        ? agentDialogRoster("check_agents", {}, content)
+        : null,
+    [content, dialogInPreview, maybeResult, toolCall.id],
+  );
   const rowCount = parsed ? report.rows.length : null;
   const failed = maybeResult?.tool_failed === true;
   const status: TranscriptStatus = !maybeResult
@@ -662,6 +676,7 @@ export const AgentStatusView: React.FC<AgentStatusViewProps> = ({
   return (
     <TranscriptItem
       data-testid="agent-status-view"
+      preview={dialog && <AgentDialog {...dialog} />}
       icon={<Settings aria-hidden />}
       verb="Agents"
       target={rowCount !== null ? `${rowCount} cards` : undefined}

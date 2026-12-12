@@ -1,4 +1,8 @@
 import type { LucideIcon } from "lucide-react";
+import {
+  isMessageAuthor,
+  type MessageAuthor,
+} from "../../services/refact/types";
 import { MessageSquare, Pause, Send, SkipForward, Zap } from "lucide-react";
 import type { PushMode, QueuedItem } from "../../features/Chat/Thread/types";
 import { humanizeIdentifier } from "../../utils/displayNames";
@@ -11,6 +15,7 @@ import {
 } from "./EventRow/eventSubkind";
 
 export type QueuedItemPresentation = {
+  author?: MessageAuthor;
   title: string;
   preview: string;
   source: string | null;
@@ -135,10 +140,11 @@ export function queuedItemPushMode(item: QueuedItem): PushMode {
   return item.priority ? "preempt" : "append";
 }
 
-function fallbackTitle(commandType: string): string {
-  if (commandType === "user_message") return "Your message";
+function fallbackTitle(commandType: string, author?: MessageAuthor): string {
+  if (commandType === "user_message")
+    return author ? `Message from ${author.name}` : "Your message";
   if (commandType === "delivery" || commandType.length === 0) {
-    return "Agent continuation";
+    return author ? "User message" : "Agent continuation";
   }
   return humanizeIdentifier(commandType);
 }
@@ -155,6 +161,7 @@ function queuedItemProcessId(item: QueuedItem): string | null {
 
 export function describeQueuedItem(item: QueuedItem): QueuedItemPresentation {
   const isUserMessage = item.command_type === "user_message";
+  const author = isMessageAuthor(item.author) ? item.author : undefined;
   const event = item.event;
   const subkind =
     typeof event?.subkind === "string" && event.subkind.length > 0
@@ -169,7 +176,7 @@ export function describeQueuedItem(item: QueuedItem): QueuedItemPresentation {
         : "Agent update"
       : subkind
         ? eventSubkindLabel(subkind)
-        : fallbackTitle(item.command_type);
+        : fallbackTitle(item.command_type, author);
 
   const icon = subkind
     ? eventSubkindIcon(subkind)
@@ -186,6 +193,7 @@ export function describeQueuedItem(item: QueuedItem): QueuedItemPresentation {
   const preview = item.preview.trim() || (item.content?.trim() ?? "") || title;
 
   return {
+    author,
     title,
     preview,
     source: rawSource ? eventSourceLabel(rawSource) : null,

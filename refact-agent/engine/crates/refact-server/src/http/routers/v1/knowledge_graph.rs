@@ -12,6 +12,9 @@ use crate::files_in_workspace::check_file_privacy_for_send;
 
 use serde::Serialize;
 
+use crate::knowledge_graph::kg_structs::{KnowledgeGraph, KnowledgeDoc};
+use refact_lsp::http::resource_guard::workspace::safe_git_path;
+use sha2::{Digest, Sha256};
 use crate::knowledge_graph::{build_knowledge_graph, KnowledgeFrontmatter};
 
 #[derive(Deserialize)]
@@ -163,7 +166,75 @@ pub async fn knowledge_graph_json(
     include_content: bool,
 ) -> KnowledgeGraphJson {
     let kg = build_knowledge_graph(gcx).await;
+    graph_json(&kg, include_content, false)
+}
 
+fn memory_key(path: &std::path::Path) -> String {
+    format!(
+        "memory:{:x}",
+        Sha256::digest(path.as_os_str().as_encoded_bytes())
+    )
+}
+
+pub(crate) async fn member_knowledge_graph(
+    gcx: std::sync::Arc<crate::global_context::GlobalContext>,
+) -> Result<KnowledgeGraphJson, ScratchError> {
+    let root = super::files::member_root(gcx.clone()).await?;
+    let kg = build_knowledge_graph(gcx).await;
+    tokio::task::spawn_blocking(move || {
+        let knowledge = root.join(crate::file_filter::KNOWLEDGE_FOLDER_NAME);
+        let local = dunce::canonicalize(&knowledge).is_ok_and(|path| path == knowledge);
+        let visible = |path: &std::path::Path, fm: &KnowledgeFrontmatter| {
+            local
+                && fm.kind.as_deref() != Some("trajectory")
+                && path
+                    .strip_prefix(&knowledge)
+                    .is_ok_and(|rel| safe_git_path(&knowledge, rel))
+        };
+        // Rebuild indices and counts only from visible notes, not the shared graph's tags or edges.
+        let mut projected = KnowledgeGraph::new();
+        for doc in kg
+            .docs
+            .values()
+            .filter(|doc| visible(&doc.path, &doc.frontmatter))
+        {
+            let mut fm = doc.frontmatter.clone();
+            if fm.id.as_ref().is_none_or(|id| {
+                id.contains(['/', '\\'])
+                    || Some(id) == fm.source_chat_id.as_ref()
+                    || Some(id) == fm.source_trajectory_id.as_ref()
+            }) {
+                fm.id = Some(memory_key(&doc.path));
+            }
+            fm.filenames.retain(|name| {
+                let path = std::path::Path::new(name);
+                safe_git_path(&root, path.strip_prefix(&root).unwrap_or(path))
+            });
+            projected.add_doc(KnowledgeDoc {
+                path: doc.path.clone(),
+                frontmatter: fm,
+                content: String::new(),
+                entities: doc.entities.clone(),
+            });
+        }
+        projected.superseded.extend(
+            kg.superseded
+                .iter()
+                .filter(|(path, fm)| visible(path, fm))
+                .cloned(),
+        );
+        graph_json(&projected, false, true)
+    })
+    .await
+    .map_err(|_| {
+        ScratchError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Knowledge unavailable".into(),
+        )
+    })
+}
+
+fn graph_json(kg: &KnowledgeGraph, include_content: bool, member: bool) -> KnowledgeGraphJson {
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
 
@@ -196,9 +267,9 @@ pub async fn knowledge_graph_json(
             },
             tags: Some(doc.frontmatter.tags.clone()),
             created: doc.frontmatter.created.clone(),
-            file_path: Some(doc.path.to_string_lossy().to_string()),
+            file_path: (!member).then(|| doc.path.to_string_lossy().to_string()),
             kind: doc.frontmatter.kind.clone(),
-            has_source: has_source(&doc.frontmatter).then_some(true),
+            has_source: (!member && has_source(&doc.frontmatter)).then_some(true),
         });
     }
 
@@ -208,7 +279,11 @@ pub async fn knowledge_graph_json(
         .filter(|(_, fm)| fm.kind.as_deref() != Some("trajectory"))
         .map(|(path, fm)| KgNodeJson {
             // Separate identities also handle old notes sharing an ID with their replacement.
-            id: format!("superseded:{}", path.display()),
+            id: if member {
+                memory_key(path)
+            } else {
+                format!("superseded:{}", path.display())
+            },
             node_type: "doc_deprecated".into(),
             label: fm.title.clone().unwrap_or_else(|| {
                 path.file_stem()
@@ -220,9 +295,9 @@ pub async fn knowledge_graph_json(
             content: None,
             tags: Some(fm.tags.clone()),
             created: fm.created.clone(),
-            file_path: Some(path.to_string_lossy().into_owned()),
+            file_path: (!member).then(|| path.to_string_lossy().into_owned()),
             kind: Some(fm.kind_or_default().to_string()),
-            has_source: has_source(fm).then_some(true),
+            has_source: (!member && has_source(fm)).then_some(true),
         })
         .collect();
 

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use crate::app_state::AppState;
 use crate::at_commands::at_commands::AtCommandsContext;
-use crate::call_validation::{ChatMessage, ChatToolCall};
+use crate::call_validation::ChatToolCall;
 use crate::chat::types::ThreadParams;
 use refact_work_core::{ApprovalDecision, PendingApproval};
 
@@ -312,10 +312,25 @@ pub async fn request_with_parking(
     } else {
         format!("Use agent_approval with request_id {request_id} and action approve or reject.")
     };
+    let mut route = crate::chat::alias::background_route(
+        app,
+        "approval_request",
+        (Some(&child_chat_id), Some(&agent_id)),
+        (Some(&target.parent_id), None),
+    )
+    .await;
+    let mut child = target.title.clone();
+    if let Some(route) = &mut route {
+        route.question_id = Some(request_id.clone());
+        child.push_str(&format!(
+            " ({}, chat_id {})",
+            route.from.alias, route.from.chat_id
+        ));
+    }
     let notice = crate::chat::internal_roles::event(
         crate::chat::internal_roles::EventSubkind::SystemNotice, crate::agents::push::NOTICE_APPROVAL,
         serde_json::json!({"agent_id":agent_id,"request_id":request_id,"tool_call_id":call.id}),
-        format!("Child {} needs command approval (request {}): {} {}\nExecution binding: {}\nReason: {}\n{}", target.title, request_id, pending.tool_name, pending.args, serde_json::to_string(&pending.execution).map_err(|_| "approval binding serialization failed")?, reason, instructions),
+        format!("Child {} needs command approval (request {}): {} {}\nExecution binding: {}\nReason: {}\n{}", child, request_id, pending.tool_name, pending.args, serde_json::to_string(&pending.execution).map_err(|_| "approval binding serialization failed")?, reason, instructions),
     );
     if let Some(execution) = &pending.execution {
         let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
@@ -385,17 +400,19 @@ pub async fn request_with_parking(
         entered.notify_one();
         release.notified().await;
     }
+    let mut delivery = refact_core::chat_types::PendingDelivery::new(
+        vec![notice],
+        refact_core::chat_types::PushMode::Append,
+        crate::agents::push::NOTICE_APPROVAL.to_string(),
+        !escalate,
+    );
+    delivery.route = route;
     let delivered = crate::chat::delivery::deliver_to_chat_with_expected_session(
         app.clone(),
         &target.parent_id,
         parent_session.clone(),
         parent_run.as_ref(),
-        refact_core::chat_types::PendingDelivery::new(
-            vec![notice],
-            refact_core::chat_types::PushMode::Append,
-            crate::agents::push::NOTICE_APPROVAL.to_string(),
-            !escalate,
-        ),
+        delivery,
     )
     .await;
     if let Err(error) = delivered {
@@ -721,6 +738,8 @@ pub async fn parent_command_policy(
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests {
     use super::*;
+    #[cfg(test)]
+    use crate::call_validation::ChatMessage;
 
     #[test]
     fn dropping_pending_approval_cancels_it_without_changing_an_existing_decision() {
@@ -802,7 +821,6 @@ pub mod tests {
         crate::tools::shell_gate::save_policy(gcx.clone(), &shell_policy)
             .await
             .unwrap();
-        let (root, _) = crate::caps::project_model_defaults_state(gcx.clone()).await;
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(
             "test/model".into(),

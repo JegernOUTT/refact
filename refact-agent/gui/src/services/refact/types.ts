@@ -685,8 +685,34 @@ type LegacyWorkspaceCheckpoint = {
   commit_hash: string;
 };
 
+export type ChatAuthor = { id: string; name: string };
+export type MessageAuthor = ChatAuthor & { at_ms: number };
+
+export function isChatAuthor(value: unknown): value is ChatAuthor {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    value.id.trim() !== "" &&
+    typeof value.name === "string" &&
+    value.name.trim() !== "" &&
+    !/[[\]\r\n]/u.test(value.name)
+  );
+}
+
+export function isMessageAuthor(value: unknown): value is MessageAuthor {
+  return (
+    isChatAuthor(value) &&
+    "at_ms" in value &&
+    typeof value.at_ms === "number" &&
+    Number.isSafeInteger(value.at_ms) &&
+    value.at_ms >= 0 &&
+    !Number.isNaN(new Date(value.at_ms).getTime())
+  );
+}
+
 export interface UserMessage extends BaseMessage {
   role: "user";
+  author?: MessageAuthor;
   content:
     | string
     | (UserMessageContentWithImage | ProcessedUserMessageContentWithImages)[];

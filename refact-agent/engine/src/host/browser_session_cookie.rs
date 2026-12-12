@@ -90,8 +90,14 @@ pub fn clear_browser_session_cookie(transport: SessionCookieTransport) -> Header
 fn session_cookie_value(entry: &[u8]) -> Option<&[u8]> {
     let entry = entry.trim_ascii();
     match entry.iter().position(|byte| *byte == b'=') {
-        Some(split) => (entry[..split].trim_ascii() == BROWSER_SESSION_COOKIE.as_bytes())
-            .then(|| entry[split + 1..].trim_ascii()),
+        Some(split) if entry[..split].trim_ascii() == BROWSER_SESSION_COOKIE.as_bytes() => {
+            Some(if split == BROWSER_SESSION_COOKIE.len() {
+                &entry[split + 1..]
+            } else {
+                &[]
+            })
+        }
+        Some(_) => None,
         None => (entry == BROWSER_SESSION_COOKIE.as_bytes()).then_some(&[][..]),
     }
 }
@@ -247,6 +253,28 @@ mod tests {
             &TOKEN[..62]
         )
         .as_bytes()]));
+    }
+
+    #[test]
+    fn whitespace_may_separate_pairs_but_cannot_pad_the_session_assignment() {
+        let valid = format!("refact_session={TOKEN}");
+        let pair = format!("theme=dark; \t{valid} \t; a=1");
+        assert_eq!(
+            session(&cookie_headers(&[pair.as_bytes()])).as_deref(),
+            Some(TOKEN)
+        );
+        for gap in [" ", "\t", " \t"] {
+            for malformed in [
+                format!("refact_session{gap}={TOKEN}"),
+                format!("refact_session={gap}{TOKEN}"),
+            ] {
+                assert_invalid(&cookie_headers(&[malformed.as_bytes()]));
+                assert_invalid(&cookie_headers(&[valid.as_bytes(), malformed.as_bytes()]));
+                assert_invalid(&cookie_headers(&[
+                    format!("{malformed}; {valid}").as_bytes()
+                ]));
+            }
+        }
     }
 
     #[test]

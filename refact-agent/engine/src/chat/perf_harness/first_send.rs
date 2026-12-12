@@ -49,6 +49,7 @@ async fn measure_admission(task_count: usize) -> u128 {
         .route("/v1/chats/:chat_id/commands", post(handle_v1_chat_command))
         .with_state(app.clone());
     let body = serde_json::to_vec(&TypedCommand::UserMessage(SendRequest {
+        ignored_author: (),
         client_request_id: "first-send".into(),
         priority: false,
         content: json!("benchmark prompt"),

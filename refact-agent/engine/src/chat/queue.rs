@@ -100,6 +100,7 @@ fn manual_context_files_message(context_files: &[serde_json::Value]) -> Option<C
 fn user_message_with_client_message_id(
     content: ChatContent,
     client_message_id: Option<String>,
+    author: Option<&refact_chat_api::MessageAuthor>,
 ) -> ChatMessage {
     let mut message = ChatMessage {
         message_id: Uuid::new_v4().to_string(),
@@ -107,6 +108,7 @@ fn user_message_with_client_message_id(
         content,
         ..Default::default()
     };
+    super::author::stamp(&mut message, author);
     if let Some(client_message_id) = client_message_id {
         message.extra.insert(
             CLIENT_MESSAGE_ID_EXTRA_KEY.to_string(),
@@ -1769,6 +1771,7 @@ async fn queue_compression_first_reply_body(
         app.clone(), &app.chat.sessions, child_id,
     ).await.map_err(|error| error.to_string())?;
     let request = CommandRequest {
+        author: None,
         client_request_id: format!("compression-start-{child_id}"),
         command: ChatCommand::StartCompressionContinuation {},
         priority: false,
@@ -2144,6 +2147,7 @@ pub async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Opti
         session.clear_delivery_wake_sources();
         (
             Some(CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: format!("delivery-wake-{}", uuid::Uuid::new_v4()),
@@ -2671,6 +2675,12 @@ fn sanitize_message_for_restore(msg: &ChatMessage) -> ChatMessage {
 /// Sanitize message for branching — preserves the conversation structure (including tool_calls
 /// and context_file messages) but strips thinking blocks and transient metadata.
 fn sanitize_message_for_branch(msg: &ChatMessage) -> ChatMessage {
+    let mut extra = hidden_role_extra(msg);
+    if msg.role == "user" {
+        if let Some(author) = msg.extra.get("author") {
+            extra.insert("author".into(), author.clone());
+        }
+    }
     ChatMessage {
         message_id: Uuid::new_v4().to_string(),
         role: msg.role.clone(),
@@ -2685,7 +2695,7 @@ fn sanitize_message_for_branch(msg: &ChatMessage) -> ChatMessage {
         summarized_range: msg.summarized_range,
         summarization_tier: msg.summarization_tier.clone(),
         summarized_token_estimate: msg.summarized_token_estimate,
-        extra: hidden_role_extra(msg),
+        extra,
         ..Default::default()
     }
 }
@@ -3509,6 +3519,29 @@ mod tests {
         }
         let typed = ChatMessage::new("user".into(), "typed".into());
         assert!(sanitize_message_for_branch(&typed).extra.is_empty());
+    }
+
+    #[test]
+    fn author_stamp_survives_trusted_branch_and_model_switch_but_not_client_restore() {
+        let stamp = refact_chat_api::MessageAuthor {
+            id: "a".into(),
+            name: "Alice".into(),
+            at_ms: 41,
+        };
+        let original = user_message_with_client_message_id(
+            ChatContent::SimpleText("hello".into()),
+            Some("client".into()),
+            Some(&stamp),
+        );
+        assert_eq!(original.extra["author"], json!(stamp));
+        assert_eq!(original.extra[CLIENT_MESSAGE_ID_EXTRA_KEY], "client");
+        let mut copied = vec![sanitize_message_for_branch(&original)];
+        assert_eq!(copied[0].extra["author"], json!(stamp));
+        crate::chat::trajectory_ops::sanitize_messages_for_model_switch(&mut copied);
+        assert_eq!(copied[0].extra["author"], json!(stamp));
+        assert!(!sanitize_message_for_restore(&original)
+            .extra
+            .contains_key("author"));
     }
 
     #[test]
@@ -5765,6 +5798,7 @@ mod tests {
                 app.clone(),
                 restored.clone(),
                 CommandRequest {
+                    author: None,
                     client_request_id: Uuid::new_v4().to_string(),
                     priority: false,
                     command,
@@ -6880,6 +6914,7 @@ mod tests {
 
     fn make_request(cmd: ChatCommand) -> CommandRequest {
         CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "req-1".into(),
@@ -6890,6 +6925,7 @@ mod tests {
 
     fn abort_request(request_id: &str) -> CommandRequest {
         CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: request_id.to_string(),
@@ -6970,6 +7006,7 @@ mod tests {
         let mut session = ChatSession::new(chat_id.clone());
         session.add_message(ChatMessage::new("user".into(), "hello".into()));
         session.command_queue.push_back(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "goal-resume".into(),
@@ -8453,6 +8490,7 @@ mod tests {
             &app,
             &session_arc,
             CommandRequest {
+                author: None,
                 native_approval_guard: None,
                 supervision_guard: None,
                 client_request_id: format!("{chat_id}-send"),
@@ -8646,6 +8684,7 @@ mod tests {
                 &app,
                 &session_arc,
                 CommandRequest {
+                    author: None,
                     native_approval_guard: None,
                     supervision_guard: None,
                     client_request_id: id.to_string(),
@@ -9000,6 +9039,7 @@ mod tests {
         let staged = user_message_with_client_message_id(
             ChatContent::SimpleText("answer".into()),
             Some("req-save".to_string()),
+            None,
         );
         let staged_id = staged.message_id.clone();
         session.add_message(staged);
@@ -9185,6 +9225,7 @@ mod tests {
         let staged = user_message_with_client_message_id(
             ChatContent::SimpleText(answer_questions_content("ask-retry", &answers)),
             Some("req-1".to_string()),
+            None,
         );
         let staged_id = staged.message_id.clone();
         session.add_message(staged);
@@ -9196,6 +9237,7 @@ mod tests {
         session.add_message(user_message_with_client_message_id(
             ChatContent::SimpleText(answer_questions_content("ask-retry", &answers)),
             Some("req-2".to_string()),
+            None,
         ));
 
         assert_eq!(session.messages.len(), 1);
@@ -9672,6 +9714,7 @@ mod tests {
         let mut session = ChatSession::new("goal-command".to_string());
         handle_set_goal_command(&mut session, "Base".to_string(), None, None, None).unwrap();
         session.command_queue.push_back(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "goal-nudge-1".to_string(),
@@ -9679,6 +9722,7 @@ mod tests {
             command: ChatCommand::Regenerate {},
         });
         session.command_queue.push_back(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "goal-verifier-regenerate-1".to_string(),
@@ -9686,6 +9730,7 @@ mod tests {
             command: ChatCommand::Regenerate {},
         });
         session.command_queue.push_back(CommandRequest {
+            author: None,
             native_approval_guard: None,
             supervision_guard: None,
             client_request_id: "user-regenerate".to_string(),

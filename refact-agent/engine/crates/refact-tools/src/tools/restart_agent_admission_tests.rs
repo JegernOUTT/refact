@@ -133,6 +133,26 @@ async fn exercise_pre_session_admission(batch: bool, cancel: bool) {
     let receipt = if batch { &receipt[0] } else { &receipt };
     let chat = receipt["agent_chat_id"].as_str().expect("accepted attempt");
     assert_eq!(receipt["execution_state"], "queued");
+    let acceptance = if batch {
+        &message.extra["delivery_receipts"]["cards"][0]
+    } else {
+        &message.extra["delivery_receipt"]
+    };
+    {
+        let route = &acceptance["route"];
+        assert_eq!(route["kind"], "task_assignment");
+        assert_eq!(route["from"]["chat_id"], planner);
+        if !batch {
+            assert_eq!(route["to"]["agent_id"], receipt["agent_id"]);
+        }
+        assert_eq!(route["to"]["chat_id"], chat);
+        assert_eq!(acceptance["to"], route["to"]);
+        let name = route["to"]["alias"].as_str().unwrap();
+        assert_eq!(
+            crate::chat::alias::resolve(&source, name).await.as_deref(),
+            Some(chat)
+        );
+    }
     let board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
     let queued = board.get_card("T-1").unwrap();
     assert_eq!(queued.agent_chat_id.as_deref(), Some(chat));
@@ -288,6 +308,20 @@ async fn exercise_pre_session_admission(batch: bool, cancel: bool) {
         &[expected.clone()]
     );
     assert!(app.chat.sessions.read().await.contains_key(&expected));
+    if !cancel {
+        let child = app.chat.sessions.read().await[&expected].clone();
+        let agent = child.lock().await;
+        let assignment = agent
+            .messages
+            .iter()
+            .find(|m| {
+                m.extra
+                    .get("event")
+                    .is_some_and(|event| event["source"] == "tool.task_spawn_agent")
+            })
+            .unwrap();
+        assert_eq!(assignment.extra["route"], acceptance["route"]);
+    }
     let final_board = storage::load_board(gcx, "task-1").await.unwrap();
     assert_eq!(
         final_board.get_card("T-1").unwrap().agent_chat_id.as_ref(),

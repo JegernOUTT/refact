@@ -2156,6 +2156,7 @@ mod tests {
         }))
         .unwrap();
         let command = refact_chat_api::CommandRequest {
+            author: None,
             command: refact_chat_api::ChatCommand::UpdateGoal {
                 note: None,
                 plan: None,
@@ -2516,6 +2517,7 @@ mod tests {
             match case {
                 "human" => {
                     session.enqueue_command(CommandRequest {
+                        author: None,
                         native_approval_guard: None,
                         supervision_guard: None,
                         client_request_id: "human-priority".into(),

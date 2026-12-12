@@ -163,7 +163,7 @@ function AccessSheetSession({
               <legend className={styles.legend}>Can open</legend>
               <ModeOption
                 checked={mode === "everything"}
-                description="Every chat and task in this project, including ones created later."
+                description="All current and future chats and tasks with a recorded creator."
                 name={radioName}
                 onSelect={() => setMode("everything")}
                 title="Everything"
@@ -186,8 +186,8 @@ function AccessSheetSession({
                 />
               ) : (
                 <Hint icon={Info}>
-                  {account.name} will see every chat and task in this project,
-                  and everything created in it from now on.
+                  To share items without a recorded creator with {account.name},
+                  choose Selected chats and tasks.
                 </Hint>
               )}
               <Hint icon={Info}>

@@ -122,6 +122,10 @@
   text-align: right;
 }
 
+.rowSurface .queueAuthor {
+  max-inline-size: 60%;
+}
+
 .toneIcon {
   flex: 0 0 auto;
 }
@@ -304,6 +308,7 @@
 }
 
 @container rfQueue (max-width: 360px) {
+  .queueAuthor time,
   .source,
   .chipLabel {
     display: none;

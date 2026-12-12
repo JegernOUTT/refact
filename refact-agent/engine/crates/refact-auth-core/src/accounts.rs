@@ -258,6 +258,10 @@ impl AccountStore {
         })
     }
 
+    pub fn ensure_directory(&self) -> Result<(), AccountStoreError> {
+        self.file.ensure_directory().map_err(Into::into)
+    }
+
     pub fn state(&self) -> Result<AccountState, AccountStoreError> {
         decode(self.file.read()?)
     }

@@ -1,16 +1,29 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ChatForm, ChatFormProps } from "../ChatForm";
 import { ChatContent } from "../ChatContent";
+import { ErrorState, LoadingState } from "../ui";
+import {
+  accountKey,
+  getEventBusAccount,
+} from "../../services/refact/eventBus/account";
+import { LockedResource } from "../../features/Sharing/NamedAccess/LockedResource";
+import { selectBusAccessDenied } from "../../services/refact/eventBus/store";
 import { Flex, Button, Card, Container } from "@radix-ui/themes";
 import styles from "./Chat.module.css";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
 import { useChatActions } from "../../hooks/useChatActions";
-import { useHistoryEditDraft } from "./useHistoryEditDraft";
+import {
+  type HistoryEditDraftState,
+  useHistoryEditDraft,
+  useHistoryEditDraftState,
+} from "./useHistoryEditDraft";
 import { chatActivityIdentity } from "../../services/refact/trajectories";
 import { type Config } from "../../features/Config/configSlice";
 import {
   enableSend,
+  requestSseRefresh,
+  selectRuntimeById,
   selectIsStreamingById,
   selectIsWaitingById,
   selectPreventSendById,
@@ -49,20 +62,75 @@ export type ChatProps = {
 
 export const Chat: React.FC<ChatProps> = (props) => {
   const chatId = useThreadId();
-  const identity = useAppSelector(chatActivityIdentity);
+  const identity = useAppSelector((state) =>
+    accountKey(chatActivityIdentity(state)),
+  );
+  const dispatch = useAppDispatch();
+  const denied = useAppSelector((state) =>
+    selectBusAccessDenied(state, { topic: "chat.thread", chat_id: chatId }),
+  );
+  useEffect(() => {
+    dispatch(registerVisibleChatMount({ chatId }));
+    return () => {
+      dispatch(unregisterVisibleChatMount({ chatId }));
+    };
+  }, [dispatch, chatId]);
   const composerId =
-    useAppSelector((state) => state.chat.threads[chatId]?.client_draft_id) ??
-    chatId;
+    useAppSelector(
+      (state) => selectRuntimeById(state, chatId)?.client_draft_id,
+    ) ?? chatId;
+  if (denied) return <LockedResource kind="chat" />;
   return (
-    <ChatSurface key={JSON.stringify([identity, composerId])} {...props} />
+    <ChatAdmission
+      key={JSON.stringify([identity, composerId])}
+      chatId={chatId}
+      {...props}
+    />
   );
 };
 
-const ChatSurface: React.FC<ChatProps> = ({
-  style,
-  unCalledTools,
-  maybeSendToSidebar,
+const ChatAdmission: React.FC<ChatProps & { chatId: string }> = ({
+  chatId,
+  ...props
 }) => {
+  const dispatch = useAppDispatch();
+  // Retain the draft, not the surface or its subscriptions, during readmission.
+  const historyEditDraft = useHistoryEditDraftState();
+  const admission = useAppSelector((state) => {
+    if (getEventBusAccount()?.role !== "user") return "ready";
+    const runtime = selectRuntimeById(state, chatId);
+    if (
+      runtime?.draft_settings !== undefined ||
+      (runtime?.client_draft_id && !runtime.snapshot_received)
+    )
+      return "ready";
+    if (
+      runtime?.sse_status_authoritative &&
+      state.eventBus.status === "connected"
+    )
+      return "ready";
+    return runtime?.subscription_failure ? "failed" : "waiting";
+  });
+  if (admission === "waiting")
+    return <LoadingState variant="full" label="Opening chat…" />;
+  if (admission === "failed")
+    return (
+      <ErrorState
+        variant="full"
+        title="This chat could not be opened"
+        retry={
+          <Button onClick={() => dispatch(requestSseRefresh({ chatId }))}>
+            Retry
+          </Button>
+        }
+      />
+    );
+  return <ChatSurface {...props} historyEditDraft={historyEditDraft} />;
+};
+
+const ChatSurface: React.FC<
+  ChatProps & { historyEditDraft: HistoryEditDraftState }
+> = ({ style, unCalledTools, maybeSendToSidebar, historyEditDraft }) => {
   const dispatch = useAppDispatch();
 
   const [isViewingRawJSON, setIsViewingRawJSON] = useState(false);
@@ -99,14 +167,7 @@ const ChatSurface: React.FC<ChatProps> = ({
   const { submit, abort, regenerate } = useChatActions(chatId, {
     composerOwnsDraftImages: !isCompanionChat,
   });
-  const historyEdit = useHistoryEditDraft(chatId);
-
-  useEffect(() => {
-    dispatch(registerVisibleChatMount({ chatId }));
-    return () => {
-      dispatch(unregisterVisibleChatMount({ chatId }));
-    };
-  }, [dispatch, chatId]);
+  const historyEdit = useHistoryEditDraft(chatId, historyEditDraft);
 
   const preventSend = useAppSelector((state) =>
     selectPreventSendById(state, chatId),
